@@ -288,13 +288,22 @@ test('seed failure (non-404) is FATAL — setupSession throws', async () => {
     payload: { threadId: 'T1', lastSeq: 2, messages: SHAPED },
     seedImpl: async () => { const e = new Error('seed blew up'); e.status = 500; throw e; },
   });
+  // QA B73/B36: a 5xx seed is retried once on the same session; when it still
+  // fails setup THROWS (still fatal), now as a neutral retryable error with
+  // the raw cause attached for the log rather than in the message.
+  const savedDelay = process.env.SETUP_RETRY_DELAY_MS;
+  process.env.SETUP_RETRY_DELAY_MS = '0';
   try {
     await assert.rejects(
       () => aiController.setupSession(makeContent('c-p2-fatal'), {}),
-      /seed blew up/,
+      (e) => e.code === 'ai_start_failed' && /seed blew up/.test(e.cause?.message || ''),
       'memory is a contract — an amnesiac run must not start silently',
     );
-  } finally { s.restore(); aiController.contentSessionMap.delete('c-p2-fatal'); }
+  } finally {
+    if (savedDelay === undefined) delete process.env.SETUP_RETRY_DELAY_MS;
+    else process.env.SETUP_RETRY_DELAY_MS = savedDelay;
+    s.restore(); aiController.contentSessionMap.delete('c-p2-fatal');
+  }
 });
 
 test('chat secondary session joins the tenancy set WITHOUT dethroning the primary', async () => {

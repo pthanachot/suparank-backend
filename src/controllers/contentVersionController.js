@@ -1,0 +1,352 @@
+/**
+ * Version snapshots as a server-owned sub-resource (QA Nov 2026: B71, B51, B62).
+ *
+ * Versions used to be a client-held array that every autosave PUT replaced
+ * whole, so whichever tab saved last decided which versions existed: "Keep
+ * mine" deleted the other tab's saved version, and a merely open tab could
+ * delete versions with no click. They now work like comments:
+ *
+ *   GET    /content/:n/versions            → { versions }
+ *   POST   /content/:n/versions            → 201 { version, versions }
+ *   PATCH  /content/:n/versions/:versionId → { version, versions }   (rename)
+ *   DELETE /content/:n/versions/:versionId → { versions }
+ *
+ * Every write is an atomic $push / $pull / positional $set on the stored
+ * array. None of them touch `revision` or `lastWriter`, so a version write
+ * can never make a stale tab look current. PUT /content/:n ignores a
+ * `versions` field (old clients still send one).
+ *
+ * Numbering (B62): the server gives each snapshot a `seq` from a per-document
+ * counter (Content.versionSeq) that only grows, so a number is never reused
+ * after a delete. Snapshots stored before this have no `seq`; the counter
+ * starts above everything they could be showing.
+ *
+ * Cap policy (MAX_VERSIONS = 10, the schema validator's limit). Manual and
+ * automatic snapshots share the 10 slots:
+ *   - room left            → the new snapshot is added.
+ *   - full, an automatic snapshot exists → the OLDEST AUTOMATIC one makes room
+ *     (automatic safety copies are disposable; this is reported back as
+ *     `evicted` so the client can say so).
+ *   - full of manual versions → 409 VERSION_LIMIT, nothing is removed. A
+ *     manual version is only ever deleted by the writer.
+ */
+const Content = require('../models/Content');
+const imageStorage = require('../services/imageStorage');
+const tierService = require('../services/tierService');
+const { pruneVersions } = require('../services/versionRetention');
+const { sanitizeBlocks } = require('../utils/sanitizeBlockHtml');
+
+const MAX_VERSIONS = 10;
+const MAX_LABEL = 120;
+const VERSION_LIMIT_CODE = 'VERSION_LIMIT';
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+// Labels the editor gives its automatic safety copies. Used to classify
+// snapshots stored before `kind` existed, and requests that omit it.
+const AUTO_LABELS = [
+  'Before AI edit', 'Before restore', 'Before revert', 'Before regenerate',
+  'My edits before loading the latest', 'Their version before you kept yours',
+];
+
+function kindOf(v) {
+  if (v && (v.kind === 'auto' || v.kind === 'manual')) return v.kind;
+  const label = typeof v?.label === 'string' ? v.label : '';
+  return AUTO_LABELS.some((a) => label === a || label.startsWith(`${a} `)) ? 'auto' : 'manual';
+}
+
+/** Where the counter starts for a document that has none: above every number
+ *  an existing row could be showing (its seq, its "Version N" label, or its
+ *  position in the list). */
+function initialSeq(versions) {
+  let max = Array.isArray(versions) ? versions.length : 0;
+  for (const v of versions || []) {
+    if (Number.isInteger(v?.seq) && v.seq > max) max = v.seq;
+    const m = typeof v?.label === 'string' ? v.label.match(/^Version (\d+)$/) : null;
+    if (m && Number(m[1]) > max) max = Number(m[1]);
+  }
+  return max;
+}
+
+function cleanLabel(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, MAX_LABEL);
+}
+
+const docFilterOf = (req) => ({ workspaceId: req.workspace._id, contentNumber: Number(req.params.contentNumber) });
+
+/** Copy data: / temporary engine images inside a snapshot to permanent
+ *  storage, once, when the snapshot is made (the autosave PUT used to do this
+ *  on every save). A failed upload keeps the original src; it never fails the
+ *  snapshot. */
+async function rehostSnapshotImages(blocks, workspaceId, contentNumber) {
+  if (!imageStorage.isEnabled()) return;
+  const done = new Map();
+  const MAX = 60;
+  for (const block of blocks) {
+    if (!block || block.type !== 'img' || typeof block.src !== 'string' || !block.src) continue;
+    const original = block.src;
+    if (done.has(original)) { if (done.get(original)) block.src = done.get(original); continue; }
+    if (done.size >= MAX) continue;
+    try {
+      let next = null;
+      if (original.startsWith('data:image/')) {
+        next = await imageStorage.uploadFromDataUri(original, String(workspaceId), contentNumber);
+      } else if (imageStorage.looksLikeEngineImageUrl(original)) {
+        next = await imageStorage.uploadFromUrl(original, String(workspaceId), contentNumber);
+      }
+      done.set(original, next);
+      if (next) block.src = next;
+    } catch (err) {
+      done.set(original, null);
+      console.error(`version image rehost failed for block ${block.id} (non-fatal):`, err.message);
+    }
+  }
+}
+
+const versionsOf = (doc) => (Array.isArray(doc?.versions) ? doc.versions : []);
+const plain = (doc) => (doc && typeof doc.toObject === 'function' ? doc.toObject() : doc);
+
+// ─── LIST ─────────────────────────────────────────────────────
+
+const listVersions = async (req, res) => {
+  try {
+    const doc = await Content.findOne(docFilterOf(req), { versions: 1 }, { lean: true });
+    if (!doc) return res.status(404).json({ error: 'Content not found' });
+    res.json({ versions: versionsOf(doc) });
+  } catch (err) {
+    console.error('listVersions error:', err.message);
+    res.status(500).json({ error: 'Failed to load versions' });
+  }
+};
+
+// ─── CREATE ───────────────────────────────────────────────────
+
+const limitBody = () => ({
+  error: `You have ${MAX_VERSIONS} saved versions, which is the limit. Delete one to save another.`,
+  code: VERSION_LIMIT_CODE,
+  limit: MAX_VERSIONS,
+});
+
+/**
+ * Store one snapshot: the single write path for POST /versions and for the
+ * snapshots an old client still sends inside its document PUT
+ * (mergeLegacyVersions). Answers through `res`-shaped { status, body }.
+ *   input: { id?, kind?, label?, blocks, timestamp? }
+ */
+async function storeSnapshot(filter, workspace, contentNumber, input) {
+  const out = { statusCode: 200, body: null };
+  const res = {
+    status(c) { out.statusCode = c; return res; },
+    json(b) { out.body = b; return out; },
+  };
+  const req = { workspace, params: { contentNumber } };
+  const body = input;
+  {
+    const current = await Content.findOne(filter, { versions: 1, versionSeq: 1 }, { lean: true });
+    if (!current) return res.status(404).json({ error: 'Content not found' });
+
+    // A retried request (same client id) answers with what is already stored.
+    const id = body.id || `v${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const existing = versionsOf(current).find((v) => v.id === id);
+    if (existing) return res.status(200).json({ version: existing, versions: versionsOf(current) });
+
+    const kind = kindOf({ kind: body.kind, label: body.label });
+
+    // Stored-XSS defence for snapshot HTML (a restore puts these blocks back).
+    const cleaned = sanitizeBlocks(body.blocks.map((b) => (b && typeof b === 'object' ? { ...b } : b)));
+    if (cleaned.changed) console.warn(`[sanitize] stripped unsafe markup from content ${req.params.contentNumber} version`);
+    const blocks = cleaned.blocks;
+
+    // Tier retention window (org workspaces): drop snapshots past it. This
+    // used to run on every autosave because the array rode in the PUT.
+    let expired = [];
+    if (req.workspace.organizationId && versionsOf(current).length > 1) {
+      const { config } = await tierService.getOrgTierConfig(req.workspace.organizationId);
+      const kept = new Set(pruneVersions(versionsOf(current), config?.contentVersionHistoryDays).map((v) => v.id));
+      // Only rows with a real id: a $pull on a missing id would match far
+      // more than the one row meant.
+      expired = versionsOf(current).filter((v) => !kept.has(v.id)).map((v) => v.id).filter((x) => typeof x === 'string' && x);
+    }
+    const live = versionsOf(current).filter((v) => !expired.includes(v.id));
+
+    // Decide on the cap BEFORE uploading anything or spending a number.
+    if (live.length >= MAX_VERSIONS && !live.some((v) => kindOf(v) === 'auto')) {
+      return res.status(409).json(limitBody());
+    }
+
+    await rehostSnapshotImages(blocks, req.workspace._id, req.params.contentNumber);
+
+    if (expired.length) {
+      await Content.updateOne(filter, { $pull: { versions: { id: { $in: expired } } } });
+    }
+
+    // Allocate the sequence number. The counter only grows, so a number is
+    // never reused. A document without a counter gets one that starts above
+    // its existing rows; the `$exists: false` filter makes that a single
+    // winner when two requests race, and the loser takes the $inc path.
+    let seqDoc = null;
+    if (!Number.isInteger(current.versionSeq)) {
+      seqDoc = await Content.findOneAndUpdate(
+        { ...filter, versionSeq: { $exists: false } },
+        { $set: { versionSeq: initialSeq(versionsOf(current)) + 1 } },
+        { new: true, projection: { versionSeq: 1 } },
+      );
+    }
+    if (!seqDoc) {
+      seqDoc = await Content.findOneAndUpdate(filter, { $inc: { versionSeq: 1 } }, { new: true, projection: { versionSeq: 1 } });
+    }
+    if (!seqDoc) return res.status(404).json({ error: 'Content not found' });
+    const seq = seqDoc.versionSeq;
+
+    const label = cleanLabel(body.label) || `Version ${seq}`;
+    const timestamp = Number.isFinite(body.timestamp) && body.timestamp > 0 ? body.timestamp : Date.now();
+    const version = { id, seq, kind, label, timestamp, blocks };
+
+    // Atomic push, only while there is room ("no element at index 9").
+    const pushOnce = () => Content.findOneAndUpdate(
+      { ...filter, 'versions.id': { $ne: id }, [`versions.${MAX_VERSIONS - 1}`]: { $exists: false } },
+      { $push: { versions: { $each: [version], $position: 0 } } },
+      { new: true, projection: { versions: 1 } },
+    );
+
+    let evicted = null;
+    let saved = await pushOnce();
+    for (let attempt = 0; !saved && attempt < 3; attempt += 1) {
+      const now = await Content.findOne(filter, { versions: 1 }, { lean: true });
+      if (!now) return res.status(404).json({ error: 'Content not found' });
+      const dup = versionsOf(now).find((v) => v.id === id);
+      if (dup) return res.status(200).json({ version: dup, versions: versionsOf(now) });
+      if (versionsOf(now).length >= MAX_VERSIONS) {
+        // Full: only an automatic snapshot may make room, oldest first.
+        // One without an id cannot be addressed, so it is never the victim.
+        const autos = versionsOf(now).filter((v) => kindOf(v) === 'auto' && typeof v.id === 'string' && v.id);
+        if (!autos.length) return res.status(409).json(limitBody());
+        const victim = autos.reduce((a, b) => ((Number(b.timestamp) || 0) < (Number(a.timestamp) || 0) ? b : a));
+        await Content.updateOne(filter, { $pull: { versions: { id: victim.id } } });
+        evicted = { id: victim.id, label: victim.label || '', seq: victim.seq };
+      }
+      saved = await pushOnce();
+    }
+    if (!saved) return res.status(503).json({ error: 'Could not save the version. Please try again.' });
+
+    const versions = versionsOf(plain(saved));
+    return res.status(201).json({
+      version: versions.find((v) => v.id === id) || version,
+      versions,
+      ...(evicted ? { evicted } : {}),
+    });
+  }
+}
+
+const createVersion = async (req, res) => {
+  try {
+    const body = req.body || {};
+    if (!Array.isArray(body.blocks)) return res.status(400).json({ error: 'blocks must be an array' });
+    if (body.id !== undefined && (typeof body.id !== 'string' || !ID_RE.test(body.id))) {
+      return res.status(400).json({ error: 'id must be 1-64 url-safe characters' });
+    }
+    // The client's timestamp is not taken here: the server clock orders them.
+    const r = await storeSnapshot(docFilterOf(req), req.workspace, req.params.contentNumber, {
+      id: body.id, kind: body.kind, label: body.label, blocks: body.blocks,
+    });
+    res.status(r.statusCode).json(r.body);
+  } catch (err) {
+    console.error('createVersion error:', err.message);
+    res.status(500).json({ error: 'Failed to save version' });
+  }
+};
+
+// ─── OLD CLIENTS: versions inside the document PUT ────────────
+
+// A snapshot counts as "just made" inside this window. An old tab sends its
+// new snapshot with its next autosave, seconds after making it; anything older
+// that the server does not hold was deleted somewhere else and must stay gone.
+const LEGACY_MERGE_WINDOW_MS = 30 * 60 * 1000;
+
+/**
+ * Frontends deployed before versions got their own endpoints send their whole
+ * list in every document PUT. The list is never used to REPLACE the stored one
+ * (that was B71), but a snapshot in it that the server does not know and that
+ * was just made is a version the writer saved from that old tab: without this
+ * it was dropped with a 200 and vanished on reload. Append-only, by id, under
+ * the same cap rules as POST; never deletes, never fails the save.
+ * Resolves true when something was added.
+ */
+async function mergeLegacyVersions(filter, workspace, contentNumber, incoming) {
+  if (!Array.isArray(incoming) || !incoming.length) return false;
+  try {
+    const current = await Content.findOne(filter, { versions: 1 }, { lean: true });
+    if (!current) return false;
+    const known = new Set(versionsOf(current).map((v) => v.id));
+    const now = Date.now();
+    const fresh = incoming
+      .slice(0, MAX_VERSIONS)
+      .filter((v) => v && typeof v === 'object' && typeof v.id === 'string' && ID_RE.test(v.id) && !known.has(v.id)
+        && Array.isArray(v.blocks) && v.blocks.length
+        && Number.isFinite(v.timestamp) && Math.abs(now - v.timestamp) <= LEGACY_MERGE_WINDOW_MS)
+      .sort((a, b) => a.timestamp - b.timestamp);
+    let added = false;
+    for (const v of fresh) {
+      const r = await storeSnapshot(filter, workspace, contentNumber, { id: v.id, label: v.label, blocks: v.blocks, timestamp: v.timestamp });
+      if (r.statusCode === 201) added = true;
+      else if (r.statusCode === 409) break; // full of manual versions: nothing is evicted
+    }
+    return added;
+  } catch (err) {
+    console.error('mergeLegacyVersions error (non-fatal):', err.message);
+    return false;
+  }
+}
+
+// ─── RENAME ───────────────────────────────────────────────────
+
+const renameVersion = async (req, res) => {
+  try {
+    const { versionId } = req.params;
+    const label = cleanLabel(req.body?.label);
+    if (!label) return res.status(400).json({ error: 'label is required' });
+
+    // What a snapshot IS never changes with its name. A row stored before
+    // `kind` existed is classified by its label, so renaming a saved version
+    // to "Before AI edit" would have made it a disposable automatic copy (and
+    // the reverse would pin a safety copy for ever). Pin the kind first.
+    const before = await Content.findOne({ ...docFilterOf(req), 'versions.id': versionId }, { versions: 1 }, { lean: true });
+    const target = versionsOf(before).find((v) => v.id === versionId);
+    if (!before || !target) return res.status(404).json({ error: 'Content or version not found' });
+
+    const content = await Content.findOneAndUpdate(
+      { ...docFilterOf(req), 'versions.id': versionId },
+      { $set: { 'versions.$.label': label, 'versions.$.kind': kindOf(target) } },
+      { new: true, projection: { versions: 1 } },
+    );
+    if (!content) return res.status(404).json({ error: 'Content or version not found' });
+
+    const versions = versionsOf(plain(content));
+    res.json({ version: versions.find((v) => v.id === versionId), versions });
+  } catch (err) {
+    console.error('renameVersion error:', err.message);
+    res.status(500).json({ error: 'Failed to rename version' });
+  }
+};
+
+// ─── DELETE ───────────────────────────────────────────────────
+
+const deleteVersion = async (req, res) => {
+  try {
+    const content = await Content.findOneAndUpdate(
+      docFilterOf(req),
+      { $pull: { versions: { id: req.params.versionId } } },
+      { new: true, projection: { versions: 1 } },
+    );
+    if (!content) return res.status(404).json({ error: 'Content not found' });
+    res.json({ versions: versionsOf(plain(content)) });
+  } catch (err) {
+    console.error('deleteVersion error:', err.message);
+    res.status(500).json({ error: 'Failed to delete version' });
+  }
+};
+
+module.exports = {
+  listVersions, createVersion, renameVersion, deleteVersion, mergeLegacyVersions, storeSnapshot,
+  MAX_VERSIONS, VERSION_LIMIT_CODE, AUTO_LABELS, kindOf, initialSeq,
+};

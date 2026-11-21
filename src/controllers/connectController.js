@@ -113,7 +113,7 @@ const startConnectOnboarding = async (req, res) => {
       return res.json({ url: link.url });
     } catch (err) {
       console.error('[connect] onboarding link failed:', err.message);
-      return res.status(502).json({ error: `Stripe error: ${err.message}` });
+      return res.status(503).json({ error: `Stripe error: ${err.message}` });
     }
   } catch (error) {
     console.error('Start connect onboarding error:', error);
@@ -137,7 +137,7 @@ const getConnectStatus = async (req, res) => {
       account = await stripeService.stripe.accounts.retrieve(org.stripeConnectAccountId);
     } catch (err) {
       console.error('[connect] account retrieve failed:', err.message);
-      return res.status(502).json({ error: `Stripe error: ${err.message}` });
+      return res.status(503).json({ error: `Stripe error: ${err.message}` });
     }
 
     const chargesEnabled = Boolean(account.charges_enabled);

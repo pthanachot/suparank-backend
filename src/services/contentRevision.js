@@ -13,6 +13,14 @@
  *     { error: 'revision_conflict', revision, content } with the server copy.
  *   - baseRevision absent → accepted as before (backward compatible), the
  *     revision is still bumped so revision-aware clients notice the write.
+ *   - QA B32: all of the above applies to saves that carry a CONTENT field
+ *     (title, slug, description, blocks). A save without one (score, word
+ *     count, status, published URL, outline approval) is written
+ *     unconditionally and leaves `revision` and `lastWriter` untouched: the
+ *     revision is the revision of the body, and a non-body write must never
+ *     make a stale tab look current (updateContent decides, per write).
+ *   - Version snapshots are not part of this PUT at all
+ *     (controllers/contentVersionController).
  */
 
 class RevisionInputError extends Error {}

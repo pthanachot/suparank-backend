@@ -42,6 +42,16 @@ function buildSkeleton({ content, version, parentVersion = null, carryFrom = nul
     skeleton.differentiation = (carryFrom.differentiation || []).map(deepClone);
     skeleton.sections = (carryFrom.sections || []).map(deepClone);
     skeleton.wordBudget = carryFrom.wordBudget || skeleton.wordBudget;
+    // B66: the writer's stated limits survive a reopen. New instructions
+    // typed with /reopen overwrite them (see writerConstraints.js).
+    if (carryFrom.constraints) {
+      const c = deepClone(carryFrom.constraints) || {};
+      skeleton.constraints = {
+        minSections: c.minSections || 0,
+        maxSections: c.maxSections || 0,
+        targetWords: c.targetWords || 0,
+      };
+    }
     skeleton.evidenceMap = JSON.parse(JSON.stringify(carryFrom.evidenceMap || {}));
     skeleton.alternatives = (carryFrom.alternatives || []).map(deepClone);
     skeleton.risks = (carryFrom.risks || []).map(deepClone);

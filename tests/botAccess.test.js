@@ -113,11 +113,11 @@ describe('getBotAccess', () => {
     assert.equal(r.body.cached, false);
   });
 
-  it('engine 500 → 502', async () => {
+  it('engine 500 → 503 (QA B35: Cloudflare replaces 502/504 bodies)', async () => {
     global.fetch = async () => ({ ok: false, status: 500, text: async () => 'boom' });
     const r = res();
     await getBotAccess({ workspace: { _id: 'ws1' }, query: {} }, r);
-    assert.equal(r.statusCode, 502);
+    assert.equal(r.statusCode, 503);
   });
 
   it('engine 400 (bad site URL) → 400', async () => {
@@ -127,17 +127,17 @@ describe('getBotAccess', () => {
     assert.equal(r.statusCode, 400);
   });
 
-  it('engine timeout → 504', async () => {
+  it('engine timeout → 503', async () => {
     global.fetch = async () => { const e = new Error('timeout'); e.name = 'TimeoutError'; throw e; };
     const r = res();
     await getBotAccess({ workspace: { _id: 'ws1' }, query: {} }, r);
-    assert.equal(r.statusCode, 504);
+    assert.equal(r.statusCode, 503);
   });
 
-  it('engine unreachable (TypeError) → 502', async () => {
+  it('engine unreachable (TypeError) → 503', async () => {
     global.fetch = async () => { throw new TypeError('fetch failed'); };
     const r = res();
     await getBotAccess({ workspace: { _id: 'ws1' }, query: {} }, r);
-    assert.equal(r.statusCode, 502);
+    assert.equal(r.statusCode, 503);
   });
 });

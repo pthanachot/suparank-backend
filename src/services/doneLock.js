@@ -58,7 +58,13 @@ function canonical(value) {
  */
 function castBlocks(Model, blocks) {
   const doc = new Model({ blocks: Array.isArray(blocks) ? blocks : [] });
-  return doc.toObject({ depopulate: true, versionKey: false }).blocks || [];
+  const cast = doc.toObject({ depopulate: true, versionKey: false }).blocks || [];
+  // QA B72: faqItems no longer defaults to []. Rows stored before that still
+  // carry the empty array, so an empty list and an absent one compare equal.
+  for (const b of cast) {
+    if (b && Array.isArray(b.faqItems) && b.faqItems.length === 0) delete b.faqItems;
+  }
+  return cast;
 }
 
 /**

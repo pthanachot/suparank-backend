@@ -13,6 +13,7 @@ const {
   ANALYSIS_ERROR_CODES, classifyAnalysisFailure, failureFields, presentAnalysisError,
 } = require('../services/analysisErrors');
 const { claimArticleSlot } = require('../services/articleQuotaService');
+const { servedBenchmark, servedContentBrief, aiSearchStatus } = require('../services/termPhraseGate');
 
 // Workspace resolved by permissions middleware (req.workspace).
 // This helper finds the content within that workspace.
@@ -861,6 +862,14 @@ async function runAnalysis(contentId, opts = {}) {
     if (aiAnswerAnalysis) {
       console.log(`[analysis] received AI answer analysis with ${(aiAnswerAnalysis.query_groups || []).length} query groups`);
     }
+    // QA B84: the engine now says why the analysis is missing. Log it (and the
+    // warnings the backend used to drop) so an empty AI Search card is traceable.
+    if (analyzeData.ai_answer_analysis_status && analyzeData.ai_answer_analysis_status !== 'ok') {
+      console.warn(`[analysis] AI answer analysis ${analyzeData.ai_answer_analysis_status}: ${analyzeData.ai_answer_analysis_reason || ''}`);
+    }
+    if (Array.isArray(analyzeData.warnings) && analyzeData.warnings.length > 0) {
+      console.warn(`[analysis] engine warnings: ${analyzeData.warnings.join(' | ')}`);
+    }
 
 
     // Per-URL crawl failures (SSRF block, timeout, 4xx, empty body). The engine
@@ -1021,6 +1030,9 @@ async function runAnalysis(contentId, opts = {}) {
       });
       console.log(`[analysis] re-score charged ${charge.deducted} (${charge.reason}) for ${contentId}`);
     }
+    // QA B04: count the audit now that the result is delivered. After the
+    // charge, so a charge that throws does not also spend an audit.
+    await countAuditOnSuccess(opts);
 
     // Phase 2 / Task #100: push the freshly-computed brief into any
     // engine session currently open for this content. Lazy-require avoids
@@ -1141,13 +1153,12 @@ const triggerAnalysis = async (req, res) => {
       $set: { analysisStatus: 'pending' },
     });
 
-    // Track audit usage before starting analysis
-    if (req.tierQuota) {
-      await tierService.incrementQuota(req.tierQuota);
-    }
-
+    // QA B04 (review): the audit is counted when the analysis SUCCEEDS
+    // (countAuditOnSuccess in the runner's success tail), the same as
+    // /reanalyze. Counting it here spent one of the lifetime audits on an
+    // analysis that then failed.
     // Fire-and-forget: run analysis in background
-    startAnalysis(content._id);
+    startAnalysis(content._id, req.tierQuota ? { quota: req.tierQuota } : undefined);
 
     res.json({ analysisStatus: 'pending', message: 'Analysis started' });
   } catch (err) {
@@ -1195,10 +1206,12 @@ const getBenchmark = async (req, res) => {
       // the brief's stamped language (A15), fall back to the resolved locale.
       language: (content.contentBrief && content.contentBrief.language) ||
         resolveLocale(content.country, content.language).languageCode,
-      benchmark: content.benchmark || null,
+      // QA B41/B77/B21: stored analyses are repaired on read (fragment terms
+      // removed, topic-phrase ceiling, heading targets). Nothing is written.
+      benchmark: servedBenchmark(content),
       intent: content.intent || null,
       competitors: content.competitors || [],
-      contentBrief: content.contentBrief || null,
+      contentBrief: servedContentBrief(content),
       relatedSearches: content.relatedSearches || [],
       peopleAlsoAsk: content.peopleAlsoAsk || [],
       keywordVolumes: content.keywordVolumes || [],
@@ -1207,6 +1220,8 @@ const getBenchmark = async (req, res) => {
       recommendedOutline: content.recommendedOutline || null,
       aiConversations: content.aiConversations || [],
       aiAnswerAnalysis: content.aiAnswerAnalysis || null,
+      // QA B84: explicit state for the AI Search card (optional for old clients).
+      aiSearchStatus: aiSearchStatus(content),
       driftDetected: content.driftDetected || null, // Rec 10
       ...(tracking ? { tracking } : {}), // Rec 11 (additive)
     });
@@ -1214,6 +1229,43 @@ const getBenchmark = async (req, res) => {
     console.error('getBenchmark error:', err.message);
     res.status(500).json({ error: 'Failed to fetch benchmark' });
   }
+};
+
+/**
+ * QA B04: count one audit for a paid re-analysis that succeeded. Never throws:
+ * this runs in the success tail of runAnalysis, where a throw would flip a
+ * finished analysis to "failed".
+ */
+async function countAuditOnSuccess(opts) {
+  if (!opts || !opts.quota) return false;
+  try {
+    await tierService.incrementQuota(opts.quota);
+    return true;
+  } catch (e) {
+    console.error('[analysis] audit count failed (non-fatal):', e && e.message);
+    return false;
+  }
+}
+
+/**
+ * QA B40: middleware placed AHEAD of the audit-quota and credit gates on
+ * POST /reanalyze. When the stored failure is one we retry for free (our
+ * engine or provider failed, not the writer's input), the request is served by
+ * the free retry instead: no audit, no credits, and no 402/429 for a writer who
+ * is out of either. That makes the server choose the route, so no button can
+ * pick the paid one by mistake (the setup wizard did). Anything else, and any
+ * error here, continues to the paid path unchanged.
+ */
+const reanalyzeFreeFallthrough = async (req, res, next) => {
+  let free = false;
+  try {
+    const content = await Content.findByNumber(req.workspace._id, req.params.contentNumber);
+    free = !!content && content.analysisStatus === 'failed' && presentAnalysisError(content).analysisRetryFree === true;
+  } catch {
+    free = false;
+  }
+  if (!free) return next();
+  return retryAnalysis(req, res);
 };
 
 // ─── POST /:contentNumber/reanalyze — force re-analysis ────────
@@ -1243,19 +1295,19 @@ const reanalyze = async (req, res) => {
       $set: { analysisStatus: 'pending', analysisError: '', analysisErrorCode: '' },
     });
 
-    // Track audit usage before starting re-analysis (re-analysis consumes the
-    // same monthly audit pool as first analysis — mirrors triggerAnalysis).
-    if (req.tierQuota) {
-      await tierService.incrementQuota(req.tierQuota);
-    }
-
+    // QA B04/B40: the audit is counted when the re-analysis SUCCEEDS (inside
+    // runAnalysis, next to the credit charge), not here at the trigger. It
+    // used to be counted here and never given back, so a re-analysis that
+    // failed on our side cost 0 credits but one lifetime audit. The route's
+    // quota gate still refuses a writer who is already at the limit; the
+    // descriptor is request-scoped, so it is handed to the run.
     // Fire-and-forget. Phase 6: re-score (10) is charged INSIDE runAnalysis, on
     // success only (see its success hook) — NOT here at trigger — so an engine
     // outage or a zero-keyword content never bills. The rc('reScore') route gate
     // already ran the pre-flight 402, so the user had the credits when they asked.
     // refresh: an explicit re-analysis must bypass the engine's analyze-cache
     // read — the user is paying for fresh data, not a cached replay.
-    startAnalysis(content._id, { bill: { action: 'reScore', userId: req.user?.userId }, refresh: true });
+    startAnalysis(content._id, { bill: { action: 'reScore', userId: req.user?.userId }, quota: req.tierQuota || null, refresh: true });
 
     res.json({ analysisStatus: 'pending', message: 'Re-analysis started' });
   } catch (err) {
@@ -1351,7 +1403,7 @@ const scoreTerms = async (req, res) => {
     if (!engineRes.ok) {
       const text = await engineRes.text();
       console.error('scoreTerms engine error:', engineRes.status, text.slice(0, 200));
-      return res.status(502).json({ error: 'Engine scoring unavailable' });
+      return res.status(503).json({ error: 'Engine scoring unavailable' });
     }
     res.json(await engineRes.json());
   } catch (err) {
@@ -1359,11 +1411,11 @@ const scoreTerms = async (req, res) => {
     // and logs can tell a stuck/down engine apart from a 500.
     if (err.name === 'TimeoutError' || err.name === 'AbortError') {
       console.error('scoreTerms: engine timed out');
-      return res.status(504).json({ error: 'Engine scoring timed out' });
+      return res.status(503).json({ error: 'Engine scoring timed out' });
     }
     if (err instanceof TypeError) {
       console.error('scoreTerms: engine unreachable:', err.message);
-      return res.status(502).json({ error: 'Engine scoring unavailable' });
+      return res.status(503).json({ error: 'Engine scoring unavailable' });
     }
     console.error('scoreTerms error:', err.message);
     res.status(500).json({ error: 'Failed to score terms' });
@@ -1396,7 +1448,7 @@ const importUrl = async (req, res) => {
       let message = 'Failed to fetch page';
       try { message = JSON.parse(body).error || message; } catch { /* non-JSON upstream body */ }
       console.error('importUrl engine error:', engineRes.status, body.slice(0, 200));
-      return res.status(engineRes.status === 400 ? 400 : 502).json({ error: message });
+      return res.status(engineRes.status === 400 ? 400 : 503).json({ error: message });
     }
     // Parse BEFORE charging so a non-JSON 2xx body throws (→ 500) without billing
     // (review MINOR). Phase 6: charge import (5, Scrappey infra) on success only.
@@ -1419,11 +1471,11 @@ const importUrl = async (req, res) => {
   } catch (err) {
     if (err.name === 'TimeoutError' || err.name === 'AbortError') {
       console.error('importUrl: engine timed out');
-      return res.status(504).json({ error: 'Page fetch timed out' });
+      return res.status(503).json({ error: 'Page fetch timed out' });
     }
     if (err instanceof TypeError) {
       console.error('importUrl: engine unreachable:', err.message);
-      return res.status(502).json({ error: 'Fetch service unavailable' });
+      return res.status(503).json({ error: 'Fetch service unavailable' });
     }
     console.error('importUrl error:', err.message);
     res.status(500).json({ error: 'Failed to import page' });
@@ -1473,7 +1525,7 @@ const internalLinks = async (req, res) => {
       let message = 'Failed to suggest internal links';
       try { message = JSON.parse(body).error || message; } catch { /* non-JSON */ }
       console.error('internalLinks engine error:', engineRes.status, body.slice(0, 200));
-      return res.status(engineRes.status === 400 ? 400 : 502).json({ error: message });
+      return res.status(engineRes.status === 400 ? 400 : 503).json({ error: message });
     }
     // Parse BEFORE charging so a non-JSON 2xx body throws (→ 500) without billing
     // (review MINOR). Phase 6: charge the internal-link run (10, infra) only when
@@ -1483,10 +1535,10 @@ const internalLinks = async (req, res) => {
     res.json(parsed);
   } catch (err) {
     if (err.name === 'TimeoutError' || err.name === 'AbortError') {
-      return res.status(504).json({ error: 'Internal-link suggestion timed out' });
+      return res.status(503).json({ error: 'Internal-link suggestion timed out' });
     }
     if (err instanceof TypeError) {
-      return res.status(502).json({ error: 'Engine unavailable' });
+      return res.status(503).json({ error: 'Engine unavailable' });
     }
     console.error('internalLinks error:', err.message);
     res.status(500).json({ error: 'Failed to suggest internal links' });
@@ -1661,7 +1713,7 @@ const getBotAccess = async (req, res) => {
     if (!engineRes.ok) {
       const text = await engineRes.text();
       console.error('getBotAccess engine error:', engineRes.status, text.slice(0, 200));
-      return res.status(engineRes.status === 400 ? 400 : 502).json({ error: 'Bot access check unavailable' });
+      return res.status(engineRes.status === 400 ? 400 : 503).json({ error: 'Bot access check unavailable' });
     }
     const report = await engineRes.json();
 
@@ -1676,11 +1728,11 @@ const getBotAccess = async (req, res) => {
     // unreachable engine → 502, anything else → 500.
     if (err.name === 'TimeoutError' || err.name === 'AbortError') {
       console.error('getBotAccess: engine timed out');
-      return res.status(504).json({ error: 'Bot access check timed out' });
+      return res.status(503).json({ error: 'Bot access check timed out' });
     }
     if (err instanceof TypeError) {
       console.error('getBotAccess: engine unreachable:', err.message);
-      return res.status(502).json({ error: 'Bot access check unavailable' });
+      return res.status(503).json({ error: 'Bot access check unavailable' });
     }
     console.error('getBotAccess error:', err.message);
     res.status(500).json({ error: 'Failed to check bot access' });
@@ -1706,7 +1758,7 @@ const getOutcomes = async (req, res) => {
 
 module.exports = {
   triggerAnalysis, getBenchmark, reanalyze, retryAnalysis, runAnalysis, startAnalysis,
-  recoverInterruptedAnalyses, scoreTerms, importUrl,
+  recoverInterruptedAnalyses, scoreTerms, importUrl, reanalyzeFreeFallthrough, countAuditOnSuccess,
   internalLinks, readabilityCheck, regenerateOutline, curateCitationAppearance,
   getBotAccess, getOutcomes,
   // Exported for tests/notificationEvents.test.js — pins the recipient fallback

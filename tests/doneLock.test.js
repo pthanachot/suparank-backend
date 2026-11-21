@@ -300,9 +300,15 @@ describe('updateContent done lock (real MongoDB)', () => {
     assert.equal(res.statusCode, 200, JSON.stringify(res.body));
     const after = await read(n);
     assert.equal(after.score, 77);
-    assert.equal(after.versions.length, 1);
+    // QA B71: a versions array in the PUT never REPLACES the stored list (own
+    // endpoints now). Review: a just-made snapshot the server does not hold is
+    // what an old tab's "Save version" looks like, so it is appended (allowed
+    // on a done article, like any snapshot) instead of being dropped.
+    assert.deepEqual(after.versions.map((v) => v.id), ['v1']);
     assert.equal(after.status, 'done');
-    assert.equal(after.revision, stored.revision + 1);
+    // QA B32: the unchanged body was dropped, so this is not a body write and
+    // the revision does not move.
+    assert.equal(after.revision, stored.revision);
   });
 
   test('non-content fields save without any status read', async () => {

@@ -127,6 +127,14 @@ const planSchema = new mongoose.Schema(
     // Structural
     sections: { type: [plannedSectionSchema], default: [] },
     wordBudget: { type: Number, default: 0 },
+    // B66: limits the WRITER stated ("6 to 8 sections", "1,800 words"). When
+    // set they beat the benchmark floors in planValidator and in the engine's
+    // mirrored check. 0 = not stated.
+    constraints: {
+      minSections: { type: Number, default: 0, min: 0 },
+      maxSections: { type: Number, default: 0, min: 0 },
+      targetWords: { type: Number, default: 0, min: 0 },
+    },
 
     // Evidence — section.id → refs
     // Map allows arbitrary keys; sub-schema not enforced on Map values, so we

@@ -1,0 +1,137 @@
+/**
+ * The assistant row stored for a command run that wrote nothing.
+ *
+ * Replay, Nov 2026: /super-headings had its one edit refused by the command's
+ * rules and the model then said "Edited one phrase.". The live chat replaced
+ * that sentence; the thread stored it, so a reload showed the false claim and
+ * later runs replayed it as memory. storedCommandReply is the backend twin of
+ * the frontend's commandNoWriteReply (EditorChatBar.tsx): the cases below are
+ * the same ones as completionChip.editsRefused.test.ts on that side.
+ */
+const test = require('node:test');
+const assert = require('node:assert');
+
+process.env.INTERNAL_API_KEY = process.env.INTERNAL_API_KEY || 'test-key';
+const {
+  storedCommandReply, claimsEdits, RULES_REFUSED_LINE, NO_CHANGES_LINE,
+} = require('../src/services/commandRunReply');
+const { makeUsageTap } = require('../src/controllers/aiController');
+
+const cmd = (over = {}) => ({ commandRun: true, docWrites: 0, documentChanged: false, stopReason: 'done', refusedEdits: 0, ...over });
+
+test('the two sentences are the ones the live chat shows', () => {
+  assert.strictEqual(RULES_REFUSED_LINE, "The AI could not make this change within the command's rules. Nothing was changed.");
+  assert.strictEqual(NO_CHANGES_LINE, 'No changes were made.');
+  // Copy rule: no em dash in writer-facing text.
+  assert.ok(!/—/.test(RULES_REFUSED_LINE + NO_CHANGES_LINE));
+});
+
+test('refused edits: the rules line replaces the model text', () => {
+  assert.strictEqual(storedCommandReply(cmd({ refusedEdits: 1 }), 'Edited one phrase.'), RULES_REFUSED_LINE);
+  assert.strictEqual(storedCommandReply(cmd({ stopReason: 'edits_refused' }), 'Edited one phrase.'), RULES_REFUSED_LINE);
+});
+
+test('a refusal wins over text that claims nothing, and over no text', () => {
+  assert.strictEqual(storedCommandReply(cmd({ refusedEdits: 2 }), 'Which heading did you mean?'), RULES_REFUSED_LINE);
+  assert.strictEqual(storedCommandReply(cmd({ stopReason: 'edits_refused' }), ''), RULES_REFUSED_LINE);
+});
+
+test('no refusal: a claimed edit becomes the neutral line', () => {
+  for (const text of ['Edited one phrase.', "I've updated the headings.", 'Changes have been applied.', 'Done.']) {
+    assert.strictEqual(storedCommandReply(cmd(), text), NO_CHANGES_LINE, text);
+  }
+});
+
+test('no refusal: text that claims nothing is kept as written', () => {
+  for (const text of [
+    'Which section should I shorten?',
+    'The headings already follow the rules, so nothing was changed.',
+    'I could not find a table in this article.',
+  ]) {
+    assert.strictEqual(storedCommandReply(cmd(), text), text, text);
+  }
+});
+
+test('no text and no refusal: empty, so the caller\'s run summary applies', () => {
+  assert.strictEqual(storedCommandReply(cmd(), ''), '');
+  assert.strictEqual(storedCommandReply(cmd(), '   '), '');
+  assert.strictEqual(storedCommandReply(cmd(), undefined), '');
+});
+
+test('a run that wrote the document keeps the model text', () => {
+  assert.strictEqual(storedCommandReply(cmd({ docWrites: 2, documentChanged: true }), 'Edited one phrase.'), 'Edited one phrase.');
+  // Some edits refused, others landed: the text describes real work.
+  assert.strictEqual(storedCommandReply(cmd({ docWrites: 1, documentChanged: true, refusedEdits: 3 }), 'Edited one phrase.'), 'Edited one phrase.');
+});
+
+test('a typed request (not a command) with no refused edit is never re-worded', () => {
+  assert.strictEqual(storedCommandReply(cmd({ commandRun: false }), 'Edited one phrase.'), 'Edited one phrase.');
+  // With refused edits it now gets the freeform line (see the tests below),
+  // never the command wording.
+  assert.notStrictEqual(storedCommandReply(cmd({ commandRun: false, stopReason: 'edits_refused', refusedEdits: 1 }), 'Edited one phrase.'), RULES_REFUSED_LINE);
+});
+
+test('the engine saying the document changed blocks the rules line', () => {
+  // Mirrors the frontend guard (documentChanged !== true).
+  assert.strictEqual(storedCommandReply(cmd({ documentChanged: true, refusedEdits: 1 }), 'A question?'), 'A question?');
+});
+
+test('claimsEdits matches the frontend rule', () => {
+  assert.strictEqual(claimsEdits('Edited one phrase.'), true);
+  assert.strictEqual(claimsEdits('I have just rewritten the intro.'), true);
+  assert.strictEqual(claimsEdits('The intro has been shortened.'), true);
+  assert.strictEqual(claimsEdits('Nothing was changed.'), false);
+  assert.strictEqual(claimsEdits("I couldn't edit the heading."), false);
+  assert.strictEqual(claimsEdits('Which heading?'), false);
+  assert.strictEqual(claimsEdits(''), false);
+  assert.strictEqual(claimsEdits(null), false);
+});
+
+test('the stream tap reports refusedEdits from the completion event', () => {
+  const tap = makeUsageTap();
+  const ev = { type: 'complete', completion: { stopReason: 'done', documentChanged: false, refusedEdits: 1, finalText: 'Edited one phrase.' } };
+  tap.addChunk(Buffer.from(`data: ${JSON.stringify(ev)}\n\n`));
+  const snap = tap.snapshot();
+  assert.strictEqual(snap.refusedEdits, 1);
+  assert.strictEqual(snap.docWrites, 0);
+  // What the agent handler stores for this run.
+  assert.strictEqual(
+    storedCommandReply({ commandRun: true, docWrites: snap.docWrites, documentChanged: snap.documentChanged, stopReason: snap.stopReason, refusedEdits: snap.refusedEdits }, tap.finalAssistantText()),
+    RULES_REFUSED_LINE,
+  );
+});
+
+test('a completion without refusedEdits leaves the count at 0', () => {
+  const tap = makeUsageTap();
+  tap.addChunk(Buffer.from(`data: ${JSON.stringify({ type: 'complete', completion: { stopReason: 'done' } })}\n\n`));
+  assert.strictEqual(tap.snapshot().refusedEdits, 0);
+});
+
+// ─── Chat (freeform) runs whose edits were all refused ──────────────────────
+const { FREEFORM_REFUSED_LINE, FREEFORM_SIZE_REFUSED_LINE } = require('../src/services/commandRunReply');
+const chat = (over = {}) => ({ commandRun: false, docWrites: 0, documentChanged: false, stopReason: 'done', refusedEdits: 1, ...over });
+
+test('freeform: all edits refused and nothing written stores the neutral line, never the claim', () => {
+  assert.strictEqual(FREEFORM_REFUSED_LINE, 'The AI did not make that change. Nothing was changed.');
+  assert.strictEqual(storedCommandReply(chat(), 'Done. I condensed the article as requested.'), FREEFORM_REFUSED_LINE);
+  assert.strictEqual(storedCommandReply(chat(), ''), FREEFORM_REFUSED_LINE);
+  assert.strictEqual(storedCommandReply(chat({ refusedReason: 'size' }), 'Done.'), FREEFORM_SIZE_REFUSED_LINE);
+  assert.ok(!/—/.test(FREEFORM_REFUSED_LINE + FREEFORM_SIZE_REFUSED_LINE));
+});
+
+test('freeform: no refusal, a write, or a changed document keeps the model text', () => {
+  assert.strictEqual(storedCommandReply(chat({ refusedEdits: 0 }), 'Done. I condensed it.'), 'Done. I condensed it.');
+  assert.strictEqual(storedCommandReply(chat({ docWrites: 1 }), 'Done.'), 'Done.');
+  assert.strictEqual(storedCommandReply(chat({ documentChanged: true }), 'Done.'), 'Done.');
+});
+
+test('command runs keep the command wording', () => {
+  assert.strictEqual(storedCommandReply(cmd({ refusedEdits: 1 }), 'Edited one phrase.'), RULES_REFUSED_LINE);
+});
+
+test('the stream tap reports refusedReason from the completion event', () => {
+  const tap = makeUsageTap();
+  tap.addChunk(Buffer.from(`data: ${JSON.stringify({ type: 'complete', completion: { stopReason: 'done', documentChanged: false, refusedEdits: 2, refusedReason: 'size' } })}\n`));
+  assert.strictEqual(tap.snapshot().refusedEdits, 2);
+  assert.strictEqual(tap.snapshot().refusedReason, 'size');
+});

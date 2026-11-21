@@ -12,12 +12,15 @@ const costLedger = require('../services/costLedgerService');
 const { isSupportedLanguage, isSelectableLanguage } = require('../config/locales');
 const { claimArticleSlot, quotaCtxFromReq } = require('../services/articleQuotaService');
 const { sanitizeBlocks, sanitizeVersions } = require('../utils/sanitizeBlockHtml');
+const { normalizePublishedUrl, isUnchangedPublishedUrl } = require('../services/urlNormalize');
 const {
   parseBaseRevision, parseWriter, revisionFilter, revisionUpdate, conflictBody, RevisionInputError,
 } = require('../services/contentRevision');
 const { presentAnalysisError } = require('../services/analysisErrors');
 const { doneLockBody, isReopen, touchesContent, changesContent, dropContent } = require('../services/doneLock');
+const aiRunLock = require('../services/aiRunLock');
 const { taskMarker } = require('../services/blocksToMarkdown');
+const clientPresenter = require('../services/clientPresenter');
 
 /** A src the save path would rehost (data URI or temporary engine URL). */
 const pendingRehost = (src) => typeof src === 'string'
@@ -289,7 +292,11 @@ const updateContent = async (req, res) => {
     const allowedFields = [
       'title', 'slug', 'description', 'blocks', 'targetKeywords',
       'country', 'device', 'score', 'wordCount', 'status', 'folder', 'platform',
-      'versions', 'publishedAt', 'scheduledAt', 'publishedUrl',
+      // QA B71: `versions` is NOT here. Version snapshots are a server-owned
+      // sub-resource (contentVersionController); a `versions` array in this
+      // body (old clients still send one) is ignored, never used to replace
+      // the stored list.
+      'publishedAt', 'scheduledAt', 'publishedUrl',
       'contentType', 'contentContext', 'targetWordCount',
       'styleReferenceContentNumber',
     ];
@@ -298,6 +305,34 @@ const updateContent = async (req, res) => {
     for (const field of allowedFields) {
       if (req.body[field] !== undefined) {
         updates[field] = req.body[field];
+      }
+    }
+
+    // QA B85: a Published URL is empty or an absolute http(s) address. It is
+    // sent only by its own field handler, never in the autosave body, so this
+    // 400 cannot block a content save.
+    if (updates.publishedUrl !== undefined) {
+      const r = normalizePublishedUrl(updates.publishedUrl);
+      if (!r.ok) {
+        // An article saved before this rule can already hold a value that
+        // fails it. A request that sends that same value back (an old tab, a
+        // client that echoes the whole document) is not changing the field,
+        // so it is left as stored and the rest of the save goes through.
+        const stored = await Content.findOne(
+          { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) },
+          { publishedUrl: 1 },
+          { lean: true },
+        );
+        if (!isUnchangedPublishedUrl(updates.publishedUrl, stored)) {
+          return res.status(400).json({
+            error: 'Enter a full web address, for example https://example.com/page',
+            code: 'INVALID_PUBLISHED_URL',
+            field: 'publishedUrl',
+          });
+        }
+        delete updates.publishedUrl;
+      } else {
+        updates.publishedUrl = r.value;
       }
     }
 
@@ -340,17 +375,9 @@ const updateContent = async (req, res) => {
       }
     }
 
-    // Phase 11: enforce the tier's version-retention window on save (org-scoped
-    // only). The client sends the whole versions array each save, so re-trimming
-    // here makes the advertised 7/30/90/365-day window real without a cron.
-    if (
-      workspace.organizationId &&
-      Array.isArray(updates.versions) &&
-      updates.versions.length > 1
-    ) {
-      const { config } = await tierService.getOrgTierConfig(workspace.organizationId);
-      updates.versions = pruneVersions(updates.versions, config?.contentVersionHistoryDays);
-    }
+    // Phase 11 version retention, the snapshot sanitiser and the snapshot image
+    // rehost used to run here because the versions array rode in this PUT.
+    // They now run when a snapshot is created (contentVersionController).
 
     // QA N1: sanitize block HTML before anything else touches it. Server-side
     // defence in depth for the editor's innerHTML render; a clean document is
@@ -360,13 +387,21 @@ const updateContent = async (req, res) => {
       if (r.changed) console.warn(`[sanitize] stripped unsafe markup from content ${req.params.contentNumber} blocks`);
       updates.blocks = r.blocks;
     }
-    if (Array.isArray(updates.versions)) {
-      const r = sanitizeVersions(updates.versions);
-      if (r.changed) console.warn(`[sanitize] stripped unsafe markup from content ${req.params.contentNumber} versions`);
-      updates.versions = r.versions;
-    }
 
     const docFilter = { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) };
+
+    // QA round 4 review: an editor session (it stamps `writer`) that names a
+    // content field must say which revision it builds on. Without one the
+    // write below has no revision filter and would overwrite another tab's
+    // body with no conflict. Refused before anything is read or uploaded;
+    // the editor keeps the text and retries. Callers that send no `writer`
+    // (API, pre-B03 clients) keep the documented behaviour: accepted, bumped.
+    if (writer && baseRevision === null && touchesContent(updates)) {
+      return res.status(428).json({
+        error: 'This save did not say which revision it was based on. Reload the page and try again.',
+        code: 'BASE_REVISION_REQUIRED',
+      });
+    }
 
     // Done lock (services/doneLock). Checked after sanitising (the stored copy
     // is the sanitised form) and before any image is rehosted, so a refused
@@ -394,6 +429,23 @@ const updateContent = async (req, res) => {
     // Rehosting (below) rewrites img src in place; the race check after the
     // write must compare the body as the client sent it.
     const sentBlocks = doneGuarded && Array.isArray(updates.blocks) ? updates.blocks.map((b) => ({ ...b })) : undefined;
+
+    // QA B86: AI run lock (services/aiRunLock). While an AI run started from
+    // another tab holds this document, a save that would change the body is
+    // refused; the run's own writer and body-neutral saves pass.
+    // Review: a blocked writer whose body is UNCHANGED has its content fields
+    // dropped (the rest is saved): writing an identical body would still bump
+    // the revision and make the owner's post-run save a revision conflict.
+    // The same lock is also part of the write filter below, so a run that
+    // starts between this read and the write cannot be overwritten either.
+    const aiLockChanges = (current) => changesContent(Content, asClientSees(current), updates, { pendingRehost });
+    let aiOwnerRunSaved = null; // runId when the owner's changed body lands after its run ended
+    if (touchesContent(updates)) {
+      const lk = await aiRunLock.checkSave(Content, docFilter, writer, aiLockChanges);
+      if (lk.status === 'refused') return res.status(409).json(lk.body);
+      if (lk.status === 'neutral') dropContent(updates);
+      if (lk.status === 'owner' && lk.changed) aiOwnerRunSaved = lk.runId;
+    }
 
     // Copy any base64 / engine-hosted images to B2 before saving.
     if (imageStorage.isEnabled()) {
@@ -465,25 +517,25 @@ const updateContent = async (req, res) => {
       if (Array.isArray(updates.blocks)) {
         for (const block of updates.blocks) await rehostOne(block);
       }
-      // Version snapshots hold their own copies of the blocks. They were never
-      // walked, so a snapshot taken while an image was still on the engine's
-      // temporary URL kept that URL forever — restoring that version showed a
-      // dead image once the engine expired it. Bounded by the schema (≤10
-      // snapshots) and by the cache above, which collapses the common case
-      // where every snapshot references images the live blocks already hold.
-      if (Array.isArray(updates.versions)) {
-        for (const version of updates.versions) {
-          if (!Array.isArray(version?.blocks)) continue;
-          for (const block of version.blocks) await rehostOne(block);
-        }
-      }
     }
 
-    const writeOnce = (guardDone) => Content.findOneAndUpdate(
-      { ...docFilter, ...revisionFilter(baseRevision, writer), ...(guardDone ? { status: { $ne: 'done' } } : {}) },
-      revisionUpdate(updates, writer),
-      { new: true, runValidators: true }
-    );
+    // QA B32 / B03: `revision` is the revision of the document BODY. Only a
+    // save that carries a content field (title, slug, description, blocks) is
+    // checked against baseRevision, bumps the revision and stamps lastWriter.
+    // A save without one (score, word count, status, published URL, outline
+    // approval, or a done article's autosave after dropContent) is written
+    // unconditionally and changes neither, so it can never make a stale tab
+    // look current and opening an article never moves the revision.
+    // Evaluated per attempt: dropContent below can turn a body save into one
+    // without content.
+    const writeOnce = (guardDone) => {
+      const body = touchesContent(updates);
+      return Content.findOneAndUpdate(
+        { ...docFilter, ...(body ? revisionFilter(baseRevision, writer) : {}), ...(guardDone ? { status: { $ne: 'done' } } : {}), ...(body ? aiRunLock.writeFilter(writer) : {}) },
+        body ? revisionUpdate(updates, writer) : { $set: updates },
+        { new: true, runValidators: true }
+      );
+    };
     let content = await writeOnce(doneGuarded);
 
     if (!content && doneGuarded) {
@@ -499,6 +551,21 @@ const updateContent = async (req, res) => {
       }
     }
 
+    if (!content && touchesContent(updates)) {
+      // Review: the AI run lock in the write filter may be what stopped it (a
+      // run started after the check above). Same answers as the first check.
+      const lk = await aiRunLock.checkSave(Content, docFilter, writer, aiLockChanges);
+      if (lk.status === 'refused') return res.status(409).json(lk.body);
+      if (lk.status === 'neutral') {
+        dropContent(updates);
+        content = await writeOnce(false);
+      } else if (baseRevision === null) {
+        // No revision to conflict on, so only a lock that has since lapsed can
+        // have stopped the write: once more (still filtered on the lock).
+        content = await writeOnce(doneGuarded);
+      }
+    }
+
     if (!content) {
       // No match: either the document is gone, or (with a baseRevision) a
       // newer save landed first. Tell those apart with one read.
@@ -509,6 +576,12 @@ const updateContent = async (req, res) => {
       }
       return res.status(409).json(conflictBody(toClientContent(current), current.lastWriter));
     }
+
+    // QA B86: the AI tab's own save after its run is what the run lock waits for.
+    aiRunLock.releaseAfterOwnerSave(Content, content, writer, touchesContent(updates));
+    // Review: the server saw the run's edits arrive. A later 'discarded' or
+    // 'save_failed' report for that run cannot reduce its charge.
+    if (aiOwnerRunSaved && touchesContent(updates)) require('../services/aiRunLedger').noteOwnerSave(aiOwnerRunSaved);
 
     // startAnalysis directive (wizard Content Type step): kick off the deferred
     // first analysis now that the declared page type is saved. Deliberately
@@ -568,7 +641,20 @@ const updateContent = async (req, res) => {
       dedupeMinutes: significant ? 0 : 30,
     });
     // Same shape as getContent (favorites stripped, revision included).
-    res.json({ content: toClientContent(content), ...(analysisBlocked ? { analysisBlocked } : {}) });
+    const clientContent = toClientContent(content);
+    // Old frontends still send their whole versions list here. It never
+    // replaces the stored list (B71); a snapshot in it that was just made and
+    // that the server does not hold is appended, so "Save version" from a tab
+    // loaded before the deploy is not silently dropped. Lazy require: the
+    // version controller is only needed for those clients.
+    if (Array.isArray(req.body.versions) && req.body.versions.length) {
+      const { mergeLegacyVersions } = require('./contentVersionController');
+      if (await mergeLegacyVersions(docFilter, workspace, req.params.contentNumber, req.body.versions)) {
+        const fresh = await Content.findOne(docFilter, { versions: 1 }, { lean: true });
+        if (fresh && Array.isArray(fresh.versions)) clientContent.versions = fresh.versions;
+      }
+    }
+    res.json({ content: clientContent, ...(analysisBlocked ? { analysisBlocked } : {}) });
   } catch (err) {
     console.error('updateContent error:', err.message);
     res.status(500).json({ error: 'Failed to update content' });
@@ -898,14 +984,66 @@ function extractCriteria(buffer) {
   return criteria;
 }
 
-async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, errorPrefix, tierQuota }) {
+// QA B35: the audit model has a single provider endpoint. OpenRouter tries
+// `models` in order, so a provider outage degrades to the next model instead
+// of failing Content Audit and Writing Quality together. The model that
+// actually answered is read from the response for the ledger and the stored
+// audit. Override with AUDIT_MODELS (comma separated, first is primary).
+// The list lives in services/auditModels so the AI Tracker analyzer (same key,
+// same model) degrades the same way.
+const { auditModels } = require('../services/auditModels');
+// Time allowed for OpenRouter to answer with headers. A hung upstream used to
+// be bounded only by the edge.
+const AUDIT_FIRST_BYTE_TIMEOUT_MS = 45000;
+// Time allowed between two chunks once the stream has started. A stream that
+// stalled after its first byte used to hang until the edge cut it.
+const AUDIT_IDLE_TIMEOUT_MS = 30000;
+
+/** Stable client code for an upstream audit failure (status 0 = no answer). */
+function auditFailureCode(status, err) {
+  if (err) return err.name === 'TimeoutError' || err.name === 'AbortError' ? 'llm_timeout' : 'llm_unreachable';
+  if (status === 401 || status === 403) return 'llm_auth';
+  if (status === 402 || status === 404) return 'llm_model_unavailable';
+  if (status === 429) return 'llm_rate_limited';
+  if (status === 408) return 'llm_timeout';
+  return 'llm_unreachable';
+}
+
+/**
+ * Answer an audit failure that happened before the stream started. 503, not
+ * 502/504: Cloudflare replaces a 502/504 body with its own page, so the JSON
+ * never reached the panel. Provider text stays in the log.
+ */
+function answerAuditFailure(res, code) {
+  const copy = clientPresenter.ERROR_COPY[code];
+  return res.status(503).json({ code, message: copy.message, error: copy.message, retryable: copy.retryable });
+}
+
+async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, errorPrefix, tierQuota, idleTimeoutMs = AUDIT_IDLE_TIMEOUT_MS }) {
   const apiKey = process.env.OPENROUTER_API_KEY;
-  if (!apiKey) return res.status(500).json({ error: 'OpenRouter API key not configured' });
+  if (!apiKey) {
+    console.error(`[${dbField}] ${errorPrefix}: OPENROUTER_API_KEY is not configured on the backend`);
+    return answerAuditFailure(res, 'llm_auth');
+  }
+  const models = auditModels();
 
   // Set up SSE
   const abortCtrl = new AbortController();
   let clientDisconnected = false;
-  req.on('close', () => { clientDisconnected = true; abortCtrl.abort(); });
+  // B35 review: `req.on('close')` never fires here. The request stream is
+  // already consumed (body parser + awaited lookups) by the time this runs,
+  // so the abort was dead code and an audit whose client had left still ran
+  // to completion and was billed. The RESPONSE closing before we ended it is
+  // the real disconnect signal.
+  const onClientGone = () => {
+    if (res.writableEnded) return;
+    clientDisconnected = true;
+    abortCtrl.abort();
+  };
+  if (typeof res.on === 'function') res.on('close', onClientGone);
+  else if (typeof req.on === 'function') req.on('close', onClientGone);
+  let firstByteTimedOut = false;
+  const firstByteTimer = setTimeout(() => { firstByteTimedOut = true; abortCtrl.abort(); }, AUDIT_FIRST_BYTE_TIMEOUT_MS);
 
   // Start streaming request to OpenRouter
   let orRes;
@@ -917,7 +1055,8 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
         'Authorization': `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        model: 'moonshotai/kimi-k2-0905',
+        model: models[0],
+        ...(models.length > 1 && { models }),
         temperature: 0,
         stream: true,
         // include_usage → OpenRouter emits a final chunk carrying token counts
@@ -928,14 +1067,24 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
       signal: abortCtrl.signal,
     });
   } catch (e) {
-    if (e.name === 'AbortError') return;
-    return res.status(502).json({ error: errorPrefix + ': ' + e.message });
+    clearTimeout(firstByteTimer);
+    if (clientDisconnected) return;
+    const code = firstByteTimedOut ? 'llm_timeout' : auditFailureCode(0, e);
+    console.error(`[${dbField}] ${errorPrefix}: upstream request failed code=${code} cause=${e.name}: ${e.message}`);
+    return answerAuditFailure(res, code);
   }
+  clearTimeout(firstByteTimer);
 
   if (!orRes.ok || !orRes.body) {
     const err = await orRes.json().catch(() => ({}));
-    const msg = err.error?.message || `OpenRouter returned ${orRes.status}`;
-    return res.status(502).json({ error: errorPrefix + ': ' + msg });
+    const summary = String(err.error?.message || err.message || '(no body)').replace(/\s+/g, ' ').slice(0, 300);
+    const code = auditFailureCode(orRes.status);
+    console.error(`[${dbField}] ${errorPrefix}: upstream status=${orRes.status} code=${code} models=${models.join(',')} body=${summary}`);
+    // A rejected key is the health probe's business too: re-check it now.
+    if (orRes.status === 401 || orRes.status === 403) {
+      try { require('../services/credentialProbe').openRouterProbe.markSuspect(); } catch { /* health is best effort */ }
+    }
+    return answerAuditFailure(res, code);
   }
 
   // Start SSE response
@@ -952,11 +1101,61 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
   let fullContent = '';
   let emittedCount = 0;
   let usage = null; // OpenRouter final-chunk token counts (include_usage)
+  let answeredModel = models[0]; // the model that actually answered (fallbacks)
+
+  // AI cost ledger (Phase 1): record this audit's real COGS. Detached, never
+  // delays the SSE response. Also called when the stream dies part way: the
+  // tokens were spent either way (B35 review).
+  const recordAuditCost = () => void (async () => {
+    try {
+      const orgId = req.creditContext?.orgId || tierQuota?.orgId || null;
+      let tier = '';
+      if (orgId) tier = (await tierService.getOrgTierConfig(orgId))?.tier || '';
+      costLedger.record({
+        action: 'audit',
+        model: answeredModel,
+        tokensIn: usage?.prompt_tokens || 0,
+        tokensOut: usage?.completion_tokens || 0,
+        organizationId: orgId,
+        workspaceId: req.workspace?._id || null,
+        userId: req.user?.userId || null,
+        tier,
+        metadata: { contentId: contentId?.toString(), dbField },
+      });
+    } catch (e) {
+      console.warn('[costLedger] audit skipped:', e.message);
+    }
+  })();
+
+  // Idle timeout: re-armed on every chunk. When it fires the upstream is
+  // aborted, which rejects the pending read below.
+  let idleTimedOut = false;
+  let idleTimer = null;
+  const armIdle = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      idleTimedOut = true;
+      abortCtrl.abort();
+      Promise.resolve().then(() => reader.cancel()).catch(() => {});
+    }, idleTimeoutMs);
+  };
+
+  // A reader that ignores the abort must not keep the request open.
+  const aborted = new Promise((_, reject) => {
+    abortCtrl.signal.addEventListener('abort', () => {
+      const e = new Error('audit stream aborted');
+      e.name = 'AbortError';
+      reject(e);
+    }, { once: true });
+  });
+  aborted.catch(() => {});
 
   try {
+    armIdle();
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await Promise.race([reader.read(), aborted]);
       if (done) break;
+      armIdle();
 
       sseBuffer += decoder.decode(value, { stream: true });
       const lines = sseBuffer.split('\n');
@@ -971,6 +1170,7 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
           const event = JSON.parse(data);
           // Final usage chunk (choices empty). Capture for the cost ledger.
           if (event.usage) usage = event.usage;
+          if (typeof event.model === 'string' && event.model) answeredModel = event.model;
           const delta = event.choices?.[0]?.delta?.content || '';
           if (delta) {
             fullContent += delta;
@@ -989,40 +1189,38 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
       }
     }
   } catch (e) {
+    clearTimeout(idleTimer);
+    if (idleTimedOut && !clientDisconnected) {
+      // Stalled mid-response: the tokens streamed so far were spent, so the
+      // cost is recorded; the writer is not charged (the credit deduction only
+      // happens after a completed audit) and gets the coded error.
+      console.error(`[${dbField}] ${errorPrefix}: stream idle for ${idleTimeoutMs}ms mid-response model=${answeredModel}, stopped`);
+      recordAuditCost();
+      const copy = clientPresenter.ERROR_COPY.llm_stream_failed;
+      res.write(`data: ${JSON.stringify({ type: 'error', code: 'llm_stream_failed', error: copy.message, retryable: copy.retryable })}\n\n`);
+      res.end();
+      return;
+    }
     if (clientDisconnected || abortCtrl.signal.aborted) {
       console.log(`[${dbField}-sse] stream aborted by client disconnect`);
       return;
     }
+    // B35 review: this branch used to send the raw cause to the client, log
+    // nothing and skip the cost ledger.
+    console.error(`[${dbField}] ${errorPrefix}: stream failed mid-response model=${answeredModel} cause=${e.name}: ${e.message}`);
+    recordAuditCost();
     if (!clientDisconnected) {
-      res.write(`data: ${JSON.stringify({ type: 'error', error: e.message })}\n\n`);
+      const copy = clientPresenter.ERROR_COPY.llm_stream_failed;
+      res.write(`data: ${JSON.stringify({ type: 'error', code: 'llm_stream_failed', error: copy.message, retryable: copy.retryable })}\n\n`);
       res.end();
     }
     return;
   }
 
-  // AI cost ledger (Phase 1): record this audit's real COGS. Placed BEFORE the
-  // parse so a billed-but-unparseable response still lands in the ledger (the
-  // tokens were spent either way). Detached — never delays the SSE response.
-  void (async () => {
-    try {
-      const orgId = req.creditContext?.orgId || tierQuota?.orgId || null;
-      let tier = '';
-      if (orgId) tier = (await tierService.getOrgTierConfig(orgId))?.tier || '';
-      costLedger.record({
-        action: 'audit',
-        model: 'moonshotai/kimi-k2-0905',
-        tokensIn: usage?.prompt_tokens || 0,
-        tokensOut: usage?.completion_tokens || 0,
-        organizationId: orgId,
-        workspaceId: req.workspace?._id || null,
-        userId: req.user?.userId || null,
-        tier,
-        metadata: { contentId: contentId?.toString(), dbField },
-      });
-    } catch (e) {
-      console.warn('[costLedger] audit skipped:', e.message);
-    }
-  })();
+  clearTimeout(idleTimer);
+  // Placed BEFORE the parse so a billed-but-unparseable response still lands
+  // in the ledger (the tokens were spent either way).
+  recordAuditCost();
 
   // Parse final result
   const cleaned = fullContent.replace(/```json\s*/gi, '').replace(/```\s*/gi, '').trim();
@@ -1044,7 +1242,7 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
     criteria: (parsed.criteria || []).map(sanitizeCriterion),
     contentHash,
     createdAt: Date.now(),
-    model: 'moonshotai/kimi-k2-0905',
+    model: answeredModel,
   };
 
   // Save to database

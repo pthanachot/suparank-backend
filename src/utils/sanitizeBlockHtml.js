@@ -67,7 +67,33 @@ function safeHref(raw) {
   const compact = url.toLowerCase().replace(/[\u0000- \u007f-\u009f]/g, '');
   const scheme = /^([a-z][a-z0-9+.-]*):/.exec(compact);
   if (scheme && !SAFE_SCHEMES.has(scheme[1])) return null;
+  // Security review (QA round 4): "&#106;avascript:" has no scheme as stored,
+  // but the markdown export (and any layer that decodes character references
+  // in a URL) turns it into one. The decoded form is judged by the same rule.
+  if (url.includes('&')) {
+    const decoded = decodeCharRefsForScheme(url).toLowerCase().replace(/[\u0000- \u007f-\u009f]/g, '');
+    const hidden = /^([a-z][a-z0-9+.-]*):/.exec(decoded);
+    if (hidden && !SAFE_SCHEMES.has(hidden[1])) return null;
+  }
   return url;
+}
+
+const SCHEME_NAMED_REFS = { colon: ':', tab: '\t', newline: '\n', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+
+/** Character references decoded for scheme detection only (two layers deep). */
+function decodeCharRefsForScheme(v) {
+  let out = String(v);
+  for (let i = 0; i < 2; i++) {
+    out = out.replace(/&(?:#x([0-9a-f]{1,6})|#(\d{1,7})|([a-z]{2,8}));?/gi, (m, hex, dec, name) => {
+      if (name) {
+        const r = SCHEME_NAMED_REFS[String(name).toLowerCase()];
+        return r === undefined ? m : r;
+      }
+      const cp = hex ? parseInt(hex, 16) : parseInt(dec, 10);
+      return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    });
+  }
+  return out;
 }
 
 function safeStyle(raw) {
@@ -209,7 +235,36 @@ function sanitizeBlock(block) {
   // render time. Running them through the HTML sanitizer protected nothing
   // and destroyed legitimate prose such as a FAQ answer explaining "<script>".
   if (typeof b.text === 'string' && !PLAIN_TEXT_TYPES.has(b.type)) b.text = clean(b.text);
+  // B82: the URL-bearing structured fields are link and iframe targets in the
+  // editor and in every export, so an unsafe scheme is never stored. A CTA
+  // url follows the link rule (safeHref); an embed must be http(s). The value
+  // becomes '' (the writer sees an empty field), the block itself is kept.
+  // Mongoose subdocuments are read through toObject so the copy is plain.
+  const plain = (v) => (v && typeof v.toObject === 'function' ? v.toObject() : v);
+  if (b.ctaData && typeof b.ctaData === 'object' && typeof b.ctaData.url === 'string' && b.ctaData.url !== '') {
+    if (safeHref(b.ctaData.url) === null) {
+      b.ctaData = { ...plain(b.ctaData), url: '' };
+      changed = true;
+    }
+  }
+  if (b.embedData && typeof b.embedData === 'object') {
+    let embed = b.embedData;
+    for (const key of ['url', 'embedUrl']) {
+      const v = embed[key];
+      if (typeof v === 'string' && v !== '' && !isHttpUrl(v)) {
+        embed = { ...plain(embed), [key]: '' };
+        changed = true;
+      }
+    }
+    b.embedData = embed;
+  }
   return { block: b, changed };
+}
+
+/** http(s) only, by the same scheme detection as safeHref. */
+function isHttpUrl(raw) {
+  const url = safeHref(raw);
+  return url !== null && /^https?:\/\//i.test(url);
 }
 
 /** Sanitize a blocks array. Returns { blocks, changed } (blocks is a new array). */

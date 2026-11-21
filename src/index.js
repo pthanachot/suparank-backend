@@ -107,6 +107,14 @@ connectDB()
     // between preDeduct and settle (process kill, OOM, server restart), the
     // pre-deducted credits stay locked in `pending` state forever. The sweep
     // itself lives in creditService (single-sourced + tested, Phase 3).
+    // Held AI-run reservations whose timer died with the last process are
+    // settled from their durable row FIRST (services/aiRunLedger.recoverHolds),
+    // so the orphan sweep below does not refund a run whose edits were saved.
+    try {
+      await require('./services/aiRunLedger').recoverHolds();
+    } catch (e) {
+      console.error('[startup] AI run hold recovery failed:', e.message);
+    }
     try {
       const creditServiceStartup = require('./services/creditService');
       await creditServiceStartup.sweepOrphanedPendingCredits({ logPrefix: '[startup]' });
@@ -236,7 +244,8 @@ const internalCfsRoutes = require('./routes/internalCfsRoutes');
 app.use('/api/auth', authRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/billing', billingRoutes);
-app.use('/api/b2-image', imageRoutes);
+// Own generous per-IP limiter: the global one skips this prefix (apiRateLimit).
+app.use('/api/b2-image', require('./middleware/apiRateLimit').buildImageLimiter(), imageRoutes);
 app.use('/api/workspace', aiTrackerRoutes);
 app.use('/api/workspace', keywordRoutes);
 app.use('/api/workspace', brandVoiceRoutes);
@@ -328,6 +337,11 @@ cron.schedule(cronSchedule, async () => {
     // never marked the tx). Wrapped in its own try so cred-system issues
     // don't break the tracker scheduler. Sweep lives in creditService
     // (single-sourced + tested, Phase 3).
+    try {
+      await require('./services/aiRunLedger').recoverHolds();
+    } catch (e) {
+      console.error('[cron] AI run hold recovery failed:', e.message);
+    }
     try {
       const creditServiceCron = require('./services/creditService');
       await creditServiceCron.sweepOrphanedPendingCredits({ logPrefix: '[cron]' });
@@ -718,6 +732,10 @@ app.get('/health', async (req, res) => {
     engine,
     // QA N5/B34: credential/config PRESENCE, booleans only (never values).
     config: require('./config/configStatus').configStatus(),
+    // QA B35: credential VALIDITY, reported separately from presence. A
+    // cached verdict (ok | invalid | unreachable | unchecked | missing) from a
+    // free background probe; reading it never calls the provider inline.
+    credentials: require('./services/credentialProbe').credentialStatus(),
     uptime: Math.floor(process.uptime()),
   });
 });

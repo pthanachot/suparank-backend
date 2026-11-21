@@ -102,3 +102,109 @@ describe('Phase 3: Kimi/OpenRouter tracker analyzer', () => {
     assert.equal(r.position, null); // fallback
   });
 });
+
+// QA Nov 2026 (c09): the analyzer shares the audit's key and model. A failed
+// LLM analysis still bills the scan, so (1) it now degrades through the same
+// model list as the audit before giving up, and (2) a result analysed by the
+// regex fallback says so.
+describe('analyzer model fallback list and the degraded flag', () => {
+  const { auditModels, AUDIT_DEFAULT_MODELS } = require('../src/services/auditModels');
+  const { runScan } = require('../src/services/aiTrackerScanEngine');
+  const AiTrackerScan = require('../src/models/AiTrackerScan');
+  const mongoose = require('mongoose');
+
+  it('sends the same models list as the audit (AUDIT_MODELS override included)', async () => {
+    const saved = process.env.AUDIT_MODELS;
+    try {
+      delete process.env.AUDIT_MODELS;
+      global.fetch = async (url, opts) => { lastReq = { url, opts }; return orResponse(GOOD_JSON); };
+      await analyzeResponse(AI_RESPONSE, 'q', 'Suparank', 'suparank.com', null);
+      let body = JSON.parse(lastReq.opts.body);
+      assert.deepEqual(body.models, AUDIT_DEFAULT_MODELS);
+      assert.equal(body.model, AUDIT_DEFAULT_MODELS[0]);
+      assert.ok(body.models.length > 1, 'there is a model to fall back to');
+
+      process.env.AUDIT_MODELS = 'a/one, b/two';
+      await analyzeResponse(AI_RESPONSE, 'q', 'Suparank', 'suparank.com', null);
+      body = JSON.parse(lastReq.opts.body);
+      assert.deepEqual(body.models, ['a/one', 'b/two']);
+      assert.deepEqual(body.models, auditModels());
+      assert.equal(body.model, 'a/one');
+    } finally {
+      if (saved === undefined) delete process.env.AUDIT_MODELS; else process.env.AUDIT_MODELS = saved;
+    }
+  });
+
+  it('a failed analysis is marked fallback; a good one is not', async () => {
+    global.fetch = async () => ({ ok: false, status: 400, json: async () => ({}) });
+    const bad = await analyzeResponse(AI_RESPONSE, 'q', 'Suparank', 'suparank.com', null);
+    assert.equal(bad.fallback, true);
+    global.fetch = async () => orResponse(GOOD_JSON);
+    const good = await analyzeResponse(AI_RESPONSE, 'q', 'Suparank', 'suparank.com', null);
+    assert.notEqual(good.fallback, true);
+  });
+
+  async function scanWithAnalyzer(analyzer) {
+    const env = {};
+    for (const k of ['CHATGPT_API_KEY', 'PERPLEXITY_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY']) env[k] = process.env[k];
+    process.env.CHATGPT_API_KEY = '';
+    process.env.PERPLEXITY_API_KEY = '';
+    process.env.ANTHROPIC_API_KEY = '';
+    process.env.GEMINI_API_KEY = 'test';
+    const origWarn = console.warn;
+    const origLog = console.log;
+    console.warn = () => {};
+    console.log = () => {};
+    global.fetch = async (url) => {
+      const u = String(url);
+      const jsonRes = (obj) => ({ ok: true, status: 200, json: async () => obj, text: async () => '', headers: { get: () => null } });
+      if (u.includes('generativelanguage')) {
+        return jsonRes({
+          candidates: [{ content: { parts: [{ text: AI_RESPONSE }] } }],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+        });
+      }
+      if (u.includes('openrouter.ai')) return analyzer();
+      throw new Error(`unexpected fetch in test: ${u}`);
+    };
+    try {
+      return await runScan({ domain: 'suparank.com', name: 'Suparank', defaultModels: ['gemini'] },
+        [{ _id: 'p1', prompt: 'best seo tool' }], [], async () => {}, undefined);
+    } finally {
+      console.warn = origWarn;
+      console.log = origLog;
+      for (const [k, v] of Object.entries(env)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+  }
+
+  it('runScan: a scan whose LLM analysis failed carries the degraded flag on the result and on the scan', async () => {
+    const out = await scanWithAnalyzer(async () => ({ ok: false, status: 400, json: async () => ({}) }));
+    const pr = out.results[0].platforms[0];
+    assert.equal(pr.error, false, 'still a usable (and billed) result');
+    assert.equal(pr.analysisDegraded, true);
+    assert.equal(pr.position, null);
+    assert.equal(out.degraded, true);
+    assert.equal(out.degradedCount, 1);
+    assert.equal(out.telemetry.fallbackCount, 1);
+  });
+
+  it('runScan: a healthy analysis is not flagged', async () => {
+    const out = await scanWithAnalyzer(async () => orResponse(GOOD_JSON));
+    const pr = out.results[0].platforms[0];
+    assert.equal(pr.analysisDegraded, false);
+    assert.equal(out.degraded, false);
+    assert.equal(out.degradedCount, 0);
+  });
+
+  it('the scan model keeps the flag (strict casting used to drop undeclared fields)', () => {
+    const doc = new AiTrackerScan({
+      trackerId: new mongoose.Types.ObjectId(),
+      results: [{ promptId: new mongoose.Types.ObjectId(), prompt: 'q', platforms: [
+        { platformId: 'gemini', analysisDegraded: true },
+        { platformId: 'chatgpt' },
+      ] }],
+    }).toObject();
+    assert.equal(doc.results[0].platforms[0].analysisDegraded, true);
+    assert.equal(doc.results[0].platforms[1].analysisDegraded, false);
+  });
+});

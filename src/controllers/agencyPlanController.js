@@ -169,7 +169,7 @@ const createPlan = async (req, res) => {
       );
     } catch (err) {
       console.error('[agencyPlan] Stripe product/price create failed:', err.message);
-      return res.status(502).json({ error: `Stripe error: ${err.message}` });
+      return res.status(503).json({ error: `Stripe error: ${err.message}` });
     }
 
     const plan = await AgencyPlan.create({
@@ -277,7 +277,7 @@ const updatePlan = async (req, res) => {
         }
       } catch (err) {
         console.error('[agencyPlan] Stripe price rotation failed:', err.message);
-        return res.status(502).json({ error: `Stripe error: ${err.message}` });
+        return res.status(503).json({ error: `Stripe error: ${err.message}` });
       }
     } else {
       await plan.save();
@@ -327,7 +327,7 @@ const deletePlan = async (req, res) => {
         await stripeService.stripe.prices.update(plan.stripePriceId, { active: false }, opts);
       } catch (err) {
         console.error('[agencyPlan] Stripe price archive failed:', err.message);
-        return res.status(502).json({ error: `Stripe error: ${err.message}` });
+        return res.status(503).json({ error: `Stripe error: ${err.message}` });
       }
     }
 

@@ -37,6 +37,7 @@ const ClientSubscription = require('../models/ClientSubscription');
 const { blocksToMarkdown } = require('./blocksToMarkdown');
 const brandService = require('./brandService');
 const { createTarGz } = require('../utils/tar');
+const { safeHref } = require('../utils/sanitizeBlockHtml');
 const { toClientThreadMessage } = require('./threadService');
 
 // ─── helpers ────────────────────────────────────────────────────────
@@ -57,7 +58,10 @@ function json(value) {
 }
 
 function escapeHtml(s = '') {
-  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  // Quotes too (QA B82): this is used inside attribute values, where an
+  // unescaped " lets an image alt or a URL close the attribute.
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 // ── blocks → standalone HTML document ──
@@ -87,7 +91,8 @@ function renderBlockHtml(b) {
       return `<pre><code${lang}>${code}</code></pre>`;
     }
     case 'cta':
-      return b.ctaData?.url
+      // QA B82: same scheme rule as the save path; an unsafe url is no link.
+      return b.ctaData?.url && safeHref(b.ctaData.url)
         ? `<p><a href="${escapeHtml(b.ctaData.url)}">${escapeHtml(b.ctaData.buttonText || 'Learn more')}</a></p>`
         : '';
     case 'faq':

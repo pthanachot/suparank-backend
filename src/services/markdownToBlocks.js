@@ -39,6 +39,9 @@ function mdInlineToHtml(md) {
   // quietly publishing a wrong link.
   s = s.replace(/(?<!!)\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
 
+  // Bold italic: ***text*** (before bold, which otherwise pairs the first two
+  // stars and leaves <strong><em>x</strong></em>, wrongly nested).
+  s = s.replace(/\*\*\*(?!\*)(.+?)(?<!\*)\*\*\*(?!\*)/g, '<strong><em>$1</em></strong>');
   // Bold: **text** or __text__
   s = s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
   s = s.replace(/__(.+?)__/g, '<strong>$1</strong>');
@@ -99,6 +102,28 @@ function pushParagraph(blocks, text, nextId) {
 }
 
 /**
+ * A paragraph line whose list marker was escaped by the serializers'
+ * escapeBulletStart: "\* note", "\- dash", "\+ 1", "1\. not a list". An ODD
+ * run of backslashes means "literal marker"; half of the rest are the
+ * writer's own ("\\\* x" is the text "\* x"). Returns the literal start
+ * (marker and its spacing, as text) and the rest of the line, or null.
+ * Mirror of the frontend's literalBlockStart.
+ * @param {string} line
+ * @returns {{prefix: string, rest: string} | null}
+ */
+function literalBlockStart(line) {
+  const ul = /^(\\+)([-*+])([ \t]+)(.*)$/.exec(line);
+  if (ul && ul[1].length % 2 === 1) {
+    return { prefix: '\\'.repeat((ul[1].length - 1) / 2) + ul[2] + ul[3], rest: ul[4] };
+  }
+  const ol = /^(\d+)(\\+)\.([ \t]+)(.*)$/.exec(line);
+  if (ol && ol[2].length % 2 === 1) {
+    return { prefix: ol[1] + '\\'.repeat((ol[2].length - 1) / 2) + '.' + ol[3], rest: ol[4] };
+  }
+  return null;
+}
+
+/**
  * Parse a markdown string into an array of editor blocks.
  *
  * @param {string} markdown
@@ -145,7 +170,7 @@ function markdownToBlocks(markdown) {
     }
 
     // Horizontal rule / divider
-    if (/^(-{3,}|_{3,}|\*{3,})$/.test(trimmed)) {
+    if (/^(-{3,}|_{3,}|\*{3,}|\*( \*){2,}|-( -){2,})$/.test(trimmed)) {
       blocks.push({ id: nextId(), type: 'divider', text: '' });
       i++;
       continue;
@@ -154,7 +179,24 @@ function markdownToBlocks(markdown) {
     // Unordered list items: - item or * item. Leading spaces are nesting
     // (two per level, as the serializer writes them); without this a nested
     // item fell through to a paragraph with "- " in its text.
-    const ul = /^(\s*)[-*]\s+/.exec(trimmed);
+    // "+ item" too, and a paragraph escaped as "\* note" / "\+ note" (the
+    // serializers' escapeBulletStart) stays a paragraph with its marker.
+    const literalBullet = literalBlockStart(trimmed);
+    if (literalBullet) {
+      const start = blocks.length;
+      if (/^[-*+ \t]*$/.test(literalBullet.rest)) {
+        // Only markers and spaces ("* * *" typed as text): nothing to format,
+        // and the inline parser would read "* *" as an empty italic.
+        blocks.push({ id: nextId(), type: 'p', text: literalBullet.prefix + literalBullet.rest });
+      } else {
+        pushParagraph(blocks, literalBullet.rest, nextId);
+        if (blocks[start] && blocks[start].type === 'p') blocks[start].text = `${literalBullet.prefix}${blocks[start].text}`;
+        else blocks.splice(start, 0, { id: nextId(), type: 'p', text: literalBullet.prefix.trim() });
+      }
+      i++;
+      continue;
+    }
+    const ul = /^(\s*)[-*+]\s+/.exec(trimmed);
     if (ul) {
       const indent = Math.floor(ul[1].length / 2);
       const itemText = trimmed.slice(ul[0].length);
@@ -290,7 +332,8 @@ function markdownToBlocks(markdown) {
       i < lines.length &&
       lines[i].trimEnd() !== '' &&
       !lines[i].trimEnd().match(/^#{1,6}\s/) &&
-      !lines[i].trimEnd().match(/^\s*[-*]\s+/) &&
+      !lines[i].trimEnd().match(/^\s*[-*+]\s+/) &&
+      !literalBlockStart(lines[i].trimEnd()) &&
       !lines[i].trimEnd().match(/^\s*\d+\.\s+/) &&
       !lines[i].trimEnd().startsWith('> ') &&
       !lines[i].trimEnd().startsWith('```') &&
@@ -325,7 +368,7 @@ function postProcessFaqBlocks(blocks) {
     // Detect "## FAQ" or "## Frequently Asked Questions"
     if (
       b.type === 'h2' &&
-      /^(faq|frequently\s+asked\s+questions)$/i.test(stripHtml(b.text || '').trim())
+      /^(faqs?|frequently\s+asked\s+questions?)$/i.test(stripHtml(b.text || '').trim())
     ) {
       const faqItems = [];
       i++; // skip the h2

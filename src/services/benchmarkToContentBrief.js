@@ -8,13 +8,22 @@
  * @param {Object} content - MongoDB Content document (with benchmark, intent, etc.)
  * @returns {Object} ContentBrief for the Writing Engine
  */
+const { servedBenchmark } = require('./termPhraseGate');
+const { filterRelevantQuestions } = require('./paaRelevance');
+
 function benchmarkToContentBrief(content) {
-  const benchmark = content.benchmark || {};
+  // QA B41/B77/B21: read through the shared accessor so the AI gets the same
+  // repaired benchmark the editor is served (no fragment terms, a finite
+  // ceiling for the topic phrase, heading targets the word count can hold).
+  const benchmark = servedBenchmark(content) || {};
   const intent = content.intent || {};
   const competitorPages = content.competitorPages || [];
   const peopleAlsoAsk = content.peopleAlsoAsk || [];
   const recommendedOutline = content.recommendedOutline || {};
-  const keywords = benchmark.keywords || content.targetKeywords || [];
+  // An empty stored array must fall through to the article's own keywords.
+  const keywords = (Array.isArray(benchmark.keywords) && benchmark.keywords.length > 0)
+    ? benchmark.keywords
+    : (Array.isArray(content.targetKeywords) ? content.targetKeywords : []);
 
   // Rec 15: fold applied GSC striking-distance queries into the secondary
   // keywords so the whole scoring loop (gauge, term counts, agent feedback)
@@ -48,7 +57,7 @@ function benchmarkToContentBrief(content) {
 
     // Content structure
     targetWordCount: content.targetWordCount || benchmark.avgWordCount || 2000,
-    serpQuestions: extractSerpQuestions(peopleAlsoAsk),
+    serpQuestions: extractSerpQuestions(peopleAlsoAsk, keywords[0] || ''),
     competitorHeadings: extractCompetitorHeadings(competitorPages),
     suggestedOutline: extractSuggestedOutline(recommendedOutline),
 
@@ -118,14 +127,19 @@ function benchmarkToContentBrief(content) {
 /**
  * Extract SERP "People Also Ask" questions.
  * @param {Array} paa - peopleAlsoAsk array from MongoDB
+ * @param {string} [keyword] - the primary keyword. Questions that are not about
+ *   its topic are dropped (paaRelevance.js): the PAA box for "how to write a
+ *   content brief" also returns "What are the 5 parts of a design brief?", and
+ *   /faq added it to the article. Filtered BEFORE the cap of 10, so off-topic
+ *   questions do not use up the slots.
  * @returns {string[]}
  */
-function extractSerpQuestions(paa) {
+function extractSerpQuestions(paa, keyword = '') {
   if (!Array.isArray(paa)) return [];
-  return paa
-    .map((item) => item.question || item.query || '')
-    .filter(Boolean)
-    .slice(0, 10);
+  const questions = paa
+    .map((item) => (item && (item.question || item.query)) || '')
+    .filter(Boolean);
+  return filterRelevantQuestions(questions, keyword).slice(0, 10);
 }
 
 /**
@@ -196,14 +210,22 @@ function extractNlpTerms(benchmark, topicClusters) {
   }
 
   return terms
+    // QA B49: only validated, non-hidden terms reach the AI. `validated` is
+    // absent on analyses stored before the flag existed, so only an explicit
+    // false is dropped.
+    .filter((t) => t && t.term && !t.hidden && t.validated !== false)
     .slice(0, 30)
-    .filter((t) => t.term)
     .map((t) => {
       const lookupKey = String(t.term).toLowerCase().trim();
       const recommendedSection = termToCluster.get(lookupKey) || '';
+      // A stored min of 1 is a mapper floor, not a measurement. Sending it
+      // made every term a "use 1-N times" instruction. 0 means "no quota":
+      // the writing engine lists the term without a count and still scores
+      // a missing term as missing.
+      const storedMin = t.usageRange?.min ?? 1;
       return {
         term: t.term,
-        min: t.usageRange?.min ?? 1,
+        min: storedMin > 1 ? storedMin : 0,
         max: t.usageRange?.max ?? Math.max(t.count || 1, 5),
         category: t.category || 'nlp',
         recommendedSection,

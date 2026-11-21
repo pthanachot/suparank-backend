@@ -5,24 +5,31 @@
  * Both implementations use the same severity ladder so the UI doesn't
  * need branching code per source. Express uses markdownToBlocks (block-
  * parser-based) so fenced code blocks, list items, etc. don't bleed
- * into heading detection. Slug parity uses the same blockHeadingSlug
- * helper as the CFS generators so heading match between plan and doc
- * is byte-identical with Go's slug.Slugify.
+ * into heading detection. The join key between plan and document is
+ * driftKey, the port of Go's mdsection.H2Key.
  *
  * Severity ladder:
  *   violation: missing planned section
  *   violation: word budget <50% or >150% of target
- *   warning:   unplanned H2 section in doc not present in plan
+ *   warning:   unplanned H2 section in doc not present in plan (informational:
+ *              never blocks completion, see blockingDrift)
  *   warning:   word budget 20-50% off target
  *   info:      word budget 10-20% off target
  *
- * Returns: { ok, violations: [{type, sectionId?, heading?, severity, detail}], summary }
+ * QA B64 parity with the engine (conformance.go + strategy_execute.go):
+ *   (a) a planned section's word count includes its non-planned sub-sections;
+ *   (b) heading keys are Unicode-aware (Thai headings no longer share one key);
+ *   (c) a planned section is judged against the headings at ITS level when the
+ *       document has any, and only a repeat at that level is a repeated
+ *       planned section;
+ *   (d) unplanned sections and repeats among the writer's own sections do not
+ *       block completion (`blocking` / blockingDrift).
+ *
+ * Returns: { ok, violations: [{type, sectionId?, heading?, severity, detail}], blocking, summary }
  */
 
 const { markdownToBlocks, stripHtml } = require('./markdownToBlocks');
-const { blockHeadingSlug } = require('./contextFs/slug');
-
-const WORD_RE = /[A-Za-z0-9]+/g;
+const { slugify } = require('./contextFs/slug');
 
 function plainText(htmlOrText) {
   if (!htmlOrText) return '';
@@ -30,23 +37,78 @@ function plainText(htmlOrText) {
   return typeof stripHtml === 'function' ? stripHtml(htmlOrText) : String(htmlOrText);
 }
 
+const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const LETTER_DIGIT_RE = /[\p{L}\p{Nd}]/u;
+
+/**
+ * Port of Go's state.CountWords: a run of letters/digits in any script is one
+ * word; each CJK character is one word. Identical to the old [A-Za-z0-9]+
+ * count for ASCII text.
+ */
 function countWords(text) {
   if (!text) return 0;
-  const matches = String(text).match(WORD_RE);
-  return matches ? matches.length : 0;
+  let count = 0;
+  let inWord = false;
+  for (const ch of String(text)) {
+    if (CJK_RE.test(ch)) {
+      if (inWord) {
+        count++;
+        inWord = false;
+      }
+      count++;
+      continue;
+    }
+    if (LETTER_DIGIT_RE.test(ch)) {
+      inWord = true;
+      continue;
+    }
+    if (inWord) {
+      count++;
+      inWord = false;
+    }
+  }
+  if (inWord) count++;
+  return count;
+}
+
+const FOREIGN_RE = /[^\x00-\x7F]/;
+const FOREIGN_WORD_RE = /[\p{L}\p{Nd}\p{M}]/u;
+
+/**
+ * Port of Go's mdsection.H2Key: the identity the plan and the document are
+ * joined on. The slug for Latin headings; the full lower-cased text for
+ * headings with letters in another script, whose slug is empty or keeps only
+ * stray Latin words ("GEO คืออะไร" and "ทำไม GEO สำคัญ" both slug to "geo").
+ */
+function driftKey(heading) {
+  const h = String(heading || '').trim();
+  let foreign = false;
+  for (const ch of h) {
+    if (FOREIGN_RE.test(ch) && FOREIGN_WORD_RE.test(ch)) {
+      foreign = true;
+      break;
+    }
+  }
+  if (!foreign) {
+    const k = slugify(h);
+    if (k) return k;
+  }
+  return 'text:' + h.split(/\s+/).filter(Boolean).join(' ').toLowerCase();
 }
 
 /**
  * Parse the document into a flat list of section snapshots.
  * Returns: [{ level, heading, slug, wordCount }, ...]
  *
- * Slicing rule: a section spans from one heading (h1-h3) to the next
- * heading of equal-or-higher level (lower numeric level). All non-
- * heading blocks in between accumulate into the section's word count.
- * Sub-headings (h4+) are NOT treated as section boundaries; the plan
- * never enumerates them.
+ * Default slicing rule: a section starts at every h1-h3 heading; deeper
+ * headings (h4-h6) stay inside the current section.
+ *
+ * With { allLevels: true } every heading (h1-h6) starts a section, which is
+ * how Go's parseDocOutline slices; computeDrift uses that and then rolls
+ * sub-sections up into their parent the same way Go does.
  */
-function parseDocSections(markdown) {
+function parseDocSections(markdown, opts) {
+  const maxLevel = opts && opts.allLevels ? 6 : 3;
   const blocks = markdownToBlocks(markdown);
   const sections = [];
   let current = null;
@@ -55,15 +117,13 @@ function parseDocSections(markdown) {
     const headingMatch = /^h([1-6])$/.exec(b.type);
     if (headingMatch) {
       const level = Number(headingMatch[1]);
-      // Top-level boundary = h1, h2, h3. Deeper levels (h4-h6) stay
-      // inside the current section.
-      if (level <= 3) {
+      if (level <= maxLevel) {
         if (current) sections.push(current);
-        const headingText = plainText(b.text);
+        const headingText = plainText(b.text).trim();
         current = {
           level,
           heading: headingText,
-          slug: blockHeadingSlug(headingText),
+          slug: driftKey(headingText),
           wordCount: 0,
         };
       }
@@ -85,7 +145,7 @@ function parseDocSections(markdown) {
  */
 function computeDrift(documentMarkdown, plan) {
   if (!plan || !Array.isArray(plan.sections) || plan.sections.length === 0) {
-    return { ok: true, violations: [], summary: '' };
+    return { ok: true, violations: [], blocking: [], summary: '' };
   }
 
   // Empty doc but plan exists — every planned section is missing.
@@ -97,12 +157,40 @@ function computeDrift(documentMarkdown, plan) {
       severity: 'violation',
       detail: `Section "${ps.heading}" is in the plan but absent from the document.`,
     }));
-    return { ok: false, violations, summary: summarize(violations) };
+    return { ok: false, violations, blocking: blockingDrift(violations), summary: summarize(violations) };
   }
 
-  const docSections = parseDocSections(documentMarkdown);
+  const docSections = parseDocSections(documentMarkdown, { allLevels: true });
 
-  // Duplicate H2 slugs: coalesce word counts + emit a warning per dup.
+  // QA B64 (a): a planned section's words include its own sub-sections. A
+  // sub-heading that is itself a planned section keeps its own words (and
+  // those of anything nested under it).
+  const plannedKeys = new Set(plan.sections.map((ps) => driftKey(ps.heading || '')));
+  for (let i = 0; i < docSections.length; i++) {
+    for (let j = i + 1; j < docSections.length && docSections[j].level > docSections[i].level; j++) {
+      if (plannedKeys.has(docSections[j].slug)) {
+        const lvl = docSections[j].level;
+        while (j + 1 < docSections.length && docSections[j + 1].level > lvl) j++;
+        continue;
+      }
+      docSections[i].wordCount += docSections[j].wordCount;
+    }
+  }
+
+  // Per key and heading level: how many headings, and their words. A planned
+  // section is judged against the headings at ITS level when there are any.
+  const byLevel = new Map();
+  for (const ds of docSections) {
+    if (!byLevel.has(ds.slug)) byLevel.set(ds.slug, new Map());
+    const levels = byLevel.get(ds.slug);
+    const lt = levels.get(ds.level) || { count: 0, words: 0 };
+    lt.count++;
+    lt.words += ds.wordCount;
+    levels.set(ds.level, lt);
+  }
+  const tally = (key, level) => (byLevel.get(key) && byLevel.get(key).get(level)) || { count: 0, words: 0 };
+
+  // Duplicate headings: coalesce word counts + emit a warning per dup.
   // Mirrors Go's Bug #5 fix.
   const docBySlug = new Map();
   const violations = [];
@@ -114,7 +202,7 @@ function computeDrift(documentMarkdown, plan) {
         type: 'duplicate_section',
         heading: ds.heading,
         severity: 'warning',
-        detail: `Section "${ds.heading}" appears more than once in the document — merge or rename.`,
+        detail: `Section "${ds.heading}" appears more than once in the document. Merge or rename one of them.`,
       });
       continue;
     }
@@ -124,10 +212,24 @@ function computeDrift(documentMarkdown, plan) {
   const planSlugs = new Set();
 
   for (const ps of plan.sections) {
-    const slug = blockHeadingSlug(ps.heading || '');
+    const slug = driftKey(ps.heading || '');
     planSlugs.add(slug);
-    const ds = docBySlug.get(slug);
-    if (!ds) {
+    let planLevel = Number(ps.headingLevel) || 0;
+    if (planLevel < 2 || planLevel > 3) planLevel = 2;
+    const atLevel = tally(slug, planLevel);
+
+    // QA B64 (c): only a repeat at the planned heading level is a repeated
+    // PLANNED section (repairable, so it blocks). "### Pricing" under each
+    // tool of a listicle is not a second copy of a planned "## Pricing".
+    for (const v of violations) {
+      if (v.type === 'duplicate_section' && !v.sectionId && atLevel.count >= 2 && driftKey(v.heading) === slug) {
+        v.sectionId = ps.id;
+        v.detail = `Section "${ps.heading}" appears more than once in the document. Call ReplaceSection with that heading once: it keeps one copy and removes the repeats.`;
+      }
+    }
+
+    const found = docBySlug.get(slug);
+    if (!found) {
       violations.push({
         type: 'missing_section',
         sectionId: ps.id,
@@ -137,6 +239,8 @@ function computeDrift(documentMarkdown, plan) {
       });
       continue;
     }
+    const ds = { ...found };
+    if (atLevel.count > 0) ds.wordCount = atLevel.words;
     if (ps.wordTarget && ps.wordTarget > 0) {
       const ratio = ds.wordCount / ps.wordTarget;
       const delta = Math.abs(ratio - 1);
@@ -176,10 +280,11 @@ function computeDrift(documentMarkdown, plan) {
     }
   }
 
-  // Unplanned sections — only flag H1/H2 level (top-level), dedup by slug.
+  // Unplanned sections — only H2, dedup by key. H1 is the document title
+  // (plans never include it); H3+ are sub-sections plans do not enumerate.
   const seenUnplanned = new Set();
   for (const ds of docSections) {
-    if (ds.level > 2) continue;
+    if (ds.level !== 2) continue;
     if (planSlugs.has(ds.slug)) continue;
     if (seenUnplanned.has(ds.slug)) continue;
     seenUnplanned.add(ds.slug);
@@ -194,8 +299,24 @@ function computeDrift(documentMarkdown, plan) {
   return {
     ok: violations.every((v) => v.severity !== 'violation'),
     violations,
+    blocking: blockingDrift(violations),
     summary: summarize(violations),
   };
+}
+
+/**
+ * Port of Go's blockingDrift (strategy_execute.go): the entries that keep a
+ * draft from being complete. Dropped: info entries (inside the stated ±20%
+ * tolerance), unplanned sections (the writer's own, informational only) and
+ * repeats among the writer's own sections (no sectionId).
+ */
+function blockingDrift(violations) {
+  return (violations || []).filter((v) => {
+    if (v.severity === 'info') return false;
+    if (v.type === 'unplanned_section') return false;
+    if (v.type === 'duplicate_section' && !v.sectionId) return false;
+    return true;
+  });
 }
 
 function summarize(violations) {
@@ -213,4 +334,4 @@ function summarize(violations) {
   return 'Plan drift: ' + parts.join(', ');
 }
 
-module.exports = { computeDrift, parseDocSections, summarize };
+module.exports = { computeDrift, parseDocSections, summarize, blockingDrift, driftKey, countWords };

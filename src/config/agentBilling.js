@@ -157,11 +157,66 @@ const COMMAND_TOOLS = {
  * "rewrite" (/humanize): wording may change freely, but an edit may not add a
  * link or a number the replaced text did not have (the eval caught a made-up
  * example.com citation).
+ *
+ * "headings" (/super-headings): an edit may change heading lines only. The
+ * document's other lines must read the same before and after, and the number
+ * of headings is fixed (QA B63: the command rewrote and doubled the body).
+ *
+ * "additive" (/faq, /research; /facts through "cite"): everything in old_string must still be
+ * in new_string, in order; no heading may be removed; no second FAQ heading
+ * may be added (QA B70: /faq deleted the writer's answers).
+ *
+ * "none" is the EXPLICIT statement that a command edits with no policy yet.
+ * It is never sent to the engine. Every command that can edit the document
+ * must have an entry here (conformance-tested), so a new command cannot ship
+ * unguarded by accident. The engine refuses every edit of a run whose policy
+ * name it does not know, so a typo here fails closed, not open.
  */
+const ENGINE_EDIT_POLICIES = Object.freeze([
+  'proofread', 'rewrite', 'headings', 'additive', 'link-only', 'refresh', 'cite', 'readable',
+]);
+const NO_EDIT_POLICY = 'none';
 const COMMAND_EDIT_POLICY = {
   grammar: 'proofread',
   humanize: 'rewrite',
+  'super-headings': 'headings',
+  faq: 'additive',
+  research: 'additive',
+  // "cite" (QA B47) = "additive", plus every added sentence carries a number
+  // and a named link to a page this run's search or fetch returned, with the
+  // number present in what that page returned.
+  facts: 'cite',
+  // "link-only" (QA B54): with link syntax stripped the text is unchanged, and
+  // the edit adds a new absolute http(s) link. A refused reword writes nothing,
+  // so the run settles as a no-write (0 credits).
+  'external-link': 'link-only',
+  // "refresh" (QA B46): only sentences holding a year, number, version or link
+  // may change; nothing is appended. Zero changes is a valid, free result.
+  refresh: 'refresh',
+  // "readable": numbers, links and headings frozen; punctuation-only edits
+  // refused.
+  readability: 'readable',
+  // Not guarded yet.
+  image: NO_EDIT_POLICY,
+  title: NO_EDIT_POLICY,
+  'auto-optimize': NO_EDIT_POLICY,
+  'alt-text': NO_EDIT_POLICY,
+  'writer-tone': NO_EDIT_POLICY,
 };
+
+/**
+ * QA B53: commands whose questions are skipped when the writer typed an
+ * instruction with the command ("/facts add 5 stats on remote work"). For
+ * these, a run with an instruction is not offered AskUserTool at all, so the
+ * model cannot ask what the instruction already answers. Scoped per command:
+ * /image, /title and /auto-optimize keep their questions.
+ */
+const COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION = new Set(['research', 'faq', 'external-link', 'facts', 'refresh']);
+
+/** The writer's own instruction for a command run, or '' (body.instruction). */
+function runInstruction(body) {
+  return body && typeof body.instruction === 'string' ? body.instruction.trim() : '';
+}
 
 /**
  * Commands that opt in to the engine's autonomous post-agent image pass.
@@ -265,6 +320,13 @@ function canonicalMode(raw) {
   if (raw === undefined || raw === null || raw === '') return 'freeform';
   if (typeof raw !== 'string') return null;
   const m = raw.trim().toLowerCase();
+  // B64: the editor sends a plan draft run ("Write the draft", Continue) as
+  // mode "execute". It is read as FREEFORM here: no tool whitelist, and priced
+  // by classifyAgentRun's freeform branch (the plan's article write while it
+  // is unproduced, an ordinary adjustment after), which is never more than the
+  // sequential shape it replaces. Whether the engine really runs in execute
+  // mode is decided from server state by engineAgentParams, not by this word.
+  if (m === 'execute') return 'freeform';
   return m === 'freeform' || m === 'sequential' ? m : null;
 }
 
@@ -356,18 +418,103 @@ function resolveAgentRun(body = {}, content = null, disabledCommands = DEFAULT_D
   }
   // A copy, not the live registry array: a downstream mutation of this value
   // would otherwise rewrite the whitelist process-wide for every tenant.
+  let runTools = tools.slice();
+  if (COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION.has(name) && runInstruction(body)) {
+    const withoutAsk = runTools.filter((t) => t !== 'AskUserTool');
+    // Never forward an empty list (the engine reads that as "no restriction").
+    if (withoutAsk.length > 0) runTools = withoutAsk;
+  }
+  const policy = lookupCommand(COMMAND_EDIT_POLICY, name);
   return {
     ok: true,
     mode,
-    allowedTools: tools.slice(),
+    allowedTools: runTools,
     imagePass: COMMAND_IMAGE_PASS.has(name),
     imageBudget: COMMAND_IMAGE_BUDGET.has(name) ? IMAGE_BUDGET_PER_RUN : 0,
-    editPolicy: lookupCommand(COMMAND_EDIT_POLICY, name) || undefined,
+    editPolicy: policy && policy !== NO_EDIT_POLICY ? policy : undefined,
   };
 }
 
+// ─── Command deliverables (QA B54) ───────────────────────────────
+// A full-document command is priced for what it is FOR. When a run changed the
+// document but delivered none of that (/external-link reworded a sentence and
+// added no link), it settles to the small edit fee instead of the full price
+// (computeSettlement rule 5b).
+//
+// Measured on the server from text it already has: the run-start markdown and
+// the last full document the engine streamed. Returns the count of delivered
+// units, or null when the command has no deliverable rule or either text is
+// missing. null never changes a price, so an old engine, a run that ended
+// without a document, and every other command bill exactly as before.
+const EXTERNAL_URL_RE = /\]\(\s*<?(https?:\/\/[^\s)>]+)/gi;
+
+function externalLinkUrls(markdown) {
+  const out = new Set();
+  if (typeof markdown !== 'string') return out;
+  for (const m of markdown.matchAll(EXTERNAL_URL_RE)) {
+    // Review: a fragment or a trailing slash is the same target, so adding one
+    // is not a new link (it only ever lowers the charge).
+    out.add(m[1].replace(/[.,;]+$/, '').replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase());
+  }
+  return out;
+}
+
+const COMMAND_DELIVERABLE = {
+  // New external link targets that were not in the document before the run.
+  'external-link': (before, after) => {
+    const had = externalLinkUrls(before);
+    let added = 0;
+    for (const url of externalLinkUrls(after)) if (!had.has(url)) added++;
+    return added;
+  },
+};
+
+function commandDeliverable(commandName, markdownBefore, markdownAfter) {
+  if (typeof commandName !== 'string') return null;
+  const rule = Object.prototype.hasOwnProperty.call(COMMAND_DELIVERABLE, commandName) ? COMMAND_DELIVERABLE[commandName] : null;
+  if (!rule) return null;
+  if (typeof markdownBefore !== 'string' || typeof markdownAfter !== 'string' || !markdownAfter) return null;
+  return rule(markdownBefore, markdownAfter);
+}
+
+// ─── Draft runs (QA B64) ─────────────────────────────────────────
+// A run on an article that is in execute mode under a plan, with no command
+// whitelist, drafts that plan: "Write the draft" (which arrives as mode
+// "sequential" with no commandName and maxIterations 5), Continue, and a typed
+// message. The engine sizes such a run from the plan (ExecuteModeStrategy), so
+// it is sent as mode "execute"; sent as "sequential" the engine ran the legacy
+// pipeline under the editor's default of 5 iterations, which capped a
+// six-section draft. This changes which engine strategy runs, never the price:
+// classifyAgentRun and isPlanArticleWrite are untouched.
+const DRAFT_ENGINE_MODE = 'execute';
+
+function isDraftRun(runGate, content) {
+  return !!(
+    runGate && runGate.ok
+    && !(Array.isArray(runGate.allowedTools) && runGate.allowedTools.length > 0)
+    && content && content.mode === 'execute' && content.activePlanId
+  );
+}
+
+/**
+ * What POST /ai/agent sends the engine as mode and maxIterations.
+ * @returns {{mode: string, maxIterations: number, draftRun: boolean}}
+ */
+function engineAgentParams(runGate, content, safeIterations) {
+  if (isDraftRun(runGate, content)) {
+    // maxIterations is forwarded unchanged on purpose: in mode "execute" the
+    // engine does not read it (the plan sizes the run), and raising it would
+    // only raise the ceiling of a run whose engine session lost execute mode.
+    return { mode: DRAFT_ENGINE_MODE, maxIterations: safeIterations, draftRun: true };
+  }
+  return { mode: runGate.mode, maxIterations: safeIterations, draftRun: false };
+}
+
 module.exports = {
+  isDraftRun, engineAgentParams, DRAFT_ENGINE_MODE,
+  commandDeliverable, externalLinkUrls,
   COMMAND_BILLING, COMMAND_TOOLS, COMMAND_IMAGE_PASS, COMMAND_IMAGE_BUDGET, COMMAND_EDIT_POLICY,
+  ENGINE_EDIT_POLICIES, NO_EDIT_POLICY, COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION,
   IMAGE_BUDGET_PER_RUN, DEFAULT_DISABLED_AGENT_COMMANDS,
   classifyAgentRun, isPlanArticleWrite, resolveAgentRun, canonicalMode,
 };

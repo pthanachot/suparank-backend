@@ -178,7 +178,7 @@ const getWorkspaceOpportunities = async (req, res) => {
     });
   } catch (err) {
     if (err.code === 'GSC_NOT_CONNECTED') return res.status(400).json({ error: 'GSC access revoked. Please reconnect.', code: 'GSC_REVOKED' });
-    if (err.code === 429 || err.status === 429) return res.status(502).json({ error: 'Search Console is rate-limiting requests. Try again shortly.' });
+    if (err.code === 429 || err.status === 429) return res.status(503).json({ error: 'Search Console is rate-limiting requests. Try again shortly.' });
     console.error('getWorkspaceOpportunities error:', err.message);
     res.status(500).json({ error: 'Failed to fetch opportunities' });
   }
@@ -235,7 +235,7 @@ const getContentOpportunities = async (req, res) => {
     });
   } catch (err) {
     if (err.code === 'GSC_NOT_CONNECTED') return res.status(400).json({ error: 'GSC access revoked. Please reconnect.', code: 'GSC_REVOKED' });
-    if (err.code === 429 || err.status === 429) return res.status(502).json({ error: 'Search Console is rate-limiting requests. Try again shortly.' });
+    if (err.code === 429 || err.status === 429) return res.status(503).json({ error: 'Search Console is rate-limiting requests. Try again shortly.' });
     console.error('getContentOpportunities error:', err.message);
     res.status(500).json({ error: 'Failed to fetch opportunities' });
   }

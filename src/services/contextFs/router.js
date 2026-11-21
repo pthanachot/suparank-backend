@@ -137,7 +137,8 @@ function list({ content, planContext }, prefix = '/') {
   });
 
   // NLP terms
-  const nlpTerms = (content.benchmark && content.benchmark.topNlpTerms) || [];
+  // Same served accessor as the editor and the writer brief (QA B41/B77).
+  const nlpTerms = require('../termPhraseGate').visibleNlpTerms(content);
   if (nlpTerms.some((t) => t.category === 'headings')) {
     push('/nlp-terms/headings.md', 'nlp-terms', 'NLP terms required in headings', 2);
   }

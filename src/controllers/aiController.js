@@ -31,7 +31,7 @@ const tierService = require('../services/tierService');
 const threadService = require('../services/threadService');
 const { storedCommandReply } = require('../services/commandRunReply');
 const clientPresenter = require('../services/clientPresenter');
-const { sanitizeReviewList, storedReviewList, carryReviewChecks } = require('../services/reviewList');
+const { sanitizeReviewList, storedReviewList, carryReviewChecks, reviewListStoreUpdate } = require('../services/reviewList');
 const { tierToPreset } = require('../config/modelPreset');
 
 /**
@@ -579,20 +579,18 @@ async function persistReviewList(contentId, list, runId) {
 }
 
 // V8: the stored copy keeps the editor's checks (Content.reviewList.checks) of
-// the item ids the new list still has. Returns what was stored, or null.
+// the item ids the new list still has. One atomic write (the checks are read
+// inside it), so a check saved while the run ends is kept. Returns what was
+// stored, or null.
 async function storeReviewList(contentId, list, runId) {
   if (!contentId || !list) return null;
   try {
-    let checks = {};
-    try {
-      const prev = await Content.findById(contentId).select('reviewList').lean();
-      checks = carryReviewChecks(prev && prev.reviewList, list);
-    } catch (e) {
-      console.warn('[review-list] reading the earlier checks failed (they are not kept):', e.message);
-    }
-    const stored = { ...list, checks, runId: runId || '', at: new Date() };
-    await Content.updateOne({ _id: contentId }, { $set: { reviewList: stored } });
-    return stored;
+    const doc = await Content.findOneAndUpdate(
+      { _id: contentId },
+      reviewListStoreUpdate(list, { runId: runId || '', at: new Date() }),
+      { returnDocument: 'after', projection: { reviewList: 1 }, lean: true },
+    );
+    return doc ? storedReviewList(doc.reviewList) : null;
   } catch (e) {
     console.warn('[review-list] store failed (non-fatal):', e.message);
     return null;

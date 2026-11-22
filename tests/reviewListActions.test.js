@@ -40,6 +40,110 @@ function routeLine(fragment) {
   return src.split('\n').find((l) => l.startsWith('router.') && l.includes(fragment)) || '';
 }
 
+// ─── A small in-memory Content for update races ──────────────
+// Applies plain ($set/$unset) and pipeline updates to one document, so a test
+// can interleave a check-mark write with the end-of-run store. The pipeline
+// evaluator knows only the operators the store uses; any other throws.
+
+const getPath = (obj, p) => p.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
+
+function evalExpr(expr, doc, vars = {}) {
+  if (typeof expr === 'string' && expr.startsWith('$$')) return getPath(vars, expr.slice(2));
+  if (typeof expr === 'string' && expr.startsWith('$')) return getPath(doc, expr.slice(1));
+  if (Array.isArray(expr)) return expr.map((e) => evalExpr(e, doc, vars));
+  if (!expr || typeof expr !== 'object' || expr instanceof Date || expr instanceof ObjectId) return expr;
+  const keys = Object.keys(expr);
+  if (keys.length === 1 && keys[0].startsWith('$')) {
+    const op = keys[0];
+    const arg = expr[op];
+    const ev = (e, v = vars) => evalExpr(e, doc, v);
+    switch (op) {
+      case '$literal': return JSON.parse(JSON.stringify(arg), (k, v) => (k === 'at' ? new Date(v) : v));
+      case '$ifNull': { const v = ev(arg[0]); return v == null ? ev(arg[1]) : v; }
+      case '$type': {
+        const v = ev(arg);
+        if (v === undefined) return 'missing';
+        if (v === null) return 'null';
+        if (Array.isArray(v)) return 'array';
+        return typeof v === 'object' ? 'object' : typeof v;
+      }
+      case '$eq': { const [a, b] = ev(arg); return a === b; }
+      case '$cond': { const [c, a, b] = arg; return ev(c) ? ev(a) : ev(b); }
+      case '$objectToArray': {
+        const v = ev(arg);
+        if (v == null) return null;
+        if (typeof v !== 'object' || Array.isArray(v)) throw new Error('$objectToArray requires a document input');
+        return Object.entries(v).map(([k, val]) => ({ k, v: val }));
+      }
+      case '$arrayToObject': { const v = ev(arg); return v == null ? null : Object.fromEntries(v.map((p) => [p.k, p.v])); }
+      case '$filter': { const input = ev(arg.input); return input == null ? null : input.filter((el) => ev(arg.cond, { ...vars, [arg.as]: el })); }
+      case '$in': { const [x, arr] = ev(arg); return arr.includes(x); }
+      case '$and': return arg.every((e) => ev(e));
+      case '$mergeObjects': return Object.assign({}, ...arg.map((e) => ev(e)).filter((o) => o != null));
+      default: throw new Error(`operator not supported by the test evaluator: ${op}`);
+    }
+  }
+  return Object.fromEntries(keys.map((k) => [k, evalExpr(expr[k], doc, vars)]));
+}
+
+function setPath(doc, p, v) {
+  const parts = p.split('.');
+  let o = doc;
+  for (const k of parts.slice(0, -1)) { if (o[k] == null || typeof o[k] !== 'object') o[k] = {}; o = o[k]; }
+  o[parts[parts.length - 1]] = v;
+}
+
+function applyUpdate(doc, update) {
+  if (Array.isArray(update)) {
+    for (const stage of update) {
+      const op = Object.keys(stage)[0];
+      if (op !== '$set') throw new Error(`stage not supported by the test evaluator: ${op}`);
+      for (const [field, e] of Object.entries(stage.$set)) setPath(doc, field, evalExpr(e, doc));
+    }
+    return;
+  }
+  for (const [field, v] of Object.entries(update.$set || {})) setPath(doc, field, v);
+  for (const field of Object.keys(update.$unset || {})) {
+    const parts = field.split('.');
+    const parent = getPath(doc, parts.slice(0, -1).join('.'));
+    if (parent) delete parent[parts[parts.length - 1]];
+  }
+}
+
+const clone = (v) => JSON.parse(JSON.stringify(v), (k, x) => (k === 'at' ? new Date(x) : x));
+
+/**
+ * Mocks Content.findById / updateOne / findOneAndUpdate over one in-memory
+ * document. `between()` runs once, at the first moment another request could
+ * land: after a read returns, or before a write applies.
+ */
+async function withMemoryContent(doc, between, fn) {
+  const orig = { findById: Content.findById, updateOne: Content.updateOne, findOneAndUpdate: Content.findOneAndUpdate };
+  let landed = false;
+  const land = () => { if (!landed) { landed = true; between(doc); } };
+  const writes = [];
+  Content.findById = () => ({ select: () => ({ lean: async () => { const snap = clone(doc); land(); return snap; } }) });
+  Content.updateOne = async (filter, update) => { land(); writes.push({ filter, update }); applyUpdate(doc, update); return { matchedCount: 1 }; };
+  Content.findOneAndUpdate = async (filter, update, opts) => {
+    land();
+    writes.push({ filter, update, opts });
+    applyUpdate(doc, update);
+    return opts && opts.returnDocument === 'after' ? clone(doc) : null;
+  };
+  try { return await fn(writes); } finally {
+    Content.findById = orig.findById;
+    Content.updateOne = orig.updateOne;
+    Content.findOneAndUpdate = orig.findOneAndUpdate;
+  }
+}
+
+/** What setItemCheck's one-field write does to a stored list that has the item. */
+function landCheck(doc, id, state) {
+  const rl = doc.reviewList;
+  if (!rl || !Array.isArray(rl.items) || !rl.items.some((i) => i.id === id)) return;
+  rl.checks = { ...(rl.checks || {}), [id]: state };
+}
+
 // ─── Ids and kinds ───────────────────────────────────────────
 
 test('item ids: the engine rule (same vectors as the Go test), repeats, bad or repeated given ids', () => {
@@ -84,19 +188,56 @@ test('storedReviewList and carryReviewChecks: only known states of ids the list 
 });
 
 test('persistReviewList: a later run keeps the checks of ids that still exist', async () => {
-  const origUpdate = Content.updateOne;
-  const origFind = Content.findById;
-  const calls = [];
-  Content.updateOne = async (filter, update) => { calls.push({ filter, update }); return { matchedCount: 1 }; };
-  Content.findById = () => ({ select: () => ({ lean: async () => ({ reviewList: { items: [], checks: { '215b0b14f3f3': 'removed', 'aaaaaaaaaaaa': 'checked' } } }) }) });
-  try {
+  const doc = { _id: 'c1', reviewList: { items: [], checks: { '215b0b14f3f3': 'removed', 'aaaaaaaaaaaa': 'checked' } } };
+  await withMemoryContent(doc, () => {}, async () => {
     const list = sanitizeReviewList({ total: 1, items: [{ kind: 'unsourced_figure', text: TEXT, heading: 'Forms you will get', message: 'm' }] });
     assert.equal(await aiController.persistReviewList('c1', list, 'run-2'), true);
-    assert.deepEqual(calls[0].update.$set.reviewList.checks, { '215b0b14f3f3': 'removed' });
-  } finally {
-    Content.updateOne = origUpdate;
-    Content.findById = origFind;
+    assert.deepEqual(doc.reviewList.checks, { '215b0b14f3f3': 'removed' });
+    assert.equal(doc.reviewList.runId, 'run-2');
+    assert.equal(doc.reviewList.items[0].text, TEXT);
+  });
+  // No stored list, or a malformed checks value: the new list is still stored.
+  for (const reviewList of [undefined, { items: [], checks: 'bogus' }, { items: [], checks: null }]) {
+    const d = { _id: 'c2', reviewList };
+    await withMemoryContent(d, () => {}, async () => {
+      const list = sanitizeReviewList({ total: 1, items: [{ kind: 'unsourced_figure', text: TEXT, heading: 'Forms you will get', message: 'm' }] });
+      assert.equal(await aiController.persistReviewList('c2', list, 'run-3'), true);
+      assert.deepEqual(d.reviewList.checks, {});
+      assert.equal(d.reviewList.items.length, 1);
+    });
   }
+});
+
+test('persistReviewList: a check saved while the run stores its list is kept (one atomic write)', async () => {
+  const older = sanitizeReviewList({
+    items: [
+      { kind: 'unsourced_figure', text: TEXT, heading: 'Forms you will get', message: 'm' },
+      { kind: 'dated_figure', text: 'In 2019, 41% of freelancers filed late.', heading: 'Deadlines', message: 'm' },
+      { kind: 'long_section', text: 'Deadlines', heading: 'Deadlines', message: 'm' },
+    ],
+  });
+  const [A, B, D] = older.items.map((i) => i.id);
+  const newer = sanitizeReviewList({
+    total: 3,
+    items: [
+      older.items[0],
+      older.items[1],
+      { kind: 'unsourced_figure', text: '$600 or more is reported on a 1099-NEC.', heading: 'Forms you will get', message: 'm' },
+    ],
+  });
+  const doc = { _id: 'c1', reviewList: { ...older, checks: { [A]: 'removed' }, runId: 'run-1', at: new Date(1000) } };
+  // The editor marks B (on both lists) and D (dropped by the new list) while
+  // the run's list is being stored.
+  const between = (d) => { landCheck(d, B, 'checked'); landCheck(d, D, 'checked'); };
+  await withMemoryContent(doc, between, async (writes) => {
+    assert.equal(await aiController.persistReviewList('c1', newer, 'run-2'), true);
+    assert.deepEqual(doc.reviewList.checks, { [A]: 'removed', [B]: 'checked' }, 'the concurrent mark survives, the dropped id does not');
+    assert.equal(doc.reviewList.items[2].text, '$600 or more is reported on a 1099-NEC.', 'list text is stored as a literal');
+    assert.equal(doc.reviewList.runId, 'run-2');
+    assert.ok(doc.reviewList.at instanceof Date && doc.reviewList.at.getTime() > 1000);
+    assert.equal(writes.length, 1, 'one write');
+    assert.ok(Array.isArray(writes[0].update), 'a pipeline update, so the checks are read inside the write');
+  });
 });
 
 // ─── Routes: gates and credits ───────────────────────────────
@@ -217,15 +358,17 @@ test('recheckReviewList: no model and no credits, previous items sent, checks ke
   const contentId = new ObjectId();
   const content = { _id: contentId, blocks: [{ id: 'b1', type: 'p', text: 'Hello' }], reviewList: STORED() };
   const orig = {
-    findByNumber: Content.findByNumber, findById: Content.findById, updateOne: Content.updateOne,
+    findByNumber: Content.findByNumber, findById: Content.findById, updateOne: Content.updateOne, findOneAndUpdate: Content.findOneAndUpdate,
     push: writingEngine.pushDocument, recheck: writingEngine.recheckReviewList, create: writingEngine.createSession,
     preDeduct: creditService.preDeduct, inline: writingEngine.inlineEdit,
   };
   const engineCalls = [];
   const updates = [];
+  const mem = { _id: contentId, reviewList: STORED() };
   Content.findByNumber = async () => content;
   Content.findById = () => ({ select: () => ({ lean: async () => ({ reviewList: STORED() }) }) });
   Content.updateOne = async (filter, update) => { updates.push({ filter, update }); return { matchedCount: 1 }; };
+  Content.findOneAndUpdate = async (filter, update, opts) => { updates.push({ filter, update, opts }); applyUpdate(mem, update); return clone(mem); };
   writingEngine.createSession = async () => 'sess-review';
   writingEngine.pushDocument = async () => ({});
   writingEngine.inlineEdit = async () => { throw new Error('no model call expected'); };
@@ -244,7 +387,9 @@ test('recheckReviewList: no model and no credits, previous items sent, checks ke
     assert.equal(engineCalls[0].body.content, '');
     assert.deepEqual(res.body.reviewList.checks, { abcdefabcdef: 'checked' });
     assert.deepEqual(res.body.reviewList.items.map((i) => i.id), ['abcdefabcdef']);
-    assert.deepEqual(updates[0].update.$set.reviewList.checks, { abcdefabcdef: 'checked' });
+    assert.equal(updates.length, 1);
+    assert.deepEqual(mem.reviewList.checks, { abcdefabcdef: 'checked' });
+    assert.equal(mem.reviewList.runId, 'run-1', 'Check again keeps the run id of the stored list');
 
     // The engine fails: 503 (never 502, Cloudflare hides it), nothing stored.
     writingEngine.recheckReviewList = async () => { throw new Error('engine down'); };
@@ -260,6 +405,7 @@ test('recheckReviewList: no model and no credits, previous items sent, checks ke
     Content.findByNumber = orig.findByNumber;
     Content.findById = orig.findById;
     Content.updateOne = orig.updateOne;
+    Content.findOneAndUpdate = orig.findOneAndUpdate;
     writingEngine.pushDocument = orig.push;
     writingEngine.recheckReviewList = orig.recheck;
     writingEngine.createSession = orig.create;

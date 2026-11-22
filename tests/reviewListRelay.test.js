@@ -191,18 +191,22 @@ test('sanitizeReviewList: unknown kinds dropped, severity defaulted, strings cap
 
 test('persistReviewList: stores the latest list with its run id, skips a run with no list, never throws', async () => {
   const calls = [];
-  const orig = Content.updateOne;
-  const origFind = Content.findById;
+  const orig = Content.findOneAndUpdate;
   const origWarn = console.warn;
-  Content.updateOne = async (filter, update) => { calls.push({ filter, update }); return { acknowledged: true }; };
-  // V8: the earlier stored list is read for its checks (none here).
-  Content.findById = () => ({ select: () => ({ lean: async () => null }) });
+  // V8: one pipeline write that keeps the stored checks of the new ids (see
+  // reviewListActions.test.js for the evaluated result); its literal part is
+  // the list as stored.
+  Content.findOneAndUpdate = async (filter, update, opts) => {
+    calls.push({ filter, update, opts });
+    return { reviewList: { ...update[0].$set.reviewList.$mergeObjects[0].$literal, checks: {} } };
+  };
   try {
     const list = sanitizeReviewList(REVIEW_LIST);
     assert.equal(await aiController.persistReviewList('c1', list, 'run-1234'), true);
     assert.equal(calls.length, 1);
     assert.deepEqual(calls[0].filter, { _id: 'c1' });
-    const stored = calls[0].update.$set.reviewList;
+    assert.equal(calls[0].opts.returnDocument, 'after');
+    const stored = calls[0].update[0].$set.reviewList.$mergeObjects[0].$literal;
     assert.equal(stored.runId, 'run-1234');
     assert.equal(stored.total, 3);
     assert.ok(stored.at instanceof Date);
@@ -210,12 +214,11 @@ test('persistReviewList: stores the latest list with its run id, skips a run wit
     assert.equal(await aiController.persistReviewList('c1', null, 'run-5678'), false);
     assert.equal(calls.length, 1);
     // A database failure is logged, not thrown.
-    Content.updateOne = async () => { throw new Error('db down'); };
+    Content.findOneAndUpdate = async () => { throw new Error('db down'); };
     console.warn = () => {};
     assert.equal(await aiController.persistReviewList('c1', list, 'run-9'), false);
   } finally {
-    Content.updateOne = orig;
-    Content.findById = origFind;
+    Content.findOneAndUpdate = orig;
     console.warn = origWarn;
   }
 });

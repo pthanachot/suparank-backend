@@ -115,6 +115,35 @@ function carryReviewChecks(prevStored, nextList) {
 }
 
 /**
+ * The update that stores a new list (Content.reviewList) in ONE write: a
+ * pipeline that keeps the stored checks of the new list's ids, read inside the
+ * write, so a check mark saved while a run stores its list is never lost.
+ * Everything from the list is a $literal (an item text such as "$600 or more"
+ * is data, never a field path). A stored checks value that is not an object
+ * counts as no checks, so it cannot fail the store.
+ */
+function reviewListStoreUpdate(list, { runId = '', at = new Date() } = {}) {
+  const ids = list.items.map((i) => i.id);
+  const prevChecks = {
+    $cond: [{ $eq: [{ $type: '$reviewList.checks' }, 'object'] }, '$reviewList.checks', { $literal: {} }],
+  };
+  const kept = {
+    $arrayToObject: {
+      $filter: {
+        input: { $objectToArray: prevChecks },
+        as: 'c',
+        cond: { $and: [{ $in: ['$$c.k', { $literal: ids }] }, { $in: ['$$c.v', { $literal: [...CHECK_STATES] }] }] },
+      },
+    },
+  };
+  return [{
+    $set: {
+      reviewList: { $mergeObjects: [{ $literal: { total: list.total, items: list.items, runId, at } }, { checks: kept }] },
+    },
+  }];
+}
+
+/**
  * The stored list (Content.reviewList) as the editor reads it: items with ids,
  * checks of those ids only, runId and at kept. null when there is none.
  */
@@ -128,7 +157,7 @@ function storedReviewList(raw) {
 }
 
 module.exports = {
-  sanitizeReviewList, storedReviewList, carryReviewChecks, sanitizeChecks, reviewItemId,
+  sanitizeReviewList, storedReviewList, carryReviewChecks, sanitizeChecks, reviewItemId, reviewListStoreUpdate,
   REVIEW_KINDS: KINDS, REVIEW_SEVERITIES: SEVERITIES, MAX_REVIEW_ITEMS: MAX_ITEMS,
   REVIEW_ID_RE: ID_RE, REVIEW_CHECK_STATES: CHECK_STATES,
 };

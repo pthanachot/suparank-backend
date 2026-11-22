@@ -296,3 +296,27 @@ test('Soften goes through the inline-edit route: same gate and credit estimator,
   // The handler keeps an action id of [a-z-]{1,32}; review-soften fits.
   assert.match('review-soften', /^[a-z-]{1,32}$/);
 });
+
+// ─── Source layout ───────────────────────────────────────────
+
+/** The JSDoc block that sits directly on the line `signature` starts, or ''. */
+function docAbove(src, signature) {
+  const lines = src.split('\n');
+  const at = lines.findIndex((l) => l.startsWith(signature));
+  if (at < 1 || lines[at - 1].trim() !== '*/') return '';
+  let start = at - 1;
+  while (start > 0 && !lines[start].trim().startsWith('/**')) start -= 1;
+  return lines.slice(start, at).join('\n');
+}
+
+test('writingEngine.js: inlineEdit and recheckReviewList each sit under their own JSDoc', () => {
+  const src = fs.readFileSync(path.join(__dirname, '../src/services/writingEngine.js'), 'utf8');
+  const inline = docAbove(src, 'async function inlineEdit(');
+  assert.match(inline, /inline edit/i, 'the inline edit doc is directly on inlineEdit');
+  assert.doesNotMatch(inline, /Check again/);
+  assert.equal((inline.match(/\/\*\*/g) || []).length, 1, 'one comment block, not two stacked');
+  const recheck = docAbove(src, 'async function recheckReviewList(');
+  assert.match(recheck, /Check again/);
+  assert.doesNotMatch(recheck, /Cmd\+K/);
+  assert.equal((recheck.match(/\/\*\*/g) || []).length, 1);
+});

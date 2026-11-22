@@ -1,9 +1,17 @@
 /**
  * The engine's UpdatePlan writes through PATCH /api/internal/cfs/:ws/:c/write
- * (contextController.internalWrite). validateOps accepts /constraints (B66:
- * the writer's section and word limits) but the save path copied only a fixed
- * list of fields back onto the plan, and `constraints` was not on it: the
- * write answered "Applied" and the limits were silently dropped.
+ * (contextController.internalWrite). A plan's `constraints` are the WRITER's
+ * section and word limits: the backend sets them from the writer's own message
+ * (writerConstraints.applyWriterConstraints) and the completeness and approve
+ * gates enforce them. validateOps accepted /constraints from the model, the save
+ * dropped it, and the write answered "Applied".
+ *
+ * Saving the model's write made it worse: on a bare "Plan this article." the
+ * model wrote {minSections 6, maxSections 8, targetWords 1800} itself, then
+ * planned 12 sections, and approve refused the plan with "The writer asked for
+ * at most 8 sections" (live test 22 Nov 2026, v6e/free-1). So a patch that
+ * touches /constraints is refused with a message the model can act on, and
+ * the writer's limits are never changed by the model.
  *
  * Runs against a REAL in-memory MongoDB so the save and the reload are real.
  * Workspace and Content lookups are stubbed: only the Plan round trip matters.
@@ -47,7 +55,8 @@ async function write(ops) {
   return res;
 }
 
-const saved = async () => (await Plan.findOne({ contentId: CONTENT_ID }).lean()).constraints;
+const stored = async () => (await Plan.findOne({ contentId: CONTENT_ID }).lean());
+const WRITER = { minSections: 0, maxSections: 5, targetWords: 1200 };
 
 before(async () => {
   await connect();
@@ -62,44 +71,30 @@ after(async () => {
 
 beforeEach(async () => {
   await clear();
-  await Plan.create({ contentId: CONTENT_ID, workspaceId: WS_ID, contentNumber: 7, version: 1, status: 'draft' });
+  await Plan.create({ contentId: CONTENT_ID, workspaceId: WS_ID, contentNumber: 7, version: 1, status: 'draft', constraints: WRITER });
 });
 
-test('replace /constraints/maxSections is saved and returned to the engine', async () => {
-  const res = await write([{ op: 'replace', path: '/constraints/maxSections', value: 6 }]);
-  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
-  assert.equal(res.body.plan.constraints.maxSections, 6, 'the Go-shape response carries the new limit');
-  assert.deepEqual(await saved(), { minSections: 0, maxSections: 6, targetWords: 0 });
-});
-
-test('replace /constraints with a whole object is saved; fields it leaves out are 0 (not stated)', async () => {
-  const res = await write([{ op: 'replace', path: '/constraints', value: { minSections: 6, maxSections: 8 } }]);
-  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
-  assert.deepEqual(await saved(), { minSections: 6, maxSections: 8, targetWords: 0 });
-  const res2 = await write([{ op: 'replace', path: '/constraints/targetWords', value: 1800 }]);
-  assert.equal(res2.statusCode, 200);
-  assert.deepEqual(await saved(), { minSections: 6, maxSections: 8, targetWords: 1800 });
-});
-
-test('remove /constraints resets the limits to not stated', async () => {
-  await Plan.updateOne({ contentId: CONTENT_ID }, { $set: { constraints: { minSections: 6, maxSections: 8, targetWords: 1800 } } });
-  const res = await write([{ op: 'remove', path: '/constraints' }]);
-  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
-  assert.deepEqual(await saved(), { minSections: 0, maxSections: 0, targetWords: 0 });
-});
+for (const [name, ops] of [
+  ['add /constraints (the live v6e/free-1 write)', [{ op: 'add', path: '/constraints', value: { minSections: 6, targetWords: 1800, maxSections: 8 } }]],
+  ['replace /constraints/maxSections', [{ op: 'replace', path: '/constraints/maxSections', value: 6 }]],
+  ['remove /constraints', [{ op: 'remove', path: '/constraints' }]],
+  ['a patch that also edits the thesis', [{ op: 'replace', path: '/thesis', value: 'A thesis' }, { op: 'replace', path: '/constraints/targetWords', value: 900 }]],
+]) {
+  test(`${name} is refused and the writer's limits stay`, async () => {
+    const res = await write(ops);
+    assert.equal(res.statusCode, 400, JSON.stringify(res.body));
+    assert.match(JSON.stringify(res.body), /writer/i, 'the refusal says the limits are the writer\'s');
+    const plan = await stored();
+    assert.deepEqual({ ...plan.constraints }, WRITER);
+    assert.notEqual(plan.thesis, 'A thesis', 'a refused patch changes nothing');
+  });
+}
 
 test('a write that does not touch /constraints keeps the limits the writer stated', async () => {
-  await Plan.updateOne({ contentId: CONTENT_ID }, { $set: { constraints: { minSections: 0, maxSections: 5, targetWords: 1200 } } });
   const res = await write([{ op: 'replace', path: '/thesis', value: 'A thesis' }]);
   assert.equal(res.statusCode, 200, JSON.stringify(res.body));
-  assert.deepEqual(await saved(), { minSections: 0, maxSections: 5, targetWords: 1200 });
+  const plan = await stored();
+  assert.deepEqual({ ...plan.constraints }, WRITER);
+  assert.equal(plan.thesis, 'A thesis');
   assert.equal(res.body.plan.constraints.maxSections, 5);
-});
-
-test('an invalid limit is refused with 400 and nothing is saved', async () => {
-  const neg = await write([{ op: 'replace', path: '/constraints/maxSections', value: -3 }]);
-  assert.equal(neg.statusCode, 400);
-  const notObject = await write([{ op: 'replace', path: '/constraints', value: '6 sections' }]);
-  assert.equal(notObject.statusCode, 400);
-  assert.deepEqual(await saved(), { minSections: 0, maxSections: 0, targetWords: 0 });
 });

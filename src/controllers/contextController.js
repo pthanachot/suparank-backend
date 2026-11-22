@@ -184,18 +184,18 @@ const verifyOp = async (req, res, content, planContext) => {
   res.json({ results });
 };
 
-// The plan's `constraints` after a patch, in the model's shape (all three
-// limits, 0 = not stated). A removed or emptied object is "not stated". Values
-// are left to the schema to cast and validate (min 0). Anything that is not an
-// object returns null: the caller refuses the write.
-const CONSTRAINT_KEYS = ['minSections', 'maxSections', 'targetWords'];
-function constraintsFromPatch(value) {
-  if (value == null) return { minSections: 0, maxSections: 0, targetWords: 0 };
-  if (typeof value !== 'object' || Array.isArray(value)) return null;
-  const out = {};
-  for (const k of CONSTRAINT_KEYS) out[k] = value[k] == null ? 0 : value[k];
-  return out;
-}
+// A plan's `constraints` are the WRITER's section and word limits, set from the
+// writer's own message (writerConstraints.applyWriterConstraints) and enforced
+// by the completeness and approve gates. The model may not set or change them:
+// on a bare "Plan this article." it wrote {minSections 6, maxSections 8,
+// targetWords 1800} itself, then planned 12 sections, and approve refused the
+// plan as breaking "the writer's" limit (live test 22 Nov 2026, v6e/free-1).
+// Before, such a write was silently dropped and answered "Applied".
+const touchesConstraints = (ops) => ops.some((op) => {
+  const p = op && typeof op.path === 'string' ? op.path : '';
+  const from = op && typeof op.from === 'string' ? op.from : '';
+  return p === '/constraints' || p.startsWith('/constraints/') || from === '/constraints' || from.startsWith('/constraints/');
+});
 
 // PATCH (internal-only, /plans/active.md only — used by Go's UpdatePlan tool)
 const writeOp = async (req, res, content) => {
@@ -209,6 +209,12 @@ const writeOp = async (req, res, content) => {
   const opCheck = planValidator.validateOps(ops);
   if (!opCheck.ok) {
     return res.status(400).json({ error: 'Invalid patch ops', failures: opCheck.failures });
+  }
+  if (touchesConstraints(ops)) {
+    return res.status(400).json({
+      error: 'Not applied: /constraints holds the writer\'s own section and word limits, which only the writer sets. Nothing was changed. Send the patch again without any /constraints op, and keep the plan within those limits.',
+      failures: [{ path: 'constraints', message: 'constraints are set by the writer, not by UpdatePlan', kind: 'readonly' }],
+    });
   }
 
   // Find the editable plan (proposed > draft). Match the planController contract.
@@ -224,20 +230,10 @@ const writeOp = async (req, res, content) => {
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
-  // B66 limits: validateOps accepts /constraints, so the save must keep them.
-  // They were missing from this list: the write answered "Applied" and the
-  // writer's section and word limits were silently dropped.
-  const constraints = constraintsFromPatch(pojo.constraints);
-  if (!constraints) {
-    return res.status(400).json({
-      error: 'Validation failed',
-      failures: [{ path: 'constraints', message: 'constraints must be an object of minSections, maxSections and targetWords', kind: 'type' }],
-    });
-  }
-  pojo.constraints = constraints;
+  // `constraints` is deliberately not writable here (see touchesConstraints).
   const writableFields = [
     'targetAudience', 'angle', 'thesis', 'differentiation',
-    'sections', 'wordBudget', 'constraints', 'evidenceMap', 'sources',
+    'sections', 'wordBudget', 'evidenceMap', 'sources',
     'alternatives', 'risks', 'openQuestions',
   ];
   for (const f of writableFields) plan[f] = pojo[f];

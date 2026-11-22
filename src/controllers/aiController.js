@@ -31,7 +31,7 @@ const tierService = require('../services/tierService');
 const threadService = require('../services/threadService');
 const { storedCommandReply } = require('../services/commandRunReply');
 const clientPresenter = require('../services/clientPresenter');
-const { sanitizeReviewList } = require('../services/reviewList');
+const { sanitizeReviewList, storedReviewList, carryReviewChecks } = require('../services/reviewList');
 const { tierToPreset } = require('../config/modelPreset');
 
 /**
@@ -575,18 +575,65 @@ function makeUsageTap() {
  * because the list already reached the open editor through the stream.
  */
 async function persistReviewList(contentId, list, runId) {
-  if (!contentId || !list) return false;
+  return !!(await storeReviewList(contentId, list, runId));
+}
+
+// V8: the stored copy keeps the editor's checks (Content.reviewList.checks) of
+// the item ids the new list still has. Returns what was stored, or null.
+async function storeReviewList(contentId, list, runId) {
+  if (!contentId || !list) return null;
   try {
-    await Content.updateOne(
-      { _id: contentId },
-      { $set: { reviewList: { ...list, runId: runId || '', at: new Date() } } },
-    );
-    return true;
+    let checks = {};
+    try {
+      const prev = await Content.findById(contentId).select('reviewList').lean();
+      checks = carryReviewChecks(prev && prev.reviewList, list);
+    } catch (e) {
+      console.warn('[review-list] reading the earlier checks failed (they are not kept):', e.message);
+    }
+    const stored = { ...list, checks, runId: runId || '', at: new Date() };
+    await Content.updateOne({ _id: contentId }, { $set: { reviewList: stored } });
+    return stored;
   } catch (e) {
     console.warn('[review-list] store failed (non-fatal):', e.message);
-    return false;
+    return null;
   }
 }
+
+/**
+ * V8 "Check again": the review list recomputed for the saved document, with
+ * no model call and no credits. The engine uses the same builders as the end
+ * of an article run, and the run's research notes while its session still has
+ * them. The new list replaces the stored one and keeps the checks of the ids
+ * it still has. Body: optional { markdown } (the editor's current document);
+ * without it the engine checks the saved blocks, pushed as inline edit does.
+ */
+const recheckReviewList = async (req, res) => {
+  try {
+    const content = await resolveContent(req, res);
+    if (!content) return;
+    if (activeAgentRuns.has(content._id.toString())) {
+      return res.status(409).json({ error: 'An AI run is in progress on this document. Check again when it ends.' });
+    }
+    const prev = storedReviewList(content.reviewList);
+    const md = req.body && typeof req.body.markdown === 'string' && req.body.markdown.trim()
+      ? req.body.markdown.slice(0, 400000) : '';
+    let raw;
+    try {
+      const { sessionId } = await setupSessionLite(content);
+      raw = await writingEngine.recheckReviewList(sessionId, { content: md, previous: prev ? prev.items : [] });
+    } catch (err) {
+      console.error('[review-list] check again failed:', err.message);
+      return res.status(503).json({ error: 'Could not check the article again. Try again.', code: 'upstream_unavailable' });
+    }
+    const list = sanitizeReviewList(raw && raw.reviewList);
+    if (!list) return res.status(503).json({ error: 'Could not check the article again. Try again.', code: 'upstream_unavailable' });
+    const stored = await storeReviewList(content._id, list, prev ? prev.runId : '');
+    return res.json({ reviewList: stored || { ...list, checks: carryReviewChecks(prev, list) } });
+  } catch (err) {
+    console.error('[review-list] check again error:', err.message);
+    return res.status(500).json({ error: 'Could not check the article again' });
+  }
+};
 
 /**
  * Persist the accumulated usage at stream end. Best-effort: a failed write
@@ -4437,7 +4484,7 @@ async function resyncBriefIfActive(contentId) {
   }
 }
 
-module.exports = { chat, agent, generateImage, inlineEdit, INLINE_EDIT_COST_ACTION, autocomplete, rehostImage, uploadImage, clarifyAnswer, planConfirm, steer, stopRevert, stopRun, runOutcome, engineContent, runStatus, getThread, newThread, listThreads, activateThread, renameThread, deleteThread, listSkills, resyncBriefIfActive,
+module.exports = { chat, agent, generateImage, inlineEdit, INLINE_EDIT_COST_ACTION, recheckReviewList, autocomplete, rehostImage, uploadImage, clarifyAnswer, planConfirm, steer, stopRevert, stopRun, runOutcome, engineContent, runStatus, getThread, newThread, listThreads, activateThread, renameThread, deleteThread, listSkills, resyncBriefIfActive,
   // Exported for test coverage (cost-ledger usage tap + Phase-4 preset resolver).
   // Not part of the runtime API surface.
   makeUsageTap, resolvePreset, clampAgentBudget, persistReviewList,

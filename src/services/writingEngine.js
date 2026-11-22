@@ -292,6 +292,26 @@ async function generateImage(sessionId, { description, format, style }) {
  * @param {{ selectedText: string, instruction: string, context?: string, preview?: boolean }} params
  * @returns {Promise<{ originalText: string, editedText: string, applied: boolean, diff?: object, error?: string }>}
  */
+/**
+ * V8 "Check again": the engine's review list for the session's document (or
+ * `content`), built with no model call. `previous` is the stored list's items,
+ * so the engine keeps the ones no builder recomputes while they are still in
+ * the document. Returns { reviewList }.
+ */
+async function recheckReviewList(sessionId, { content, previous } = {}) {
+  const res = await fetch(`${WRITING_ENGINE_URL}/api/session/${sessionId}/review-list`, {
+    method: 'POST',
+    headers: engineHeaders(),
+    body: JSON.stringify({ content: content || '', previous: Array.isArray(previous) ? previous : [] }),
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Writing Engine: review list check failed (${res.status}): ${body.slice(0, 300)}`);
+  }
+  return res.json();
+}
+
 async function inlineEdit(sessionId, { selectedText, instruction, context, preview, selectionFormat, action }) {
   const res = await fetch(`${WRITING_ENGINE_URL}/api/session/${sessionId}/inline-edit`, {
     method: 'POST',
@@ -712,6 +732,7 @@ module.exports = {
   startAgent,
   generateImage,
   inlineEdit,
+  recheckReviewList,
   complete,
   seedMessages,
   compact,

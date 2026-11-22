@@ -4,7 +4,7 @@
  * "Review before publishing": the checklist the writing engine sends at the
  * end of an article run (Auto-write, plan-then-draft drafts) as one SSE event,
  *
- *   {"type":"review_list","reviewList":{"total":N,"items":[{kind,severity,text,heading,message}]}}
+ *   {"type":"review_list","reviewList":{"total":N,"items":[{id,kind,severity,text,heading,message}]}}
  *
  * and again on the completion payload (complete.completion.reviewList).
  *
@@ -15,7 +15,10 @@
  * malformed or oversized payload cannot bloat every later read of the document.
  */
 
-const KINDS = new Set(['unsourced_figure', 'dated_figure', 'repeated_section', 'long_section', 'link_mismatch']);
+const crypto = require('crypto');
+
+// V8 adds the finish passes' kinds: seo_gap, answer_first, unfinished_step.
+const KINDS = new Set(['unsourced_figure', 'dated_figure', 'repeated_section', 'long_section', 'link_mismatch', 'seo_gap', 'answer_first', 'unfinished_step']);
 const SEVERITIES = new Set(['high', 'medium', 'low']);
 
 // The engine quotes at most 220 characters; a little slack for its own
@@ -39,6 +42,8 @@ function sanitizeReviewList(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   if (!Array.isArray(raw.items)) return null;
   const items = [];
+  const seen = new Map();
+  const used = new Set();
   for (const it of raw.items) {
     if (items.length >= MAX_ITEMS) break;
     if (!it || typeof it !== 'object') continue;
@@ -47,11 +52,13 @@ function sanitizeReviewList(raw) {
     const text = str(it.text, MAX_TEXT);
     const message = str(it.message, MAX_MESSAGE);
     if (!text && !message) continue;
+    const heading = str(it.heading, MAX_HEADING);
     items.push({
+      id: pickId(it.id, kind, heading, text, seen, used),
       kind,
       severity: SEVERITIES.has(it.severity) ? it.severity : 'medium',
       text,
-      heading: str(it.heading, MAX_HEADING),
+      heading,
       message,
     });
   }
@@ -60,4 +67,68 @@ function sanitizeReviewList(raw) {
   return { total, items };
 }
 
-module.exports = { sanitizeReviewList, REVIEW_KINDS: KINDS, REVIEW_SEVERITIES: SEVERITIES, MAX_REVIEW_ITEMS: MAX_ITEMS };
+// ── Item ids and checks (V8) ────────────────────────────────────────────────
+//
+// Every item has a stable id: the first 12 hex characters of
+// sha1(kind|heading|text); the n-th repeat of the same triple in one list
+// hashes kind|heading|text|n. The engine sets it (review_ids.go); a list from
+// an older engine gets the same ids here. The editor's checks are kept on the
+// stored list as checks: { [id]: state }, and a later run's list keeps the
+// checks of the ids it still has.
+
+const ID_RE = /^[0-9a-f]{12}$/;
+const CHECK_STATES = new Set(['checked', 'removed', 'softened', 'sourced']);
+
+function reviewItemId(kind, heading, text, n = 0) {
+  const key = `${kind}|${heading}|${text}${n > 0 ? `|${n}` : ''}`;
+  return crypto.createHash('sha1').update(key, 'utf8').digest('hex').slice(0, 12);
+}
+
+// The engine's id when it is well formed and not taken; else the rule's id.
+function pickId(given, kind, heading, text, seen, used) {
+  const base = `${kind}|${heading}|${text}`;
+  let n = seen.get(base) || 0;
+  let id = typeof given === 'string' && ID_RE.test(given) && !used.has(given) ? given : '';
+  if (!id) {
+    id = reviewItemId(kind, heading, text, n);
+    while (used.has(id)) { n += 1; id = reviewItemId(kind, heading, text, n); }
+  }
+  seen.set(base, n + 1);
+  used.add(id);
+  return id;
+}
+
+/** checks narrowed to known states of ids the list has (never a key Mongo would read as an operator). */
+function sanitizeChecks(raw, ids) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [id, state] of Object.entries(raw)) {
+    if (ID_RE.test(id) && ids.has(id) && CHECK_STATES.has(state)) out[id] = state;
+  }
+  return out;
+}
+
+/** The checks of an older stored list that a newer list still has items for. */
+function carryReviewChecks(prevStored, nextList) {
+  if (!prevStored || !nextList || !Array.isArray(nextList.items)) return {};
+  return sanitizeChecks(prevStored.checks, new Set(nextList.items.map((i) => i.id)));
+}
+
+/**
+ * The stored list (Content.reviewList) as the editor reads it: items with ids,
+ * checks of those ids only, runId and at kept. null when there is none.
+ */
+function storedReviewList(raw) {
+  const list = sanitizeReviewList(raw);
+  if (!list) return null;
+  const out = { ...list, checks: sanitizeChecks(raw.checks, new Set(list.items.map((i) => i.id))) };
+  if (typeof raw.runId === 'string') out.runId = raw.runId.slice(0, 100);
+  if (raw.at) out.at = raw.at;
+  return out;
+}
+
+module.exports = {
+  sanitizeReviewList, storedReviewList, carryReviewChecks, sanitizeChecks, reviewItemId,
+  REVIEW_KINDS: KINDS, REVIEW_SEVERITIES: SEVERITIES, MAX_REVIEW_ITEMS: MAX_ITEMS,
+  REVIEW_ID_RE: ID_RE, REVIEW_CHECK_STATES: CHECK_STATES,
+};

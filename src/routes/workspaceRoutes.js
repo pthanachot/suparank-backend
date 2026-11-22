@@ -4,6 +4,7 @@ require('../middleware/validateIdParams')(router);
 const workspaceController = require('../controllers/workspaceController');
 const contentController = require('../controllers/contentController');
 const contentVersionController = require('../controllers/contentVersionController');
+const reviewListController = require('../controllers/reviewListController');
 const analysisController = require('../controllers/analysisController');
 const opportunitiesController = require('../controllers/opportunitiesController');
 const aiController = require('../controllers/aiController');
@@ -117,6 +118,12 @@ router.delete('/:workspaceNumber/content/:contentNumber', rwr, rp('content', 'de
 // document's content.
 router.put('/:workspaceNumber/content/:contentNumber/favorite', rwr, rp('content', 'read'), contentController.setFavorite);
 
+// V8 review list check marks: the editor marks an item of the stored "Review
+// before publishing" list checked (or resolved by an action). A document
+// sub-resource like comments and versions: same permission and lock as the
+// document PUT. No model call, no credit gate.
+router.put('/:workspaceNumber/content/:contentNumber/review-list/items/:itemId', rwr, rp('content', 'update'), rejectIfLocked(null, contentLockResolver), reviewListController.setItemCheck);
+
 // Comments under content. B4: add/update mutate the locked doc's comments[] —
 // gate them like updateContent (rejectIfLocked). DELETE stays exempt (a member
 // may still remove a comment on a locked doc, same delete-a-locked-resource rule).
@@ -221,6 +228,10 @@ router.post('/:workspaceNumber/content/:contentNumber/ai/stop', rwr, rf('aiChat'
 router.post('/:workspaceNumber/content/:contentNumber/ai/run-outcome', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.runOutcome);
 router.get('/:workspaceNumber/content/:contentNumber/ai/run-status', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.runStatus);
 router.get('/:workspaceNumber/content/:contentNumber/ai/engine-content', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.engineContent);
+// V8 "Check again": the review list recomputed for the saved document by the
+// engine's builders, with NO model call, so no rc credit gate (like run-status
+// and engine-content). Not rejectIfDone: it changes no text.
+router.post('/:workspaceNumber/content/:contentNumber/ai/review-list/recheck', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.recheckReviewList);
 // Threads Phase 1: durable conversation history. Gated on the aiThreads flag
 // (rf — the same flag also gates the capture writes via flagService inside
 // the handlers) + the aiChat permission family like run-status. No rc.

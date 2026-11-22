@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
 
 const aiController = require('../src/controllers/aiController');
 const Content = require('../src/models/Content');
-const { sanitizeReviewList, MAX_REVIEW_ITEMS } = require('../src/services/reviewList');
+const { sanitizeReviewList, reviewItemId, MAX_REVIEW_ITEMS } = require('../src/services/reviewList');
 
 const SAMPLE_ITEM = {
   kind: 'unsourced_figure',
@@ -91,7 +91,8 @@ test('relay: a recorded article run reaches the client byte for byte, review_lis
   const ev = events.find((e) => e.type === 'review_list');
   assert.deepEqual(ev.reviewList, REVIEW_LIST);
   // The tap keeps the stored copy.
-  assert.deepEqual(tap.reviewList(), { total: 3, items: REVIEW_LIST.items });
+  // V8: an item from an older engine (no id) gets the engine's id rule.
+  assert.deepEqual(tap.reviewList(), { total: 3, items: REVIEW_LIST.items.map((it) => ({ ...it, id: reviewItemId(it.kind, it.heading, it.text) })) });
 });
 
 test('relay: every chunk boundary (inside Thai and Korean characters too) forwards the same bytes and the same list', () => {
@@ -191,8 +192,11 @@ test('sanitizeReviewList: unknown kinds dropped, severity defaulted, strings cap
 test('persistReviewList: stores the latest list with its run id, skips a run with no list, never throws', async () => {
   const calls = [];
   const orig = Content.updateOne;
+  const origFind = Content.findById;
   const origWarn = console.warn;
   Content.updateOne = async (filter, update) => { calls.push({ filter, update }); return { acknowledged: true }; };
+  // V8: the earlier stored list is read for its checks (none here).
+  Content.findById = () => ({ select: () => ({ lean: async () => null }) });
   try {
     const list = sanitizeReviewList(REVIEW_LIST);
     assert.equal(await aiController.persistReviewList('c1', list, 'run-1234'), true);
@@ -211,6 +215,7 @@ test('persistReviewList: stores the latest list with its run id, skips a run wit
     assert.equal(await aiController.persistReviewList('c1', list, 'run-9'), false);
   } finally {
     Content.updateOne = orig;
+    Content.findById = origFind;
     console.warn = origWarn;
   }
 });

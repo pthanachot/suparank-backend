@@ -470,6 +470,42 @@ test('Soften guard: no new number, no em dash; other actions unchanged', () => {
   assert.equal(inlineReplyProblem('프리랜서는 5월에 신고합니다.', '프리랜서는 6월에 신고합니다.', 'review-soften'), 'edit added a number that was not in the selection');
 });
 
+// Shared Soften guard cases (finding 4). Copy this table VERBATIM into
+// backend tests/reviewListActions.test.js and frontend
+// components/editor/inlineSelection softenParity test. Each row:
+// [selected, edited, expected problem code or null]. "{YEAR}" is replaced by
+// the current year at run time. Rule (the backend's, which runs before the
+// charge): em dash first: the edit may not have MORE em dashes (U+2014) than
+// the selection; then numbers: digit runs /\d+(?:[.,\s]\d+)*/g with ',' and
+// whitespace removed; every run of the edit is a run of the selection or the
+// current year.
+const SOFTEN_GUARD_CASES = [
+  ["Most freelancers keep about 1,200 receipts a year.", "Many freelancers keep a large number of receipts.", null],
+  ["Most freelancers keep about 1,200 receipts a year.", "Most freelancers keep about 1200 receipts a year.", null],
+  ["About 1 200 people filed late.", "About 1200 people filed late.", null],
+  ["Over 1,20,000 people filed late.", "Over 120000 people filed late.", null],
+  ["Prices rose 2.5 percent last year.", "Prices rose 5 percent last year.", "number-added"],
+  ["Prices rose 2.5 percent last year.", "Prices rose about 2.5 percent.", null],
+  ["Most keep 1,200 receipts.", "About 80% keep receipts.", "number-added"],
+  ["Most keep 1,200 receipts.", "In {YEAR}, most keep many receipts.", null],
+  ["Freelancers keep receipts.", "Freelancers keep receipts — many of them.", "em-dash"],
+  ["Freelancers — most of them — keep 1,200 receipts.", "Freelancers — most of them — keep many receipts.", null],
+  ["Freelancers — most of them keep 1,200 receipts.", "Freelancers — most — keep many receipts.", "em-dash"],
+  ["Most keep 1,200 receipts.", "About 80% keep receipts — says a survey.", "em-dash"],
+  ["ผู้มีรายได้กว่า 2 ล้านคน", "ผู้มีรายได้จำนวนมาก", null],
+  ["프리랜서는 5월에 신고합니다.", "프리랜서는 6월에 신고합니다.", "number-added"],
+];
+
+test('Soften guard: the shared case table (the editor asserts the same rows)', () => {
+  const { inlineReplyProblem } = require('../src/services/inlineEditValidation');
+  const ERROR_TEXT = { 'number-added': 'edit added a number that was not in the selection', 'em-dash': 'edit used an em dash' };
+  const year = String(new Date().getFullYear());
+  for (const [sel, edited, want] of SOFTEN_GUARD_CASES) {
+    const e = edited.replace('{YEAR}', year);
+    assert.equal(inlineReplyProblem(sel, e, 'review-soften'), want ? ERROR_TEXT[want] : null, `${sel} -> ${e}`);
+  }
+});
+
 test('Soften goes through the inline-edit route: same gate and credit estimator, action id accepted', () => {
   const line = routeLine('ai/inline-edit');
   assert.match(line, /rc\('aiChat', estInlineEdit\)/, 'billed exactly like any inline edit');

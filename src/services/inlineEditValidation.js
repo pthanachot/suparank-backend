@@ -53,17 +53,21 @@ const PROBLEM_ERRORS = {
   'em-dash': 'edit used an em dash',
 };
 
-// V8 review list "Soften" (action "review-soften"): the reply may not bring a
-// number of its own (each one is in the selection or is the current year) and
-// may not use an em dash. Same rule as the engine (cursor/review_soften.go).
+// V8 review list "Soften" (action "review-soften"): the reply may not add an
+// em dash (the ones the selection already had may stay: refusing them would
+// cost the writer a billed retry) and may not bring a number of its own (each
+// digit run is in the selection or is the current year). The editor runs the
+// same rule (components/editor/inlineSelection.ts) and both repos assert the
+// same case table (SOFTEN_GUARD_CASES in tests/reviewListActions.test.js).
 const REVIEW_SOFTEN_ACTION = 'review-soften';
 function digitRuns(s) {
   const out = new Set();
   for (const m of s.match(/\d+(?:[.,\s]\d+)*/g) || []) out.add(m.replace(/[,\s]/g, ''));
   return out;
 }
+const emDashes = (s) => s.split('\u2014').length - 1;
 function softenProblem(selectedMd, editedMd) {
-  if (editedMd.includes('\u2014')) return 'em-dash';
+  if (emDashes(editedMd) > emDashes(selectedMd)) return 'em-dash';
   const have = digitRuns(selectedMd);
   const year = String(new Date().getFullYear());
   for (const n of digitRuns(editedMd)) if (!have.has(n) && n !== year) return 'number-added';

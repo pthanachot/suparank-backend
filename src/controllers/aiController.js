@@ -1078,6 +1078,35 @@ function toSetupClientError(err) {
   return clientPresenter.codedError('ai_start_failed', err);
 }
 
+/**
+ * QA D2: answer a failed credit reservation (creditService.preDeduct). Pre-fix
+ * every error here became "402 INSUFFICIENT_CREDITS", so a database write
+ * conflict told a writer holding ~50,000 credits they had run out.
+ *  - genuine shortfall → 402 INSUFFICIENT_CREDITS with the credit service text
+ *    (unchanged; the only case that may ever say "insufficient");
+ *  - CREDITS_BUSY (conflicts outlasted the retries, nothing committed) → 503
+ *    credits_busy with the presenter's copy;
+ *  - anything else → the presenter, exactly as other handler errors are
+ *    (CREDITS_UNCONFIRMED included: 500 + reference, never "Nothing was charged").
+ * Every non-402 answer is logged as ONE line with the run id and the reference
+ * (ids and codes only: describeReserveError never prints the error object or a
+ * database message, which for a duplicate key quotes the document's values).
+ */
+function answerCreditReserveFailure(res, creditErr, { scope, runId, ids = '' }) {
+  if (creditService.isInsufficientCreditsError(creditErr)) {
+    return res.status(402).json({ error: creditErr.message, code: 'INSUFFICIENT_CREDITS' });
+  }
+  // D2 review: `quiet` does not cover the presenter's reference path, which
+  // logged the whole error object as a second line; the line below carries the
+  // reference instead.
+  const p = clientPresenter.presentError(creditErr, { scope, quiet: true, log: () => {} });
+  console.error(
+    `[credit] reservation failed scope=${scope} run=${runId || 'n/a'}${ids ? ` ${ids}` : ''} answer=${p.status}/${p.code}` +
+    `${p.ref ? ` ref=${p.ref}` : ''} cause=${creditService.describeReserveError(creditErr)}`,
+  );
+  return res.status(p.status).json(clientPresenter.errorBody(p));
+}
+
 async function setupSession(content, { avatarId, reuseSession, secondary, memoryRun = true } = {}) {
   const contentId = content._id.toString();
   let sessionId;
@@ -1854,10 +1883,8 @@ const chat = async (req, res) => {
         );
         creditTxId = result.transactionId;
       } catch (creditErr) {
-        return res.status(402).json({
-          error: creditErr.message,
-          code: 'INSUFFICIENT_CREDITS',
-        });
+        // D2: 402 only for a genuine shortfall; busy → 503 credits_busy.
+        return answerCreditReserveFailure(res, creditErr, { scope: 'ai.chat.credits', runId });
       }
     }
 
@@ -2426,10 +2453,9 @@ const agent = async (req, res) => {
         );
         creditTxId = result.transactionId;
       } catch (creditErr) {
-        return res.status(402).json({
-          error: creditErr.message,
-          code: 'INSUFFICIENT_CREDITS',
-        });
+        // D2: 402 only for a genuine shortfall; busy → 503 credits_busy. The
+        // finally frees the registry slot and the document lock either way.
+        return answerCreditReserveFailure(res, creditErr, { scope: 'ai.agent.credits', runId });
       }
     }
 
@@ -3303,7 +3329,8 @@ const generateImage = async (req, res) => {
 // R15: fast Cmd+K-style edit for the editor's quick actions (Rewrite / Expand /
 // Make Shorter / Improve Readability). ONE validation-model call — no agent
 // loop, no ~8K-token chat overhead. On ANY engine failure this returns non-200
-// so the client transparently falls back to the chat path. Feature/permission/
+// and the editor reports the failure, changing nothing (there is no chat
+// fallback since B68/B69: it pasted the agent's summary). Feature/permission/
 // credit gates match chat (rc('aiChat', …)); the charge is settled to the SAME
 // aiChatMessage cost, so users pay the same as the prior chat-based path.
 // ─────────────────────────────────────────────────────────────
@@ -3338,9 +3365,9 @@ const inlineEdit = async (req, res) => {
       return res.status(400).json({ error: 'instruction is required' });
     }
     // R3: input caps. The engine's inline path has a 2000-token output budget;
-    // a selection beyond ~6000 BYTES will truncate mid-sentence. Non-200 here
-    // makes the editor fall back to the chat path, which has no such budget —
-    // same UX, correct result. Byte length (not .length UTF-16 units) so this
+    // a selection beyond ~6000 BYTES will truncate mid-sentence. The 422 here
+    // makes the editor ask for a shorter selection (no chat fallback since
+    // B68/B69). Byte length (not .length UTF-16 units) so this
     // cap matches the engine's Go len() exactly — CJK text would otherwise
     // pass here and waste the round-trip before the engine rejects it.
     if (Buffer.byteLength(selectedText, 'utf8') > 6000) {
@@ -3362,14 +3389,14 @@ const inlineEdit = async (req, res) => {
       // engine document — the editor applies on accept.
       result = await writingEngine.inlineEdit(sessionId, engineArgs);
     } catch (err) {
-      // Engine unreachable / timeout / 5xx → 502 so the client falls back to chat.
+      // Engine unreachable / timeout / 5xx → 502; the editor reports a failed edit.
       console.error('[inline-edit] engine call failed:', err.message);
       return res.status(502).json({ error: 'inline edit failed' });
     }
 
     // Engine ran but produced no usable edit — e.g. selectedText not found in the
     // document (unsaved editor edits), or the model returned the text unchanged.
-    // 422 → the client falls back to the chat path.
+    // 422 → the editor reports it and changes nothing.
     // AI cost ledger (Phase 1) — real tokens from the engine's FastUsage.
     // Detached so it never delays the response; only recorded when the engine
     // reported a serving model (else the registry would price it at 0).
@@ -3448,9 +3475,13 @@ const inlineEdit = async (req, res) => {
         creditService.settle(transactionId, Math.min(actual, reserved)).catch((e) =>
           console.error('[credit] inline-edit settle failed:', e.message));
       } catch (creditErr) {
-        // Balance vanished between the gate and the charge (rare). The edit
-        // already ran engine-side; surface 402 so the client can react.
-        return res.status(402).json({ error: creditErr.message, code: 'INSUFFICIENT_CREDITS' });
+        // Balance vanished between the gate and the charge (rare): 402 so the
+        // client can react. D2: a busy credit store is a 503 credits_busy, not
+        // a 402. The edit already ran engine-side; nothing was charged (an
+        // unconfirmed commit that could not be read back is a 500 + reference).
+        return answerCreditReserveFailure(res, creditErr, {
+          scope: 'ai.inline-edit.credits', ids: `content=${content._id} session=${sessionId}`,
+        });
       }
     }
 

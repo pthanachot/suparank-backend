@@ -497,6 +497,19 @@ test('the backend policy list matches the engine (policy.go), when the engine re
   assert.deepEqual([...ENGINE_EDIT_POLICIES].sort(), engine);
 });
 
+// W1 (live test 2026-11-22): /research could not call ResearchTool, the one
+// tool that returns cited, current notes. It now can, still under "additive",
+// and an instruction still removes only AskUserTool.
+test('resolveAgentRun: /research is offered ResearchTool and keeps its additive policy', () => {
+  const run = (instruction) => resolveAgentRun({ mode: 'sequential', commandName: 'research', instruction }, null, []);
+  assert.ok(COMMAND_TOOLS.research.includes('ResearchTool'), 'the server registry lists ResearchTool for /research');
+  assert.ok(run().allowedTools.includes('ResearchTool'));
+  assert.ok(run('expert tips on choosing a CRM').allowedTools.includes('ResearchTool'));
+  assert.equal(run().editPolicy, 'additive');
+  assert.ok(!run().allowedTools.includes('ReplaceSection') && !run().allowedTools.includes('WriteTool'),
+    '/research edits only through EditTool, which the additive policy guards');
+});
+
 test('resolveAgentRun: /super-headings runs under "headings"; /faq and /research under "additive"; "none" is never sent', () => {
   const run = (commandName) => resolveAgentRun({ mode: 'sequential', commandName }, null, []);
   assert.equal(run('super-headings').editPolicy, 'headings');

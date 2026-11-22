@@ -132,7 +132,9 @@ const COMMAND_TOOLS = {
   title: ['AskUserTool', 'EditTool'],
   grammar: ['EditTool'],
   'auto-optimize': ['AskUserTool', 'EditTool', 'ReplaceSection'],
-  research: ['AskUserTool', 'WebSearchTool', 'WebFetchTool', 'EditTool'],
+  // ResearchTool (Sonar): cited, current notes. The engine caps it at
+  // RESEARCH_MAX_CALLS_PER_RUN calls per run (default 3).
+  research: ['AskUserTool', 'WebSearchTool', 'WebFetchTool', 'ResearchTool', 'EditTool'],
   'alt-text': ['EditTool'],
   faq: ['AskUserTool', 'EditTool'],
   'external-link': ['AskUserTool', 'WebSearchTool', 'WebFetchTool', 'EditTool'],

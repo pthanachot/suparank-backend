@@ -36,6 +36,13 @@ const ERROR_COPY = Object.freeze({
     retryable: true,
     status: 409,
   },
+  // QA D2: the credit reservation kept hitting write conflicts (parallel runs
+  // in one org). No transaction committed. Never a 402: the writer has credits.
+  credits_busy: {
+    message: 'Your credits could not be checked just now. Nothing was charged. Please try again.',
+    retryable: true,
+    status: 503,
+  },
   request_rejected: {
     message: 'That request could not be completed. Refresh the page and try again.',
     retryable: false,

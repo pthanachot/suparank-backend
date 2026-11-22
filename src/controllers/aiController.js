@@ -31,6 +31,7 @@ const tierService = require('../services/tierService');
 const threadService = require('../services/threadService');
 const { storedCommandReply } = require('../services/commandRunReply');
 const clientPresenter = require('../services/clientPresenter');
+const { sanitizeReviewList } = require('../services/reviewList');
 const { tierToPreset } = require('../config/modelPreset');
 
 /**
@@ -306,6 +307,13 @@ function makeUsageTap() {
   // completion.refusedEdits). Read when the assistant row is stored.
   let refusedEdits = 0;
   let refusedReason = '';
+  // "Review before publishing": the engine's review_list event (article runs
+  // only), or the same object on complete.completion.reviewList. The event is
+  // forwarded untouched like every other non-error event; this only keeps a
+  // stored copy for the content item (services/reviewList). Last one wins, and
+  // the dedicated event wins over the completion copy. null = the run sent none.
+  let reviewListFromEvent = null;
+  let reviewListFromCompletion = null;
   return {
     /**
      * Observe a chunk of engine SSE bytes and return the bytes to forward to
@@ -375,6 +383,14 @@ function makeUsageTap() {
           }
           if (ev && ev.type === 'complete') {
             if (typeof ev.fullText === 'string' && ev.fullText) lastFullText = ev.fullText;
+            if (ev.completion && ev.completion.reviewList) {
+              const fromCompletion = sanitizeReviewList(ev.completion.reviewList);
+              if (fromCompletion) reviewListFromCompletion = fromCompletion;
+            }
+          }
+          if (ev && ev.type === 'review_list') {
+            const fromEvent = sanitizeReviewList(ev.reviewList);
+            if (fromEvent) reviewListFromEvent = fromEvent;
           }
           if (ev && ev.type === 'complete' && ev.completion && typeof ev.completion.documentChanged === 'boolean') {
             // Review: the engine compares against the start of ITS turn loop.
@@ -499,6 +515,11 @@ function makeUsageTap() {
     lastDocumentContent() {
       return lastDocumentContent;
     },
+    // The run's review list in its stored shape, or null when the run sent none
+    // (chat replies, commands, an old engine, a run stopped before its end).
+    reviewList() {
+      return reviewListFromEvent || reviewListFromCompletion;
+    },
     // Threads Phase 1: the run's full assistant text (all text turns joined),
     // with the last complete.fullText as fallback ("Cancelled" is deliberately
     // NOT text the model wrote — never fall back to it when segments exist).
@@ -545,6 +566,26 @@ function makeUsageTap() {
     // Wave 0 (§4c-3): exposed for persistUsage — see startedAt above.
     startedAt,
   };
+}
+
+/**
+ * Store a run's review list on its content item (Content.reviewList), replacing
+ * the previous one. `list` is the tap's sanitized copy; null (the run sent no
+ * list) writes nothing. Best-effort: a failed write is logged, never thrown,
+ * because the list already reached the open editor through the stream.
+ */
+async function persistReviewList(contentId, list, runId) {
+  if (!contentId || !list) return false;
+  try {
+    await Content.updateOne(
+      { _id: contentId },
+      { $set: { reviewList: { ...list, runId: runId || '', at: new Date() } } },
+    );
+    return true;
+  } catch (e) {
+    console.warn('[review-list] store failed (non-fatal):', e.message);
+    return false;
+  }
 }
 
 /**
@@ -2855,6 +2896,13 @@ const agent = async (req, res) => {
         console.error('[agent] setting chat mode after the draft failed (non-fatal):', e.message);
       }
     }
+    // "Review before publishing": keep this run's list on the content item so a
+    // reload can show it. A new list replaces the old one (an empty list too:
+    // it says the new draft has nothing to check). A run that sent no list
+    // (chat, commands, an old engine, a Stop before the end) leaves the stored
+    // one alone, and a reverted run's list describes text that is gone. Awaited
+    // before the stream closes, so a reload right after the run reads it.
+    if (!revertFinal) await persistReviewList(content._id, usageTap.reviewList(), runId);
     if (revertFinal && wroteDocument) {
       // Names the class rather than asserting inlineAction: an /image revert is
       // billed base + images (Phase 3), so the old wording told operators a
@@ -4392,7 +4440,7 @@ async function resyncBriefIfActive(contentId) {
 module.exports = { chat, agent, generateImage, inlineEdit, INLINE_EDIT_COST_ACTION, autocomplete, rehostImage, uploadImage, clarifyAnswer, planConfirm, steer, stopRevert, stopRun, runOutcome, engineContent, runStatus, getThread, newThread, listThreads, activateThread, renameThread, deleteThread, listSkills, resyncBriefIfActive,
   // Exported for test coverage (cost-ledger usage tap + Phase-4 preset resolver).
   // Not part of the runtime API surface.
-  makeUsageTap, resolvePreset, clampAgentBudget,
+  makeUsageTap, resolvePreset, clampAgentBudget, persistReviewList,
   checkArticleAllowance, commitArticleGeneration, generationOutcome, MAX_COVERED_REGENERATIONS,
   // Exported so tests can seed the content→session binding (resume tenancy)
   // and pin the W2-b doc-write marker's session guard.

@@ -389,6 +389,13 @@ const contentSchema = new mongoose.Schema(
       at: { type: Date, default: null },
     },
 
+    // "Review before publishing": the latest article run's checklist from the
+    // writing engine ({ total, items[{kind,severity,text,heading,message}],
+    // runId, at }), shaped by services/reviewList and written at stream end by
+    // aiController.persistReviewList. Each new list replaces the previous one.
+    // No default: rows written before this read as "no list".
+    reviewList: { type: mongoose.Schema.Types.Mixed, default: undefined },
+
     // Scheduling
     publishedAt: Date,
     scheduledAt: Date,

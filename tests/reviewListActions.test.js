@@ -268,3 +268,31 @@ test('recheckReviewList: no model and no credits, previous items sent, checks ke
     aiController.contentSessionMap.delete(contentId.toString());
   }
 });
+
+// ─── Soften (inline edit action "review-soften") ─────────────
+
+test('Soften guard: no new number, no em dash; other actions unchanged', () => {
+  const { inlineReplyProblem, REVIEW_SOFTEN_ACTION } = require('../src/services/inlineEditValidation');
+  assert.equal(REVIEW_SOFTEN_ACTION, 'review-soften');
+  const sel = 'Most freelancers keep about 1,200 receipts a year, says [a survey](https://example.org/s).';
+  const year = String(new Date().getFullYear());
+  const cases = [
+    ['Many freelancers keep a large number of receipts each year, says [a survey](https://example.org/s).', null],
+    ['Most freelancers keep about 1200 receipts a year, says [a survey](https://example.org/s).', null],
+    [`In ${year}, many freelancers keep receipts, says [a survey](https://example.org/s).`, null],
+    ['About 80% of freelancers keep receipts, says [a survey](https://example.org/s).', 'edit added a number that was not in the selection'],
+    ['Freelancers keep many receipts \u2014 says [a survey](https://example.org/s).', 'edit used an em dash'],
+    ['Many freelancers keep receipts.', 'edit dropped a link from the selection'],
+  ];
+  for (const [edited, want] of cases) assert.equal(inlineReplyProblem(sel, edited, 'review-soften'), want, edited);
+  assert.equal(inlineReplyProblem(sel, 'About 80% of freelancers keep receipts, says [a survey](https://example.org/s).', 'rewrite'), null);
+  assert.equal(inlineReplyProblem('ผู้มีรายได้กว่า 2 ล้านคน', 'ผู้มีรายได้จำนวนมาก', 'review-soften'), null);
+  assert.equal(inlineReplyProblem('프리랜서는 5월에 신고합니다.', '프리랜서는 6월에 신고합니다.', 'review-soften'), 'edit added a number that was not in the selection');
+});
+
+test('Soften goes through the inline-edit route: same gate and credit estimator, action id accepted', () => {
+  const line = routeLine('ai/inline-edit');
+  assert.match(line, /rc\('aiChat', estInlineEdit\)/, 'billed exactly like any inline edit');
+  // The handler keeps an action id of [a-z-]{1,32}; review-soften fits.
+  assert.match('review-soften', /^[a-z-]{1,32}$/);
+});

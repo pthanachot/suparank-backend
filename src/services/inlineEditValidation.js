@@ -49,7 +49,26 @@ const PROBLEM_ERRORS = {
   'bold-wrapper': 'edit changed the formatting of the whole selection',
   'meta-comment': 'model returned commentary instead of replacement text',
   'block-markup': 'edit added paragraph breaks to an inline selection',
+  'number-added': 'edit added a number that was not in the selection',
+  'em-dash': 'edit used an em dash',
 };
+
+// V8 review list "Soften" (action "review-soften"): the reply may not bring a
+// number of its own (each one is in the selection or is the current year) and
+// may not use an em dash. Same rule as the engine (cursor/review_soften.go).
+const REVIEW_SOFTEN_ACTION = 'review-soften';
+function digitRuns(s) {
+  const out = new Set();
+  for (const m of s.match(/\d+(?:[.,\s]\d+)*/g) || []) out.add(m.replace(/[,\s]/g, ''));
+  return out;
+}
+function softenProblem(selectedMd, editedMd) {
+  if (editedMd.includes('\u2014')) return 'em-dash';
+  const have = digitRuns(selectedMd);
+  const year = String(new Date().getFullYear());
+  for (const n of digitRuns(editedMd)) if (!have.has(n) && n !== year) return 'number-added';
+  return null;
+}
 
 /**
  * @param {string} selectedMd  the selection as inline Markdown
@@ -68,7 +87,8 @@ function inlineReplyProblem(selectedMd, editedMd, actionId) {
     }
   }
   if (!problem && /\n\s*\n/.test(editedMd.trim()) && !/\n\s*\n/.test(selectedMd.trim())) problem = 'block-markup';
+  if (!problem && actionId === REVIEW_SOFTEN_ACTION) problem = softenProblem(selectedMd, editedMd);
   return problem ? PROBLEM_ERRORS[problem] : null;
 }
 
-module.exports = { inlineReplyProblem };
+module.exports = { inlineReplyProblem, REVIEW_SOFTEN_ACTION };

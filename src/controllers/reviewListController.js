@@ -9,7 +9,8 @@
  *
  * null (or 'open') clears the mark. No model call and no credits: the route
  * sits with the content routes and has their gate (content:update, lock).
- * Responds { reviewList } (the stored list as the editor reads it).
+ * Responds { reviewList } (the stored list as the editor reads it, read back
+ * after this write: other marks saved meanwhile are in it).
  */
 
 const Content = require('../models/Content');
@@ -40,26 +41,29 @@ async function setItemCheck(req, res) {
     // A list stored with ids takes a one-field write, so two quick marks never
     // undo each other; the filter skips a newer list that dropped the item. An
     // older list (stored before ids) is rewritten once with the ids, while it
-    // is still the same list (its `at`).
+    // is still the same list (its `at`). The answer is the stored list AFTER
+    // the write, so it carries marks other requests saved meanwhile.
     const storedHasIds = Array.isArray(raw.items) && raw.items.some((i) => i && i.id === itemId);
-    let r;
+    const after = { returnDocument: 'after', projection: { reviewList: 1 }, lean: true };
+    let doc;
     if (storedHasIds) {
       const path = `reviewList.checks.${itemId}`;
-      r = await Content.updateOne(
+      doc = await Content.findOneAndUpdate(
         { _id: content._id, 'reviewList.items.id': itemId },
         state ? { $set: { [path]: state } } : { $unset: { [path]: '' } },
+        after,
       );
     } else {
       const filter = { _id: content._id };
       if (raw.at) filter['reviewList.at'] = raw.at;
       const next = { ...list, checks };
       delete next.at;
-      r = await Content.updateOne(filter, { $set: { reviewList: { ...next, at: raw.at || new Date() } } });
+      doc = await Content.findOneAndUpdate(filter, { $set: { reviewList: { ...next, at: raw.at || new Date() } } }, after);
     }
-    if (r && r.matchedCount === 0) {
+    if (!doc) {
       return res.status(409).json({ error: 'The review list changed. Reload it and try again.' });
     }
-    return res.json({ reviewList: { ...list, checks } });
+    return res.json({ reviewList: storedReviewList(doc.reviewList) || { ...list, checks } });
   } catch (err) {
     console.error('[review-list] check mark failed:', err.message);
     return res.status(500).json({ error: 'Could not save the check' });

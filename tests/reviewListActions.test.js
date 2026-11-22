@@ -279,15 +279,29 @@ const STORED = () => ({
   at: new Date(1000),
 });
 
-async function withContent(content, updateResult, fn) {
-  const origFind = Content.findByNumber;
-  const origUpdate = Content.updateOne;
+/**
+ * `content` is what the route reads. mode 'apply': the write matches and is
+ * applied to a copy of the stored document (after `between`, another
+ * request's write that lands first); null: the write matches nothing.
+ */
+async function withContent(content, mode, fn, between = () => {}) {
+  const orig = { findByNumber: Content.findByNumber, updateOne: Content.updateOne, findOneAndUpdate: Content.findOneAndUpdate };
   const calls = [];
+  const mem = content ? { _id: content._id, reviewList: content.reviewList ? clone(content.reviewList) : undefined } : null;
+  const write = (filter, update, opts) => {
+    calls.push({ filter, update, opts });
+    if (mode !== 'apply' || !mem) return false;
+    between(mem);
+    applyUpdate(mem, update);
+    return true;
+  };
   Content.findByNumber = async () => content;
-  Content.updateOne = async (filter, update) => { calls.push({ filter, update }); return updateResult; };
-  try { return await fn(calls); } finally {
-    Content.findByNumber = origFind;
-    Content.updateOne = origUpdate;
+  Content.updateOne = async (filter, update) => ({ matchedCount: write(filter, update) ? 1 : 0 });
+  Content.findOneAndUpdate = async (filter, update, opts) => (write(filter, update, opts) ? clone(mem) : null);
+  try { return await fn(calls, mem); } finally {
+    Content.findByNumber = orig.findByNumber;
+    Content.updateOne = orig.updateOne;
+    Content.findOneAndUpdate = orig.findOneAndUpdate;
   }
 }
 
@@ -317,7 +331,7 @@ test('setItemCheck: 404 without content, list or item; 403 locked', async () => 
 test('setItemCheck: one-field write guarded by the item, clear with null, 409 when the list moved on', async () => {
   const content = { _id: new ObjectId(), reviewList: STORED() };
   let res = mockRes();
-  await withContent(content, { matchedCount: 1 }, async (calls) => {
+  await withContent(content, 'apply', async (calls) => {
     await setItemCheck(checkReq('215b0b14f3f3', { state: 'removed' }), res);
     assert.equal(res.statusCode, 200);
     assert.deepEqual(calls[0].filter, { _id: content._id, 'reviewList.items.id': '215b0b14f3f3' });
@@ -325,14 +339,29 @@ test('setItemCheck: one-field write guarded by the item, clear with null, 409 wh
     assert.deepEqual(res.body.reviewList.checks, { abcdefabcdef: 'checked', '215b0b14f3f3': 'removed' });
   });
   res = mockRes();
-  await withContent(content, { matchedCount: 1 }, async (calls) => {
+  await withContent(content, 'apply', async (calls) => {
     await setItemCheck(checkReq('abcdefabcdef', { state: null }), res);
     assert.deepEqual(calls[0].update, { $unset: { 'reviewList.checks.abcdefabcdef': '' } });
     assert.deepEqual(res.body.reviewList.checks, {});
   });
   res = mockRes();
-  await withContent(content, { matchedCount: 0 }, () => setItemCheck(checkReq('215b0b14f3f3', { state: 'checked' }), res));
+  await withContent(content, null, () => setItemCheck(checkReq('215b0b14f3f3', { state: 'checked' }), res));
   assert.equal(res.statusCode, 409);
+});
+
+test('setItemCheck: answers with the stored list after the write, so a mark saved meanwhile is in it', async () => {
+  const content = { _id: new ObjectId(), reviewList: STORED() };
+  const res = mockRes();
+  // Another tab changes abcdefabcdef after this request read the list and
+  // before its own write lands.
+  const between = (d) => { d.reviewList.checks.abcdefabcdef = 'sourced'; };
+  await withContent(content, 'apply', async (calls, mem) => {
+    await setItemCheck(checkReq('215b0b14f3f3', { state: 'removed' }), res);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(mem.reviewList.checks, { abcdefabcdef: 'sourced', '215b0b14f3f3': 'removed' });
+    assert.deepEqual(res.body.reviewList.checks, { abcdefabcdef: 'sourced', '215b0b14f3f3': 'removed' }, 'the response is the document after the write');
+    assert.equal(calls[0].opts && calls[0].opts.returnDocument, 'after');
+  }, between);
 });
 
 test('setItemCheck: a list stored before ids is rewritten once with its ids, guarded by its time', async () => {
@@ -341,7 +370,7 @@ test('setItemCheck: a list stored before ids is rewritten once with its ids, gua
   delete legacy.checks;
   const content = { _id: new ObjectId(), reviewList: legacy };
   const res = mockRes();
-  await withContent(content, { matchedCount: 1 }, async (calls) => {
+  await withContent(content, 'apply', async (calls) => {
     await setItemCheck(checkReq('215b0b14f3f3', { state: 'checked' }), res);
     assert.equal(res.statusCode, 200);
     assert.deepEqual(calls[0].filter, { _id: content._id, 'reviewList.at': legacy.at });
@@ -349,7 +378,12 @@ test('setItemCheck: a list stored before ids is rewritten once with its ids, gua
     assert.equal(written.items[0].id, '215b0b14f3f3');
     assert.deepEqual(written.checks, { '215b0b14f3f3': 'checked' });
     assert.equal(written.runId, 'run-1');
+    assert.deepEqual(res.body.reviewList.checks, { '215b0b14f3f3': 'checked' });
   });
+  // The list moved on (a newer `at`): 409, nothing written.
+  const res2 = mockRes();
+  await withContent(content, null, () => setItemCheck(checkReq('215b0b14f3f3', { state: 'checked' }), res2));
+  assert.equal(res2.statusCode, 409);
 });
 
 // ─── Check again ─────────────────────────────────────────────

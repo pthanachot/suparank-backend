@@ -1278,6 +1278,29 @@ test('draft complete by conformance: a nudges_exhausted ending with every planne
   assert.equal(unknown.captured.modeSet, null);
 });
 
+test('draft complete by conformance (v6): 20 to 50% word drift does not hold the draft back; a stub section does', async () => {
+  const words = (n) => Array(n).fill('word').join(' ');
+  const planDoc = { sections: [
+    { id: 's1', heading: 'Intro', headingLevel: 2, wordTarget: 100 },
+    { id: 's2', heading: 'Pricing', headingLevel: 2, wordTarget: 100 },
+  ] };
+  const ending = (doc) => [
+    { type: 'document_diff', patches: [{ op: 'replace' }], documentContent: doc },
+    { type: 'complete', completion: { stopReason: 'nudges_exhausted', documentChanged: true } },
+  ];
+  const stamped = { activePlanId: P1, articleGeneratedAt: new Date(), articleGeneratedPlanId: P1, articleQuotaState: 'counted', articleGenIncomplete: true, articleGenCoveredCount: 0 };
+  // 65% and 145% of budget: the engine's own gate calls this finished.
+  const drifted = `# Title\n\n## Intro\n\n${words(65)}\n\n## Pricing\n\n${words(145)}\n`;
+  const done = await draftRun(NEW_SHAPE, { contentOver: stamped, quota: FREE_2_OF_3, events: ending(drifted), planDoc });
+  assert.equal(done.captured.modeSet?.mode, 'chat', 'moderate length drift is advisory');
+  assert.deepEqual(done.captured.stamped, { articleGenIncomplete: false });
+  // 20% of budget is a stub, not a written section.
+  const stub = `# Title\n\n## Intro\n\n${words(100)}\n\n## Pricing\n\n${words(20)}\n`;
+  const notDone = await draftRun(NEW_SHAPE, { contentOver: stamped, quota: FREE_2_OF_3, events: ending(stub), planDoc });
+  assert.equal(notDone.captured.modeSet, null, 'a stub section keeps execute mode');
+  assert.equal(notDone.captured.stamped, null);
+});
+
 test('a non-draft run never changes the mode', async () => {
   const { captured } = await runAgent({
     content: baseContent({ mode: 'chat', activePlanId: P1, articleGeneratedPlanId: P1 }),

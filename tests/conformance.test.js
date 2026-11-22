@@ -144,3 +144,59 @@ describe('summarize', () => {
     assert.match(s, /1 info/);
   });
 });
+
+// ─── v6 finish rule (engine openDrift / stubUndershootPercent) ─────────
+//
+// The engine (strategy_execute.go) no longer lets word length block a draft
+// from finishing: only a stub (under 40% of the section's budget), a missing
+// planned section or a repeated planned section does. The backend decides
+// "finished" itself when a draft run ends on another soft stop, so it must use
+// the same rule. blockingDrift stays as it was (parity fixture).
+describe('openDrift: the finish gate of a draft (v6)', () => {
+  const conformance = require('../src/services/conformance');
+  const doc = (parts) => parts.map(([h, n]) => `## ${h}\n\n${repeatWords(n)}\n`).join('\n');
+  const open = (markdown, sections) => conformance.openDrift(computeDrift(markdown, plan(sections)).violations);
+
+  it('exports the engine threshold', () => {
+    assert.equal(conformance.STUB_UNDERSHOOT_PERCENT, 40);
+  });
+
+  it('20 to 50% word drift does not block finishing (blockingDrift still lists it)', () => {
+    const sections = [sec('a', 'Alpha', 100), sec('b', 'Beta', 100)];
+    const markdown = doc([['Alpha', 70], ['Beta', 130]]);
+    const drift = computeDrift(markdown, plan(sections));
+    assert.equal(drift.blocking.length, 2, 'blockingDrift is unchanged: two word_budget_drift warnings');
+    assert.deepEqual(open(markdown, sections), []);
+  });
+
+  it('an undershoot at or above 40% of the budget does not block; under 40% (a stub) does', () => {
+    const sections = [sec('a', 'Alpha', 100), sec('b', 'Beta', 100)];
+    assert.deepEqual(open(doc([['Alpha', 45], ['Beta', 40]]), sections), []);
+    const stub = open(doc([['Alpha', 45], ['Beta', 39]]), sections);
+    assert.equal(stub.length, 1);
+    assert.equal(stub[0].type, 'word_budget_undershoot');
+    assert.equal(stub[0].sectionId, 'b');
+  });
+
+  it('an overshoot past 150% does not block', () => {
+    const sections = [sec('a', 'Alpha', 100)];
+    assert.deepEqual(open(doc([['Alpha', 400]]), sections), []);
+  });
+
+  it('a missing planned section and a repeated planned section still block', () => {
+    const sections = [sec('a', 'Alpha', 50), sec('b', 'Beta', 50)];
+    const missing = open(doc([['Alpha', 50]]), sections);
+    assert.deepEqual(missing.map((v) => v.type), ['missing_section']);
+    const repeated = open(doc([['Alpha', 25], ['Alpha', 25], ['Beta', 50]]), sections);
+    assert.deepEqual(repeated.map((v) => v.type), ['duplicate_section']);
+    assert.equal(repeated[0].sectionId, 'a');
+  });
+
+  it('the numbers behind the stub rule stay off the wire shape', () => {
+    const drift = computeDrift(doc([['Alpha', 10]]), plan([sec('a', 'Alpha', 100)]));
+    const v = drift.violations[0];
+    assert.equal(v.type, 'word_budget_undershoot');
+    assert.deepEqual(Object.keys(v).sort(), ['detail', 'heading', 'sectionId', 'severity', 'type']);
+    assert.equal(JSON.stringify(v).includes('"words"'), false);
+  });
+});

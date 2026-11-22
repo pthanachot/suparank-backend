@@ -25,6 +25,11 @@
  *   (d) unplanned sections and repeats among the writer's own sections do not
  *       block completion (`blocking` / blockingDrift).
  *
+ * v6 finish rule (engine openDrift): word length no longer keeps a draft from
+ * being finished. Only a stub (under STUB_UNDERSHOOT_PERCENT of the budget), a
+ * missing planned section or a repeated planned section do. That is
+ * openDrift(); blockingDrift and the severity ladder above are unchanged.
+ *
  * Returns: { ok, violations: [{type, sectionId?, heading?, severity, detail}], blocking, summary }
  */
 
@@ -242,6 +247,7 @@ function computeDrift(documentMarkdown, plan) {
     const ds = { ...found };
     if (atLevel.count > 0) ds.wordCount = atLevel.words;
     if (ps.wordTarget && ps.wordTarget > 0) {
+      const before = violations.length;
       const ratio = ds.wordCount / ps.wordTarget;
       const delta = Math.abs(ratio - 1);
       if (ratio < 0.5) {
@@ -276,6 +282,13 @@ function computeDrift(documentMarkdown, plan) {
           severity: 'info',
           detail: `Section "${ps.heading}" has ${ds.wordCount} words vs target ${ps.wordTarget} (${Math.round(delta * 100)}% off).`,
         });
+      }
+      // The finish gate (openDrift) needs the numbers: a stub or merely
+      // short. Non-enumerable, like the engine's unexported fields, so the
+      // wire shape and the parity fixture do not carry them.
+      if (violations.length > before) {
+        Object.defineProperty(violations[before], 'words', { value: ds.wordCount });
+        Object.defineProperty(violations[before], 'target', { value: ps.wordTarget });
       }
     }
   }
@@ -319,6 +332,43 @@ function blockingDrift(violations) {
   });
 }
 
+/**
+ * Port of Go's stubUndershootPercent (strategy_execute.go, v6): the one length
+ * rule that still blocks finishing. A planned section holding less than this
+ * share of its word budget is a stub, not a written section.
+ */
+const STUB_UNDERSHOOT_PERCENT = 40;
+
+/**
+ * Port of Go's advisoryDrift: drift that is shown but never blocks finishing.
+ * Word length is a guide; only a stub still blocks.
+ */
+function advisoryDrift(v) {
+  switch (v && v.type) {
+    case 'word_budget_drift':
+    case 'word_budget_overshoot':
+      return true;
+    case 'word_budget_undershoot': {
+      const target = Number(v.target) || 0;
+      const words = Number(v.words) || 0;
+      return target <= 0 || words * 100 >= target * STUB_UNDERSHOOT_PERCENT;
+    }
+    default:
+      return false;
+  }
+}
+
+/**
+ * Port of Go's openDrift: the finish gate of a draft. blockingDrift minus the
+ * advisory length items, so only a stub, a missing planned section or a
+ * repeated planned section keep a draft from being finished. The engine also
+ * drops the length item of a section the model re-sent unchanged; that is
+ * run-local state the backend never sees, so it is not mirrored here.
+ */
+function openDrift(violations) {
+  return blockingDrift(violations).filter((v) => !advisoryDrift(v));
+}
+
 function summarize(violations) {
   if (!violations.length) return '';
   let critical = 0, warn = 0, info = 0;
@@ -334,4 +384,7 @@ function summarize(violations) {
   return 'Plan drift: ' + parts.join(', ');
 }
 
-module.exports = { computeDrift, parseDocSections, summarize, blockingDrift, driftKey, countWords };
+module.exports = {
+  computeDrift, parseDocSections, summarize, blockingDrift, openDrift, advisoryDrift,
+  STUB_UNDERSHOOT_PERCENT, driftKey, countWords,
+};

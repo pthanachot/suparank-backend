@@ -5,7 +5,7 @@ const BrandVoice = require('../models/BrandVoice');
 const Avatar = require('../models/Avatar');
 const CreditTransaction = require('../models/CreditTransaction');
 const Plan = require('../models/Plan');
-const { computeDrift } = require('../services/conformance');
+const { computeDrift, openDrift } = require('../services/conformance');
 const AgentUsageLog = require('../models/AgentUsageLog');
 const GenerationSnapshot = require('../models/GenerationSnapshot');
 const { blocksToMarkdown } = require('../services/blocksToMarkdown');
@@ -2806,7 +2806,10 @@ const agent = async (req, res) => {
     // is checked against the plan with the backend's own conformance check on
     // the last document the engine streamed. A system cut or a Stop never
     // counts. Read here, before the article commit, so a finished Continue
-    // also clears the incomplete mark.
+    // also clears the incomplete mark. The engine's finish rule (openDrift,
+    // v6): word length is advisory; only a stub section (under 40% of its
+    // budget), a missing planned section or a repeated planned section mean
+    // the draft is not finished.
     let draftComplete = false;
     if (draftRun && streamCompleted && !genOutcome.userStopped && !revertFinal) {
       const stop = genOutcome.stopReason;
@@ -2817,7 +2820,7 @@ const agent = async (req, res) => {
           const doc = usageTap.lastDocumentContent();
           const plan = typeof doc === 'string' && doc.trim() ? await Plan.findById(content.activePlanId) : null;
           if (plan && Array.isArray(plan.sections) && plan.sections.length > 0) {
-            draftComplete = computeDrift(doc, plan).blocking.length === 0;
+            draftComplete = openDrift(computeDrift(doc, plan).violations).length === 0;
           }
         } catch (e) {
           console.warn('[agent] draft conformance check failed (mode left as is):', e.message);

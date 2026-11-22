@@ -184,6 +184,19 @@ const verifyOp = async (req, res, content, planContext) => {
   res.json({ results });
 };
 
+// The plan's `constraints` after a patch, in the model's shape (all three
+// limits, 0 = not stated). A removed or emptied object is "not stated". Values
+// are left to the schema to cast and validate (min 0). Anything that is not an
+// object returns null: the caller refuses the write.
+const CONSTRAINT_KEYS = ['minSections', 'maxSections', 'targetWords'];
+function constraintsFromPatch(value) {
+  if (value == null) return { minSections: 0, maxSections: 0, targetWords: 0 };
+  if (typeof value !== 'object' || Array.isArray(value)) return null;
+  const out = {};
+  for (const k of CONSTRAINT_KEYS) out[k] = value[k] == null ? 0 : value[k];
+  return out;
+}
+
 // PATCH (internal-only, /plans/active.md only — used by Go's UpdatePlan tool)
 const writeOp = async (req, res, content) => {
   const path = typeof req.query.path === 'string' ? req.query.path : '';
@@ -211,9 +224,20 @@ const writeOp = async (req, res, content) => {
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
+  // B66 limits: validateOps accepts /constraints, so the save must keep them.
+  // They were missing from this list: the write answered "Applied" and the
+  // writer's section and word limits were silently dropped.
+  const constraints = constraintsFromPatch(pojo.constraints);
+  if (!constraints) {
+    return res.status(400).json({
+      error: 'Validation failed',
+      failures: [{ path: 'constraints', message: 'constraints must be an object of minSections, maxSections and targetWords', kind: 'type' }],
+    });
+  }
+  pojo.constraints = constraints;
   const writableFields = [
     'targetAudience', 'angle', 'thesis', 'differentiation',
-    'sections', 'wordBudget', 'evidenceMap', 'sources',
+    'sections', 'wordBudget', 'constraints', 'evidenceMap', 'sources',
     'alternatives', 'risks', 'openQuestions',
   ];
   for (const f of writableFields) plan[f] = pojo[f];

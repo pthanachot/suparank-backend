@@ -643,3 +643,85 @@ describe('contextFs.verify', () => {
     assert.equal(results[1].ok, true);
   });
 });
+
+// v6 live test: ExitPlanMode refused 22 of 23 proposals. Real quotes from
+// /nlp-terms, /keywords and /competitors were refused because the model named
+// a sibling file, and "/draft/meta.md" labels were refused for their bold
+// markers. Invented paths (/aeo/questions/<slug>.md) must stay refused.
+describe('contextFs.verify: a quote found in any readable context file', () => {
+  const verifyOne = (ref, planContext = emptyPlanContext, content = makeContent()) =>
+    contextFs.verify(content, planContext, [ref])[0];
+
+  it('accepts an NLP term quoted against the other NLP terms file', () => {
+    // "onboarding flow" is a headings term; the model cited the body file.
+    const r = verifyOne({ path: '/nlp-terms/body.md', quote: 'onboarding flow', reason: 'term' });
+    assert.equal(r.ok, true, r.reason);
+    assert.equal(r.foundIn, '/nlp-terms/headings.md');
+  });
+
+  it('accepts a competitor keyword quoted against the keywords file', () => {
+    const r = verifyOne({ path: '/keywords/primary.md', quote: 'in-app', reason: 'kw' });
+    assert.equal(r.ok, true, r.reason);
+    assert.ok(r.foundIn && r.foundIn !== '/keywords/primary.md', `foundIn: ${r.foundIn}`);
+  });
+
+  it('accepts a competitor heading quoted against a different competitor', () => {
+    const content = makeContent({
+      competitorPages: [{ url: 'https://intercom.com/onboarding', h1s: ['Intercom guide'], h2s: ['What makes onboarding stick'] }],
+    });
+    const r = verifyOne({ path: '/competitors/notion.com.md', quote: 'What makes onboarding stick', reason: 'h2' }, emptyPlanContext, content);
+    assert.equal(r.ok, true, r.reason);
+    assert.equal(r.foundIn, '/competitors/intercom.com.md');
+  });
+
+  it('accepts a /draft/meta.md label quoted without its bold markers', () => {
+    const r = verifyOne({ path: '/draft/meta.md', quote: 'Title: Best SaaS Onboarding Tools 2026', reason: 'title' });
+    assert.equal(r.ok, true, r.reason);
+    assert.equal(r.foundIn, undefined, 'found in the file it names');
+  });
+
+  it("accepts a quote of a file's description line (shown in its frontmatter)", () => {
+    const r = verifyOne({ path: '/subtopics/pricing-tiers.md', quote: 'Subtopic: pricing tiers (88% coverage)', reason: 'cov' });
+    assert.equal(r.ok, true, r.reason);
+  });
+
+  it('keeps refusing a path that does not exist, even when the quote is real', () => {
+    const r = verifyOne({ path: '/aeo/questions/what-is-saas-onboarding.md', quote: 'onboarding flow', reason: 'paa' });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /not found/);
+  });
+
+  it('keeps refusing a quote that is in no context file', () => {
+    const r = verifyOne({ path: '/draft/meta.md', quote: 'measurable business results', reason: 'made up' });
+    assert.equal(r.ok, false);
+    assert.equal(r.reason, 'neither anchor nor quote resolved');
+  });
+
+  it('keeps refusing a hidden NLP term (not served in any file)', () => {
+    const content = makeContent();
+    content.benchmark.topNlpTerms.push({ term: 'secret phrase', category: 'nlp', count: 3, hidden: true });
+    const r = verifyOne({ path: '/nlp-terms/body.md', quote: 'secret phrase', reason: 'hidden' }, emptyPlanContext, content);
+    assert.equal(r.ok, false);
+  });
+
+  it("does not accept a quote only because the plan's own file repeats it", () => {
+    // /plans/active.md renders every cited quote, so it would vouch for any
+    // quote the plan makes. It must not count as a source for other paths.
+    const draft = {
+      version: 1, status: 'draft', sections: [{
+        id: 's1', heading: 'Intro', headingLevel: 2, wordTarget: 100,
+        keyPoints: [{ text: 'kp', evidence: [{ path: '/draft/meta.md', quote: 'an invented claim', reason: 'r' }] }],
+      }],
+    };
+    const planContext = { ...emptyPlanContext, draft };
+    assert.match(contextFs.read(makeContent(), planContext, '/plans/active.md').body, /an invented claim/);
+    const r = verifyOne({ path: '/draft/meta.md', quote: 'an invented claim', reason: 'r' }, planContext);
+    assert.equal(r.ok, false);
+  });
+
+  it('still refuses a ref with neither anchor nor quote', () => {
+    const r = verifyOne({ path: '/keywords/primary.md', reason: 'no evidence' });
+    assert.equal(r.ok, false);
+    assert.equal(r.reason, 'ref has neither anchor nor quote');
+  });
+});

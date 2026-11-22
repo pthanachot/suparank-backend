@@ -313,6 +313,47 @@ describe('matchQuote', () => {
     assert.equal(v.matchQuote('', 'anything'), false);
     assert.equal(v.matchQuote('something', ''), false);
   });
+
+  // v6 live test: /draft/meta.md renders "- **Title**: ..." and the model
+  // quoted "Title: ..." (no bold markers). Refused 4 times in one run.
+  it('ignores bold labels in the file (markdown emphasis)', () => {
+    const body = '- **Title**: Best Project Management Software For Small Teams\n- **Target word count**: 1600';
+    assert.equal(v.matchQuote('Title: Best Project Management Software For Small Teams', body), true);
+    assert.equal(v.matchQuote('Target word count: 1600', body), true);
+  });
+  it('ignores emphasis written in the quote, and italic and code markers', () => {
+    assert.equal(v.matchQuote('**perplexity** — 3-5 times', '- perplexity — 3-5 times (target 4)'), true);
+    assert.equal(v.matchQuote('No keyword data.', '_No keyword data._'), true);
+    assert.equal(v.matchQuote('/keywords/primary.md', 'see `/keywords/primary.md` first'), true);
+  });
+  it('ignores emphasis and whitespace together', () => {
+    assert.equal(v.matchQuote('Target   word count:\n1600', '- **Target word count**:  1600'), true);
+  });
+  it('still rejects case mismatches and absent text once emphasis is ignored', () => {
+    assert.equal(v.matchQuote('target word count', '- **Target word count**: 1600'), false);
+    assert.equal(v.matchQuote('Target word count: 2000', '- **Target word count**: 1600'), false);
+  });
+  it('keeps an underscore inside a word (it is not emphasis)', () => {
+    assert.equal(v.matchQuote('snakecase', 'a snake_case name'), false);
+    assert.equal(v.matchQuote('snake_case', 'a snake_case name'), true);
+  });
+});
+
+describe('ref identity for the evidence floor stays whitespace-only (engine parity)', () => {
+  // The engine's refIdentity (plan_completeness.go) collapses whitespace only.
+  // Two refs that differ by emphasis are two refs on both sides.
+  it('counts a bold and a plain quote of the same text as two citations', () => {
+    const plan = completePlan();
+    plan.sections[0].keyPoints = [{
+      text: 'kp',
+      evidence: [
+        { path: '/draft/meta.md', quote: '**Title**: X', reason: 'a' },
+        { path: '/draft/meta.md', quote: 'Title: X', reason: 'b' },
+      ],
+    }];
+    const r = v.validateCompleteness(plan, null);
+    assert.equal(r.failures.some((f) => f.rule === 'sections[0].evidence.density'), false);
+  });
 });
 
 describe('matchAnchor', () => {

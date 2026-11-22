@@ -287,6 +287,9 @@ function makeUsageTap() {
   // text_delta into the transcript live, so THEIR record stays the joined
   // deltas — sawTextDelta picks the branch.
   let completionFinalText = '';
+  // V8: the engine's closing message on article runs (completion.closingSummary),
+  // built from facts for every stop reason; the editor shows it whatever the stop.
+  let completionClosingSummary = '';
   let sawTextDelta = false;
   // Phase 3 (image COGS): images are billed PER IMAGE by the provider, so they
   // contribute no tokens and were invisible to this tap — the most expensive
@@ -416,6 +419,9 @@ function makeUsageTap() {
                 && typeof ev.completion.finalText === 'string' && ev.completion.finalText.trim()) {
               completionFinalText = ev.completion.finalText.trim();
             }
+            if (typeof ev.completion.closingSummary === 'string' && ev.completion.closingSummary.trim()) {
+              completionClosingSummary = ev.completion.closingSummary.trim().slice(0, 4000);
+            }
           }
           // Review (capture BUG-1/BUG-4): the engine emits exactly ONE usage
           // event per successful turn, AFTER that turn's text — the only true
@@ -527,6 +533,11 @@ function makeUsageTap() {
     // segments collapse to one — a nudged model re-stating its answer verbatim
     // must not persist the duplicate into the thread it will be re-seeded from.
     finalAssistantText() {
+      // V8: an article run's engine-built closing message is what the editor
+      // shows for every stop reason (EditorChatBar completionReplyOf), so the
+      // thread records the same text and a reload shows it too. Chat runs
+      // (sawTextDelta) keep their full joined deltas, as below.
+      if (completionClosingSummary && !sawTextDelta) return completionClosingSummary;
       // UX-2 Phase 2: commentary-mode runs record the closing message the
       // live bubble showed — not the joined narration (which the FE keeps
       // session-only behind the "Working" toggle). Chat runs (sawTextDelta)

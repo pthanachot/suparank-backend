@@ -33,8 +33,16 @@
  *                                         crossed the 8K line on almost every
  *                                         chat and made it cost 2)
  *   4. agent imageGenerate              → run base + images actually produced
+ *   2b. net change reported as none     → 0  (QA B81: the engine's own
+ *                                         before/after comparison says the edits
+ *                                         cancelled out; only when it says so
+ *                                         explicitly, `documentChanged === false`)
  *   5. agent, explicitly reverted       → inlineAction (anti-abuse: the streamed
  *                                         article could otherwise be kept free)
+ *   5b. agent, deliverable reported 0   → inlineAction (QA B54: the command
+ *                                         changed something but produced none of
+ *                                         what it is for; only when a count is
+ *                                         given, a missing one changes nothing)
  *   6. agent otherwise                  → the reservation (flat per class)
  * An errored run that wrote keeps the charge its class would have had
  * (rules 3-6): the edits reached the user.
@@ -50,7 +58,13 @@ const { resolveCredits, agentRunCredits } = require('../../config/creditRules');
 // changes the number.
 const CLEAN_STOPS = new Set([
   '', 'done', 'nudges_exhausted', 'stale', 'cancelled',
-  'max_turns', 'max_edits', 'max_iterations',
+  'max_turns', 'max_edits', 'max_iterations', 'edits_no_effect',
+  // A slash command ended because its edits kept being refused by the
+  // command's edit rules (engine StopEditsRefused). Not an engine error.
+  'edits_refused',
+  // QA B75: a question the model did not answer after the one retry (engine
+  // StopNoAnswer). The run ended on its own terms and wrote nothing (0 credits).
+  'no_answer',
 ]);
 
 function finiteNonNeg(n) {
@@ -73,15 +87,23 @@ function isErrorStop(stopReason) {
  * @param {number} [p.images]        agent: images actually generated
  * @param {boolean} [p.reverted]     agent: explicit stop-and-revert
  * @param {string} [p.tier]          org tier (Free Option B pricing)
+ * @param {boolean|null} [p.documentChanged]  engine net verdict; only `false` matters
+ * @param {number|null} [p.deliverable]  units of the command's deliverable; only `0` matters
  * @returns {{credits: number, reason: string, errored: boolean}}
  */
 function computeSettlement({
   kind, billingClass, reserved, stopReason = '', wrote, tokens = 0, images = 0, reverted = false, tier,
+  documentChanged = null, deliverable = null,
 } = {}) {
   const cap = finiteNonNeg(reserved);
   const errored = isErrorStop(stopReason);
   if (cap <= 0) return { credits: 0, reason: 'nothing_reserved', errored };
   if (!wrote) return { credits: 0, reason: 'no_write', errored };
+  // Images are bought per image and embedded after the engine's verdict, so an
+  // image run is never judged by it.
+  if (documentChanged === false && billingClass !== 'imageGenerate' && !(finiteNonNeg(images) > 0)) {
+    return { credits: 0, reason: 'no_net_change', errored };
+  }
 
   let credits;
   let reason;
@@ -94,6 +116,9 @@ function computeSettlement({
   } else if (reverted) {
     credits = resolveCredits('inlineAction', { tier });
     reason = 'reverted';
+  } else if (deliverable === 0) {
+    credits = resolveCredits('inlineAction', { tier });
+    reason = 'below_deliverable';
   } else {
     credits = cap;
     reason = 'reserved';

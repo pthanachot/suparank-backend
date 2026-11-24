@@ -134,13 +134,50 @@ function escapeRegex(s) {
 //
 // Re-resolve a batch of ContextRefs against the current CFS state.
 // Each ref points at a file path; resolution uses planValidator.resolveRef
-// (which already implements the v4 match policy — anchor + anchors_version
-// or whitespace-normalized exact-substring quote match).
+// (anchor + anchors_version, or the quote policy of planValidator.matchQuote:
+// emphasis-insensitive, whitespace-normalized, exact substring).
+//
+// v6: a quote that is not in the file it names but IS in another context file
+// the run can read is accepted (`foundIn` names that file). Measured: the
+// model quotes real workspace text and names a sibling file (an NLP term
+// under /nlp-terms/body.md that lives in headings.md, a competitor keyword
+// under /keywords/primary.md), and ExitPlanMode refused 22 of 23 proposals.
+// The path itself must still exist: an invented path (/aeo/questions/<slug>.md)
+// is refused whatever it quotes. Anchors are not searched across files.
+
+const VERIFY_READ_LIMIT = 100000;
+
+// Text a quote may match in a file: its description line (shown in the
+// frontmatter ReadContext returns) and its body.
+function quotableText(file) {
+  const description = file && file.frontmatter && typeof file.frontmatter.description === 'string'
+    ? file.frontmatter.description
+    : '';
+  return [description, (file && file.body) || ''].filter(Boolean).join('\n');
+}
+
+// /plans/* render the plan's own citations, quotes included, so they would
+// vouch for any quote the plan makes. They never count as another file.
+function isPlanFile(path) {
+  return typeof path === 'string' && path.startsWith('/plans/');
+}
 
 function verify(content, planContext, refs) {
   if (!Array.isArray(refs)) return [];
   const cache = new Map(); // path → {frontmatter, body}
   const results = [];
+  let corpus = null; // [{path, text}] of every listed file, built on first need
+
+  const quotableCorpus = () => {
+    if (corpus) return corpus;
+    corpus = [];
+    for (const entry of list(content, planContext, '/')) {
+      if (isPlanFile(entry.path)) continue;
+      const f = read(content, planContext, entry.path, { offset: 0, limit: VERIFY_READ_LIMIT });
+      if (f) corpus.push({ path: entry.path, text: planValidator.quoteMatchText(quotableText(f)) });
+    }
+    return corpus;
+  };
 
   for (const ref of refs) {
     if (!ref || !ref.path) {
@@ -149,15 +186,23 @@ function verify(content, planContext, refs) {
     }
     let file = cache.get(ref.path);
     if (!file) {
-      const fullRead = read(content, planContext, ref.path, { offset: 0, limit: 100000 });
+      const fullRead = read(content, planContext, ref.path, { offset: 0, limit: VERIFY_READ_LIMIT });
       if (!fullRead) {
         results.push({ ref, ok: false, reason: `path ${ref.path} not found` });
         continue;
       }
-      file = { frontmatter: fullRead.frontmatter, body: fullRead.body };
+      file = { frontmatter: fullRead.frontmatter, body: quotableText(fullRead) };
       cache.set(ref.path, file);
     }
     const r = planValidator.resolveRef(ref, file);
+    if (!r.ok && ref.quote) {
+      const q = planValidator.quoteMatchText(ref.quote);
+      const hit = q ? quotableCorpus().find((f) => f.path !== ref.path && f.text.includes(q)) : null;
+      if (hit) {
+        results.push({ ref, ok: true, foundIn: hit.path });
+        continue;
+      }
+    }
     results.push({ ref, ok: r.ok, reason: r.reason });
   }
   return results;

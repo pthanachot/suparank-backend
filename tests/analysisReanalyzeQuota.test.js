@@ -63,13 +63,40 @@ beforeEach(() => {
 describe('reanalyze — quota increment (Rec 5)', () => {
   const tierQuota = { orgId: 'o1', counterKey: 'auditsRun', period: '2026-07' };
 
-  it('increments the audit counter exactly once when tierQuota is attached', async () => {
+  // QA B04/B40: the audit used to be counted HERE, at the trigger, and never
+  // given back when the run then failed. It is now counted on success.
+  it('does NOT count the audit at trigger, even with tierQuota attached', async () => {
     const req = { params: { contentNumber: '1' }, workspace: { _id: 'ws1' }, tierQuota };
     const r = res();
     await analysisController.reanalyze(req, r);
     assert.equal(r.body.analysisStatus, 'pending');
+    assert.equal(incCalls.length, 0, 'a re-analysis that has not succeeded yet has spent no audit');
+  });
+
+  it('counts the audit exactly once on success, with the quota the request carried', async () => {
+    assert.equal(await analysisController.countAuditOnSuccess({ quota: tierQuota }), true);
     assert.equal(incCalls.length, 1);
     assert.equal(incCalls[0].counterKey, 'auditsRun');
+  });
+
+  it('counts nothing for a run with no quota (first analysis, free retry)', async () => {
+    assert.equal(await analysisController.countAuditOnSuccess({}), false);
+    assert.equal(await analysisController.countAuditOnSuccess({ quota: null }), false);
+    assert.equal(await analysisController.countAuditOnSuccess(undefined), false);
+    assert.equal(incCalls.length, 0);
+  });
+
+  it('a failing counter never throws into the finished analysis', async () => {
+    tierService.incrementQuota = async () => { throw new Error('db down'); };
+    assert.equal(await analysisController.countAuditOnSuccess({ quota: tierQuota }), false);
+  });
+
+  it('the success hook counts after the charge, and no failure path reaches it', () => {
+    const src = require('node:fs').readFileSync(require.resolve('../src/controllers/analysisController'), 'utf8');
+    const charge = src.indexOf('creditService.chargeAction(opts.bill.action');
+    const count = src.indexOf('await countAuditOnSuccess(opts);');
+    assert.ok(charge > 0 && count > charge, 'counted after the re-score charge in the success tail');
+    assert.equal(src.split('await countAuditOnSuccess(opts);').length - 1, 1, 'counted in exactly one place');
   });
 
   it('does not increment when no tierQuota is present (quota-less path)', async () => {
@@ -126,5 +153,56 @@ describe('curateCitationAppearance — mapping (Rec 3)', () => {
       { domain: 'y.com', appearances: 1, samples: 2, rate: 0.5 },
     ]);
     assert.deepEqual(out[0].exampleUrls, []);
+  });
+});
+
+describe('reanalyze: free fallthrough ahead of the quota and credit gates (QA B40)', () => {
+  const tierQuota = { orgId: 'o1', counterKey: 'auditsRun', period: '2026-07' };
+  const run = async (c) => {
+    content = c;
+    const req = { params: { contentNumber: '1' }, workspace: { _id: 'ws1' }, user: { userId: 'u1' }, tierQuota };
+    const r = res();
+    let nexted = false;
+    await analysisController.reanalyzeFreeFallthrough(req, r, () => { nexted = true; });
+    return { r, nexted };
+  };
+
+  it('a stored free-retry failure is served by the free retry: no gate, no audit, no charge', async () => {
+    const { r, nexted } = await run({ _id: 'c1', analysisStatus: 'failed', analysisErrorCode: 'engine_timeout', analysisError: 'x', targetKeywords: ['crm'] });
+    assert.equal(nexted, false, 'the paid gates (rq/rc) never run');
+    assert.equal(r.statusCode, 200);
+    assert.equal(r.body.message, 'Retrying analysis');
+    assert.equal(incCalls.length, 0);
+    assert.equal(chargeCalls.length, 0);
+    assert.equal(deductCalls.length, 0);
+  });
+
+  it('a paid-class failure, a healthy article and a missing article continue to the paid path', async () => {
+    for (const c of [
+      { _id: 'c1', analysisStatus: 'failed', analysisErrorCode: 'no_serp_results', analysisError: 'x', targetKeywords: ['crm'] },
+      { _id: 'c1', analysisStatus: 'ready', targetKeywords: ['crm'] },
+      null,
+    ]) {
+      const { r, nexted } = await run(c);
+      assert.equal(nexted, true, JSON.stringify(c));
+      assert.equal(r.body, null, 'nothing answered by the fallthrough');
+    }
+  });
+
+  it('a lookup error continues to the paid path (never a 500 from the fallthrough)', async () => {
+    Content.findByNumber = async () => { throw new Error('db down'); };
+    const req = { params: { contentNumber: '1' }, workspace: { _id: 'ws1' } };
+    const r = res();
+    let nexted = false;
+    await analysisController.reanalyzeFreeFallthrough(req, r, () => { nexted = true; });
+    assert.equal(nexted, true);
+  });
+
+  it('is mounted before the quota and credit gates on the route', () => {
+    const src = require('node:fs').readFileSync(require.resolve('../src/routes/workspaceRoutes'), 'utf8');
+    const line = src.split('\n').find((l) => l.includes("/reanalyze'"));
+    assert.ok(line.indexOf('reanalyzeFreeFallthrough') > 0);
+    assert.ok(line.indexOf('reanalyzeFreeFallthrough') < line.indexOf("rq('auditsRun'"));
+    assert.ok(line.indexOf('reanalyzeFreeFallthrough') < line.indexOf("rc('reScore'"));
   });
 });

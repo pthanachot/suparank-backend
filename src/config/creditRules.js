@@ -182,6 +182,23 @@ function agentRunCostShape(action, ctx = {}) {
   };
 }
 
+/**
+ * The selection toolbar's inline edit (POST …/ai/inline-edit): ONE price that
+ * the route reserves, the handler settles and tier-info publishes for the
+ * label (creditCosts[INLINE_EDIT_PRICE_KEY]).
+ *
+ * Owner rule: never charge more than before. Until Nov 2026 this route settled
+ * the chat price on real tokens (at most 8K tokens = 1, above = 2) under a
+ * "~2" label. It is now the chat FLOOR in every case (1), so no inline edit
+ * costs more than it did, and the label is that same number. Composed from
+ * aiChatMessage rather than minted as a new Table 2 row (same reasoning as
+ * agentRunCredits), so the cost table and the permission bridge are unchanged.
+ */
+const INLINE_EDIT_PRICE_KEY = 'inlineEdit';
+function inlineEditCredits(ctx = {}) {
+  return resolveCredits('aiChatMessage', { tier: ctx.tier, tokens: 0 });
+}
+
 /** True if the action exists end-to-end and may be billed today. */
 function isActive(action) {
   return CREDIT_COSTS[action]?.active === true;
@@ -197,5 +214,7 @@ module.exports = {
   resolveCredits,
   agentRunCredits,
   agentRunCostShape,
+  INLINE_EDIT_PRICE_KEY,
+  inlineEditCredits,
   isActive,
 };

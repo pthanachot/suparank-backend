@@ -1,0 +1,1468 @@
+{
+ "_comment": "Shared phrase gate parity fixture. The SAME file lives at engine/internal/nlp/testdata/phrase_gate_cases.json and backend/tests/fixtures/phraseGate/cases.json; both gates must agree with every row. Edit one, copy to the other (the backend test fails when the copies differ).",
+ "cases": [
+  {
+   "term": "briefs ensure",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "helps guide",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "creators understand",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "success metrics include",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "clearly define",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "specify target",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "brief helps writers",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "briefs ensure consistency",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "brief includes examples",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "works seamlessly",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "typically includes",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "provides instant",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "quiz using",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "benefits of",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "guide to",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "such as",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "briefs are",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "writers often",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "also known",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "tools allow",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "marketers consider",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "teams decide",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "keywords appear",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "links bring",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "ensure consistency",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "include examples",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "rankings depend",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "pages tend",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "brief says",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "google recommends",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "content brief",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "content briefs",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "how to write a content brief",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "write a content brief",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "target audience",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "search intent",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "brand voice",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "content brief template",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "keyword research",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "content marketing",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "link building",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "content strategy",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "style guide",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "word count",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "internal links",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "call to action",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "buyer persona",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "competitor analysis",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "success metrics",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "search engine optimization",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "meta description",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "tone of voice",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "define target audience",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "how to define goals",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "how to",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "what is",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "frequently asked questions",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "table of contents",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "content writer",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "e-e-a-t",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "long-tail keywords",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "on-page seo",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "improve seo",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "ways to improve seo",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "google search console",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "hot takes",
+   "lang": "en",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "recipes include",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": false,
+   "topic": "cooking"
+  },
+  {
+   "term": "ingredients provide",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": false,
+   "topic": "cooking"
+  },
+  {
+   "term": "helps prevent",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": false,
+   "topic": "cooking"
+  },
+  {
+   "term": "cooks recommend",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": false,
+   "topic": "cooking"
+  },
+  {
+   "term": "simply add",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": false,
+   "topic": "cooking"
+  },
+  {
+   "term": "meals tend",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": false,
+   "topic": "cooking"
+  },
+  {
+   "term": "containers allow",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": false,
+   "topic": "cooking"
+  },
+  {
+   "term": "tips for",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": false,
+   "topic": "cooking"
+  },
+  {
+   "term": "ideas and",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": false,
+   "topic": "cooking"
+  },
+  {
+   "term": "meal planning",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": true,
+   "topic": "cooking"
+  },
+  {
+   "term": "meal prep",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": true,
+   "topic": "cooking"
+  },
+  {
+   "term": "slow cooker",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": true,
+   "topic": "cooking"
+  },
+  {
+   "term": "weekly meal plan",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": true,
+   "topic": "cooking"
+  },
+  {
+   "term": "family friendly",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": true,
+   "topic": "cooking"
+  },
+  {
+   "term": "cast iron skillet",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": true,
+   "topic": "cooking"
+  },
+  {
+   "term": "air fryer recipes",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": true,
+   "topic": "cooking"
+  },
+  {
+   "term": "potentially hazardous foods",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": true,
+   "topic": "cooking"
+  },
+  {
+   "term": "vitamin a",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": true,
+   "topic": "cooking"
+  },
+  {
+   "term": "gluten-free",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": true,
+   "topic": "cooking"
+  },
+  {
+   "term": "reduce food waste",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": true,
+   "topic": "cooking"
+  },
+  {
+   "term": "baking soda",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": true,
+   "topic": "cooking"
+  },
+  {
+   "term": "stir fry",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": true,
+   "topic": "cooking"
+  },
+  {
+   "term": "make ahead",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": true,
+   "topic": "cooking"
+  },
+  {
+   "term": "add on",
+   "lang": "en",
+   "keyword": "weekly meal prep ideas",
+   "keep": true,
+   "topic": "cooking"
+  },
+  {
+   "term": "plans allow",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": false,
+   "topic": "finance"
+  },
+  {
+   "term": "investors expect",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": false,
+   "topic": "finance"
+  },
+  {
+   "term": "accounts provide",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": false,
+   "topic": "finance"
+  },
+  {
+   "term": "typically requires",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": false,
+   "topic": "finance"
+  },
+  {
+   "term": "rates depend",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": false,
+   "topic": "finance"
+  },
+  {
+   "term": "advisors suggest",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": false,
+   "topic": "finance"
+  },
+  {
+   "term": "employers contribute to",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": false,
+   "topic": "finance"
+  },
+  {
+   "term": "comes with",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": false,
+   "topic": "finance"
+  },
+  {
+   "term": "interest rates",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "401k plan",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "roth ira",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "covered puts",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "puts and calls",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "series a",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "generally accepted accounting principles",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "currently not collectible",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "receive payments",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "help wanted",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "refer a friend",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "reduce debt",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "avoid fees",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "required minimum distributions",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "no-load funds",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "s&p 500",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "choose a plan",
+   "lang": "en",
+   "keyword": "best retirement plans",
+   "keep": true,
+   "topic": "finance"
+  },
+  {
+   "term": "doctors recommend",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": false,
+   "topic": "health"
+  },
+  {
+   "term": "studies suggest",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": false,
+   "topic": "health"
+  },
+  {
+   "term": "helps reduce",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": false,
+   "topic": "health"
+  },
+  {
+   "term": "symptoms include",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": false,
+   "topic": "health"
+  },
+  {
+   "term": "experts believe",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": false,
+   "topic": "health"
+  },
+  {
+   "term": "runners tend",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": false,
+   "topic": "health"
+  },
+  {
+   "term": "shoes provide",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": false,
+   "topic": "health"
+  },
+  {
+   "term": "properly fitted",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": false,
+   "topic": "health"
+  },
+  {
+   "term": "running shoes",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": true,
+   "topic": "health"
+  },
+  {
+   "term": "lose weight naturally",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": true,
+   "topic": "health"
+  },
+  {
+   "term": "lose weight quickly",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": true,
+   "topic": "health"
+  },
+  {
+   "term": "prevent injuries",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": true,
+   "topic": "health"
+  },
+  {
+   "term": "improve endurance",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": true,
+   "topic": "health"
+  },
+  {
+   "term": "reduce inflammation",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": true,
+   "topic": "health"
+  },
+  {
+   "term": "experience needed",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": true,
+   "topic": "health"
+  },
+  {
+   "term": "blood pressure",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": true,
+   "topic": "health"
+  },
+  {
+   "term": "heart rate",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": true,
+   "topic": "health"
+  },
+  {
+   "term": "strength training",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": true,
+   "topic": "health"
+  },
+  {
+   "term": "couch to 5k",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": true,
+   "topic": "health"
+  },
+  {
+   "term": "type 2 diabetes",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": true,
+   "topic": "health"
+  },
+  {
+   "term": "x-ray",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": true,
+   "topic": "health"
+  },
+  {
+   "term": "warm up",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": true,
+   "topic": "health"
+  },
+  {
+   "term": "hepatitis a",
+   "lang": "en",
+   "keyword": "running for beginners",
+   "keep": true,
+   "topic": "health"
+  },
+  {
+   "term": "developers understand",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": false,
+   "topic": "software"
+  },
+  {
+   "term": "functions allow",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": false,
+   "topic": "software"
+  },
+  {
+   "term": "modules provide",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": false,
+   "topic": "software"
+  },
+  {
+   "term": "automatically generates",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": false,
+   "topic": "software"
+  },
+  {
+   "term": "lets you",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": false,
+   "topic": "software"
+  },
+  {
+   "term": "frameworks require",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": false,
+   "topic": "software"
+  },
+  {
+   "term": "apis enable",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": false,
+   "topic": "software"
+  },
+  {
+   "term": "packages include",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": false,
+   "topic": "software"
+  },
+  {
+   "term": "map reduce",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "php include",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "allow list",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "enable cookies",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "assume role",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "sql exists",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "eventually consistent",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "recently deleted",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "exactly once delivery",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "finally block",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "bring your own device",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "node.js",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "c++ tutorial",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "log in",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "sign up",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "open source",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "ci/cd pipeline",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "jest expect",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "rest api",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "b2b saas",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "machine learning",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "unit testing",
+   "lang": "en",
+   "keyword": "node js tutorial",
+   "keep": true,
+   "topic": "software"
+  },
+  {
+   "term": "tours include",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": false,
+   "topic": "travel"
+  },
+  {
+   "term": "visitors expect",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": false,
+   "topic": "travel"
+  },
+  {
+   "term": "hotels provide",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": false,
+   "topic": "travel"
+  },
+  {
+   "term": "locals recommend",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": false,
+   "topic": "travel"
+  },
+  {
+   "term": "easily accessible",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": false,
+   "topic": "travel"
+  },
+  {
+   "term": "trips require",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": false,
+   "topic": "travel"
+  },
+  {
+   "term": "guides explain",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": false,
+   "topic": "travel"
+  },
+  {
+   "term": "close to",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": false,
+   "topic": "travel"
+  },
+  {
+   "term": "things to do",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": true,
+   "topic": "travel"
+  },
+  {
+   "term": "to do in bangkok",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": true,
+   "topic": "travel"
+  },
+  {
+   "term": "partly cloudy",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": true,
+   "topic": "travel"
+  },
+  {
+   "term": "become a pilot",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": true,
+   "topic": "travel"
+  },
+  {
+   "term": "what to bring",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": true,
+   "topic": "travel"
+  },
+  {
+   "term": "check in",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": true,
+   "topic": "travel"
+  },
+  {
+   "term": "travel insurance",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": true,
+   "topic": "travel"
+  },
+  {
+   "term": "grand palace",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": true,
+   "topic": "travel"
+  },
+  {
+   "term": "street food",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": true,
+   "topic": "travel"
+  },
+  {
+   "term": "day trips",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": true,
+   "topic": "travel"
+  },
+  {
+   "term": "carry-on luggage",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": true,
+   "topic": "travel"
+  },
+  {
+   "term": "7-day itinerary",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": true,
+   "topic": "travel"
+  },
+  {
+   "term": "avoid crowds",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": true,
+   "topic": "travel"
+  },
+  {
+   "term": "where to stay",
+   "lang": "en",
+   "keyword": "things to do in bangkok",
+   "keep": true,
+   "topic": "travel"
+  },
+  {
+   "term": "การเขียน บรีฟ",
+   "lang": "th",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "lang"
+  },
+  {
+   "term": "briefs ensure",
+   "lang": "th",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "lang"
+  },
+  {
+   "term": "clearly define",
+   "lang": "th",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "lang"
+  },
+  {
+   "term": "콘텐츠 브리프",
+   "lang": "ko",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "lang"
+  },
+  {
+   "term": "helps guide",
+   "lang": "ko",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "lang"
+  },
+  {
+   "term": "resumen incluye",
+   "lang": "es",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "lang"
+  },
+  {
+   "term": "benefits of",
+   "lang": "es",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "lang"
+  },
+  {
+   "term": "การเขียน ensure",
+   "lang": "",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "lang"
+  },
+  {
+   "term": "콘텐츠 브리프",
+   "lang": "",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "lang"
+  },
+  {
+   "term": "コンテンツ ブリーフ",
+   "lang": "",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "lang"
+  },
+  {
+   "term": "briefs ensure",
+   "lang": "",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "lang"
+  },
+  {
+   "term": "success metrics include",
+   "lang": "",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "lang"
+  },
+  {
+   "term": "briefs ensure",
+   "lang": "en-US",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "lang"
+  },
+  {
+   "term": "helps guide",
+   "lang": "en-US",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "lang"
+  },
+  {
+   "term": "briefs ensure",
+   "lang": "EN",
+   "keyword": "how to write a content brief",
+   "keep": false,
+   "topic": "lang"
+  },
+  {
+   "term": "target audience",
+   "lang": "en-GB",
+   "keyword": "how to write a content brief",
+   "keep": true,
+   "topic": "lang"
+  },
+  {
+   "term": "competitor analysis include",
+   "lang": "en",
+   "keyword": "seo audit checklist",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "business allow list",
+   "lang": "en",
+   "keyword": "seo audit checklist",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "status include",
+   "lang": "en",
+   "keyword": "seo audit checklist",
+   "keep": true,
+   "topic": "seo"
+  }
+ ]
+}

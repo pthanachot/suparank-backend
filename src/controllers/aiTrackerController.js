@@ -1369,11 +1369,23 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
         );
         creditTxId = transactionId;
       } catch (creditErr) {
-        // Insufficient credits — push nextScanAt forward so cron doesn't retry every minute
-        console.log(`[ai-tracker-scan] skipping scan for tracker ${trackerId}: ${creditErr.message}`);
-        const retryDelay = (60 * 60 * 1000) / (_devTimeScale || 1); // 1 hour, scaled in dev
+        if (creditService.isInsufficientCreditsError(creditErr)) {
+          // Insufficient credits — push nextScanAt forward so cron doesn't retry every minute
+          console.log(`[ai-tracker-scan] skipping scan for tracker ${trackerId}: ${creditErr.message}`);
+          const retryDelay = (60 * 60 * 1000) / (_devTimeScale || 1); // 1 hour, scaled in dev
+          await AiTracker.findByIdAndUpdate(trackerId, {
+            $set: { scanStatus: 'ready', scanProgress: 0, scanError: 'Insufficient credits', nextScanAt: new Date(Date.now() + retryDelay) },
+          });
+          return;
+        }
+        // QA D2: a busy credit store (CREDITS_BUSY, nothing charged) or any other
+        // reservation failure is NOT a shortfall: never recorded as "Insufficient
+        // credits", and the schedule is left alone (this on-demand path is the
+        // only one that reserves; cron scans are zero-credit).
+        const busy = creditService.isCreditsBusyError(creditErr);
+        console.error(`[ai-tracker-scan] credit reservation failed for tracker ${trackerId} trigger=${trigger || 'n/a'} cause=${creditService.describeReserveError(creditErr)}`);
         await AiTracker.findByIdAndUpdate(trackerId, {
-          $set: { scanStatus: 'ready', scanProgress: 0, scanError: 'Insufficient credits', nextScanAt: new Date(Date.now() + retryDelay) },
+          $set: { scanStatus: 'ready', scanProgress: 0, scanError: busy ? 'Credits busy, try again' : 'Scan could not start' },
         });
         return;
       }

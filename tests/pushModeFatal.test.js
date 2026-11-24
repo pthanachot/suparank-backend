@@ -125,22 +125,29 @@ test('a 404 pushMode on a REUSED session recreates and retries instead of failin
   }
 });
 
-test('a non-404 pushMode failure does NOT retry — it fails once', async () => {
+// QA B73/B36 changed this contract: a 5xx on a fatal push is retried ONCE on
+// the SAME session (never a recreate: the session is alive), and what is left
+// is a neutral retryable error rather than the raw engine message.
+test('a 500 pushMode failure retries once on the same session, never recreates', async () => {
   let createCalls = 0;
   let modeCalls = 0;
   const restore = stubEngine({
     createSession: async () => { createCalls++; return `s-${createCalls}`; },
     pushMode: async () => { modeCalls++; const e = new Error('boom'); e.status = 500; throw e; },
   });
+  const savedDelay = process.env.SETUP_RETRY_DELAY_MS;
+  process.env.SETUP_RETRY_DELAY_MS = '0';
   try {
     aiController.rememberSession('c-mode-500', 'stale-sess');
     await assert.rejects(
       () => aiController.setupSession(makeContent('c-mode-500', 'plan'), { reuseSession: true }),
-      /boom/,
+      (e) => e.code === 'ai_start_failed' && !/boom/.test(e.message),
     );
-    assert.strictEqual(modeCalls, 1, 'a 500 is not a stale session — no recreate, no retry');
-    assert.strictEqual(createCalls, 0);
+    assert.strictEqual(modeCalls, 2, 'one retry of the failed push');
+    assert.strictEqual(createCalls, 0, 'a 500 is not a stale session: no recreate');
   } finally {
+    if (savedDelay === undefined) delete process.env.SETUP_RETRY_DELAY_MS;
+    else process.env.SETUP_RETRY_DELAY_MS = savedDelay;
     restore();
   }
 });

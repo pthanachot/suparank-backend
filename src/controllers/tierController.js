@@ -14,7 +14,7 @@ const systemSettings = require('../services/systemSettingsService');
 const Site = require('../models/Site');
 const Sitemap = require('../models/Sitemap');
 const { ACTIVE_ACTIONS, CHAT_RESERVE_TOKENS } = require('../config/creditCosts');
-const { resolveCredits, agentRunCostShape, FREE_SAMPLE_POOL_CREDITS } = require('../config/creditRules');
+const { resolveCredits, agentRunCostShape, FREE_SAMPLE_POOL_CREDITS, INLINE_EDIT_PRICE_KEY, inlineEditCredits } = require('../config/creditRules');
 
 /**
  * GET /api/org/tier-info?orgId=...
@@ -225,6 +225,9 @@ const getTierInfo = async (req, res) => {
       const ctx = action === 'aiChatMessage' ? { tier, tokens: CHAT_RESERVE_TOKENS } : { tier };
       try { creditCosts[action] = resolveCredits(action, ctx); } catch { /* skip unresolvable */ }
     }
+    // The selection toolbar's inline edit: the exact number the route reserves
+    // and settles (creditRules.inlineEditCredits), so the chip cannot disagree.
+    try { creditCosts[INLINE_EDIT_PRICE_KEY] = inlineEditCredits({ tier }); } catch { /* skip unresolvable */ }
 
     // Phase 3: actions whose AGENT-RUN price is not the single number above.
     // /image is base + per-image, so creditCosts.imageGenerate (10) is the

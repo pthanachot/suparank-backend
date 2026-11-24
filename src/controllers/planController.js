@@ -23,6 +23,7 @@ const { applyPatch } = require('../services/jsonPatch');
 const { buildSkeleton, buildValidatorBrief } = require('../services/planSkeleton');
 const { benchmarkToContentBrief } = require('../services/benchmarkToContentBrief');
 const writingEngine = require('../services/writingEngine');
+const { parseWriterConstraints, mergeConstraints } = require('../services/writerConstraints');
 
 // ─── Error mapping (Bug 5 fix) ────────────────────────────────────────
 //
@@ -79,6 +80,112 @@ async function resolveContent(req, res) {
 }
 
 
+// B44: would rejecting this draft bring an approved outline back? Computed
+// here, by the same rule Plan.rejectAndReconcile applies, so the client can
+// label its exit ("Discard plan" vs "Back to the approved outline") without
+// guessing from parentVersion (reopen sets parentVersion for ANY prior, while
+// revival needs a superseded parent).
+async function rejectRevivesApproved(plan) {
+  if (!plan || plan.parentVersion == null) return false;
+  if (plan.status !== 'draft' && plan.status !== 'proposed') return false;
+  const parent = await Plan.findOne({
+    contentId: plan.contentId,
+    version: plan.parentVersion,
+    status: 'superseded',
+  }).select('_id');
+  return !!parent;
+}
+
+// ─── Section heading hygiene (QA B66) ────────────────────────────────
+// A reopened plan came back with three sections listed twice and the article
+// title added as a section. Approve refuses such a plan, but only at the end;
+// the edit that causes it is refused here, where the planner can still fix it.
+
+// Same identity the engine joins plan and document on: lower-cased words with
+// punctuation dropped for Latin headings, the full text for other scripts.
+function headingKey(heading) {
+  const text = String(heading || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (/[^\x00-\x7f]/.test(text.replace(/[\u2010-\u2027\u2030-\u205e]/g, ''))) return `text:${text}`;
+  const slug = text.replace(/[^a-z0-9._\s-]/g, '').replace(/\s+/g, '-').replace(/-+/g, '-').replace(/^[-.]+|[-.]+$/g, '');
+  return slug || `text:${text}`;
+}
+
+function headingCounts(sections) {
+  const counts = new Map();
+  for (const sec of Array.isArray(sections) ? sections : []) {
+    if (!sec || !sec.heading) continue;
+    const k = headingKey(sec.heading);
+    counts.set(k, (counts.get(k) || 0) + 1);
+  }
+  return counts;
+}
+
+/**
+ * Problems a change INTRODUCES. A plan that already has a repeated heading (a
+ * plan saved before this check) can still be edited, including to fix it: only
+ * a change that adds a repeat, or adds a section named like the article title,
+ * is refused.
+ */
+function introducedHeadingProblems(before, after, title) {
+  const failures = [];
+  const was = headingCounts(before);
+  const now = headingCounts(after);
+  const titleKey = title ? headingKey(title) : '';
+  const named = new Set();
+  for (const sec of Array.isArray(after) ? after : []) {
+    if (!sec || !sec.heading) continue;
+    const k = headingKey(sec.heading);
+    if (named.has(k)) continue;
+    named.add(k);
+    if (now.get(k) > Math.max(1, was.get(k) || 0)) {
+      failures.push({
+        rule: 'sections.heading.duplicate',
+        message: `The plan already has a section called "${sec.heading}". Change that section instead of adding it again.`,
+      });
+    }
+    if (titleKey && k === titleKey && !was.has(k)) {
+      failures.push({
+        rule: 'sections.heading.title',
+        message: `"${sec.heading}" is the article title, so it cannot also be a section.`,
+      });
+    }
+  }
+  return failures;
+}
+
+/**
+ * Fit a generated outline to the writer's stated limits and drop repeats and
+ * the title. Returns a new array; the input is not changed.
+ */
+function fitSectionsToConstraints(sections, constraints, title) {
+  const titleKey = title ? headingKey(title) : '';
+  const seen = new Set();
+  let out = [];
+  for (const sec of Array.isArray(sections) ? sections : []) {
+    if (!sec || !sec.heading) continue;
+    const k = headingKey(sec.heading);
+    if (seen.has(k) || (titleKey && k === titleKey)) continue;
+    seen.add(k);
+    out.push({ ...sec });
+  }
+  const max = Number(constraints && constraints.maxSections) || 0;
+  if (max > 0 && out.length > max) {
+    // Keep the closing section (usually the conclusion) and the first max-1.
+    out = max === 1 ? out.slice(0, 1) : [...out.slice(0, max - 1), out[out.length - 1]];
+  }
+  const words = Number(constraints && constraints.targetWords) || 0;
+  if (words > 0 && out.length > 0) {
+    const total = out.reduce((n, sec) => n + (Number(sec.wordTarget) || 0), 0);
+    out = out.map((sec) => ({
+      ...sec,
+      wordTarget: total > 0
+        ? Math.max(40, Math.round(((Number(sec.wordTarget) || 0) / total) * words / 10) * 10)
+        : Math.max(40, Math.round(words / out.length / 10) * 10),
+    }));
+  }
+  return out;
+}
+
 // ─── POST /plan/enter ─────────────────────────────────────────────────
 
 const enter = async (req, res) => {
@@ -104,7 +211,7 @@ const enter = async (req, res) => {
     if (wasExecuteMode && !force) {
       return res.status(409).json({
         error:
-          'Content is in execute mode with an active plan. Use /plan/reopen to revise, or pass ?force=true to start fresh.',
+          'This article already has an approved outline. Reopen the plan to change it.',
         code: 'IN_EXECUTE_MODE',
         activePlanId: content.activePlanId,
       });
@@ -182,18 +289,26 @@ const get = async (req, res) => {
     const content = await resolveContent(req, res);
     if (!content) return;
 
+    // B44: `mode` is the server's own answer (the client used to infer it from
+    // the plan's status), and `rejectRevivesApproved` labels the exit control.
+    // Both are additive; an older client ignores them.
+    const mode = content.mode || 'chat';
     const proposed = await Plan.findProposed(content._id);
-    if (proposed) return res.json({ plan: proposed, kind: 'proposed' });
+    if (proposed) {
+      return res.json({ plan: proposed, kind: 'proposed', mode, rejectRevivesApproved: await rejectRevivesApproved(proposed) });
+    }
 
     const draft = await Plan.findDraft(content._id);
-    if (draft) return res.json({ plan: draft, kind: 'draft' });
+    if (draft) {
+      return res.json({ plan: draft, kind: 'draft', mode, rejectRevivesApproved: await rejectRevivesApproved(draft) });
+    }
 
     if (content.activePlanId) {
       const active = await Plan.findById(content.activePlanId);
-      if (active) return res.json({ plan: active, kind: 'approved' });
+      if (active) return res.json({ plan: active, kind: 'approved', mode, rejectRevivesApproved: false });
     }
 
-    res.json({ plan: null, kind: null });
+    res.json({ plan: null, kind: null, mode, rejectRevivesApproved: false });
   } catch (err) {
     console.error('plan/get error:', err);
     res.status(500).json({ error: err.message || 'Failed to get plan' });
@@ -244,11 +359,21 @@ const patch = async (req, res) => {
       return res.status(400).json({ error: patchErr.message });
     }
 
+    // B66: refuse a change that adds a repeated section or the title as a section.
+    const headingFailures = introducedHeadingProblems(plan.toObject().sections, pojo.sections, content.title);
+    if (headingFailures.length > 0) {
+      return res.status(400).json({
+        error: headingFailures.map((f) => f.message).join(' '),
+        code: 'PLAN_SECTION_REPEATED',
+        failures: headingFailures,
+      });
+    }
+
     // Reassign whitelisted fields only — never trust the patch to touch
     // status/version/contentId/etc even if the validator missed something.
     const writableFields = [
       'targetAudience', 'angle', 'thesis', 'differentiation',
-      'sections', 'wordBudget', 'evidenceMap', 'sources',
+      'sections', 'wordBudget', 'constraints', 'evidenceMap', 'sources',
       'alternatives', 'risks', 'openQuestions',
     ];
     for (const f of writableFields) plan[f] = pojo[f];
@@ -308,6 +433,31 @@ const approve = async (req, res) => {
   }
 };
 
+// ─── GET /plan/approvable ─────────────────────────────────────────────
+//
+// B44: the same completeness check approve runs, with no state change. The
+// editor asks this BEFORE its "use an article?" dialog and before it archives
+// the current draft, so a writer is never asked to spend an article on a plan
+// the server is about to refuse (a reopened plan with duplicate headings, for
+// example). Always 200: { ok, failures }.
+const approvable = async (req, res) => {
+  try {
+    const content = await resolveContent(req, res);
+    if (!content) return;
+    let plan = await Plan.findProposed(content._id);
+    if (!plan) plan = await Plan.findDraft(content._id);
+    if (!plan) return res.json({ ok: false, failures: [{ rule: 'no_plan', message: 'There is no plan to write from yet.' }] });
+    const check = planValidator.validateCompleteness(
+      typeof plan.toObject === 'function' ? plan.toObject() : plan,
+      buildValidatorBrief(content)
+    );
+    res.json({ ok: check.ok, failures: check.failures || [] });
+  } catch (err) {
+    console.error('plan/approvable error:', err);
+    res.status(500).json({ error: 'Failed to check the plan' });
+  }
+};
+
 // ─── POST /plan/reject ────────────────────────────────────────────────
 
 const reject = async (req, res) => {
@@ -329,6 +479,10 @@ const reject = async (req, res) => {
     const nextMode = revivedParent ? 'execute' : 'chat';
     res.json({
       plan: rejected,
+      // B44: the plan the article is on NOW. `plan` above is the archived
+      // revision (kept for older clients); a client that stored it showed the
+      // discarded sections under the execute banner. null = no plan (chat).
+      currentPlan: revivedParent || null,
       mode: nextMode,
       revivedPlanId: revivedParent ? revivedParent._id : null,
       event: {
@@ -364,7 +518,15 @@ const reopen = async (req, res) => {
       (await Plan.findOne({ contentId: content._id, status: 'approved' })) ||
       (await Plan.findDraft(content._id));
 
+    // B44: reopening a revision that was itself reopened from an approved
+    // outline must keep pointing at that approved (now superseded) outline.
+    // Pointing at the archived draft instead left the approved v1 stranded:
+    // discarding the second revision dropped the article to chat mode.
+    let revivalVersion = prior ? prior.version : null;
     if (prior) {
+      if (prior.status !== 'approved' && (await rejectRevivesApproved(prior))) {
+        revivalVersion = prior.parentVersion;
+      }
       // Only approved parents become 'superseded' (preserved for revival in
       // reject-after-reopen). Draft/proposed parents were never blessed —
       // they're archived. (Bug 3 fix companion to rejectAndReconcile.)
@@ -385,7 +547,7 @@ const reopen = async (req, res) => {
           buildSkeleton({
             content,
             version: latest + 1,
-            parentVersion: prior ? prior.version : null,
+            parentVersion: revivalVersion,
             carryFrom: strategy === 'carry-forward' ? prior : null,
           })
         );
@@ -395,7 +557,7 @@ const reopen = async (req, res) => {
         if (prior) {
           const sibling = await Plan.findOne({
             contentId: content._id,
-            parentVersion: prior.version,
+            parentVersion: revivalVersion,
             status: 'draft',
           }).sort({ version: -1 });
           if (sibling) {
@@ -421,6 +583,7 @@ const reopen = async (req, res) => {
       plan: newPlan,
       feedback,
       mode: 'plan',
+      rejectRevivesApproved: await rejectRevivesApproved(newPlan),
       event: {
         type: 'plan_reopened',
         planId: newPlan._id,
@@ -574,7 +737,17 @@ const fast = async (req, res) => {
         if (!plan[f] && generated[f]) plan[f] = generated[f];
       }
       if ((plan.sections || []).length === 0 && Array.isArray(generated.sections)) {
-        plan.sections = generated.sections;
+        // B66: the generator knows nothing of the writer's limits. Limits typed
+        // with the request are recorded on the plan, and the outline is fitted
+        // to them (and cleaned of repeats and the title) before it is saved.
+        const stated = parseWriterConstraints(
+          typeof req.body?.instructions === 'string' ? req.body.instructions
+            : (typeof req.body?.goal === 'string' ? req.body.goal : '')
+        );
+        if (stated) plan.constraints = mergeConstraints(plan.constraints, stated);
+        plan.sections = fitSectionsToConstraints(generated.sections, plan.constraints, content.title);
+        const fittedWords = Number(plan.constraints && plan.constraints.targetWords) || 0;
+        if (fittedWords > 0) plan.wordBudget = fittedWords;
       }
       try {
         await plan.save();
@@ -638,11 +811,14 @@ const estimate = async (req, res) => {
 };
 
 module.exports = {
+  rejectRevivesApproved,
+  headingKey, introducedHeadingProblems, fitSectionsToConstraints,
   enter,
   fast,
   get,
   patch,
   approve,
+  approvable,
   reject,
   reopen,
   continueResume,

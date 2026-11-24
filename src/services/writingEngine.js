@@ -41,6 +41,21 @@ function engineHeaders(extra = {}) {
 }
 
 /**
+ * B73/B36: the push helpers used to drop the engine's error body, so the
+ * cause of a 500 existed only in the engine's own log. Read a bounded summary,
+ * log it here, and hand it back for the caller's log line. It is NEVER put in
+ * the error message (that could reach the client).
+ */
+async function readEngineErrorBody(res, what, sessionId) {
+  let body = '';
+  try {
+    body = (await res.text()).replace(/\s+/g, ' ').trim().slice(0, 300);
+  } catch { /* body unreadable; the status is still logged */ }
+  console.error(`[writing-engine] ${what} failed status=${res.status} session=${sessionId} body=${body || '(empty)'}`);
+  return body;
+}
+
+/**
  * Create a new Writing Engine session.
  * @returns {Promise<string>} sessionId
  */
@@ -71,6 +86,7 @@ async function pushDocument(sessionId, markdownContent, signal) {
   });
   if (!res.ok) {
     const err = new Error(`Writing Engine: push document failed (${res.status})`);
+    err.engineBody = await readEngineErrorBody(res, 'push document', sessionId);
     err.status = res.status; // 13b: lets setupSessionLite retry once on a stale-session 404
     throw err;
   }
@@ -91,6 +107,7 @@ async function pushBrief(sessionId, brief) {
   });
   if (!res.ok) {
     const err = new Error(`Writing Engine: push brief failed (${res.status})`);
+    err.engineBody = await readEngineErrorBody(res, 'push brief', sessionId);
     err.status = res.status; // parity with pushDocument (line 74): brief is a
     // FATAL push wired into setupSession's recreate-retry (isGone checks
     // reason.status === 404). Without this, a stale-session 404 on a reused
@@ -189,8 +206,16 @@ async function sendChatMessageStream(sessionId, prompt, signal, preset, opts = {
  * @param {string[]} [allowedTools] - restrict agent to only these tools (e.g. ["EditTool"])
  * @returns {Promise<Response>} The raw fetch response (SSE stream)
  */
-async function startAgent(sessionId, goal, targetScore = 75, maxIterations = 5, signal, allowedTools, mode, preset, imagePass = false, imageBudget = 0, editPolicy = undefined) {
+async function startAgent(sessionId, goal, targetScore = 75, maxIterations = 5, signal, allowedTools, mode, preset, imagePass = false, imageBudget = 0, editPolicy = undefined, maxWordLoss = undefined) {
   const payload = { goal, targetScore, maxIterations };
+  // QA B33: the engine's run-level word-loss budget. 1 = none, sent for runs
+  // that write the whole article (Auto-write, Regenerate, a plan draft), where
+  // a new draft may be shorter than the old one. Absent = the engine derives
+  // the budget from the command's edit policy and the goal. An older engine
+  // ignores the key.
+  if (typeof maxWordLoss === 'number' && maxWordLoss > 0 && maxWordLoss <= 1) {
+    payload.maxWordLoss = maxWordLoss;
+  }
   // Phase 5: the command's EditTool policy (COMMAND_EDIT_POLICY), e.g.
   // "proofread" for /grammar. Absent = no extra limits.
   if (editPolicy) {
@@ -267,23 +292,46 @@ async function generateImage(sessionId, { description, format, style }) {
  * @param {{ selectedText: string, instruction: string, context?: string, preview?: boolean }} params
  * @returns {Promise<{ originalText: string, editedText: string, applied: boolean, diff?: object, error?: string }>}
  */
-async function inlineEdit(sessionId, { selectedText, instruction, context, preview }) {
+async function inlineEdit(sessionId, { selectedText, instruction, context, preview, selectionFormat, action }) {
   const res = await fetch(`${WRITING_ENGINE_URL}/api/session/${sessionId}/inline-edit`, {
     method: 'POST',
     headers: engineHeaders(),
     // W5-a: preview=true → engine computes the replacement + diff without
     // mutating its document (the editor applies on accept).
-    body: JSON.stringify({ selectedText, instruction, context, preview: !!preview }),
+    // B68/B69: selectionFormat + action are additive (undefined keys are
+    // dropped by JSON.stringify; an old engine ignores them).
+    body: JSON.stringify({ selectedText, instruction, context, preview: !!preview, selectionFormat, action }),
     // 20s > the engine's 15s LLM client timeout, so on a slow model the
     // engine's own cleaner error (→ 422 → chat fallback) usually wins the
     // race instead of an abort here surfacing as a generic 502. (Was 15s ==
     // 15s, a coin flip.) Not a hard guarantee: the engine also spends time on
     // the DB apply + webhook after the model call.
-    signal: AbortSignal.timeout(20000),
+    // B68/B69: 35s, because a rejected reply gets one engine-side retry.
+    signal: AbortSignal.timeout(35000),
   });
   if (!res.ok) {
     const body = await res.text();
     throw new Error(`Writing Engine: inline edit failed (${res.status}): ${body}`);
+  }
+  return res.json();
+}
+
+/**
+ * V8 "Check again": the engine's review list for the session's document (or
+ * `content`), built with no model call. `previous` is the stored list's items,
+ * so the engine keeps the ones no builder recomputes while they are still in
+ * the document. Returns { reviewList }.
+ */
+async function recheckReviewList(sessionId, { content, previous } = {}) {
+  const res = await fetch(`${WRITING_ENGINE_URL}/api/session/${sessionId}/review-list`, {
+    method: 'POST',
+    headers: engineHeaders(),
+    body: JSON.stringify({ content: content || '', previous: Array.isArray(previous) ? previous : [] }),
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Writing Engine: review list check failed (${res.status}): ${body.slice(0, 300)}`);
   }
   return res.json();
 }
@@ -684,6 +732,7 @@ module.exports = {
   startAgent,
   generateImage,
   inlineEdit,
+  recheckReviewList,
   complete,
   seedMessages,
   compact,

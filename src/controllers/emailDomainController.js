@@ -142,7 +142,7 @@ const setEmailDomain = async (req, res) => {
         const info = await brevoService.getSenderDomain(domain);
         dnsRecords = info?.dns_records || null;
       } else {
-        return res.status(err.status && err.status < 500 ? 400 : 502).json({
+        return res.status(err.status && err.status < 500 ? 400 : 503).json({
           error: `Brevo rejected the domain: ${err.message}`,
         });
       }
@@ -202,7 +202,7 @@ const verifyEmailDomain = async (req, res) => {
         recordStatuses.every((s) => ['verified', 'success', 'ok', 'true'].includes(s));
       verified = Boolean((info?.verified && info?.authenticated) || dnsAllOk);
     } catch (err) {
-      return res.status(502).json({ error: `Brevo verification failed: ${err.message}` });
+      return res.status(503).json({ error: `Brevo verification failed: ${err.message}` });
     }
 
     if (verified) {

@@ -10,8 +10,40 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 process.env.INTERNAL_API_KEY = process.env.INTERNAL_API_KEY || 'test-key';
-const { contentSessionMap, rememberSession, recordRunDocWrites } =
+const { contentSessionMap, rememberSession, recordRunDocWrites, shouldSkipDocumentPush } =
   require('../src/controllers/aiController');
+
+// The document-push skip: the hash says what the BACKEND last pushed, the
+// marker says whether the ENGINE copy still equals it.
+test('skip only when the hash matches AND the last run wrote nothing engine-side', () => {
+  assert.strictEqual(shouldSkipDocumentPush({ lastPushedHash: 'h1', hash: 'h1', lastRunDocWrites: 0 }), true);
+  assert.strictEqual(shouldSkipDocumentPush({ lastPushedHash: 'h1', hash: 'h2', lastRunDocWrites: 0 }), false);
+});
+
+test('a declined removal (engine wrote, editor kept the original) re-pushes', () => {
+  // The editor's document is unchanged, so its hash still matches the last
+  // push, but the engine session holds the shrunken document.
+  assert.strictEqual(shouldSkipDocumentPush({ lastPushedHash: 'h1', hash: 'h1', lastRunDocWrites: 2 }), false);
+});
+
+test('in-flight, reverted, errored (-1) and unrecorded runs re-push', () => {
+  assert.strictEqual(shouldSkipDocumentPush({ lastPushedHash: 'h1', hash: 'h1', lastRunDocWrites: -1 }), false);
+  assert.strictEqual(shouldSkipDocumentPush({ lastPushedHash: 'h1', hash: 'h1', lastRunDocWrites: undefined }), false);
+  assert.strictEqual(shouldSkipDocumentPush({ lastPushedHash: undefined, hash: 'h1', lastRunDocWrites: 0 }), false);
+  assert.strictEqual(shouldSkipDocumentPush(), false);
+});
+
+test('declined run end to end on the session entry: the marker blocks the skip', () => {
+  contentSessionMap.clear();
+  rememberSession('content-1', 'session-A');
+  const entry = contentSessionMap.get('content-1');
+  entry.pushHashes = { document: 'h1' };
+  recordRunDocWrites('content-1', 'session-A', -1); // run start
+  recordRunDocWrites('content-1', 'session-A', 3);  // run end: engine wrote 3 times
+  assert.strictEqual(shouldSkipDocumentPush({
+    lastPushedHash: entry.pushHashes.document, hash: 'h1', lastRunDocWrites: entry.lastRunDocWrites,
+  }), false);
+});
 
 test.beforeEach(() => contentSessionMap.clear());
 

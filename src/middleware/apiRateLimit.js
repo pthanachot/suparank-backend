@@ -86,10 +86,38 @@ function makeHandler(windowMs) {
   };
 }
 
+const IMAGE_ROUTE_PREFIX = '/api/b2-image/';
+const IMAGE_MAX = PROD ? 3000 : 10000;
+const IMAGE_WINDOW_MS = 5 * 60 * 1000;
+
+/**
+ * Limiter for the public image route (security review, QA round 4). Exported
+ * articles point at absolute /api/b2-image/ URLs, so anonymous readers of a
+ * customer's page load them: under the strict anonymous bucket (100 per 15
+ * minutes, shared with login) a page with a few images, or a handful of
+ * readers behind one address, would get 429s. This is a flood guard only:
+ * always per IP (a token must not buy a second bucket), and sized so normal
+ * reading never reaches it. Responses are cacheable, which keeps real traffic
+ * far below it.
+ */
+function buildImageLimiter() {
+  return rateLimit({
+    windowMs: IMAGE_WINDOW_MS,
+    max: IMAGE_MAX,
+    keyGenerator: (req) => `img:${req.ip || req.socket?.remoteAddress || 'unknown'}`,
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: makeHandler(IMAGE_WINDOW_MS),
+  });
+}
+
 // Server-to-server and separately-limited paths (see each limiter's comment).
 function skip(req) {
   const url = req.originalUrl || '';
   return url.startsWith('/api/internal/') ||
+    // Images are loaded by <img> with no token, several per page, and by the
+    // readers of exported articles. Own, much larger per-IP limiter below.
+    url.startsWith(IMAGE_ROUTE_PREFIX) ||
     // The notification bell polls every ~90s per tab and has its own per-user
     // limiter (notificationRoutes).
     url.startsWith('/api/notifications') ||
@@ -119,6 +147,10 @@ function buildApiLimiter(getSettings) {
 
 module.exports = {
   buildApiLimiter,
+  buildImageLimiter,
+  IMAGE_ROUTE_PREFIX,
+  IMAGE_MAX,
+  IMAGE_WINDOW_MS,
   rateLimitIdentity,
   keyGenerator,
   maxFor,

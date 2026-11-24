@@ -7,6 +7,7 @@
  */
 
 const costLedger = require('./costLedgerService');
+const { auditModels } = require('./auditModels');
 
 const PLATFORMS = [
   { id: 'chatgpt', name: 'ChatGPT' },
@@ -1103,6 +1104,10 @@ Return ONLY valid JSON, no other text. Example:
   // 60s per-attempt timeout (was 30s) absorbs Anthropic queue-spike p99 latency
   // (occasional 20-30s under load) without aborting otherwise-healthy calls.
   let data;
+  // Same fallback list as Content Audit (services/auditModels): OpenRouter
+  // tries the models in order, so one provider's outage no longer sends every
+  // analysis to the regex fallback.
+  const models = auditModels();
   for (let attempt = 0; attempt < 3; attempt++) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 60000);
@@ -1114,7 +1119,8 @@ Return ONLY valid JSON, no other text. Example:
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          model: 'moonshotai/kimi-k2-0905',
+          model: models[0],
+          ...(models.length > 1 && { models }),
           max_tokens: 1024,
           temperature: 0, // deterministic structured extraction
           messages: [{ role: 'user', content: userPrompt }],
@@ -1150,7 +1156,8 @@ Return ONLY valid JSON, no other text. Example:
       data = await res.json();
       clearTimeout(timeout);
       recordTrackerCost(ctx, {
-        model: 'moonshotai/kimi-k2-0905', engine: 'kimi', step: 'analyze',
+        // The model that actually answered (a fallback bills at its own rate).
+        model: (typeof data.model === 'string' && data.model) || models[0], engine: 'kimi', step: 'analyze',
         tokensIn: data.usage?.prompt_tokens || 0, tokensOut: data.usage?.completion_tokens || 0,
       });
       // F3-16: surface max_tokens truncation. The model cutting off mid-JSON is the
@@ -1684,6 +1691,10 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
       platformResult.brandRanking = analysis.brandRanking;
       platformResult.sentiment = analysis.sentiment;
       platformResult.sentimentScore = analysis.sentimentScore;
+      // The LLM analysis failed and the regex fallback answered: position,
+      // ranking and sentiment are absent. The scan is still charged as before,
+      // so the result says so and the UI can show it.
+      platformResult.analysisDegraded = analysis?.fallback === true;
       platformResult.error = false;
     } catch (err) {
       console.error(`[ai-tracker] ${platform.id} failed for "${prompt.prompt.slice(0, 40)}": ${err.message}`);
@@ -1883,6 +1894,10 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
     availablePlatformIds: availablePlatforms.map((p) => p.id),
     // Phase 9 telemetry — consumed by executeScan's completion log.
     telemetry: { durationMs, errorCount, analyzerCalls, fallbackCount, fallbackRate },
+    // Explicit flag for the caller/UI: at least one answer was analysed by the
+    // regex fallback only.
+    degraded: fallbackCount > 0,
+    degradedCount: fallbackCount,
   };
 }
 

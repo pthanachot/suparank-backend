@@ -175,7 +175,11 @@ function buildSeoTargetsMd(brief) {
     lines.push('| Subtopic | Competitor Coverage |');
     lines.push('|----------|-------------------|');
     for (const s of brief.subtopics) {
-      lines.push(`| ${s.label} | ${s.docPercent || 0}% |`);
+      // docPercent is a 0-1 fraction of competitors (analysisController);
+      // a value above 1 is taken as already a percentage.
+      const raw = Number(s.docPercent) || 0;
+      const pct = Math.round(raw > 1 ? raw : raw * 100);
+      lines.push(`| ${s.label} | ${pct}% |`);
     }
     lines.push('');
   }

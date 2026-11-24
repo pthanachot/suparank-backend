@@ -614,3 +614,487 @@ test('B24: freeform agent that writes nothing on a pending draft does not claim'
   const { captured } = await go('agent', { content: PENDING, quota: FREE_UNDER, script: [U(100), DONE] });
   assert.equal(slotClaims(captured).length, 0);
 });
+
+// ═══ QA round 4 (B74, B81, B54): run outcome, net change, deliverable ═══
+// Through the real agent handler with an in-memory run ledger. Exact credit
+// numbers: a full-document command reserves 25, the small edit fee is 2.
+
+const aiRunLedger = require('../src/services/aiRunLedger');
+
+const REVIEW = {
+  body: { goal: 'humanize it', mode: 'sequential', commandName: 'humanize', outcomeAck: true },
+  disabledCommands: [], creditContext: { estimatedCredits: 25 },
+};
+const runIdOf = (res) => sseEvents(res).find((e) => e.type === 'session_init')?.runId;
+const closesOf = (ledger) => ledger.calls.filter((c) => c.op === 'settle' || c.op === 'refund');
+
+/** Run `fn` with an in-memory run ledger whose settles land on the run's mock credit ledger. */
+async function withRunLedger(fn) {
+  const store = aiRunLedger.memoryStore();
+  const box = { ledger: null };
+  aiRunLedger._setStore(store);
+  aiRunLedger._setCreditService({ settle: (...a) => box.ledger.settle(...a), refund: (...a) => box.ledger.refund(...a) });
+  try {
+    await fn(store, box);
+  } finally {
+    aiRunLedger._setStore(null);
+    aiRunLedger._setCreditService(null);
+  }
+}
+const report = (store, runId, outcome, over = {}) => aiRunLedger.recordOutcome({
+  runId, outcome, userId: 'u1', contentId: store.rows.find((r) => r.runId === runId)?.contentId, ...over,
+});
+
+test('B74: session_init carries the runId the outcome is reported against', async () => {
+  const { res } = await go('agent', { script: [U(100), DIFF, DONE] });
+  assert.match(runIdOf(res), /^[0-9a-f-]{36}$/);
+});
+
+test('B74: old frontend (no outcomeAck) on a full-document command settles 25 at stream end, exactly as before', async () => {
+  await withRunLedger(async (store) => {
+    const { ledger, res } = await go('agent', { ...REVIEW, body: { ...REVIEW.body, outcomeAck: undefined }, script: [U(100), DIFF, DONE] });
+    assertLedgerInvariants(ledger);
+    assert.equal(charged(ledger), 25);
+    assert.equal(store.rows.find((r) => r.runId === runIdOf(res)).holdState, '', 'nothing held');
+  });
+});
+
+test('B74: review run holds the reservation; outcome discarded settles the small fee 2 (was 25), once', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res } = await go('agent', { ...REVIEW, script: [U(100), DIFF, DONE] });
+    box.ledger = ledger;
+    const runId = runIdOf(res);
+    assert.equal(closesOf(ledger).length, 0, 'not settled at stream end');
+    assert.equal([...ledger.txs.values()][0].status, 'pending');
+
+    const r = await report(store, runId, 'discarded');
+    assert.deepEqual({ ok: r.ok, recorded: r.recorded, charged: r.charged, fee: r.fee, full: r.full, reduced: r.reduced },
+      { ok: true, recorded: true, charged: 2, fee: 2, full: 25, reduced: true });
+    assertLedgerInvariants(ledger, 'discarded');
+    assert.equal(charged(ledger), 2);
+
+    // Idempotent: a repeat, or a different outcome, changes nothing.
+    const again = await report(store, runId, 'discarded');
+    assert.equal(again.recorded, false);
+    assert.equal(again.charged, 2);
+    const flip = await report(store, runId, 'applied');
+    assert.equal(flip.recorded, false);
+    assert.equal(flip.outcome, 'discarded');
+    assert.equal(closesOf(ledger).length, 1, 'still exactly one close');
+    assert.equal(charged(ledger), 2);
+  });
+});
+
+test('B74: outcome save_failed and stopped also settle the small fee 2', async () => {
+  for (const outcome of ['save_failed', 'stopped']) {
+    await withRunLedger(async (store, box) => {
+      const { ledger, res } = await go('agent', { ...REVIEW, script: [U(100), DIFF, DONE] });
+      box.ledger = ledger;
+      const r = await report(store, runIdOf(res), outcome);
+      assert.equal(r.charged, 2, outcome);
+      assertLedgerInvariants(ledger, outcome);
+      assert.equal(charged(ledger), 2, outcome);
+    });
+  }
+});
+
+test('B74: outcome applied settles the full 25', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res } = await go('agent', { ...REVIEW, script: [U(100), DIFF, DONE] });
+    box.ledger = ledger;
+    const r = await report(store, runIdOf(res), 'applied');
+    assert.equal(r.charged, 25);
+    assert.equal(r.reduced, false);
+    assertLedgerInvariants(ledger);
+    assert.equal(charged(ledger), 25);
+  });
+});
+
+test('B74: no outcome before the hold times out settles the full 25; a late discard cannot refund it', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res } = await go('agent', { ...REVIEW, script: [U(100), DIFF, DONE] });
+    box.ledger = ledger;
+    const runId = runIdOf(res);
+    const exp = await aiRunLedger.expireHold(runId);
+    assert.deepEqual(exp, { settled: true, credits: 25 });
+    assert.equal(charged(ledger), 25);
+    assert.deepEqual(await aiRunLedger.expireHold(runId), { settled: false }, 'second expiry is a no-op');
+    const late = await report(store, runId, 'discarded');
+    assert.equal(late.recorded, true, 'the outcome is still recorded for the banner');
+    assert.equal(late.charged, 25);
+    assert.equal(late.reduced, false);
+    assertLedgerInvariants(ledger, 'timeout');
+    assert.equal(charged(ledger), 25);
+  });
+});
+
+test('B74: a review run that wrote nothing is still 0 and holds nothing', async () => {
+  await withRunLedger(async (store) => {
+    const { ledger, res } = await go('agent', { ...REVIEW, script: [U(100), DONE] });
+    assertLedgerInvariants(ledger);
+    assert.equal(charged(ledger), 0);
+    assert.equal(store.rows.find((r) => r.runId === runIdOf(res)).holdState, '');
+  });
+});
+
+test('B74: a detached review run is not held (nobody is there to report) and settles 25 as before', async () => {
+  await withRunLedger(async () => {
+    const { ledger } = await go('agent', { ...REVIEW, script: [U(100), clientCloses(), DIFF, DONE] });
+    assertLedgerInvariants(ledger);
+    assert.equal(charged(ledger), 25);
+  });
+});
+
+test('B74: only fullDocPass is held; a small-class review run settles at stream end', async () => {
+  await withRunLedger(async () => {
+    const { ledger } = await go('agent', {
+      body: { goal: 'fix grammar', mode: 'sequential', commandName: 'grammar', outcomeAck: true },
+      disabledCommands: [], creditContext: { estimatedCredits: 2 }, script: [U(100), DIFF, DONE],
+    });
+    assertLedgerInvariants(ledger);
+    assert.equal(charged(ledger), 2);
+  });
+});
+
+const stopWithDiscard = () => ({
+  fn: () => {
+    // What POST /ai/stop { discard: true } does on the instance that holds the run.
+    const entry = aiController.activeAgentRuns.get(current.content._id.toString());
+    entry.userStopped = true;
+    entry.discardIntent = true;
+    entry.abort();
+    current.captured.closeCb?.();
+  },
+});
+
+test('B74: Stop on a review run after a write settles the small fee 2 (was 25) and restores the engine copy', async () => {
+  await withRunLedger(async (store) => {
+    const { ledger, res } = await go('agent', { ...REVIEW, script: [U(100), DIFF, stopWithDiscard(), U(1)] });
+    assertLedgerInvariants(ledger, 'stop+discard');
+    assert.equal(charged(ledger), 2);
+    const row = store.rows.find((r) => r.runId === runIdOf(res));
+    assert.equal(row.status, 'ended');
+    assert.equal(row.aborted, true);
+    assert.equal(row.userStopped, true);
+    assert.equal(aiRunLedger.shouldOfferCatchUp({ source: 'agent', aborted: row.aborted, docWrites: 1, userStopped: row.userStopped, outcome: row.outcome }), false);
+  });
+});
+
+test('B74: Stop with discard before any write is still free (0)', async () => {
+  await withRunLedger(async () => {
+    const { ledger } = await go('agent', { ...REVIEW, script: [U(100), stopWithDiscard(), U(1)] });
+    assertLedgerInvariants(ledger);
+    assert.equal(charged(ledger), 0);
+  });
+});
+
+test('B74: discard is NOT honoured on a run that applies edits live (freeform keeps its charge), nor without outcomeAck', async () => {
+  await withRunLedger(async () => {
+    const free = await go('agent', { script: [U(100), DIFF, stopWithDiscard(), U(1)] });
+    assertLedgerInvariants(free.ledger);
+    assert.equal(charged(free.ledger), 10, 'freeform: unchanged');
+    const old = await go('agent', { ...REVIEW, body: { ...REVIEW.body, outcomeAck: undefined }, script: [U(100), DIFF, stopWithDiscard(), U(1)] });
+    assertLedgerInvariants(old.ledger);
+    assert.equal(charged(old.ledger), 25, 'no opt-in: unchanged');
+  });
+});
+
+test('B74: a stop recorded durably (it never reached this process) is honoured at stream end: fee 2, never offered again', async () => {
+  await withRunLedger(async (store) => {
+    // The stop lands in the run record while the stream is finishing.
+    const durableStop = { fn: () => { const row = store.rows[store.rows.length - 1]; row.stopRequestedAt = new Date(); row.stopDiscard = true; row.userStopped = true; } };
+    const { ledger, res } = await go('agent', { ...REVIEW, script: [U(100), DIFF, durableStop, DONE] });
+    assertLedgerInvariants(ledger, 'durable stop');
+    assert.equal(charged(ledger), 2);
+    const row = store.rows.find((r) => r.runId === runIdOf(res));
+    assert.equal(row.userStopped, true);
+    assert.equal(row.holdState, '', 'nothing left held');
+  });
+});
+
+test('B74: requestStop marks a running run for abort and flags a finished one as user-stopped', async () => {
+  await withRunLedger(async (store) => {
+    await aiRunLedger.startRun({ runId: 'run-aaaa-1', contentId: 'c9', userId: 'u1', sessionId: 's9', mode: 'sequential', billingClass: 'fullDocPass', reviewRun: true });
+    assert.equal(await aiRunLedger.requestStop({ contentId: 'c9', sessionId: 's9', discard: true }), 'requested');
+    assert.deepEqual(await aiRunLedger.readStopRequest('run-aaaa-1'), { discard: true });
+    await aiRunLedger.endRun('run-aaaa-1', { aborted: false });
+    assert.equal(await aiRunLedger.requestStop({ contentId: 'c9', sessionId: 's9' }), 'marked');
+    assert.equal(store.rows[0].userStopped, true);
+    assert.equal(await aiRunLedger.requestStop({ contentId: 'c9', sessionId: 'other' }), 'none');
+  });
+});
+
+test('B74: an outcome is refused for another user, another article, an unknown run, a bad value, or after the window', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res } = await go('agent', { ...REVIEW, script: [U(100), DIFF, DONE] });
+    box.ledger = ledger;
+    const runId = runIdOf(res);
+    const contentId = store.rows[0].contentId;
+    const codes = async (over) => { const r = await aiRunLedger.recordOutcome({ runId, outcome: 'discarded', userId: 'u1', contentId, ...over }); return [r.status, r.code]; };
+    assert.deepEqual(await codes({ userId: 'someone-else' }), [403, 'NOT_RUN_OWNER']);
+    assert.deepEqual(await codes({ contentId: 'another-article' }), [404, 'RUN_NOT_FOUND']);
+    assert.deepEqual(await codes({ runId: 'no-such-run' }), [404, 'RUN_NOT_FOUND']);
+    assert.deepEqual(await codes({ outcome: 'free_please' }), [400, 'INVALID_OUTCOME']);
+    assert.deepEqual(await codes({ now: Date.now() + aiRunLedger.OUTCOME_WINDOW_MS + 60_000 }), [409, 'OUTCOME_WINDOW_CLOSED']);
+    assert.equal(closesOf(ledger).length, 0, 'no refused report touched the reservation');
+    await aiRunLedger.expireHold(runId); // close it so nothing is left pending
+    assert.equal(charged(ledger), 25);
+  });
+});
+
+test('B74: the catch-up banner is offered only for an unreported, unstopped, completed run that wrote', () => {
+  const base = { source: 'agent', aborted: false, docWrites: 3, outcome: '', userStopped: false };
+  assert.equal(aiRunLedger.shouldOfferCatchUp(base), true);
+  assert.equal(aiRunLedger.shouldOfferCatchUp({ ...base, outcome: 'applied' }), false, 'already applied');
+  assert.equal(aiRunLedger.shouldOfferCatchUp({ ...base, outcome: 'discarded' }), false);
+  assert.equal(aiRunLedger.shouldOfferCatchUp({ ...base, outcome: 'stopped' }), false);
+  assert.equal(aiRunLedger.shouldOfferCatchUp({ ...base, userStopped: true }), false, 'stop landed late');
+  assert.equal(aiRunLedger.shouldOfferCatchUp({ ...base, aborted: true }), false);
+  assert.equal(aiRunLedger.shouldOfferCatchUp({ ...base, docWrites: 0 }), false);
+  assert.equal(aiRunLedger.shouldOfferCatchUp({ ...base, source: 'chat' }), false);
+  assert.equal(aiRunLedger.shouldOfferCatchUp(null), false);
+});
+
+const DONE_NET = (changed) => ({ type: 'complete', completion: { stopReason: 'done', documentChanged: changed } });
+const GRAMMAR = { body: { goal: 'proofread', mode: 'sequential', commandName: 'grammar' }, disabledCommands: [], creditContext: { estimatedCredits: 2 } };
+
+test('B81: /grammar whose edits net out to no change charges 0 (was 2); a net change still charges 2', async () => {
+  const zero = await go('agent', { ...GRAMMAR, script: [U(100), DIFF, DIFF, DONE_NET(false)] });
+  assertLedgerInvariants(zero.ledger);
+  assert.equal(charged(zero.ledger), 0);
+  const changed = await go('agent', { ...GRAMMAR, script: [U(100), DIFF, DONE_NET(true)] });
+  assertLedgerInvariants(changed.ledger);
+  assert.equal(charged(changed.ledger), 2);
+  const silent = await go('agent', { ...GRAMMAR, script: [U(100), DIFF, DONE] });
+  assert.equal(charged(silent.ledger), 2, 'an engine that does not report the flag bills as before');
+});
+
+test('B81: a write after the net verdict (image pass) overrides documentChanged=false', async () => {
+  const { ledger } = await go('agent', { ...GRAMMAR, script: [U(100), DIFF, DONE_NET(false), DIFF] });
+  assertLedgerInvariants(ledger);
+  assert.equal(charged(ledger), 2);
+});
+
+test('B81: chat turn whose edits net out to no change charges 0 (was 1)', async () => {
+  const { ledger } = await go('chat', { script: [U(100), DIFF, DONE_NET(false)] });
+  assertLedgerInvariants(ledger);
+  assert.equal(charged(ledger), 0);
+});
+
+const EXT = { body: { goal: 'add links', mode: 'sequential', commandName: 'external-link' }, disabledCommands: [], creditContext: { estimatedCredits: 25 } };
+const diffDoc = (md) => ({ type: 'document_diff', patches: [{ op: 'replace' }], documentContent: md });
+
+test('B54: /external-link that changed the text but added no new link settles the small fee 2 (was 25)', async () => {
+  const { ledger } = await go('agent', { ...EXT, script: [U(100), diffDoc('Reworded sentence about Google guidance.'), DONE_NET(true)] });
+  assertLedgerInvariants(ledger);
+  assert.equal(charged(ledger), 2);
+});
+
+test('B54: /external-link that added a new external link keeps the full 25; unknown document keeps 25', async () => {
+  const added = await go('agent', { ...EXT, script: [U(100), diffDoc('See [the guide](https://example.org/guide) for more.'), DONE_NET(true)] });
+  assertLedgerInvariants(added.ledger);
+  assert.equal(charged(added.ledger), 25);
+  const unknown = await go('agent', { ...EXT, script: [U(100), DIFF, DONE_NET(true)] });
+  assertLedgerInvariants(unknown.ledger);
+  assert.equal(charged(unknown.ledger), 25, 'no document text streamed: the rule does not fire');
+});
+
+test('B54: the deliverable rule is per command; /humanize with no links is not judged by it', async () => {
+  const { ledger } = await go('agent', { ...REVIEW, body: { ...REVIEW.body, outcomeAck: undefined }, script: [U(100), diffDoc('No links here.'), DONE_NET(true)] });
+  assertLedgerInvariants(ledger);
+  assert.equal(charged(ledger), 25);
+});
+
+// ═══ QA round 4 REVIEW: abuse cap, save-landed, restart recovery, races ═══
+
+const heldRun = async (store, box) => {
+  const { ledger, res } = await go('agent', { ...REVIEW, script: [U(100), DIFF, DONE] });
+  box.ledger = ledger;
+  return { ledger, runId: runIdOf(res), row: store.rows.find((r) => r.runId === runIdOf(res)) };
+};
+
+test('REVIEW abuse: the reduced charge is capped at 8 per user per rolling day; the 9th discard settles the full 25', async () => {
+  assert.equal(aiRunLedger.reducedPerDay(), 8);
+  await withRunLedger(async (store, box) => {
+    const paid = [];
+    for (let i = 0; i < 8; i++) {
+      const { ledger, runId } = await heldRun(store, box);
+      const r = await report(store, runId, 'discarded');
+      assert.equal(r.reduced, true, 'discard ' + (i + 1));
+      assertLedgerInvariants(ledger, 'discard ' + (i + 1));
+      paid.push(charged(ledger));
+    }
+    assert.deepEqual(paid, [2, 2, 2, 2, 2, 2, 2, 2]);
+
+    const ninth = await heldRun(store, box);
+    const r9 = await report(store, ninth.runId, 'discarded');
+    assert.deepEqual({ recorded: r9.recorded, outcome: r9.outcome, charged: r9.charged, reduced: r9.reduced, limited: r9.limited, note: r9.note },
+      { recorded: true, outcome: 'discarded', charged: 25, reduced: false, limited: true, note: 'daily_limit' });
+    assert.equal(r9.message, aiRunLedger.LIMIT_MESSAGE);
+    assert.ok(!r9.message.includes('\u2014'), 'no em dash in user copy');
+    assertLedgerInvariants(ninth.ledger, 'ninth');
+    assert.equal(charged(ninth.ledger), 25);
+    assert.equal(store.rows.filter((x) => x.reduced).length, 8, 'the refused run does not hold a slot');
+    // A repeat of the refused report says the same thing and settles nothing more.
+    const again = await report(store, ninth.runId, 'discarded');
+    assert.equal(again.recorded, false);
+    assert.equal(again.limited, true);
+    assert.equal(closesOf(ninth.ledger).length, 1);
+
+    // Stop on a streaming review run shares the counter: 25, what a plain Stop cost before.
+    const stopped = await go('agent', { ...REVIEW, script: [U(100), DIFF, stopWithDiscard(), U(1)] });
+    assertLedgerInvariants(stopped.ledger, 'stop over the cap');
+    assert.equal(charged(stopped.ledger), 25);
+
+    // Another user is not affected.
+    const other = await heldRun(store, box);
+    other.row.userId = 'u2';
+    const ro = await aiRunLedger.recordOutcome({ runId: other.runId, outcome: 'discarded', userId: 'u2', contentId: other.row.contentId });
+    assert.equal(ro.charged, 2);
+
+    // Rolling window: a reduced settlement older than 24 hours frees a slot.
+    store.rows.find((x) => x.reduced && x.userId === 'u1').reducedAt = new Date(Date.now() - aiRunLedger.REDUCED_WINDOW_MS - 60_000);
+    const next = await heldRun(store, box);
+    const rn = await report(store, next.runId, 'discarded');
+    assert.equal(rn.charged, 2);
+    assert.equal(charged(next.ledger), 2);
+  });
+});
+
+test('REVIEW abuse: the cap is configurable; 0 turns the reduced charge off; applied never uses a slot', async () => {
+  await withRunLedger(async (store, box) => {
+    process.env.AI_REDUCED_SETTLEMENTS_PER_DAY = '1';
+    try {
+      const a = await heldRun(store, box);
+      assert.equal((await report(store, a.runId, 'applied')).charged, 25);
+      assert.equal(store.rows.filter((x) => x.reduced).length, 0);
+      const b = await heldRun(store, box);
+      assert.equal((await report(store, b.runId, 'save_failed')).charged, 2);
+      const c = await heldRun(store, box);
+      assert.equal((await report(store, c.runId, 'stopped')).charged, 25);
+      process.env.AI_REDUCED_SETTLEMENTS_PER_DAY = '0';
+      store.rows.length = 0;
+      const d = await heldRun(store, box);
+      assert.equal((await report(store, d.runId, 'discarded')).charged, 25);
+      assertLedgerInvariants(d.ledger);
+    } finally {
+      delete process.env.AI_REDUCED_SETTLEMENTS_PER_DAY;
+    }
+  });
+});
+
+test('REVIEW abuse: once the owner save of the changed body landed, a later discarded or save_failed settles the full 25', async () => {
+  for (const outcome of ['discarded', 'save_failed', 'stopped']) {
+    await withRunLedger(async (store, box) => {
+      const { ledger, runId } = await heldRun(store, box);
+      await aiRunLedger.noteOwnerSave(runId);
+      const r = await report(store, runId, outcome);
+      assert.deepEqual({ charged: r.charged, reduced: r.reduced, note: r.note, limited: r.limited },
+        { charged: 25, reduced: false, note: 'save_landed', limited: false }, outcome);
+      assert.equal(r.message, aiRunLedger.SAVED_MESSAGE);
+      assertLedgerInvariants(ledger, outcome);
+      assert.equal(charged(ledger), 25, outcome);
+      assert.equal(store.rows.filter((x) => x.reduced).length, 0, 'no slot used');
+    });
+  }
+});
+
+test('REVIEW hold: outcome, a second outcome and the timeout racing each other close the reservation exactly once', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, runId } = await heldRun(store, box);
+    const results = await Promise.all([
+      report(store, runId, 'discarded'), report(store, runId, 'applied'), report(store, runId, 'discarded'),
+      aiRunLedger.expireHold(runId),
+    ]);
+    assert.equal(closesOf(ledger).length, 1, JSON.stringify(ledger.calls));
+    assertLedgerInvariants(ledger, 'race');
+    assert.equal(results.slice(0, 3).filter((r) => r.recorded).length, 1, 'exactly one report is recorded');
+    assert.ok([2, 25].includes(charged(ledger)));
+  });
+});
+
+test('REVIEW restart: a hold whose timer died is settled from the durable row, never left for a blanket refund', async () => {
+  const stale = (row) => { row.holdUntil = new Date(Date.now() - aiRunLedger.RECOVERY_MARGIN_MS - 1000); };
+  await withRunLedger(async (store, box) => {
+    // Not stale yet: the live timer owns it.
+    const live = await heldRun(store, box);
+    assert.deepEqual(await aiRunLedger.recoverHolds(), { scanned: 0, full: 0, reduced: 0, refunded: 0 });
+    assert.equal(closesOf(live.ledger).length, 0);
+    // The owner's changed body was saved after the run: full price.
+    stale(live.row);
+    await aiRunLedger.noteOwnerSave(live.runId);
+    assert.deepEqual(await aiRunLedger.recoverHolds(), { scanned: 1, full: 1, reduced: 0, refunded: 0 });
+    assertLedgerInvariants(live.ledger, 'recovered saved');
+    assert.equal(charged(live.ledger), 25);
+    assert.deepEqual(await aiRunLedger.recoverHolds(), { scanned: 0, full: 0, reduced: 0, refunded: 0 }, 'idempotent');
+    assert.deepEqual(await aiRunLedger.expireHold(live.runId), { settled: false });
+    assert.equal(closesOf(live.ledger).length, 1);
+  });
+  await withRunLedger(async (store, box) => {
+    // No outcome and no save seen: refunded (our outage may have lost the report).
+    const lost = await heldRun(store, box);
+    stale(lost.row);
+    assert.deepEqual(await aiRunLedger.recoverHolds(), { scanned: 1, full: 0, reduced: 0, refunded: 1 });
+    assertLedgerInvariants(lost.ledger, 'recovered refund');
+    assert.equal(charged(lost.ledger), 0);
+    assert.equal(lost.row.settleNote, 'recovery_refund');
+    // A report after the recovery records the outcome and moves no credits.
+    const late = await report(store, lost.runId, 'applied');
+    assert.equal(late.recorded, true);
+    assert.equal(closesOf(lost.ledger).length, 1);
+  });
+  await withRunLedger(async (store, box) => {
+    // The process died between recording the outcome and settling it.
+    const applied = await heldRun(store, box);
+    applied.row.outcome = 'applied'; stale(applied.row);
+    assert.deepEqual(await aiRunLedger.recoverHolds(), { scanned: 1, full: 1, reduced: 0, refunded: 0 });
+    assert.equal(charged(applied.ledger), 25);
+    const disc = await heldRun(store, box);
+    disc.row.outcome = 'discarded'; stale(disc.row);
+    assert.deepEqual(await aiRunLedger.recoverHolds(), { scanned: 1, full: 0, reduced: 1, refunded: 0 });
+    assertLedgerInvariants(disc.ledger, 'recovered discard');
+    assert.equal(charged(disc.ledger), 2);
+  });
+});
+
+test('REVIEW hold: an outcome that lands before the hold is placed settles to it (2), not the full price', async () => {
+  await withRunLedger(async (store) => {
+    // The report arrives with the last stream event: recorded, but after the late-stop read.
+    const early = { fn: () => { const row = store.rows[store.rows.length - 1]; row.outcome = 'discarded'; row.outcomeAt = new Date(); } };
+    const { ledger } = await go('agent', { ...REVIEW, script: [U(100), DIFF, early, DONE] });
+    assertLedgerInvariants(ledger, 'early outcome');
+    assert.equal(charged(ledger), 2);
+  });
+});
+
+test('REVIEW catch-up: stopped, discarded, applied and save_failed runs are never re-offered; a legacy row is', () => {
+  const legacy = { source: 'agent', aborted: false, docWrites: 2 }; // AgentUsageLog row with no run record
+  assert.equal(aiRunLedger.shouldOfferCatchUp({ ...legacy, outcome: '', userStopped: false }), true);
+  assert.equal(aiRunLedger.shouldOfferCatchUp(legacy), true, 'legacy: offered exactly as before');
+  for (const outcome of ['stopped', 'discarded', 'applied', 'save_failed']) {
+    assert.equal(aiRunLedger.shouldOfferCatchUp({ ...legacy, outcome }), false, outcome);
+  }
+});
+
+test('REVIEW B81: a later complete saying "no change" cannot erase an earlier "changed" in the same stream; absent means unknown', async () => {
+  const twice = await go('agent', { ...GRAMMAR, script: [U(100), DIFF, DONE_NET(true), DONE_NET(false)] });
+  assertLedgerInvariants(twice.ledger);
+  assert.equal(charged(twice.ledger), 2);
+  const absent = await go('agent', { ...GRAMMAR, script: [U(100), DIFF, { type: 'complete', completion: { stopReason: 'done' } }] });
+  assert.equal(charged(absent.ledger), 2, 'no documentChanged field: charged as before, never 0');
+  const junk = await go('agent', { ...GRAMMAR, script: [U(100), DIFF, { type: 'complete', completion: { stopReason: 'done', documentChanged: 0 } }] });
+  assert.equal(charged(junk.ledger), 2, 'a non-boolean is not a verdict');
+});
+
+test('REVIEW B54: /external-link deliverable counts new link targets only (slash, fragment and case are the same target)', () => {
+  const { commandDeliverable } = require('../src/config/agentBilling');
+  const before = 'See [the guide](https://Example.org/guide) and [home](/pricing).';
+  const d = (after) => commandDeliverable('external-link', before, after);
+  assert.equal(d('See [the guide](https://example.org/guide/) and [home](/pricing).'), 0, 'trailing slash');
+  assert.equal(d('See [the guide](https://example.org/guide#top) and [home](/pricing).'), 0, 'fragment');
+  assert.equal(d('See [the guide](https://example.org/guide) and [home](/pricing) and [more](/blog/x).'), 0, 'a relative internal link is not external');
+  assert.equal(d('See [a study](https://other.org/study) and [home](/pricing).'), 1, 'one link replaced by another');
+  assert.equal(d('See [the guide](https://example.org/guide), [b](https://b.org) and [c](https://c.org/x).'), 2);
+  assert.equal(commandDeliverable('faq', before, before), null, 'no rule: never changes a price');
+  assert.equal(commandDeliverable('external-link', before, ''), null, 'unknown document: never changes a price');
+});

@@ -1,0 +1,45 @@
+{
+  "_comment": "Engine SSE streams as the Go engine writes them (one 'data: {json}' line and a blank line per event). Event shapes are from writing-engine/internal/engine/query.go and engine.go. Used by tests/engineErrorEvents.test.js.",
+  "streams": {
+    "planModeAutonomous": [
+      {"type": "error", "error": "autonomous agent cannot run while session is in plan mode: exit plan mode or approve the plan first"}
+    ],
+    "repeatedToolFailure": [
+      {"type": "agent_commentary", "textDelta": "ปรับบทนำให้กระชับขึ้น แล้วจะแก้หัวข้อถัดไป"},
+      {"type": "usage", "usage": {"input_tokens": 5200, "output_tokens": 140}, "model": "google/gemini-2.5-flash"},
+      {"type": "tool_start", "toolName": "EditTool"},
+      {"type": "document_diff", "patches": [], "documentContent": "# Title\n\nBody — with an em dash the writer typed.\n"},
+      {"type": "error", "code": "repeated_tool_failure", "error": "The AI got stuck on actions that keep failing, so the run was stopped. EditTool validation failed: old_string and new_string must be different"},
+      {"type": "complete", "fullText": "", "completion": {"stopReason": "repeated_tool_failure", "documentChanged": true}}
+    ],
+    "truncation": [
+      {"type": "text_delta", "textDelta": "Working on it."},
+      {"type": "usage", "usage": {"input_tokens": 900, "output_tokens": 30}},
+      {"type": "complete", "fullText": "Working on it.", "completion": {"stopReason": "max_turns", "turns": 50}},
+      {"type": "error", "code": "max_turns", "error": "The agent reached its turn limit (50 turns) before finishing. Progress so far is saved. Send another message to continue where it left off.", "detail": "max turns exceeded"}
+    ],
+    "panic": [
+      {"type": "error", "code": "internal_error", "error": "Something went wrong inside the engine. Your conversation and document are saved. Try sending the message again.", "detail": "panic: runtime error: index out of range [3] with length 3"}
+    ],
+    "unknownCode": [
+      {"type": "error", "code": "strategy_mode_unknown", "error": "strategy declared unknown mode: plan-v9"}
+    ],
+    "busy": [
+      {"type": "error", "code": "busy", "error": "another agent run is already in flight for this session. Wait for it to finish before starting a new one"}
+    ],
+    "providerBusy": [
+      {"type": "error", "code": "api_error", "error": "The AI service is busy right now. Please wait a moment and try again."}
+    ],
+    "planLocked": [
+      {"type": "error", "error": "You are still planning this article. Write the draft or discard the plan, then run this command again."}
+    ],
+    "clean": [
+      {"type": "text_delta", "textDelta": "The word error appears in this answer, and \"type\":\"error\" too."},
+      {"type": "usage", "usage": {"input_tokens": 100, "output_tokens": 10}},
+      {"type": "complete", "fullText": "done", "completion": {"stopReason": "done", "finalText": "done"}}
+    ],
+    "completeWithError": [
+      {"type": "complete", "fullText": "", "error": "tool EditTool: old_string not found in document", "completion": {"stopReason": "stale"}}
+    ]
+  }
+}

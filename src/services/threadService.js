@@ -213,20 +213,84 @@ async function markSteersApplied(threadId, sinceMs) {
  */
 const CLIENT_META_KEYS = ['channel', 'docWrites', 'stopReason', 'turns', 'runId', 'sessionId', 'applied', 'commandName'];
 
+/**
+ * QA B43 residue: where a USER row came from, stored on the row at append
+ * time (meta.origin). The history API returns the row's text only for
+ * `typed`; every other origin gets a short label, so a run started by a
+ * button or a command can never show its internal goal.
+ *
+ *   typed          the writer typed it (chat, agent prompt, steer, clarify)
+ *   command        a slash command            label "/facts"
+ *   button         Continue, plan approve     label "Continue", "Approved the plan"
+ *   inline_action  a selection quick action   label "Inline edit"
+ *   system         written by us              label "System message"
+ */
+const USER_ORIGINS = ['typed', 'command', 'button', 'inline_action', 'system'];
+// What a client may claim. `system` rows are only ever written by the server.
+const CLIENT_ORIGINS = ['typed', 'command', 'button', 'inline_action'];
+const MAX_ORIGIN_LABEL = 80;
+const ORIGIN_FALLBACK_LABEL = {
+  command: 'Command',
+  button: 'Continue',
+  inline_action: 'Inline edit',
+  system: 'System message',
+};
+
+/**
+ * The origin to store for a chat/agent user row.
+ * A server-known command always wins. A valid client value is kept. With
+ * nothing sent (an old frontend) the row is `typed` when the bubble showed
+ * the text itself, and gets NO origin when a label stood in for the text:
+ * that row keeps the legacy display rule.
+ */
+function resolveUserOrigin({ clientOrigin, commandName, hasLabel } = {}) {
+  if (typeof commandName === 'string' && commandName.trim()) return 'command';
+  if (typeof clientOrigin === 'string' && CLIENT_ORIGINS.includes(clientOrigin)) return clientOrigin;
+  return hasLabel ? undefined : 'typed';
+}
+
+/** A stored displayText counts as a label only when it is short. */
+function shortLabel(s) {
+  const t = typeof s === 'string' ? s.replace(/\s+/g, ' ').trim() : '';
+  return t && t.length <= MAX_ORIGIN_LABEL ? t : '';
+}
+
+function planDecisionLabel(text) {
+  const m = /^\[Plan decision\]\s*([a-z-]+)/i.exec(text || '');
+  const action = m ? m[1].toLowerCase() : '';
+  if (action === 'approve') return 'Approved the plan';
+  if (action === 'reject') return 'Rejected the plan';
+  return 'Plan decision';
+}
+
+function clientUserText(m, src) {
+  const origin = USER_ORIGINS.includes(src.origin) ? src.origin : '';
+  const cmd = typeof src.commandName === 'string' ? src.commandName.trim() : '';
+  const cmdLabel = cmd ? `/${cmd.replace(/^\//, '')}` : '';
+  const raw = m.text || '';
+  // Plan decisions are stored as "[Plan decision] approve (steps: …)". That
+  // is model-facing wording; the writer clicked a button.
+  if (src.channel === 'plan-confirm' || (origin && origin !== 'typed' && raw.startsWith('[Plan decision]'))) {
+    return planDecisionLabel(raw);
+  }
+  if (origin === 'typed') return m.displayText || raw;
+  if (origin === 'command') return cmdLabel || shortLabel(m.displayText) || ORIGIN_FALLBACK_LABEL.command;
+  if (origin) return shortLabel(m.displayText) || ORIGIN_FALLBACK_LABEL[origin];
+  // Legacy rows (no origin). A slash command stores its engineered goal in
+  // `text`. Rows written without a displayText (older clients, or a client
+  // that omitted the label) must still not leak it: show the command name.
+  return m.displayText || cmdLabel || raw;
+}
+
 function toClientThreadMessage(m, viewerUserId = null) {
   const meta = {};
   const src = (m && m.meta) || {};
   for (const k of CLIENT_META_KEYS) {
     if (src[k] !== undefined && src[k] !== null) meta[k] = src[k];
   }
+  if (m.kind === 'user' && USER_ORIGINS.includes(src.origin)) meta.origin = src.origin;
   let text = '';
-  if (m.kind === 'user') {
-    // A slash command stores its engineered goal in `text`. Rows written
-    // without a displayText (older clients, or a client that omitted the
-    // label) must still not leak it: show the command name instead.
-    const cmd = typeof src.commandName === 'string' ? src.commandName.trim() : '';
-    text = m.displayText || (cmd ? `/${cmd.replace(/^\//, '')}` : (m.text || ''));
-  }
+  if (m.kind === 'user') text = clientUserText(m, src);
   else if (m.kind === 'assistant') text = m.text || '';
   const author = src.userId != null ? String(src.userId) : null;
   return {
@@ -1091,6 +1155,8 @@ module.exports = {
   markSteersApplied,
   getThreadHistory,
   toClientThreadMessage,
+  resolveUserOrigin,
+  USER_ORIGINS,
   startNewThread,
   estimateTokens,
   shapeThreadForReplay,

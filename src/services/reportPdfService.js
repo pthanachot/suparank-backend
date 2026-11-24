@@ -146,7 +146,7 @@ async function _generatePdf(reportId) {
         `Report page failed to render (state: ${reportState || 'unknown'}). ` +
           'The share token may be invalid or the report data failed to load.'
       );
-      err.status = 502;
+      err.status = 503;
       throw err;
     }
 

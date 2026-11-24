@@ -61,6 +61,26 @@ function escapeLiteralTaskMarker(mdText) {
 }
 
 /**
+ * A PARAGRAPH whose text starts with "* " or "+ " is written "\* " / "\+ " so
+ * the parsers (which read "* item" and "+ item" as bullets) keep it a
+ * paragraph. Mirror of the frontend's escapeBulletStart.
+ * @param {string} md
+ * @returns {string}
+ */
+function escapeBulletStart(md) {
+  // Reviewer fix: "- " and "1. " too (a paragraph "- dash" came back as a
+  // bullet, "1. numbered" as a numbered item). Backslashes already in front of
+  // the marker are doubled, so a typed "\* literal" keeps its backslash: the
+  // parsers treat an ODD run of backslashes as "literal marker" and halve it.
+  const s = String(md);
+  const ul = /^(\\*)[-*+](?=[ \t])/.exec(s);
+  if (ul) return ul[1] + ul[1] + '\\' + s.slice(ul[1].length);
+  const ol = /^(\d+)(\\*)\.(?=[ \t])/.exec(s);
+  if (ol) return ol[1] + ol[2] + ol[2] + '\\' + s.slice(ol[1].length + ol[2].length);
+  return s;
+}
+
+/**
  * Escape double quotes for safe embedding in an HTML attribute.
  * @param {string} s
  * @returns {string}
@@ -236,7 +256,7 @@ function blocksToMarkdown(blocks) {
 
       default:
         // paragraph or unknown — output as plain text
-        lines.push(text);
+        lines.push(escapeBulletStart(text));
         break;
     }
 
@@ -246,4 +266,4 @@ function blocksToMarkdown(blocks) {
   return lines.join('\n').trim();
 }
 
-module.exports = { blocksToMarkdown, htmlInlineToMd, stripHtml, taskMarker, escapeLiteralTaskMarker, TASK_MARKER_RE };
+module.exports = { blocksToMarkdown, htmlInlineToMd, stripHtml, taskMarker, escapeLiteralTaskMarker, escapeBulletStart, TASK_MARKER_RE };

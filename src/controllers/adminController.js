@@ -866,7 +866,7 @@ const updateSubscription = async (req, res) => {
           });
         }
         console.error('[admin] updateSubscription Stripe error:', stripeError.message);
-        return res.status(502).json({ error: `Stripe error: ${stripeError.message}` });
+        return res.status(503).json({ error: `Stripe error: ${stripeError.message}` });
       }
     } else {
       // Manual/legacy subscription with no Stripe record — DB-only override.
@@ -1126,7 +1126,7 @@ const resetOrgToFree = async (req, res) => {
     if (oldSub?.stripeSubscriptionId) {
       const result = await cancelStripeSubscription(oldSub.stripeSubscriptionId);
       if (!result.ok) {
-        return res.status(502).json({
+        return res.status(503).json({
           error:
             'Could not cancel the Stripe subscription — reset aborted so the record is not marked canceled while still billing. Retry when Stripe is reachable.',
         });

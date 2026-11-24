@@ -140,9 +140,10 @@ test('a base AHEAD of the server is a conflict too, never a silent write', async
   assert.equal((await Content.findOne({ contentNumber: n }).lean()).title, 'orig');
 });
 
-test('partial PUTs (publishedUrl, versions, outline approval) bump the revision', async () => {
+// QA B32 / B03 W1 (round 4): this used to pin "every partial PUT bumps the
+// revision", which let a stale tab launder its base with one non-body write.
+test('partial PUTs (publishedUrl, versions, outline approval, status) do NOT bump the revision', async () => {
   const n = await makeDoc();
-  let rev = 0;
   for (const body of [
     { publishedUrl: 'https://example.com/a' },
     { versions: [{ id: 'v1', timestamp: 1, blocks: [{ id: 'b', type: 'p', text: 'snap' }] }] },
@@ -151,10 +152,10 @@ test('partial PUTs (publishedUrl, versions, outline approval) bump the revision'
   ]) {
     const r = await put(n, body);
     assert.equal(r.statusCode, 200, JSON.stringify(body));
-    assert.equal(r.body.content.revision, ++rev);
+    assert.equal(r.body.content.revision, 0);
   }
-  // An editor that did not adopt those revisions now conflicts (by contract).
-  assert.equal((await put(n, { title: 'stale editor', baseRevision: 0 })).statusCode, 409);
+  // Nobody changed the body, so an editor still on revision 0 is not stale.
+  assert.equal((await put(n, { title: 'same editor', baseRevision: 0, status: 'draft' })).statusCode, 200);
 });
 
 test('a missing doc with a baseRevision is still 404 (no conflict, no leak)', async () => {
@@ -178,8 +179,9 @@ test('stored payload is sanitized through the real schema (blocks + versions)', 
   const stored = await Content.findOne({ contentNumber: n }).lean();
   assert.equal(stored.blocks[0].text, '<b>ok</b>');
   // FAQ fields are plain text (escaped at render), so they are stored as typed.
-  assert.equal(stored.versions[0].blocks[0].text, 'v');
-  assert.equal(stored.versions[0].blocks[1].faqItems[0].question, '<img src=x onerror=alert(1)>q');
+  // QA B71: the PUT no longer stores versions; snapshot sanitising is covered
+  // on the version endpoint in contentVersions.test.js.
+  assert.equal(stored.versions.length, 0);
 });
 
 test('GET returns the revision, POST returns revision 0', async () => {

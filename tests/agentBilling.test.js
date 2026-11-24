@@ -460,11 +460,91 @@ test('resolveAgentRun: /grammar runs under "proofread", /humanize under "rewrite
 
 test('every COMMAND_EDIT_POLICY entry names a real command with EditTool, and a policy the engine knows', () => {
   const { COMMAND_EDIT_POLICY } = require('../src/config/agentBilling');
+  const { ENGINE_EDIT_POLICIES, NO_EDIT_POLICY } = require('../src/config/agentBilling');
   for (const [name, policy] of Object.entries(COMMAND_EDIT_POLICY)) {
     assert.ok(COMMAND_TOOLS[name], `${name} is a known command`);
     assert.ok(COMMAND_TOOLS[name].includes('EditTool'), `${name} edits with EditTool`);
-    assert.ok(['proofread', 'rewrite'].includes(policy), 'the engine knows only "proofread" and "rewrite" (internal/tools/edit/policy.go)');
+    assert.ok(policy === NO_EDIT_POLICY || ENGINE_EDIT_POLICIES.includes(policy),
+      `${name}: "${policy}" is not a policy the engine knows (internal/tools/edit/policy.go)`);
   }
+});
+
+// QA B63/B70: one conformance rule would have caught both. A command that can
+// edit the document may not ship without saying which edit policy it runs
+// under (or an explicit "none").
+test('CONFORMANCE: every document-editing command declares an edit policy', () => {
+  const { COMMAND_EDIT_POLICY, ENGINE_EDIT_POLICIES, NO_EDIT_POLICY } = require('../src/config/agentBilling');
+  const EDITING_TOOLS = ['EditTool', 'ReplaceSection', 'WriteTool'];
+  for (const [name, tools] of Object.entries(COMMAND_TOOLS)) {
+    if (!tools.some((t) => EDITING_TOOLS.includes(t))) continue;
+    const policy = Object.prototype.hasOwnProperty.call(COMMAND_EDIT_POLICY, name) ? COMMAND_EDIT_POLICY[name] : undefined;
+    assert.ok(typeof policy === 'string' && policy, `/${name} edits the document but has no COMMAND_EDIT_POLICY entry`);
+    assert.ok(policy === NO_EDIT_POLICY || ENGINE_EDIT_POLICIES.includes(policy), `/${name}: unknown policy "${policy}"`);
+    // Policies are enforced by EditTool only: a guarded command may not also
+    // hold a tool that writes around it.
+    if (policy !== NO_EDIT_POLICY) {
+      assert.ok(!tools.includes('ReplaceSection') && !tools.includes('WriteTool'), `/${name} has a policy but also a tool the policy does not cover`);
+    }
+  }
+});
+
+test('the backend policy list matches the engine (policy.go), when the engine repo is present', (t) => {
+  const { ENGINE_EDIT_POLICIES } = require('../src/config/agentBilling');
+  const policyGo = path.resolve(__dirname, '../../writing-engine/internal/tools/edit/policy.go');
+  if (!fs.existsSync(policyGo)) return t.skip('writing-engine repo not present');
+  const src = fs.readFileSync(policyGo, 'utf8');
+  const engine = [...src.matchAll(/^const Policy\w+ = "([a-z-]+)"/gm)].map((m) => m[1]).sort();
+  assert.deepEqual([...ENGINE_EDIT_POLICIES].sort(), engine);
+});
+
+// W1 (live test 2026-11-22): /research could not call ResearchTool, the one
+// tool that returns cited, current notes. It now can, still under "additive",
+// and an instruction still removes only AskUserTool.
+test('resolveAgentRun: /research is offered ResearchTool and keeps its additive policy', () => {
+  const run = (instruction) => resolveAgentRun({ mode: 'sequential', commandName: 'research', instruction }, null, []);
+  assert.ok(COMMAND_TOOLS.research.includes('ResearchTool'), 'the server registry lists ResearchTool for /research');
+  assert.ok(run().allowedTools.includes('ResearchTool'));
+  assert.ok(run('expert tips on choosing a CRM').allowedTools.includes('ResearchTool'));
+  assert.equal(run().editPolicy, 'additive');
+  assert.ok(!run().allowedTools.includes('ReplaceSection') && !run().allowedTools.includes('WriteTool'),
+    '/research edits only through EditTool, which the additive policy guards');
+});
+
+test('resolveAgentRun: /super-headings runs under "headings"; /faq and /research under "additive"; "none" is never sent', () => {
+  const run = (commandName) => resolveAgentRun({ mode: 'sequential', commandName }, null, []);
+  assert.equal(run('super-headings').editPolicy, 'headings');
+  for (const name of ['faq', 'research']) assert.equal(run(name).editPolicy, 'additive', name);
+  for (const name of ['writer-tone', 'title']) assert.equal(run(name).editPolicy, undefined, name);
+});
+
+// QA B54, B46, B47, /readability: each command runs under its own engine policy.
+test('resolveAgentRun: /external-link "link-only", /refresh "refresh", /facts "cite", /readability "readable"', () => {
+  const run = (commandName, extra = {}) => resolveAgentRun({ mode: 'sequential', commandName, ...extra }, null, []);
+  assert.equal(run('external-link').editPolicy, 'link-only');
+  assert.equal(run('refresh').editPolicy, 'refresh');
+  assert.equal(run('facts').editPolicy, 'cite');
+  assert.equal(run('readability').editPolicy, 'readable');
+  // The body cannot drop or swap it, with or without an instruction.
+  assert.equal(run('external-link', { editPolicy: 'none', instruction: 'add 2 links' }).editPolicy, 'link-only');
+  assert.equal(run('facts', { editPolicy: 'additive' }).editPolicy, 'cite');
+});
+
+// QA B53: a command run with a typed instruction is not offered AskUserTool.
+test('resolveAgentRun: an instruction removes AskUserTool for the commands scoped to it, and only those', () => {
+  const run = (commandName, instruction) => resolveAgentRun({ mode: 'sequential', commandName, instruction }, null, []);
+  for (const name of ['research', 'faq', 'external-link', 'facts', 'refresh']) {
+    assert.ok(run(name).allowedTools.includes('AskUserTool'), `${name}: no instruction keeps the questions`);
+    assert.ok(run(name, '   ').allowedTools.includes('AskUserTool'), `${name}: a blank instruction is no instruction`);
+    assert.ok(run(name, 42).allowedTools.includes('AskUserTool'), `${name}: a non-string is no instruction`);
+    const withInstr = run(name, 'add 2 recent stats');
+    assert.equal(withInstr.allowedTools.includes('AskUserTool'), false, `${name}: an instruction means no questions`);
+    assert.ok(withInstr.allowedTools.includes('EditTool'));
+  }
+  // /image, /title and /auto-optimize rely on their questions.
+  for (const name of ['image', 'title', 'auto-optimize']) {
+    assert.ok(run(name, 'something').allowedTools.includes('AskUserTool'), name);
+  }
+  assert.ok(COMMAND_TOOLS.research.includes('AskUserTool'), 'the registry itself is not mutated');
 });
 
 test('startAgent forwards editPolicy to the engine only when set', async () => {

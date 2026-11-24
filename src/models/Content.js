@@ -10,7 +10,7 @@ const faqItemSchema = new mongoose.Schema(
 );
 
 const ctaDataSchema = new mongoose.Schema(
-  { buttonText: String, url: String, style: { type: String, enum: ['primary', 'outline'] } },
+  { buttonText: String, url: String, style: { type: String, enum: ['primary', 'outline'] }, description: String },
   { _id: false }
 );
 
@@ -77,7 +77,11 @@ const blockSchema = new mongoose.Schema(
     // a checkbox (absent = ordinary bullet). Without it here, strict mode
     // stripped the field on save and every checklist came back as bullets.
     checked: Boolean,
-    faqItems: [faqItemSchema],
+    // QA B72: `default: undefined`, not Mongoose's implicit []. The implicit
+    // default made the server return every block with `faqItems: []`, a key the
+    // editor's own blocks do not carry, so identical content compared as
+    // different and raised a false "Unsaved changes" banner.
+    faqItems: { type: [faqItemSchema], default: undefined },
     ctaData: ctaDataSchema,
     tableData: tableDataSchema,
     codeData: codeDataSchema,
@@ -90,6 +94,13 @@ const blockSchema = new mongoose.Schema(
 const versionSnapshotSchema = new mongoose.Schema(
   {
     id: { type: String, required: true },
+    // QA B62: stable number assigned by the server when the snapshot is made
+    // (Content.versionSeq). Absent on snapshots stored before it existed.
+    seq: Number,
+    // 'auto' = a safety copy the editor made ("Before AI edit", ...);
+    // 'manual' = the writer clicked Save version. Absent on older snapshots
+    // (contentVersionController.kindOf classifies those by label).
+    kind: { type: String, enum: ['manual', 'auto'] },
     label: String,
     timestamp: { type: Number, required: true },
     blocks: [blockSchema],
@@ -240,6 +251,10 @@ const contentSchema = new mongoose.Schema(
       default: [],
       validate: [arr => arr.length <= 10, 'Maximum 10 version snapshots allowed'],
     },
+    // Per-document counter behind versions[].seq. Only ever grows, so a number
+    // is never reused after a delete. No default: a missing counter tells
+    // contentVersionController to start above the document's existing rows.
+    versionSeq: { type: Number, min: 0 },
 
     // Comments
     comments: { type: [commentSchema], default: [] },
@@ -374,6 +389,13 @@ const contentSchema = new mongoose.Schema(
       at: { type: Date, default: null },
     },
 
+    // "Review before publishing": the latest article run's checklist from the
+    // writing engine ({ total, items[{kind,severity,text,heading,message}],
+    // runId, at }), shaped by services/reviewList and written at stream end by
+    // aiController.persistReviewList. Each new list replaces the previous one.
+    // No default: rows written before this read as "no list".
+    reviewList: { type: mongoose.Schema.Types.Mixed, default: undefined },
+
     // Scheduling
     publishedAt: Date,
     scheduledAt: Date,
@@ -429,6 +451,14 @@ const contentSchema = new mongoose.Schema(
     // execute-mode runs under a plan whose id differs from this stamp classify
     // as the plan's article write (agentBilling.isPlanArticleWrite).
     articleGeneratedPlanId: { type: mongoose.Schema.Types.ObjectId, ref: 'Plan', default: null },
+    // QA B39: true while the last article generation was cut short by a system
+    // limit or an error, so the next slot-gated generation is still covered by
+    // the slot this article already holds. Absent or false = delivered.
+    // articleGenCoveredCount counts the covered generations used (capped in
+    // aiController: MAX_COVERED_REGENERATIONS). No defaults, so existing rows
+    // are not rewritten and read as "delivered, none used".
+    articleGenIncomplete: { type: Boolean },
+    articleGenCoveredCount: { type: Number },
 
     // QA B24: the article allowance is CHECKED at create but COUNTED once, when
     // the article is first put to work (analysis started, or its first AI
@@ -448,7 +478,8 @@ const contentSchema = new mongoose.Schema(
     articleCountedAt: { type: Date, default: undefined },
 
     // QA B03: optimistic-concurrency revision of the document body. Bumped on
-    // every server-side write of the content (PUT /content/:n). A save that
+    // every PUT /content/:n that carries a content field (title, slug,
+    // description, blocks); other writes leave it alone (QA B32). A save that
     // carries a stale baseRevision gets 409 revision_conflict instead of
     // silently overwriting a collaborator. Existing rows read as 0.
     revision: { type: Number, default: 0, min: 0 },
@@ -457,6 +488,16 @@ const contentSchema = new mongoose.Schema(
     // tab's overlapping saves supersede each other without a false 409.
     lastWriter: {
       type: new mongoose.Schema({ id: String, seq: Number }, { _id: false }),
+      default: undefined,
+    },
+    // QA B86: the AI run currently editing this document (services/aiRunLock).
+    // While it is active, body-changing saves from any other writer are
+    // refused. Absent when no run holds the document.
+    aiRun: {
+      type: new mongoose.Schema({
+        runId: String, writerId: String, userId: String,
+        startedAt: Date, expiresAt: Date, ended: Boolean,
+      }, { _id: false }),
       default: undefined,
     },
   },

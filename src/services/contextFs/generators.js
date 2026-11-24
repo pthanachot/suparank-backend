@@ -364,7 +364,8 @@ function genSubtopic({ content, params }) {
 // ─── /nlp-terms/headings.md and /body.md ─────────────────────────────
 
 function genNlpTerms({ content, params }) {
-  const terms = (content.benchmark && content.benchmark.topNlpTerms) || [];
+  // Served accessor (QA B41/B77): no fragment terms, topic ceilings raised.
+  const terms = require('../termPhraseGate').visibleNlpTerms(content);
   const which = params && params.location; // 'headings' or 'body'
 
   const filtered = terms.filter((t) => {

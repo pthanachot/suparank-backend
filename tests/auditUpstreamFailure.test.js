@@ -1,0 +1,249 @@
+'use strict';
+
+// QA B35: Content Audit / Writing Quality. Every upstream failure used to be
+// answered as 502 with the provider's text in the body and nothing in the
+// log. Cloudflare replaces a 502 body with its own page, so the writer saw a
+// generic "Check failed" and nobody could tell why.
+//
+// No network: global.fetch is replaced per test.
+
+const { test, beforeEach, afterEach } = require('node:test');
+const assert = require('node:assert/strict');
+
+const AiCostLedger = require('../src/models/AiCostLedger');
+const Content = require('../src/models/Content');
+const tierService = require('../src/services/tierService');
+const creditService = require('../src/services/creditService');
+const { streamAudit } = require('../src/controllers/contentController');
+
+let rows = [];
+let logs = [];
+const real = {
+  create: AiCostLedger.create,
+  findOneAndUpdate: Content.findOneAndUpdate,
+  getOrgTierConfig: tierService.getOrgTierConfig,
+  deductForRequest: creditService.deductForRequest,
+  fetch: global.fetch,
+  error: console.error,
+  key: process.env.OPENROUTER_API_KEY,
+};
+let deducted = 0;
+
+beforeEach(() => {
+  rows = [];
+  logs = [];
+  deducted = 0;
+  process.env.OPENROUTER_API_KEY = 'sk-or-test-SECRETKEYMATERIAL';
+  AiCostLedger.create = async (doc) => { rows.push(doc); return doc; };
+  Content.findOneAndUpdate = async () => ({});
+  tierService.getOrgTierConfig = async () => ({ tier: 'professional', config: {} });
+  creditService.deductForRequest = async () => { deducted++; };
+  console.error = (...a) => logs.push(a.map(String).join(' '));
+});
+
+afterEach(() => {
+  AiCostLedger.create = real.create;
+  Content.findOneAndUpdate = real.findOneAndUpdate;
+  tierService.getOrgTierConfig = real.getOrgTierConfig;
+  creditService.deductForRequest = real.deductForRequest;
+  global.fetch = real.fetch;
+  console.error = real.error;
+  if (real.key === undefined) delete process.env.OPENROUTER_API_KEY;
+  else process.env.OPENROUTER_API_KEY = real.key;
+});
+
+const settle = () => new Promise((r) => setTimeout(r, 20));
+
+function makeRes() {
+  return {
+    _status: 200, _body: null, written: [], ended: false, headersWritten: false, writableEnded: false,
+    writeHead() { this.headersWritten = true; },
+    write(d) { this.written.push(String(d)); },
+    end() { this.ended = true; this.writableEnded = true; },
+    status(c) { this._status = c; return this; },
+    json(b) { this._body = b; return this; },
+    on() {},
+  };
+}
+const makeReq = () => ({ on() {}, creditContext: { orgId: 'org1' }, user: { userId: 'u1' }, workspace: { _id: 'ws1' } });
+const ARGS = {
+  prompt: 'audit this', contentHash: 'h1', contentId: { toString: () => 'c1' },
+  dbField: 'audits', errorPrefix: 'AI audit failed', tierQuota: null,
+};
+
+function upstream(status, message) {
+  return async () => ({
+    ok: false,
+    status,
+    body: null,
+    json: async () => ({ error: { message } }),
+  });
+}
+
+const CASES = [
+  [401, 'User not found.', 'llm_auth'],
+  [403, 'Key limit exceeded', 'llm_auth'],
+  [402, 'Insufficient credits', 'llm_model_unavailable'],
+  [404, 'No endpoints found for moonshotai/kimi-k2-0905.', 'llm_model_unavailable'],
+  [429, 'Rate limit exceeded', 'llm_rate_limited'],
+  [503, 'Provider returned error', 'llm_unreachable'],
+];
+
+for (const [status, providerText, code] of CASES) {
+  test(`upstream ${status} answers 503 ${code}, logs the status, hides provider text`, async () => {
+    global.fetch = upstream(status, providerText);
+    const res = makeRes();
+    await streamAudit(makeReq(), res, ARGS);
+    await settle();
+
+    assert.equal(res._status, 503, 'never 502/504: Cloudflare replaces those bodies');
+    assert.equal(res._body.code, code);
+    assert.equal(typeof res._body.message, 'string');
+    assert.equal(res._body.error, res._body.message, 'old panels read `error`');
+    assert.ok(!JSON.stringify(res._body).includes(providerText), 'provider text stays out of the body');
+    assert.ok(!/—/.test(res._body.message), 'no em dash in copy');
+    assert.equal(res.headersWritten, false, 'the stream never starts');
+
+    const line = logs.find((l) => l.includes(`status=${status}`));
+    assert.ok(line, `one log line carries the upstream status (got: ${logs.join(' || ')})`);
+    assert.ok(line.includes(providerText), 'the body summary is in the log');
+    assert.ok(!logs.join('\n').includes('SECRETKEYMATERIAL'), 'no key material in logs');
+    assert.equal(deducted, 0, 'nothing charged');
+    assert.equal(rows.length, 0);
+  });
+}
+
+test('a network failure answers 503 llm_unreachable with a log line', async () => {
+  global.fetch = async () => { const e = new TypeError('fetch failed'); throw e; };
+  const res = makeRes();
+  await streamAudit(makeReq(), res, ARGS);
+  assert.equal(res._status, 503);
+  assert.equal(res._body.code, 'llm_unreachable');
+  assert.ok(!res._body.message.includes('fetch failed'));
+  assert.ok(logs.some((l) => l.includes('upstream request failed') && l.includes('fetch failed')));
+});
+
+test('a missing key answers 503 llm_auth without naming the provider', async () => {
+  delete process.env.OPENROUTER_API_KEY;
+  let called = false;
+  global.fetch = async () => { called = true; };
+  const res = makeRes();
+  await streamAudit(makeReq(), res, ARGS);
+  assert.equal(called, false);
+  assert.equal(res._status, 503);
+  assert.equal(res._body.code, 'llm_auth');
+  assert.ok(!/openrouter/i.test(JSON.stringify(res._body)));
+});
+
+test('the request carries a fallback models list and the answering model is recorded', async () => {
+  let sent = null;
+  const auditJson = JSON.stringify({ overallScore: 70, summary: 'ok', criteria: [] });
+  global.fetch = async (url, opts) => {
+    sent = JSON.parse(opts.body);
+    const chunks = [
+      `data: ${JSON.stringify({ model: 'google/gemini-2.5-flash', choices: [{ delta: { content: auditJson } }] })}\n\n`,
+      'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n',
+      'data: [DONE]\n\n',
+    ];
+    let i = 0;
+    return {
+      ok: true, status: 200,
+      body: { getReader: () => ({ read: async () => (i < chunks.length ? { done: false, value: Buffer.from(chunks[i++]) } : { done: true }) }) },
+    };
+  };
+  const res = makeRes();
+  await streamAudit(makeReq(), res, ARGS);
+  await settle();
+
+  assert.ok(Array.isArray(sent.models) && sent.models.length >= 2, 'a fallback list is sent');
+  assert.equal(sent.models[0], sent.model, 'the primary leads the list');
+  assert.equal(sent.model, 'moonshotai/kimi-k2-0905');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].model, 'google/gemini-2.5-flash', 'ledger records the model that answered');
+  const complete = res.written.find((w) => w.includes('"type":"complete"'));
+  assert.ok(complete && complete.includes('"model":"google/gemini-2.5-flash"'), 'stored audit names the model that answered');
+});
+
+test('a stream that dies part way logs, records cost and sends a coded error', async () => {
+  global.fetch = async () => {
+    let n = 0;
+    return {
+      ok: true, status: 200,
+      body: { getReader: () => ({ read: async () => {
+        if (n++ === 0) return { done: false, value: Buffer.from('data: {"choices":[{"delta":{"content":"{"}}]}\n\n') };
+        throw new Error('socket hang up from provider novita');
+      } }) },
+    };
+  };
+  const res = makeRes();
+  await streamAudit(makeReq(), res, ARGS);
+  await settle();
+
+  const errEvt = res.written.find((w) => w.includes('"type":"error"'));
+  assert.ok(errEvt, 'an error event is sent');
+  assert.ok(errEvt.includes('"code":"llm_stream_failed"'));
+  assert.ok(!errEvt.includes('socket hang up'), 'raw cause is not sent to the client');
+  assert.ok(logs.some((l) => l.includes('stream failed mid-response') && l.includes('socket hang up')));
+  assert.equal(rows.length, 1, 'tokens spent on a dead stream are still recorded');
+  assert.equal(deducted, 0);
+});
+
+test('a stream that stalls after its first byte ends on the idle timeout: coded error, cost recorded, no charge', async () => {
+  let cancelled = false;
+  global.fetch = async () => {
+    let n = 0;
+    return {
+      ok: true, status: 200,
+      body: { getReader: () => ({
+        read: () => {
+          if (n++ === 0) return Promise.resolve({ done: false, value: Buffer.from('data: {"model":"moonshotai/kimi-k2-0905","choices":[{"delta":{"content":"{"}}]}\n\n') });
+          return new Promise(() => {}); // the upstream goes silent and never closes
+        },
+        cancel: async () => { cancelled = true; },
+      }) },
+    };
+  };
+  const res = makeRes();
+  const t0 = Date.now();
+  await streamAudit(makeReq(), res, { ...ARGS, idleTimeoutMs: 60 });
+  const took = Date.now() - t0;
+  await settle();
+
+  assert.ok(took >= 50 && took < 2000, 'ended by the idle timeout, took ' + took + 'ms');
+  assert.equal(res.ended, true, 'the response is closed, not left hanging');
+  const errEvt = res.written.find((w) => w.includes('"type":"error"'));
+  assert.ok(errEvt, 'an error event is sent');
+  assert.ok(errEvt.includes('"code":"llm_stream_failed"'));
+  assert.ok(errEvt.includes('You were not charged'));
+  assert.ok(!errEvt.includes('—'), 'no em dash');
+  assert.ok(logs.some((l) => l.includes('stream idle for 60ms')));
+  assert.equal(rows.length, 1, 'the cost of the partial stream is recorded');
+  assert.equal(rows[0].model, 'moonshotai/kimi-k2-0905');
+  assert.equal(deducted, 0, 'the writer is not charged');
+  assert.equal(cancelled, true, 'the upstream reader is cancelled');
+});
+
+test('chunks that keep arriving re-arm the idle timeout (a slow but live stream completes)', async () => {
+  const body = JSON.stringify({ overallScore: 80, summary: 'ok', criteria: [] });
+  const parts = [body.slice(0, 10), body.slice(10, 25), body.slice(25)];
+  global.fetch = async () => {
+    let n = 0;
+    return {
+      ok: true, status: 200,
+      body: { getReader: () => ({
+        read: async () => {
+          await new Promise((r) => setTimeout(r, 40)); // each gap is under the 100ms idle limit, the total is over it
+          if (n < parts.length) return { done: false, value: Buffer.from('data: ' + JSON.stringify({ choices: [{ delta: { content: parts[n++] } }] }) + '\n\n') };
+          return { done: true };
+        },
+        cancel: async () => {},
+      }) },
+    };
+  };
+  const res = makeRes();
+  await streamAudit(makeReq(), res, { ...ARGS, idleTimeoutMs: 100 });
+  await settle();
+  assert.ok(res.written.some((w) => w.includes('"type":"complete"')), 'the audit completes');
+  assert.ok(!res.written.some((w) => w.includes('"type":"error"')));
+  assert.equal(deducted, 1);
+});

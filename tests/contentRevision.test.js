@@ -128,7 +128,9 @@ test('PUT sanitizes block HTML before it is stored (N1)', async () => {
     versions: [{ id: 'v1', timestamp: 1, blocks: [{ id: 'b1', type: 'p', text: '<script>1</script>ok' }] }],
   });
   assert.equal(calls[0].update.$set.blocks[0].text, 'hi <b>x</b>');
-  assert.equal(calls[0].update.$set.versions[0].blocks[0].text, 'ok');
+  // QA B71: versions are no longer written by this PUT (they have their own
+  // endpoints, which sanitise; see contentVersions.test.js).
+  assert.equal(calls[0].update.$set.versions, undefined);
 });
 
 test('GET includes revision (0 for legacy rows)', async () => {

@@ -285,6 +285,111 @@
             ] }] }
         ]
       }
+    },
+    {
+      "name": "B66: the writer's word total replaces the brief target",
+      "expectedRules": [],
+      "_note": "Sections sum to 600 against a brief target of 1000. Without constraints this fails wordBudget.",
+      "plan": {
+        "targetAudience": "a", "angle": "b", "thesis": "c",
+        "constraints": { "targetWords": 600 },
+        "alternatives": [{ "label": "A", "chosen": false }, { "label": "B", "chosen": true, "reason": "r" }],
+        "risks": [{ "description": "r" }],
+        "sections": [
+          { "id": "s1", "heading": "One", "headingLevel": 2, "wordTarget": 200,
+            "keyPoints": [
+              { "text": "k1", "evidence": [{ "path": "/competitors/a.md", "quote": "q1", "reason": "r" }] },
+              { "text": "k2", "evidence": [{ "path": "/subtopics/b.md", "quote": "q2", "reason": "r" }] }
+            ] },
+          { "id": "s2", "heading": "Two", "headingLevel": 2, "wordTarget": 200,
+            "keyPoints": [
+              { "text": "k3", "evidence": [{ "path": "/competitors/a.md", "quote": "q3", "reason": "r" }] },
+              { "text": "k4", "evidence": [{ "path": "/keywords/primary.md", "quote": "q4", "reason": "r" }] }
+            ] },
+          { "id": "s3", "heading": "Three", "headingLevel": 2, "wordTarget": 200,
+            "keyPoints": [
+              { "text": "k5", "evidence": [{ "path": "/subtopics/b.md", "quote": "q5", "reason": "r" }] },
+              { "text": "k6", "evidence": [{ "path": "/competitors/a.md", "quote": "q6", "reason": "r" }] }
+            ] }
+        ]
+      }
+    },
+    {
+      "name": "B66: a plan sized to the brief fails the writer's smaller word total",
+      "expectedRules": ["wordBudget"],
+      "plan": {
+        "targetAudience": "a", "angle": "b", "thesis": "c",
+        "constraints": { "targetWords": 600 },
+        "alternatives": [{ "label": "A", "chosen": false }, { "label": "B", "chosen": true, "reason": "r" }],
+        "risks": [{ "description": "r" }],
+        "sections": [
+          { "id": "s1", "heading": "One", "headingLevel": 2, "wordTarget": 300,
+            "keyPoints": [
+              { "text": "k1", "evidence": [{ "path": "/competitors/a.md", "quote": "q1", "reason": "r" }] },
+              { "text": "k2", "evidence": [{ "path": "/subtopics/b.md", "quote": "q2", "reason": "r" }] }
+            ] },
+          { "id": "s2", "heading": "Two", "headingLevel": 2, "wordTarget": 300,
+            "keyPoints": [
+              { "text": "k3", "evidence": [{ "path": "/competitors/a.md", "quote": "q3", "reason": "r" }] },
+              { "text": "k4", "evidence": [{ "path": "/keywords/primary.md", "quote": "q4", "reason": "r" }] }
+            ] },
+          { "id": "s3", "heading": "Three", "headingLevel": 2, "wordTarget": 400,
+            "keyPoints": [
+              { "text": "k5", "evidence": [{ "path": "/subtopics/b.md", "quote": "q5", "reason": "r" }] },
+              { "text": "k6", "evidence": [{ "path": "/competitors/a.md", "quote": "q6", "reason": "r" }] }
+            ] }
+        ]
+      }
+    },
+    {
+      "name": "B66: more sections than the writer's maximum fails",
+      "expectedRules": ["sections.max"],
+      "plan": {
+        "targetAudience": "a", "angle": "b", "thesis": "c",
+        "constraints": { "maxSections": 2 },
+        "alternatives": [{ "label": "A", "chosen": false }, { "label": "B", "chosen": true, "reason": "r" }],
+        "risks": [{ "description": "r" }],
+        "sections": [
+          { "id": "s1", "heading": "One", "headingLevel": 2, "wordTarget": 300,
+            "keyPoints": [
+              { "text": "k1", "evidence": [{ "path": "/competitors/a.md", "quote": "q1", "reason": "r" }] },
+              { "text": "k2", "evidence": [{ "path": "/subtopics/b.md", "quote": "q2", "reason": "r" }] }
+            ] },
+          { "id": "s2", "heading": "Two", "headingLevel": 2, "wordTarget": 300,
+            "keyPoints": [
+              { "text": "k3", "evidence": [{ "path": "/competitors/a.md", "quote": "q3", "reason": "r" }] },
+              { "text": "k4", "evidence": [{ "path": "/keywords/primary.md", "quote": "q4", "reason": "r" }] }
+            ] },
+          { "id": "s3", "heading": "Three", "headingLevel": 2, "wordTarget": 400,
+            "keyPoints": [
+              { "text": "k5", "evidence": [{ "path": "/subtopics/b.md", "quote": "q5", "reason": "r" }] },
+              { "text": "k6", "evidence": [{ "path": "/competitors/a.md", "quote": "q6", "reason": "r" }] }
+            ] }
+        ]
+      }
+    },
+    {
+      "name": "B66: fewer sections than the default floor pass when the writer asked for that many",
+      "expectedRules": [],
+      "_note": "Two sections is under the default floor of 3. The writer's limit wins.",
+      "plan": {
+        "targetAudience": "a", "angle": "b", "thesis": "c",
+        "constraints": { "minSections": 2, "maxSections": 2, "targetWords": 600 },
+        "alternatives": [{ "label": "A", "chosen": false }, { "label": "B", "chosen": true, "reason": "r" }],
+        "risks": [{ "description": "r" }],
+        "sections": [
+          { "id": "s1", "heading": "One", "headingLevel": 2, "wordTarget": 300,
+            "keyPoints": [
+              { "text": "k1", "evidence": [{ "path": "/competitors/a.md", "quote": "q1", "reason": "r" }] },
+              { "text": "k2", "evidence": [{ "path": "/subtopics/b.md", "quote": "q2", "reason": "r" }] }
+            ] },
+          { "id": "s2", "heading": "Two", "headingLevel": 2, "wordTarget": 300,
+            "keyPoints": [
+              { "text": "k3", "evidence": [{ "path": "/competitors/a.md", "quote": "q3", "reason": "r" }] },
+              { "text": "k4", "evidence": [{ "path": "/keywords/primary.md", "quote": "q4", "reason": "r" }] }
+            ] }
+        ]
+      }
     }
   ]
 }

@@ -167,7 +167,296 @@ async function grantFreeCreditsIfNew(userId, amount) {
 
 // ─── Pre-deduction (three-way split) ────────────────────────
 
-const MAX_TX_RETRIES = 3;
+// QA D2 (live test 2026-11-22): every member of an org reserves against the
+// SAME UsageTracker{org, period} row (and, on org pools, the same Credit row),
+// so runs started together (a team, two tabs, three runs at once) collide
+// inside their transactions. Mongo answers the loser with WriteConflict (112,
+// TransientTransactionError) and expects the transaction to be run again.
+// Pre-fix: 3 immediate retries, then the raw Mongo error, which every caller
+// answered as "402 insufficient credits" to a writer holding ~50,000 credits.
+// Now: jittered exponential backoff, then a typed CREDITS_BUSY (503).
+const RESERVE_MAX_ATTEMPTS = 6;
+const RESERVE_BASE_DELAY_MS = 15;
+const RESERVE_MAX_DELAY_MS = 250;
+const RESERVE_DEADLINE_MS = 1500; // never hold a request longer than this on conflicts
+const COMMIT_MAX_RETRIES = 3;     // re-sends of an unacknowledged COMMIT (same transaction)
+
+const INSUFFICIENT_CREDITS = 'INSUFFICIENT_CREDITS';
+const CREDITS_BUSY = 'CREDITS_BUSY';
+const CREDITS_UNCONFIRMED = 'CREDITS_UNCONFIRMED';
+const CREDITS_BUSY_MESSAGE = 'Your credits could not be checked just now. Nothing was charged. Please try again.';
+
+/** The one genuine shortfall: the pools cannot cover the amount (or a client plan cap). */
+function insufficientCreditsError(message = 'Insufficient credits') {
+  const e = new Error(message);
+  e.code = INSUFFICIENT_CREDITS;
+  e.status = 402;
+  e.retryable = false;
+  return e;
+}
+
+/** Only this answers 402. Untyped throwers (older paths, test doubles) word it the same way. */
+function isInsufficientCreditsError(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.code === INSUFFICIENT_CREDITS) return true;
+  return typeof err.message === 'string' && /^(insufficient credits|not enough credits)\b/i.test(err.message.trim());
+}
+
+/** Conflicts outlasted the retries. No transaction committed, so nothing was charged. */
+function creditsBusyError(cause, attempts) {
+  const e = new Error(CREDITS_BUSY_MESSAGE);
+  e.code = CREDITS_BUSY;
+  e.clientCode = 'credits_busy'; // clientPresenter copy: 503, retryable
+  e.status = 503;
+  e.retryable = true;
+  e.attempts = attempts;
+  if (cause) e.cause = cause;
+  return e;
+}
+
+function isCreditsBusyError(err) {
+  return !!err && err.code === CREDITS_BUSY;
+}
+
+/** A COMMIT that was sent but never acknowledged, even after re-sending it. */
+function creditsUnconfirmedError(cause) {
+  const e = new Error('Credit reservation outcome unknown');
+  e.code = CREDITS_UNCONFIRMED;
+  e.retryable = false;
+  if (cause) e.cause = cause;
+  return e;
+}
+
+function hasMongoLabel(err, label) {
+  if (!err || typeof err !== 'object') return false;
+  try {
+    if (typeof err.hasErrorLabel === 'function' && err.hasErrorLabel(label)) return true;
+  } catch { /* fall through to the plain array */ }
+  return Array.isArray(err.errorLabels) && err.errorLabels.includes(label);
+}
+
+function isWriteConflict(err) {
+  if (!err || typeof err !== 'object') return false;
+  return err.code === 112 || err.codeName === 'WriteConflict' ||
+    (typeof err.message === 'string' && /write conflict during plan execution/i.test(err.message));
+}
+
+// The usage counters a reservation upserts, as the sorted field list of their
+// unique index: UsageTracker{organizationId, period} and
+// WorkspaceUsageTracker{workspaceId, period}.
+const COUNTER_UPSERT_KEYS = new Set(['organizationId,period', 'period,workspaceId']);
+
+/** Sorted field list of the unique index a duplicate-key error names, or null. */
+function duplicateKeyFields(err) {
+  const kp = err?.keyPattern ?? err?.errorResponse?.keyPattern;
+  if (kp && typeof kp === 'object') return Object.keys(kp).sort().join(',');
+  const m = typeof err?.message === 'string' ? /index: (\S+) dup key/.exec(err.message) : null;
+  // Default index names are field_direction pairs: organizationId_1_period_1.
+  return m ? m[1].split('_').filter((_, i) => i % 2 === 0).sort().join(',') : null;
+}
+
+/**
+ * D2 review: 11000 is the first-of-period upsert race ONLY on a counter's own
+ * key. Running the transaction again is safe there (nothing applied; the next
+ * attempt finds the row). Inside a transaction the server reports that race as
+ * WriteConflict 112 (probed on the test replica set, both interleavings), so
+ * any other 11000 here is a real unique-index violation. Retrying it for 1.5 s
+ * and then answering "busy, nothing charged, try again" hid a permanent fault
+ * behind a retry prompt.
+ */
+function isCounterUpsertRace(err) {
+  return err?.code === 11000 && COUNTER_UPSERT_KEYS.has(duplicateKeyFields(err));
+}
+
+/**
+ * An error raised BEFORE the commit was sent. Nothing of the transaction can be
+ * applied then, so running it again can never charge twice.
+ */
+function isTransientReserveError(err) {
+  // A duplicate key is transient only as the counter-upsert race, whatever its labels.
+  if (err?.code === 11000) return isCounterUpsertRace(err);
+  return isWriteConflict(err) ||
+    hasMongoLabel(err, 'TransientTransactionError') ||
+    hasMongoLabel(err, 'UnknownTransactionCommitResult');
+}
+
+// Database errors whose message can quote document values (a duplicate key's
+// message prints the key's values; a validation message prints the field's).
+const DB_ERROR_NAME = /^Mongo|Mongoose|ValidationError|CastError|DocumentNotFoundError|VersionError|ParallelSaveError/;
+
+/**
+ * D2 review: one-line, log-safe description of a reservation error. Name,
+ * codes, labels, the index of a duplicate key, attempts, elapsed ms and the
+ * group id; never the error object and never a database message. Our own
+ * typed errors and plain runtime errors keep their (truncated) message.
+ */
+function describeReserveError(err, depth = 0) {
+  if (!err || typeof err !== 'object') return String(err);
+  const out = [err.name || 'Error'];
+  if (err.code != null) out.push(`code=${err.code}${err.codeName ? `/${err.codeName}` : ''}`);
+  let labels = [];
+  try { labels = Array.isArray(err.errorLabels) ? err.errorLabels : []; } catch { /* ignore */ }
+  if (labels.length) out.push(`labels=${labels.join('+')}`);
+  if (err.code === 11000) out.push(`index=${duplicateKeyFields(err) || 'unknown'}`);
+  if (err.attempts) out.push(`attempts=${err.attempts}`);
+  if (Number.isFinite(err.elapsedMs)) out.push(`ms=${err.elapsedMs}`);
+  if (err.groupId) out.push(`group=${err.groupId}`);
+  if (!DB_ERROR_NAME.test(err.name || '') && typeof err.message === 'string') {
+    out.push(JSON.stringify(err.message.slice(0, 160)));
+  }
+  if (err.cause && depth < 1) out.push(`cause=(${describeReserveError(err.cause, depth + 1)})`);
+  return out.join(' ');
+}
+
+const READ_BACK_MAX_MS = 2000;
+
+/**
+ * D2 review: the CREDITS_UNCONFIRMED mitigation. The pending rows are written
+ * only after a confirmed commit (the best-effort audit design, unchanged), so a
+ * commit that applied but was never acknowledged left credits gone with no row
+ * for settle, refund or the orphan sweep to reach. It takes every re-send of
+ * the COMMIT failing without an answer (each re-send also retried once by the
+ * driver, waiting for a primary): a long primary outage, a partition, or lost
+ * majority (then the commit has usually APPLIED on the primary). Rare, but
+ * then credits were lost silently.
+ *
+ * So the rows the transaction wrote are read back ONCE (primary, read concern
+ * local, so a commit applied but not yet replicated counts; outside the
+ * session) and compared with the before and after pictures taken inside it.
+ * A transaction is all or nothing:
+ *  - every row shows the after picture  -> 'applied': recorded as a normal
+ *    pending reservation, so settle, refund and the sweep reach it;
+ *  - every row shows the before picture -> 'not_applied': answered busy,
+ *    nothing was charged, and NOT run again (no new transaction races it);
+ *  - anything else (a concurrent change, a failed read) -> 'unknown'.
+ * Accepted edges, never an overcharge: an identical concurrent reservation that
+ * landed while ours did not reads as 'applied', and an applied commit later
+ * rolled back by a failover leaves a pending row with nothing behind it; both
+ * favour the writer by at most `amount`.
+ *
+ * OPERATOR, verdict 'unknown' (the only case left to a person). The one
+ * `[credit-reconcile]` line holds the group id, org, user, amount, the split
+ * per pool, the period(s) and both pictures; the caller's failure line carries
+ * the same group id and the reference the writer quotes. No CreditTransaction
+ * row carries this group id, by design.
+ *  1. Did it apply? UsageTracker{organizationId, period}.creditsUsed exceeds
+ *     what the period's ledger rows explain (deductions, pending or settled,
+ *     net of their refunds) by exactly `amount` if it did, by 0 if it did not.
+ *  2. If it applied, reverse it: add split.subscription back to
+ *     Credit.subscriptionCredits, split.general to Credit.generalCredits and
+ *     split.userFree to UserCredit.freeCredits; lower creditsUsed by `amount`
+ *     on UsageTracker (and on WorkspaceUsageTracker{workspaceId, wsPeriod} when
+ *     wsPeriod is set); log one 'refund' CreditTransaction per pool with
+ *     metadata.groupId. split.subscriptionExpired went to expiry, not to the
+ *     charge: never add it back.
+ *  3. If it did not apply, nothing is owed.
+ */
+async function readBackReservation(plan) {
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const judge = (now, pic) => (same(now, pic.after) ? 'after' : same(now, pic.before) ? 'before' : 'other');
+  const one = (q) => q.read('primary').readConcern('local').maxTimeMS(READ_BACK_MAX_MS).lean();
+  try {
+    if (!Number.isFinite(plan.used?.after)) return { verdict: 'unknown', observed: null, readError: 'no counter picture' };
+    const reads = [];
+    if (plan.credit) {
+      reads.push(one(Credit.findOne({ organizationId: plan.orgId }).select('subscriptionCredits generalCredits'))
+        .then((d) => ['credit', judge([d?.subscriptionCredits ?? 0, d?.generalCredits ?? 0], plan.credit)]));
+    }
+    if (plan.userFree) {
+      reads.push(one(UserCredit.findOne({ userId: plan.userId }).select('freeCredits'))
+        .then((d) => ['userFree', judge(d?.freeCredits ?? 0, plan.userFree)]));
+    }
+    reads.push(one(UsageTracker.findOne({ organizationId: plan.orgId, period: plan.period }).select('creditsUsed'))
+      .then((d) => ['used', judge(d?.creditsUsed ?? 0, plan.used)]));
+    if (plan.wsUsed) {
+      reads.push(one(WorkspaceUsageTracker.findOne({ workspaceId: plan.wsWorkspaceId, period: plan.wsPeriod }).select('creditsUsed'))
+        .then((d) => ['wsUsed', judge(d?.creditsUsed ?? 0, plan.wsUsed)]));
+    }
+    const observed = Object.fromEntries(await Promise.all(reads));
+    const states = Object.values(observed);
+    const verdict = states.every((s) => s === 'after') ? 'applied'
+      : states.every((s) => s === 'before') ? 'not_applied' : 'unknown';
+    return { verdict, observed };
+  } catch (e) {
+    return { verdict: 'unknown', observed: null, readError: describeReserveError(e) };
+  }
+}
+
+const RECONCILE_ACTION = {
+  applied: 'recorded as a normal pending reservation',
+  not_applied: 'answered credits_busy, nothing charged',
+  unknown: 'answered CREDITS_UNCONFIRMED, operator must reconcile (creditService.js readBackReservation)',
+};
+const RECONCILE_ID_KEYS = ['contentId', 'trackerId', 'avatarId'];
+
+/** The one structured line an unacknowledged commit produces (ids and numbers only). */
+function logReconcile(fields, metadata) {
+  try {
+    const ids = {};
+    for (const k of RECONCILE_ID_KEYS) if (metadata?.[k] != null) ids[k] = String(metadata[k]);
+    console.error(`[credit-reconcile] ${JSON.stringify({
+      event: 'reservation_commit_unacknowledged',
+      at: new Date().toISOString(),
+      action: RECONCILE_ACTION[fields.verdict],
+      ...fields,
+      ...ids,
+    })}`);
+  } catch { /* a log line must never break the money path */ }
+}
+
+/** A COMMIT that definitely did not apply (the server aborted the transaction). */
+function isFailedCommit(err) {
+  return !hasMongoLabel(err, 'UnknownTransactionCommitResult') &&
+    (hasMongoLabel(err, 'TransientTransactionError') || isWriteConflict(err));
+}
+
+/**
+ * Exponential ceiling (15, 30, 60, 120, 240 ms; capped at 250) with full jitter
+ * over [5 ms, ceiling]: the widest spread for a herd of contenders, with a small
+ * floor so a retry never lands on the winner still committing. Worst case over
+ * 6 attempts: 465 ms of waiting.
+ */
+function reserveBackoffMs(retry) {
+  const ceiling = Math.min(RESERVE_MAX_DELAY_MS, RESERVE_BASE_DELAY_MS * 2 ** retry);
+  const floor = Math.min(5, ceiling);
+  return Math.round(floor + Math.random() * (ceiling - floor));
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function abortQuietly(session) {
+  // The server aborts an unfinished transaction on its own; never let the
+  // abort hide the error that caused it.
+  try { await session.abortTransaction(); } catch { /* ignore */ }
+}
+
+function endQuietly(session) {
+  try {
+    const p = session.endSession();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch { /* ignore */ }
+}
+
+/**
+ * Commit once; if the answer is lost (UnknownTransactionCommitResult), re-send
+ * the COMMIT of the SAME transaction. The server applies a transaction once
+ * and answers a repeated commit with the first outcome, so this can never
+ * charge twice. Re-running the transaction instead could (a fresh transaction
+ * would deduct again). Throws the commit error when the commit definitely
+ * failed, or CREDITS_UNCONFIRMED when its outcome stays unknown.
+ */
+async function commitReservation(session) {
+  for (let retry = 0; ; retry++) {
+    try {
+      await session.commitTransaction();
+      return;
+    } catch (err) {
+      if (!hasMongoLabel(err, 'UnknownTransactionCommitResult')) throw err;
+      if (retry >= COMMIT_MAX_RETRIES) throw creditsUnconfirmedError(err);
+      await sleep(reserveBackoffMs(retry));
+    }
+  }
+}
 
 /**
  * Pre-deduct credits (reserve for a pending operation).
@@ -181,6 +470,14 @@ const MAX_TX_RETRIES = 3;
  * @param {string} feature - feature key (e.g. 'aiChat')
  * @param {object} [metadata] - extra context
  * @returns {{ transactionId: string, deducted: number, balanceAfter: object }}
+ * @throws INSUFFICIENT_CREDITS (402, isInsufficientCreditsError): a genuine shortfall.
+ * @throws CREDITS_BUSY (503, retryable, isCreditsBusyError): write conflicts outlasted
+ *   the retries; no transaction committed, nothing was charged.
+ * @throws CREDITS_UNCONFIRMED: a commit was sent and never acknowledged, and the
+ *   read-back could not tell whether it applied (readBackReservation: 'applied'
+ *   returns normally, 'not_applied' throws CREDITS_BUSY). Never re-run (that
+ *   could charge twice); err.groupId names the [credit-reconcile] line.
+ * Anything else is rethrown as is.
  */
 async function preDeduct(orgId, userId, amount, feature, metadata = {}) {
   if (amount <= 0) {
@@ -210,8 +507,17 @@ async function preDeduct(orgId, userId, amount, feature, metadata = {}) {
     }
   }
 
-  for (let attempt = 0; attempt < MAX_TX_RETRIES; attempt++) {
+  let lastConflict = null;
+  let attempts = 0;
+  const startedAt = Date.now();
+  for (let attempt = 0; attempt < RESERVE_MAX_ATTEMPTS; attempt++) {
+    attempts = attempt + 1;
     const session = await mongoose.startSession();
+    // D2: how far this attempt got. Until the COMMIT is sent nothing can be
+    // applied, so the attempt may run again; once sent, only the commit itself
+    // is re-sent (commitReservation); once committed, never abort or re-run.
+    let commitSent = false;
+    let committed = false;
     try {
       session.startTransaction();
 
@@ -232,15 +538,15 @@ async function preDeduct(orgId, userId, amount, feature, metadata = {}) {
 
       // Phase 17 (DARK): hard-cap a client-billed workspace at its plan's monthly
       // credit allocation. Checked INSIDE the txn against the committed counter so
-      // concurrent generations can't race past the cap. Throws → callers already
-      // map preDeduct errors to 402. Inert when wsBilled is null (flag dark).
+      // concurrent generations can't race past the cap. Throws the typed
+      // shortfall → callers answer 402. Inert when wsBilled is null (flag dark).
       if (wsBilled?.creditsLimit != null) {
         const wsRow = await WorkspaceUsageTracker.findOne(
           { workspaceId: wsBilled.workspaceId, period: wsBilled.period }
         ).session(session);
         const wsUsed = wsRow?.creditsUsed || 0;
         if (wsUsed + amount > wsBilled.creditsLimit) {
-          throw new Error('Insufficient credits: client plan monthly limit reached');
+          throw insufficientCreditsError('Insufficient credits: client plan monthly limit reached');
         }
       }
 
@@ -256,12 +562,13 @@ async function preDeduct(orgId, userId, amount, feature, metadata = {}) {
       const totalDeducted = fromSubscription + fromUserFree + fromOrgGeneral;
 
       if (totalDeducted < amount) {
-        throw new Error('Insufficient credits');
+        throw insufficientCreditsError();
       }
 
       // Atomic decrements within the transaction
-      if (credit && (fromSubscription > 0 || fromOrgGeneral > 0)) {
-        const subExpired = subAvail - subEffective; // credits lost to expiry
+      const wroteCredit = !!credit && (fromSubscription > 0 || fromOrgGeneral > 0);
+      const subExpired = wroteCredit ? subAvail - subEffective : 0; // credits lost to expiry
+      if (wroteCredit) {
         await Credit.findOneAndUpdate(
           { organizationId: orgId },
           {
@@ -293,7 +600,7 @@ async function preDeduct(orgId, userId, amount, feature, metadata = {}) {
       const { config } = await tierService.getOrgTierConfig(orgId);
       const limitType = config?.creditLimitType || 'monthly';
       const period = tierService.getPeriod(limitType);
-      await UsageTracker.findOneAndUpdate(
+      const usageRow = await UsageTracker.findOneAndUpdate(
         { organizationId: orgId, period },
         { $inc: { creditsUsed: totalDeducted } },
         { upsert: true, new: true, setDefaultsOnInsert: true, session }
@@ -301,16 +608,68 @@ async function preDeduct(orgId, userId, amount, feature, metadata = {}) {
 
       // Phase 17 (DARK): mirror the consumption onto the client-billed workspace's
       // own counter, in the SAME transaction, so the monthly cap stays accurate.
+      let wsUsageRow = null;
       if (wsBilled) {
-        await WorkspaceUsageTracker.findOneAndUpdate(
+        wsUsageRow = await WorkspaceUsageTracker.findOneAndUpdate(
           { workspaceId: wsBilled.workspaceId, period: wsBilled.period },
           { $inc: { creditsUsed: totalDeducted } },
           { upsert: true, new: true, setDefaultsOnInsert: true, session }
         );
       }
 
-      await session.commitTransaction();
-      session.endSession();
+      // D2 review: the before/after picture of every row this transaction
+      // wrote, for the one read-back an unacknowledged COMMIT gets.
+      const counterPicture = (row) => (Number.isFinite(row?.creditsUsed)
+        ? { before: row.creditsUsed - totalDeducted, after: row.creditsUsed } : null);
+      const readBackPlan = {
+        orgId, userId, period,
+        wsWorkspaceId: wsBilled?.workspaceId ?? null,
+        wsPeriod: wsBilled?.period ?? null,
+        credit: wroteCredit ? {
+          before: [subAvail, orgGeneralAvail],
+          after: [subAvail - fromSubscription - subExpired, orgGeneralAvail - fromOrgGeneral],
+        } : null,
+        userFree: fromUserFree > 0 && userId ? { before: userFreeAvail, after: userFreeAvail - fromUserFree } : null,
+        used: counterPicture(usageRow),
+        wsUsed: wsBilled ? counterPicture(wsUsageRow) : null,
+      };
+
+      commitSent = true;
+      try {
+        await commitReservation(session);
+      } catch (commitErr) {
+        if (commitErr?.code !== CREDITS_UNCONFIRMED) throw commitErr;
+        // D2 review: never re-run (a fresh transaction could charge twice) and
+        // never guess. Read the outcome back once and answer from it.
+        const { verdict, observed, readError } = await readBackReservation(readBackPlan);
+        logReconcile({
+          verdict, groupId, orgId: String(orgId), userId: userId ? String(userId) : null,
+          workspaceId: metadata.workspaceId ? String(metadata.workspaceId) : null,
+          feature, amount, attempts,
+          split: { subscription: fromSubscription, general: fromOrgGeneral, userFree: fromUserFree, subscriptionExpired: subExpired },
+          period, wsPeriod: readBackPlan.wsPeriod,
+          expected: { credit: readBackPlan.credit, userFree: readBackPlan.userFree, used: readBackPlan.used, wsUsed: readBackPlan.wsUsed },
+          observed, ...(readError ? { readError } : {}),
+          cause: describeReserveError(commitErr.cause || commitErr),
+        }, metadata);
+        if (verdict === 'not_applied') {
+          const busy = creditsBusyError(commitErr.cause || commitErr, attempts);
+          busy.elapsedMs = Date.now() - startedAt;
+          busy.groupId = groupId;
+          busy.commitUnacknowledged = true; // answered from the read-back: never run again
+          throw busy;
+        }
+        if (verdict !== 'applied') {
+          commitErr.groupId = groupId;
+          throw commitErr;
+        }
+        // 'applied': charged exactly once. Record it like any committed reservation.
+      }
+      committed = true;
+      endQuietly(session);
+      if (attempts > 1) {
+        console.log(`[creditService] reservation committed on attempt ${attempts} (write conflicts) org=${orgId} group=${groupId}`);
+      }
 
       // Log transactions AFTER commit (one per pool touched). Audit log
       // failures here are informational only — the balance + usage commit is
@@ -387,16 +746,36 @@ async function preDeduct(orgId, userId, amount, feature, metadata = {}) {
         },
       };
     } catch (err) {
-      await session.abortTransaction();
-      session.endSession();
+      // Already charged: a later hiccup must never abort or re-run it.
+      if (committed) throw err;
+      // Pre-fix this aborted unconditionally; after a sent commit the driver
+      // refuses ("Cannot call abortTransaction after calling commitTransaction")
+      // and that error replaced the real one.
+      if (!commitSent) await abortQuietly(session);
+      endQuietly(session);
 
-      // Retry on transient transaction errors (write conflicts)
-      if (err.hasErrorLabel?.('TransientTransactionError') && attempt < MAX_TX_RETRIES - 1) {
-        continue;
-      }
-      throw err;
+      // An unacknowledged commit was answered from its read-back (one
+      // [credit-reconcile] line above): never run again, never logged twice.
+      if (err?.code === CREDITS_UNCONFIRMED || err?.commitUnacknowledged) throw err;
+      // A genuine shortfall and every non-transient error keep today's path.
+      const retryable = commitSent ? isFailedCommit(err) : isTransientReserveError(err);
+      if (!retryable) throw err;
+
+      lastConflict = err;
+      if (attempt + 1 >= RESERVE_MAX_ATTEMPTS) break;
+      const delay = reserveBackoffMs(attempt);
+      if (Date.now() - startedAt + delay > RESERVE_DEADLINE_MS) break;
+      await sleep(delay);
     }
   }
+
+  // D2 review: no line here. Every caller logs ONE line per failure, with its
+  // own ids (run, tracker, feature) and describeReserveError(err), which prints
+  // what this error carries: attempts, elapsed ms, group id and the cause's codes.
+  const busy = creditsBusyError(lastConflict, attempts);
+  busy.elapsedMs = Date.now() - startedAt;
+  busy.groupId = groupId;
+  throw busy;
 }
 
 // ─── Pool-aware refund helper ───────────────────────────────
@@ -1030,7 +1409,7 @@ async function deductForRequest(req, { credits, metadata = {} } = {}) {
     if (transactionId) await settle(transactionId, amount);
     return { deducted: amount };
   } catch (e) {
-    console.error('[credit] deductForRequest failed (non-fatal):', e.message);
+    console.error(`[credit] deductForRequest failed (non-fatal) feature=${cc.featureKey} org=${cc.orgId} cause=${describeReserveError(e)}`);
     return { deducted: 0, error: e.message };
   }
 }
@@ -1091,9 +1470,11 @@ async function chargeAction(action, { orgId, userId, workspaceId, ctx = {}, meta
     if (transactionId) await settle(transactionId, amount); // finalize (refund 0)
     return { deducted: amount, charged: true, reason: 'ok' };
   } catch (e) {
-    // Lost the race for the last credits between the check and the deduct.
-    console.error('[credit] chargeAction deduct failed:', e.message);
-    return { deducted: 0, charged: false, reason: 'deduct_failed' };
+    // Lost the race for the last credits between the check and the deduct
+    // ('insufficient'), or the credit store stayed busy ('busy', nothing charged).
+    console.error(`[credit] chargeAction deduct failed action=${action} org=${orgId} cause=${describeReserveError(e)}`);
+    const reason = isInsufficientCreditsError(e) ? 'insufficient' : isCreditsBusyError(e) ? 'busy' : 'deduct_failed';
+    return { deducted: 0, charged: false, reason };
   }
 }
 
@@ -1179,6 +1560,19 @@ module.exports = {
   getBalance,
   canAfford,
   preDeduct,
+  // D2: typed reservation errors + classifiers for the call sites.
+  INSUFFICIENT_CREDITS,
+  CREDITS_BUSY,
+  CREDITS_UNCONFIRMED,
+  CREDITS_BUSY_MESSAGE,
+  insufficientCreditsError,
+  isInsufficientCreditsError,
+  creditsBusyError,
+  isCreditsBusyError,
+  isTransientReserveError,
+  describeReserveError,
+  reserveBackoffMs,
+  RESERVE_MAX_ATTEMPTS,
   settle,
   refund,
   sweepOrphanedPendingCredits,

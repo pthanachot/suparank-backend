@@ -174,11 +174,11 @@ describe('updateSubscription — Stripe-backed', () => {
     assert.equal(sub.saved, true);
   });
 
-  it('any other Stripe error returns 502 and persists nothing (no drift)', async () => {
+  it('any other Stripe error returns 503 and persists nothing (no drift)', async () => {
     stripeState.error = new Error('Stripe is down');
     const sub = makeSub();
     const res = await callAction(sub, 'cancel_at_period_end');
-    assert.equal(res.statusCode, 502);
+    assert.equal(res.statusCode, 503);
     assert.match(res.body.error, /stripe/i);
     assert.equal(sub.saved, false);
   });

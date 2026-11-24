@@ -3,6 +3,8 @@ const router = express.Router();
 require('../middleware/validateIdParams')(router);
 const workspaceController = require('../controllers/workspaceController');
 const contentController = require('../controllers/contentController');
+const contentVersionController = require('../controllers/contentVersionController');
+const reviewListController = require('../controllers/reviewListController');
 const analysisController = require('../controllers/analysisController');
 const opportunitiesController = require('../controllers/opportunitiesController');
 const aiController = require('../controllers/aiController');
@@ -19,7 +21,7 @@ const { resolveWorkspaceWithRole: rwr, requirePermission: rp, requireFeature: rf
 const { requirePermission } = require('../middleware/permissions.policy');
 const { requireQuota: rq } = require('../middleware/tierEnforcement');
 const { requireCredits: rc } = require('../middleware/creditGate');
-const { resolveCredits, agentRunCredits } = require('../config/creditRules');
+const { resolveCredits, agentRunCredits, inlineEditCredits } = require('../config/creditRules');
 const { CHAT_RESERVE_TOKENS } = require('../config/creditCosts');
 const { rejectIfLocked, contentLockResolver, rejectIfDone } = require('../middleware/lockGuard');
 const rateLimit = require('express-rate-limit');
@@ -77,6 +79,9 @@ const estAgent = async (req, { tier }) => {
 // the flat Table-2 price for EVERY tier — Free funds it from the 200 sample pool.
 // Controllers finalize with creditService.deductForRequest AFTER the op succeeds.
 const estFixed = (action) => (_req, { tier }) => resolveCredits(action, { tier });
+// Selection toolbar inline edit: the one flat price the handler also settles and
+// tier-info publishes for the label (creditRules.inlineEditCredits = 1).
+const estInlineEdit = (_req, { tier }) => inlineEditCredits({ tier });
 
 // All workspace routes are protected
 router.use(authenticateToken);
@@ -113,12 +118,26 @@ router.delete('/:workspaceNumber/content/:contentNumber', rwr, rp('content', 'de
 // document's content.
 router.put('/:workspaceNumber/content/:contentNumber/favorite', rwr, rp('content', 'read'), contentController.setFavorite);
 
+// V8 review list check marks: the editor marks an item of the stored "Review
+// before publishing" list checked (or resolved by an action). A document
+// sub-resource like comments and versions: same permission and lock as the
+// document PUT. No model call, no credit gate.
+router.put('/:workspaceNumber/content/:contentNumber/review-list/items/:itemId', rwr, rp('content', 'update'), rejectIfLocked(null, contentLockResolver), reviewListController.setItemCheck);
+
 // Comments under content. B4: add/update mutate the locked doc's comments[] —
 // gate them like updateContent (rejectIfLocked). DELETE stays exempt (a member
 // may still remove a comment on a locked doc, same delete-a-locked-resource rule).
 router.post('/:workspaceNumber/content/:contentNumber/comments', rwr, rp('content', 'comment'), rejectIfLocked(null, contentLockResolver), contentController.addComment);
 router.put('/:workspaceNumber/content/:contentNumber/comments/:commentId', rwr, rp('content', 'comment'), rejectIfLocked(null, contentLockResolver), contentController.updateComment);
 router.delete('/:workspaceNumber/content/:contentNumber/comments/:commentId', rwr, rp('content', 'comment'), contentController.deleteComment);
+
+// Version snapshots under content (QA B71/B51/B62): a server-owned
+// sub-resource like comments. Same permission and lock as the document PUT;
+// these never touch the document's revision.
+router.get('/:workspaceNumber/content/:contentNumber/versions', rwr, rp('content', 'read'), contentVersionController.listVersions);
+router.post('/:workspaceNumber/content/:contentNumber/versions', rwr, rp('content', 'update'), rejectIfLocked(null, contentLockResolver), contentVersionController.createVersion);
+router.patch('/:workspaceNumber/content/:contentNumber/versions/:versionId', rwr, rp('content', 'update'), rejectIfLocked(null, contentLockResolver), contentVersionController.renameVersion);
+router.delete('/:workspaceNumber/content/:contentNumber/versions/:versionId', rwr, rp('content', 'update'), contentVersionController.deleteVersion);
 
 // Content audit
 router.post('/:workspaceNumber/content/:contentNumber/audit', rwr, rf('analysis'), requirePermission('ai.audit'), rq('auditsRun', 'maxAuditsPerMonth', 'auditLimitType'), rc('contentAudit', estAudit), contentController.runAudit);
@@ -145,7 +164,7 @@ router.post('/:workspaceNumber/opportunities/:id/dismiss', rwr, rf('analysis'), 
 // Internal-link inventory (same list pushed to the writing engine as brief.availableLinks)
 router.get('/:workspaceNumber/content/:contentNumber/available-links', rwr, rp('content', 'read'), contentController.getAvailableLinks);
 router.get('/:workspaceNumber/content/:contentNumber/movement', rwr, rp('content', 'read'), contentController.getMovement);
-router.post('/:workspaceNumber/content/:contentNumber/reanalyze', rwr, rf('analysis'), requirePermission('ai.audit'), rq('auditsRun', 'maxAuditsPerMonth', 'auditLimitType'), rc('reScore', estFixed('reScore')), analysisController.reanalyze);
+router.post('/:workspaceNumber/content/:contentNumber/reanalyze', rwr, rf('analysis'), requirePermission('ai.audit'), analysisController.reanalyzeFreeFallthrough, rq('auditsRun', 'maxAuditsPerMonth', 'auditLimitType'), rc('reScore', estFixed('reScore')), analysisController.reanalyze);
 // Phase 1: free retry after a TRANSIENT engine failure — deliberately NO rq/rc
 // billing (our fault, not the user's). Server-gated to transient-failed content.
 router.post('/:workspaceNumber/content/:contentNumber/retry-analysis', rwr, rf('analysis'), requirePermission('ai.audit'), analysisController.retryAnalysis);
@@ -184,7 +203,7 @@ router.get('/:workspaceNumber/reports/:period/pdf', rwr, rp('analysis', 'read'),
 router.post('/:workspaceNumber/content/:contentNumber/ai/chat', rwr, rf('aiChat'), requirePermission('ai.generate'), rejectIfDone(), rc('aiChat', estChat), aiController.chat);
 router.post('/:workspaceNumber/content/:contentNumber/ai/agent', rwr, rf('aiChat'), requirePermission('ai.generate'), rejectIfDone(), rc('aiAgent', estAgent), aiController.agent);
 router.post('/:workspaceNumber/content/:contentNumber/ai/generate-image', rwr, rf('aiChat'), requirePermission('ai.generate'), rejectIfDone(), rc('imageGenerate', estFixed('imageGenerate')), aiController.generateImage);
-router.post('/:workspaceNumber/content/:contentNumber/ai/inline-edit', rwr, rf('aiChat'), requirePermission('ai.generate'), rejectIfDone(), rc('aiChat', estChat), aiController.inlineEdit);
+router.post('/:workspaceNumber/content/:contentNumber/ai/inline-edit', rwr, rf('aiChat'), requirePermission('ai.generate'), rejectIfDone(), rc('aiChat', estInlineEdit), aiController.inlineEdit);
 // W5-b ghost text: the FLYWEIGHT AI route. Per-user limiter FIRST (shed
 // over-limit calls before the workspace query). Feature-gated + the SAME v4
 // policy (ai.generate) as chat/agent/inline-edit so authorization can't drift —
@@ -205,8 +224,14 @@ router.post('/:workspaceNumber/content/:contentNumber/ai/plan-confirm', rwr, rf(
 router.post('/:workspaceNumber/content/:contentNumber/ai/steer', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.steer);
 router.post('/:workspaceNumber/content/:contentNumber/ai/stop-revert', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.stopRevert);
 router.post('/:workspaceNumber/content/:contentNumber/ai/stop', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.stopRun);
+// QA B74: the editor reports how a run ended (applied / discarded / stopped / save_failed).
+router.post('/:workspaceNumber/content/:contentNumber/ai/run-outcome', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.runOutcome);
 router.get('/:workspaceNumber/content/:contentNumber/ai/run-status', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.runStatus);
 router.get('/:workspaceNumber/content/:contentNumber/ai/engine-content', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.engineContent);
+// V8 "Check again": the review list recomputed for the saved document by the
+// engine's builders, with NO model call, so no rc credit gate (like run-status
+// and engine-content). Not rejectIfDone: it changes no text.
+router.post('/:workspaceNumber/content/:contentNumber/ai/review-list/recheck', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.recheckReviewList);
 // Threads Phase 1: durable conversation history. Gated on the aiThreads flag
 // (rf — the same flag also gates the capture writes via flagService inside
 // the handlers) + the aiChat permission family like run-status. No rc.
@@ -235,6 +260,7 @@ router.post('/:workspaceNumber/content/:contentNumber/plan/fast', rwr, rf('aiCha
 router.get('/:workspaceNumber/content/:contentNumber/plan', rwr, rf('aiChat'), rp('aiChat', 'use'), planController.get);
 router.patch('/:workspaceNumber/content/:contentNumber/plan', rwr, rf('aiChat'), rp('aiChat', 'use'), planController.patch);
 router.post('/:workspaceNumber/content/:contentNumber/plan/approve', rwr, rf('aiChat'), rp('aiChat', 'use'), rejectIfDone(), planController.approve);
+router.get('/:workspaceNumber/content/:contentNumber/plan/approvable', rwr, rf('aiChat'), rp('aiChat', 'use'), planController.approvable);
 router.post('/:workspaceNumber/content/:contentNumber/plan/reject', rwr, rf('aiChat'), rp('aiChat', 'use'), planController.reject);
 router.post('/:workspaceNumber/content/:contentNumber/plan/reopen', rwr, rf('aiChat'), rp('aiChat', 'use'), rejectIfDone(), planController.reopen);
 router.post('/:workspaceNumber/content/:contentNumber/plan/continue', rwr, rf('aiChat'), rp('aiChat', 'use'), planController.continueResume);

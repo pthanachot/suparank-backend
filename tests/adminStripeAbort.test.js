@@ -52,7 +52,7 @@ describe('resetOrgToFree — aborts on Stripe cancel failure (HIGH-6.2)', () => 
   it('502s and does NOT mutate (credits not expired) when the Stripe cancel fails', async () => {
     const res = mockRes();
     await adminController.resetOrgToFree({ params: { orgId: 'o1' }, user: { email: 'a@b.c' } }, res);
-    assert.equal(res.statusCode, 502);
+    assert.equal(res.statusCode, 503);
     assert.equal(expireCalled, false, 'must abort BEFORE expiring subscription credits');
   });
 

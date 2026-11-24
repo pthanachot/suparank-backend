@@ -30,6 +30,10 @@ const platformResultSchema = new mongoose.Schema({
   // which uses a different model. Tracking the variant lets the dashboard
   // disclose model heterogeneity for honest cross-call comparisons.
   modelVariant: { type: String, default: null },
+  // The LLM analysis of this answer failed and the regex fallback was used:
+  // mention and citation are detected, position, ranking and sentiment are
+  // not. Default false so older scans show no warning.
+  analysisDegraded: { type: Boolean, default: false },
 }, { _id: false });
 
 const promptResultSchema = new mongoose.Schema({

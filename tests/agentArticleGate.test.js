@@ -526,7 +526,7 @@ function makeRes() {
  * @param {Array}  opts.events      SSE events the fake engine emits
  * @param {object} opts.creditContext overrides (estimatedCredits, tier…)
  */
-async function runAgent({ content, quota, events, creditContext, body, abortAfterLast, disabledCommands, holdStream, userId, engineCaps, revertIntent }) {
+async function runAgent({ content, quota, events, creditContext, body, abortAfterLast, disabledCommands, holdStream, userId, engineCaps, revertIntent, planDoc }) {
   // Array, NOT a name-keyed map: mongoose models are all functions, so
   // constructor-name keys collide (UsageTracker/UserUsageTracker both
   // 'Function.getCount') and the first original would never be restored,
@@ -549,7 +549,10 @@ async function runAgent({ content, quota, events, creditContext, body, abortAfte
   // QA B24: the article-slot claim (articleQuotaService). Wins only while the
   // doc is still 'pending', exactly like the real atomic filter.
   captured.slotClaims = 0;
-  stub(Content, 'findOneAndUpdate', async (filter) => {
+  captured.modeSet = null;
+  stub(Content, 'findOneAndUpdate', async (filter, update) => {
+    // Execute to chat on completion (conditional on the run-start state).
+    if (update?.$set?.mode) { captured.modeSet = { filter, mode: update.$set.mode }; return null; }
     if (filter?.articleQuotaState !== 'pending' || content.articleQuotaState !== 'pending') return null;
     content.articleQuotaState = 'counted';
     captured.slotClaims++;
@@ -560,7 +563,9 @@ async function runAgent({ content, quota, events, creditContext, body, abortAfte
   stub(Avatar, 'findOne', () => ({ lean: async () => null }));
   stub(Plan, 'findProposed', async () => null);
   stub(Plan, 'findDraft', async () => null);
-  stub(Plan, 'findById', async () => null);
+  // planDoc is served only once the engine run has started (the run-end
+  // conformance check), never to session setup.
+  stub(Plan, 'findById', async () => (captured.startAgent && planDoc) || null);
   stub(UsageTracker, 'getCount', async () => quota.used);
   stub(UserUsageTracker, 'getCount', async () => quota.used);
   stub(tierService, 'getOrgTierConfig', async () => ({
@@ -909,7 +914,10 @@ test('E2E: freeform forwards no tools, and the plan write keeps its nil whitelis
   });
   assert.equal(planWrite.res.statusCode, 200, 'the plan-approve write must not be refused');
   assert.equal(planWrite.captured.startAgent.allowedTools, undefined);
-  assert.equal(planWrite.captured.startAgent.mode, 'sequential');
+  // QA B64: the engine is told this is a draft run ("execute"), so the plan
+  // sizes the run. Forwarded as "sequential" the engine ran its legacy pipeline
+  // under the editor's 5-iteration default and a 6-section draft never finished.
+  assert.equal(planWrite.captured.startAgent.mode, 'execute');
 });
 
 // ─── QA B24: deferred article counting ──────────────────────
@@ -949,4 +957,355 @@ test('B24: first generation on an already-counted doc stays covered (no count, e
   assert.equal(res.statusCode, 200);
   assert.equal(captured.slotClaims, 0);
   assert.equal(captured.incremented, 0);
+});
+
+// ─── QA B39: a generation cut short by a system limit stays covered ──────
+// The tester's account: Free, 2 of 3 articles used. `captured.incremented` is
+// the only thing that moves the counter, so used-after = 2 + incremented.
+
+const cutShort = (stopReason) => [
+  { type: 'document_diff', patches: [{ op: 'replace' }] },
+  { type: 'complete', completion: { stopReason, documentChanged: true } },
+];
+const FREE_2_OF_3 = { tier: 'free', limit: 3, limitType: 'lifetime', used: 2 };
+
+test('B39: the tester\'s path. First draft cut short, reopen, re-approve, write: still 2 of 3', async () => {
+  // 1. First write under plan P1 on a counted article, cut off at the turn limit.
+  const first = await runAgent({
+    content: baseContent({ activePlanId: P1, articleGeneratedAt: null, articleGeneratedPlanId: null, articleQuotaState: 'counted' }),
+    quota: FREE_2_OF_3,
+    events: cutShort('max_turns'),
+  });
+  assert.equal(first.captured.incremented, 0, 'first generation is covered: 2 of 3');
+  assert.equal(String(first.captured.stamped.articleGeneratedPlanId), P1, 'the stamp is left where it was (Continue stays a cheap run)');
+  assert.equal(first.captured.stamped.articleGenIncomplete, true, 'cut short: the generation is not delivered');
+  assert.equal(first.captured.stamped.articleGenCoveredCount, 0);
+
+  // 2. /reopen, re-approve as plan P2, Write the draft. Finishes this time.
+  const second = await runAgent({
+    content: baseContent({
+      activePlanId: P2, articleGeneratedAt: new Date(), articleGeneratedPlanId: P1, articleQuotaState: 'counted',
+      articleGenIncomplete: true, articleGenCoveredCount: 0,
+    }),
+    quota: FREE_2_OF_3,
+    events: cutShort('writing_complete'),
+  });
+  assert.equal(second.res.statusCode, 200);
+  assert.equal(second.captured.incremented, 0, 'covered: 2 of 3 used stays 2 of 3');
+  assert.equal(String(second.captured.stamped.articleGeneratedPlanId), P2);
+  assert.equal(second.captured.stamped.articleGenIncomplete, false, 'delivered: the cover is spent');
+  assert.equal(second.captured.stamped.articleGenCoveredCount, 1);
+
+  // 3. A further regeneration (plan P1 again as "a new plan") is an ordinary one: 3 of 3.
+  const third = await runAgent({
+    content: baseContent({
+      activePlanId: P1, articleGeneratedAt: new Date(), articleGeneratedPlanId: P2, articleQuotaState: 'counted',
+      articleGenIncomplete: false, articleGenCoveredCount: 1,
+    }),
+    quota: FREE_2_OF_3,
+    events: cutShort('writing_complete'),
+  });
+  assert.equal(third.captured.incremented, 1, 'a regeneration of a delivered article uses a slot: 3 of 3');
+});
+
+test('B39: a covered generation is not refused at the limit (3 of 3 stays 3 of 3)', async () => {
+  const { res, captured } = await runAgent({
+    content: baseContent({ articleQuotaState: 'counted', articleGenIncomplete: true, articleGenCoveredCount: 0 }),
+    quota: { tier: 'free', limit: 3, limitType: 'lifetime', used: 3 },
+    events: cutShort('writing_complete'),
+  });
+  assert.equal(res.statusCode, 200);
+  assert.equal(captured.incremented, 0);
+});
+
+test('B39: every system cut keeps the next generation covered; other endings do not', async () => {
+  const run = async (events, extra = {}) => (await runAgent({
+    content: baseContent({ activePlanId: P1, articleGeneratedAt: null, articleGeneratedPlanId: null, articleQuotaState: 'counted' }),
+    quota: FREE_2_OF_3, events, ...extra,
+  })).captured.stamped.articleGenIncomplete;
+
+  for (const stop of ['max_turns', 'max_edits', 'edits_no_effect', 'max_iterations', 'token_budget', 'output_limit', 'repeated_tool_failure', 'api_error']) {
+    assert.equal(await run(cutShort(stop)), true, `${stop} must leave the generation covered`);
+  }
+  for (const stop of ['writing_complete', 'done', 'all_steps_done', 'nudges_exhausted', 'stale', 'cancelled', 'user_stopped']) {
+    assert.equal(await run(cutShort(stop)), false, `${stop} must not`);
+  }
+  // No completion at all (old engine, or a stream that just ended): not covered.
+  assert.equal(await run([{ type: 'document_diff', patches: [] }]), false);
+  // The writer dropped the connection after a write: their choice, not covered,
+  // whatever the engine would have reported.
+  assert.equal(await run([{ type: 'document_diff', patches: [] }], { abortAfterLast: true }), false);
+});
+
+test('B39: it cannot be farmed. At most two covered generations per article', async () => {
+  // Covered retry #1, cut short again → still covered (1 of 2 used).
+  const a = await runAgent({
+    content: baseContent({ articleQuotaState: 'counted', articleGenIncomplete: true, articleGenCoveredCount: 0 }),
+    quota: FREE_2_OF_3, events: cutShort('max_turns'),
+  });
+  assert.equal(a.captured.incremented, 0);
+  assert.equal(a.captured.stamped.articleGenCoveredCount, 1);
+  assert.equal(a.captured.stamped.articleGenIncomplete, true);
+
+  // Covered retry #2, cut short again → the cap is reached, the mark is dropped.
+  const b = await runAgent({
+    content: baseContent({ articleQuotaState: 'counted', articleGenIncomplete: true, articleGenCoveredCount: 1 }),
+    quota: FREE_2_OF_3, events: cutShort('max_turns'),
+  });
+  assert.equal(b.captured.incremented, 0);
+  assert.equal(b.captured.stamped.articleGenCoveredCount, 2);
+  assert.equal(b.captured.stamped.articleGenIncomplete, false, 'no third covered generation');
+
+  // A third attempt uses a slot, and a hand-set mark past the cap is ignored.
+  const c = await runAgent({
+    content: baseContent({ articleQuotaState: 'counted', articleGenIncomplete: true, articleGenCoveredCount: 2 }),
+    quota: FREE_2_OF_3, events: cutShort('max_turns'),
+  });
+  assert.equal(c.captured.incremented, 1, '3 of 3');
+  const d = await runAgent({
+    content: baseContent({ articleQuotaState: 'counted', articleGenIncomplete: true, articleGenCoveredCount: 2 }),
+    quota: { tier: 'free', limit: 3, limitType: 'lifetime', used: 3 }, events: [],
+  });
+  assert.equal(d.res.statusCode, 429, 'past the cap the limit applies again');
+});
+
+test('B39: Continue that finishes the draft clears the mark; a Continue cut short keeps it', async () => {
+  // Same plan as the stamp → not slot-gated (the Continue button's run).
+  const samePlan = { activePlanId: P1, articleGeneratedPlanId: P1, articleQuotaState: 'counted', articleGenIncomplete: true, articleGenCoveredCount: 0 };
+  const done = await runAgent({ content: baseContent(samePlan), quota: FREE_2_OF_3, events: cutShort('writing_complete') });
+  assert.deepEqual(done.captured.stamped, { articleGenIncomplete: false }, 'delivered by Continue: no free regeneration is left over');
+  assert.equal(done.captured.incremented, 0, 'Continue never uses a slot');
+
+  const cut = await runAgent({ content: baseContent(samePlan), quota: FREE_2_OF_3, events: cutShort('max_turns') });
+  assert.equal(cut.captured.stamped, null, 'still incomplete: nothing is rewritten');
+  assert.equal(cut.captured.incremented, 0);
+});
+
+test('B39: articles stamped before this change are complete (no free regeneration)', async () => {
+  const { captured } = await runAgent({
+    content: baseContent({ articleQuotaState: 'counted' }), // no articleGenIncomplete field
+    quota: FREE_2_OF_3, events: cutShort('writing_complete'),
+  });
+  assert.equal(captured.incremented, 1);
+});
+
+test('B39: paid tiers keep the article price on a covered generation; only the slot is skipped', async () => {
+  const { captured } = await runAgent({
+    content: baseContent({ articleQuotaState: 'counted', articleGenIncomplete: true, articleGenCoveredCount: 0 }),
+    quota: { tier: 'professional', limit: 50, limitType: 'monthly', used: 10 },
+    creditContext: { estimatedCredits: 100 },
+    events: cutShort('writing_complete'),
+  });
+  assert.equal(captured.preDeduct, 100, 'still reserved as an article write');
+  assert.equal(captured.incremented, 0, '10 of 50 stays 10 of 50');
+});
+
+// ─── QA B44: an editing command while a plan is open ─────────────────────
+
+test('B44: a slash command in plan mode is refused 409 before any session, credit or engine work', async () => {
+  const { res, captured } = await runAgent({
+    content: baseContent({ mode: 'plan', activePlanId: null, articleGeneratedAt: null, articleGeneratedPlanId: null }),
+    quota: FREE_2_OF_3,
+    body: { goal: 'fix grammar', mode: 'sequential', commandName: 'grammar' },
+    creditContext: { estimatedCredits: 2 },
+    events: [{ type: 'document_diff', patches: [] }],
+  });
+  assert.equal(res.statusCode, 409);
+  assert.equal(res.jsonBody.code, 'PLAN_MODE_ACTIVE');
+  assert.match(res.jsonBody.error, /plan in progress/);
+  assert.doesNotMatch(res.jsonBody.error, /session|autonomous|—/);
+  assert.equal(captured.preDeduct, null, 'no credit reservation');
+  assert.equal(captured.startAgent, null, 'the engine was never called');
+  assert.equal(res.headersSent, false);
+  assert.equal(aiController.activeAgentRuns.size, 0, 'no run slot left reserved');
+});
+
+test('B44: a freeform message in plan mode still runs (it refines the plan)', async () => {
+  const { res, captured } = await runAgent({
+    content: baseContent({ mode: 'plan', activePlanId: null, articleGeneratedAt: null, articleGeneratedPlanId: null }),
+    quota: FREE_2_OF_3,
+    body: { goal: 'make it 6 sections', mode: 'freeform' },
+    events: [{ type: 'text_delta', text: 'ok' }],
+  });
+  // This harness has no context-file key, so plan-mode session setup itself
+  // stops the run later; what matters here is that the command gate let it by.
+  assert.notEqual(res.jsonBody?.code, 'PLAN_MODE_ACTIVE');
+  assert.notEqual(res.statusCode, 409);
+  void captured;
+});
+
+// ─── Plan draft run: NEW shape (mode "execute") vs OLD shape (sequential) ──
+// The editor now sends "Write the draft" and Continue as mode "execute"; old
+// tabs still send sequential with no commandName. Money, quota and the engine
+// mode must be identical for both.
+
+const { agentRunCredits } = require('../src/config/creditRules');
+const DRAFT_GOAL = 'Write the full draft from the approved plan.';
+const NEW_SHAPE = { goal: DRAFT_GOAL, mode: 'execute', maxIterations: 5, writerId: 'tab-1' };
+const OLD_SHAPE = { goal: DRAFT_GOAL, mode: 'sequential', maxIterations: 5, writerId: 'tab-1' };
+// The route's own estimate (workspaceRoutes estAgent), so the reservation is
+// the real one for each body.
+const reserve = (body, content, tier) => agentRunCredits(classifyAgentRun(body, content), { tier, images: IMAGE_BUDGET_PER_RUN });
+
+async function draftRun(body, { contentOver = {}, quota, events, tier, ...rest }) {
+  const content = baseContent({ activePlanId: P2, articleGeneratedAt: null, articleGeneratedPlanId: null, ...contentOver });
+  const estimatedCredits = reserve(body, content, tier || quota.tier);
+  const out = await runAgent({ content, quota, body, events, creditContext: { estimatedCredits, tier: tier || quota.tier }, ...rest });
+  return { ...out, estimatedCredits, usedAfter: quota.used + out.captured.incremented };
+}
+
+test('draft run: first draft reserves and charges the article price, paid 100 and free 0, in both shapes', async () => {
+  for (const body of [NEW_SHAPE, OLD_SHAPE]) {
+    const paid = await draftRun(body, {
+      contentOver: { articleQuotaState: 'counted' },
+      quota: { tier: 'professional', limit: 50, limitType: 'monthly', used: 10 },
+      events: cutShort('writing_complete'),
+    });
+    assert.equal(paid.estimatedCredits, 100, `${body.mode}: articleGenerate is 100 on a paid tier`);
+    assert.equal(paid.captured.preDeduct, 100, `${body.mode}: reserved 100`);
+    assert.deepEqual(paid.captured.settle, { txId: 'tx1', actual: 100 }, `${body.mode}: settled 100 at stream end, not held`);
+    assert.equal(paid.captured.refunded, 0);
+    assert.equal(paid.captured.startAgent.mode, 'execute', `${body.mode}: the engine is told "execute"`);
+    assert.equal(paid.captured.startAgent.allowedTools, undefined);
+
+    const free = await draftRun(body, {
+      contentOver: { articleQuotaState: 'counted' },
+      quota: FREE_2_OF_3,
+      events: cutShort('writing_complete'),
+    });
+    assert.equal(free.estimatedCredits, 0, `${body.mode}: the free bundle prices the article at 0`);
+    assert.equal(free.captured.settle, null, `${body.mode}: nothing reserved, nothing settled`);
+  }
+});
+
+test('draft run: first draft on a never-counted article counts the slot exactly once (2 of 3 -> 3 of 3), both shapes', async () => {
+  for (const body of [NEW_SHAPE, OLD_SHAPE]) {
+    const r = await draftRun(body, { contentOver: { ...PENDING }, quota: FREE_2_OF_3, events: cutShort('writing_complete') });
+    assert.equal(r.res.statusCode, 200);
+    assert.equal(r.captured.slotClaims, 1, `${body.mode}: slot claimed once`);
+    assert.equal(r.usedAfter, 3, `${body.mode}: 2 of 3 -> 3 of 3`);
+    assert.ok(r.captured.stamped.articleGeneratedAt instanceof Date, `${body.mode}: article stamped`);
+    assert.equal(String(r.captured.stamped.articleGeneratedPlanId), P2);
+    assert.equal(r.captured.stamped.articleGenIncomplete, false);
+  }
+});
+
+test('draft run: a truncated first draft marks the generation incomplete, both shapes', async () => {
+  for (const body of [NEW_SHAPE, OLD_SHAPE]) {
+    for (const stop of ['max_turns', 'max_edits', 'edits_no_effect']) {
+      const r = await draftRun(body, { contentOver: { articleQuotaState: 'counted' }, quota: FREE_2_OF_3, events: cutShort(stop) });
+      assert.equal(r.captured.stamped.articleGenIncomplete, true, `${body.mode}/${stop}`);
+      assert.equal(r.usedAfter, 2, `${body.mode}/${stop}: covered first generation, still 2 of 3`);
+      assert.equal(r.captured.modeSet, null, `${body.mode}/${stop}: an unfinished draft stays in execute mode`);
+    }
+  }
+});
+
+test('draft run: Continue (new shape) costs the small fee, uses no slot, and clears the mark on completion', async () => {
+  const stamped = { activePlanId: P1, articleGeneratedAt: new Date(), articleGeneratedPlanId: P1, articleQuotaState: 'counted', articleGenIncomplete: true, articleGenCoveredCount: 0 };
+  const paidQuota = { tier: 'professional', limit: 50, limitType: 'monthly', used: 10 };
+  for (const stop of ['writing_complete', 'done']) {
+    const done = await draftRun(NEW_SHAPE, { contentOver: stamped, quota: paidQuota, events: cutShort(stop) });
+    assert.equal(done.estimatedCredits, 2, 'Continue is an inlineAction: 2 credits');
+    assert.equal(done.captured.preDeduct, 2);
+    assert.deepEqual(done.captured.settle, { txId: 'tx1', actual: 2 });
+    assert.equal(done.usedAfter, 10, 'slot count unchanged');
+    assert.deepEqual(done.captured.stamped, { articleGenIncomplete: false }, `${stop}: mark cleared, nothing re-stamped`);
+    assert.equal(done.captured.startAgent.mode, 'execute');
+  }
+  const cut = await draftRun(NEW_SHAPE, { contentOver: stamped, quota: FREE_2_OF_3, events: cutShort('max_turns') });
+  assert.equal(cut.captured.stamped, null, 'a Continue cut short leaves the mark');
+  assert.equal(cut.usedAfter, 2);
+  // Free tier Continue at the limit is not refused and not counted.
+  const atLimit = await draftRun(NEW_SHAPE, { contentOver: stamped, quota: { tier: 'free', limit: 3, limitType: 'lifetime', used: 3 }, events: cutShort('writing_complete') });
+  assert.equal(atLimit.res.statusCode, 200);
+  assert.equal(atLimit.usedAfter, 3);
+});
+
+test('draft run: a draft that wrote nothing charges 0 and uses no slot; Stop after a write keeps the article price (both shapes)', async () => {
+  const paidQuota = { tier: 'professional', limit: 50, limitType: 'monthly', used: 10 };
+  for (const body of [NEW_SHAPE, OLD_SHAPE]) {
+    const noWrite = await draftRun(body, {
+      contentOver: { articleQuotaState: 'counted' }, quota: paidQuota,
+      events: [{ type: 'text_delta', text: 'thinking' }, { type: 'complete', completion: { stopReason: 'done', documentChanged: false } }],
+    });
+    assert.equal(noWrite.captured.preDeduct, 100);
+    assert.equal(noWrite.captured.settle, null, `${body.mode}: no charge`);
+    assert.equal(noWrite.captured.refunded, 1, `${body.mode}: refunded in full`);
+    assert.equal(noWrite.captured.stamped, null);
+    assert.equal(noWrite.usedAfter, 10);
+
+    const stopped = await draftRun(body, {
+      contentOver: { articleQuotaState: 'counted' }, quota: paidQuota,
+      events: [{ type: 'document_diff', patches: [{ op: 'replace' }] }], abortAfterLast: true,
+    });
+    assert.deepEqual(stopped.captured.settle, { txId: 'tx1', actual: 100 }, `${body.mode}: Stop after a write settles the article price (as at pre-qa-r4)`);
+    assert.equal(stopped.captured.modeSet, null, `${body.mode}: a stopped draft stays in execute mode`);
+  }
+});
+
+// ─── Execute to chat on completion ─────────────────────────────────────────
+
+test('draft complete (writing_complete): the article goes back to chat mode before the stream ends, plan kept', async () => {
+  for (const body of [NEW_SHAPE, OLD_SHAPE]) {
+    const r = await draftRun(body, { contentOver: { articleQuotaState: 'counted' }, quota: FREE_2_OF_3, events: cutShort('writing_complete') });
+    assert.equal(r.captured.modeSet?.mode, 'chat', body.mode);
+    assert.equal(r.captured.modeSet.filter.mode, 'execute', 'only from execute mode');
+    assert.equal(String(r.captured.modeSet.filter.activePlanId), P2, 'only under the plan the run started with');
+    // The stamp was written while the article was still in execute mode.
+    assert.equal(String(r.captured.stamped.articleGeneratedPlanId), P2);
+    assert.equal('activePlanId' in r.captured.stamped, false, 'the active plan is not cleared');
+  }
+});
+
+test('draft complete by conformance: a nudges_exhausted ending with every planned section written goes to chat; a missing section does not', async () => {
+  const planDoc = { sections: [{ id: 's1', heading: 'Intro', level: 2 }, { id: 's2', heading: 'Pricing', level: 2 }] };
+  const full = '# Title\n\n## Intro\n\nSome words here about the intro.\n\n## Pricing\n\nSome words here about pricing.\n';
+  const partial = '# Title\n\n## Intro\n\nSome words here about the intro.\n';
+  const ending = (doc) => [
+    { type: 'document_diff', patches: [{ op: 'replace' }], documentContent: doc },
+    { type: 'complete', completion: { stopReason: 'nudges_exhausted', documentChanged: true } },
+  ];
+  const stamped = { activePlanId: P1, articleGeneratedAt: new Date(), articleGeneratedPlanId: P1, articleQuotaState: 'counted', articleGenIncomplete: true, articleGenCoveredCount: 0 };
+  const done = await draftRun(NEW_SHAPE, { contentOver: stamped, quota: FREE_2_OF_3, events: ending(full), planDoc });
+  assert.equal(done.captured.modeSet?.mode, 'chat');
+  assert.deepEqual(done.captured.stamped, { articleGenIncomplete: false }, 'a Continue that finished the draft clears the mark');
+  const notDone = await draftRun(NEW_SHAPE, { contentOver: stamped, quota: FREE_2_OF_3, events: ending(partial), planDoc });
+  assert.equal(notDone.captured.modeSet, null, 'a missing section keeps execute mode');
+  assert.equal(notDone.captured.stamped, null);
+  // No plan to check against and no writing_complete: left as is.
+  const unknown = await draftRun(NEW_SHAPE, { contentOver: stamped, quota: FREE_2_OF_3, events: ending(full) });
+  assert.equal(unknown.captured.modeSet, null);
+});
+
+test('draft complete by conformance (v6): 20 to 50% word drift does not hold the draft back; a stub section does', async () => {
+  const words = (n) => Array(n).fill('word').join(' ');
+  const planDoc = { sections: [
+    { id: 's1', heading: 'Intro', headingLevel: 2, wordTarget: 100 },
+    { id: 's2', heading: 'Pricing', headingLevel: 2, wordTarget: 100 },
+  ] };
+  const ending = (doc) => [
+    { type: 'document_diff', patches: [{ op: 'replace' }], documentContent: doc },
+    { type: 'complete', completion: { stopReason: 'nudges_exhausted', documentChanged: true } },
+  ];
+  const stamped = { activePlanId: P1, articleGeneratedAt: new Date(), articleGeneratedPlanId: P1, articleQuotaState: 'counted', articleGenIncomplete: true, articleGenCoveredCount: 0 };
+  // 65% and 145% of budget: the engine's own gate calls this finished.
+  const drifted = `# Title\n\n## Intro\n\n${words(65)}\n\n## Pricing\n\n${words(145)}\n`;
+  const done = await draftRun(NEW_SHAPE, { contentOver: stamped, quota: FREE_2_OF_3, events: ending(drifted), planDoc });
+  assert.equal(done.captured.modeSet?.mode, 'chat', 'moderate length drift is advisory');
+  assert.deepEqual(done.captured.stamped, { articleGenIncomplete: false });
+  // 20% of budget is a stub, not a written section.
+  const stub = `# Title\n\n## Intro\n\n${words(100)}\n\n## Pricing\n\n${words(20)}\n`;
+  const notDone = await draftRun(NEW_SHAPE, { contentOver: stamped, quota: FREE_2_OF_3, events: ending(stub), planDoc });
+  assert.equal(notDone.captured.modeSet, null, 'a stub section keeps execute mode');
+  assert.equal(notDone.captured.stamped, null);
+});
+
+test('a non-draft run never changes the mode', async () => {
+  const { captured } = await runAgent({
+    content: baseContent({ mode: 'chat', activePlanId: P1, articleGeneratedPlanId: P1 }),
+    quota: FREE_2_OF_3, body: { goal: 'tighten the intro', mode: 'freeform' },
+    events: cutShort('done'),
+  });
+  assert.equal(captured.modeSet, null);
 });

@@ -1,0 +1,573 @@
+{
+  "_comment": "Shared conformance parity cases. Duplicated at backend/tests/fixtures/conformance/parity-cases.json and writing-engine/internal/engine/testdata/conformance-parity-cases.json: keep both copies identical. violations and blocking are compared in order on type, sectionId, heading and severity.",
+  "cases": [
+    {
+      "name": "a: planned H2 split under two H3s counts their words",
+      "sections": [
+        {
+          "id": "s9",
+          "heading": "Planned Section 9",
+          "headingLevel": 2,
+          "wordTarget": 40
+        }
+      ],
+      "doc": "# T\n\n## Planned Section 9\n\nword word\n\n### First part\n\nword word word word word word word word word word word word word word word word word word word\n\n### Second part\n\nword word word word word word word word word word word word word word word word word word word\n",
+      "violations": [],
+      "blocking": []
+    },
+    {
+      "name": "a: without the roll-up this would be an undershoot; H4 under H3 rolls up too",
+      "sections": [
+        {
+          "id": "s1",
+          "heading": "Guide",
+          "headingLevel": 2,
+          "wordTarget": 100
+        }
+      ],
+      "doc": "## Guide\n\nword word word word word word word word word word\n\n### Step one\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n\n#### Detail\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n",
+      "violations": [],
+      "blocking": []
+    },
+    {
+      "name": "a: a sub-heading that is itself planned keeps its own words",
+      "sections": [
+        {
+          "id": "a",
+          "heading": "Alpha",
+          "headingLevel": 2,
+          "wordTarget": 40
+        },
+        {
+          "id": "b",
+          "heading": "Beta",
+          "headingLevel": 3,
+          "wordTarget": 20
+        }
+      ],
+      "doc": "## Alpha\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n\n### Beta\n\nword word word word word word word word word word word word word word word word word word word word\n\n#### Beta detail\n\nword\n",
+      "violations": [],
+      "blocking": []
+    },
+    {
+      "name": "b: Thai plan, one of three written",
+      "sections": [
+        {
+          "id": "a",
+          "heading": "GEO คืออะไร",
+          "headingLevel": 2,
+          "wordTarget": 0
+        },
+        {
+          "id": "b",
+          "heading": "ทำไม GEO สำคัญ",
+          "headingLevel": 2,
+          "wordTarget": 0
+        },
+        {
+          "id": "c",
+          "heading": "สรุป",
+          "headingLevel": 2,
+          "wordTarget": 0
+        }
+      ],
+      "doc": "# หัวข้อ\n\n## GEO คืออะไร\n\nเนื้อหา\n",
+      "violations": [
+        {
+          "type": "missing_section",
+          "sectionId": "b",
+          "heading": "ทำไม GEO สำคัญ",
+          "severity": "violation"
+        },
+        {
+          "type": "missing_section",
+          "sectionId": "c",
+          "heading": "สรุป",
+          "severity": "violation"
+        }
+      ],
+      "blocking": [
+        {
+          "type": "missing_section",
+          "sectionId": "b",
+          "heading": "ทำไม GEO สำคัญ",
+          "severity": "violation"
+        },
+        {
+          "type": "missing_section",
+          "sectionId": "c",
+          "heading": "สรุป",
+          "severity": "violation"
+        }
+      ]
+    },
+    {
+      "name": "b: Thai plan fully written",
+      "sections": [
+        {
+          "id": "a",
+          "heading": "GEO คืออะไร",
+          "headingLevel": 2,
+          "wordTarget": 0
+        },
+        {
+          "id": "b",
+          "heading": "ทำไม GEO สำคัญ",
+          "headingLevel": 2,
+          "wordTarget": 0
+        },
+        {
+          "id": "c",
+          "heading": "สรุป",
+          "headingLevel": 2,
+          "wordTarget": 0
+        }
+      ],
+      "doc": "# หัวข้อ\n\n## GEO คืออะไร\n\nเนื้อหา\n\n## ทำไม GEO สำคัญ\n\nเนื้อหา\n\n## สรุป\n\nเนื้อหา\n",
+      "violations": [],
+      "blocking": []
+    },
+    {
+      "name": "b: Thai words count toward the budget",
+      "sections": [
+        {
+          "id": "a",
+          "heading": "สรุป",
+          "headingLevel": 2,
+          "wordTarget": 10
+        }
+      ],
+      "doc": "## สรุป\n\nคำ คำ คำ คำ คำ คำ คำ คำ คำ คำ\n",
+      "violations": [],
+      "blocking": []
+    },
+    {
+      "name": "b: Latin headings still join on the slug",
+      "sections": [
+        {
+          "id": "g",
+          "heading": "Gear Guide",
+          "headingLevel": 2,
+          "wordTarget": 20
+        }
+      ],
+      "doc": "## Gear guide!\n\nword word word word word word word word word word word word word word word word word word word word\n",
+      "violations": [],
+      "blocking": []
+    },
+    {
+      "name": "c: sub-headings named like a planned section do not block",
+      "sections": [
+        {
+          "id": "p",
+          "heading": "Pricing",
+          "headingLevel": 2,
+          "wordTarget": 0
+        }
+      ],
+      "doc": "# T\n\n## Tool A\n\n### Pricing\n\nA.\n\n## Tool B\n\n### Pricing\n\nB.\n\n## Pricing\n\nOverall.\n",
+      "violations": [
+        {
+          "type": "duplicate_section",
+          "heading": "Pricing",
+          "severity": "warning"
+        },
+        {
+          "type": "duplicate_section",
+          "heading": "Pricing",
+          "severity": "warning"
+        },
+        {
+          "type": "unplanned_section",
+          "heading": "Tool A",
+          "severity": "warning"
+        },
+        {
+          "type": "unplanned_section",
+          "heading": "Tool B",
+          "severity": "warning"
+        }
+      ],
+      "blocking": []
+    },
+    {
+      "name": "c: planned H2 is measured by the H2, not the same-named H3s",
+      "sections": [
+        {
+          "id": "p",
+          "heading": "Pricing",
+          "headingLevel": 2,
+          "wordTarget": 20
+        }
+      ],
+      "doc": "## Tool A\n\n### Pricing\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n\n## Pricing\n\nword word word word word word word word word word word word word word word word word word word word\n",
+      "violations": [
+        {
+          "type": "duplicate_section",
+          "heading": "Pricing",
+          "severity": "warning"
+        },
+        {
+          "type": "unplanned_section",
+          "heading": "Tool A",
+          "severity": "warning"
+        }
+      ],
+      "blocking": []
+    },
+    {
+      "name": "c: only a same-named H3 exists (engine falls back to it)",
+      "sections": [
+        {
+          "id": "p",
+          "heading": "Pricing",
+          "headingLevel": 2,
+          "wordTarget": 0
+        }
+      ],
+      "doc": "## Tool A\n\n### Pricing\n\nA.\n",
+      "violations": [
+        {
+          "type": "unplanned_section",
+          "heading": "Tool A",
+          "severity": "warning"
+        }
+      ],
+      "blocking": []
+    },
+    {
+      "name": "c: a repeated planned H2 blocks and carries the section id",
+      "sections": [
+        {
+          "id": "s1",
+          "heading": "Planned Section 1",
+          "headingLevel": 2,
+          "wordTarget": 40
+        },
+        {
+          "id": "s2",
+          "heading": "Planned Section 2",
+          "headingLevel": 2,
+          "wordTarget": 40
+        }
+      ],
+      "doc": "# T\n\n## Planned Section 1\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n\n## Planned Section 2\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n\n## Planned Section 1\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n",
+      "violations": [
+        {
+          "type": "duplicate_section",
+          "sectionId": "s1",
+          "heading": "Planned Section 1",
+          "severity": "warning"
+        },
+        {
+          "type": "word_budget_overshoot",
+          "sectionId": "s1",
+          "heading": "Planned Section 1",
+          "severity": "violation"
+        }
+      ],
+      "blocking": [
+        {
+          "type": "duplicate_section",
+          "sectionId": "s1",
+          "heading": "Planned Section 1",
+          "severity": "warning"
+        },
+        {
+          "type": "word_budget_overshoot",
+          "sectionId": "s1",
+          "heading": "Planned Section 1",
+          "severity": "violation"
+        }
+      ]
+    },
+    {
+      "name": "d: the writer's own sections are reported but do not block",
+      "sections": [
+        {
+          "id": "s1",
+          "heading": "Planned Section 1",
+          "headingLevel": 2,
+          "wordTarget": 40
+        }
+      ],
+      "doc": "# AI search optimization\n\nIntro paragraph by the writer.\n\n## How answer engines choose their sources\n\nWriter text one.\n\n## Practical steps to get cited\n\nWriter text two.\n\n## Common mistakes\n\nWriter text three.\n\n## Planned Section 1\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n",
+      "violations": [
+        {
+          "type": "unplanned_section",
+          "heading": "How answer engines choose their sources",
+          "severity": "warning"
+        },
+        {
+          "type": "unplanned_section",
+          "heading": "Practical steps to get cited",
+          "severity": "warning"
+        },
+        {
+          "type": "unplanned_section",
+          "heading": "Common mistakes",
+          "severity": "warning"
+        }
+      ],
+      "blocking": []
+    },
+    {
+      "name": "d: a repeat among the writer's own sections does not block",
+      "sections": [
+        {
+          "id": "s1",
+          "heading": "Planned Section 1",
+          "headingLevel": 2,
+          "wordTarget": 40
+        }
+      ],
+      "doc": "## Planned Section 1\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n\n## Surprise\n\nx\n\n## Surprise\n\ny\n\n## Surprise\n\nz\n",
+      "violations": [
+        {
+          "type": "duplicate_section",
+          "heading": "Surprise",
+          "severity": "warning"
+        },
+        {
+          "type": "duplicate_section",
+          "heading": "Surprise",
+          "severity": "warning"
+        },
+        {
+          "type": "unplanned_section",
+          "heading": "Surprise",
+          "severity": "warning"
+        }
+      ],
+      "blocking": []
+    },
+    {
+      "name": "d: H1 title and unlisted H3 are never unplanned",
+      "sections": [
+        {
+          "id": "intro",
+          "heading": "Intro",
+          "headingLevel": 2,
+          "wordTarget": 100
+        }
+      ],
+      "doc": "# My Article Title\n\n## Intro\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n\n### Subhead Not Listed\n\nword word word word word\n",
+      "violations": [],
+      "blocking": []
+    },
+    {
+      "name": "missing section still blocks",
+      "sections": [
+        {
+          "id": "s1",
+          "heading": "Planned Section 1",
+          "headingLevel": 2,
+          "wordTarget": 40
+        },
+        {
+          "id": "s2",
+          "heading": "Planned Section 2",
+          "headingLevel": 2,
+          "wordTarget": 40
+        }
+      ],
+      "doc": "# AI search optimization\n\nIntro paragraph by the writer.\n\n## How answer engines choose their sources\n\nWriter text one.\n\n## Practical steps to get cited\n\nWriter text two.\n\n## Common mistakes\n\nWriter text three.\n\n## Planned Section 1\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n",
+      "violations": [
+        {
+          "type": "missing_section",
+          "sectionId": "s2",
+          "heading": "Planned Section 2",
+          "severity": "violation"
+        },
+        {
+          "type": "unplanned_section",
+          "heading": "How answer engines choose their sources",
+          "severity": "warning"
+        },
+        {
+          "type": "unplanned_section",
+          "heading": "Practical steps to get cited",
+          "severity": "warning"
+        },
+        {
+          "type": "unplanned_section",
+          "heading": "Common mistakes",
+          "severity": "warning"
+        }
+      ],
+      "blocking": [
+        {
+          "type": "missing_section",
+          "sectionId": "s2",
+          "heading": "Planned Section 2",
+          "severity": "violation"
+        }
+      ]
+    },
+    {
+      "name": "empty document",
+      "sections": [
+        {
+          "id": "intro",
+          "heading": "Intro",
+          "headingLevel": 2,
+          "wordTarget": 200
+        },
+        {
+          "id": "body",
+          "heading": "Body",
+          "headingLevel": 2,
+          "wordTarget": 200
+        }
+      ],
+      "doc": "",
+      "violations": [
+        {
+          "type": "missing_section",
+          "sectionId": "intro",
+          "heading": "Intro",
+          "severity": "violation"
+        },
+        {
+          "type": "missing_section",
+          "sectionId": "body",
+          "heading": "Body",
+          "severity": "violation"
+        }
+      ],
+      "blocking": [
+        {
+          "type": "missing_section",
+          "sectionId": "intro",
+          "heading": "Intro",
+          "severity": "violation"
+        },
+        {
+          "type": "missing_section",
+          "sectionId": "body",
+          "heading": "Body",
+          "severity": "violation"
+        }
+      ]
+    },
+    {
+      "name": "ladder: within 10 percent",
+      "sections": [
+        {
+          "id": "intro",
+          "heading": "Intro",
+          "headingLevel": 2,
+          "wordTarget": 100
+        }
+      ],
+      "doc": "## Intro\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n",
+      "violations": [],
+      "blocking": []
+    },
+    {
+      "name": "ladder: info does not block",
+      "sections": [
+        {
+          "id": "intro",
+          "heading": "Intro",
+          "headingLevel": 2,
+          "wordTarget": 100
+        }
+      ],
+      "doc": "## Intro\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n",
+      "violations": [
+        {
+          "type": "word_budget_drift",
+          "sectionId": "intro",
+          "heading": "Intro",
+          "severity": "info"
+        }
+      ],
+      "blocking": []
+    },
+    {
+      "name": "ladder: warning blocks",
+      "sections": [
+        {
+          "id": "intro",
+          "heading": "Intro",
+          "headingLevel": 2,
+          "wordTarget": 100
+        }
+      ],
+      "doc": "## Intro\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n",
+      "violations": [
+        {
+          "type": "word_budget_drift",
+          "sectionId": "intro",
+          "heading": "Intro",
+          "severity": "warning"
+        }
+      ],
+      "blocking": [
+        {
+          "type": "word_budget_drift",
+          "sectionId": "intro",
+          "heading": "Intro",
+          "severity": "warning"
+        }
+      ]
+    },
+    {
+      "name": "ladder: undershoot",
+      "sections": [
+        {
+          "id": "intro",
+          "heading": "Intro",
+          "headingLevel": 2,
+          "wordTarget": 100
+        }
+      ],
+      "doc": "## Intro\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n",
+      "violations": [
+        {
+          "type": "word_budget_undershoot",
+          "sectionId": "intro",
+          "heading": "Intro",
+          "severity": "violation"
+        }
+      ],
+      "blocking": [
+        {
+          "type": "word_budget_undershoot",
+          "sectionId": "intro",
+          "heading": "Intro",
+          "severity": "violation"
+        }
+      ]
+    },
+    {
+      "name": "ladder: overshoot",
+      "sections": [
+        {
+          "id": "intro",
+          "heading": "Intro",
+          "headingLevel": 2,
+          "wordTarget": 100
+        }
+      ],
+      "doc": "## Intro\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n",
+      "violations": [
+        {
+          "type": "word_budget_overshoot",
+          "sectionId": "intro",
+          "heading": "Intro",
+          "severity": "violation"
+        }
+      ],
+      "blocking": [
+        {
+          "type": "word_budget_overshoot",
+          "sectionId": "intro",
+          "heading": "Intro",
+          "severity": "violation"
+        }
+      ]
+    }
+  ]
+}

@@ -113,6 +113,22 @@ test('commentary-mode run records the closing message, not the joined narration'
   assert.strictEqual(tap.finalAssistantText(), 'All set — intro rewritten and tightened.');
 });
 
+test('V8: an article run records the engine closing summary for every stop reason', () => {
+  const summary = 'The article is written: all 8 planned sections, 1,954 words (target 2,000). 2 items to check before publishing: 2 figures without a source.';
+  for (const stopReason of ['all_steps_done', 'stale', 'max_turns', 'done']) {
+    const tap = aiController.makeUsageTap();
+    tap.addChunk(sse({ type: 'agent_commentary', textDelta: 'We can now proceed with developing the next section.' }));
+    tap.addChunk(sse({ type: 'usage', usage: { input_tokens: 10, output_tokens: 5 } }));
+    tap.addChunk(sse({ type: 'complete', completion: { stopReason, finalText: summary, closingSummary: summary } }));
+    assert.strictEqual(tap.finalAssistantText(), summary, `${stopReason}: the thread must match what the editor showed`);
+  }
+  // A chat run (text_delta seen) keeps its own reply even if a summary came.
+  const chat = aiController.makeUsageTap();
+  chat.addChunk(sse({ type: 'text_delta', textDelta: 'Here is the answer.' }));
+  chat.addChunk(sse({ type: 'complete', completion: { stopReason: 'done', finalText: 'Here is the answer.', closingSummary: summary } }));
+  assert.strictEqual(chat.finalAssistantText(), 'Here is the answer.');
+});
+
 test('chat runs (text_delta seen) keep the full joined deltas over finalText', () => {
   const tap = aiController.makeUsageTap();
   tap.addChunk(sse({ type: 'text_delta', textDelta: 'First paragraph of the reply.' }));

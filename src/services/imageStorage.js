@@ -3,7 +3,7 @@
  * Falls back gracefully when B2 is not configured — returns original data as-is.
  */
 
-const { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand, ListObjectsV2Command, ListObjectVersionsCommand } = require('@aws-sdk/client-s3');
+const { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand, DeleteObjectCommand, ListObjectsV2Command, ListObjectVersionsCommand } = require('@aws-sdk/client-s3');
 const { NodeHttpHandler } = require('@smithy/node-http-handler');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const https = require('https');
@@ -81,6 +81,8 @@ async function getPresignedUrl(key) {
   return url;
 }
 
+const { sanitizeSvgBuffer, isSvgContentType, looksLikeMarkup } = require('../utils/sanitizeSvg');
+
 const B2_IMAGE_PREFIX = '/api/b2-image/';
 
 /** Check if a src is a B2 image path served by our redirect route. */
@@ -131,6 +133,80 @@ function mimeToExt(mime) {
 }
 
 /**
+ * What is actually stored for an image: SVG (any declared type a browser
+ * could read as SVG/XML) is sanitized and stored as plain image/svg+xml;
+ * every other type is stored as sent. Throws when a declared SVG is not one.
+ */
+function prepareImageForStorage(buffer, contentType) {
+  // Decided by content as well as by the declared type: markup sent as
+  // "image/png" (or any other label) is still a document, so it takes the
+  // same path and is either cleaned into an SVG or refused.
+  if (!isSvgContentType(contentType) && !looksLikeMarkup(buffer)) return { buffer, contentType };
+  const clean = sanitizeSvgBuffer(buffer);
+  if (!clean) throw new Error('Invalid SVG image');
+  return { buffer: clean, contentType: 'image/svg+xml' };
+}
+
+/**
+ * QA round 4: the only keys the public image route serves. Image keys are
+ * always written as images/<workspace>/<content>/<file> (uploadImage); the
+ * bucket also holds private files (brand voice documents), which must never
+ * be signed for an anonymous request.
+ */
+// Brand voice avatar pictures live beside the private brand voice documents
+// (uploadAvatarImage) and are shown through the same route, so that exact
+// shape is servable too: raster only, never the documents next to it.
+const AVATAR_IMAGE_KEY = /^brand-voice\/[a-f0-9]{24}\/avatars\/[a-f0-9]{24}\/image-[a-f0-9]{8}\.(?:jpg|png|webp|gif)$/;
+
+function isServableImageKey(key) {
+  if (typeof key !== 'string' || key.length > 512) return false;
+  if (/[\\\u0000-\u001f\u007f]/.test(key)) return false;
+  if (key.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) return false;
+  return key.startsWith('images/') || AVATAR_IMAGE_KEY.test(key);
+}
+
+/** True for a storage "no such object" error (AWS SDK v3 shapes). */
+function isNotFoundError(err) {
+  const status = err && err.$metadata && err.$metadata.httpStatusCode;
+  return !!err && (err.name === 'NoSuchKey' || err.name === 'NotFound' || err.Code === 'NoSuchKey' || status === 404);
+}
+
+/** Stored Content-Type per key (an object's type never changes: keys are content-hashed). */
+const contentTypeCache = new Map();
+
+/**
+ * The Content-Type storage will send for this object. The route uses it to
+ * catch a document stored under a raster-looking key, which a redirect would
+ * otherwise hand to the browser untouched.
+ */
+async function getStoredContentType(key) {
+  if (contentTypeCache.has(key)) return contentTypeCache.get(key);
+  const client = getClient();
+  if (!client) throw new Error('B2 storage not configured');
+  const res = await client.send(new HeadObjectCommand({ Bucket: B2_BUCKET, Key: key }));
+  const type = String(res.ContentType || '').toLowerCase();
+  if (contentTypeCache.size > 5000) contentTypeCache.clear();
+  contentTypeCache.set(key, type);
+  return type;
+}
+
+/** Read an object's bytes (small files only; the caller caps by key type). */
+async function getObjectBuffer(key, maxBytes = 5 * 1024 * 1024) {
+  const client = getClient();
+  if (!client) throw new Error('B2 storage not configured');
+  const res = await client.send(new GetObjectCommand({ Bucket: B2_BUCKET, Key: key }));
+  if (Number(res.ContentLength) > maxBytes) throw new Error('object too large');
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of res.Body) {
+    total += chunk.length;
+    if (total > maxBytes) throw new Error('object too large');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+/**
  * Upload a buffer to B2.
  * @param {Buffer} buffer - Image data
  * @param {string} contentType - MIME type (e.g. 'image/png')
@@ -141,6 +217,11 @@ function mimeToExt(mime) {
 async function uploadImage(buffer, contentType, workspaceId, contentNumber) {
   const client = getClient();
   if (!client) throw new Error('B2 storage not configured');
+
+  // QA round 4: an SVG is a document that can carry script. Every image
+  // upload path (file upload, pasted data URI, generated image, engine URL)
+  // ends here, so this is the one place SVG is cleaned before it is stored.
+  ({ buffer, contentType } = prepareImageForStorage(buffer, contentType));
 
   const hash = crypto.createHash('md5').update(buffer).digest('hex').slice(0, 8);
   const ext = mimeToExt(contentType);
@@ -583,6 +664,11 @@ module.exports = {
   uploadBuffer,
   deleteObject,
   getPresignedUrl,
+  prepareImageForStorage,
+  isServableImageKey,
+  getObjectBuffer,
+  getStoredContentType,
+  isNotFoundError,
   isB2Path,
   extractKey,
   migratePublicUrl,

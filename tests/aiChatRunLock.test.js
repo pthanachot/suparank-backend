@@ -109,6 +109,7 @@ async function startChat(num, { body = {}, engineStart } = {}) {
     return { body: { getReader: () => reader } };
   });
 
+  const closeCbs = [];
   const res = {
     statusCode: 200, headersSent: false, chunks: [], ended: false,
     status(c) { res.statusCode = c; return res; },
@@ -116,6 +117,8 @@ async function startChat(num, { body = {}, engineStart } = {}) {
     writeHead() { res.headersSent = true; },
     write(c) { res.chunks.push(String(c)); },
     end() { res.ended = true; },
+    // QA R5 E1: what Node emits when the client goes (leave() below).
+    on(ev, cb) { if (ev === 'close') closeCbs.push(cb); },
   };
   const req = {
     params: { workspaceNumber: '1', contentNumber: String(num) },
@@ -133,6 +136,8 @@ async function startChat(num, { body = {}, engineStart } = {}) {
     push: (e) => feed({ value: sse(e) }),
     finish: () => feed({ done: true }),
     fail: (error) => feed({ error }),
+    // The writer leaves mid-turn (an in-app exit, a reload, a closed tab).
+    leave: () => closeCbs.forEach((cb) => cb()),
   };
 }
 
@@ -280,4 +285,24 @@ test('holdForStream: replaces only this writer\'s own ended lock; end and releas
   await h2.release();
   assert.equal((await stored(num)).aiRun, undefined);
   assert.equal(await aiRunLock.holdForStream(Content, id, { runId: 'chat-4', writerId: 'short' }), null);
+});
+
+test('QA R5 E1: a chat turn whose writer leaves mid-stream releases the lock at once, and the reopened editor saves', async () => {
+  const { num } = await makeDoc();
+  const chat = await startChat(num, { body: { writerId: TAB_A } });
+  await chat.streamStarted;
+  await tick();
+  assert.equal((await stored(num)).aiRun.writerId, TAB_A);
+  chat.push({ type: 'document_diff', patches: [] });
+  await tick();
+  chat.leave();
+  await tick();
+  assert.equal((await stored(num)).aiRun, undefined, 'nobody is left to save the live edits: no lock to wait out');
+  const reopened = await put(num, { title: 'saved by the reopened editor', blocks: BLOCKS, baseRevision: 0, writer: { id: 'tabREOPENED1', seq: 1 } });
+  assert.equal(reopened.statusCode, 200, JSON.stringify(reopened.body));
+  chat.push({ type: 'complete', completion: { stopReason: 'done' } });
+  chat.finish();
+  await chat.finished;
+  await tick();
+  assert.equal((await stored(num)).aiRun, undefined, 'the end of the turn takes no lock back');
 });

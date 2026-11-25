@@ -1515,14 +1515,40 @@ function alreadyLinkedUrls(linked, publishedUrl) {
   return out;
 }
 
+// QA R5 last round (Y3): the editor's test for "this suggestion's phrase is
+// still in the draft" (InternalLinksPanel anchorInSections), on the same
+// text: the sections the search ran on. Any case, white space read as one
+// space, whole words only (the editor's Insert matches the same way).
+const LINK_WORD_CHAR = /[\p{L}\p{N}_]/u;
+function anchorInSections(sections, anchor) {
+  const needle = typeof anchor === 'string' ? anchor.replace(/\s+/g, ' ').trim().toLowerCase() : '';
+  if (!needle || !Array.isArray(sections)) return false;
+  return sections.some((s) => {
+    const text = s && typeof s.text === 'string' ? s.text.replace(/\s+/g, ' ').toLowerCase() : '';
+    for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + 1)) {
+      if (!LINK_WORD_CHAR.test(text.charAt(at - 1)) && !LINK_WORD_CHAR.test(text.charAt(at + needle.length))) return true;
+    }
+    return false;
+  });
+}
+
 // QA R5 follow-up (N6): a search that ran on this draft and found nothing new
 // leaves the kept results current for it. The editor stops saying "Your draft
 // changed since these were found" after such a search; the kept signature
 // moves with it, so a reload does not bring the line back. Best-effort.
-async function markKeptResultsCurrent(content, draftSig) {
+// QA R5 last round (Y3): only while every kept suggestion still fits this
+// draft: the draft links its page (`linked`, the editor's list, as its
+// "Inserted" mark reads it) or its phrase is still in `sections`. A rewrite
+// that took a suggested phrase out also finds nothing new (that page is
+// searched again and its phrase is gone), and the line is then the only sign
+// that the suggestion is out of date. The editor keeps the line by the same rule.
+async function markKeptResultsCurrent(content, draftSig, { sections, linked } = {}) {
   if (typeof draftSig !== 'string' || !/^[a-z0-9]{1,32}$/.test(draftSig)) return;
   const kept = content.internalLinkSuggestions;
   if (!kept || !Array.isArray(kept.suggestions) || kept.suggestions.length === 0 || kept.draftSig === draftSig) return;
+  const inserted = alreadyLinkedUrls(linked);
+  const fits = (s) => !!s && (inserted.has(normalizeUrl(s.url)) || anchorInSections(sections, s.anchor));
+  if (!kept.suggestions.every(fits)) return;
   try {
     await Content.updateOne({ _id: content._id }, { $set: { 'internalLinkSuggestions.draftSig': draftSig } });
   } catch (e) {
@@ -1611,7 +1637,7 @@ const internalLinks = async (req, res) => {
       })
       : links;
     if (!candidates.length) {
-      await markKeptResultsCurrent(content, req.body.draftSig);
+      await markKeptResultsCurrent(content, req.body.draftSig, { sections, linked: req.body.linked });
       return res.json({ suggestions: [], count: 0, charged: false });
     }
 
@@ -1640,7 +1666,7 @@ const internalLinks = async (req, res) => {
     // opportunity delivered nothing, so it costs nothing (it used to cost 10).
     const found = Array.isArray(parsed && parsed.suggestions) ? parsed.suggestions : [];
     if (found.length === 0) {
-      await markKeptResultsCurrent(content, req.body.draftSig);
+      await markKeptResultsCurrent(content, req.body.draftSig, { sections, linked: req.body.linked });
       return res.json({ ...parsed, charged: false });
     }
     await creditService.deductForRequest(req, { metadata: { contentId: content._id.toString() } });
@@ -1883,7 +1909,7 @@ const getOutcomes = async (req, res) => {
 module.exports = {
   triggerAnalysis, getBenchmark, reanalyze, retryAnalysis, runAnalysis, startAnalysis,
   recoverInterruptedAnalyses, scoreTerms, importUrl, reanalyzeFreeFallthrough, countAuditOnSuccess,
-  internalLinks, getInternalLinks, storedLinkSuggestions, readabilityCheck, regenerateOutline, curateCitationAppearance,
+  internalLinks, getInternalLinks, storedLinkSuggestions, anchorInSections, readabilityCheck, regenerateOutline, curateCitationAppearance,
   getBotAccess, getOutcomes,
   // Exported for tests/notificationEvents.test.js — pins the recipient fallback
   // (actor → creator) and the guards, which are the parts easy to get wrong.

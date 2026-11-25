@@ -329,6 +329,63 @@ describe('B66 fitSectionsToConstraints keeps a planned FAQ', () => {
   });
 });
 
+// ─── B66 follow-up (stage 2 test): the cut sections' words are not lost ────
+describe('B66 the fitted outline keeps the article\'s length', () => {
+  afterEach(restoreAll);
+  const total = (secs) => secs.reduce((n, s) => n + s.wordTarget, 0);
+  // The engine's fast plan for a 950-word target and 6 subtopics: 158 each,
+  // the last one 160 (cmd/server buildFastPlan).
+  const e2e = () => ['What is a content brief', 'Why briefs matter', 'Content brief template', 'How to write one', 'Frequently asked questions', 'Conclusion']
+    .map((h, i) => ({ id: `s${i + 1}`, heading: h, headingLevel: 2, keyPoints: [], wordTarget: i === 5 ? 160 : 158 }));
+
+  it('a cut to 4 of 6 sections gives the cut words to the kept ones; the FAQ keeps its share', () => {
+    const fitted = planController.fitSectionsToConstraints(e2e(), { maxSections: 4 }, 'Content brief guide');
+    assert.deepEqual(fitted.map((s) => s.heading), ['What is a content brief', 'Why briefs matter', 'Frequently asked questions', 'Conclusion']);
+    assert.equal(total(fitted), 950, 'was 634');
+    assert.equal(fitted[2].wordTarget, 160, 'the FAQ is not inflated by the cut');
+    assert.deepEqual(fitted.map((s) => s.wordTarget), [260, 260, 160, 270]);
+    // The plan's own word budget check now passes against the article's target.
+    const { failures } = planValidator.validateCompleteness({ sections: fitted }, { targetWordCount: 950, subtopics: [] });
+    assert.equal(failures.some((f) => f.rule === 'wordBudget'), false, JSON.stringify(failures.filter((f) => f.rule === 'wordBudget')));
+  });
+
+  it('a tight maximum keeps the FAQ at a sensible size', () => {
+    const fitted = planController.fitSectionsToConstraints(e2e(), { maxSections: 3 }, 'T');
+    assert.deepEqual(fitted.map((s) => s.heading), ['What is a content brief', 'Frequently asked questions', 'Conclusion']);
+    assert.equal(fitted[1].wordTarget, 160);
+    assert.equal(total(fitted), 950);
+  });
+
+  it('a stated total with a cut: the kept sections come to that total', () => {
+    const fitted = planController.fitSectionsToConstraints(e2e(), { maxSections: 4, targetWords: 1500 }, 'T');
+    assert.ok(Math.abs(total(fitted) - 1500) <= 20, `total ${total(fitted)}`);
+    assert.equal(fitted[2].wordTarget, 250, 'the FAQ keeps its share of the article (1/6)');
+  });
+
+  it('no cut and no stated total: the outline is left as the generator made it', () => {
+    assert.deepEqual(planController.fitSectionsToConstraints(e2e(), {}, 'T').map((s) => s.wordTarget), [158, 158, 158, 158, 158, 160]);
+  });
+
+  it('POST /plan/fast stores the fitted outline at the article\'s length', async () => {
+    const writingEngine = require('../src/services/writingEngine');
+    const draft = {
+      _id: 'p5', status: 'draft', version: 1, sections: [], constraints: { minSections: 0, maxSections: 4, targetWords: 0 },
+      async save() { this.saved = true; return this; },
+    };
+    stub(Content, 'findByNumber', async () => ({ _id: 'c5', workspaceId: 'ws1', contentNumber: 3, title: 'Content brief guide', mode: 'plan', targetWordCount: 950 }));
+    stub(Plan, 'findProposed', () => query(null));
+    stub(Plan, 'findDraft', () => query(draft));
+    stub(writingEngine, 'createSession', async () => 'sess-1');
+    stub(writingEngine, 'generateFastPlan', async () => ({ plan: { sections: e2e() } }));
+    const res = makeRes();
+    await planController.fast(makeReq(), res);
+    assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+    assert.equal(draft.saved, true);
+    assert.deepEqual(draft.sections.map((s) => s.heading), ['What is a content brief', 'Why briefs matter', 'Frequently asked questions', 'Conclusion']);
+    assert.equal(total(draft.sections), 950);
+  });
+});
+
 // ─── B99: /plan on a drafted article starts from its outline ──────────────
 describe('B99 /plan on an article whose draft is finished', () => {
   afterEach(restoreAll);

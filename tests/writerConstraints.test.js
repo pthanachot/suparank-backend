@@ -218,10 +218,17 @@ describe('plan section heading hygiene', () => {
     assert.equal(generated.length, 12, 'the input is not changed');
   });
 
-  it('drops repeats and the title from a generated outline, and leaves an unconstrained one alone', () => {
+  it('drops repeats and the title from a generated outline, and keeps its length', () => {
     const generated = [sec('The GEO Guide'), sec('Intro'), sec('FAQ'), sec('faq'), sec('Conclusion')];
     const fitted = fitSectionsToConstraints(generated, {}, 'The GEO guide');
     assert.deepEqual(fitted.map((s) => s.heading), ['Intro', 'FAQ', 'Conclusion']);
-    assert.deepEqual(fitted.map((s) => s.wordTarget), [200, 200, 200]);
+    // QA R5 follow-up (B66): the two dropped sections' words go to the kept
+    // ones (the outline totalled 600 of its 1,000); the FAQ keeps its share.
+    assert.deepEqual(fitted.map((s) => s.wordTarget), [400, 200, 400]);
+  });
+
+  it('leaves an outline it does not change alone', () => {
+    const generated = [sec('Intro'), sec('FAQ'), sec('Conclusion', 160)];
+    assert.deepEqual(fitSectionsToConstraints(generated, {}, 'The GEO guide').map((s) => s.wordTarget), [200, 200, 160]);
   });
 });

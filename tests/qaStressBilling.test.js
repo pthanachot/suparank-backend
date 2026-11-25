@@ -737,11 +737,20 @@ test('B74: a review run that wrote nothing is still 0 and holds nothing', async 
   });
 });
 
-test('B74: a detached review run is not held (nobody is there to report) and settles 25 as before', async () => {
-  await withRunLedger(async () => {
-    const { ledger } = await go('agent', { ...REVIEW, script: [U(100), clientCloses(), DIFF, DONE] });
-    assertLedgerInvariants(ledger);
-    assert.equal(charged(ledger), 25);
+// QA R5 E1 (lead review): the detach is real now, and a detached review run is
+// held like an attached one. The reopened editor's catch-up reports the
+// outcome; this pinned "settles 25 at once", which never happened in
+// production (the close listener never fired, so every review run was held).
+test('B74: a detached review run is held as before (the reopened editor reports): not settled at stream end; a discard settles the small fee', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res } = await go('agent', { ...REVIEW, script: [U(100), clientCloses(), DIFF, DONE] });
+    box.ledger = ledger;
+    assert.equal(closesOf(ledger).length, 0, 'not settled at stream end');
+    assert.equal(store.rows.find((r) => r.runId === runIdOf(res)).holdState, 'held');
+    const r = await report(store, runIdOf(res), 'discarded');
+    assert.equal(r.charged, 2);
+    assertLedgerInvariants(ledger, 'detached discard');
+    assert.equal(charged(ledger), 2);
   });
 });
 

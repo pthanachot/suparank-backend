@@ -183,9 +183,15 @@ test('a database failure does not block the run (status none, as before)', async
 
 // ── the /ai/agent handler ────────────────────────────────────────────────────
 
-async function runAgent(num, { body = {}, events = [], user = String(USER) } = {}) {
+// QA R5 E1: an `events` entry that makes the client leave mid-run (an in-app
+// exit, a reload or a closed tab): the RESPONSE closes before it was ended.
+const LEAVE = Symbol('client leaves');
+
+async function runAgent(num, { body = {}, events = [], user = String(USER), leaveDuringSetup = false, credits = 5 } = {}) {
   const saved = [];
   const calls = { createSession: 0, preDeduct: 0, appendMessage: 0, startAgent: 0, pushes: 0 };
+  const closeCbs = [];
+  const settles = []; // settled at the stream end (a held run is not)
   const stub = (obj, key, fn) => { saved.push([obj, key, obj[key]]); obj[key] = fn; };
   const real = await Content.findOne({ contentNumber: num });
   stub(Content, 'findByNumber', async () => real);
@@ -200,11 +206,17 @@ async function runAgent(num, { body = {}, events = [], user = String(USER) } = {
   stub(tierService, 'getOrgTierConfig', async () => ({ tier: 'professional', config: {} }));
   stub(tierService, 'incrementQuota', async () => {});
   stub(creditService, 'preDeduct', async () => { calls.preDeduct++; return { transactionId: 'tx1' }; });
-  stub(creditService, 'settle', async () => ({ refunded: 0 }));
+  stub(creditService, 'settle', async (txId, actual) => { settles.push({ txId, actual }); return { refunded: 0 }; });
   stub(creditService, 'refund', async () => ({ refunded: 0 }));
   stub(threadService, 'getActiveThreadStamp', async () => null);
   stub(threadService, 'getOrCreateActiveThread', async () => ({ _id: 't1' }));
-  stub(threadService, 'appendMessage', async () => { calls.appendMessage++; return { seq: 1, threadId: 't1' }; });
+  stub(threadService, 'appendMessage', async () => {
+    calls.appendMessage++;
+    // The writer left while the run was being set up: by the time the handler
+    // listens, the response is already destroyed (its close has passed).
+    if (leaveDuringSetup) res.destroyed = true;
+    return { seq: 1, threadId: 't1' };
+  });
   stub(threadService, 'recordTurns', async () => {});
   stub(threadService, 'maybeCompactThread', async () => {});
   for (const m of ['pushDocument', 'pushBrief', 'pushContextFiles', 'pushBrandVoice', 'pushImageStyle', 'pushMode', 'pushPlan', 'pushCFSConfig']) {
@@ -212,10 +224,15 @@ async function runAgent(num, { body = {}, events = [], user = String(USER) } = {
   }
   stub(writingEngine, 'createSession', async () => { calls.createSession++; return `sess-${num}`; });
   stub(writingEngine, 'getEngineCapabilities', async () => ({ imageStorage: 'b2' }));
-  const queue = events.map((e) => Buffer.from(`data: ${JSON.stringify(e)}\n\n`));
+  const queue = events.map((e) => (e === LEAVE ? LEAVE : Buffer.from(`data: ${JSON.stringify(e)}\n\n`)));
+  const read = async () => {
+    let next = queue.shift();
+    while (next === LEAVE) { closeCbs.forEach((cb) => cb()); next = queue.shift(); }
+    return next ? { done: false, value: next } : { done: true };
+  };
   stub(writingEngine, 'startAgent', async () => {
     calls.startAgent++;
-    return { body: { getReader: () => ({ read: async () => (queue.length ? { done: false, value: queue.shift() } : { done: true }), cancel: async () => {} }) } };
+    return { body: { getReader: () => ({ read, cancel: async () => {} }) } };
   });
   const res = {
     statusCode: 200, jsonBody: null, headersSent: false, chunks: [], ended: false, writableEnded: false,
@@ -224,14 +241,15 @@ async function runAgent(num, { body = {}, events = [], user = String(USER) } = {
     writeHead(c) { res.statusCode = c; res.headersSent = true; },
     write(c) { res.chunks.push(String(c)); },
     end() { res.ended = true; res.writableEnded = true; },
-    on() {},
+    // What Node emits when the client goes: the response closes before it ended.
+    on(ev, cb) { if (ev === 'close') closeCbs.push(cb); },
   };
   const req = {
     params: { workspaceNumber: '1', contentNumber: String(num) },
     workspace: { _id: WS, organizationId: 'org1' },
     user: { userId: user },
     body: { goal: 'tighten the intro', mode: 'freeform', ...body },
-    creditContext: { orgId: 'org1', userId: String(USER), workspaceId: String(WS), deductionEnabled: true, featureKey: 'aiAgent', tier: 'professional', estimatedCredits: 5 },
+    creditContext: { orgId: 'org1', userId: String(USER), workspaceId: String(WS), deductionEnabled: true, featureKey: 'aiAgent', tier: 'professional', estimatedCredits: credits },
     on: () => {},
   };
   const origWarn = console.warn; const origLog = console.log;
@@ -242,7 +260,7 @@ async function runAgent(num, { body = {}, events = [], user = String(USER) } = {
     console.warn = origWarn; console.log = origLog;
     for (let i = saved.length - 1; i >= 0; i--) { const [o, k, v] = saved[i]; o[k] = v; }
   }
-  return { res, calls };
+  return { res, calls, settles };
 }
 
 test('/ai/agent: another writer\'s live run refuses the second run with 409 busy BEFORE session setup and credit reservation', async () => {
@@ -296,4 +314,111 @@ test('/ai/agent: an old frontend (no writer id) is never refused by the lock and
   assert.equal(res.statusCode, 200);
   assert.equal(calls.startAgent, 1);
   assert.equal((await stored(num)).aiRun.runId, 'other');
+});
+
+// ── QA R5 E1: the writer leaves during a run ─────────────────────────────────
+
+const DIFF = { type: 'document_diff', documentContent: '# T\n\nthe AI draft' };
+const DONE = { type: 'complete', completion: { stopReason: 'done', documentChanged: true } };
+const REOPENED = 'tabREOPENED1'; // the same writer's editor, opened again: a new writer id
+
+test('/ai/agent (E1): the writer leaves mid-run; the run finishes on its own, the lock goes at once, and the reopened editor saves', async () => {
+  const { num } = await makeDoc();
+  const { res, calls } = await runAgent(num, { body: { writerId: TAB_A }, events: [DIFF, LEAVE, DIFF, DONE] });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.jsonBody));
+  assert.equal(calls.startAgent, 1);
+  assert.equal(res.chunks.filter((c) => c.includes('document_diff')).length, 1, 'nothing is forwarded after the writer left');
+  assert.equal((await stored(num)).aiRun, undefined, 'a detached run releases the lock at its end');
+  // The catch-up save of the reopened editor (new writer id): accepted at once.
+  const save = await put(num, { title: 'orig', blocks: [{ id: 'b1', type: 'p', text: 'the AI draft' }], baseRevision: 0, writer: { id: REOPENED, seq: 1 } });
+  assert.equal(save.statusCode, 200, JSON.stringify(save.body));
+  assert.equal((await stored(num)).blocks[0].text, 'the AI draft');
+});
+
+test('/ai/agent (E1): control: a writer who stays to the end keeps the lock for the grace (another writer id is refused until the owner saves)', async () => {
+  const { num } = await makeDoc();
+  await runAgent(num, { body: { writerId: TAB_A }, events: [DIFF, DONE] });
+  const lock = (await stored(num)).aiRun;
+  assert.equal(lock.writerId, TAB_A);
+  assert.equal(lock.ended, true);
+  const other = await put(num, { title: 'orig', blocks: [{ id: 'b1', type: 'p', text: 'typed elsewhere' }], baseRevision: 0, writer: { id: REOPENED, seq: 1 } });
+  assert.equal(other.statusCode, 409);
+  assert.equal(other.body.code, 'AI_RUN_ACTIVE');
+});
+
+test('/ai/agent (E1): a writer who left while the run was being set up is detached too (the response was already destroyed)', async () => {
+  const { num } = await makeDoc();
+  const { res, calls } = await runAgent(num, { body: { writerId: TAB_A }, events: [DIFF, DONE], leaveDuringSetup: true });
+  assert.equal(calls.startAgent, 1, 'the run still runs');
+  assert.equal(res.headersSent, false, 'nothing is written to a response that is gone');
+  assert.equal((await stored(num)).aiRun, undefined);
+  const save = await put(num, { title: 'orig', blocks: [{ id: 'b1', type: 'p', text: 'the AI draft' }], baseRevision: 0, writer: { id: REOPENED, seq: 1 } });
+  assert.equal(save.statusCode, 200, JSON.stringify(save.body));
+});
+
+// ── E1 review (lead): a detached review run keeps its credit hold ────────────
+// A slash command (review run) whose writer left mid-stream is held like an
+// attached one: the reopened editor's catch-up reports the outcome. The hold is
+// the credit reservation only; the document lock is gone at the run's end.
+
+const aiRunLedger = require('../src/services/aiRunLedger');
+const REVIEW_CMD = { goal: 'humanize it', mode: 'sequential', commandName: 'humanize', outcomeAck: true, writerId: TAB_A };
+const FULL = 25; // a full-document command's price
+const runIdOf = (res) => {
+  for (const c of res.chunks) {
+    const m = /"type":"session_init"[^\n]*"runId":"([^"]+)"/.exec(c);
+    if (m) return m[1];
+  }
+  return null;
+};
+
+/** /humanize, the writer leaves after the first edit; the run ends on its own. */
+async function detachedReviewRun() {
+  const { num, id } = await makeDoc();
+  const ledgerCredit = []; // what the hold later settles (outcome or timeout)
+  aiRunLedger._setCreditService({
+    settle: async (txId, actual) => { ledgerCredit.push({ op: 'settle', txId, actual }); return { refunded: 0 }; },
+    refund: async (txId) => { ledgerCredit.push({ op: 'refund', txId }); return { refunded: 0 }; },
+  });
+  const { res, settles } = await runAgent(num, { body: REVIEW_CMD, events: [DIFF, LEAVE, DONE], credits: FULL });
+  const runId = runIdOf(res);
+  assert.ok(runId, 'session_init carried the runId');
+  assert.deepEqual(settles, [], 'held: nothing settled at the stream end');
+  assert.equal((await stored(num)).aiRun, undefined, 'the lock is gone at the run end, hold or not');
+  return { num, id, runId, ledgerCredit };
+}
+const reopenedSave = (num) => put(num, { title: 'orig', blocks: [{ id: 'b1', type: 'p', text: 'the AI draft' }], baseRevision: 0, writer: { id: REOPENED, seq: 1 } });
+
+test('E1 review: a detached review run the reopened editor discards within the hold settles to the small fee', async () => {
+  try {
+    const r = await detachedReviewRun();
+    const out = await aiRunLedger.recordOutcome({ runId: r.runId, outcome: 'discarded', userId: String(USER), contentId: r.id });
+    assert.equal(out.full, FULL);
+    assert.ok(out.fee < FULL, `the small fee (${out.fee})`);
+    assert.equal(out.charged, out.fee);
+    assert.equal(out.reduced, true);
+    assert.deepEqual(r.ledgerCredit, [{ op: 'settle', txId: 'tx1', actual: out.fee }], 'settled once, at the fee');
+  } finally { aiRunLedger._setCreditService(null); }
+});
+
+test('E1 review: a detached review run the reopened editor applies keeps the full price (its save lands at once)', async () => {
+  try {
+    const r = await detachedReviewRun();
+    const save = await reopenedSave(r.num);
+    assert.equal(save.statusCode, 200, JSON.stringify(save.body));
+    const out = await aiRunLedger.recordOutcome({ runId: r.runId, outcome: 'applied', userId: String(USER), contentId: r.id });
+    assert.equal(out.charged, FULL);
+    assert.equal(out.reduced, false);
+    assert.deepEqual(r.ledgerCredit, [{ op: 'settle', txId: 'tx1', actual: FULL }]);
+  } finally { aiRunLedger._setCreditService(null); }
+});
+
+test('E1 review: a detached review run nobody reports on settles the full price when the hold times out', async () => {
+  try {
+    const r = await detachedReviewRun();
+    assert.deepEqual(await aiRunLedger.expireHold(r.runId), { settled: true, credits: FULL });
+    assert.deepEqual(r.ledgerCredit, [{ op: 'settle', txId: 'tx1', actual: FULL }]);
+    // The reopened editor can still save; the lock never waited for the hold.
+    assert.equal((await reopenedSave(r.num)).statusCode, 200);
+  } finally { aiRunLedger._setCreditService(null); }
 });

@@ -22,6 +22,7 @@ const { classifyAgentRun, isPlanArticleWrite, resolveAgentRun, commandDeliverabl
 const { computeSettlement } = require('../services/billing/computeSettlement');
 const aiRunLedger = require('../services/aiRunLedger');
 const aiRunLock = require('../services/aiRunLock');
+const { onClientGone } = require('../utils/clientGone');
 const { claimArticleSlot, checkPendingRoom } = require('../services/articleQuotaService');
 const { resolveOrgId } = require('../middleware/creditGate');
 const systemSettings = require('../services/systemSettingsService');
@@ -2032,6 +2033,19 @@ const chat = async (req, res) => {
       clientDisconnected = true;
       abortCtrl.abort();
     });
+    // QA R5 E1: the chat lock protects THIS tab's live edits while it streams.
+    // Once the tab is gone (an in-app exit, a reload, a closed tab) nobody is
+    // left to save them, so the lock goes at once and the reopened editor can
+    // save. The request listener above never fires (utils/clientGone), so its
+    // abort and refund have never run; turning them on is a billing decision
+    // (it would refund a turn that already wrote), so only the lock uses the
+    // real signal here. The response only (no request fallback): the request
+    // keeps its own listener above.
+    let chatClientGone = false;
+    onClientGone(null, res, () => {
+      chatClientGone = true;
+      if (aiHold) aiHold.release();
+    });
 
     // QA B86 (chat): a chat turn edits the document live, so it takes the same
     // document lock as /ai/agent (services/aiRunLock): other tabs and teammates
@@ -2042,6 +2056,7 @@ const chat = async (req, res) => {
       aiHold = await aiRunLock.holdForStream(Content, content._id, {
         runId, writerId: req.body?.writerId, userId: req.user?.userId,
       });
+      if (aiHold && chatClientGone) aiHold.release(); // left while it was being taken
     }
 
     // Start streaming request to the engine (Phase 4: tier preset → model set)
@@ -2621,16 +2636,20 @@ const agent = async (req, res) => {
     // the user catches up on reopen (run-status → engine-content reconcile).
     // An EXPLICIT Stop / Stop&Revert instead reaches the server out-of-band
     // (POST /ai/stop[-revert]) and calls the registry's abort() BEFORE the
-    // socket closes, so by the time req.on('close') fires the controller is
+    // socket closes, so by the time the close is seen the controller is
     // already aborted and this is a stop, not a detach.
+    // QA R5 E1: seen on the RESPONSE (utils/clientGone). This listened on
+    // req.on('close'), which never fires once the body is parsed, so no exit
+    // (an in-app exit, a reload, a closed tab) was ever a detach, and the end
+    // of the run kept the lock for the departed tab's writer id for its grace
+    // (the reopened editor's saves were refused 409 AI_RUN_ACTIVE meanwhile).
+    // Only a stop sets clientDisconnected: below it also means "the writer
+    // stopped it", and a detached run that finishes is delivered, not stopped.
     let clientDisconnected = false;
     let detached = false;
-    req.on('close', () => {
-      clientDisconnected = true;
-      // Already aborted ⇒ an explicit stop drove this close; leave detached
-      // false so the catch/settle path treats it as a stop. Otherwise the
-      // client simply vanished — detach and let the run finish.
-      if (!abortCtrl.signal.aborted) detached = true;
+    onClientGone(req, res, () => {
+      if (abortCtrl.signal.aborted) clientDisconnected = true;
+      else detached = true;
     });
 
     // W4-b/c: the in-flight run is already registered — the reservation above
@@ -2886,16 +2905,19 @@ const agent = async (req, res) => {
         }
       }
       if (reason !== 'reserved') console.log(`[credit] agent settled ${credits} (${reason}) class=${billingAction} run=${runId}`);
-      // QA B74: a review run that finished with the editor attached does not
-      // settle yet. The reservation stays pending until the editor says what
-      // happened to the edits (POST /ai/run-outcome): applied keeps this
-      // price, discarded / stopped / save_failed settles to the small fee, and
-      // silence settles this price when the hold times out. Any failure to
-      // record the hold falls back to settling now, as before.
+      // QA B74: a review run that finished does not settle yet. The
+      // reservation stays pending until the editor says what happened to the
+      // edits (POST /ai/run-outcome): applied keeps this price, discarded /
+      // stopped / save_failed settles to the small fee, and silence settles
+      // this price when the hold times out. Any failure to record the hold
+      // falls back to settling now, as before. A detached run is held too (the
+      // reopened editor's catch-up reports it, see isHoldable); the hold is
+      // the credit reservation only and never keeps the document lock, which
+      // a detached run releases at its end (below).
       let held = false;
       if (reason === 'reserved' && streamCompleted && ledgerOn && !discardFinal) {
         const fee = resolveCredits('inlineAction', { tier: req.creditContext?.tier });
-        if (aiRunLedger.isHoldable({ reviewRun, billingClass: billingAction, full: credits, fee, detached })) {
+        if (aiRunLedger.isHoldable({ reviewRun, billingClass: billingAction, full: credits, fee })) {
           held = await aiRunLedger.holdReservation(runId, { txId: creditTxId, full: credits, fee });
           if (!held) {
             // The hold was refused because an outcome is already recorded (it

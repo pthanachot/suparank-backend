@@ -484,12 +484,16 @@ test('image storage pre-flight: a text-only command never consults storage', asy
 
 // ─── End-to-end mock harness for agent() ────────────────────
 
-function makeSseBody(events, { abortAfterLast = false, onAbort = null, hold = null } = {}) {
+function makeSseBody(events, { abortAfterLast = false, onAbort = null, hold = null, dropAt = -1, onDrop = null } = {}) {
   const chunks = events.map((e) => Buffer.from(`data: ${JSON.stringify(e)}\n\n`));
   let i = 0;
   return {
     getReader: () => ({
       read: async () => {
+        // QA R5 E1: the writer leaves before event `dropAt` (an in-app exit, a
+        // reload, a closed tab). Only the client's socket goes: the engine
+        // keeps streaming to the detached run.
+        if (i === dropAt && onDrop) { dropAt = -1; onDrop(); }
         if (i < chunks.length) return { done: false, value: chunks[i++] };
         // `hold` keeps the run registered (the entry is freed only after the
         // stream ends), which is what an in-flight run looks like.
@@ -526,7 +530,7 @@ function makeRes() {
  * @param {Array}  opts.events      SSE events the fake engine emits
  * @param {object} opts.creditContext overrides (estimatedCredits, tier…)
  */
-async function runAgent({ content, quota, events, creditContext, body, abortAfterLast, disabledCommands, holdStream, userId, engineCaps, revertIntent, planDoc }) {
+async function runAgent({ content, quota, events, creditContext, body, abortAfterLast, disabledCommands, holdStream, userId, engineCaps, revertIntent, planDoc, dropAt }) {
   // Array, NOT a name-keyed map: mongoose models are all functions, so
   // constructor-name keys collide (UsageTracker/UserUsageTracker both
   // 'Function.getCount') and the first original would never be restored,
@@ -606,7 +610,13 @@ async function runAgent({ content, quota, events, creditContext, body, abortAfte
       assert.ok(entry, 'no in-flight registry entry to mark for revert');
       entry.revertIntent = true;
     }
-    return { body: makeSseBody(events, { abortAfterLast, onAbort: () => closeCb?.(), hold: holdStream }) };
+    // A Stop reaches the run as POST /ai/stop: it aborts the in-flight entry,
+    // THEN the socket closes. QA R5 E1: a close alone is a detach (the run
+    // keeps going), as the design always meant; this used to fire the close
+    // alone and only behaved like a stop because the controller's close
+    // listener (req.on('close')) never ran in production.
+    const stop = () => { aiController.activeAgentRuns.get(content._id.toString())?.abort(); closeCb?.(); };
+    return { body: makeSseBody(events, { abortAfterLast, onAbort: stop, hold: holdStream, dropAt: dropAt ?? -1, onDrop: () => closeCb?.() }) };
   });
 
   const req = {
@@ -1241,6 +1251,19 @@ test('draft run: a draft that wrote nothing charges 0 and uses no slot; Stop aft
     });
     assert.deepEqual(stopped.captured.settle, { txId: 'tx1', actual: 100 }, `${body.mode}: Stop after a write settles the article price (as at pre-qa-r4)`);
     assert.equal(stopped.captured.modeSet, null, `${body.mode}: a stopped draft stays in execute mode`);
+  }
+});
+
+test('QA R5 E1: a draft whose writer leaves mid-run (no Stop) is detached: it finishes, is charged as delivered and goes back to chat mode', async () => {
+  const paidQuota = { tier: 'professional', limit: 50, limitType: 'monthly', used: 10 };
+  for (const body of [NEW_SHAPE, OLD_SHAPE]) {
+    // Back to articles after the first section: the socket goes, the run does not.
+    const left = await draftRun(body, { contentOver: { articleQuotaState: 'counted' }, quota: paidQuota, events: cutShort('writing_complete'), dropAt: 1 });
+    assert.equal(left.captured.refunded, 0, `${body.mode}: the article was written, nothing refunded`);
+    assert.deepEqual(left.captured.settle, { txId: 'tx1', actual: 100 }, `${body.mode}: the article price`);
+    assert.equal(left.captured.stamped.articleGenIncomplete, false, `${body.mode}: a finished draft, not a stopped one`);
+    assert.equal(left.captured.modeSet?.mode, 'chat', `${body.mode}: the article goes back to chat mode for the reopened editor`);
+    assert.equal(left.res.chunks.some((c) => c.includes('"complete"')), false, `${body.mode}: nothing is sent after the writer left`);
   }
 });
 

@@ -217,10 +217,13 @@ function genKeywordSecondary({ content, params }) {
  */
 function competitorOutline(content, match) {
   const pages = Array.isArray(content.competitorPages) ? content.competitorPages : [];
-  const page = match.url ? pages.find((p) => p && p.url === match.url) : null;
-  if (!page) {
+  const found = match.url ? pages.find((p) => p && p.url === match.url) : null;
+  if (!found) {
     return '_This page was not crawled — no heading data. Use the competitors that were._';
   }
+  // QA R5 B128: no page chrome ("See also", "Most popular pages") in the
+  // outline the AI plans from, for analyses stored before the engine cleaned it.
+  const page = require('../termPhraseGate').cleanCompetitorPage(found);
   const lines = [];
   const add = (arr, prefix, cap) => {
     (Array.isArray(arr) ? arr : []).slice(0, cap).forEach((h) => {

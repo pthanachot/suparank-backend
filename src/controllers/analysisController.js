@@ -13,7 +13,7 @@ const {
   ANALYSIS_ERROR_CODES, classifyAnalysisFailure, failureFields, presentAnalysisError,
 } = require('../services/analysisErrors');
 const { claimArticleSlot } = require('../services/articleQuotaService');
-const { servedBenchmark, servedContentBrief, aiSearchStatus } = require('../services/termPhraseGate');
+const { servedBenchmark, servedContentBrief, servedCompetitorPages, aiSearchStatus } = require('../services/termPhraseGate');
 
 // Workspace resolved by permissions middleware (req.workspace).
 // This helper finds the content within that workspace.
@@ -1216,7 +1216,9 @@ const getBenchmark = async (req, res) => {
       peopleAlsoAsk: content.peopleAlsoAsk || [],
       keywordVolumes: content.keywordVolumes || [],
       aiFormatData: content.aiFormatData || null,
-      competitorPages: content.competitorPages || [],
+      // QA R5 B128: stored outlines are cleaned on read (chrome headings,
+      // site-name titles, thin pages), like the engine now does at crawl time.
+      competitorPages: servedCompetitorPages(content),
       recommendedOutline: content.recommendedOutline || null,
       aiConversations: content.aiConversations || [],
       aiAnswerAnalysis: content.aiAnswerAnalysis || null,

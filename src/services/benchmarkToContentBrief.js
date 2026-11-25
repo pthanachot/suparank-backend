@@ -8,16 +8,20 @@
  * @param {Object} content - MongoDB Content document (with benchmark, intent, etc.)
  * @returns {Object} ContentBrief for the Writing Engine
  */
-const { servedBenchmark } = require('./termPhraseGate');
+const { servedBenchmark, servedCompetitorPages } = require('./termPhraseGate');
 const { filterRelevantQuestions } = require('./paaRelevance');
 
 function benchmarkToContentBrief(content) {
   // QA B41/B77/B21: read through the shared accessor so the AI gets the same
   // repaired benchmark the editor is served (no fragment terms, a finite
   // ceiling for the topic phrase, heading targets the word count can hold).
+  // QA R5 B114: its keywords list the article's secondary keywords after the
+  // primary, so secondaryKeywords below is no longer always empty.
   const benchmark = servedBenchmark(content) || {};
   const intent = content.intent || {};
-  const competitorPages = content.competitorPages || [];
+  // QA R5 B128: competitorHeadings never carry page chrome ("See also",
+  // "GET STARTED WITH …") or a thin page's outline, stored analyses included.
+  const competitorPages = servedCompetitorPages(content);
   const peopleAlsoAsk = content.peopleAlsoAsk || [];
   const recommendedOutline = content.recommendedOutline || {};
   // An empty stored array must fall through to the article's own keywords.

@@ -104,32 +104,48 @@ const FEE_NOTE_NOTHING_NEW = 'It added nothing new';
 const FEE_NOTE_CHARGED = 'so you were charged a small edit fee of';
 
 /**
- * p9 follow-up (E2E E7): a typed (chat or Auto-write) run the writer stopped
- * keeps every edit that reached the editor and is settled like any run that
- * wrote. Its row said nothing (only the prompt row was stored when the model
- * had narrated nothing) and the live chat showed no line. Both now say what was
- * kept and what the run cost, from the run's own settlement. TWIN: the
- * frontend's stoppedRunLine (components/editor/runOutcome.ts); the parts are
- * compared by tests/refusalReasonsTwin.test.js. The live line may add how to
- * undo ("Revert this run"), an affordance a reload does not restore.
+ * p9 last round (Y1): a run that wrote can use one of the writer's articles
+ * (articleQuotaService.claimArticleSlot counts a never-counted draft on its
+ * first write; a regeneration counts another). On the Free plan the article
+ * costs 0 credits, so "you were not charged" was true in credits and wrong
+ * about the article. Such a line never claims "not charged" and says what the
+ * run used instead. Kinds: 'free' (the Free plan's lifetime articles) and
+ * 'monthly'. TWIN: the frontend's ARTICLE_USED_* (components/editor/
+ * runOutcome.ts), compared by tests/refusalReasonsTwin.test.js.
  */
-const STOPPED_KEPT_LINE = 'Stopped. The edits the AI made before you stopped it are kept.';
-const STOPPED_PLAN_LINE = 'Stopped. Your outline is saved.';
-const STOPPED_NOT_CHARGED = 'You were not charged for this run.';
-const STOPPED_CHARGED_LEAD = 'You were charged';
+const ARTICLE_USED_FREE = 'This draft used one of your free articles.';
+const ARTICLE_USED_MONTHLY = 'This draft used one of your monthly articles.';
 
-/** The stopped run's charge sentence: '' when the charge is not known. */
-function stoppedChargeSentence(charged) {
-  if (typeof charged !== 'number' || !Number.isFinite(charged) || charged < 0) return '';
-  if (charged === 0) return STOPPED_NOT_CHARGED;
-  return `${STOPPED_CHARGED_LEAD} ${charged} credit${charged === 1 ? '' : 's'} for this run.`;
+/** The sentence for an article the run used, or '' for none. */
+function articleUsedSentence(kind) {
+  if (kind === 'free') return ARTICLE_USED_FREE;
+  if (kind === 'monthly') return ARTICLE_USED_MONTHLY;
+  return '';
 }
 
-/** The line of a typed run the writer stopped (not reverted). */
-function stoppedRunLine({ kept, planning, charged } = {}) {
-  const lead = kept ? STOPPED_KEPT_LINE : planning ? STOPPED_PLAN_LINE : STOPPED_LINE;
-  const charge = stoppedChargeSentence(charged);
-  return charge ? `${lead} ${charge}` : lead;
+/** `line` with the article sentence after it, when the run used one. */
+function withArticleUsed(line, kind) {
+  const used = articleUsedSentence(kind);
+  return used ? `${line} ${used}` : line;
+}
+
+/**
+ * p9 follow-up (E2E E7) + last round (Y5): the row of a typed run the writer
+ * stopped (not reverted). Reported speech, like runSummaryLine: the row is the
+ * model's memory when typed runs replay the thread, so it carries no charge
+ * sentence in the assistant's voice. The writer's line ("Stopped. The edits
+ * the AI made before you stopped it are kept. …") is built by the editor from
+ * the row's meta (stopped, charged, articleUsed), live from the Stop answer and
+ * on a reload in the history (components/editor/runOutcome.ts stoppedRunLine).
+ */
+function stoppedRunSummary({ kept, planning, docWrites } = {}) {
+  if (kept) {
+    const n = Math.max(1, Math.floor(Number(docWrites) || 0));
+    return `(run summary: stopped by the writer; ${n} document edit${n === 1 ? ' was' : 's were'} kept)`;
+  }
+  return planning
+    ? '(run summary: stopped by the writer; the outline is saved)'
+    : '(run summary: stopped by the writer before any document change)';
 }
 
 /** The fee sentence for `settled` ({charged, full}, charged below full), or ''. */
@@ -485,6 +501,7 @@ const ENGINE_COMMAND_LINE_RE = /^(?:Rewrote \d+ of \d+ passages?\.|Nothing was c
  * @param {number|null} [run.settledCredits] what the run was settled at, when known
  * @param {{charged: number, full: number}|null} [run.settledFee] settled at the small edit fee (B81)
  * @param {string}  [run.commandName]      the command (the fee sentence names what it added)
+ * @param {'free'|'monthly'|null} [run.articleUsed] the run counted one of the writer's articles (Y1)
  * @param {string}  modelText              the model's text: kept only to explain a run that wrote nothing
  * @returns {string} never empty
  */
@@ -516,12 +533,14 @@ function commandRunLine(run, modelText) {
   }
   // Nothing written, or the edits cancelled out.
   if (r.interrupted) return `${RUN_ENDED_EARLY_LINE} ${NO_CHANGES_LINE}`;
-  const free = settlesFree(r);
+  // p9 last round (Y1): edits that cancelled out still count a never-counted
+  // draft (the slot rule reads the writes), so no "not charged" then.
+  const free = settlesFree(r) && !articleUsedSentence(r.articleUsed);
   // The unanswered question or plan ended the run, whatever was refused before it.
   const unanswered = unansweredLine(r.stopReason, false, free);
-  if (unanswered) return unanswered;
+  if (unanswered) return withArticleUsed(unanswered, r.articleUsed);
   if (r.documentChanged !== true && (r.stopReason === 'edits_refused' || (Number(r.refusedEdits) || 0) > 0)) {
-    return rulesRefusedLine(rule, free);
+    return withArticleUsed(rulesRefusedLine(rule, free), r.articleUsed);
   }
   if (summary) return summary;
   // Names in plain words first, then the claim rule: the live chat's twin
@@ -564,5 +583,5 @@ module.exports = {
   TRUNCATED_STOPS, QUESTION_TIMEOUT_STOP, QUESTION_TIMEOUT_KEPT_LINE, QUESTION_TIMEOUT_NOTHING_LINE,
   PLAN_TIMEOUT_STOP, PLAN_TIMEOUT_KEPT_LINE, PLAN_TIMEOUT_NOTHING_LINE, NOT_CHARGED_TAIL, NOTHING_CHANGED_TAIL,
   settledFeeNote, FEE_NOTE_NO_NEW_LINKS, FEE_NOTE_NOTHING_NEW, FEE_NOTE_CHARGED,
-  stoppedRunLine, STOPPED_KEPT_LINE, STOPPED_PLAN_LINE, STOPPED_NOT_CHARGED, STOPPED_CHARGED_LEAD,
+  stoppedRunSummary, articleUsedSentence, ARTICLE_USED_FREE, ARTICLE_USED_MONTHLY,
 };

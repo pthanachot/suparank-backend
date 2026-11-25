@@ -210,10 +210,10 @@ async function markSteersApplied(threadId, sinceMs) {
  *                   divider)
  *   meta            allowlist only: channel, docWrites, stopReason, turns,
  *                   runId, sessionId, applied, commandName, refusalRule,
- *                   reverted, documentChanged, charged
+ *                   reverted, documentChanged, charged, articleUsed, stopped
  *   mine            true when the viewer authored the row (no userId leaves)
  */
-const CLIENT_META_KEYS = ['channel', 'docWrites', 'stopReason', 'turns', 'runId', 'sessionId', 'applied', 'commandName', 'refusalRule', 'reverted', 'documentChanged', 'charged'];
+const CLIENT_META_KEYS = ['channel', 'docWrites', 'stopReason', 'turns', 'runId', 'sessionId', 'applied', 'commandName', 'refusalRule', 'reverted', 'documentChanged', 'charged', 'articleUsed', 'stopped'];
 
 /**
  * QA B43 residue: where a USER row came from, stored on the row at append

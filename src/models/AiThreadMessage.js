@@ -74,6 +74,14 @@ const aiThreadMessageSchema = new mongoose.Schema(
       // a held run waits for its outcome, and on older rows: the history then
       // never says "you were not charged".
       charged: { type: Number, default: undefined },
+      // Agent and chat assistant rows (p9 last round, Y1): the run counted one
+      // of the writer's articles ('free' = the Free plan's lifetime articles,
+      // 'monthly'). The history then never says "not charged" alone.
+      articleUsed: { type: String, enum: ['free', 'monthly'], default: undefined },
+      // Agent assistant rows (p9 last round, Y5): the writer stopped this typed
+      // run. Its text is reported speech for the model; the history builds the
+      // writer's line from this ('kept' | 'plan' | 'nothing') and the keys above.
+      stopped: { type: String, enum: ['kept', 'plan', 'nothing'], default: undefined },
       // User rows (QA B43): where the row came from (threadService
       // USER_ORIGINS). Written since B43 but dropped by this strict schema
       // until it was declared, so stored rows always took the legacy rule.

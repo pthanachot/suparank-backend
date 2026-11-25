@@ -446,12 +446,14 @@ test('phase p4 plan_timeout is handled like clarify_timeout', () => {
 });
 
 test('p9 follow-up (E2E E2): the run summary the model reads is grammatical; the editor never shows it', () => {
-  const { runSummaryLine: summary, stoppedRunLine } = require('../src/services/commandRunReply');
+  const { runSummaryLine: summary, stoppedRunSummary } = require('../src/services/commandRunReply');
   assert.strictEqual(summary(1), '(run summary: 1 document edit was applied)');
   assert.strictEqual(summary(3), '(run summary: 3 document edits were applied)');
   assert.strictEqual(summary(0), '(run summary: the run completed with no document changes)');
-  // E7: the stopped run's line, built from the settlement.
-  assert.strictEqual(stoppedRunLine({ kept: true, charged: 1 }), 'Stopped. The edits the AI made before you stopped it are kept. You were charged 1 credit for this run.');
-  assert.strictEqual(stoppedRunLine({ kept: false, planning: true, charged: 0 }), 'Stopped. Your outline is saved. You were not charged for this run.');
-  assert.strictEqual(stoppedRunLine({ kept: true, charged: null }), 'Stopped. The edits the AI made before you stopped it are kept.');
+  // E7 + p9 last round (Y5): the stopped run's row is reported speech for the
+  // model, with no charge sentence; the editor words the writer's line.
+  assert.strictEqual(stoppedRunSummary({ kept: true, docWrites: 1 }), '(run summary: stopped by the writer; 1 document edit was kept)');
+  assert.strictEqual(stoppedRunSummary({ kept: true, docWrites: 3 }), '(run summary: stopped by the writer; 3 document edits were kept)');
+  assert.strictEqual(stoppedRunSummary({ kept: false, planning: true }), '(run summary: stopped by the writer; the outline is saved)');
+  assert.strictEqual(stoppedRunSummary({ kept: false }), '(run summary: stopped by the writer before any document change)');
 });

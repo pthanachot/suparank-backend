@@ -31,7 +31,7 @@ const UserUsageTracker = require('../models/UserUsageTracker');
 const costLedger = require('../services/costLedgerService');
 const tierService = require('../services/tierService');
 const threadService = require('../services/threadService');
-const { storedCommandReply, withoutEngineVocabulary, runSummaryLine, stoppedRunLine, TRUNCATED_STOPS } = require('../services/commandRunReply');
+const { storedCommandReply, withoutEngineVocabulary, runSummaryLine, stoppedRunSummary, TRUNCATED_STOPS } = require('../services/commandRunReply');
 const clientPresenter = require('../services/clientPresenter');
 const { sanitizeReviewList, storedReviewList, carryReviewChecks, reviewListStoreUpdate } = require('../services/reviewList');
 const { tierToPreset } = require('../config/modelPreset');
@@ -959,12 +959,27 @@ async function checkArticleAllowance(req, content) {
 }
 
 /**
+ * p9 last round (Y1): the kind of article a count used, for the run's line:
+ * 'free' for the Free plan's lifetime articles, else 'monthly'. `ctx` is a
+ * draft's stored articleQuotaCtx (`lifetime`) or a gate's quotaCtx (`period`).
+ * null when the claim counted against no plan allowance: no stored context
+ * (claimArticleSlot then increments nothing), or a draft created under an
+ * unlimited org quota (orgCounted false). The line then claims nothing.
+ */
+function articleKindOf(ctx) {
+  if (!ctx || ctx.orgCounted === false) return null;
+  return ctx.lifetime || ctx.quotaSource === 'free' || ctx.period === 'lifetime' ? 'free' : 'monthly';
+}
+
+/**
  * On successful completion of a run that ACTUALLY wrote the document: stamp
  * the generation (articleGeneratedAt + which plan produced it — each approved
  * plan buys exactly one generation), and count the re-generation against the
  * article allowance. First-gen stamps without counting (creation counted it).
+ * Returns the kind of article this counted ('free' | 'monthly'), or null.
  */
 async function commitArticleGeneration(content, gate, outcome = {}) {
+  let used = null;
   try {
     // QA B39: a covered retry uses up one of the article's covered
     // generations; a run a system limit cut short leaves the next one covered
@@ -992,12 +1007,15 @@ async function commitArticleGeneration(content, gate, outcome = {}) {
     // a no-op if its analysis already counted it, and for pre-change docs).
     // The limit was checked before the run, so no re-check.
     const slot = await claimArticleSlot(content, { enforce: false });
+    if (slot.counted) used = articleKindOf(content.articleQuotaCtx);
     if (!slot.counted && !gate.isFirstGen && !gate.coveredRetry && gate.quotaCtx) {
       await tierService.incrementQuota(gate.quotaCtx);
+      used = articleKindOf(gate.quotaCtx);
     }
   } catch (e) {
     console.error('[article-gate] commit failed (non-fatal):', e.message);
   }
+  return used;
 }
 
 // Per-mode default tool allowlist for setupSession's pushMode call. Go's
@@ -2168,10 +2186,21 @@ const chat = async (req, res) => {
     // QA B24 follow-up: the first chat turn that writes an uncounted draft
     // counts its article slot (atomic, once; a no-op for counted docs). A
     // disconnected turn was refunded above and is not counted either.
+    // p9 last round (Y1): awaited (once per draft) so the turn knows it used an
+    // article; its lines then never say "not charged" alone.
+    let chatArticleUsed = null;
     if (!replyOnly && !clientDisconnected && usageTap.snapshot().docWrites > 0
         && content.articleQuotaState === 'pending') {
-      claimArticleSlot(content, { enforce: false }).catch((e) =>
-        console.error('[article-quota] chat claim failed (non-fatal):', e.message));
+      const slot = await claimArticleSlot(content, { enforce: false }).catch((e) => {
+        console.error('[article-quota] chat claim failed (non-fatal):', e.message);
+        return null;
+      });
+      if (slot && slot.counted) chatArticleUsed = articleKindOf(content.articleQuotaCtx);
+      if (chatArticleUsed && !chatClientGone && !res.writableEnded) {
+        try {
+          res.write(`data: ${JSON.stringify({ type: 'article_used', kind: chatArticleUsed })}\n\n`);
+        } catch { /* client gone */ }
+      }
     }
 
     console.log(`[timing] ai.chat stream-total=${Date.now() - tReq}ms`);
@@ -2208,6 +2237,7 @@ const chat = async (req, res) => {
             model: t.model, tokensIn: t.inputTokens, tokensOut: t.outputTokens,
             docWrites: appliedWrites, stopReason: t.stopReason, turns: usageTap.turnCount(),
             charged: chatCharge,
+            ...(chatArticleUsed ? { articleUsed: chatArticleUsed } : {}),
           },
         }, content); // re-resolve target if the thread was archived mid-run
       } else {
@@ -2656,9 +2686,19 @@ const agent = async (req, res) => {
     // away) no longer aborts the engine — the run keeps going server-side and
     // the user catches up on reopen (run-status → engine-content reconcile).
     // An EXPLICIT Stop / Stop&Revert instead reaches the server out-of-band
-    // (POST /ai/stop[-revert]) and calls the registry's abort() BEFORE the
-    // socket closes, so by the time the close is seen the controller is
-    // already aborted and this is a stop, not a detach.
+    // (POST /ai/stop[-revert]), which calls the registry's abort().
+    // p9 last round (Y6): the editor sends that request and closes this stream
+    // in the same tick, and the close needs no auth, so the close is USUALLY
+    // seen first: the run is marked detached, then the stop aborts it. The
+    // stop still decides how the run ends (myRunEntry.userStopped,
+    // revertIntent, discardIntent), so either order gives the same Stop
+    // answer, charge and stored row; the one difference is that a detached
+    // run releases the lock at its end instead of keeping the grace
+    // (markEnded), and the "stopped" outcome the editor posts releases it
+    // anyway (a probe of both orders: Y-REVIEW Y6). clientDisconnected then
+    // stays false: every check below that reads it also reads
+    // abortCtrl.signal.aborted, and the final res.end() is a no-op on the
+    // closed response.
     // QA R5 E1: seen on the RESPONSE (utils/clientGone). This listened on
     // req.on('close'), which never fires once the body is parsed, so no exit
     // (an in-app exit, a reload, a closed tab) was ever a detach, and the end
@@ -3010,15 +3050,29 @@ const agent = async (req, res) => {
       }
       if (draftComplete && !GENERATION_COMPLETE_STOPS.has(stop)) genOutcome.stopReason = 'writing_complete';
     }
+    // p9 last round (Y1): which article this run used, if it counted one. Its
+    // lines never say "not charged" alone then (a Free draft costs 0 credits
+    // and one of the writer's three articles).
+    let articleUsed = null;
     if (articleGate && wroteDocument && !revertFinal) {
-      await commitArticleGeneration(content, articleGate, genOutcome);
+      articleUsed = await commitArticleGeneration(content, articleGate, genOutcome);
     } else if (!articleGate && wroteDocument && !revertFinal && content.articleQuotaState !== 'pending') {
       // A run that is not slot-gated (Continue) and finishes the draft.
       await clearIncompleteGeneration(content, genOutcome);
     } else if (!articleGate && wroteDocument && !revertFinal && content.articleQuotaState === 'pending') {
       // QA B24 follow-up: see the pre-run checkPendingRoom above.
-      await claimArticleSlot(content, { enforce: false }).catch((e) =>
-        console.error('[article-quota] agent claim failed (non-fatal):', e.message));
+      const slot = await claimArticleSlot(content, { enforce: false }).catch((e) => {
+        console.error('[article-quota] agent claim failed (non-fatal):', e.message);
+        return null;
+      });
+      if (slot && slot.counted) articleUsed = articleKindOf(content.articleQuotaCtx);
+    }
+    // The live chat words the run's end after the stream: tell it, like
+    // run_settled. An older editor ignores the event.
+    if (articleUsed && !detached && !res.writableEnded) {
+      try {
+        res.write(`data: ${JSON.stringify({ type: 'article_used', kind: articleUsed })}\n\n`);
+      } catch { /* client gone */ }
     }
     // The draft is written: the article goes back to chat mode, with the plan
     // still approved and still the active plan. AFTER the commit above (it
@@ -3110,7 +3164,7 @@ const agent = async (req, res) => {
     // decided now. A reservation refunded above (nothing written, or a stop
     // and revert) or never taken costs 0; a held one is decided later (null).
     const runCharge = heldAtStreamEnd ? null : (settledAtStreamEnd ?? 0);
-    resolveRunSettled({ charged: runCharge, kept: wroteDocument && !revertFinal });
+    resolveRunSettled({ charged: runCharge, kept: wroteDocument && !revertFinal, articleUsed });
     if (aiLock) {
       // QA B86: the owning tab applies and saves AFTER the stream ends, so the
       // lock is kept for a grace period (its save, the outcome, or expiry
@@ -3147,11 +3201,15 @@ const agent = async (req, res) => {
       // keeps its own markers below.
       // p9 follow-up (E2E E7): a typed run the writer stopped (Stop, not Stop
       // and revert) keeps what reached the editor and is settled like any run
-      // that wrote. Its row is the factual line the live chat shows, from the
-      // settlement above, never partial narration and never missing.
+      // that wrote. Its row is never partial narration and never missing.
+      // p9 last round (Y5): typed runs replay this row as the model's own
+      // words, so it is reported speech with no charge sentence; meta.stopped
+      // (+ charged, articleUsed) lets the history build the line the live chat
+      // showed (the editor's stoppedRunLine).
       const stoppedTyped = !commandRun && !revertFinal && runAborted && !!myRunEntry.userStopped;
+      const stoppedAs = !stoppedTyped ? null : wroteDocument ? 'kept' : content.mode === 'plan' ? 'plan' : 'nothing';
       if (stoppedTyped) {
-        finalText = stoppedRunLine({ kept: wroteDocument, planning: content.mode === 'plan', charged: runCharge });
+        finalText = stoppedRunSummary({ kept: wroteDocument, planning: content.mode === 'plan', docWrites: t.docWrites });
       } else if (streamCompleted || commandRun) {
         finalText = storedCommandReply({
           commandRun,
@@ -3174,6 +3232,9 @@ const agent = async (req, res) => {
           // F9: the B81 fee sentence, kept for a reload.
           settledFee,
           commandName,
+          // Y1: a line about a run that counted an article never says "not
+          // charged" alone.
+          articleUsed,
         }, finalText);
       }
       // Review BUG-2: a SUCCESSFUL run whose model narrated nothing (tools
@@ -3211,6 +3272,10 @@ const agent = async (req, res) => {
             // the history says "not charged" only when it was 0 (a run that
             // bought images is charged even when its edits cancel out).
             ...(runCharge !== null ? { charged: runCharge } : {}),
+            // p9 last round (Y1, Y5): the article this run used, and how a
+            // stopped typed run ended (the history words both).
+            ...(articleUsed ? { articleUsed } : {}),
+            ...(stoppedAs ? { stopped: stoppedAs } : {}),
             // B108/B58: the command on the reply row itself, so the history
             // knows this row is a command's factual line (and which command)
             // without joining it to its prompt row. B125: the refusing rule.
@@ -4113,13 +4178,19 @@ const stopRun = async (req, res) => {
     // p9 follow-up (E2E E7): answer with what the stopped run kept and cost,
     // once the handler has settled it, so the editor's line names the real
     // charge. Bounded: a run that does not settle in time is answered without.
+    // p9 last round (Y1): and the article it used, if it counted one (a Free
+    // draft costs 0 credits and one of the writer's free articles).
     const settled = entry.settled
       ? await Promise.race([entry.settled, new Promise((resolve) => {
         const t = setTimeout(() => resolve(null), STOP_SETTLE_WAIT_MS);
         if (typeof t.unref === 'function') t.unref();
       })])
       : null;
-    return res.json({ status: 'ok', ...(settled ? { charged: settled.charged, kept: settled.kept } : {}) });
+    return res.json({
+      status: 'ok',
+      ...(settled ? { charged: settled.charged, kept: settled.kept } : {}),
+      ...(settled && settled.articleUsed ? { articleUsed: settled.articleUsed } : {}),
+    });
   } catch (err) {
     console.error('Stop-run error:', err);
     return clientPresenter.sendError(res, err, { scope: 'ai.stop' });

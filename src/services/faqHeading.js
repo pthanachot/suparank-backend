@@ -8,20 +8,28 @@
  * frontend are checked out beside the backend.
  */
 
-// The words that make a heading an FAQ heading wherever they appear in it:
-// English plus the Thai and Korean FAQ titles.
-const FAQ_HEADING_WORDS = ['faq', 'f.a.q', 'frequently asked', 'frequently-asked', 'คำถามที่พบบ่อย', 'คำถามพบบ่อย', '자주 묻는 질문', '자주묻는질문', '자주 하는 질문'];
+// Latin-script FAQ names, matched as words: "FAQ", "FAQs", "F.A.Q.",
+// "Frequently asked" / "Frequently-asked" ("FAQPage" is not one: QA R5
+// follow-up N3). \b is ASCII here and in the engine's RE2 alike.
+const FAQ_HEADING_WORD_RE = /\b(faqs?|f\.a\.q|frequently[ -]asked)\b/;
+
+// The Thai and Korean FAQ titles, matched wherever they appear (Thai writes
+// no spaces between words).
+const FAQ_HEADING_WORDS = ['คำถามที่พบบ่อย', 'คำถามพบบ่อย', '자주 묻는 질문', '자주묻는질문', '자주 하는 질문'];
 
 // Headings that name an FAQ only at their start ("Common questions",
 // "Questions and answers").
 const FAQ_HEADING_OPENER = /^(common questions\b|questions? (and|&) answers?\b)/;
 
 /** Whether a heading's text names an FAQ. Any case; heading marks and the
- *  emphasis around the text ("## **Common questions**:") are ignored. */
+ *  emphasis around the text ("## **Common questions**:") are ignored. Text
+ *  only: the title (H1) is never the FAQ section (QA R5 E4); the plan
+ *  fitter never sees it, because a planned section named like the title is
+ *  dropped before the FAQ is looked for. */
 function isFaqHeadingText(heading) {
   const text = String(heading || '').toLowerCase()
     .replace(/^[#\s]+/, '').replace(/[#\s]+$/, '').replace(/^[*_:]+|[*_:]+$/g, '').trim();
-  return FAQ_HEADING_WORDS.some((w) => text.includes(w)) || FAQ_HEADING_OPENER.test(text);
+  return FAQ_HEADING_WORD_RE.test(text) || FAQ_HEADING_OPENER.test(text) || FAQ_HEADING_WORDS.some((w) => text.includes(w));
 }
 
-module.exports = { FAQ_HEADING_WORDS, FAQ_HEADING_OPENER, isFaqHeadingText };
+module.exports = { FAQ_HEADING_WORD_RE, FAQ_HEADING_WORDS, FAQ_HEADING_OPENER, isFaqHeadingText };

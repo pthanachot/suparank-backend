@@ -166,8 +166,13 @@ function fitSectionsToConstraints(sections, constraints, title) {
   const titleKey = title ? headingKey(title) : '';
   const seen = new Set();
   let out = [];
+  // The article's length as the generator split it over its sections.
+  let planned = 0;
+  let generated = 0;
   for (const sec of Array.isArray(sections) ? sections : []) {
     if (!sec || !sec.heading) continue;
+    planned += Number(sec.wordTarget) || 0;
+    generated++;
     const k = headingKey(sec.heading);
     if (seen.has(k) || (titleKey && k === titleKey)) continue;
     seen.add(k);
@@ -190,16 +195,15 @@ function fitSectionsToConstraints(sections, constraints, title) {
       out = out.filter((_, i) => keep.has(i));
     }
   }
+  // The article's words go to the sections that are kept: the writer's
+  // stated total, else (when a section was cut, or dropped as a repeat or as
+  // the title) the length the generator split over all of them. QA R5
+  // follow-up (B66, stage 2 test): a cut to 4 of 6 sections kept each
+  // section's 158-word share, so the outline came to 634 of 950 words and
+  // failed its own word budget check.
   const words = Number(constraints && constraints.targetWords) || 0;
-  if (words > 0 && out.length > 0) {
-    const total = out.reduce((n, sec) => n + (Number(sec.wordTarget) || 0), 0);
-    out = out.map((sec) => ({
-      ...sec,
-      wordTarget: total > 0
-        ? Math.max(40, Math.round(((Number(sec.wordTarget) || 0) / total) * words / 10) * 10)
-        : Math.max(40, Math.round(words / out.length / 10) * 10),
-    }));
-  }
+  const target = words > 0 ? words : (out.length < generated ? planned : 0);
+  if (target > 0 && out.length > 0) out = shareWords(out, target, planned);
   return out;
 }
 
@@ -208,6 +212,29 @@ function fitSectionsToConstraints(sections, constraints, title) {
 // Only chat and execute are modes to go back to.
 function enteredFrom(mode) {
   return mode === 'chat' || mode === 'execute' ? { enteredFromMode: mode } : {};
+}
+
+/**
+ * Split target words over the fitted sections. The FAQ keeps its share of the
+ * article as the outline gave it (planned is the outline's total), so a cut
+ * does not inflate it; the other sections share the rest in proportion to
+ * their own targets. Without any targets, an even split. Each section gets at
+ * least 40 words, rounded to 10.
+ */
+function shareWords(sections, target, planned) {
+  const wt = (sec) => Number(sec.wordTarget) || 0;
+  const round10 = (n) => Math.max(40, Math.round(n / 10) * 10);
+  const kept = sections.reduce((n, sec) => n + wt(sec), 0);
+  if (kept <= 0) return sections.map((sec) => ({ ...sec, wordTarget: round10(target / sections.length) }));
+  const faq = sections.length > 1 ? sections.findIndex((sec) => isFaqHeadingText(sec.heading) && wt(sec) > 0) : -1;
+  const faqWords = faq === -1 ? 0 : round10((wt(sections[faq]) * target) / (planned > 0 ? planned : kept));
+  const others = kept - (faq === -1 ? 0 : wt(sections[faq]));
+  const rest = target - faqWords;
+  return sections.map((sec, i) => ({
+    ...sec,
+    wordTarget: i === faq ? faqWords
+      : round10(others > 0 ? (wt(sec) / others) * rest : rest / (sections.length - 1)),
+  }));
 }
 
 // ─── POST /plan/enter ─────────────────────────────────────────────────

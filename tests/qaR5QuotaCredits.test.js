@@ -277,6 +277,28 @@ test('B91: a never-analysed draft at the limit is refused without the way out (i
   assert.doesNotMatch(res.jsonBody.error, /Regenerating/);
 });
 
+// QA R5 follow-up (E5): it never used an article, so it is not told it would
+// use "another one" (the end-to-end run, 53200005, Free 3 of 3).
+test('B91 follow-up E5: a never-analysed draft on an approved outline is not told it would use another article', async () => {
+  for (const body of [
+    { goal: 'Write the full draft from the approved plan.', mode: 'execute' },
+    { goal: 'What is this article about?', mode: 'freeform' },
+  ]) {
+    const { res } = await runAgent({
+      content: article1({ mode: 'execute', activePlanId: V2, articleGeneratedAt: null, articleGeneratedPlanId: null, articleQuotaState: 'pending', articleQuotaCtx: FREE_CTX }),
+      quota: FREE_FULL, body,
+    });
+    assert.equal(res.statusCode, 429);
+    assert.equal(res.jsonBody.error, "You've used all 3 articles included in the free plan. Upgrade to keep writing. Paid plans start at 20 articles per month.");
+  }
+  // The two "another one" sentences stay where an article was already used.
+  const onNewOutline = await runAgent({ content: article1({ mode: 'execute', activePlanId: V2 }), quota: FREE_FULL, body: { goal: 'Fix grammar', mode: 'sequential', commandName: 'grammar' } });
+  assert.match(onNewOutline.res.jsonBody.error, / Writing the article from its new outline would use another one\. /);
+  const regen = await runAgent({ content: article1({ mode: 'chat', activePlanId: null }), quota: FREE_FULL, body: { goal: 'Write it again', mode: 'freeform', intent: 'auto-write' } });
+  assert.equal(regen.res.statusCode, 429);
+  assert.match(regen.res.jsonBody.error, / Regenerating an article uses another one\. /);
+});
+
 // Review round 1 (N1): a plan row whose save() fails full validation, like a
 // legacy plan that no longer validates. The status flips must not use it.
 function planRow(over) {
@@ -384,6 +406,187 @@ test('B91 integration F3: a draft a system limit cut short stays on the draft pa
   const v1 = planRow({ _id: V1, version: 1, status: 'superseded', sections: V1_SECTIONS });
   const { res } = await runWithdraw(stub, { content, plans: [v1, planRow({ _id: V2, version: 2, status: 'approved' })] });
   assert.equal(res.body.mode, 'execute');
+}));
+
+// ─── QA R5 follow-up (N1): the mode the article left for plan mode ─────────
+// F3 judged "finished" by matching the draft's headings against the old
+// outline, so a finished draft polished by /super-headings, an allowed
+// "FAQs" -> "Common Questions" rename (B105), or an FAQ held in an editor FAQ
+// block read as unfinished and was withdrawn into execute mode. The mode the
+// article was in when it entered plan mode is now kept on the plan.
+const renamedDraft = () => draftOf(['Grind size, explained', 'Dial it in like a barista']);
+
+test('B91 follow-up N1: a finished draft whose headings were renamed since goes back to chat mode (the recorded mode)', () => withStubs(async (stub) => {
+  const content = article1({ _id: 'c1', mode: 'execute', activePlanId: V2, blocks: renamedDraft() });
+  const { isDraftComplete } = require('../src/services/conformance');
+  const { blocksToMarkdown } = require('../src/services/blocksToMarkdown');
+  assert.equal(isDraftComplete(blocksToMarkdown(content.blocks), { sections: V1_SECTIONS }), false, 'the heading match alone reads it as unfinished');
+  const v1 = planRow({ _id: V1, version: 1, status: 'superseded', sections: V1_SECTIONS });
+  const v2 = planRow({ _id: V2, version: 2, status: 'approved', enteredFromMode: 'chat' });
+  const { res, writes } = await runWithdraw(stub, { content, plans: [v1, v2] });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(res.body.mode, 'chat');
+  assert.equal(String(res.body.currentPlan._id), V1);
+  assert.deepEqual(writes[0].update, { $set: { mode: 'chat', activePlanId: V1 } });
+  assert.equal(isPlanArticleWrite({ ...content, mode: 'chat', activePlanId: V1 }), false, 'B91: not the outline\'s article write');
+}));
+
+test('B91 follow-up N1: an article planned from execute mode goes back to execute mode, whatever the heading match says', () => withStubs(async (stub) => {
+  const content = article1({ _id: 'c1', mode: 'execute', activePlanId: V2, blocks: draftOf(V1_SECTIONS.map((s) => s.heading)) });
+  const v1 = planRow({ _id: V1, version: 1, status: 'superseded', sections: V1_SECTIONS });
+  const v2 = planRow({ _id: V2, version: 2, status: 'approved', enteredFromMode: 'execute' });
+  const { res } = await runWithdraw(stub, { content, plans: [v1, v2] });
+  assert.equal(res.body.mode, 'execute', 'it sat on the draft path before it was planned again');
+}));
+
+test('B91 follow-up N1: with nothing to revive the article goes to chat mode whatever was recorded', () => withStubs(async (stub) => {
+  const content = article1({ _id: 'c1', mode: 'execute', activePlanId: V2, articleGeneratedPlanId: null });
+  const { res, writes } = await runWithdraw(stub, { content, plans: [planRow({ _id: V2, version: 2, status: 'approved', enteredFromMode: 'execute' })] });
+  assert.equal(res.body.mode, 'chat');
+  assert.deepEqual(writes[0].update, { $set: { mode: 'chat', activePlanId: null } });
+}));
+
+const thenable = (value) => {
+  const q = { select: () => q, sort: () => q, lean: () => q, then: (ok, err) => Promise.resolve(value).then(ok, err) };
+  return q;
+};
+const planReq = (extra = {}) => ({ params: { contentNumber: 1 }, workspace: { _id: 'w1' }, user: { userId: 'u1' }, query: {}, body: {}, ...extra });
+
+test('B91 follow-up N1: /plan/enter records the mode the article left on the new plan', () => withStubs(async (stub) => {
+  for (const [mode, query] of [['chat', {}], ['execute', { force: 'true' }]]) {
+    const content = { _id: 'c1', workspaceId: 'w1', contentNumber: 1, mode, activePlanId: V1, locked: false, async save() { return this; } };
+    let created = null;
+    stub(Content, 'findByNumber', async () => content);
+    stub(Plan, 'findProposed', () => thenable(null));
+    stub(Plan, 'findDraft', () => thenable(null));
+    stub(Plan, 'findById', () => thenable({ _id: V1, version: 1, status: 'approved', sections: [] }));
+    stub(Plan, 'updateOne', async () => ({}));
+    stub(Plan, 'findLatestVersion', async () => 1);
+    stub(Plan, 'create', async (data) => { created = { ...data, _id: V2 }; return created; });
+    const res = makeRes();
+    await planController.enter(planReq({ query }), res);
+    assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+    assert.equal(created.enteredFromMode, mode, `entered from ${mode}`);
+  }
+}));
+
+test('B91 follow-up N1: /plan/reopen records it, and from plan mode keeps the mode planning began from', () => withStubs(async (stub) => {
+  const run = async (content, prior, draft = null) => {
+    let created = null;
+    stub(Content, 'findByNumber', async () => content);
+    stub(Content, 'updateOne', async () => ({}));
+    stub(Plan, 'findProposed', () => thenable(prior.status === 'proposed' ? prior : null));
+    stub(Plan, 'findOne', (filter) => thenable(filter.status === 'approved' && prior.status === 'approved' ? prior : null));
+    stub(Plan, 'findDraft', () => thenable(draft));
+    stub(Plan, 'findLatestVersion', async () => 2);
+    stub(Plan, 'create', async (data) => { created = { ...data, _id: 'plan-v3' }; return created; });
+    const res = makeRes();
+    await planController.reopen(planReq({ body: { strategy: 'carry-forward' } }), res);
+    assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+    return created;
+  };
+  const approvedV1 = { _id: V1, contentId: 'c1', version: 1, status: 'approved', sections: [], async save() { return this; } };
+  let created = await run({ _id: 'c1', workspaceId: 'w1', contentNumber: 1, mode: 'execute', activePlanId: V1, locked: false }, approvedV1);
+  assert.equal(created.enteredFromMode, 'execute');
+  const proposedV2 = { _id: V2, contentId: 'c1', version: 2, parentVersion: 1, status: 'proposed', enteredFromMode: 'chat', sections: [], async save() { return this; } };
+  created = await run({ _id: 'c1', workspaceId: 'w1', contentNumber: 1, mode: 'plan', activePlanId: null, locked: false }, proposedV2);
+  assert.equal(created.enteredFromMode, 'chat', 'reopened in plan mode: still the mode planning began from');
+  // A B99 session: in plan mode the approved outline is still active and
+  // `prior`; the mode comes from the draft being planned, not from V1's own
+  // (older) planning.
+  const approvedOld = { _id: V1, contentId: 'c1', version: 1, status: 'approved', enteredFromMode: 'execute', sections: [], async save() { return this; } };
+  const draftV2 = { _id: V2, contentId: 'c1', version: 2, parentVersion: 1, status: 'draft', enteredFromMode: 'chat', sections: [] };
+  created = await run({ _id: 'c1', workspaceId: 'w1', contentNumber: 1, mode: 'plan', activePlanId: V1, locked: false }, approvedOld, draftV2);
+  assert.equal(created.enteredFromMode, 'chat');
+}));
+
+test('B91 follow-up N1: /plan/fast records it too', () => withStubs(async (stub) => {
+  const content = { _id: 'c1', workspaceId: 'w1', contentNumber: 1, mode: 'chat', activePlanId: null, locked: false, targetKeywords: [], async save() { return this; } };
+  let created = null;
+  stub(Content, 'findByNumber', async () => content);
+  stub(Plan, 'findProposed', () => thenable(null));
+  stub(Plan, 'findDraft', () => thenable(null));
+  stub(Plan, 'findLatestVersion', async () => 0);
+  stub(Plan, 'create', async (data) => { created = { ...data, _id: V1 }; return created; });
+  stub(writingEngine, 'createSession', async () => { throw new Error('no engine in this test'); });
+  const res = makeRes();
+  await planController.fast(planReq(), res);
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(created.enteredFromMode, 'chat');
+}));
+
+// ─── QA R5 follow-up (lead): discarding a revision restores the mode too ───
+// Plan.rejectAndReconcile revived a superseded parent in execute mode. A
+// finished draft reopened with /plan/reopen (chat mode) and then discarded
+// landed on the draft path: "Writing your draft." for typed edits, a repeat
+// "Your draft is ready", and /plan answering 409. Real controller and static,
+// stubbed models.
+async function runDiscard(stub, { content, revision, parent }) {
+  const writes = [];
+  const row = (fields) => ({ contentId: 'c1', ...fields, async save() { return this; } });
+  const rev = row(revision);
+  const par = parent ? row(parent) : null;
+  stub(Content, 'findByNumber', async () => content);
+  stub(Plan, 'findProposed', async () => null);
+  stub(Plan, 'findDraft', async () => rev);
+  stub(Plan, 'findById', async () => rev);
+  stub(Plan, 'findOne', async (q) => (par && q.status === par.status && q.version === par.version ? par : null));
+  stub(Content, 'updateOne', async (filter, update) => { writes.push({ filter, update }); return {}; });
+  const res = makeRes();
+  await planController.reject({ params: { contentNumber: 1 }, workspace: { _id: 'w1' }, user: { userId: 'u1' } }, res);
+  return { res, writes, rev, par };
+}
+const reopened = (over = {}) => article1({ _id: 'c1', mode: 'plan', activePlanId: null, articleGeneratedPlanId: V1, ...over });
+const revisionV2 = (over = {}) => ({ _id: V2, version: 2, parentVersion: 1, status: 'draft', ...over });
+const supersededV1 = () => ({ _id: V1, version: 1, status: 'superseded', sections: V1_SECTIONS });
+
+test('B91 follow-up: discarding a revision reopened from a finished draft goes back to chat mode on its outline', () => withStubs(async (stub) => {
+  // Headings renamed since the draft (/super-headings): the recorded mode decides, not the heading match.
+  const { res, writes, rev, par } = await runDiscard(stub, {
+    content: reopened({ blocks: renamedDraft() }), revision: revisionV2({ enteredFromMode: 'chat' }), parent: supersededV1(),
+  });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(rev.status, 'archived');
+  assert.equal(par.status, 'approved', 'the outline the draft came from is back');
+  assert.equal(res.body.mode, 'chat');
+  assert.equal(String(res.body.currentPlan._id), V1);
+  assert.deepEqual(res.body.event.modeChanged, { from: 'plan', to: 'chat' });
+  assert.deepEqual(writes, [{ filter: { _id: 'c1' }, update: { $set: { mode: 'chat', activePlanId: V1 } } }]);
+  // B91: not the outline's article write; B122: not a draft run (both need execute mode).
+  assert.equal(isPlanArticleWrite({ ...reopened(), mode: 'chat', activePlanId: V1 }), false);
+}));
+
+test('B91 follow-up: discarding a revision reopened from execute mode goes back to the draft path, as before', () => withStubs(async (stub) => {
+  const { res, writes } = await runDiscard(stub, {
+    content: reopened({ blocks: draftOf(V1_SECTIONS.map((s) => s.heading)) }), revision: revisionV2({ enteredFromMode: 'execute' }), parent: supersededV1(),
+  });
+  assert.equal(res.body.mode, 'execute');
+  assert.deepEqual(writes[0].update, { $set: { mode: 'execute', activePlanId: V1 } });
+}));
+
+test('B91 follow-up: a revision made before the field falls back to the drift check, like withdraw', () => withStubs(async (stub) => {
+  // A finished draft whose headings match its outline: chat mode.
+  let r = await runDiscard(stub, { content: reopened({ blocks: draftOf(V1_SECTIONS.map((s) => s.heading)) }), revision: revisionV2(), parent: supersededV1() });
+  assert.equal(r.res.body.mode, 'chat');
+  // An unfinished draft, and one a system limit cut short: the draft path.
+  r = await runDiscard(stub, { content: reopened({ blocks: draftOf([V1_SECTIONS[0].heading]) }), revision: revisionV2(), parent: supersededV1() });
+  assert.equal(r.res.body.mode, 'execute');
+  r = await runDiscard(stub, { content: reopened({ articleGenIncomplete: true, blocks: draftOf(V1_SECTIONS.map((s) => s.heading)) }), revision: revisionV2(), parent: supersededV1() });
+  assert.equal(r.res.body.mode, 'execute');
+}));
+
+test('B99 kept: discarding a draft started from a finished draft (the approved outline never superseded) is unchanged', () => withStubs(async (stub) => {
+  // /plan in chat mode keeps the approved outline active; there is no
+  // superseded parent to revive, so the article simply leaves plan mode.
+  const { res, writes } = await runDiscard(stub, {
+    content: reopened({ activePlanId: V1 }), revision: revisionV2({ enteredFromMode: 'chat' }), parent: null,
+  });
+  assert.equal(res.body.mode, 'chat');
+  assert.equal(res.body.currentPlan, null);
+  assert.deepEqual(writes.map((w) => w.update), [
+    { $set: { mode: 'chat', activePlanId: null } }, // only matches while the discarded draft is active
+    { $set: { mode: 'chat' } },
+  ]);
 }));
 
 test('B91 way out: afterwards /grammar and a typed question run again at 3 of 3', async () => {
@@ -546,6 +749,67 @@ test('B112 review S4: plan_timeout is a clean stop and not a system cut, with or
   assert.equal(aiController.generationOutcome({ stopReason: 'plan_timeout' }), 'other');
 });
 
+// ─── QA R5 follow-up (E11): the settlement label, never the number ───────
+// Every finished draft settled as "reserved_errored" (writing_complete was
+// not a clean stop). The post-deploy checklist watches that label.
+const ENGINE_ENDINGS = [
+  '', 'done', 'nudges_exhausted', 'stale', 'cancelled', 'max_turns', 'max_edits', 'max_iterations',
+  'edits_no_effect', 'edits_refused', 'no_answer', 'clarify_timeout', 'plan_timeout',
+  // E11: added.
+  'writing_complete', 'all_steps_done', 'target_score_reached', 'user_stopped', 'no_plan', 'plan_proposed', 'plan_needs_review',
+];
+const ERROR_CODES = ['api_error', 'token_budget', 'output_limit', 'busy', 'repeated_tool_failure', 'a_new_engine_error'];
+
+test('E11 follow-up: no stop reason changes a charge (the number never reads the stop reason)', () => {
+  const { isErrorStop } = require('../src/services/billing/computeSettlement');
+  const scenarios = [];
+  for (const kind of ['agent', 'chat']) {
+    for (const billingClass of ['fullDocPass', 'inlineAction', 'articleGenerate', 'imageGenerate']) {
+      for (const wrote of [true, false]) {
+        for (const extra of [{}, { reverted: true }, { deliverable: 0 }, { documentChanged: false }, { images: 2 }, { reserved: 0 }, { tokens: 9000 }]) {
+          scenarios.push({ kind, billingClass, reserved: 25, wrote, tier: 'standard', ...extra });
+        }
+      }
+    }
+  }
+  for (const sc of scenarios) {
+    const control = computeSettlement({ ...sc, stopReason: 'done' });
+    for (const stopReason of [...ENGINE_ENDINGS, ...ERROR_CODES]) {
+      const got = computeSettlement({ ...sc, stopReason });
+      assert.equal(got.credits, control.credits, `${JSON.stringify(sc)} ${stopReason}`);
+      // Only the label follows the stop reason.
+      assert.equal(got.reason.replace(/_errored$/, ''), control.reason, `${JSON.stringify(sc)} ${stopReason}`);
+      assert.equal(got.errored, isErrorStop(stopReason));
+    }
+  }
+  for (const stop of ENGINE_ENDINGS) assert.equal(isErrorStop(stop), false, `${stop} is a clean ending`);
+  for (const stop of ERROR_CODES) assert.equal(isErrorStop(stop), true, `${stop} is an engine error`);
+  // The end-to-end finding: a finished draft is "reserved", not "reserved_errored".
+  assert.deepEqual(computeSettlement({ kind: 'agent', billingClass: 'articleGenerate', reserved: 100, stopReason: 'writing_complete', wrote: true }),
+    { credits: 100, reason: 'reserved', errored: false });
+});
+
+test('E11 follow-up: a finished draft and a finished Auto-write still settle at once, at the same price (no hold)', async () => {
+  // A hold needs a fullDocPass review run (a command); a command runs the
+  // sequential strategy with a whitelist, which never ends writing_complete
+  // or all_steps_done. These are the runs that do.
+  const cases = [
+    { stop: 'writing_complete', content: article1({ mode: 'execute', activePlanId: V2 }), body: { goal: 'Write the draft.', mode: 'execute', outcomeAck: true } },
+    { stop: 'all_steps_done', content: article1({ mode: 'chat', activePlanId: null }), body: { goal: 'Write it again', mode: 'freeform', intent: 'auto-write' } },
+  ];
+  for (const { stop, content, body } of cases) {
+    const { captured } = await runAgent({
+      content, quota: { tier: 'standard', limit: 20, limitType: 'monthly', used: 5 }, body,
+      creditContext: { estimatedCredits: 100 },
+      events: [
+        { type: 'document_diff', documentContent: '# Coffee grind guide\n\n## Why grind size matters\n\nNew text.' },
+        { type: 'complete', completion: { stopReason: stop, documentChanged: true } },
+      ],
+    });
+    assert.deepEqual(captured.settle, { txId: 'tx1', actual: captured.preDeduct }, `${stop}: settled at once at its price`);
+  }
+});
+
 // ─── B81: the reduced settlement is explained ────────────────
 
 const LINKED = '<a href="https://developers.google.com/search/docs/fundamentals/creating-helpful-content">helpful content</a>';
@@ -704,7 +968,11 @@ async function runLinkSearch(stub, { inventory, body = {}, publishedUrl = '' }) 
   const calls = { charged: 0, writes: [], engine: [] };
   stub(Content, 'findByNumber', async () => ({ _id: 'c1', contentNumber: 1, workspaceId: 'w1', locked: false, targetKeywords: ['coffee grind size'], country: 'US', language: 'en', publishedUrl }));
   stub(Content, 'updateOne', async (...a) => { calls.writes.push(a); return {}; });
-  stub(b2cb, 'buildAvailableLinks', async () => inventory.map((url) => ({ url, title: `Page ${url}`, relevance: 'high' })));
+  // Models the real function: `exclude` drops pages before the `limit` cut (N5).
+  stub(b2cb, 'buildAvailableLinks', async (_ws, _kw, _sec, { limit = 30, exclude = null } = {}) => inventory
+    .filter((url) => !(exclude && exclude(url)))
+    .slice(0, limit)
+    .map((url) => ({ url, title: `Page ${url}`, relevance: 'high' })));
   stub(creditService, 'deductForRequest', async () => { calls.charged++; return {}; });
   const realFetch = global.fetch;
   global.fetch = async (_url, init) => {
@@ -819,6 +1087,110 @@ test('B102: the link inventory drops sign-in, account, cart and checkout pages, 
   const allow = await b2cb.buildAllowlistUrls('000000000000000000000001');
   assert.ok(allow.includes('https://site.test/login'));
   assert.ok(allow.includes('https://site.test/thank-you'));
+}));
+
+// QA R5 follow-up (N6): a free empty search ran on this draft, so the kept
+// results are current for it; a reload no longer says the draft changed.
+test('B102 follow-up N6: a search that finds nothing new moves the kept results\' draft signature, and only then', () => withStubs(async (stub) => {
+  const kept = { suggestions: [{ url: 'https://site.test/guide', title: 'Guide', anchor: 'grind size', section: 'Intro', snippet: '', relevance: 'high', score: 1 }], foundAt: new Date('2026-11-25T08:00:00Z'), draftSig: 'olddraft1' };
+  const run = async ({ linked, engineFinds, keptNow = kept, draftSig = 'newdraft2' }) => {
+    const writes = [];
+    let engineRuns = 0;
+    stub(Content, 'findByNumber', async () => ({ _id: 'c1', contentNumber: 1, workspaceId: 'w1', locked: false, targetKeywords: ['coffee grind size'], country: 'US', language: 'en', internalLinkSuggestions: keptNow }));
+    stub(Content, 'updateOne', async (...a) => { writes.push(a); return {}; });
+    stub(b2cb, 'buildAvailableLinks', async (_ws, _kw, _sec, { exclude = null } = {}) => ['https://site.test/guide', 'https://site.test/beans']
+      .filter((url) => !(exclude && exclude(url))).map((url) => ({ url, title: url, relevance: 'high' })));
+    stub(creditService, 'deductForRequest', async () => ({}));
+    const realFetch = global.fetch;
+    global.fetch = async () => {
+      engineRuns++;
+      const suggestions = engineFinds ? [{ url: 'https://site.test/beans', title: 'Beans', anchor: 'beans', section: 'Intro', snippet: '', relevance: 'high', score: 1 }] : [];
+      return { ok: true, status: 200, text: async () => JSON.stringify({ suggestions, count: suggestions.length }) };
+    };
+    const res = makeRes();
+    try {
+      await analysisController.internalLinks({ params: { contentNumber: 1 }, workspace: { _id: 'w1' }, user: { userId: 'u1' }, body: { sections: [{ heading: 'Intro', text: 'x' }], linked, draftSig } }, res);
+    } finally {
+      global.fetch = realFetch;
+    }
+    return { res, writes, engineRuns };
+  };
+  const moved = [{ _id: 'c1' }, { $set: { 'internalLinkSuggestions.draftSig': 'newdraft2' } }];
+  // Every candidate already linked: no engine run, the signature moves.
+  let r = await run({ linked: ['https://site.test/guide', 'https://site.test/beans'] });
+  assert.equal(r.engineRuns, 0);
+  assert.deepEqual(r.writes, [moved]);
+  // The engine ran and found nothing new: the signature moves.
+  r = await run({ linked: ['https://site.test/guide'], engineFinds: false });
+  assert.equal(r.engineRuns, 1);
+  assert.deepEqual(r.writes, [moved]);
+  // Nothing kept, an unchanged signature, or a bad one: no write.
+  for (const args of [{ keptNow: null }, { draftSig: 'olddraft1' }, { draftSig: 'NOT A SIG!' }]) {
+    r = await run({ linked: ['https://site.test/guide'], engineFinds: false, ...args });
+    assert.equal(r.writes.length, 0, JSON.stringify(args));
+  }
+  // A search that found something keeps its own results (and signature), as before.
+  r = await run({ linked: ['https://site.test/guide'], engineFinds: true });
+  assert.equal(r.writes.length, 1);
+  assert.equal(r.writes[0][1].$set.internalLinkSuggestions.draftSig, 'newdraft2');
+}));
+
+// QA R5 follow-up (N5): the pages the draft links were taken out AFTER the
+// top-30 cut, so a draft linking 25 of its 30 best pages got 5 candidates and
+// a Refresh never reached page 31. Real buildAvailableLinks, stubbed models.
+const rankedSite = () => Array.from({ length: 40 }, (_, i) => ({
+  // All on-topic; depth orders them, page 1 first.
+  url: `https://site.test/guide-${i + 1}`, title: `AI search optimization guide ${i + 1}`, depth: i + 1,
+}));
+const stubSite = (stub) => {
+  const chain = (rows) => ({ sort() { return this; }, select() { return this; }, limit() { return this; }, lean: async () => rows });
+  stub(Sitemap, 'find', () => chain([{ _id: 's1' }]));
+  stub(CrawlPage, 'find', () => chain(rankedSite()));
+};
+
+test('B102 follow-up N5: pages left out are taken out before the top-30 cut, and the cache keeps the plain list', () => withStubs(async (stub) => {
+  b2cb.__resetCaches();
+  stubSite(stub);
+  const ws = '000000000000000000000002';
+  const plain = await b2cb.buildAvailableLinks(ws, 'ai search optimization', []);
+  assert.equal(plain.length, 30);
+  assert.equal(plain[29].url, 'https://site.test/guide-30');
+  const linked = new Set(Array.from({ length: 25 }, (_, i) => `https://site.test/guide-${i + 1}`));
+  const rest = await b2cb.buildAvailableLinks(ws, 'ai search optimization', [], { exclude: (url) => linked.has(url) });
+  assert.equal(rest.length, 15, 'pages 26 to 40');
+  assert.deepEqual([rest[0].url, rest[14].url], ['https://site.test/guide-26', 'https://site.test/guide-40']);
+  // The excluded call did not poison the cache the AI brief reads.
+  const again = await b2cb.buildAvailableLinks(ws, 'ai search optimization', []);
+  assert.deepEqual(again.map((l) => l.url), plain.map((l) => l.url));
+}));
+
+test('B102 follow-up N5: a Refresh on a draft linking 25 of its 30 best pages searches pages 26 to 40', () => withStubs(async (stub) => {
+  b2cb.__resetCaches();
+  stubSite(stub);
+  const calls = { charged: 0, engine: [] };
+  stub(Content, 'findByNumber', async () => ({ _id: 'c1', contentNumber: 1, workspaceId: '000000000000000000000003', locked: false, targetKeywords: ['ai search optimization'], country: 'US', language: 'en' }));
+  stub(Content, 'updateOne', async () => ({}));
+  stub(creditService, 'deductForRequest', async () => { calls.charged++; return {}; });
+  const realFetch = global.fetch;
+  global.fetch = async (_url, init) => {
+    const sent = JSON.parse(init.body).links.map((l) => l.url);
+    calls.engine.push(sent);
+    return { ok: true, status: 200, text: async () => JSON.stringify({ suggestions: [{ url: sent[0], title: 't', anchor: 'a', section: 'Intro', snippet: '', relevance: 'high', score: 1 }], count: 1 }) };
+  };
+  const res = makeRes();
+  try {
+    await analysisController.internalLinks({
+      params: { contentNumber: 1 }, workspace: { _id: 'w1' }, user: { userId: 'u1' },
+      body: { sections: [{ heading: 'Intro', text: 'AI search optimization basics.' }], linked: Array.from({ length: 25 }, (_, i) => `https://site.test/guide-${i + 1}`) },
+    }, res);
+  } finally {
+    global.fetch = realFetch;
+  }
+  assert.equal(calls.engine.length, 1);
+  assert.equal(calls.engine[0].length, 15);
+  assert.ok(calls.engine[0].includes('https://site.test/guide-31'), 'page 31 is a candidate now');
+  assert.ok(!calls.engine[0].includes('https://site.test/guide-1'), 'a linked page is not');
+  assert.equal(res.body.charged, true);
 }));
 
 test('B102: the crawler records noindex from meta robots, googlebot and X-Robots-Tag', () => {

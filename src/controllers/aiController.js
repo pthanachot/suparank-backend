@@ -930,10 +930,17 @@ async function checkArticleAllowance(req, content) {
     // QA B91: say what would have used the article. Every run under an
     // unwritten approved outline is that outline's article write (a typed
     // question or /grammar too), which "regenerating an article" did not
-    // explain. A never-counted draft's first write needs no extra sentence.
-    const why = isPlanArticleWrite(content)
-      ? ' Writing the article from its new outline would use another one.'
-      : (isFirstGen ? '' : ' Regenerating an article uses another one.');
+    // explain. A never-counted draft's first write needs no extra sentence:
+    // it would be its first article, not "another one" (QA R5 follow-up E5:
+    // the outline case was tested first, so a never-analysed draft on an
+    // approved outline was told it would use another one). A blocked first
+    // generation is always such a draft: a counted one is covered above.
+    let why = '';
+    if (!isFirstGen) {
+      why = isPlanArticleWrite(content)
+        ? ' Writing the article from its new outline would use another one.'
+        : ' Regenerating an article uses another one.';
+    }
     return {
       isFirstGen,
       slotPending,

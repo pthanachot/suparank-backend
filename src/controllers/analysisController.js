@@ -1515,6 +1515,21 @@ function alreadyLinkedUrls(linked, publishedUrl) {
   return out;
 }
 
+// QA R5 follow-up (N6): a search that ran on this draft and found nothing new
+// leaves the kept results current for it. The editor stops saying "Your draft
+// changed since these were found" after such a search; the kept signature
+// moves with it, so a reload does not bring the line back. Best-effort.
+async function markKeptResultsCurrent(content, draftSig) {
+  if (typeof draftSig !== 'string' || !/^[a-z0-9]{1,32}$/.test(draftSig)) return;
+  const kept = content.internalLinkSuggestions;
+  if (!kept || !Array.isArray(kept.suggestions) || kept.suggestions.length === 0 || kept.draftSig === draftSig) return;
+  try {
+    await Content.updateOne({ _id: content._id }, { $set: { 'internalLinkSuggestions.draftSig': draftSig } });
+  } catch (e) {
+    console.error('internalLinks: updating the kept draft signature failed (non-fatal):', e.message);
+  }
+}
+
 // QA B102: the suggestions kept on the article. They come from the engine, so
 // they are reshaped and capped before they are stored (a Mixed field takes
 // anything). draftSig is the editor's opaque fingerprint of the draft the
@@ -1580,20 +1595,23 @@ const internalLinks = async (req, res) => {
 
     const { benchmarkToContentBrief, buildAvailableLinks } = require('../services/benchmarkToContentBrief');
     const brief = benchmarkToContentBrief(content);
-    const links = await buildAvailableLinks(
-      content.workspaceId || req.workspace._id,
-      brief.targetKeyword,
-      brief.secondaryKeywords,
-    );
+    const workspaceId = content.workspaceId || req.workspace._id;
+    const links = await buildAvailableLinks(workspaceId, brief.targetKeyword, brief.secondaryKeywords);
     // No completed sitemap crawl → no inventory → nothing to suggest.
     if (!links.length) {
       return res.json({ suggestions: [], count: 0, reason: 'no_sitemap', charged: false });
     }
     // F2: every candidate the article already links (or is): nothing new to
-    // find, no engine run, no charge.
+    // find, no engine run, no charge. Follow-up N5: they are left out before
+    // the top-30 cut, so the next-ranked pages take their place.
     const skip = alreadyLinkedUrls(req.body.linked, content.publishedUrl);
-    const candidates = links.filter((l) => !skip.has(normalizeUrl(l.url)));
+    const candidates = skip.size
+      ? await buildAvailableLinks(workspaceId, brief.targetKeyword, brief.secondaryKeywords, {
+        exclude: (url) => skip.has(normalizeUrl(url)),
+      })
+      : links;
     if (!candidates.length) {
+      await markKeptResultsCurrent(content, req.body.draftSig);
       return res.json({ suggestions: [], count: 0, charged: false });
     }
 
@@ -1622,6 +1640,7 @@ const internalLinks = async (req, res) => {
     // opportunity delivered nothing, so it costs nothing (it used to cost 10).
     const found = Array.isArray(parsed && parsed.suggestions) ? parsed.suggestions : [];
     if (found.length === 0) {
+      await markKeptResultsCurrent(content, req.body.draftSig);
       return res.json({ ...parsed, charged: false });
     }
     await creditService.deductForRequest(req, { metadata: { contentId: content._id.toString() } });

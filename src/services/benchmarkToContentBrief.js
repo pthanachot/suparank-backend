@@ -380,14 +380,25 @@ function isAccountOrCheckoutPage(url) {
   });
 }
 
-async function buildAvailableLinks(workspaceId, targetKeyword, secondaryKeywords = [], { limit = 30 } = {}) {
+/**
+ * The top `limit` crawled pages to link to, ranked by keyword overlap.
+ *
+ * `exclude(url)` (QA R5 follow-up N5): pages to leave out, taken out BEFORE
+ * the cut, so the next-ranked pages take their place. The Internal Links
+ * search passes the pages the draft already links: taken out after the cut, a
+ * draft linking 25 of its 30 best pages left 5 candidates and never reached
+ * page 31. A per-request list, so such a call neither reads nor fills the
+ * cache (which keeps the plain top list the AI brief reads on every message).
+ */
+async function buildAvailableLinks(workspaceId, targetKeyword, secondaryKeywords = [], { limit = 30, exclude = null } = {}) {
   if (!workspaceId) return [];
+  const excluding = typeof exclude === 'function';
 
   const cacheKey = `${workspaceId}|${(targetKeyword || '').toLowerCase()}|${(secondaryKeywords || [])
     .map((k) => String(k).toLowerCase())
     .sort()
     .join(',')}`;
-  const cached = linksCache.get(cacheKey);
+  const cached = excluding ? null : linksCache.get(cacheKey);
   if (cached && Date.now() - cached.at < LINKS_CACHE_TTL_MS) {
     // Defensive copy: three independent call sites receive this — a mutation
     // by any of them must not poison the cache.
@@ -397,7 +408,7 @@ async function buildAvailableLinks(workspaceId, targetKeyword, secondaryKeywords
 
   const pages = await fetchCrawledPages(workspaceId);
   if (pages.length === 0) {
-    cachePut(cacheKey, []);
+    if (!excluding) cachePut(cacheKey, []);
     return [];
   }
 
@@ -439,13 +450,14 @@ async function buildAvailableLinks(workspaceId, targetKeyword, secondaryKeywords
     new Date(b.page.updatedAt || 0) - new Date(a.page.updatedAt || 0),
   );
 
-  const links = scored.slice(0, limit).map(({ page, overlap }) => ({
+  const ranked = excluding ? scored.filter(({ page }) => !exclude(page.url)) : scored;
+  const links = ranked.slice(0, limit).map(({ page, overlap }) => ({
     url: page.url,
     anchorText: page.title,
     title: page.title,
     relevance: overlap >= 2 ? 'high' : overlap === 1 ? 'medium' : 'low',
   }));
-  cachePut(cacheKey, links);
+  if (!excluding) cachePut(cacheKey, links);
   return links;
 }
 

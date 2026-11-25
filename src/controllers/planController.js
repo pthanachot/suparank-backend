@@ -203,6 +203,13 @@ function fitSectionsToConstraints(sections, constraints, title) {
   return out;
 }
 
+// QA R5 follow-up (N1): the mode an article leaves for plan mode, kept on the
+// plan as `enteredFromMode` so /plan/withdraw can put the article back in it.
+// Only chat and execute are modes to go back to.
+function enteredFrom(mode) {
+  return mode === 'chat' || mode === 'execute' ? { enteredFromMode: mode } : {};
+}
+
 // ─── POST /plan/enter ─────────────────────────────────────────────────
 
 const enter = async (req, res) => {
@@ -255,6 +262,11 @@ const enter = async (req, res) => {
 
     // Reuse an in-progress draft if there is one
     let plan = await Plan.findDraft(content._id);
+    if (plan && modeChanged && enteredFrom(priorMode).enteredFromMode) {
+      // N1: the article just left `priorMode` for this draft.
+      await Plan.updateOne({ _id: plan._id }, { $set: enteredFrom(priorMode) });
+      plan.enteredFromMode = priorMode;
+    }
     if (!plan) {
       // QA B99: a drafted article is back in chat mode with its approved plan
       // still active. /plan there used to start an EMPTY plan, so "add one
@@ -275,12 +287,15 @@ const enter = async (req, res) => {
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           const latest = await Plan.findLatestVersion(content._id);
-          plan = await Plan.create(buildSkeleton({
-            content,
-            version: latest + 1,
-            parentVersion: carryFrom ? carryFrom.version : null,
-            carryFrom,
-          }));
+          plan = await Plan.create({
+            ...buildSkeleton({
+              content,
+              version: latest + 1,
+              parentVersion: carryFrom ? carryFrom.version : null,
+              carryFrom,
+            }),
+            ...enteredFrom(priorMode),
+          });
           break;
         } catch (err) {
           if (!isDuplicateKey(err)) throw err;
@@ -491,6 +506,24 @@ const approve = async (req, res) => {
   }
 };
 
+// The run-end rule "the draft on this outline is finished" for an article
+// whose plan was made before enteredFromMode was recorded (withdraw and
+// reject, via Plan's modeBeforePlanning): every planned section is written,
+// and no system limit cut the last generation short. A check that fails keeps
+// the draft path (execute mode), as before: the way out must not fail on it.
+function finishedDraftCheck(content) {
+  const { isDraftComplete } = require('../services/conformance');
+  const { blocksToMarkdown } = require('../services/blocksToMarkdown');
+  return (outline) => {
+    try {
+      return content.articleGenIncomplete !== true && isDraftComplete(blocksToMarkdown(content.blocks || []), outline);
+    } catch (e) {
+      console.warn('plan: draft completeness check failed (draft path kept):', e.message);
+      return false;
+    }
+  };
+}
+
 // ─── POST /plan/withdraw ──────────────────────────────────────────────
 //
 // QA B91: the way out for an article that was approved onto a new outline
@@ -521,22 +554,12 @@ const withdraw = async (req, res) => {
     if ((aiRunLock.isActive(content.aiRun) && !content.aiRun.ended) || activeAgentRuns.has(String(content._id))) {
       return res.status(409).json({ error: aiRunLock.RUN_BUSY_MESSAGE, code: 'busy' });
     }
-    // QA R5 integration (F3): a finished draft goes back to chat mode on its
-    // outline, as a completed draft run leaves it; only an unfinished one
-    // (or one a system limit cut short) goes back on the draft path.
-    const { isDraftComplete } = require('../services/conformance');
-    const { blocksToMarkdown } = require('../services/blocksToMarkdown');
-    // A check that fails leaves the draft path (execute mode), as before:
-    // the way out must not fail on it.
-    const isFinished = (prior) => {
-      try {
-        return content.articleGenIncomplete !== true && isDraftComplete(blocksToMarkdown(content.blocks || []), prior);
-      } catch (e) {
-        console.warn('plan/withdraw: draft completeness check failed (draft path kept):', e.message);
-        return false;
-      }
-    };
-    const result = await Plan.withdrawUnwrittenAndReconcile(content, { isFinished });
+    // QA R5 integration (F3) + follow-up (N1): the article goes back to the
+    // mode it was in before it was planned again (the plan's enteredFromMode).
+    // For a plan made before that was recorded, a finished draft goes back to
+    // chat mode on its outline and only an unfinished one (or one a system
+    // limit cut short) goes back on the draft path.
+    const result = await Plan.withdrawUnwrittenAndReconcile(content, { isFinished: finishedDraftCheck(content) });
     if (!result) {
       return res.status(409).json({
         error: 'The outline changed in the meantime. Reload the page and try again.',
@@ -545,8 +568,9 @@ const withdraw = async (req, res) => {
     }
     const { mode } = result;
     res.json({
-      // The plan the article is on now (null in chat mode), as /plan/reject
-      // reports it, so the editor's reducer needs nothing new.
+      // The plan the article is on now, as /plan/reject reports it, so the
+      // editor's reducer needs nothing new: the revived outline (in chat or
+      // execute mode), or null when there was none to go back to (chat mode).
       plan: result.restored,
       currentPlan: result.restored,
       mode,
@@ -603,17 +627,20 @@ const reject = async (req, res) => {
       return res.status(404).json({ error: 'No plan to reject' });
     }
 
-    // rejectAndReconcile now returns {plan, revivedParent}. If parent was an
-    // approved plan that this revision superseded, it's re-promoted and the
-    // content goes back to execute mode. (Bug 3 fix.)
+    // rejectAndReconcile now returns {plan, revivedParent, mode}. If parent was
+    // an approved plan that this revision superseded, it's re-promoted (Bug 3
+    // fix) and the content goes back to the mode it was in before the
+    // revision was planned (QA R5 follow-up: a finished draft reopened from
+    // chat mode goes back to chat mode, not to the draft path).
     const priorMode = 'plan';
-    const { plan: rejected, revivedParent } = await Plan.rejectAndReconcile(plan._id);
-    const nextMode = revivedParent ? 'execute' : 'chat';
+    const { plan: rejected, revivedParent, mode } = await Plan.rejectAndReconcile(plan._id, { isFinished: finishedDraftCheck(content) });
+    const nextMode = mode || (revivedParent ? 'execute' : 'chat');
     res.json({
       plan: rejected,
       // B44: the plan the article is on NOW. `plan` above is the archived
       // revision (kept for older clients); a client that stored it showed the
-      // discarded sections under the execute banner. null = no plan (chat).
+      // discarded sections under the execute banner. The revived outline (in
+      // chat or execute mode), or null when there was none to go back to.
       currentPlan: revivedParent || null,
       mode: nextMode,
       revivedPlanId: revivedParent ? revivedParent._id : null,
@@ -650,6 +677,16 @@ const reopen = async (req, res) => {
       (await Plan.findOne({ contentId: content._id, status: 'approved' })) ||
       (await Plan.findDraft(content._id));
 
+    // N1: the mode the article leaves for plan mode. Reopened from plan mode,
+    // it is still the one the current planning began from, kept on the plan
+    // being planned (a proposed or draft outline; while a B99 draft is open
+    // the approved outline is `prior`, so the draft is looked up).
+    let entry = enteredFrom(content.mode || 'chat');
+    if (content.mode === 'plan') {
+      const planning = prior && prior.status !== 'approved' ? prior : await Plan.findDraft(content._id);
+      entry = enteredFrom(planning && planning.enteredFromMode);
+    }
+
     // B44: reopening a revision that was itself reopened from an approved
     // outline must keep pointing at that approved (now superseded) outline.
     // Pointing at the archived draft instead left the approved v1 stranded:
@@ -675,14 +712,15 @@ const reopen = async (req, res) => {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const latest = await Plan.findLatestVersion(content._id);
-        newPlan = await Plan.create(
-          buildSkeleton({
+        newPlan = await Plan.create({
+          ...buildSkeleton({
             content,
             version: latest + 1,
             parentVersion: revivalVersion,
             carryFrom: strategy === 'carry-forward' ? prior : null,
-          })
-        );
+          }),
+          ...entry,
+        });
         break;
       } catch (err) {
         if (!isDuplicateKey(err)) throw err;
@@ -812,9 +850,15 @@ const fast = async (req, res) => {
       });
     }
 
+    // N1: the mode the article leaves for plan mode (see enter).
+    const entry = content.mode === 'plan' ? {} : enteredFrom(content.mode || 'chat');
     if (content.mode !== 'plan') {
       content.mode = 'plan';
       await content.save();
+    }
+    if (plan && entry.enteredFromMode) {
+      await Plan.updateOne({ _id: plan._id }, { $set: entry });
+      plan.enteredFromMode = entry.enteredFromMode;
     }
 
     // Bug #B fix: mirror /plan/enter's race-safe Plan.create loop.
@@ -824,7 +868,7 @@ const fast = async (req, res) => {
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           const latest = await Plan.findLatestVersion(content._id);
-          plan = await Plan.create(buildSkeleton({ content, version: latest + 1 }));
+          plan = await Plan.create({ ...buildSkeleton({ content, version: latest + 1 }), ...entry });
           break;
         } catch (err) {
           if (!isDuplicateKey(err)) throw err;

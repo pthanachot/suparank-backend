@@ -153,6 +153,12 @@ const planSchema = new mongoose.Schema(
 
     approvedAt: { type: Number, default: null },
     approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+
+    // QA R5 follow-up (N1): the mode the article was in when it entered plan
+    // mode for this plan (/plan/enter, /plan/reopen, /plan/fast). Unset on
+    // plans made before the field. /plan/withdraw puts the article back in
+    // this mode when it sets the plan aside unwritten.
+    enteredFromMode: { type: String, enum: ['chat', 'execute'] },
   },
   { timestamps: true }
 );
@@ -244,6 +250,19 @@ planSchema.statics.approveAndReconcile = async function (planId, userId) {
 };
 
 /**
+ * The mode an article goes back to on a revived outline when `plan` is set
+ * aside (/plan/withdraw) or discarded (/plan/reject): the one it was in before
+ * it entered plan mode for `plan` (QA R5 follow-up N1: enteredFromMode). A
+ * finished draft sat in chat mode, an unfinished one in execute mode. For a
+ * plan made before the field, `isFinished(revived)` decides (the run-end
+ * rule): chat when the draft reads as finished, else execute.
+ */
+async function modeBeforePlanning(plan, revived, isFinished) {
+  if (plan.enteredFromMode === 'chat' || plan.enteredFromMode === 'execute') return plan.enteredFromMode;
+  return (await isFinished(revived)) ? 'chat' : 'execute';
+}
+
+/**
  * Reject a draft/proposed plan. Archives it.
  *
  * Revival semantics: if this plan was a revision (parentVersion set) of an
@@ -252,11 +271,20 @@ planSchema.statics.approveAndReconcile = async function (planId, userId) {
  * (Bug 3 fix — without this, rejecting a revision silently strands the user
  * in chat mode with no active plan even though v1 was approved.)
  *
+ * The article goes back to the mode it was in before the revision was planned
+ * (modeBeforePlanning; QA R5 follow-up). It always went to execute mode, so a
+ * FINISHED draft reopened with /plan/reopen and then discarded landed on the
+ * draft path: "Writing your draft." for a typed edit, a repeat "Your draft is
+ * ready", and /plan answering 409 until a Reopen. Without `isFinished` (other
+ * callers) a plan made before the field revives in execute mode, as before.
+ *
  * If no parent to revive: flip Content to chat and null activePlanId.
  *
- * @returns {{plan: PlanDocument, revivedParent: PlanDocument|null}}
+ * @param {*} planId
+ * @param {{isFinished?: (revived: object) => boolean|Promise<boolean>}} [opts]
+ * @returns {{plan: PlanDocument, revivedParent: PlanDocument|null, mode: string}}
  */
-planSchema.statics.rejectAndReconcile = async function (planId) {
+planSchema.statics.rejectAndReconcile = async function (planId, { isFinished = () => false } = {}) {
   const Content = require('./Content');
   const plan = await this.findById(planId);
   if (!plan) throw new Error('Plan not found');
@@ -276,11 +304,12 @@ planSchema.statics.rejectAndReconcile = async function (planId) {
     if (parent) {
       parent.status = 'approved';
       await parent.save();
+      const mode = await modeBeforePlanning(plan, parent, isFinished);
       await Content.updateOne(
         { _id: plan.contentId },
-        { $set: { mode: 'execute', activePlanId: parent._id } }
+        { $set: { mode, activePlanId: parent._id } }
       );
-      return { plan, revivedParent: parent };
+      return { plan, revivedParent: parent, mode };
     }
   }
 
@@ -294,7 +323,7 @@ planSchema.statics.rejectAndReconcile = async function (planId) {
     { $set: { mode: 'chat' } }
   );
 
-  return { plan, revivedParent: null };
+  return { plan, revivedParent: null, mode: 'chat' };
 };
 
 /**
@@ -326,13 +355,16 @@ planSchema.statics.archiveAndReconcile = async function (planId) {
  *     (articleGeneratedPlanId, revived from superseded); or, when that outline
  *     is not there to revive (a draft written outside plan mode), to chat mode
  *     with no active plan.
- *   - On the revived outline, the mode is the one the draft left the article
- *     in (QA R5 integration, F3): chat mode when that draft is finished
- *     (`isFinished(prior)`, the run-end rule), as a completed draft run leaves
- *     it; execute mode only for an unfinished draft, so Continue writing picks
- *     it up. Execute mode for a finished draft made every typed edit a draft
- *     run ("Writing your draft.", the "Your draft is ready" toast again) and
- *     closed /plan until a Reopen.
+ *   - On the revived outline, the article goes back to the mode it was in
+ *     before it was planned again (QA R5 integration F3, follow-up N1): the
+ *     unwritten plan's `enteredFromMode`, recorded when the article entered
+ *     plan mode for it. A finished draft sat in chat mode and goes back there;
+ *     an unfinished one sat in execute mode, so Continue writing picks it up.
+ *     Execute mode for a finished draft made every typed edit a draft run
+ *     ("Writing your draft.", the "Your draft is ready" toast again) and closed
+ *     /plan until a Reopen. Plans made before the field fall back to
+ *     `isFinished(prior)` (the run-end rule), which reads a draft whose
+ *     headings were edited since (/super-headings) as unfinished.
  *   - The unwritten outline is archived (it stays in the plan history).
  * The article ends on an outline that already produced its generation (or on
  * none), so no run becomes a free regeneration (isPlanArticleWrite needs
@@ -355,7 +387,7 @@ planSchema.statics.withdrawUnwrittenAndReconcile = async function (content, { is
     ? await this.findOne({ _id: content.articleGeneratedPlanId, contentId: content._id, status: 'superseded' })
     : null;
 
-  const mode = prior && !(await isFinished(prior)) ? 'execute' : 'chat';
+  const mode = prior ? await modeBeforePlanning(unwritten, prior, isFinished) : 'chat';
   const moved = await Content.findOneAndUpdate(
     { _id: content._id, mode: 'execute', activePlanId: unwritten._id },
     { $set: { mode, activePlanId: prior ? prior._id : null } },

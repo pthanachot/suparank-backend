@@ -2901,16 +2901,19 @@ const agent = async (req, res) => {
         }
       }
       if (reason !== 'reserved') console.log(`[credit] agent settled ${credits} (${reason}) class=${billingAction} run=${runId}`);
-      // QA B74: a review run that finished with the editor attached does not
-      // settle yet. The reservation stays pending until the editor says what
-      // happened to the edits (POST /ai/run-outcome): applied keeps this
-      // price, discarded / stopped / save_failed settles to the small fee, and
-      // silence settles this price when the hold times out. Any failure to
-      // record the hold falls back to settling now, as before.
+      // QA B74: a review run that finished does not settle yet. The
+      // reservation stays pending until the editor says what happened to the
+      // edits (POST /ai/run-outcome): applied keeps this price, discarded /
+      // stopped / save_failed settles to the small fee, and silence settles
+      // this price when the hold times out. Any failure to record the hold
+      // falls back to settling now, as before. A detached run is held too (the
+      // reopened editor's catch-up reports it, see isHoldable); the hold is
+      // the credit reservation only and never keeps the document lock, which
+      // a detached run releases at its end (below).
       let held = false;
       if (reason === 'reserved' && streamCompleted && ledgerOn && !discardFinal) {
         const fee = resolveCredits('inlineAction', { tier: req.creditContext?.tier });
-        if (aiRunLedger.isHoldable({ reviewRun, billingClass: billingAction, full: credits, fee, detached })) {
+        if (aiRunLedger.isHoldable({ reviewRun, billingClass: billingAction, full: credits, fee })) {
           held = await aiRunLedger.holdReservation(runId, { txId: creditTxId, full: credits, fee });
           if (!held) {
             // The hold was refused because an outcome is already recorded (it

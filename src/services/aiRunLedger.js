@@ -143,9 +143,14 @@ function ready() { try { return !!store.ready(); } catch { return false; } }
 /**
  * May this run's reservation wait for the editor's outcome?
  * Only when the editor opted in for a run whose edits it holds until the end.
+ * A run whose writer left mid-stream (detached) is held too: the reopened
+ * editor's catch-up reports it (Apply posts "applied" once its save lands,
+ * Dismiss posts "discarded"), and silence settles the full price when the hold
+ * times out. QA R5 E1 made the detach real; holding it as before keeps a writer
+ * who left and then discards on return at the small fee, never worse.
  */
-function isHoldable({ reviewRun, billingClass, full, fee, detached }) {
-  if (!reviewRun || detached) return false;
+function isHoldable({ reviewRun, billingClass, full, fee }) {
+  if (!reviewRun) return false;
   if (!HOLDABLE_CLASSES.has(billingClass)) return false;
   return Number(full) > Number(fee) && Number(fee) >= 0;
 }

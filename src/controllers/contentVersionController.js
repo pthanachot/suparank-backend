@@ -29,6 +29,13 @@
  *     `evicted` so the client can say so).
  *   - full of manual versions → 409 VERSION_LIMIT, nothing is removed. A
  *     manual version is only ever deleted by the writer.
+ *
+ * Retention window (QA R5 B124, org workspaces): storing a snapshot also drops
+ * the AUTOMATIC snapshots older than the plan's window and reports them as
+ * `expired` (with `retentionDays`) so the client can say so. Manual versions
+ * never expire. `keepId` names the version being restored: the "Before
+ * restore" copy made first never removes it (neither by the window nor to
+ * make room at the cap).
  */
 const Content = require('../models/Content');
 const imageStorage = require('../services/imageStorage');
@@ -131,7 +138,7 @@ const limitBody = () => ({
  * Store one snapshot: the single write path for POST /versions and for the
  * snapshots an old client still sends inside its document PUT
  * (mergeLegacyVersions). Answers through `res`-shaped { status, body }.
- *   input: { id?, kind?, label?, blocks, timestamp? }
+ *   input: { id?, kind?, label?, blocks, timestamp?, keepId? }
  */
 async function storeSnapshot(filter, workspace, contentNumber, input) {
   const out = { statusCode: 200, body: null };
@@ -157,27 +164,38 @@ async function storeSnapshot(filter, workspace, contentNumber, input) {
     if (cleaned.changed) console.warn(`[sanitize] stripped unsafe markup from content ${req.params.contentNumber} version`);
     const blocks = cleaned.blocks;
 
-    // Tier retention window (org workspaces): drop snapshots past it. This
-    // used to run on every autosave because the array rode in the PUT.
+    // The version being restored (QA R5 B124): never removed by this copy.
+    const keepId = typeof body.keepId === 'string' && body.keepId ? body.keepId : null;
+    // An automatic snapshot this write may remove to make room at the cap.
+    const evictable = (v) => kindOf(v) === 'auto' && !(keepId && v.id === keepId);
+
+    // Tier retention window (org workspaces): drop the AUTOMATIC snapshots
+    // past it. A manual version never expires (QA R5 B124: it is only ever
+    // deleted by the writer). This used to run on every autosave because the
+    // array rode in the PUT.
     let expired = [];
+    let retentionDays = null;
     if (req.workspace.organizationId && versionsOf(current).length > 1) {
       const { config } = await tierService.getOrgTierConfig(req.workspace.organizationId);
-      const kept = new Set(pruneVersions(versionsOf(current), config?.contentVersionHistoryDays).map((v) => v.id));
+      retentionDays = config?.contentVersionHistoryDays ?? null;
+      const keep = (v) => kindOf(v) === 'manual' || (!!keepId && v.id === keepId);
+      const kept = new Set(pruneVersions(versionsOf(current), retentionDays, undefined, { keep }).map((v) => v.id));
       // Only rows with a real id: a $pull on a missing id would match far
       // more than the one row meant.
-      expired = versionsOf(current).filter((v) => !kept.has(v.id)).map((v) => v.id).filter((x) => typeof x === 'string' && x);
+      expired = versionsOf(current).filter((v) => !kept.has(v.id) && typeof v.id === 'string' && v.id);
     }
-    const live = versionsOf(current).filter((v) => !expired.includes(v.id));
+    const expiredIds = expired.map((v) => v.id);
+    const live = versionsOf(current).filter((v) => !expiredIds.includes(v.id));
 
     // Decide on the cap BEFORE uploading anything or spending a number.
-    if (live.length >= MAX_VERSIONS && !live.some((v) => kindOf(v) === 'auto')) {
+    if (live.length >= MAX_VERSIONS && !live.some(evictable)) {
       return res.status(409).json(limitBody());
     }
 
     await rehostSnapshotImages(blocks, req.workspace._id, req.params.contentNumber);
 
-    if (expired.length) {
-      await Content.updateOne(filter, { $pull: { versions: { id: { $in: expired } } } });
+    if (expiredIds.length) {
+      await Content.updateOne(filter, { $pull: { versions: { id: { $in: expiredIds } } } });
     }
 
     // Allocate the sequence number. The counter only grows, so a number is
@@ -217,9 +235,10 @@ async function storeSnapshot(filter, workspace, contentNumber, input) {
       const dup = versionsOf(now).find((v) => v.id === id);
       if (dup) return res.status(200).json({ version: dup, versions: versionsOf(now) });
       if (versionsOf(now).length >= MAX_VERSIONS) {
-        // Full: only an automatic snapshot may make room, oldest first.
-        // One without an id cannot be addressed, so it is never the victim.
-        const autos = versionsOf(now).filter((v) => kindOf(v) === 'auto' && typeof v.id === 'string' && v.id);
+        // Full: only an automatic snapshot may make room, oldest first, and
+        // never the one being restored. One without an id cannot be
+        // addressed, so it is never the victim.
+        const autos = versionsOf(now).filter((v) => evictable(v) && typeof v.id === 'string' && v.id);
         if (!autos.length) return res.status(409).json(limitBody());
         const victim = autos.reduce((a, b) => ((Number(b.timestamp) || 0) < (Number(a.timestamp) || 0) ? b : a));
         await Content.updateOne(filter, { $pull: { versions: { id: victim.id } } });
@@ -234,6 +253,8 @@ async function storeSnapshot(filter, workspace, contentNumber, input) {
       version: versions.find((v) => v.id === id) || version,
       versions,
       ...(evicted ? { evicted } : {}),
+      // QA R5 B124: what the plan's window removed, so the editor can say so.
+      ...(expired.length ? { expired: expired.map((v) => ({ id: v.id, label: v.label || '', seq: v.seq })), retentionDays } : {}),
     });
   }
 }
@@ -246,8 +267,12 @@ const createVersion = async (req, res) => {
       return res.status(400).json({ error: 'id must be 1-64 url-safe characters' });
     }
     // The client's timestamp is not taken here: the server clock orders them.
+    // keepId only protects a row (compared with the stored ids, never used in
+    // a query), so anything but a short string is ignored, never a 400 that
+    // would block the restore it belongs to.
+    const keepId = typeof body.keepId === 'string' && body.keepId.length <= 200 ? body.keepId : undefined;
     const r = await storeSnapshot(docFilterOf(req), req.workspace, req.params.contentNumber, {
-      id: body.id, kind: body.kind, label: body.label, blocks: body.blocks,
+      id: body.id, kind: body.kind, label: body.label, blocks: body.blocks, keepId,
     });
     res.status(r.statusCode).json(r.body);
   } catch (err) {

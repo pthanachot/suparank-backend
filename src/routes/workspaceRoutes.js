@@ -127,9 +127,13 @@ router.put('/:workspaceNumber/content/:contentNumber/review-list/items/:itemId',
 // Comments under content. B4: add/update mutate the locked doc's comments[] —
 // gate them like updateContent (rejectIfLocked). DELETE stays exempt (a member
 // may still remove a comment on a locked doc, same delete-a-locked-resource rule).
+// QA R5: editing a comment's text and deleting it are further limited, in the
+// controller, to its author or an editor (contentController.mayManageComment).
 router.post('/:workspaceNumber/content/:contentNumber/comments', rwr, rp('content', 'comment'), rejectIfLocked(null, contentLockResolver), contentController.addComment);
 router.put('/:workspaceNumber/content/:contentNumber/comments/:commentId', rwr, rp('content', 'comment'), rejectIfLocked(null, contentLockResolver), contentController.updateComment);
 router.delete('/:workspaceNumber/content/:contentNumber/comments/:commentId', rwr, rp('content', 'comment'), contentController.deleteComment);
+// QA R5 B31: reply to a comment. Same gate as adding one.
+router.post('/:workspaceNumber/content/:contentNumber/comments/:commentId/replies', rwr, rp('content', 'comment'), rejectIfLocked(null, contentLockResolver), contentController.addReply);
 
 // Version snapshots under content (QA B71/B51/B62): a server-owned
 // sub-resource like comments. Same permission and lock as the document PUT;

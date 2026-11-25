@@ -108,10 +108,14 @@ const versionSnapshotSchema = new mongoose.Schema(
   { _id: false }
 );
 
+// QA R5: authorId (the writer's user id) decides who may edit or delete a
+// comment (contentController.mayManageComment). Absent on comments written
+// before it existed; those are matched on authorEmail.
 const commentReplySchema = new mongoose.Schema(
   {
     id: { type: String, required: true },
     text: { type: String, required: true },
+    authorId: String,
     authorEmail: { type: String, required: true },
     authorName: String,
     createdAt: { type: Number, required: true },
@@ -125,6 +129,7 @@ const commentSchema = new mongoose.Schema(
     blockId: { type: String, required: true },
     selectedText: String,
     text: { type: String, required: true },
+    authorId: String,
     authorEmail: { type: String, required: true },
     authorName: String,
     createdAt: { type: Number, required: true },
@@ -626,8 +631,10 @@ contentSchema.statics.findSummariesByWorkspace = function (workspaceId, { status
   const query = { workspaceId };
   if (status) query.status = status;
   if (folder) query.folder = folder;
+  // articleQuotaState (QA R5 B89): the list's delete confirm says a lifetime
+  // article is not given back only for an article that used one.
   return this.find(query)
-    .select('contentNumber title slug description targetKeywords country device score wordCount status folder platform contentType analysisStatus analyzedAt publishedAt scheduledAt locked createdOnPlan favoritedBy createdAt updatedAt')
+    .select('contentNumber title slug description targetKeywords country device score wordCount status folder platform contentType analysisStatus analyzedAt publishedAt scheduledAt locked createdOnPlan articleQuotaState favoritedBy createdAt updatedAt')
     .sort({ updatedAt: -1 });
 };
 

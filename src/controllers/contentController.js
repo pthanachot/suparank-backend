@@ -182,11 +182,13 @@ const createContent = async (req, res) => {
     }
 
     // Phase 11: enforce the tier's version-retention window on save (org-scoped
-    // only — personal workspaces keep the count-cap-only behaviour).
+    // only — personal workspaces keep the count-cap-only behaviour). QA R5
+    // B124: only automatic copies expire, as on POST /versions.
     let retainedVersions = versions || [];
     if (orgId && Array.isArray(retainedVersions) && retainedVersions.length > 1) {
       const { config } = await tierService.getOrgTierConfig(orgId);
-      retainedVersions = pruneVersions(retainedVersions, config?.contentVersionHistoryDays);
+      const { kindOf } = require('./contentVersionController');
+      retainedVersions = pruneVersions(retainedVersions, config?.contentVersionHistoryDays, undefined, { keep: (v) => kindOf(v) === 'manual' });
     }
 
     const articleQuotaCtx = quotaCtxFromReq(req.tierQuota, req.body.quotaSource);
@@ -528,12 +530,20 @@ const updateContent = async (req, res) => {
     // look current and opening an article never moves the revision.
     // Evaluated per attempt: dropContent below can turn a body save into one
     // without content.
+    // QA R5 B32: a write of the derived numbers only (the editor's score
+    // sync, or a done article's autosave once its unchanged body is dropped)
+    // is not an edit. The article list shows and sorts by updatedAt ("last
+    // edited"), so it must not move it, exactly as setFavorite does.
+    const metricsOnly = () => {
+      const keys = Object.keys(updates);
+      return keys.length > 0 && keys.every((k) => k === 'score' || k === 'wordCount');
+    };
     const writeOnce = (guardDone) => {
       const body = touchesContent(updates);
       return Content.findOneAndUpdate(
         { ...docFilter, ...(body ? revisionFilter(baseRevision, writer) : {}), ...(guardDone ? { status: { $ne: 'done' } } : {}), ...(body ? aiRunLock.writeFilter(writer) : {}) },
         body ? revisionUpdate(updates, writer) : { $set: updates },
-        { new: true, runValidators: true }
+        { new: true, runValidators: true, ...(metricsOnly() ? { timestamps: false } : {}) }
       );
     };
     let content = await writeOnce(doneGuarded);
@@ -663,14 +673,25 @@ const updateContent = async (req, res) => {
 
 // ─── DELETE CONTENT ────────────────────────────────────────────
 
+// QA R5 B89: what a delete refused by the AI run lock is told.
+const DELETE_RUN_ACTIVE_MESSAGE = 'The AI is editing this article right now. Wait for it to finish, then delete it.';
+
 const deleteContent = async (req, res) => {
   try {
     const workspace = req.workspace;
+    const filter = { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) };
 
-    const content = await Content.findOneAndDelete({
-      workspaceId: workspace._id,
-      contentNumber: Number(req.params.contentNumber),
-    });
+    // QA R5 B89: never delete an article an AI run is writing to (its edits
+    // and its charge would land on nothing). Checked BEFORE the delete: the
+    // delete's cascade removes the article's conversations first, so a
+    // refusal decided inside the delete could leave the article without them.
+    // Projection + { lean } as arguments, like the done-lock reads above.
+    const held = await Content.findOne(filter, { aiRun: 1 }, { lean: true });
+    if (held && aiRunLock.isActive(held.aiRun)) {
+      return res.status(409).json({ error: DELETE_RUN_ACTIVE_MESSAGE, code: 'AI_RUN_ACTIVE' });
+    }
+
+    const content = await Content.findOneAndDelete(filter);
     if (!content) {
       return res.status(404).json({ error: 'Content not found' });
     }
@@ -719,31 +740,97 @@ const setFavorite = async (req, res) => {
 // ─── ADD COMMENT ──────────────────────────────────────────────
 
 const User = require('../models/User');
+const { can } = require('../middleware/permissions.policy');
+
+const COMMENT_NOT_YOURS = 'You can only change or delete your own comments.';
+
+// QA R5 review: limits that keep an article from being pushed toward
+// MongoDB's 16 MB document limit through its comments. The JSON body limit is
+// 10 MB, and content.comment is held by viewers and agency clients too.
+const MAX_COMMENT_CHARS = 5000;
+const MAX_REPLIES_PER_COMMENT = 100;
+const MAX_BLOCK_ID_CHARS = 200;
+const COMMENT_TOO_LONG = `A comment can be at most ${MAX_COMMENT_CHARS.toLocaleString('en-US')} characters.`;
+const REPLY_TOO_LONG = `A reply can be at most ${MAX_COMMENT_CHARS.toLocaleString('en-US')} characters.`;
+const TOO_MANY_REPLIES = `This comment has ${MAX_REPLIES_PER_COMMENT} replies, which is the limit. Start a new comment to go on.`;
+
+// QA R5 review round 2: the caps above still let one commenter fill an
+// article. 555 comments of 5,000 Thai characters (3 bytes each in UTF-8) with
+// a 5,000-character quote reach MongoDB's 16 MB document limit inside one
+// rate-limit window, and then the owner's saves and Save version fail with a
+// 500. So a write that can grow the article through its comments (a new
+// comment, a reply, a reworded comment) only lands while the whole stored
+// article is under this budget. The check is in the write's own filter, so
+// parallel requests cannot all pass it the way they could a read before the
+// write. Half the hard limit leaves the other half for the article itself:
+// its blocks, 10 versions and 20 audits are a few MB for a long article.
+// $bsonSize needs MongoDB 4.4 or later.
+const COMMENTS_DOC_BUDGET_BYTES = 8 * 1024 * 1024;
+// A new object per query: mongoose casts a $expr in place.
+const underCommentsBudget = () => ({ $expr: { $lt: [{ $bsonSize: '$$ROOT' }, COMMENTS_DOC_BUDGET_BYTES] } });
+const COMMENTS_FULL = 'This article has too many comments to add more. Delete some old comments first.';
+const COMMENTS_FULL_EDIT = 'This article has too many comments to change this one. Delete some old comments first.';
+
+/**
+ * QA R5: who may edit or delete a comment. Its author, or a role that edits
+ * the workspace's content (owner, admin, editor: the policy's content.edit).
+ * content.comment alone (viewers, agency clients) covers their own comments
+ * only. Resolving and reopening stay open to every commenter.
+ * Authorship is the stored authorId; a comment written before authorId
+ * existed is matched on its author's email against the user's CURRENT email,
+ * read here (never taken from the request).
+ */
+async function mayManageComment(req, comment) {
+  if (can(req.workspaceRole, 'content.edit')) return true;
+  if (!comment) return false;
+  if (comment.authorId) return String(comment.authorId) === String(req.user.userId);
+  if (!comment.authorEmail) return false;
+  const me = await User.findById(req.user.userId).select('email').lean();
+  return !!me?.email && me.email.toLowerCase() === String(comment.authorEmail).toLowerCase();
+}
+
+/** The one stored comment `commentId` on this article (null when it is gone). */
+async function findComment(filter, commentId) {
+  const doc = await Content.findOne(filter, { comments: { $elemMatch: { id: commentId } } }, { lean: true });
+  if (!doc) return { found: false, comment: null };
+  return { found: true, comment: Array.isArray(doc.comments) && doc.comments[0] ? doc.comments[0] : null };
+}
 
 const addComment = async (req, res) => {
   try {
     const workspace = req.workspace;
 
     const { blockId, selectedText, text } = req.body;
-    if (!blockId || !text) return res.status(400).json({ error: 'blockId and text are required' });
+    if (typeof blockId !== 'string' || !blockId || blockId.length > MAX_BLOCK_ID_CHARS || typeof text !== 'string' || !text) {
+      return res.status(400).json({ error: 'blockId and text are required' });
+    }
+    if (text.length > MAX_COMMENT_CHARS) return res.status(400).json({ error: COMMENT_TOO_LONG, code: 'COMMENT_TOO_LONG' });
 
     const user = await User.findById(req.user.userId).select('email profile.name').lean();
     const comment = {
       id: 'c' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
       blockId,
-      selectedText: selectedText || undefined,
+      // Only a quote of the commented text (the panel shows 80 characters), so
+      // a long selection is shortened rather than refused.
+      selectedText: typeof selectedText === 'string' && selectedText ? selectedText.slice(0, MAX_COMMENT_CHARS) : undefined,
       text,
+      authorId: String(req.user.userId),
       authorEmail: user?.email || req.user.email,
       authorName: user?.profile?.name || undefined,
       createdAt: Date.now(),
     };
 
+    const filter = { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) };
     const content = await Content.findOneAndUpdate(
-      { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) },
+      { ...filter, ...underCommentsBudget() },
       { $push: { comments: comment } },
-      { new: true }
+      { new: true, projection: { _id: 1 } }
     );
-    if (!content) return res.status(404).json({ error: 'Content not found' });
+    if (!content) {
+      // Nothing matched: no such article, or one over the budget.
+      if (await Content.exists(filter)) return res.status(409).json({ error: COMMENTS_FULL, code: 'COMMENTS_FULL' });
+      return res.status(404).json({ error: 'Content not found' });
+    }
 
     res.json({ comment });
   } catch (err) {
@@ -759,18 +846,39 @@ const updateComment = async (req, res) => {
     const workspace = req.workspace;
 
     const { commentId } = req.params;
+    const filter = { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) };
     const update = {};
-    if (req.body.text !== undefined) update['comments.$.text'] = req.body.text;
+    if (req.body.text !== undefined) {
+      if (typeof req.body.text !== 'string' || !req.body.text.trim()) return res.status(400).json({ error: 'text must be a non-empty string' });
+      if (req.body.text.length > MAX_COMMENT_CHARS) return res.status(400).json({ error: COMMENT_TOO_LONG, code: 'COMMENT_TOO_LONG' });
+      update['comments.$.text'] = req.body.text;
+    }
     if (req.body.resolvedAt !== undefined) update['comments.$.resolvedAt'] = req.body.resolvedAt;
 
     if (Object.keys(update).length === 0) return res.status(400).json({ error: 'No fields to update' });
 
+    // QA R5: rewording a comment is its author's (or an editor's) call.
+    const rewording = update['comments.$.text'] !== undefined;
+    if (rewording) {
+      const { comment } = await findComment(filter, commentId);
+      if (!comment) return res.status(404).json({ error: 'Content or comment not found' });
+      if (!(await mayManageComment(req, comment))) return res.status(403).json({ error: COMMENT_NOT_YOURS, code: 'COMMENT_NOT_YOURS' });
+    }
+
+    // A reword can grow the article (up to 5,000 characters per comment), so
+    // it takes the same budget as a new comment. Resolving and reopening do
+    // not, and stay open on a full article.
     const content = await Content.findOneAndUpdate(
-      { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber), 'comments.id': commentId },
+      { ...filter, 'comments.id': commentId, ...(rewording ? underCommentsBudget() : {}) },
       { $set: update },
-      { new: true }
+      { new: true, projection: { comments: 1 } }
     );
-    if (!content) return res.status(404).json({ error: 'Content or comment not found' });
+    if (!content) {
+      if (rewording && (await findComment(filter, commentId)).comment) {
+        return res.status(409).json({ error: COMMENTS_FULL_EDIT, code: 'COMMENTS_FULL' });
+      }
+      return res.status(404).json({ error: 'Content or comment not found' });
+    }
 
     const updated = content.comments.find(c => c.id === commentId);
     res.json({ comment: updated });
@@ -785,11 +893,21 @@ const updateComment = async (req, res) => {
 const deleteComment = async (req, res) => {
   try {
     const workspace = req.workspace;
+    const filter = { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) };
+
+    // QA R5: only its author or an editor may delete a comment. One that is
+    // already gone (deleted in another tab) is not refused: the delete below
+    // is the same harmless no-op it always was.
+    const { found, comment } = await findComment(filter, req.params.commentId);
+    if (!found) return res.status(404).json({ error: 'Content not found' });
+    if (comment && !(await mayManageComment(req, comment))) {
+      return res.status(403).json({ error: COMMENT_NOT_YOURS, code: 'COMMENT_NOT_YOURS' });
+    }
 
     const content = await Content.findOneAndUpdate(
-      { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) },
+      filter,
       { $pull: { comments: { id: req.params.commentId } } },
-      { new: true }
+      { new: true, projection: { _id: 1 } }
     );
     if (!content) return res.status(404).json({ error: 'Content not found' });
 
@@ -797,6 +915,57 @@ const deleteComment = async (req, res) => {
   } catch (err) {
     console.error('deleteComment error:', err.message);
     res.status(500).json({ error: 'Failed to delete comment' });
+  }
+};
+
+// ─── REPLY TO A COMMENT (QA R5 B31) ───────────────────────────
+
+/** POST /content/:n/comments/:commentId/replies { text } → { reply, comment }.
+ *  Same permission as adding a comment (content.comment). */
+const addReply = async (req, res) => {
+  try {
+    const workspace = req.workspace;
+    const { commentId } = req.params;
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    if (!text) return res.status(400).json({ error: 'A reply needs some text.' });
+    if (text.length > MAX_COMMENT_CHARS) return res.status(400).json({ error: REPLY_TOO_LONG, code: 'COMMENT_TOO_LONG' });
+
+    const user = await User.findById(req.user.userId).select('email profile.name').lean();
+    const reply = {
+      id: 'r' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+      text,
+      authorId: String(req.user.userId),
+      authorEmail: user?.email || req.user.email,
+      authorName: user?.profile?.name || undefined,
+      createdAt: Date.now(),
+    };
+
+    // The reply cap is part of the write: it only matches a comment that
+    // still has room (no reply at the last allowed index), so two replies
+    // racing at 99 cannot both land. The article's byte budget too.
+    const filter = { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) };
+    const content = await Content.findOneAndUpdate(
+      { ...filter, comments: { $elemMatch: { id: commentId, [`replies.${MAX_REPLIES_PER_COMMENT - 1}`]: { $exists: false } } }, ...underCommentsBudget() },
+      { $push: { 'comments.$.replies': reply } },
+      { new: true, projection: { comments: 1 } }
+    );
+    if (!content) {
+      const { found, comment: full } = await findComment(filter, commentId);
+      if (!found) return res.status(404).json({ error: 'Content not found' });
+      // The code tells the editor the comment is gone (deleted in another tab
+      // or by a teammate), unlike a 404 from a server with no replies route.
+      if (!full) return res.status(404).json({ error: 'Content or comment not found', code: 'COMMENT_NOT_FOUND' });
+      if (Array.isArray(full.replies) && full.replies.length >= MAX_REPLIES_PER_COMMENT) {
+        return res.status(400).json({ error: TOO_MANY_REPLIES, code: 'TOO_MANY_REPLIES' });
+      }
+      return res.status(409).json({ error: COMMENTS_FULL, code: 'COMMENTS_FULL' });
+    }
+
+    const comment = content.comments.find((c) => c.id === commentId);
+    res.json({ reply, comment });
+  } catch (err) {
+    console.error('addReply error:', err.message);
+    res.status(500).json({ error: 'Failed to add reply' });
   }
 };
 
@@ -1504,6 +1673,6 @@ const getMovement = async (req, res) => {
   }
 };
 
-module.exports = { listContents, getContent, getAvailableLinks, getMovement, createContent, updateContent, deleteContent, setFavorite, addComment, updateComment, deleteComment, runAudit, runWritingQualityAudit,
+module.exports = { listContents, getContent, getAvailableLinks, getMovement, createContent, updateContent, deleteContent, setFavorite, addComment, updateComment, deleteComment, addReply, runAudit, runWritingQualityAudit,
   // Exported for test coverage (cost-ledger usage capture). Not part of the runtime API surface.
   streamAudit };

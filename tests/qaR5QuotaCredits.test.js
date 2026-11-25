@@ -1089,32 +1089,37 @@ test('B102: the link inventory drops sign-in, account, cart and checkout pages, 
   assert.ok(allow.includes('https://site.test/thank-you'));
 }));
 
+// QA R5 follow-up (N6) and last round (Y3): a search on an article whose kept
+// results were found on an older draft ('olddraft1'). Two candidate pages;
+// the engine finds the beans page, or nothing.
+const N6_KEPT = { suggestions: [{ url: 'https://site.test/guide', title: 'Guide', anchor: 'grind size', section: 'Intro', snippet: '', relevance: 'high', score: 1 }], foundAt: new Date('2026-11-25T08:00:00Z'), draftSig: 'olddraft1' };
+async function runKeptSearch(stub, { linked, engineFinds, keptNow = N6_KEPT, draftSig = 'newdraft2', sections = [{ heading: 'Intro', text: 'x' }] }) {
+  const writes = [];
+  let engineRuns = 0;
+  stub(Content, 'findByNumber', async () => ({ _id: 'c1', contentNumber: 1, workspaceId: 'w1', locked: false, targetKeywords: ['coffee grind size'], country: 'US', language: 'en', internalLinkSuggestions: keptNow }));
+  stub(Content, 'updateOne', async (...a) => { writes.push(a); return {}; });
+  stub(b2cb, 'buildAvailableLinks', async (_ws, _kw, _sec, { exclude = null } = {}) => ['https://site.test/guide', 'https://site.test/beans']
+    .filter((url) => !(exclude && exclude(url))).map((url) => ({ url, title: url, relevance: 'high' })));
+  stub(creditService, 'deductForRequest', async () => ({}));
+  const realFetch = global.fetch;
+  global.fetch = async () => {
+    engineRuns++;
+    const suggestions = engineFinds ? [{ url: 'https://site.test/beans', title: 'Beans', anchor: 'beans', section: 'Intro', snippet: '', relevance: 'high', score: 1 }] : [];
+    return { ok: true, status: 200, text: async () => JSON.stringify({ suggestions, count: suggestions.length }) };
+  };
+  const res = makeRes();
+  try {
+    await analysisController.internalLinks({ params: { contentNumber: 1 }, workspace: { _id: 'w1' }, user: { userId: 'u1' }, body: { sections, linked, draftSig } }, res);
+  } finally {
+    global.fetch = realFetch;
+  }
+  return { res, writes, engineRuns };
+}
+
 // QA R5 follow-up (N6): a free empty search ran on this draft, so the kept
 // results are current for it; a reload no longer says the draft changed.
 test('B102 follow-up N6: a search that finds nothing new moves the kept results\' draft signature, and only then', () => withStubs(async (stub) => {
-  const kept = { suggestions: [{ url: 'https://site.test/guide', title: 'Guide', anchor: 'grind size', section: 'Intro', snippet: '', relevance: 'high', score: 1 }], foundAt: new Date('2026-11-25T08:00:00Z'), draftSig: 'olddraft1' };
-  const run = async ({ linked, engineFinds, keptNow = kept, draftSig = 'newdraft2' }) => {
-    const writes = [];
-    let engineRuns = 0;
-    stub(Content, 'findByNumber', async () => ({ _id: 'c1', contentNumber: 1, workspaceId: 'w1', locked: false, targetKeywords: ['coffee grind size'], country: 'US', language: 'en', internalLinkSuggestions: keptNow }));
-    stub(Content, 'updateOne', async (...a) => { writes.push(a); return {}; });
-    stub(b2cb, 'buildAvailableLinks', async (_ws, _kw, _sec, { exclude = null } = {}) => ['https://site.test/guide', 'https://site.test/beans']
-      .filter((url) => !(exclude && exclude(url))).map((url) => ({ url, title: url, relevance: 'high' })));
-    stub(creditService, 'deductForRequest', async () => ({}));
-    const realFetch = global.fetch;
-    global.fetch = async () => {
-      engineRuns++;
-      const suggestions = engineFinds ? [{ url: 'https://site.test/beans', title: 'Beans', anchor: 'beans', section: 'Intro', snippet: '', relevance: 'high', score: 1 }] : [];
-      return { ok: true, status: 200, text: async () => JSON.stringify({ suggestions, count: suggestions.length }) };
-    };
-    const res = makeRes();
-    try {
-      await analysisController.internalLinks({ params: { contentNumber: 1 }, workspace: { _id: 'w1' }, user: { userId: 'u1' }, body: { sections: [{ heading: 'Intro', text: 'x' }], linked, draftSig } }, res);
-    } finally {
-      global.fetch = realFetch;
-    }
-    return { res, writes, engineRuns };
-  };
+  const run = (opts) => runKeptSearch(stub, opts);
   const moved = [{ _id: 'c1' }, { $set: { 'internalLinkSuggestions.draftSig': 'newdraft2' } }];
   // Every candidate already linked: no engine run, the signature moves.
   let r = await run({ linked: ['https://site.test/guide', 'https://site.test/beans'] });
@@ -1134,6 +1139,64 @@ test('B102 follow-up N6: a search that finds nothing new moves the kept results\
   assert.equal(r.writes.length, 1);
   assert.equal(r.writes[0][1].$set.internalLinkSuggestions.draftSig, 'newdraft2');
 }));
+
+// QA R5 last round (Y3): an empty search also follows a rewrite that took a
+// suggested phrase out (that page is searched again and its phrase is gone).
+// The kept signature moves only while every kept suggestion still fits the
+// draft: its page linked, or its phrase still in the text the search ran on.
+// Otherwise a reload hid "Your draft changed since these were found" and
+// showed the out-of-date suggestion as current.
+test('B102 last round Y3: an empty search moves the kept signature only while every kept suggestion is linked or its phrase is in the draft', () => withStubs(async (stub) => {
+  const two = { ...N6_KEPT, suggestions: [...N6_KEPT.suggestions, { url: 'https://site.test/beans', title: 'Beans', anchor: 'coffee beans', section: 'Intro', snippet: '', relevance: 'medium', score: 0.5 }] };
+  const run = (linked, text, more = {}) => runKeptSearch(stub, { keptNow: two, linked, engineFinds: false, sections: [{ heading: 'Intro', text }], ...more });
+  const moved = [{ _id: 'c1' }, { $set: { 'internalLinkSuggestions.draftSig': 'newdraft2' } }];
+  // The rewrite took "grind size" out and neither page is linked: no write.
+  let r = await run([], 'Pick the grind first, then the coffee beans.');
+  assert.equal(r.engineRuns, 1);
+  assert.equal(r.res.body.charged, false);
+  assert.deepEqual(r.writes, []);
+  // Both phrases still there (any case, any white space, any section): it moves.
+  r = await runKeptSearch(stub, { keptNow: two, linked: [], engineFinds: false, sections: [{ heading: 'Intro', text: 'Nothing here.' }, { heading: 'Beans', text: 'Pick the Grind\n size, then the coffee beans.' }] });
+  assert.deepEqual(r.writes, [moved]);
+  // The guide is linked (its phrase may be gone), the beans phrase is there: it moves.
+  r = await run(['https://site.test/guide/'], 'Read our guide, then pick the coffee beans.');
+  assert.deepEqual(r.writes, [moved]);
+  // The guide is linked, the beans phrase is only part of a word: no write.
+  r = await run(['https://site.test/guide'], 'Read our guide, then pick the coffee beansprouts.');
+  assert.deepEqual(r.writes, []);
+  // Every candidate linked (no engine run): the same rule, and both are linked.
+  r = await run(['https://site.test/guide', 'https://site.test/beans'], 'x');
+  assert.equal(r.engineRuns, 0);
+  assert.deepEqual(r.writes, [moved]);
+  // An editor that sends no list (an older build): only the phrases count.
+  r = await run(undefined, 'Pick the grind size and the coffee beans.');
+  assert.deepEqual(r.writes, [moved]);
+  r = await run(undefined, 'Pick the coffee beans.');
+  assert.deepEqual(r.writes, []);
+}));
+
+test('B102 last round Y3: anchorInSections is the editor\'s test (InternalLinksPanel.test.tsx runs the same cases)', () => {
+  const { anchorInSections } = analysisController;
+  const sec = (...texts) => texts.map((text, i) => ({ heading: `H${i}`, text }));
+  // Any case, white space read as one space, in any section.
+  assert.equal(anchorInSections(sec('Pick the Grind\n  Size first.'), 'grind size'), true);
+  assert.equal(anchorInSections(sec('Nothing here.', 'Then (grind size).'), 'grind  size'), true);
+  assert.equal(anchorInSections(sec("Un café crème, s'il vous plaît."), 'café crème'), true);
+  // Whole words only, as the editor's Insert matches.
+  assert.equal(anchorInSections(sec('Pick the grind sizes.'), 'grind size'), false);
+  assert.equal(anchorInSections(sec('A regrind size chart.'), 'grind size'), false);
+  assert.equal(anchorInSections(sec('Deux cafés crèmes.'), 'café crème'), false);
+  assert.equal(anchorInSections(sec('grind_size and grind size2'), 'grind size'), false);
+  assert.equal(anchorInSections(sec('grind sizes, then grind size'), 'grind size'), true);
+  // Never a heading or an empty phrase.
+  assert.equal(anchorInSections([{ heading: 'Grind size', text: 'Pick it first.' }], 'grind size'), false);
+  assert.equal(anchorInSections(sec('Pick the grind size.'), '  '), false);
+  assert.equal(anchorInSections([], 'grind size'), false);
+  // A malformed request is no match, and never throws.
+  assert.equal(anchorInSections('not a list', 'grind size'), false);
+  assert.equal(anchorInSections([null, { heading: 'H', text: 42 }], 'grind size'), false);
+  assert.equal(anchorInSections(sec('grind size'), undefined), false);
+});
 
 // QA R5 follow-up (N5): the pages the draft links were taken out AFTER the
 // top-30 cut, so a draft linking 25 of its 30 best pages got 5 candidates and

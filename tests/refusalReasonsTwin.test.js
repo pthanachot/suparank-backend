@@ -16,8 +16,9 @@ const {
   QUESTION_TIMEOUT_STOP, QUESTION_TIMEOUT_KEPT_LINE, QUESTION_TIMEOUT_NOTHING_LINE,
   PLAN_TIMEOUT_STOP, PLAN_TIMEOUT_KEPT_LINE, PLAN_TIMEOUT_NOTHING_LINE, NOT_CHARGED_TAIL, NOTHING_CHANGED_TAIL,
   FEE_NOTE_NO_NEW_LINKS, FEE_NOTE_NOTHING_NEW, FEE_NOTE_CHARGED,
-  STOPPED_LINE, STOPPED_KEPT_LINE, STOPPED_PLAN_LINE, STOPPED_NOT_CHARGED, STOPPED_CHARGED_LEAD,
+  STOPPED_LINE, ARTICLE_USED_FREE, ARTICLE_USED_MONTHLY, stoppedRunSummary,
 } = require('../src/services/commandRunReply');
+const AiThreadMessage = require('../src/models/AiThreadMessage');
 
 const FE = path.join(__dirname, '../../suparank/components/editor/layout');
 const read = (file) => fs.readFileSync(path.join(FE, file), 'utf8');
@@ -99,21 +100,51 @@ test('the B81 fee sentence (live note, stored row) is built from the same parts'
     'the frontend assembles the sentence as the backend does');
 });
 
-test('a stopped typed run reads the same live and stored (p9 follow-up, E2E E7)', (t) => {
+test('a stopped typed run: the stored row and meta the editor words (p9 follow-up E7, last round Y5)', (t) => {
   if (!frontendOrSkip(t)) return;
-  // Frontend components/editor/runOutcome.ts stoppedRunLine and
-  // commandRunReply.js stoppedRunLine.
+  // p9 last round (Y5): the backend stores reported speech for the model and
+  // meta.stopped; the editor builds the writer's line (runOutcome.ts
+  // stoppedRunLine, live and in the history via stoppedLineOfRow). So the
+  // twins are the meta.stopped kinds, and the row must be a "(run summary: …)"
+  // line the history maps (EditorChatBar RUN_SUMMARY_RE), never shown raw.
   const src = read('../runOutcome.ts');
   const constant = (name) => {
     const m = new RegExp(`export const ${name} = "((?:[^"\\\\]|\\\\.)*)";`).exec(src);
     assert.ok(m, `${name} not found`);
     return m[1];
   };
-  assert.strictEqual(constant('STOPPED_KEPT_LINE'), STOPPED_KEPT_LINE);
-  assert.strictEqual(constant('STOPPED_PLAN_LINE'), STOPPED_PLAN_LINE);
+  // A command's stopped line (STOPPED_LINE) is the editor's "nothing" lead.
   assert.strictEqual(constant('STOPPED_NOTHING_LINE'), STOPPED_LINE);
-  assert.strictEqual(constant('STOPPED_NOT_CHARGED'), STOPPED_NOT_CHARGED);
-  assert.strictEqual(constant('STOPPED_CHARGED_LEAD'), STOPPED_CHARGED_LEAD);
-  assert.match(src, /return `\$\{STOPPED_CHARGED_LEAD\} \$\{charged\} credit\$\{charged === 1 \? "" : "s"\} for this run\.`;/,
-    'the frontend assembles the charge sentence as the backend does');
+  const kinds = /export const STOPPED_KINDS = \[([^\]]*)\] as const;/.exec(src);
+  assert.ok(kinds, 'STOPPED_KINDS not found');
+  const feKinds = [...kinds[1].matchAll(/"([a-z]+)"/g)].map((m) => m[1]).sort();
+  assert.deepStrictEqual(feKinds, [...AiThreadMessage.schema.path('meta.stopped').enumValues].sort(), 'meta.stopped kinds differ');
+  assert.match(src, /\(STOPPED_KINDS as readonly unknown\[\]\)\.includes\(kind\)/, 'stoppedLineOfRow reads the kinds from STOPPED_KINDS');
+  const re = /const RUN_SUMMARY_RE = \/(.+)\/;/.exec(read('EditorChatBar.tsx'));
+  assert.ok(re, 'RUN_SUMMARY_RE not found');
+  const runSummary = new RegExp(re[1]);
+  for (const row of [stoppedRunSummary({ kept: true, docWrites: 2 }), stoppedRunSummary({ kept: false, planning: true }), stoppedRunSummary({ kept: false })]) {
+    assert.match(row, runSummary, `${row} is not a run summary the history maps`);
+    assert.doesNotMatch(row, /charged|credit/i, 'no charge sentence in the model\'s memory');
+  }
+});
+
+test('a run that used one of the writer\'s articles says so, live and stored (p9 last round, Y1)', (t) => {
+  if (!frontendOrSkip(t)) return;
+  // Frontend runOutcome.ts ARTICLE_USED_* / withArticleUsed and
+  // commandRunReply.js ARTICLE_USED_* / withArticleUsed; the kinds on the wire
+  // (Stop answer, `article_used`, meta.articleUsed) are the model's enum.
+  const src = read('../runOutcome.ts');
+  const constant = (name) => {
+    const m = new RegExp(`export const ${name} = "((?:[^"\\\\]|\\\\.)*)";`).exec(src);
+    assert.ok(m, `${name} not found`);
+    return m[1];
+  };
+  assert.strictEqual(constant('ARTICLE_USED_FREE'), ARTICLE_USED_FREE);
+  assert.strictEqual(constant('ARTICLE_USED_MONTHLY'), ARTICLE_USED_MONTHLY);
+  assert.match(src, /return used \? `\$\{line\} \$\{used\}` : line;/, 'the frontend appends the sentence as the backend does');
+  const type = /export type ArticleUsed = ([^;]+);/.exec(src);
+  assert.ok(type, 'ArticleUsed not found');
+  const feKinds = [...type[1].matchAll(/"([a-z]+)"/g)].map((m) => m[1]).sort();
+  assert.deepStrictEqual(feKinds, [...AiThreadMessage.schema.path('meta.articleUsed').enumValues].sort(), 'article kinds differ');
 });

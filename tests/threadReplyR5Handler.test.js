@@ -235,7 +235,10 @@ test('E7: a typed run the writer stopped after an edit: kept, charged, said live
   assert.equal(stopAnswer.status, 'ok');
   assert.equal(stopAnswer.kept, true);
   assert.ok(stopAnswer.charged > 0, 'a run that wrote is charged');
-  assert.equal(row.text, `Stopped. The edits the AI made before you stopped it are kept. You were charged ${stopAnswer.charged} credits for this run.`);
+  // p9 last round (Y5): reported speech for the model; the history builds the
+  // writer's line from meta (stopped, charged).
+  assert.equal(row.text, '(run summary: stopped by the writer; 1 document edit was kept)');
+  assert.equal(row.meta.stopped, 'kept');
   assert.equal(row.meta.charged, stopAnswer.charged);
   assert.doesNotMatch(row.text, /interrupted/);
 });
@@ -243,7 +246,8 @@ test('E7: a typed run the writer stopped after an edit: kept, charged, said live
 test('E7: a typed run stopped before any edit: nothing changed, not charged', async () => {
   const row = await runCommand({ script: [U, userStop(), U], body: TYPED });
   assert.deepEqual(current.captured.stopRes.body, { status: 'ok', charged: 0, kept: false });
-  assert.equal(row.text, 'Stopped. Nothing was changed. You were not charged for this run.');
+  assert.equal(row.text, '(run summary: stopped by the writer before any document change)');
+  assert.equal(row.meta.stopped, 'nothing');
   assert.equal(row.meta.charged, 0);
 });
 

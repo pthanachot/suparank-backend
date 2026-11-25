@@ -38,7 +38,7 @@ const { blocksToMarkdown } = require('./blocksToMarkdown');
 const brandService = require('./brandService');
 const { createTarGz } = require('../utils/tar');
 const { safeHref } = require('../utils/sanitizeBlockHtml');
-const { toClientThreadMessage } = require('./threadService');
+const { toClientThreadMessage, presentThreadRows } = require('./threadService');
 
 // ─── helpers ────────────────────────────────────────────────────────
 
@@ -255,7 +255,10 @@ async function serializeWorkspace(workspaceId, prefix = '', opts = {}) {
     // so it gets the same client shape as GET /ai/thread: typed prompts and
     // replies (the portable personal data), never the engineered command
     // prompt, model, token counts or other members' userIds.
-    const messages = rows.map((m) => toClientThreadMessage(m, opts.viewerUserId || null));
+    // QA B108: rows as the history shows them (presentThreadRows), but every
+    // stored row stays: a legacy inline-edit prompt is labelled, not dropped
+    // (p9 review S4, data portability).
+    const messages = presentThreadRows(rows, { keepLegacyInline: true }).map((m) => toClientThreadMessage(m, opts.viewerUserId || null));
     entries.push({ name: `${p}conversations/${cDir}/${t._id}.json`, data: json({ thread: exportThreadSummary(t), messages }) });
   }
 

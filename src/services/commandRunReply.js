@@ -1,10 +1,12 @@
 /**
- * The assistant row STORED for a command run that wrote nothing.
+ * The assistant row STORED for an AI run, and how stored rows are presented.
  *
- * TWIN of the frontend's commandNoWriteReply / claimsEdits in
- * suparank/components/editor/layout/EditorChatBar.tsx. The live chat shows
- * that function's result; this one decides what a reload shows and what later
- * runs replay as conversation memory. Keep the two regexes, the two sentences
+ * TWIN of the frontend's commandNoWriteReply / commandEditReply / claimsEdits
+ * in suparank/components/editor/layout/EditorChatBar.tsx, the refusal reasons
+ * in layout/refusalReason.ts and withoutEngineVocabulary in
+ * layout/commentaryPolicy.ts. The live chat shows those functions' results;
+ * these decide what a reload shows and what later runs replay as
+ * conversation memory. Keep the regexes, the sentences, the refusal reasons
  * and the order of the rules in step: change one side, change the other.
  *
  * Replay, Nov 2026: /super-headings tried one edit, the command's rules
@@ -12,19 +14,191 @@
  * replaced that sentence, but the thread stored it, so a reload showed the
  * false claim and the next run was told the edit had happened.
  *
- * One deliberate difference: with NO model text this returns '' (the caller's
- * own "(run summary: ...)" fallback then applies), where the frontend shows
- * the neutral line. A refusal still wins over empty text on both sides.
+ * QA B108/B09 (R5): a command run that DID write stored the model's own
+ * narration ("I was unable to add the last question because old_string and
+ * new_string were too similar.") although the edits landed, and that row was
+ * replayed to the next run as memory. A command run's row is now a factual
+ * line built from the run's own outcome, for every ending; the model's text is
+ * kept only as the explanation of a run that wrote nothing, with the engine's
+ * tool names in plain words.
  */
 
-/** A command run's edits were all refused by the command's rules. */
-const RULES_REFUSED_LINE = "The AI could not make this change within the command's rules. Nothing was changed.";
+/**
+ * Stop reasons that mean the run was CUT OFF mid-work by a ceiling, as opposed
+ * to ending on its own terms. Sources, all engine-side:
+ *   max_turns, token_budget, output_limit  → query.go
+ *   max_edits                              → strategy_execute.go
+ *   max_iterations                         → strategy_sequential.go
+ *
+ * Mirrors the `truncated` map in the frontend's completionChip (TRUNCATION_CODES
+ * in layout/truncation.ts). The two are hand-kept in step; a reason added to one
+ * and not the other degrades a message rather than breaking a run, which is why
+ * this is a duplicated constant and not a shared fixture.
+ *
+ * NOT in this set, deliberately: nudges_exhausted and stale. Those describe a
+ * model that stopped calling tools, which over 48 measured /auto-optimize runs
+ * was the NORMAL way a successful run ended — 42 of 48, every one of them with
+ * edits applied. Treating them as failures is the exact error completionChip
+ * was written to correct.
+ */
+const TRUNCATED_STOPS = new Set([
+  'max_turns', 'max_edits', 'max_iterations', 'token_budget', 'output_limit',
+  // QA B64: strategy_execute.go, five edit calls in a row changed nothing.
+  'edits_no_effect',
+]);
+
 /** A chat (freeform) run's edits were all refused by the engine. */
 const FREEFORM_REFUSED_LINE = 'The AI did not make that change. Nothing was changed.';
 /** ... and the refusal was the size budget. */
 const FREEFORM_SIZE_REFUSED_LINE = 'It would have removed most of the article. Ask for the removal explicitly if you want it.';
 /** A command run ended without writing anything. */
 const NO_CHANGES_LINE = 'No changes were made.';
+/** A command run whose edits landed. */
+const COMMAND_DONE_LINE = 'Command complete.';
+/** ... and a ceiling cut it short (the chip below says which, with Continue). */
+const COMMAND_CUT_SHORT_LINE = 'The command stopped before it finished.';
+/** The stream ended before the engine did (a stop that kept the edits, a lost engine). */
+const RUN_ENDED_EARLY_LINE = 'The run ended before it finished.';
+/** Stopped, and the edits were not kept (the live chat's outcomeNotice lead). */
+const STOPPED_LINE = 'Stopped. Nothing was changed.';
+/**
+ * Phase p4's stop reason: the run asked the writer a question, got no answer
+ * in time, and ended there (engine `clarify_timeout`; a run that wrote nothing
+ * settles at 0). A cut-short ending: never "Command complete". TWIN: the
+ * frontend's QUESTION_TIMEOUT_* (EditorChatBar.tsx), compared by
+ * tests/refusalReasonsTwin.test.js.
+ */
+const QUESTION_TIMEOUT_STOP = 'clarify_timeout';
+const QUESTION_TIMEOUT_KEPT_LINE = 'The command stopped because its question got no answer. The edits it made before asking are kept.';
+const QUESTION_TIMEOUT_NOTHING_LINE = 'The command stopped because its question got no answer. Nothing was changed and you were not charged.';
+/**
+ * Phase p4's other unanswered stop: the Auto-write checklist (CreatePlan) got
+ * no answer within 10 minutes (engine `plan_timeout`; nothing written, no
+ * charge). No command whitelist includes CreatePlan today, so a command run
+ * never ends this way, but the reply rules key on stop reasons and treat it
+ * like clarify_timeout. TWIN: the frontend's PLAN_TIMEOUT_*.
+ */
+const PLAN_TIMEOUT_STOP = 'plan_timeout';
+const PLAN_TIMEOUT_KEPT_LINE = 'The command stopped because its plan got no answer. The edits it made before that are kept.';
+const PLAN_TIMEOUT_NOTHING_LINE = 'The command stopped because its plan got no answer. Nothing was changed and you were not charged.';
+/**
+ * The two endings of a line about a run that changed nothing. "Not charged"
+ * only when the run settles at 0 (p9 verify V8): a run that bought images, or
+ * an /image run, is charged even when its edits cancel out
+ * (computeSettlement's no-net-change rule leaves image runs out).
+ */
+const NOT_CHARGED_TAIL = 'Nothing was changed and you were not charged.';
+const NOTHING_CHANGED_TAIL = 'Nothing was changed.';
+
+/**
+ * QA B125: the command rule behind the run's LAST refused edit, in plain words.
+ * Keyed by the engine's stable category (CompletionPayload.refusalRule: the
+ * validation's ErrorCode, or "size"), never by the refusal's wording, so the
+ * engine's policy files can reword a refusal freely. A rule missing here gets
+ * the generic line. TWIN: frontend layout/refusalReason.ts REFUSAL_REASONS (the
+ * key sets are compared by tests/refusalReasonsTwin.test.js). The situations
+ * behind link_duplicate, fact_limit, heading_wording and the wider
+ * not_a_refresh and not_cited are phase p5's list (p5-report.md, refusals 4-16).
+ */
+const REFUSAL_REASONS = {
+  size: 'It would have removed too much of the article.',
+  not_a_correction: 'A grammar fix may only correct a mistake, not reword the text or change its links, numbers or formatting.',
+  invented_fact: 'A rewrite must keep the same links and numbers.',
+  not_link_only: 'Adding a link may not change the words around it.',
+  link_not_read: 'A link must go to a page the AI opened and read in this run.',
+  link_duplicate: 'The article already links that page, and each page is linked once.',
+  outside_headings: 'Only the wording or level of existing headings may change.',
+  keyword_headings: 'Too many headings would repeat the keyword.',
+  heading_wording: "A heading may not drop the title's promise, stop being a question, rename the FAQ or add a stock phrase.",
+  not_a_refresh: 'Only out-of-date details such as a year, a figure or a link address can change, and a new figure must come from a page the AI read.',
+  not_readability: 'Numbers, links, headings and formatting must stay the same.',
+  not_additive: 'This command may only add new text. It may not change existing text or repeat a heading or FAQ the article already has.',
+  not_cited: 'Each new fact needs a figure from a page the AI read, a link that names that site, and no year in the future.',
+  fact_limit: 'That would add more facts than you asked for.',
+  invented_link: 'The AI tried to add a made-up link.',
+  duplicate_section: 'It would have added a section the article already has.',
+  duplicate_text: 'It would have repeated text the article already has.',
+  policy_unknown: "This command's rules are not available right now.",
+};
+
+/** The plain sentence for a refusal rule, or '' for none or an unknown rule. */
+function refusalReasonText(rule) {
+  return typeof rule === 'string' && Object.prototype.hasOwnProperty.call(REFUSAL_REASONS, rule)
+    ? REFUSAL_REASONS[rule]
+    : '';
+}
+
+/** A command run's edits were all refused by the command's rules. `free`: the
+ *  run settles at 0, so the line may say so (false for an image run). */
+function rulesRefusedLine(rule, free = true) {
+  const reason = refusalReasonText(rule);
+  const tail = free ? NOT_CHARGED_TAIL : NOTHING_CHANGED_TAIL;
+  return reason
+    ? `The AI could not make this change. ${reason} ${tail}`
+    : `The AI could not make this change within the command's rules. ${tail}`;
+}
+
+/** The line of a command that ended on an unanswered question or plan
+ *  (phase p4's clarify_timeout / plan_timeout), or '' for any other stop. */
+function unansweredLine(stopReason, wrote, free = true) {
+  if (stopReason === QUESTION_TIMEOUT_STOP) {
+    if (wrote) return QUESTION_TIMEOUT_KEPT_LINE;
+    return free ? QUESTION_TIMEOUT_NOTHING_LINE : QUESTION_TIMEOUT_NOTHING_LINE.replace(NOT_CHARGED_TAIL, NOTHING_CHANGED_TAIL);
+  }
+  if (stopReason === PLAN_TIMEOUT_STOP) {
+    if (wrote) return PLAN_TIMEOUT_KEPT_LINE;
+    return free ? PLAN_TIMEOUT_NOTHING_LINE : PLAN_TIMEOUT_NOTHING_LINE.replace(NOT_CHARGED_TAIL, NOTHING_CHANGED_TAIL);
+  }
+  return '';
+}
+
+/**
+ * May a line about a run that changed nothing say "you were not charged"?
+ * p9 verify V8: computeSettlement settles nothing written, and edits that
+ * cancel out, at 0, except a run that bought images or an /image run. The
+ * live twin applies the same rule; here a settlement the caller knows was
+ * charged also rules the claim out.
+ */
+function settlesFree(r) {
+  if (typeof r.settledCredits === 'number' && r.settledCredits > 0) return false;
+  return !r.imageRun && !(Number(r.images) > 0);
+}
+
+/** A command run made some edits, then the command's rules refused the rest. */
+function rulesUnfinishedLine(rule) {
+  const reason = refusalReasonText(rule);
+  return reason
+    ? `The AI could not finish this change. ${reason} The edits it did make are kept.`
+    : "The AI could not finish this change within the command's rules. The edits it did make are kept.";
+}
+
+/** The generic refusal lines (an engine that names no rule). */
+const RULES_REFUSED_LINE = rulesRefusedLine('');
+const RULES_UNFINISHED_LINE = rulesUnfinishedLine('');
+
+/** The rule a run reports: the engine's refusalRule, else the older size flag. */
+function runRefusalRule(run) {
+  const r = run || {};
+  if (typeof r.refusalRule === 'string' && r.refusalRule) return r.refusalRule;
+  return r.refusedReason === 'size' ? 'size' : '';
+}
+
+function madeEditsLine(n) {
+  return `The AI made ${n} edit${n === 1 ? '' : 's'}.`;
+}
+
+/**
+ * The fallback row of a run that narrated nothing (tools only). Parenthetical
+ * reported speech, not assistant voice: seeded exemplars written as "[Run
+ * completed…]" invite register imitation from exemplar-biased models.
+ */
+function runSummaryLine(docWrites) {
+  const n = Number(docWrites) || 0;
+  return n > 0
+    ? `(run summary: ${n} document edit${n === 1 ? '' : 's'} were applied)`
+    : '(run summary: the run completed with no document changes)';
+}
+const RUN_SUMMARY_RE = /^\(run summary:[^)]*\)$/;
 
 // Same two expressions as the frontend (EDIT_CLAIM_RE / NO_EDIT_RE).
 const EDIT_CLAIM_RE = /^(?:done\b|(?:edited|updated|changed|added|removed|replaced|fixed|applied|improved|inserted|revised|shortened|humanized|rewrote|rewritten|corrected|tightened)\b)|\b(?:i(?:'ve|\s+have)?\s+(?:just\s+|now\s+|also\s+)?(?:edited|updated|changed|added|removed|replaced|fixed|applied|improved|inserted|revised|shortened|rewrote|rewritten|corrected|tightened|made))\b|\b(?:has|have)\s+been\s+(?:edited|updated|changed|added|removed|replaced|fixed|applied|improved|inserted|revised|shortened|rewritten|corrected|made)\b|\b(?:changes|edits|updates)\s+(?:were|are)\s+(?:made|applied)\b/i;
@@ -37,39 +211,293 @@ function claimsEdits(text) {
 }
 
 /**
+ * QA B09: the engine's tool names and tool parameters, in plain words. Model
+ * narration is written against prompts full of them ("The new_string
+ * parameter for the EditTool…", "Should I call UpdatePlan…?"), and the writer
+ * must never see them. Each name becomes words instead of the sentence being
+ * dropped (p9 review S1: dropping lost questions, Thai one-line replies and
+ * answers about the tools). [words, takesArticle]: "the" is added unless the
+ * text already has a determiner or the name sits in non-Latin text.
+ * TWIN of the frontend's ENGINE_TERM_WORDS (layout/commentaryPolicy.ts), whose
+ * tool names are the activity feed's (activityFeed.ts TOOL_ACTIVITY); the key
+ * sets are compared by tests/refusalReasonsTwin.test.js. Only these exact
+ * names: "MultiTool" or "SEOTool" in an article are not engine names.
+ */
+const ENGINE_TERM_WORDS = {
+  WriteTool: ['writing tool', true],
+  EditTool: ['editing tool', true],
+  ReplaceSection: ['section rewrite', true],
+  OutlineTool: ['outline tool', true],
+  StyleTool: ['style check', true],
+  FormatTool: ['formatting tool', true],
+  WebFetchTool: ['page reader', true],
+  WebSearchTool: ['web search', false],
+  ImageSearchTool: ['image search', false],
+  ImageGenTool: ['image generator', true],
+  HumanizerTool: ['rewriter', true],
+  PlagiarismTool: ['originality check', true],
+  ResearchTool: ['research tool', true],
+  FactCheckTool: ['fact check', true],
+  AskUserTool: ['question tool', true],
+  ReadFile: ['file reader', true],
+  ReadCurrentDocument: ['document reader', true],
+  ClassifyTask: ['task check', true],
+  CreatePlan: ['plan step', true],
+  UpdatePlan: ['plan update', true],
+  EnterPlanMode: ['planning step', true],
+  ExitPlanMode: ['plan proposal', true],
+  ListContext: ['context list', true],
+  ReadContext: ['context reader', true],
+  GrepContext: ['context search', true],
+  AddSource: ['source list', true],
+  old_string: ['text to replace', true],
+  new_string: ['new text', true],
+  full_rewrite: ['full rewrite option', true],
+  confirm_shrink: ['shrink confirmation', true],
+  default_index: ['default choice', true],
+  new_content: ['new content', true],
+  new_heading: ['new heading', true],
+  allowed_domains: ['allowed sites', true],
+  blocked_domains: ['blocked sites', true],
+  modify_prompt: ['image prompt', true],
+  target_format: ['target format', true],
+  apply_to_document: ['apply option', true],
+  max_length: ['length limit', true],
+};
+const ENGINE_TERM_NAMES = Object.keys(ENGINE_TERM_WORDS);
+const ENGINE_TERM_TEST_RE = new RegExp(`\\b(?:${ENGINE_TERM_NAMES.join('|')})\\b`);
+// A name, with an "a"/"an" written right before it ("an UpdatePlan call"): the
+// article is matched too, so it can follow the plain words ("a plan update").
+const ENGINE_TERM_RE = new RegExp(`(?:\\b([Aa]n?)(\\s+["“'‘(\\[*_]*))?\\b(${ENGINE_TERM_NAMES.join('|')})\\b`, 'g');
+// Opening quotes, brackets and emphasis right before a name.
+const OPENERS_TAIL_RE = /["“'‘(\[*_]+$/;
+// A determiner (or a possessive) right before the name: no "the" is added.
+const DETERMINER_RE = /(?:\b(?:the|a|an|this|that|these|those|its|your|my|our|their|his|her|each|every|any|no|another)|['’]s)\s+$/i;
+// The start of a line or a sentence (Latin stops need a space, CJK stops do
+// not), a list marker, a quote marker or a heading.
+const SENTENCE_START_RE = /(?:^\s*|[.!?]\s+|[。！？]\s*|^\s*(?:[-*•>]|\d+[.)]|#{1,6})\s+)$/;
+// "e.g. EditTool": an abbreviation's stop does not end the sentence.
+const ABBREVIATION_TAIL_RE = /\b(?:e\.g|i\.e|etc|vs|cf|incl|approx|ca)\.\s+$/i;
+const LATIN_LETTER_RE = /[A-Za-zÀ-ɏ]/;
+// Kept exactly as written: inline code (unless it is just a name), a link
+// target "](…)", an autolink and a bare web address.
+const PROTECTED_RE = /(`[^`\n]+`|\]\([^)\n]*\)|<(?:https?:\/\/|www\.)[^>\s]*>|(?:https?:\/\/|www\.)[^\s<>()[\]]+)/;
+
+/** Does this text name the engine's tools or their parameters? */
+function namesEngineInternals(text) {
+  return typeof text === 'string' && ENGINE_TERM_TEST_RE.test(text);
+}
+
+/** "a" or "an" for these words, in the case the text wrote it. */
+function articleFor(written, words) {
+  return (written[0] === 'A' ? 'A' : 'a') + (/^[aeiou]/i.test(words) ? 'n' : '');
+}
+
+/** The name sits in Thai, CJK or other non-Latin text ("…했습니다. EditTool로"). */
+function inNonLatinText(lead, after) {
+  const next = /^\p{L}/u.exec(after);
+  if (next && !LATIN_LETTER_RE.test(next[0])) return true;
+  const prev = /(\p{L})[^\p{L}]*$/u.exec(lead);
+  return !!prev && !LATIN_LETTER_RE.test(prev[1]);
+}
+
+/** "The Windows ReadFile function": a capitalised word mid-sentence before the
+ *  name is a proper noun that already says which one, so no "the". */
+function afterProperNoun(lead) {
+  const m = /(\S+)\s+$/.exec(lead);
+  if (!m || !/^[A-Z]/.test(m[1])) return false;
+  return !SENTENCE_START_RE.test(lead.slice(0, lead.length - m[0].length));
+}
+
+/** One engine name in plain words, given the text before it on its line and
+ *  the text after it. */
+function plainEngineTerm(name, before, after) {
+  const [words, takesArticle] = ENGINE_TERM_WORDS[name];
+  const lead = before.replace(OPENERS_TAIL_RE, '');
+  if (inNonLatinText(lead, after)) return words;
+  const determined = DETERMINER_RE.test(lead);
+  const out = takesArticle && !determined && !afterProperNoun(lead) ? `the ${words}` : words;
+  return !determined && SENTENCE_START_RE.test(lead) && !ABBREVIATION_TAIL_RE.test(lead)
+    ? out[0].toUpperCase() + out.slice(1)
+    : out;
+}
+
+function lineTail(s) {
+  return s.slice(s.lastIndexOf('\n') + 1);
+}
+
+/** Prose: names in plain words. Inline code is left as it is unless it is
+ *  exactly a name ("`EditTool`"); web addresses and link targets always are. */
+function plainProse(part) {
+  const pieces = part.split(PROTECTED_RE);
+  let out = '';
+  for (let i = 0; i < pieces.length; i++) {
+    const p = pieces[i];
+    if (!p) continue;
+    if (i % 2) {
+      const inner = p[0] === '`' ? p.slice(1, -1) : '';
+      if (!inner || !Object.prototype.hasOwnProperty.call(ENGINE_TERM_WORDS, inner)) { out += p; continue; }
+      const art = /\b([Aa]n?)(\s+)$/.exec(out);
+      out = art
+        ? `${out.slice(0, art.index)}${articleFor(art[1], ENGINE_TERM_WORDS[inner][0])}${art[2]}${ENGINE_TERM_WORDS[inner][0]}`
+        : out + plainEngineTerm(inner, lineTail(out), pieces[i + 1] || '');
+    } else {
+      const head = out;
+      out += p.replace(ENGINE_TERM_RE, (m, art, gap, name, offset) => (art
+        ? `${articleFor(art, ENGINE_TERM_WORDS[name][0])}${gap}${ENGINE_TERM_WORDS[name][0]}`
+        : plainEngineTerm(name, lineTail(head + p.slice(0, offset)), p.slice(offset + m.length))));
+    }
+  }
+  return out;
+}
+
+/**
+ * The text cut into prose and code. Fenced code (``` or ~~~ at the start of a
+ * line, to its closing fence or the end) and indented code (4 spaces or a tab,
+ * after a blank line) are code. A ``` inside a line is prose (p9 verify V4).
+ */
+function codeSegments(text) {
+  const lines = text.match(/[^\n]*\n|[^\n]+$/g) || [];
+  const segs = [];
+  const push = (code, s) => {
+    const last = segs[segs.length - 1];
+    if (last && last.code === code) last.text += s;
+    else segs.push({ code, text: s });
+  };
+  let fence = '';
+  let prevBlank = true;
+  let indented = false;
+  for (const line of lines) {
+    const body = line.replace(/\r?\n$/, '');
+    if (fence) {
+      push(true, line);
+      const close = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(body);
+      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = '';
+      continue;
+    }
+    const open = /^ {0,3}(`{3,}|~{3,})/.exec(body);
+    if (open && !(open[1][0] === '`' && body.slice(open[0].length).includes('`'))) {
+      fence = open[1];
+      indented = false;
+      push(true, line);
+      continue;
+    }
+    const blank = body.trim() === '';
+    indented = !blank && /^(?: {4}|\t)/.test(body) && (prevBlank || indented);
+    push(indented, line);
+    prevBlank = blank;
+  }
+  return segs;
+}
+
+/**
+ * The text with every engine tool or parameter name in plain words ("Should I
+ * call the plan update to add a pricing section?"). Nothing else changes: no
+ * sentence is dropped, code (fenced, indented or inline), web addresses and
+ * link targets are left as they are, and a reply is never emptied. Text
+ * without engine names is returned as it is.
+ */
+function withoutEngineVocabulary(text) {
+  if (typeof text !== 'string' || !text) return '';
+  if (!namesEngineInternals(text)) return text;
+  return codeSegments(text).map((s) => (s.code ? s.text : plainProse(s.text))).join('');
+}
+
+/**
+ * Block-lock /humanize closing lines main's engine wrote as the reply (before
+ * they also rode on closingSummary). Kept for those stored rows: they are the
+ * engine's facts ("Rewrote 12 of 15 passages… Run the command again to
+ * continue with the rest."), not model narration.
+ */
+const ENGINE_COMMAND_LINE_RE = /^(?:Rewrote \d+ of \d+ passages?\.|Nothing was changed\.|There is no prose to rewrite|Stopped before the rewrite finished\.)/;
+
+/**
+ * B108: the row of a SLASH-COMMAND run, for every ending. Facts only: what the
+ * run did comes from the server's own counts and the engine's verdict, so a
+ * reload reads like the live result card and the next run's memory is true.
+ *
+ * @param {object} run
+ * @param {number}  run.docWrites          document writes the server observed
+ * @param {boolean|null} [run.documentChanged] the engine's net verdict
+ * @param {string}  [run.stopReason]
+ * @param {number}  [run.refusedEdits]     edits the command's rules refused
+ * @param {string}  [run.refusedReason]    'size' when every refusal was the size budget
+ * @param {string}  [run.refusalRule]      the rule of the last refused edit (B125)
+ * @param {boolean} [run.interrupted]      the stream ended before the engine did
+ * @param {boolean} [run.reverted]         stopped, and the edits were not kept
+ * @param {string}  [run.closingSummary]   the engine's own closing line (block-lock /humanize)
+ * @param {number}  [run.images]           images the run bought (p9 verify V8)
+ * @param {boolean} [run.imageRun]         an /image run (billed per image)
+ * @param {number|null} [run.settledCredits] what the run was settled at, when known
+ * @param {string}  modelText              the model's text: kept only to explain a run that wrote nothing
+ * @returns {string} never empty
+ */
+function commandRunReply(run, modelText) {
+  const r = run || {};
+  if (r.reverted) return STOPPED_LINE;
+  const writes = Math.max(0, Math.floor(Number(r.docWrites) || 0));
+  const rule = runRefusalRule(r);
+  // p9 review M3: an engine-built closing line (block-lock /humanize: "Rewrote
+  // 12 of 15 passages… Run the command again to continue with the rest.") says
+  // more than an edit count: that whole rewrite lands as ONE document write.
+  const summary = withoutEngineVocabulary(typeof r.closingSummary === 'string' ? r.closingSummary : '').trim();
+  if (writes > 0 && r.documentChanged !== false) {
+    if (r.stopReason === 'edits_refused') return rulesUnfinishedLine(rule);
+    const made = madeEditsLine(writes);
+    if (r.interrupted) return `${RUN_ENDED_EARLY_LINE} ${made}`;
+    const unanswered = unansweredLine(r.stopReason, true);
+    if (unanswered) return unanswered;
+    if (summary) return summary;
+    if (TRUNCATED_STOPS.has(r.stopReason)) return `${COMMAND_CUT_SHORT_LINE} ${made}`;
+    return `${COMMAND_DONE_LINE} ${made}`;
+  }
+  // Nothing written, or the edits cancelled out.
+  if (r.interrupted) return `${RUN_ENDED_EARLY_LINE} ${NO_CHANGES_LINE}`;
+  const free = settlesFree(r);
+  // The unanswered question or plan ended the run, whatever was refused before it.
+  const unanswered = unansweredLine(r.stopReason, false, free);
+  if (unanswered) return unanswered;
+  if (r.documentChanged !== true && (r.stopReason === 'edits_refused' || (Number(r.refusedEdits) || 0) > 0)) {
+    return rulesRefusedLine(rule, free);
+  }
+  if (summary) return summary;
+  // Names in plain words first, then the claim rule: the live chat's twin
+  // (commandNoWriteReply) reads the same words (p9 review N1).
+  const t = withoutEngineVocabulary(typeof modelText === 'string' ? modelText : '').trim();
+  if (!t || RUN_SUMMARY_RE.test(t) || claimsEdits(t)) return NO_CHANGES_LINE;
+  return t;
+}
+
+/**
  * @param {object} run
  * @param {boolean} run.commandRun       a slash command (sequential mode)
  * @param {number}  run.docWrites        document writes the server observed
  * @param {boolean|null} [run.documentChanged] the engine's net verdict
  * @param {string}  [run.stopReason]
  * @param {number}  [run.refusedEdits]   edits the command's rules refused
+ * (and the commandRunReply fields above for a command run)
  * @param {string}  modelText            the text that would be stored
  * @returns {string} the text to store
  */
 function storedCommandReply(run, modelText) {
   const text = typeof modelText === 'string' ? modelText : '';
   const r = run || {};
+  if (r.commandRun) return commandRunReply(r, text);
   if ((Number(r.docWrites) || 0) > 0) return text;
   // A chat (freeform) run whose edits were ALL refused and that wrote nothing:
   // never store the model's claim of an edit. Twin of the frontend's
   // freeformRefusedReply.
-  if (!r.commandRun) {
-    if (r.documentChanged !== true && (Number(r.refusedEdits) || 0) > 0) {
-      return r.refusedReason === 'size' ? FREEFORM_SIZE_REFUSED_LINE : FREEFORM_REFUSED_LINE;
-    }
-    return text;
+  if (r.documentChanged !== true && (Number(r.refusedEdits) || 0) > 0) {
+    return r.refusedReason === 'size' ? FREEFORM_SIZE_REFUSED_LINE : FREEFORM_REFUSED_LINE;
   }
-  // Only a command run that wrote nothing is re-worded below.
-  if (r.documentChanged !== true && (r.stopReason === 'edits_refused' || (Number(r.refusedEdits) || 0) > 0)) {
-    return RULES_REFUSED_LINE;
-  }
-  const t = text.trim();
-  if (!t) return '';
-  if (claimsEdits(t)) return NO_CHANGES_LINE;
   return text;
 }
 
 module.exports = {
-  storedCommandReply, claimsEdits, RULES_REFUSED_LINE, NO_CHANGES_LINE,
-  FREEFORM_REFUSED_LINE, FREEFORM_SIZE_REFUSED_LINE,
+  storedCommandReply, commandRunReply, claimsEdits, RULES_REFUSED_LINE, RULES_UNFINISHED_LINE, NO_CHANGES_LINE,
+  FREEFORM_REFUSED_LINE, FREEFORM_SIZE_REFUSED_LINE, COMMAND_DONE_LINE, COMMAND_CUT_SHORT_LINE,
+  RUN_ENDED_EARLY_LINE, STOPPED_LINE, REFUSAL_REASONS, refusalReasonText, rulesRefusedLine, rulesUnfinishedLine,
+  runSummaryLine, namesEngineInternals, withoutEngineVocabulary, ENGINE_TERM_WORDS, ENGINE_COMMAND_LINE_RE,
+  TRUNCATED_STOPS, QUESTION_TIMEOUT_STOP, QUESTION_TIMEOUT_KEPT_LINE, QUESTION_TIMEOUT_NOTHING_LINE,
+  PLAN_TIMEOUT_STOP, PLAN_TIMEOUT_KEPT_LINE, PLAN_TIMEOUT_NOTHING_LINE, NOT_CHARGED_TAIL, NOTHING_CHANGED_TAIL,
 };

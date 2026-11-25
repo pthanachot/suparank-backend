@@ -19,6 +19,7 @@ const AiThreadMessage = require('../models/AiThreadMessage');
 const { isFlagLive } = require('./flagService');
 const writingEngine = require('./writingEngine');
 const costLedger = require('./costLedgerService');
+const { commandRunReply, withoutEngineVocabulary, runSummaryLine, ENGINE_COMMAND_LINE_RE } = require('./commandRunReply');
 
 const MAX_TEXT = 32768;
 const MAX_DISPLAY = 200;
@@ -208,10 +209,11 @@ async function markSteersApplied(threadId, sinceMs) {
  *   compaction      text = '' (the summary is model-facing; the UI draws a
  *                   divider)
  *   meta            allowlist only: channel, docWrites, stopReason, turns,
- *                   runId, sessionId, applied, commandName
+ *                   runId, sessionId, applied, commandName, refusalRule,
+ *                   reverted, documentChanged
  *   mine            true when the viewer authored the row (no userId leaves)
  */
-const CLIENT_META_KEYS = ['channel', 'docWrites', 'stopReason', 'turns', 'runId', 'sessionId', 'applied', 'commandName'];
+const CLIENT_META_KEYS = ['channel', 'docWrites', 'stopReason', 'turns', 'runId', 'sessionId', 'applied', 'commandName', 'refusalRule', 'reverted', 'documentChanged'];
 
 /**
  * QA B43 residue: where a USER row came from, stored on the row at append
@@ -304,6 +306,128 @@ function toClientThreadMessage(m, viewerUserId = null) {
   };
 }
 
+// ─── QA B108/B09 (R5): stored rows as the writer and the model read them ──
+
+/**
+ * The pre-round-4 inline-edit fallback posted its engineered prompt to
+ * /ai/chat with no label (frontend 9db113e4^ SupaEditor.tsx:3534-3548), one of
+ * exactly five shapes, then the selection. Inline edits no longer write to the
+ * thread at all, but old threads still hold these prompts and the bare
+ * rewrites they got back. p9 review S4: matched only as the whole template at
+ * the start of the row, and only on rows written before the cutoff, so a
+ * writer's own message that quotes the phrase is never taken for one.
+ * [template, action in plain words (null: the writer's own instruction)].
+ */
+const LEGACY_INLINE_TEMPLATES = [
+  [/^Rewrite the following text while preserving its meaning\. Return ONLY the rewritten text, no explanation:\n\n/, 'rewrite'],
+  [/^Expand the following text with more detail and depth\. Return ONLY the expanded text, no explanation:\n\n/, 'expand'],
+  [/^Make the following text shorter and more concise while keeping key information\. Return ONLY the shortened text, no explanation:\n\n/, 'shorten'],
+  [/^Rewrite the following text for better readability at a grade 8 level\. Use simpler words and shorter sentences\. Return ONLY the rewritten text, no explanation:\n\n/, 'improve readability'],
+  [/^Apply this instruction to the following text: ([\s\S]{1,2000}?)\n\nReturn ONLY the edited text, no explanation:\n\n/, null],
+];
+// 9db113e4 reached production on 24 Nov 2026 (about 16:00 UTC). A tab still
+// on the old bundle could post the old fallback for a while after, hence the
+// margin. Rows with no createdAt are never taken for legacy prompts.
+const LEGACY_INLINE_CUTOFF_MS = Date.parse('2026-11-25T00:00:00Z');
+
+/** A legacy inline-edit prompt row: its action and the selection, or null. */
+function legacyInlinePrompt(m) {
+  if (!m || m.kind !== 'user' || ((m.meta && m.meta.channel) || 'chat') !== 'chat' || shortLabel(m.displayText)) return null;
+  const at = m.createdAt ? new Date(m.createdAt).getTime() : NaN;
+  if (!Number.isFinite(at) || at >= LEGACY_INLINE_CUTOFF_MS) return null;
+  const text = m.text || '';
+  for (const [re, action] of LEGACY_INLINE_TEMPLATES) {
+    const hit = re.exec(text);
+    if (hit) return { action: action || hit[1].trim(), selection: text.slice(hit[0].length) };
+  }
+  return null;
+}
+
+const REVERTED_MARK_RE = /\s*\(this run was stopped and its changes were reverted\)\s*$/;
+const INTERRUPTED_MARK_RE = /\s*\(response interrupted before completion\)\s*$/;
+
+/** A command reply stored before replies were factual: the line built from its own facts. */
+function legacyCommandReply(m, command) {
+  const meta = m.meta || {};
+  const raw = m.text || '';
+  const reverted = REVERTED_MARK_RE.test(raw);
+  const body = raw.replace(REVERTED_MARK_RE, '').replace(INTERRUPTED_MARK_RE, '');
+  return commandRunReply({
+    docWrites: meta.docWrites,
+    stopReason: meta.stopReason,
+    refusalRule: meta.refusalRule,
+    interrupted: INTERRUPTED_MARK_RE.test(raw.replace(REVERTED_MARK_RE, '')),
+    reverted,
+    // p9 review M3: the block-lock /humanize closing line main's engine wrote
+    // ("Rewrote 12 of 15 passages… Run the command again…") is engine facts.
+    // Only for /humanize (p9 verify V3): another command's "Nothing was
+    // changed. I fixed two commas…" is the model's narration.
+    closingSummary: command === 'humanize' && ENGINE_COMMAND_LINE_RE.test(body.trim()) ? body : '',
+  }, body);
+}
+
+/**
+ * Thread rows as they are SHOWN (history, data export) and REPLAYED (engine
+ * seed, compaction input). Rows written today are already right; this is for
+ * the rows older code wrote:
+ *  - a slash command's reply stored as the model's narration ("I was unable
+ *    to add the last question because old_string and new_string were too
+ *    similar.") over edits that landed, told a reload and the next run that
+ *    the edit failed. Such a reply (no meta.commandName on it, its prompt row
+ *    names the command) gets the factual line the run would store today;
+ *  - any other agent-run reply shows the engine's tool names in plain words
+ *    ("I can now call the plan proposal.");
+ *  - a reply whose run was stopped and reverted is marked meta.reverted, so
+ *    the history never words it as a free refusal;
+ *  - a legacy inline-edit prompt and the reply it got are left out, or, with
+ *    keepLegacyInline (the data export: every stored row stays), shown as
+ *    "Inline edit (action): <the writer's selection>".
+ * Chat replies are untouched: the writer read them as they streamed. Pure;
+ * the rows passed in are never mutated.
+ */
+function presentThreadRows(rows, { keepLegacyInline = false } = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  const commandOfRun = new Map();
+  const hiddenRuns = new Set();
+  for (const m of list) {
+    const meta = (m && m.meta) || {};
+    if (!m || m.kind !== 'user' || !meta.runId) continue;
+    if (meta.channel === 'agent' && typeof meta.commandName === 'string' && meta.commandName.trim()) {
+      commandOfRun.set(meta.runId, meta.commandName.trim());
+    }
+    if (!keepLegacyInline && legacyInlinePrompt(m)) hiddenRuns.add(meta.runId);
+  }
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (!m) continue;
+    const meta = m.meta || {};
+    const inline = m.kind === 'user' ? legacyInlinePrompt(m) : null;
+    if (inline && keepLegacyInline) {
+      out.push({ ...m, text: `Inline edit (${inline.action}): ${inline.selection}` });
+      continue;
+    }
+    if (inline) {
+      // Its reply goes with it: by run id, or the next row for rows that
+      // predate run ids.
+      const next = list[i + 1];
+      if (!meta.runId && next && next.kind === 'assistant' && !(next.meta && next.meta.runId)) i++;
+      continue;
+    }
+    if (m.kind !== 'assistant') { out.push(m); continue; }
+    if (meta.runId && hiddenRuns.has(meta.runId)) continue;
+    if (meta.channel !== 'agent') { out.push(m); continue; }
+    const ownCommand = typeof meta.commandName === 'string' && meta.commandName.trim();
+    const text = !ownCommand && meta.runId && commandOfRun.has(meta.runId)
+      ? legacyCommandReply(m, commandOfRun.get(meta.runId).replace(/^\//, ''))
+      : (withoutEngineVocabulary(m.text || '') || runSummaryLine(meta.docWrites));
+    const reverted = !meta.reverted && REVERTED_MARK_RE.test(m.text || '');
+    if (text === m.text && !reverted) { out.push(m); continue; }
+    out.push({ ...m, text, ...(reverted ? { meta: { ...meta, reverted: true } } : {}) });
+  }
+  return out;
+}
+
 /**
  * Read a page of the active thread's messages for the history view.
  * Newest-first pagination (page 0 = most recent), each page returned in
@@ -343,8 +467,9 @@ async function getThreadHistory(contentId, { page = 0, pageSize = 50, viewerUser
       turnBudget: THREAD_TURN_BUDGET,
       turnsRemaining: Math.max(0, THREAD_TURN_BUDGET - turnsUsed),
     },
-    // Client DTO only — never the stored row (see toClientThreadMessage).
-    messages: messages.map((m) => toClientThreadMessage(m, viewerUserId)),
+    // Client DTO only — never the stored row (see toClientThreadMessage),
+    // and rows as presentThreadRows reads them (B108).
+    messages: presentThreadRows(messages).map((m) => toClientThreadMessage(m, viewerUserId)),
     hasMore,
   };
 }
@@ -597,7 +722,9 @@ async function getReplayPayload(contentId) {
 
   // Lifecycle review CAVEAT-2: a full DB window means rows older than the
   // window were clipped with NO budget signal — surface the note anyway.
-  const shaped = shapeThreadForReplay(rows, { compaction, forceTruncatedNote: rows.length === REPLAY_MAX_ROWS });
+  // B108: replayed as presentThreadRows reads them, so an old command reply
+  // never tells the next run that edits which landed had failed.
+  const shaped = shapeThreadForReplay(presentThreadRows(rows), { compaction, forceTruncatedNote: rows.length === REPLAY_MAX_ROWS });
   if (!shaped.length) return null;
 
   // lastSeq = the max row seq this payload ACTUALLY covers (review BUG-2's
@@ -729,14 +856,15 @@ async function maybeCompactThread(content) {
       ? (Number.isFinite(prev.meta?.coversThroughSeq) ? prev.meta.coversThroughSeq : prev.seq)
       : -1;
 
-    const candidates = await AiThreadMessage.find({
+    // B108: summarized as presentThreadRows reads them, like the replay.
+    const candidates = presentThreadRows(await AiThreadMessage.find({
       threadId: thread._id,
       seq: { $gt: coveredThrough },
       kind: { $in: ['user', 'assistant'] },
     })
       .sort({ seq: 1 })
       .limit(400)
-      .lean();
+      .lean());
 
     // Keep the newest rows verbatim — recency deserves fidelity, and the
     // replay window (seq > coversThroughSeq) keeps serving them unsummarized.
@@ -1155,6 +1283,7 @@ module.exports = {
   markSteersApplied,
   getThreadHistory,
   toClientThreadMessage,
+  presentThreadRows,
   resolveUserOrigin,
   USER_ORIGINS,
   startNewThread,

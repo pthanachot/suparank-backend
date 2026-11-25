@@ -56,6 +56,11 @@ const aiThreadMessageSchema = new mongoose.Schema(
       stopReason: { type: String, default: '' },
       turns: { type: Number, default: 0 },
       applied: { type: Boolean, default: undefined },
+      // Command assistant rows only (QA B125): the rule of the run's last
+      // refused edit, a stable engine category ("not_cited", "size", ...) the
+      // history words like the live chat. Declared because the strict schema
+      // drops undeclared meta keys.
+      refusalRule: { type: String, default: undefined },
       // kind:'compaction' rows only (P3): the max seq this summary covers —
       // THE replay-window contract (getReplayPayload fetches seq > this).
       coversThroughSeq: { type: Number, default: undefined },

@@ -20,7 +20,8 @@ const { makeUsageTap } = require('../src/controllers/aiController');
 const cmd = (over = {}) => ({ commandRun: true, docWrites: 0, documentChanged: false, stopReason: 'done', refusedEdits: 0, ...over });
 
 test('the two sentences are the ones the live chat shows', () => {
-  assert.strictEqual(RULES_REFUSED_LINE, "The AI could not make this change within the command's rules. Nothing was changed.");
+  // QA B125: the refusal is free, and the line says so.
+  assert.strictEqual(RULES_REFUSED_LINE, "The AI could not make this change within the command's rules. Nothing was changed and you were not charged.");
   assert.strictEqual(NO_CHANGES_LINE, 'No changes were made.');
   // Copy rule: no em dash in writer-facing text.
   assert.ok(!/—/.test(RULES_REFUSED_LINE + NO_CHANGES_LINE));
@@ -52,16 +53,19 @@ test('no refusal: text that claims nothing is kept as written', () => {
   }
 });
 
-test('no text and no refusal: empty, so the caller\'s run summary applies', () => {
-  assert.strictEqual(storedCommandReply(cmd(), ''), '');
-  assert.strictEqual(storedCommandReply(cmd(), '   '), '');
-  assert.strictEqual(storedCommandReply(cmd(), undefined), '');
+test('no text and no refusal: the neutral line the live chat shows (B108: a command row is never empty)', () => {
+  assert.strictEqual(storedCommandReply(cmd(), ''), NO_CHANGES_LINE);
+  assert.strictEqual(storedCommandReply(cmd(), '   '), NO_CHANGES_LINE);
+  assert.strictEqual(storedCommandReply(cmd(), undefined), NO_CHANGES_LINE);
 });
 
-test('a run that wrote the document keeps the model text', () => {
-  assert.strictEqual(storedCommandReply(cmd({ docWrites: 2, documentChanged: true }), 'Edited one phrase.'), 'Edited one phrase.');
-  // Some edits refused, others landed: the text describes real work.
-  assert.strictEqual(storedCommandReply(cmd({ docWrites: 1, documentChanged: true, refusedEdits: 3 }), 'Edited one phrase.'), 'Edited one phrase.');
+test('B108: a command run that wrote stores the factual line, never the model text', () => {
+  assert.strictEqual(storedCommandReply(cmd({ docWrites: 2, documentChanged: true }), 'Edited one phrase.'), 'Command complete. The AI made 2 edits.');
+  assert.strictEqual(storedCommandReply(cmd({ docWrites: 1, documentChanged: true, stopReason: 'nudges_exhausted' }),
+    'I was unable to add the last question because old_string and new_string were too similar.'), 'Command complete. The AI made 1 edit.');
+  // Some edits landed, then the rules refused the rest: the unfinished line.
+  assert.strictEqual(storedCommandReply(cmd({ docWrites: 1, documentChanged: true, refusedEdits: 3, stopReason: 'edits_refused' }), 'Edited one phrase.'),
+    "The AI could not finish this change within the command's rules. The edits it did make are kept.");
 });
 
 test('a typed request (not a command) with no refused edit is never re-worded', () => {

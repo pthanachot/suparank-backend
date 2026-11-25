@@ -29,7 +29,7 @@ const UserUsageTracker = require('../models/UserUsageTracker');
 const costLedger = require('../services/costLedgerService');
 const tierService = require('../services/tierService');
 const threadService = require('../services/threadService');
-const { storedCommandReply } = require('../services/commandRunReply');
+const { storedCommandReply, withoutEngineVocabulary, runSummaryLine, TRUNCATED_STOPS } = require('../services/commandRunReply');
 const clientPresenter = require('../services/clientPresenter');
 const { sanitizeReviewList, storedReviewList, carryReviewChecks, reviewListStoreUpdate } = require('../services/reviewList');
 const { tierToPreset } = require('../config/modelPreset');
@@ -208,29 +208,9 @@ function sessionBoundToContent(contentId, sessionId) {
  * so we sum them. The tap is *read-only* — the raw bytes still go to
  * `res.write` unchanged; we just observe them in flight.
  */
-/**
- * Stop reasons that mean the run was CUT OFF mid-work by a ceiling, as opposed
- * to ending on its own terms. Sources, all engine-side:
- *   max_turns, token_budget, output_limit  → query.go
- *   max_edits                              → strategy_execute.go
- *   max_iterations                         → strategy_sequential.go
- *
- * Mirrors the `truncated` map in the frontend's completionChip. The two are
- * hand-kept in step; a reason added to one and not the other degrades a message
- * rather than breaking a run, which is why this is a duplicated constant and
- * not a shared fixture.
- *
- * NOT in this set, deliberately: nudges_exhausted and stale. Those describe a
- * model that stopped calling tools, which over 48 measured /auto-optimize runs
- * was the NORMAL way a successful run ended — 42 of 48, every one of them with
- * edits applied. Treating them as failures is the exact error completionChip
- * was written to correct.
- */
-const TRUNCATED_STOPS = new Set([
-  'max_turns', 'max_edits', 'max_iterations', 'token_budget', 'output_limit',
-  // QA B64: strategy_execute.go, five edit calls in a row changed nothing.
-  'edits_no_effect',
-]);
+// TRUNCATED_STOPS (the stop reasons of a run cut off by a ceiling) lives in
+// services/commandRunReply.js with its rationale: the stored-row rules there
+// read it too.
 
 const EMPTY_CHUNK = Buffer.alloc(0);
 // Review: bound on the bytes of one unterminated line the tap will hold. The
@@ -310,6 +290,9 @@ function makeUsageTap() {
   // completion.refusedEdits). Read when the assistant row is stored.
   let refusedEdits = 0;
   let refusedReason = '';
+  // QA B125: the rule of the last refused edit (completion.refusalRule), a
+  // stable category the stored row words in plain language.
+  let refusalRule = '';
   // "Review before publishing": the engine's review_list event (article runs
   // only), or the same object on complete.completion.reviewList. The event is
   // forwarded untouched like every other non-error event; this only keeps a
@@ -412,6 +395,11 @@ function makeUsageTap() {
             const refused = Number(ev.completion.refusedEdits);
             if (Number.isFinite(refused) && refused > refusedEdits) refusedEdits = refused;
             if (ev.completion.refusedReason === 'size') refusedReason = 'size';
+            // A category name only: it is stored on the row and echoed to the
+            // client, so nothing else gets through.
+            if (typeof ev.completion.refusalRule === 'string' && /^[a-z_]{1,40}$/.test(ev.completion.refusalRule)) {
+              refusalRule = ev.completion.refusalRule;
+            }
             // UX-2: capture the closing message only from clean "done" stops —
             // mirrors the FE's display gate (on truncation/stale exits the
             // engine's finalText may be mid-work narration).
@@ -515,7 +503,7 @@ function makeUsageTap() {
       return shown === ev ? rest : Buffer.from(`data: ${JSON.stringify(shown)}`, 'utf8');
     },
     snapshot() {
-      return { inputTokens, outputTokens, maxTurnInputTokens, model, docWrites, stopReason, images, imageModel, documentChanged, refusedEdits, refusedReason };
+      return { inputTokens, outputTokens, maxTurnInputTokens, model, docWrites, stopReason, images, imageModel, documentChanged, refusedEdits, refusedReason, refusalRule };
     },
     // QA B54: the last full document the engine streamed (null when it sent none).
     lastDocumentContent() {
@@ -538,11 +526,19 @@ function makeUsageTap() {
       // thread records the same text and a reload shows it too. Chat runs
       // (sawTextDelta) keep their full joined deltas, as below.
       if (completionClosingSummary && !sawTextDelta) return completionClosingSummary;
+      // QA B09: commentary-mode text (agent and plan runs) is narration written
+      // against prompts full of tool names ("I can now call ExitPlanMode."). The
+      // live chat drops the sentences that name them (frontend
+      // withoutEngineVocabulary), so the record does too. Chat runs keep their
+      // deltas untouched: the writer read every word as it streamed.
+      const shown = (t) => (sawTextDelta ? t : withoutEngineVocabulary(t));
       // UX-2 Phase 2: commentary-mode runs record the closing message the
       // live bubble showed — not the joined narration (which the FE keeps
       // session-only behind the "Working" toggle). Chat runs (sawTextDelta)
       // keep the full joined deltas: their live transcript showed all of it.
-      if (completionFinalText && !sawTextDelta) return completionFinalText;
+      // A closing message that was ALL mechanics leaves nothing: the caller's
+      // run summary stands in, as the live chat's own fallback line does.
+      if (completionFinalText && !sawTextDelta) return shown(completionFinalText);
       // A TRUNCATED commentary run has no closing message (completionFinalText
       // is captured only on stopReason === 'done') and its trailing segments are
       // a PROMISE, not a summary: the ceiling landed mid-work, so the last thing
@@ -565,8 +561,8 @@ function makeUsageTap() {
       if (currentSegment.trim()) all.push(currentSegment.trim());
       const deduped = all.filter((seg, i) => i === 0 || seg !== all[i - 1]);
       const joined = deduped.join('\n\n').trim();
-      if (joined) return joined;
-      return lastFullText === 'Cancelled' ? '' : lastFullText.trim();
+      if (joined) return shown(joined);
+      return lastFullText === 'Cancelled' ? '' : shown(lastFullText.trim());
     },
     steeringWasApplied() {
       return steeringApplied;
@@ -2144,8 +2140,8 @@ const chat = async (req, res) => {
       // must not claim edits either.
       const appliedWrites = replyOnly ? 0 : t.docWrites;
       if (!finalText && !clientDisconnected && appliedWrites > 0) {
-        // Parenthetical reported speech — see the agent convergence note.
-        finalText = `(run summary: ${appliedWrites} document edit${appliedWrites === 1 ? '' : 's'} were applied)`;
+        // Parenthetical reported speech — see runSummaryLine.
+        finalText = runSummaryLine(appliedWrites);
       }
       // Review CAVEAT-5: a client-aborted chat reply is partial — mark it.
       if (finalText && clientDisconnected) {
@@ -3043,50 +3039,60 @@ const agent = async (req, res) => {
     // here exactly once. Hard errors hit the outer catch → no append (D6).
     {
       const t = usageTap.snapshot();
+      // A plan draft sent in the old shape (sequential, no command) is not a
+      // command: both shapes store the same row.
+      const commandRun = safeMode === 'sequential' && !draftRun;
       let finalText = usageTap.finalAssistantText();
-      // A command run that wrote nothing must not store the model's claim of
-      // an edit ("Edited one phrase."): a reload would show it and later runs
-      // would replay it as memory. Same wording rule as the live chat
-      // (frontend commandNoWriteReply, twin of storedCommandReply). Only for a
-      // run that ran to its end: a stopped run keeps its own markers below.
-      if (streamCompleted) {
+      // QA B108: a SLASH COMMAND stores a factual line built from the run's own
+      // outcome, for every ending (stopped and reverted runs included), never
+      // the model's narration: the live chat never shows that narration, a
+      // reload must read like the live result card, and later runs replay this
+      // row as memory. Twin of the frontend's commandEditReply/commandNoWriteReply.
+      // Any other run that ran to its end must still not store the model's
+      // claim of an edit that was refused ("Edited one phrase."); a stopped one
+      // keeps its own markers below.
+      if (streamCompleted || commandRun) {
         finalText = storedCommandReply({
-          // A plan draft sent in the old shape (sequential, no command) is not
-          // a command: both shapes store the same row.
-          commandRun: safeMode === 'sequential' && !draftRun,
+          commandRun,
           docWrites: t.docWrites,
           documentChanged: t.documentChanged,
           stopReason: t.stopReason,
           refusedEdits: t.refusedEdits,
           refusedReason: t.refusedReason,
+          refusalRule: t.refusalRule,
+          interrupted: !streamCompleted,
+          reverted: revertFinal,
         }, finalText);
       }
       // Review BUG-2: a SUCCESSFUL run whose model narrated nothing (tools
-      // only — sequential's normal shape) must still record an assistant row,
-      // else the thread ends in a dangling user message and the Phase-2
-      // replay shaper brands a successful run "interrupted".
+      // only) must still record an assistant row, else the thread ends in a
+      // dangling user message and the Phase-2 replay shaper brands a
+      // successful run "interrupted". (A command run always has its line.)
       if (!finalText && streamCompleted && (t.docWrites > 0 || t.stopReason)) {
-        // Fidelity review CAVEAT-1: reported-speech parentheticals, NOT
-        // bracketed assistant-voice — seeded exemplars written as "[Run
-        // completed…]" invite register imitation from exemplar-biased models.
-        finalText = t.docWrites > 0
-          ? `(run summary: ${t.docWrites} document edit${t.docWrites === 1 ? '' : 's'} were applied)`
-          : '(run summary: the run completed with no document changes)';
+        finalText = runSummaryLine(t.docWrites);
       }
       // Review CAVEAT-5: partial text from a stopped/TTL-aborted/errored
       // stream must not read as a complete reply (revert has its own marker).
-      if (finalText && !streamCompleted && !revertFinal) {
+      // A command's line already says how it ended.
+      if (finalText && !streamCompleted && !revertFinal && !commandRun) {
         finalText += '\n\n(response interrupted before completion)';
       }
       if (finalText) {
         const appended = await threadService.appendMessage(thread, {
           kind: 'assistant',
-          text: revertFinal ? `${finalText}\n\n(this run was stopped and its changes were reverted)` : finalText,
+          text: revertFinal && !commandRun ? `${finalText}\n\n(this run was stopped and its changes were reverted)` : finalText,
           meta: {
             runId, sessionId, channel: 'agent',
             model: t.model, tokensIn: t.inputTokens, tokensOut: t.outputTokens,
             docWrites: revertFinal ? 0 : t.docWrites, stopReason: t.stopReason,
             turns: usageTap.turnCount(),
+            // B108/B58: the command on the reply row itself, so the history
+            // knows this row is a command's factual line (and which command)
+            // without joining it to its prompt row. B125: the refusing rule.
+            ...(commandRun ? {
+              commandName: typeof commandName === 'string' ? commandName.slice(0, 64) : '',
+              ...(t.refusalRule ? { refusalRule: t.refusalRule } : {}),
+            } : {}),
           },
         }, content); // re-resolve target if the thread was archived mid-run
         // Threads P2: this run's rows already live in the warm session's

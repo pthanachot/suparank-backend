@@ -216,7 +216,7 @@ async function serializeWorkspace(workspaceId, prefix = '', opts = {}) {
     // Mongoose can persist a null element in a DocumentArray.
     const blocks = (Array.isArray(c.blocks) ? c.blocks : []).filter(Boolean);
     const base = `${p}content/${c.contentNumber}-${slugify(c.title || c.slug)}`;
-    entries.push({ name: `${base}.md`, data: `# ${c.title || 'Untitled'}\n\n${blocksToMarkdown(blocks)}` });
+    entries.push({ name: `${base}.md`, data: `# ${c.title || 'Untitled'}\n\n${blocksToMarkdown(blocks, { audience: 'export' })}` });
     entries.push({ name: `${base}.html`, data: contentToHtmlDoc(c, blocks) });
     entries.push({ name: `${base}.json`, data: json(c) });
   }

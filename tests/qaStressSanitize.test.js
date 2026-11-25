@@ -221,7 +221,9 @@ test('unwrapping a container keeps its text, and an unsafe link becomes plain te
 });
 
 test('style: spacing alone is not a change, but any dropped segment still rewrites', () => {
-  assert.equal(sanitizeInlineHtml('<span style="font-weight: normal; ">x</span>'), '<span style="font-weight: normal; ">x</span>');
+  // (QA B126 unwraps a font-weight:normal-only span, so spacing is pinned on
+  // another property of Chrome's own execCommand output.)
+  assert.equal(sanitizeInlineHtml('<span style="font-size: 24px; ">x</span>'), '<span style="font-size: 24px; ">x</span>');
   assert.equal(sanitizeInlineHtml('<span style="color:red; garbage">x</span>'), '<span style="color:red">x</span>');
   assert.equal(sanitizeInlineHtml('<span style="color:red;background:">x</span>'), '<span style="color:red">x</span>');
   assert.equal(sanitizeInlineHtml('<span style="color:red;font-family:Arial">x</span>'), '<span style="color:red">x</span>');

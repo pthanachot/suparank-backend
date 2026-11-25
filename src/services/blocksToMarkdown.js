@@ -8,20 +8,65 @@
 
 /**
  * Convert inline HTML to markdown.
- * Handles: links, bold, italic, underline, strikethrough.
+ * Handles: links, bold, italic, underline, strikethrough, inline code, line
+ * breaks.
+ *
+ * The same rules, in the same order, as the frontend's htmlInlineToMd
+ * (components/editor/utils.ts); the serializer-parity fixture pins the two.
+ * The frontend decodes entities at the very end because its form is only
+ * compared and shown; this one is what the engine reads, so character
+ * references stay as stored ("Fish &amp; Chips", "&lt;h2&gt;") and the
+ * frontend parser keeps them on the way back.
+ *
+ * Inline code used to be stripped here (no rule), so every AI run sent the
+ * engine "Run npm install" for "Run <code>npm install</code>", and the editor
+ * saw each such paragraph as edited and dropped its code formatting.
+ *
+ * `opts.audience === 'export'` (the data export's .md, a file a person
+ * reads): a code span shows its text, since a markdown renderer does not
+ * decode references inside one and "&lt;title&gt;" would show as written.
+ * Outside code spans the references stay; a renderer decodes them.
  * @param {string} html
+ * @param {{audience?: 'engine'|'export'}} [opts]
  * @returns {string}
  */
-function htmlInlineToMd(html) {
+function htmlInlineToMd(html, opts) {
   if (!html) return '';
-  let s = html;
-  s = s.replace(/<a\s[^>]*href="([^"]*)"[^>]*>(.*?)<\/a>/gi, '[$2]($1)');
+  const forExport = !!(opts && opts.audience === 'export');
+  const held = [];
+  let s = forExport ? String(html).replace(/[\x01\x02]/g, '') : html;
+  s = s.replace(/<span[^>]*>(.*?)<\/span>/gi, '$1');
+  s = s.replace(/<br\s*\/?>/gi, ' ');
   s = s.replace(/<(strong|b)>(.*?)<\/\1>/gi, '**$2**');
   s = s.replace(/<(em|i)>(.*?)<\/\1>/gi, '*$2*');
   s = s.replace(/<u>(.*?)<\/u>/gi, '$1');
   s = s.replace(/<(strike|s|del)>(.*?)<\/\1>/gi, '~~$2~~');
+  s = s.replace(/<code>(.*?)<\/code>/gi, forExport ? (_m, code) => `\x01${held.push(exportCodeSpan(code)) - 1}\x02` : '`$1`');
+  s = s.replace(/<a\s[^>]*href="([^"]*)"[^>]*>(.*?)<\/a>/gi, '[$2]($1)');
   s = s.replace(/<[^>]*>/g, '');
-  return s;
+  return forExport ? s.replace(/\x01(\d+)\x02/g, (_m, n) => held[Number(n)]) : s;
+}
+
+const BASIC_REFS = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"' };
+
+/**
+ * A code span for the export audience: its text (tags dropped, the five basic
+ * references decoded in one pass) in a backtick fence longer than any run
+ * inside it, padded when it starts or ends with a backtick.
+ * @param {string} code
+ * @returns {string}
+ */
+function exportCodeSpan(code) {
+  const t = String(code).replace(/<[^>]*>/g, '').replace(/&(nbsp|amp|lt|gt|quot);/gi, (_m, n) => BASIC_REFS[n.toLowerCase()]);
+  let max = 0;
+  let run = 0;
+  for (const ch of t) {
+    run = ch === '`' ? run + 1 : 0;
+    if (run > max) max = run;
+  }
+  const fence = '`'.repeat(max + 1);
+  const pad = /^`|`$/.test(t) ? ' ' : '';
+  return `${fence}${pad}${t}${pad}${fence}`;
 }
 
 /**
@@ -94,15 +139,18 @@ function escapeAttr(s) {
  * Handles: headings, paragraphs, lists, quotes, images, FAQ, tables, code, dividers.
  *
  * @param {Array<{id: string, type: string, text: string, src?: string, alt?: string, width?: number, align?: string, faqItems?: Array, tableData?: Object, codeData?: Object}>} blocks
+ * @param {{audience?: 'engine'|'export'}} [opts] 'engine' (default) is the wire
+ *   form the parity fixture pins; 'export' only changes code spans (see
+ *   htmlInlineToMd).
  * @returns {string}
  */
-function blocksToMarkdown(blocks) {
+function blocksToMarkdown(blocks, opts) {
   if (!blocks || !Array.isArray(blocks)) return '';
 
   const lines = [];
 
   blocks.forEach((b) => {
-    const text = htmlInlineToMd(b.text);
+    const text = htmlInlineToMd(b.text, opts);
 
     switch (b.type) {
       case 'h1': case 'h2': case 'h3': case 'h4': case 'h5': case 'h6': {

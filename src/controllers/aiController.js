@@ -1778,7 +1778,8 @@ async function pushPlanModeContext(sessionId, content, timings = {}, hashes = {}
       failures.push({ step: 'planLookup', error: err.message });
     }
 
-    const goPlan = plan ? toGoPlan(plan) : null;
+    // QA B98: the article's title rides along, for the H1 of a plan draft.
+    const goPlan = plan ? toGoPlan(plan, { articleTitle: content.title }) : null;
     // W2-b: plan is engine-DB-hydrated — safe to skip when unchanged. The
     // lookup above still runs every turn (the plan can change server-side);
     // only the engine round-trip is elided.
@@ -4079,7 +4080,8 @@ const runStatus = async (req, res) => {
       const o = last.runId ? await aiRunLedger.outcomeFor(last.runId) : null;
       last.outcome = o ? o.outcome : '';
       last.userStopped = o ? o.userStopped : false;
-      last.offer = aiRunLedger.shouldOfferCatchUp(last);
+      // QA B113: ownerSavedAt only informs the offer; it is not sent.
+      last.offer = aiRunLedger.shouldOfferCatchUp({ ...last, ownerSavedAt: o ? o.ownerSavedAt : null });
     }
     return res.json({
       // `entry.sessionId` is null between the slot reservation and setupSession
@@ -4087,7 +4089,9 @@ const runStatus = async (req, res) => {
       // entry existed at all during that window — the catch-up UI keys off the
       // sessionId to reconcile engine content, and a null would send it looking
       // for a session that does not exist yet.
-      active: entry && entry.sessionId ? { sessionId: entry.sessionId, startedAt: entry.startedAt } : null,
+      // QA B113: `runId` lets the "writing continues" banner record how the run
+      // ended once it applies the result (it had no run id to report).
+      active: entry && entry.sessionId ? { sessionId: entry.sessionId, startedAt: entry.startedAt, runId: entry.runId || '' } : null,
       last: last || null,
     });
   } catch (err) {

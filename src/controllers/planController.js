@@ -153,6 +153,15 @@ function introducedHeadingProblems(before, after, title) {
   return failures;
 }
 
+// An FAQ section heading: the words the engine's FAQ check uses
+// (seo.IsFAQHeadingText: "faq", "frequently asked", the Thai and Korean FAQ
+// titles), plus "common questions".
+const FAQ_HEADING_RE = /\bfaqs?\b|\bfrequently[\s-]+asked\b|\bcommon questions\b|คำถามที่พบบ่อย|คำถามพบบ่อย|자주\s*묻는\s*질문|자주 하는 질문/i;
+
+function isFaqHeading(heading) {
+  return FAQ_HEADING_RE.test(String(heading || ''));
+}
+
 /**
  * Fit a generated outline to the writer's stated limits and drop repeats and
  * the title. Returns a new array; the input is not changed.
@@ -170,8 +179,20 @@ function fitSectionsToConstraints(sections, constraints, title) {
   }
   const max = Number(constraints && constraints.maxSections) || 0;
   if (max > 0 && out.length > max) {
-    // Keep the closing section (usually the conclusion) and the first max-1.
-    out = max === 1 ? out.slice(0, 1) : [...out.slice(0, max - 1), out[out.length - 1]];
+    // Keep the closing section (usually the conclusion) and a planned FAQ,
+    // then the first sections, in plan order. QA B66: keeping "the first
+    // max-1 and the last" cut an FAQ placed just before the conclusion first.
+    // The FAQ is only kept over a body section when at least one body section
+    // still fits (a maximum of 3 or more).
+    if (max === 1) {
+      out = out.slice(0, 1);
+    } else {
+      const keep = new Set([out.length - 1]);
+      const faq = out.findIndex((sec) => isFaqHeading(sec.heading));
+      if (faq !== -1 && max >= 3) keep.add(faq);
+      for (let i = 0; i < out.length && keep.size < max; i++) keep.add(i);
+      out = out.filter((_, i) => keep.has(i));
+    }
   }
   const words = Number(constraints && constraints.targetWords) || 0;
   if (words > 0 && out.length > 0) {
@@ -239,6 +260,18 @@ const enter = async (req, res) => {
     // Reuse an in-progress draft if there is one
     let plan = await Plan.findDraft(content._id);
     if (!plan) {
+      // QA B99: a drafted article is back in chat mode with its approved plan
+      // still active. /plan there used to start an EMPTY plan, so "add one
+      // section, keep everything else" reached a planner that could not see
+      // the outline. The new draft starts from the approved outline instead.
+      // The approved plan is NOT superseded: it stays the article's plan until
+      // the new one is approved (approve supersedes it), and discarding the
+      // new draft leaves the article in chat mode on that plan, as before.
+      let carryFrom = null;
+      if (content.activePlanId) {
+        const active = await Plan.findById(content.activePlanId);
+        if (active && active.status === 'approved') carryFrom = active;
+      }
       // Race-safe create: a concurrent enter call may have already created
       // a draft at the version we computed. The unique (contentId, version)
       // index (Bug 1 fix) returns E11000; we retry by re-reading the latest
@@ -246,7 +279,12 @@ const enter = async (req, res) => {
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           const latest = await Plan.findLatestVersion(content._id);
-          plan = await Plan.create(buildSkeleton({ content, version: latest + 1 }));
+          plan = await Plan.create(buildSkeleton({
+            content,
+            version: latest + 1,
+            parentVersion: carryFrom ? carryFrom.version : null,
+            carryFrom,
+          }));
           break;
         } catch (err) {
           if (!isDuplicateKey(err)) throw err;

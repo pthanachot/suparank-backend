@@ -27,6 +27,67 @@ const SECTION_WORD = '(?:sections?|headings?|h2s?)';
 const UPPER = '(?:at most|no more than|not more than|maximum(?: of)?|max(?: of)?|up to|under|fewer than|less than|within)';
 const LOWER = '(?:at least|minimum(?: of)?|min(?: of)?|no fewer than|more than|over)';
 
+const WORDS_RANGE_RE = new RegExp(`${NUM}\\s*(?:-|\\u2013|\\u2014|to)\\s*${NUM}\\s*words`, 'g');
+const WORDS_RE = new RegExp(`${NUM}\\s*(?:-|\\s)?\\s*words?\\b`, 'g');
+// Any English word count at all (the Thai count is read only when there is none).
+const HAS_WORDS_RE = new RegExp(WORDS_RE.source);
+
+// QA B100: a word count tied to ONE part of the article is an edit request,
+// not the article's length. In the clause before the number, the nearest of
+// these cues decides: a part ("add one section about X, about 200 words",
+// "make the JavaScript links section 200 words", "two sections of ~150 words")
+// or the whole article ("add a section on pricing and keep the article at
+// 1,800 words"). A plural "sections" is a section count ("6 to 8 sections,
+// about 1,800 words"), not a part, unless it is "sections of".
+const PART_CUE_RE = /\b(?:sections?\s+of|section(?!s)|intro(?:duction)?|conclusion|paragraph|faqs?|summary|meta description|title)\b/g;
+const ARTICLE_CUE_RE = /\b(?:article|post|blog|piece|draft|total|overall|whole|entire|altogether|in all)\b/g;
+// Right after the number: a per-part size ("200 words per section", "a
+// 200-word section", "150 words for the intro", "200 words in section 3").
+const PER_PART_AFTER_RE = /^\s*(?:per|each|a|for each|in each)\b/;
+const PART_AFTER_RE = /^\s*(?:(?:for|to|in|on|into)\s+(?:(?:the|this|that|each|every|a|an|my|our)\s+)?(?:[\w'-]+\s+){0,3}?)?(?:section(?!s)|intro(?:duction)?|conclusion|paragraph|faqs?|summary)\b/;
+
+function lastCueEnd(re, s) {
+  let end = -1;
+  re.lastIndex = 0;
+  for (let m = re.exec(s); m; m = re.exec(s)) end = m.index + m[0].length;
+  return end;
+}
+
+/** Is the word count at t[start:end] the size of one part of the article? */
+function isPartSize(t, start, end) {
+  // The clause before the number: the sentence it is in, at most 120 characters.
+  const before = t.slice(Math.max(0, start - 120), start).split(/[.!?\n;]/).pop();
+  const part = lastCueEnd(PART_CUE_RE, before);
+  if (part > -1 && part > lastCueEnd(ARTICLE_CUE_RE, before)) return true;
+  const after = t.slice(end, end + 48);
+  return PER_PART_AFTER_RE.test(after) || PART_AFTER_RE.test(after);
+}
+
+/**
+ * The article's word total in t, or 0: a range first ("1500-1800 words"), then
+ * a single count, in each case the first one that is not a per-part size.
+ */
+function articleWordTarget(t) {
+  const ranges = [];
+  for (const m of t.matchAll(WORDS_RANGE_RE)) {
+    // The ceiling is the limit the writer cares about; the validator allows
+    // 10% either side, so aim at the middle of the range.
+    const lo = toInt(m[1]);
+    const hi = toInt(m[2]);
+    if (lo > 0 && hi > 0) ranges.push({ start: m.index, end: m.index + m[0].length, n: Math.round((lo + hi) / 2) });
+  }
+  const singles = [];
+  for (const m of t.matchAll(WORDS_RE)) {
+    // The upper end of a range ("1500-1800 words") is not a count of its own.
+    if (ranges.some((r) => m.index >= r.start && m.index < r.end)) continue;
+    singles.push({ start: m.index, end: m.index + m[0].length, n: toInt(m[1]) });
+  }
+  for (const c of [...ranges, ...singles]) {
+    if (c.n >= 100 && !isPartSize(t, c.start, c.end)) return c.n;
+  }
+  return 0;
+}
+
 /**
  * @param {string} text the writer's message or slash-command arguments
  * @returns {{minSections?: number, maxSections?: number, targetWords?: number} | null}
@@ -62,34 +123,19 @@ function parseWriterConstraints(text) {
     out.maxSections = Number(m[1]);
   }
 
-  // Words: "1,800 words", "1.8k words", "under 2000 words", "1500-1800 words"
-  const range = t.match(new RegExp(`${NUM}\\s*(?:-|\u2013|\u2014|to)\\s*${NUM}\\s*words`));
-  if (range) {
-    // The ceiling is the limit the writer cares about; the validator allows
-    // 10% either side, so aim at the middle of the range.
-    const lo = toInt(range[1]);
-    const hi = toInt(range[2]);
-    if (lo > 0 && hi > 0) out.targetWords = Math.round((lo + hi) / 2);
-  } else {
-    const w = t.match(new RegExp(`${NUM}\\s*(?:-|\\s)?\\s*words?\\b`));
-    if (w) {
-      const n = toInt(w[1]);
-      // Ignore per-section sizes ("250 words per section", "200 words each").
-      const after = t.slice(w.index + w[0].length, w.index + w[0].length + 24);
-      // Ignore a size given for ONE part of the article ("expand the intro to
-      // 150 words", "make section 3 about 200 words"): that is an edit
-      // request, not a length for the whole article.
-      const before = t.slice(Math.max(0, w.index - 60), w.index).split(/[.!?\n;]/).pop();
-      const onePart = /\b(?:section\s+\d+|(?:this|that|each|every|per|the\s+\w+)\s+section|intro(?:duction)?|conclusion|paragraph|faq|summary|meta description|title)\b/.test(before);
-      if (n >= 100 && !onePart && !/^\s*(?:per|each|a|for each|in each)\b/.test(after)) out.targetWords = n;
-    } else {
-      // Thai: "1,800 คำ", "ประมาณ 1500 คำ". Not "คำถาม", "คำตอบ" and other
-      // words that start with คำ, and not a per-section size.
-      const th = t.match(new RegExp(`${NUM}\\s*คำ(?![\\u0e00-\\u0e7f])(?!\\s*ต่อ)`));
-      if (th) {
-        const n = toInt(th[1]);
-        if (n >= 100) out.targetWords = n;
-      }
+  // Words: "1,800 words", "1.8k words", "under 2000 words", "1500-1800 words".
+  // A size given for ONE part of the article ("expand the intro to 150
+  // words", "add a 200-word section") is skipped: see isPartSize.
+  const words = articleWordTarget(t);
+  if (words > 0) {
+    out.targetWords = words;
+  } else if (!HAS_WORDS_RE.test(t)) {
+    // Thai: "1,800 คำ", "ประมาณ 1500 คำ". Not "คำถาม", "คำตอบ" and other
+    // words that start with คำ, and not a per-section size.
+    const th = t.match(new RegExp(`${NUM}\\s*คำ(?![\\u0e00-\\u0e7f])(?!\\s*ต่อ)`));
+    if (th) {
+      const n = toInt(th[1]);
+      if (n >= 100) out.targetWords = n;
     }
   }
 

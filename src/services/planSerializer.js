@@ -30,11 +30,16 @@
  *
  * Returns null when given null/undefined so callers can pass through.
  */
-function toGoPlan(plan) {
+function toGoPlan(plan, { articleTitle } = {}) {
   if (plan == null) return null;
   const obj = typeof plan.toObject === 'function' ? plan.toObject() : plan;
 
   const out = { ...obj };
+  // QA B98: plans never hold the article's title (it is not a section), so a
+  // plan draft over the editor's empty title line wrote the article with no
+  // H1. The engine writes this as the H1 when the article has none. Not a
+  // Plan field; an older engine ignores it.
+  if (typeof articleTitle === 'string' && articleTitle.trim()) out.articleTitle = articleTitle.trim();
 
   // ID rename
   if (out._id !== undefined && out._id !== null) {

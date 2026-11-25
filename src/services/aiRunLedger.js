@@ -187,6 +187,12 @@ function shouldOfferCatchUp(last) {
   if (last.source !== 'agent' || last.aborted || !(last.docWrites > 0)) return false;
   if (last.userStopped) return false;
   if (last.outcome) return false; // applied, discarded, stopped or save_failed: already dealt with
+  // QA B113: the tab that ran it saved a changed body after the run ended, so
+  // the run's edits were on screen there (the same signal the charge rules
+  // read as "the edits arrived"). The editor's "applied" report waits for a
+  // save that lands after its apply, and a race or an apply that changed
+  // nothing could leave the run offered again as if nobody had seen it.
+  if (last.ownerSavedAt) return false;
   return true;
 }
 
@@ -496,7 +502,10 @@ async function outcomeFor(runId) {
   try {
     const run = await store.findOne({ runId });
     if (!run) return null;
-    return { outcome: run.outcome || '', userStopped: !!run.userStopped, holdState: run.holdState || '' };
+    return {
+      outcome: run.outcome || '', userStopped: !!run.userStopped, holdState: run.holdState || '',
+      ownerSavedAt: run.ownerSavedAt || null,
+    };
   } catch {
     return null;
   }

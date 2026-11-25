@@ -32,19 +32,57 @@ const WORDS_RE = new RegExp(`${NUM}\\s*(?:-|\\s)?\\s*words?\\b`, 'g');
 // Any English word count at all (the Thai count is read only when there is none).
 const HAS_WORDS_RE = new RegExp(WORDS_RE.source);
 
+// An article's word target is a whole number from 300 to 10,000: the rule the
+// editor's target field and the new-article word count hold (QA B101). A
+// stated total outside it is not an article length, and a part size under
+// 300 ("add a 200-word section") can never become the target again (B100).
+const MIN_TARGET_WORDS = 300;
+const MAX_TARGET_WORDS = 10000;
+
 // QA B100: a word count tied to ONE part of the article is an edit request,
-// not the article's length. In the clause before the number, the nearest of
-// these cues decides: a part ("add one section about X, about 200 words",
-// "make the JavaScript links section 200 words", "two sections of ~150 words")
-// or the whole article ("add a section on pricing and keep the article at
-// 1,800 words"). A plural "sections" is a section count ("6 to 8 sections,
-// about 1,800 words"), not a part, unless it is "sections of".
+// not the article's length.
+//   1. Right after the number, a total ("1,600 words in total", "1,800 words
+//      overall", "a 1,200 word post") makes it the article's length, whatever
+//      part was named before it (review round 1: "I'd like 8 sections of
+//      roughly equal length, 1,600 words in total" recorded nothing).
+//   2. Right after the number, a part ("200 words per section", "a 200-word
+//      section", "150 words for the intro") makes it a part size.
+//   3. Otherwise the nearest cue in the clause before the number decides: a
+//      part ("add one section about X, about 400 words", "make the JavaScript
+//      links section 400 words", "two sections of ~350 words") or the whole
+//      article ("add a section on pricing and keep the article at 1,800
+//      words"). A count of 1,000 words or more is only bound to a part named
+//      in the same phrase, not behind a comma ("Write an article about
+//      internal linking, with a section on tools, 1,500 words").
+// A plural "sections" is a section count ("6 to 8 sections, about 1,800
+// words"), not a part, unless it is "sections of".
 const PART_CUE_RE = /\b(?:sections?\s+of|section(?!s)|intro(?:duction)?|conclusion|paragraph|faqs?|summary|meta description|title)\b/g;
 const ARTICLE_CUE_RE = /\b(?:article|post|blog|piece|draft|total|overall|whole|entire|altogether|in all)\b/g;
-// Right after the number: a per-part size ("200 words per section", "a
-// 200-word section", "150 words for the intro", "200 words in section 3").
+const PART_WORD = '(?:sections?|intro(?:duction)?|conclusion|paragraph|faqs?|summary)';
+const ARTICLE_AFTER_RE = new RegExp(
+  '^\\s*(?:in total|total|overall|altogether|in all'
+  + '|(?:for|in|across)\\s+(?:the|this|my|our|your)\\s+(?:(?:whole|entire|full)\\s+)?(?:article|post|piece|blog|draft|guide)\\b'
+  + '|(?:article|post|piece|blog|draft|guide)\\b)'
+  + `(?!\\s+${PART_WORD}\\b)`,
+);
 const PER_PART_AFTER_RE = /^\s*(?:per|each|a|for each|in each)\b/;
 const PART_AFTER_RE = /^\s*(?:(?:for|to|in|on|into)\s+(?:(?:the|this|that|each|every|a|an|my|our)\s+)?(?:[\w'-]+\s+){0,3}?)?(?:section(?!s)|intro(?:duction)?|conclusion|paragraph|faqs?|summary)\b/;
+const ENGLISH_CUES = {
+  part: PART_CUE_RE, article: ARTICLE_CUE_RE, articleAfter: ARTICLE_AFTER_RE, partAfter: [PER_PART_AFTER_RE, PART_AFTER_RE],
+};
+
+// The same rules for a Thai message (no word spacing, so no \b). หัวข้อ is a
+// section, a part, unless a number counts it ("6 หัวข้อ" is a section count);
+// ส่วน is a part, not ส่วนใหญ่ (most), ส่วนลด (discount), ส่วนผสม (ingredients)
+// and the like. A total: ทั้งหมด (in all), ทั้งบทความ (the whole article),
+// บทความ (the article), รวม (altogether; not รวบรวม, to collect).
+const TH_PART = '(?:(?<![\\d,.]\\s*)หัวข้อ|ส่วน(?!ใหญ่|ลด|ตัว|ผสม|ประกอบ|ร่วม|แบ่ง|ต่าง|มาก|น้อย|หนึ่ง|บุคคล)|บทนำ|บทสรุป|คำถาม|ย่อหน้า)';
+const THAI_CUES = {
+  part: new RegExp(TH_PART, 'g'),
+  article: /ทั้งหมด|ทั้งบทความ|บทความ|(?<!รวบ)รวม/g,
+  articleAfter: /^\s*(?:ทั้งหมด|ทั้งบทความ|โดยรวม|(?<!รวบ)รวม|(?:สำหรับ|ของ)\s*(?:ทั้ง)?บทความ)/,
+  partAfter: [new RegExp(`^\\s*(?:สำหรับ|ใน|ของ)?\\s*${TH_PART}`)],
+};
 
 function lastCueEnd(re, s) {
   let end = -1;
@@ -53,19 +91,24 @@ function lastCueEnd(re, s) {
   return end;
 }
 
-/** Is the word count at t[start:end] the size of one part of the article? */
-function isPartSize(t, start, end) {
-  // The clause before the number: the sentence it is in, at most 120 characters.
-  const before = t.slice(Math.max(0, start - 120), start).split(/[.!?\n;]/).pop();
-  const part = lastCueEnd(PART_CUE_RE, before);
-  if (part > -1 && part > lastCueEnd(ARTICLE_CUE_RE, before)) return true;
+/** Is the word count n, at t[start:end], the size of one part of the article? */
+function isPartSize(t, start, end, n, cues) {
   const after = t.slice(end, end + 48);
-  return PER_PART_AFTER_RE.test(after) || PART_AFTER_RE.test(after);
+  if (cues.articleAfter.test(after)) return false;
+  if (cues.partAfter.some((re) => re.test(after))) return true;
+  // The clause before the number: the sentence it is in, at most 120 characters.
+  let before = t.slice(Math.max(0, start - 120), start).split(/[.!?\n;]/).pop();
+  if (n >= 1000) before = before.split(',').pop();
+  const part = lastCueEnd(cues.part, before);
+  return part > -1 && part > lastCueEnd(cues.article, before);
 }
+
+const isTarget = (n) => n >= MIN_TARGET_WORDS && n <= MAX_TARGET_WORDS;
 
 /**
  * The article's word total in t, or 0: a range first ("1500-1800 words"), then
- * a single count, in each case the first one that is not a per-part size.
+ * a single count, in each case the first one that is a target and not a
+ * per-part size.
  */
 function articleWordTarget(t) {
   const ranges = [];
@@ -83,7 +126,20 @@ function articleWordTarget(t) {
     singles.push({ start: m.index, end: m.index + m[0].length, n: toInt(m[1]) });
   }
   for (const c of [...ranges, ...singles]) {
-    if (c.n >= 100 && !isPartSize(t, c.start, c.end)) return c.n;
+    if (isTarget(c.n) && !isPartSize(t, c.start, c.end, c.n, ENGLISH_CUES)) return c.n;
+  }
+  return 0;
+}
+
+// Thai: "1,800 คำ", "ประมาณ 1500 คำ". Not "คำถาม", "คำตอบ" and other words that
+// start with คำ, and not a per-section size ("200 คำต่อหัวข้อ").
+const THAI_WORDS_RE = new RegExp(`${NUM}\\s*คำ(?![\\u0e00-\\u0e7f])(?!\\s*ต่อ)`, 'g');
+
+/** The Thai counterpart of articleWordTarget. */
+function thaiWordTarget(t) {
+  for (const m of t.matchAll(THAI_WORDS_RE)) {
+    const n = toInt(m[1]);
+    if (isTarget(n) && !isPartSize(t, m.index, m.index + m[0].length, n, THAI_CUES)) return n;
   }
   return 0;
 }
@@ -124,20 +180,11 @@ function parseWriterConstraints(text) {
   }
 
   // Words: "1,800 words", "1.8k words", "under 2000 words", "1500-1800 words".
-  // A size given for ONE part of the article ("expand the intro to 150
-  // words", "add a 200-word section") is skipped: see isPartSize.
-  const words = articleWordTarget(t);
-  if (words > 0) {
-    out.targetWords = words;
-  } else if (!HAS_WORDS_RE.test(t)) {
-    // Thai: "1,800 คำ", "ประมาณ 1500 คำ". Not "คำถาม", "คำตอบ" and other
-    // words that start with คำ, and not a per-section size.
-    const th = t.match(new RegExp(`${NUM}\\s*คำ(?![\\u0e00-\\u0e7f])(?!\\s*ต่อ)`));
-    if (th) {
-      const n = toInt(th[1]);
-      if (n >= 100) out.targetWords = n;
-    }
-  }
+  // A size given for ONE part of the article ("expand the intro to 350
+  // words", "add a 400-word section") is skipped: see isPartSize. The Thai
+  // count is read only when there is no English one.
+  const words = HAS_WORDS_RE.test(t) ? articleWordTarget(t) : thaiWordTarget(t);
+  if (words > 0) out.targetWords = words;
 
   for (const k of Object.keys(out)) {
     if (!Number.isFinite(out[k]) || out[k] <= 0) delete out[k];

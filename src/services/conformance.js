@@ -114,7 +114,12 @@ function driftKey(heading) {
  */
 function parseDocSections(markdown, opts) {
   const maxLevel = opts && opts.allLevels ? 6 : 3;
-  const blocks = markdownToBlocks(markdown);
+  // QA R5 B98 review: no FAQ block. "## FAQ" followed directly by "### Q?"
+  // items became one heading-less faq block, so a planned FAQ written that way
+  // (the shape the engine now writes) read as a missing section and the
+  // soft-stop fallback could never call such a draft complete. The engine's
+  // parser reads those lines as headings; so does this one now.
+  const blocks = markdownToBlocks(markdown, { faqBlocks: false });
   const sections = [];
   let current = null;
 

@@ -72,6 +72,67 @@ describe('B100 parseWriterConstraints on plan-refinement messages', () => {
     it(JSON.stringify(text), () => assert.deepEqual(parseWriterConstraints(text), want));
   }
 
+  // Review round 1 (probe parser-compare.js): round 0 dropped these totals,
+  // which main read. A total named right after the number wins over a part
+  // named before it, and 1,000 words or more is bound to a part only in the
+  // same phrase (not behind a comma).
+  const totals = [
+    ["I'd like 8 sections of roughly equal length, 1,600 words in total", { minSections: 8, maxSections: 8, targetWords: 1600 }],
+    ['Write an article about internal linking, with a section on tools, 1,500 words', { targetWords: 1500 }],
+    ['An article on internal linking with a section about tools. About 1,500 words.', { targetWords: 1500 }],
+    ['Plan a guide to internal linking with a FAQ section and a conclusion, around 2,000 words', { targetWords: 2000 }],
+    ['Cover the basics in the first section; the whole thing should be 1,800 words', { targetWords: 1800 }],
+    ['Include a comparison section. Target 1,500 words.', { targetWords: 1500 }],
+    ['Make it 1,500 words with a short intro', { targetWords: 1500 }],
+    ['Write 2,000 words; include a section on anchor text', { targetWords: 2000 }],
+    ['add a section on pricing, keep it around 1,800 words overall', { targetWords: 1800 }],
+    ['add a section on pricing, about 1,800 words in total', { targetWords: 1800 }],
+    ['add a section on pricing about 900 words in total', { targetWords: 900 }],
+    ['rewrite the plan for a 1,200 word post with a strong intro', { targetWords: 1200 }],
+    ['section headings should be questions, 1,500 words', { targetWords: 1500 }],
+    ['a 1,500-word article with an intro, 5 sections and a conclusion', { minSections: 5, maxSections: 5, targetWords: 1500 }],
+    ['1,500 words, one section per tool', { targetWords: 1500 }],
+    // Thai: the total next to an article cue, and a section count.
+    ['เขียนบทความเกี่ยวกับลิงก์ภายใน เพิ่มหัวข้อเรื่องราคา บทความยาวประมาณ 1,800 คำ', { targetWords: 1800 }],
+    ['เพิ่มหัวข้อเรื่องราคา รวมทั้งหมด 1,600 คำ', { targetWords: 1600 }],
+    ['เขียนบทความเกี่ยวกับส่วนผสมกาแฟ ประมาณ 1,500 คำ', { targetWords: 1500 }],
+  ];
+  for (const [text, want] of totals) {
+    it(`total: ${JSON.stringify(text)}`, () => assert.deepEqual(parseWriterConstraints(text), want));
+  }
+  // Part sizes stay skipped, also above the 300-word floor (the cue decides,
+  // not the size), and in Thai.
+  const parts = [
+    'add one section about JavaScript links, about 200 words',
+    'add one section about JavaScript links, about 400 words',
+    'the intro should be 150 words',
+    'the intro should be 350 words',
+    'add a 200-word section about JavaScript links',
+    'add a 500-word section about JavaScript links',
+    'make the conclusion about 120 words and keep the rest',
+    'give the FAQ 300 words',
+    'give the FAQ 400 words',
+    'each section around 250 words',
+    'make the pricing section 1,000 words',
+    '450 words for the article intro',
+    'เพิ่มหัวข้อเกี่ยวกับลิงก์ JavaScript ประมาณ 200 คำ',
+    'เพิ่มหัวข้อเกี่ยวกับลิงก์ JavaScript ประมาณ 400 คำ',
+    'ขยายบทนำเป็น 150 คำ',
+    'ขยายบทนำเป็น 350 คำ',
+    'ส่วนคำถามที่พบบ่อยประมาณ 500 คำ',
+  ];
+  for (const text of parts) {
+    it(`part: ${JSON.stringify(text)}`, () => assert.equal(parseWriterConstraints(text), null));
+  }
+  // The total is a target only from 300 to 10,000 words (the content word
+  // count rule, QA B101).
+  it('a stated total outside 300 to 10,000 words is not recorded', () => {
+    assert.equal(parseWriterConstraints('write it in about 200 words'), null);
+    assert.equal(parseWriterConstraints('a 15,000-word guide'), null);
+    assert.deepEqual(parseWriterConstraints('a 300-word post'), { targetWords: 300 });
+    assert.deepEqual(parseWriterConstraints('10,000 words in total'), { targetWords: 10000 });
+  });
+
   it('the tester\'s session no longer records 200 as the article target', () => {
     const c = mergeConstraints(null, parseWriterConstraints('add a 200-word section about JavaScript links'));
     assert.equal(c.targetWords, 0);
@@ -94,6 +155,12 @@ describe('B100 completeness messages are written for the writer', () => {
     assert.ok(failures.length >= 6, text);
     assert.doesNotMatch(text, /ListContext|ExitPlanMode|UpdatePlan|Plan\.\w+|evidence ref|citation/);
     assert.doesNotMatch(text, /—/);
+  });
+
+  it('no internal context path either (review round 1)', () => {
+    assert.doesNotMatch(text, /\/competitors\/|\.md\b/);
+    assert.equal(failures.find((f) => f.rule === 'evidence.sources').message,
+      "All of the plan's evidence comes from one source. A plan needs at least 2 different sources. Ask the AI to add one.");
   });
 
   it('the citation gate asks for a second source, never another key point', () => {
@@ -137,6 +204,44 @@ describe('B100 PATCH /plan sets the writer\'s target', () => {
     assert.equal(draft.constraints.targetWords, 1800);
     assert.equal(draft.saved, true);
   });
+
+  // Review round 1: the editor's target field sends only the target, so a
+  // section limit set since the page loaded is kept.
+  it('replace /constraints/targetWords keeps the section limits', async () => {
+    const draft = {
+      _id: 'p3', status: 'draft', sections: [], constraints: { minSections: 6, maxSections: 8, targetWords: 200 },
+      toObject() { return { sections: this.sections, constraints: { ...this.constraints } }; },
+      markModified() {}, async save() { this.saved = true; return this; },
+    };
+    stub(Content, 'findByNumber', async () => ({ _id: 'c3', workspaceId: 'ws1', contentNumber: 3, title: 'T', mode: 'plan' }));
+    stub(Plan, 'findProposed', () => query(null));
+    stub(Plan, 'findDraft', () => query(draft));
+    const res = makeRes();
+    await planController.patch(makeReq({ body: { ops: [{ op: 'replace', path: '/constraints/targetWords', value: 1800 }] } }), res);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(draft.constraints, { minSections: 6, maxSections: 8, targetWords: 1800 });
+  });
+});
+
+// ─── Review round 1: the drift fallback reads an FAQ written with H3s ──────
+describe('B98 review: the soft-stop drift check reads an FAQ of H3 questions', () => {
+  const { computeDrift, openDrift } = require('../src/services/conformance');
+  const words = (p, n) => Array.from({ length: n }, (_, i) => `${p}${i}`).join(' ') + '.';
+  const plan = { sections: [
+    { id: 's1', heading: 'Why internal linking matters', headingLevel: 2, wordTarget: 200 },
+    { id: 's2', heading: 'Frequently asked questions', headingLevel: 2, wordTarget: 200 },
+    { id: 's3', heading: 'Internal linking checklist', headingLevel: 2, wordTarget: 200 },
+  ] };
+  const qs = [1, 2, 3, 4].map((q) => `### Question ${q}?\n\n${words(`a${q}x`, 50)}`).join('\n\n');
+  for (const [name, faq] of [
+    ['with an intro paragraph', `## Frequently asked questions\n\n${words('intro', 20)}\n\n${qs}`],
+    ['that opens with its first question', `## Frequently asked questions\n\n${qs}`],
+  ]) {
+    it(`an FAQ ${name} is written, and the draft is complete`, () => {
+      const doc = `# T\n\n## Why internal linking matters\n\n${words('w', 200)}\n\n${faq}\n\n## Internal linking checklist\n\n${words('c', 200)}\n`;
+      assert.deepEqual(openDrift(computeDrift(doc, plan).violations), []);
+    });
+  }
 });
 
 // ─── B66: the /plan/fast fitter keeps a planned FAQ ───────────────────────

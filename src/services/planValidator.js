@@ -280,10 +280,11 @@ function validateCompleteness(plan, brief) {
       if (ref && ref.path) paths.add(String(ref.path));
     }
     if (paths.size > 0 && paths.size < MIN_DISTINCT_SOURCES) {
+      // Writer-facing (QA R5 B100 review): no internal context path.
       failures.push({
         rule: 'evidence.sources',
         message:
-          `Every source in the plan is the same file (${[...paths].join(', ')}). ` +
+          'All of the plan\'s evidence comes from one source. ' +
           `A plan needs at least ${MIN_DISTINCT_SOURCES} different sources. Ask the AI to add one.`,
       });
     }

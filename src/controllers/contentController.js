@@ -754,6 +754,23 @@ const COMMENT_TOO_LONG = `A comment can be at most ${MAX_COMMENT_CHARS.toLocaleS
 const REPLY_TOO_LONG = `A reply can be at most ${MAX_COMMENT_CHARS.toLocaleString('en-US')} characters.`;
 const TOO_MANY_REPLIES = `This comment has ${MAX_REPLIES_PER_COMMENT} replies, which is the limit. Start a new comment to go on.`;
 
+// QA R5 review round 2: the caps above still let one commenter fill an
+// article. 555 comments of 5,000 Thai characters (3 bytes each in UTF-8) with
+// a 5,000-character quote reach MongoDB's 16 MB document limit inside one
+// rate-limit window, and then the owner's saves and Save version fail with a
+// 500. So a write that can grow the article through its comments (a new
+// comment, a reply, a reworded comment) only lands while the whole stored
+// article is under this budget. The check is in the write's own filter, so
+// parallel requests cannot all pass it the way they could a read before the
+// write. Half the hard limit leaves the other half for the article itself:
+// its blocks, 10 versions and 20 audits are a few MB for a long article.
+// $bsonSize needs MongoDB 4.4 or later.
+const COMMENTS_DOC_BUDGET_BYTES = 8 * 1024 * 1024;
+// A new object per query: mongoose casts a $expr in place.
+const underCommentsBudget = () => ({ $expr: { $lt: [{ $bsonSize: '$$ROOT' }, COMMENTS_DOC_BUDGET_BYTES] } });
+const COMMENTS_FULL = 'This article has too many comments to add more. Delete some old comments first.';
+const COMMENTS_FULL_EDIT = 'This article has too many comments to change this one. Delete some old comments first.';
+
 /**
  * QA R5: who may edit or delete a comment. Its author, or a role that edits
  * the workspace's content (owner, admin, editor: the policy's content.edit).
@@ -803,12 +820,17 @@ const addComment = async (req, res) => {
       createdAt: Date.now(),
     };
 
+    const filter = { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) };
     const content = await Content.findOneAndUpdate(
-      { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) },
+      { ...filter, ...underCommentsBudget() },
       { $push: { comments: comment } },
       { new: true, projection: { _id: 1 } }
     );
-    if (!content) return res.status(404).json({ error: 'Content not found' });
+    if (!content) {
+      // Nothing matched: no such article, or one over the budget.
+      if (await Content.exists(filter)) return res.status(409).json({ error: COMMENTS_FULL, code: 'COMMENTS_FULL' });
+      return res.status(404).json({ error: 'Content not found' });
+    }
 
     res.json({ comment });
   } catch (err) {
@@ -836,18 +858,27 @@ const updateComment = async (req, res) => {
     if (Object.keys(update).length === 0) return res.status(400).json({ error: 'No fields to update' });
 
     // QA R5: rewording a comment is its author's (or an editor's) call.
-    if (update['comments.$.text'] !== undefined) {
+    const rewording = update['comments.$.text'] !== undefined;
+    if (rewording) {
       const { comment } = await findComment(filter, commentId);
       if (!comment) return res.status(404).json({ error: 'Content or comment not found' });
       if (!(await mayManageComment(req, comment))) return res.status(403).json({ error: COMMENT_NOT_YOURS, code: 'COMMENT_NOT_YOURS' });
     }
 
+    // A reword can grow the article (up to 5,000 characters per comment), so
+    // it takes the same budget as a new comment. Resolving and reopening do
+    // not, and stay open on a full article.
     const content = await Content.findOneAndUpdate(
-      { ...filter, 'comments.id': commentId },
+      { ...filter, 'comments.id': commentId, ...(rewording ? underCommentsBudget() : {}) },
       { $set: update },
       { new: true, projection: { comments: 1 } }
     );
-    if (!content) return res.status(404).json({ error: 'Content or comment not found' });
+    if (!content) {
+      if (rewording && (await findComment(filter, commentId)).comment) {
+        return res.status(409).json({ error: COMMENTS_FULL_EDIT, code: 'COMMENTS_FULL' });
+      }
+      return res.status(404).json({ error: 'Content or comment not found' });
+    }
 
     const updated = content.comments.find(c => c.id === commentId);
     res.json({ comment: updated });
@@ -911,19 +942,23 @@ const addReply = async (req, res) => {
 
     // The reply cap is part of the write: it only matches a comment that
     // still has room (no reply at the last allowed index), so two replies
-    // racing at 99 cannot both land.
+    // racing at 99 cannot both land. The article's byte budget too.
     const filter = { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) };
     const content = await Content.findOneAndUpdate(
-      { ...filter, comments: { $elemMatch: { id: commentId, [`replies.${MAX_REPLIES_PER_COMMENT - 1}`]: { $exists: false } } } },
+      { ...filter, comments: { $elemMatch: { id: commentId, [`replies.${MAX_REPLIES_PER_COMMENT - 1}`]: { $exists: false } } }, ...underCommentsBudget() },
       { $push: { 'comments.$.replies': reply } },
       { new: true, projection: { comments: 1 } }
     );
     if (!content) {
-      const { comment: full } = await findComment(filter, commentId);
-      if (full && Array.isArray(full.replies) && full.replies.length >= MAX_REPLIES_PER_COMMENT) {
+      const { found, comment: full } = await findComment(filter, commentId);
+      if (!found) return res.status(404).json({ error: 'Content not found' });
+      // The code tells the editor the comment is gone (deleted in another tab
+      // or by a teammate), unlike a 404 from a server with no replies route.
+      if (!full) return res.status(404).json({ error: 'Content or comment not found', code: 'COMMENT_NOT_FOUND' });
+      if (Array.isArray(full.replies) && full.replies.length >= MAX_REPLIES_PER_COMMENT) {
         return res.status(400).json({ error: TOO_MANY_REPLIES, code: 'TOO_MANY_REPLIES' });
       }
-      return res.status(404).json({ error: 'Content or comment not found' });
+      return res.status(409).json({ error: COMMENTS_FULL, code: 'COMMENTS_FULL' });
     }
 
     const comment = content.comments.find((c) => c.id === commentId);

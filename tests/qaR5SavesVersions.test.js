@@ -8,6 +8,8 @@
  *   B89   DELETE /content is refused while an AI run holds the article
  *   B32   the content-less score sync does not move updatedAt ("last edited")
  *   comments: edit/delete only by the author or an editor; B31 replies
+ *   review rounds 1-2: size limits on comments and replies, and a byte budget
+ *         so comments can never push an article to MongoDB's 16 MB limit
  */
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
@@ -410,4 +412,102 @@ test('review: a comment takes at most 100 replies; the 101st is a plain 400; two
   assert.equal(s.comments.find((c) => c.id === 'race').replies.length, 100);
   // An unknown comment is still a 404, not the limit message.
   assert.equal((await call(contentController.addReply, num, { params: { commentId: 'nope' }, body: { text: 'x' }, userId: VIEWER })).statusCode, 404);
+});
+
+// ─── Review round 2: a byte budget on comment writes ──────────
+
+const BUDGET = 8 * 1024 * 1024;
+const COMMENTS_FULL = 'This article has too many comments to add more. Delete some old comments first.';
+/** The stored article's size, measured the way the write filter measures it. */
+async function storedBytes(num) {
+  const [row] = await Content.aggregate([{ $match: { contentNumber: num } }, { $project: { size: { $bsonSize: '$$ROOT' } } }]);
+  return row.size;
+}
+// The verifier's flood: 5,000 Thai characters (3 bytes each in UTF-8) with a
+// 5,000-character quote, about 30 KB a comment. 280 of them pass the budget.
+const THAI = 'ก'.repeat(5000);
+const floodComment = (i) => ({ id: `flood${i}`, blockId: 'b1', text: THAI, selectedText: THAI, authorId: String(VIEWER), authorEmail: 'viewer@r5.test', createdAt: i });
+async function flood(num, count = 280) {
+  // Written straight to the collection: 280 requests would only be slower.
+  await Content.collection.updateOne({ contentNumber: num }, { $push: { comments: { $each: Array.from({ length: count }, (_, i) => floodComment(i)) } } });
+}
+
+test('review round 2: an article past the comment budget refuses a new comment, a reply and a reword (409) and stores nothing; resolving and the owner\'s edits still work', async () => {
+  await makeUsers();
+  const num = await makeDoc({ comments: [comment('mine', { authorId: String(VIEWER) })] });
+  await flood(num);
+  const size = await storedBytes(num);
+  assert.ok(size > BUDGET && size < BUDGET + 200 * 1024, `flooded to ${size} bytes`);
+
+  const add = await call(contentController.addComment, num, { body: { blockId: 'b1', text: 'one more' }, role: 'viewer', userId: VIEWER });
+  assert.equal(add.statusCode, 409);
+  assert.equal(add.body.code, 'COMMENTS_FULL');
+  assert.equal(add.body.error, COMMENTS_FULL);
+  const rep = await call(contentController.addReply, num, { params: { commentId: 'mine' }, body: { text: 'a reply' }, role: 'viewer', userId: VIEWER });
+  assert.equal(rep.statusCode, 409);
+  assert.equal(rep.body.code, 'COMMENTS_FULL');
+  const edit = await call(contentController.updateComment, num, { params: { commentId: 'mine' }, body: { text: THAI }, role: 'viewer', userId: VIEWER });
+  assert.equal(edit.statusCode, 409);
+  assert.equal(edit.body.code, 'COMMENTS_FULL');
+  assert.equal(edit.body.error, 'This article has too many comments to change this one. Delete some old comments first.');
+  for (const msg of [add.body.error, edit.body.error]) assert.doesNotMatch(msg, /[—–]/);
+  const resolve = await call(contentController.updateComment, num, { params: { commentId: 'mine' }, body: { resolvedAt: 5 }, role: 'viewer', userId: VIEWER });
+  assert.equal(resolve.statusCode, 200, 'resolving does not grow the article');
+
+  const s = await stored(num);
+  assert.equal(s.comments.length, 281);
+  const mine = s.comments.find((c) => c.id === 'mine');
+  assert.equal(mine.text, 'comment mine');
+  assert.equal(mine.replies.length, 0);
+  assert.equal(mine.resolvedAt, 5);
+
+  // The point of the budget: the owner's edits still have room.
+  const longer = Array.from({ length: 15 }, (_, i) => P(`Paragraph ${i} `.repeat(60), `p${i}`));
+  const save = await call(contentController.updateContent, num, { body: { blocks: longer, baseRevision: 0, writer: { id: 'tabAAAAAAAAA', seq: 1 } } });
+  assert.equal(save.statusCode, 200);
+  assert.equal((await stored(num)).blocks.length, 15);
+});
+
+test('review round 2: deleting old comments makes room again; a normal article was never refused', async () => {
+  await makeUsers();
+  const num = await makeDoc();
+  assert.equal((await call(contentController.addComment, num, { body: { blockId: 'b1', text: 'before the flood' }, role: 'viewer', userId: VIEWER })).statusCode, 200);
+  await flood(num);
+  assert.equal((await call(contentController.addComment, num, { body: { blockId: 'b1', text: 'x' }, role: 'viewer', userId: VIEWER })).statusCode, 409);
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await call(contentController.deleteComment, num, { params: { commentId: `flood${i}` }, role: 'viewer', userId: VIEWER })).statusCode, 200);
+  }
+  assert.ok((await storedBytes(num)) < BUDGET);
+  const again = await call(contentController.addComment, num, { body: { blockId: 'b1', text: 'room again' }, role: 'viewer', userId: VIEWER });
+  assert.equal(again.statusCode, 200);
+  assert.equal((await stored(num)).comments.at(-1).text, 'room again');
+});
+
+test('review round 2: the budget is part of the write, so parallel comments on an article just under it cannot all land', async () => {
+  await makeUsers();
+  const num = await makeDoc({ comments: [comment('filler', { text: 'f' })] });
+  // Grow one ASCII comment so the stored article is exactly 1,000 bytes under.
+  const grow = BUDGET - 1000 - (await storedBytes(num));
+  await Content.collection.updateOne({ contentNumber: num, 'comments.id': 'filler' }, { $set: { 'comments.$.text': 'f'.repeat(1 + grow) } });
+  assert.equal(await storedBytes(num), BUDGET - 1000);
+
+  const results = await Promise.all(Array.from({ length: 5 }, (_, i) => call(contentController.addComment, num, {
+    body: { blockId: 'b1', text: `parallel ${i} `.repeat(200) }, role: 'viewer', userId: VIEWER,
+  })));
+  assert.deepEqual(results.map((r) => r.statusCode).sort(), [200, 409, 409, 409, 409]);
+  const s = await stored(num);
+  assert.equal(s.comments.length, 2);
+  assert.ok((await storedBytes(num)) < BUDGET + 5000, 'past the budget by one comment at most');
+});
+
+test('review round 2: a reply to a deleted comment is a 404 that says so (COMMENT_NOT_FOUND); an unknown article is a plain 404', async () => {
+  await makeUsers();
+  const num = await makeDoc({ comments: [comment('c1')] });
+  const gone = await call(contentController.addReply, num, { params: { commentId: 'nope' }, body: { text: 'x' }, userId: VIEWER });
+  assert.equal(gone.statusCode, 404);
+  assert.equal(gone.body.code, 'COMMENT_NOT_FOUND');
+  const noArticle = await call(contentController.addReply, 999, { params: { commentId: 'c1' }, body: { text: 'x' }, userId: VIEWER });
+  assert.equal(noArticle.statusCode, 404);
+  assert.equal(noArticle.body.code, undefined);
+  assert.equal((await call(contentController.addComment, 999, { body: { blockId: 'b1', text: 'x' }, userId: VIEWER })).statusCode, 404);
 });

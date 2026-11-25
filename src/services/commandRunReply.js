@@ -103,6 +103,35 @@ const FEE_NOTE_NO_NEW_LINKS = 'It added no new links';
 const FEE_NOTE_NOTHING_NEW = 'It added nothing new';
 const FEE_NOTE_CHARGED = 'so you were charged a small edit fee of';
 
+/**
+ * p9 follow-up (E2E E7): a typed (chat or Auto-write) run the writer stopped
+ * keeps every edit that reached the editor and is settled like any run that
+ * wrote. Its row said nothing (only the prompt row was stored when the model
+ * had narrated nothing) and the live chat showed no line. Both now say what was
+ * kept and what the run cost, from the run's own settlement. TWIN: the
+ * frontend's stoppedRunLine (components/editor/runOutcome.ts); the parts are
+ * compared by tests/refusalReasonsTwin.test.js. The live line may add how to
+ * undo ("Revert this run"), an affordance a reload does not restore.
+ */
+const STOPPED_KEPT_LINE = 'Stopped. The edits the AI made before you stopped it are kept.';
+const STOPPED_PLAN_LINE = 'Stopped. Your outline is saved.';
+const STOPPED_NOT_CHARGED = 'You were not charged for this run.';
+const STOPPED_CHARGED_LEAD = 'You were charged';
+
+/** The stopped run's charge sentence: '' when the charge is not known. */
+function stoppedChargeSentence(charged) {
+  if (typeof charged !== 'number' || !Number.isFinite(charged) || charged < 0) return '';
+  if (charged === 0) return STOPPED_NOT_CHARGED;
+  return `${STOPPED_CHARGED_LEAD} ${charged} credit${charged === 1 ? '' : 's'} for this run.`;
+}
+
+/** The line of a typed run the writer stopped (not reverted). */
+function stoppedRunLine({ kept, planning, charged } = {}) {
+  const lead = kept ? STOPPED_KEPT_LINE : planning ? STOPPED_PLAN_LINE : STOPPED_LINE;
+  const charge = stoppedChargeSentence(charged);
+  return charge ? `${lead} ${charge}` : lead;
+}
+
 /** The fee sentence for `settled` ({charged, full}, charged below full), or ''. */
 function settledFeeNote(settled, commandName) {
   if (!settled || typeof settled !== 'object') return '';
@@ -213,12 +242,14 @@ function madeEditsLine(n) {
 /**
  * The fallback row of a run that narrated nothing (tools only). Parenthetical
  * reported speech, not assistant voice: seeded exemplars written as "[Run
- * completed…]" invite register imitation from exemplar-biased models.
+ * completed…]" invite register imitation from exemplar-biased models. It is
+ * conversation memory for the model; the editor's history never shows it
+ * (p9 follow-up, E2E E2: it shows the line the live chat showed).
  */
 function runSummaryLine(docWrites) {
   const n = Number(docWrites) || 0;
   return n > 0
-    ? `(run summary: ${n} document edit${n === 1 ? '' : 's'} were applied)`
+    ? `(run summary: ${n} document edit${n === 1 ? ' was' : 's were'} applied)`
     : '(run summary: the run completed with no document changes)';
 }
 const RUN_SUMMARY_RE = /^\(run summary:[^)]*\)$/;
@@ -533,4 +564,5 @@ module.exports = {
   TRUNCATED_STOPS, QUESTION_TIMEOUT_STOP, QUESTION_TIMEOUT_KEPT_LINE, QUESTION_TIMEOUT_NOTHING_LINE,
   PLAN_TIMEOUT_STOP, PLAN_TIMEOUT_KEPT_LINE, PLAN_TIMEOUT_NOTHING_LINE, NOT_CHARGED_TAIL, NOTHING_CHANGED_TAIL,
   settledFeeNote, FEE_NOTE_NO_NEW_LINKS, FEE_NOTE_NOTHING_NEW, FEE_NOTE_CHARGED,
+  stoppedRunLine, STOPPED_KEPT_LINE, STOPPED_PLAN_LINE, STOPPED_NOT_CHARGED, STOPPED_CHARGED_LEAD,
 };

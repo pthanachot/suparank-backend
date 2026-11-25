@@ -30,7 +30,7 @@ const UserUsageTracker = require('../models/UserUsageTracker');
 const costLedger = require('../services/costLedgerService');
 const tierService = require('../services/tierService');
 const threadService = require('../services/threadService');
-const { storedCommandReply, withoutEngineVocabulary, runSummaryLine, TRUNCATED_STOPS } = require('../services/commandRunReply');
+const { storedCommandReply, withoutEngineVocabulary, runSummaryLine, stoppedRunLine, TRUNCATED_STOPS } = require('../services/commandRunReply');
 const clientPresenter = require('../services/clientPresenter');
 const { sanitizeReviewList, storedReviewList, carryReviewChecks, reviewListStoreUpdate } = require('../services/reviewList');
 const { tierToPreset } = require('../config/modelPreset');
@@ -1071,6 +1071,9 @@ const activeAgentRuns = new Map(); // contentId → { sessionId, markdownBefore,
 // QA B74: how often a running agent handler checks its durable run record for
 // a stop request written by another instance (or one that raced the registry).
 const RUN_WATCH_MS = 2000;
+// p9 follow-up (E7): how long POST /ai/stop waits for the stopped run to be
+// settled before it answers without the charge.
+const STOP_SETTLE_WAIT_MS = 5000;
 
 // P4 review BUG-2: per-content THREAD-WRITE lock. activeAgentRuns only covers
 // agent runs (registered late, deleted early at the W4-b V3 point — before
@@ -2117,6 +2120,9 @@ const chat = async (req, res) => {
     // a reply that wrote nothing to the document is free; one that wrote is
     // Table 2's ≤8K = 1 / above = 2, measured on the largest single turn. The
     // gate reserved 2 (the max), so settle refunds the rest.
+    // p9 follow-up (integration N4): kept for the stored row; a refunded or
+    // never-taken reservation costs 0.
+    let chatCharge = 0;
     if (creditTxId) {
       const snap = usageTap.snapshot();
       const { credits, reason } = computeSettlement({
@@ -2134,6 +2140,7 @@ const chat = async (req, res) => {
       });
       if (reason !== 'chat') console.log(`[credit] chat settled ${credits} (${reason}) run=${runId}`);
       closeReservation(creditTxId, credits, 'chat');
+      chatCharge = credits;
       creditTxId = null;
     }
     // QA B24 follow-up: the first chat turn that writes an uncounted draft
@@ -2178,6 +2185,7 @@ const chat = async (req, res) => {
             runId, sessionId, channel: 'chat',
             model: t.model, tokensIn: t.inputTokens, tokensOut: t.outputTokens,
             docWrites: appliedWrites, stopReason: t.stopReason, turns: usageTap.turnCount(),
+            charged: chatCharge,
           },
         }, content); // re-resolve target if the thread was archived mid-run
       } else {
@@ -2279,6 +2287,10 @@ const agent = async (req, res) => {
   // the durable-stop poll on every exit path.
   let aiLock = null; // { contentId, review, ended }
   let runWatch = null; // interval handle
+  // p9 follow-up (E2E E7): resolves once the run is settled, with what a Stop
+  // kept and cost; POST /ai/stop answers with it. Hoisted so the catch can
+  // release a waiting stop request too.
+  let resolveRunSettled = () => {};
   const tReq = Date.now(); // W0: request-start reference for [timing] lines
   // Threads Phase 1: backend-minted run identifier (see chat).
   const runId = crypto.randomUUID();
@@ -2495,6 +2507,8 @@ const agent = async (req, res) => {
       // completion and swept after AGENT_RUN_TTL_MS, so the count self-heals
       // even if a run dies without cleaning up.
       userId: req.user?.userId ? String(req.user.userId) : null,
+      // p9 follow-up (E7): { charged, kept } once settled (see stopRun).
+      settled: new Promise((resolve) => { resolveRunSettled = resolve; }),
     };
     activeAgentRuns.set(runRegistryKey, myRunEntry);
 
@@ -2838,6 +2852,7 @@ const agent = async (req, res) => {
     // it") settles down to inlineAction cost and never consumes a slot.
     const wroteDocument = usageTap.snapshot().docWrites > 0;
     let settledAtStreamEnd = null; // QA B74: null when held (or nothing reserved)
+    let heldAtStreamEnd = false; // p9 follow-up: the charge is decided later (outcome or hold timeout)
     // QA B81 + R5 integration (F9): {charged, full} when a command settled at
     // the small edit fee; the stored command line carries the same sentence
     // the editor shows live.
@@ -2913,6 +2928,7 @@ const agent = async (req, res) => {
         closeReservation(creditTxId, credits, 'agent');
         settledAtStreamEnd = credits;
       }
+      heldAtStreamEnd = held;
       // QA B81: a command that changed the document but delivered none of
       // what it is for (/external-link that added no new link) settles at the
       // small edit fee (computeSettlement rule 5b). Its label said the full
@@ -3061,6 +3077,11 @@ const agent = async (req, res) => {
         settledCredits: settledAtStreamEnd,
       });
     }
+    // p9 follow-up (E7, integration N4): what the run cost, as far as it is
+    // decided now. A reservation refunded above (nothing written, or a stop
+    // and revert) or never taken costs 0; a held one is decided later (null).
+    const runCharge = heldAtStreamEnd ? null : (settledAtStreamEnd ?? 0);
+    resolveRunSettled({ charged: runCharge, kept: wroteDocument && !revertFinal });
     if (aiLock) {
       // QA B86: the owning tab applies and saves AFTER the stream ends, so the
       // lock is kept for a grace period (its save, the outcome, or expiry
@@ -3095,7 +3116,14 @@ const agent = async (req, res) => {
       // Any other run that ran to its end must still not store the model's
       // claim of an edit that was refused ("Edited one phrase."); a stopped one
       // keeps its own markers below.
-      if (streamCompleted || commandRun) {
+      // p9 follow-up (E2E E7): a typed run the writer stopped (Stop, not Stop
+      // and revert) keeps what reached the editor and is settled like any run
+      // that wrote. Its row is the factual line the live chat shows, from the
+      // settlement above, never partial narration and never missing.
+      const stoppedTyped = !commandRun && !revertFinal && runAborted && !!myRunEntry.userStopped;
+      if (stoppedTyped) {
+        finalText = stoppedRunLine({ kept: wroteDocument, planning: content.mode === 'plan', charged: runCharge });
+      } else if (streamCompleted || commandRun) {
         finalText = storedCommandReply({
           commandRun,
           docWrites: t.docWrites,
@@ -3128,8 +3156,8 @@ const agent = async (req, res) => {
       }
       // Review CAVEAT-5: partial text from a stopped/TTL-aborted/errored
       // stream must not read as a complete reply (revert has its own marker).
-      // A command's line already says how it ended.
-      if (finalText && !streamCompleted && !revertFinal && !commandRun) {
+      // A command's line, and a stopped run's, already says how it ended.
+      if (finalText && !streamCompleted && !revertFinal && !commandRun && !stoppedTyped) {
         finalText += '\n\n(response interrupted before completion)';
       }
       if (finalText) {
@@ -3150,6 +3178,10 @@ const agent = async (req, res) => {
             // leave docWrites above 0, and the history must not then claim
             // "edits applied" under a line that says nothing changed.
             ...(!revertFinal && typeof t.documentChanged === 'boolean' ? { documentChanged: t.documentChanged } : {}),
+            // p9 follow-up (integration N4): what the run was settled at, so
+            // the history says "not charged" only when it was 0 (a run that
+            // bought images is charged even when its edits cancel out).
+            ...(runCharge !== null ? { charged: runCharge } : {}),
             // B108/B58: the command on the reply row itself, so the history
             // knows this row is a command's factual line (and which command)
             // without joining it to its prompt row. B125: the refusing rule.
@@ -3184,6 +3216,8 @@ const agent = async (req, res) => {
   } catch (err) {
     // W4-b/c: never leave a stale in-flight entry behind a thrown stream.
     if (runRegistryKey && activeAgentRuns.get(runRegistryKey) === myRunEntry) activeAgentRuns.delete(runRegistryKey);
+    // A stop request waiting on this run's settlement gets no figure.
+    resolveRunSettled(null);
     // QA B74: close the durable run record too (no-op when none was opened).
     aiRunLedger.endRun(runId, { aborted: true }).catch(() => {});
     // Refund credits on error — EXCEPT what the run already spent on images.
@@ -4047,7 +4081,16 @@ const stopRun = async (req, res) => {
     entry.userStopped = true;
     if (discard) entry.discardIntent = true;
     if (typeof entry.abort === 'function') entry.abort();
-    return res.json({ status: 'ok' });
+    // p9 follow-up (E2E E7): answer with what the stopped run kept and cost,
+    // once the handler has settled it, so the editor's line names the real
+    // charge. Bounded: a run that does not settle in time is answered without.
+    const settled = entry.settled
+      ? await Promise.race([entry.settled, new Promise((resolve) => {
+        const t = setTimeout(() => resolve(null), STOP_SETTLE_WAIT_MS);
+        if (typeof t.unref === 'function') t.unref();
+      })])
+      : null;
+    return res.json({ status: 'ok', ...(settled ? { charged: settled.charged, kept: settled.kept } : {}) });
   } catch (err) {
     console.error('Stop-run error:', err);
     return clientPresenter.sendError(res, err, { scope: 'ai.stop' });

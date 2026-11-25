@@ -55,7 +55,7 @@ function scriptedBody(script, signalRef, cleanEndOnAbort) {
 
 let current = null;
 
-async function runCommand({ commandName, script, revertIntent = false, cleanEndOnAbort = false }) {
+async function runCommand({ commandName, script, revertIntent = false, cleanEndOnAbort = false, kind = 'agent', body: bodyOver }) {
   const saved = [];
   const stub = (obj, key, fn) => { saved.push([obj, key, obj[key]]); obj[key] = fn; };
   const captured = { appended: [], closeCb: null };
@@ -104,6 +104,10 @@ async function runCommand({ commandName, script, revertIntent = false, cleanEndO
     }
     return { body: scriptedBody(script, signalRef, cleanEndOnAbort) };
   });
+  stub(writingEngine, 'sendChatMessageStream', async (_s, _p, signal) => {
+    signalRef.signal = signal;
+    return { body: scriptedBody(script, signalRef, cleanEndOnAbort) };
+  });
 
   const res = {
     statusCode: 200, headersSent: false, writableEnded: false,
@@ -117,14 +121,17 @@ async function runCommand({ commandName, script, revertIntent = false, cleanEndO
     params: { workspaceNumber: '1', contentNumber: '1' },
     workspace: { _id: 'w1', organizationId: 'org1' },
     user: { userId: 'u1' },
-    body: { goal: 'run the command', mode: 'sequential', commandName },
-    creditContext: { orgId: 'org1', workspaceId: 'w1', deductionEnabled: true, featureKey: 'aiAgent', tier: 'professional', estimatedCredits: 25 },
+    body: bodyOver || { goal: 'run the command', mode: 'sequential', commandName },
+    creditContext: kind === 'chat'
+      ? { orgId: 'org1', workspaceId: 'w1', deductionEnabled: true, featureKey: 'aiChat', tier: 'professional', estimatedCredits: 2 }
+      : { orgId: 'org1', workspaceId: 'w1', deductionEnabled: true, featureKey: 'aiAgent', tier: 'professional', estimatedCredits: 25 },
     on: (ev, cb) => { if (ev === 'close') captured.closeCb = cb; },
   };
-  current = { captured, content };
+  current = { captured, content, req };
   try {
-    await aiController.agent(req, res);
+    await (kind === 'chat' ? aiController.chat(req, res) : aiController.agent(req, res));
     await tick(); await tick();
+    if (captured.stopCall) await captured.stopCall;
   } finally {
     for (let i = saved.length - 1; i >= 0; i--) { const [o, k, v] = saved[i]; o[k] = v; }
     if (savedKey === undefined) delete process.env.INTERNAL_API_KEY; else process.env.INTERNAL_API_KEY = savedKey;
@@ -143,6 +150,23 @@ const stop = () => ({
     current.captured.closeCb?.();
   },
 });
+// The real POST /ai/stop, answered once the run is settled (p9 follow-up, E7).
+const userStop = () => ({
+  fn: () => {
+    const stopRes = {
+      statusCode: 200, body: null,
+      status(c) { stopRes.statusCode = c; return stopRes; },
+      json(b) { stopRes.body = b; return stopRes; },
+    };
+    current.captured.stopRes = stopRes;
+    current.captured.stopCall = aiController.stopRun({
+      params: current.req.params, workspace: current.req.workspace, user: current.req.user,
+      body: { sessionId: `sess-${current.content._id}` },
+    }, stopRes);
+    current.captured.closeCb?.();
+  },
+});
+const TYPED = { goal: 'Update the paragraphs', mode: 'freeform' };
 
 test('N2: a stop whose cancelled read resolves as a clean end is stored as an interrupted run', async () => {
   const row = await runCommand({ commandName: 'grammar', script: [U, DIFF, stop(), U], cleanEndOnAbort: true });
@@ -201,4 +225,41 @@ test('V5: a run whose edits landed stores documentChanged true', async () => {
   const row = await runCommand({ commandName: 'grammar', script: [U, DIFF, { type: 'complete', completion: { stopReason: 'done', documentChanged: true } }] });
   assert.equal(row.meta.documentChanged, true);
   assert.equal(row.text, 'Command complete. The AI made 1 edit.');
+});
+
+// ─── p9 follow-up round (E2E stage 2 E7, integration review N4) ─────────
+
+test('E7: a typed run the writer stopped after an edit: kept, charged, said live and stored', async () => {
+  const row = await runCommand({ script: [U, DIFF, userStop(), U], body: TYPED });
+  const stopAnswer = current.captured.stopRes.body;
+  assert.equal(stopAnswer.status, 'ok');
+  assert.equal(stopAnswer.kept, true);
+  assert.ok(stopAnswer.charged > 0, 'a run that wrote is charged');
+  assert.equal(row.text, `Stopped. The edits the AI made before you stopped it are kept. You were charged ${stopAnswer.charged} credits for this run.`);
+  assert.equal(row.meta.charged, stopAnswer.charged);
+  assert.doesNotMatch(row.text, /interrupted/);
+});
+
+test('E7: a typed run stopped before any edit: nothing changed, not charged', async () => {
+  const row = await runCommand({ script: [U, userStop(), U], body: TYPED });
+  assert.deepEqual(current.captured.stopRes.body, { status: 'ok', charged: 0, kept: false });
+  assert.equal(row.text, 'Stopped. Nothing was changed. You were not charged for this run.');
+  assert.equal(row.meta.charged, 0);
+});
+
+test('E7: a slash command keeps its own stopped line (unchanged)', async () => {
+  const row = await runCommand({ commandName: 'grammar', script: [U, DIFF, userStop(), U] });
+  assert.match(row.text, /^The run ended before it finished\./);
+});
+
+test('N4: agent and chat rows store what the run was settled at', async () => {
+  const done = await runCommand({ script: [U, DIFF, { type: 'complete', completion: { stopReason: 'done', documentChanged: true } }], body: TYPED });
+  assert.equal(typeof done.meta.charged, 'number');
+  assert.ok(done.meta.charged > 0);
+  const asked = await runCommand({ script: [U, { type: 'complete', completion: { stopReason: 'clarify_timeout', documentChanged: false } }], body: TYPED });
+  assert.equal(asked.meta.charged, 0, 'nothing written: refunded');
+  assert.match(asked.text, /^\(run summary: /, 'model memory unchanged; the editor shows the chip line instead');
+  const chat = await runCommand({ kind: 'chat', script: [{ type: 'text_delta', textDelta: 'Fixed it.' }, U, DIFF, { type: 'complete', completion: { stopReason: 'done', documentChanged: true } }], body: { prompt: 'fix the typo' } });
+  assert.equal(chat.meta.channel, 'chat');
+  assert.equal(typeof chat.meta.charged, 'number');
 });

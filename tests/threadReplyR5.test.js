@@ -444,3 +444,14 @@ test('phase p4 plan_timeout is handled like clarify_timeout', () => {
   assert.strictEqual(storedCommandReply({ commandRun: true, docWrites: 0, stopReason: 'plan_timeout', refusedEdits: 1 }, ''), PLAN_TIMEOUT_NOTHING_LINE);
   for (const line of [PLAN_TIMEOUT_KEPT_LINE, PLAN_TIMEOUT_NOTHING_LINE]) assert.doesNotMatch(line, /Command complete|—/);
 });
+
+test('p9 follow-up (E2E E2): the run summary the model reads is grammatical; the editor never shows it', () => {
+  const { runSummaryLine: summary, stoppedRunLine } = require('../src/services/commandRunReply');
+  assert.strictEqual(summary(1), '(run summary: 1 document edit was applied)');
+  assert.strictEqual(summary(3), '(run summary: 3 document edits were applied)');
+  assert.strictEqual(summary(0), '(run summary: the run completed with no document changes)');
+  // E7: the stopped run's line, built from the settlement.
+  assert.strictEqual(stoppedRunLine({ kept: true, charged: 1 }), 'Stopped. The edits the AI made before you stopped it are kept. You were charged 1 credit for this run.');
+  assert.strictEqual(stoppedRunLine({ kept: false, planning: true, charged: 0 }), 'Stopped. Your outline is saved. You were not charged for this run.');
+  assert.strictEqual(stoppedRunLine({ kept: true, charged: null }), 'Stopped. The edits the AI made before you stopped it are kept.');
+});

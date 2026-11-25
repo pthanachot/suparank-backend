@@ -73,17 +73,14 @@ function toClientContent(doc) {
 // QA B101: the writer's word target (new-article wizard). The AI writer's
 // brief, the plan skeleton and the plan approve gate all read it, so 0, -500,
 // 999999 or "1e5" (stored as 1) steered the AI or made every plan fail
-// approval. A whole number from 300 to 10,000, the same rule the wizard shows.
-const MIN_TARGET_WORDS = 300;
-const MAX_TARGET_WORDS = 10000;
+// approval. A whole number from 300 to 10,000, the same rule the wizard shows
+// and every reader applies (config/wordTarget.js, the one source of the rule).
+const { isValidTargetWordCount } = require('../config/wordTarget');
 const INVALID_WORD_COUNT = Object.freeze({
   error: 'Word count must be a whole number from 300 to 10,000.',
   code: 'INVALID_WORD_COUNT',
   field: 'targetWordCount',
 });
-function isValidTargetWordCount(value) {
-  return Number.isInteger(value) && value >= MIN_TARGET_WORDS && value <= MAX_TARGET_WORDS;
-}
 
 // ─── Wave 5 Phase 6 (§9): approved-outline sanitising ──────────────────────
 // approvedOutline lands in a Mixed column, which accepts anything the client

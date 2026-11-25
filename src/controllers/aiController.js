@@ -23,6 +23,7 @@ const { computeSettlement } = require('../services/billing/computeSettlement');
 const aiRunLedger = require('../services/aiRunLedger');
 const aiRunLock = require('../services/aiRunLock');
 const { claimArticleSlot, checkPendingRoom } = require('../services/articleQuotaService');
+const { resolveOrgId } = require('../middleware/creditGate');
 const systemSettings = require('../services/systemSettingsService');
 const UsageTracker = require('../models/UsageTracker');
 const UserUsageTracker = require('../models/UserUsageTracker');
@@ -851,6 +852,9 @@ const NOT_A_SYSTEM_CUT = new Set([
   'cancelled', 'user_stopped', 'plan_proposed', 'plan_needs_review', 'no_plan', 'no_answer', 'busy',
   // QA B112: the writer did not answer the AI's question; not a system limit.
   'clarify_timeout',
+  // QA R5 review (S4): the writer did not confirm the AI's plan (engine
+  // StopPlanTimeout). The run stops unconfirmed; not a system limit either.
+  'plan_timeout',
 ]);
 const GENERATION_COMPLETE_STOPS = new Set(['done', 'all_steps_done', 'writing_complete']);
 // Endings of a draft run that are not a system cut, where the backend's
@@ -896,7 +900,13 @@ async function checkArticleAllowance(req, content) {
   // IS its count and must pass the limit check like a regeneration does.
   const slotPending = content.articleQuotaState === 'pending';
   const coveredFirstGen = isFirstGen && !slotPending;
-  const orgId = req.creditContext?.orgId || req.workspace?.organizationId || null;
+  // QA R5 review (S2): the org is resolved the way creditGate and
+  // requireQuota resolve it (the owner's personal org when the workspace has
+  // no organizationId). POST /plan/approve has no creditGate, so reading only
+  // creditContext and workspace.organizationId skipped this gate there.
+  const orgId = req.creditContext?.orgId
+    || (req.workspace ? await resolveOrgId(req.workspace) : null)
+    || null;
   if (!orgId) return { isFirstGen, slotPending, coveredRetry, blocked: false, quotaCtx: null };
 
   const { tier, config } = await tierService.getOrgTierConfig(orgId);

@@ -10,6 +10,7 @@
  */
 const { servedBenchmark } = require('./termPhraseGate');
 const { filterRelevantQuestions } = require('./paaRelevance');
+const { effectiveTargetWords } = require('../config/wordTarget');
 
 function benchmarkToContentBrief(content) {
   // QA B41/B77/B21: read through the shared accessor so the AI gets the same
@@ -55,8 +56,9 @@ function benchmarkToContentBrief(content) {
     // stamped language (A15), fall back to the content field, then English.
     language: (content.contentBrief && content.contentBrief.language) || content.language || 'en',
 
-    // Content structure
-    targetWordCount: content.targetWordCount || benchmark.avgWordCount || 2000,
+    // Content structure. QA R5 review (S3): a stored target outside 300 to
+    // 10,000 is no target (config/wordTarget.js), so the benchmark decides.
+    targetWordCount: effectiveTargetWords(content.targetWordCount) || benchmark.avgWordCount || 2000,
     serpQuestions: extractSerpQuestions(peopleAlsoAsk, keywords[0] || ''),
     competitorHeadings: extractCompetitorHeadings(competitorPages),
     suggestedOutline: extractSuggestedOutline(recommendedOutline),

@@ -6,6 +6,11 @@
  * contract directly. (Bug 2 fix.)
  */
 
+// QA R5 review (S3): a stored word target outside 300 to 10,000 (1, 50,
+// 999999, saved before contentController refused them) is read as no target,
+// so it no longer sizes the plan or fails every plan's word-budget check.
+const { effectiveTargetWords } = require('../config/wordTarget');
+
 function deepClone(item) {
   if (item == null) return item;
   if (typeof item.toObject === 'function') return item.toObject();
@@ -25,7 +30,7 @@ function buildSkeleton({ content, version, parentVersion = null, carryFrom = nul
     thesis: '',
     differentiation: [],
     sections: [],
-    wordBudget: content.targetWordCount || 0,
+    wordBudget: effectiveTargetWords(content.targetWordCount),
     evidenceMap: {},
     sources: [],
     alternatives: [],
@@ -75,7 +80,7 @@ function buildValidatorBrief(content) {
   if (!content) return null;
   const benchmark = content.benchmark || {};
   return {
-    targetWordCount: content.targetWordCount || 0,
+    targetWordCount: effectiveTargetWords(content.targetWordCount),
     subtopics: Array.isArray(benchmark.subtopics) ? benchmark.subtopics : [],
   };
 }

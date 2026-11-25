@@ -1560,7 +1560,7 @@ const internalLinks = async (req, res) => {
     );
     // No completed sitemap crawl → no inventory → nothing to suggest.
     if (!links.length) {
-      return res.json({ suggestions: [], count: 0, reason: 'no_sitemap' });
+      return res.json({ suggestions: [], count: 0, reason: 'no_sitemap', charged: false });
     }
 
     const engineRes = await engineFetch('/api/internal-links', {

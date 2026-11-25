@@ -265,7 +265,7 @@ router.patch('/:workspaceNumber/content/:contentNumber/plan', rwr, rf('aiChat'),
 router.post('/:workspaceNumber/content/:contentNumber/plan/approve', rwr, rf('aiChat'), rp('aiChat', 'use'), rejectIfDone(), planController.approve);
 // QA B91: set aside an approved outline that has not been written yet (no
 // credits, no AI work), the way out of an article locked by it.
-router.post('/:workspaceNumber/content/:contentNumber/plan/withdraw', rwr, rf('aiChat'), rp('aiChat', 'use'), planController.withdraw);
+router.post('/:workspaceNumber/content/:contentNumber/plan/withdraw', rwr, rf('aiChat'), rp('aiChat', 'use'), rejectIfDone(), planController.withdraw);
 router.get('/:workspaceNumber/content/:contentNumber/plan/approvable', rwr, rf('aiChat'), rp('aiChat', 'use'), planController.approvable);
 router.post('/:workspaceNumber/content/:contentNumber/plan/reject', rwr, rf('aiChat'), rp('aiChat', 'use'), planController.reject);
 router.post('/:workspaceNumber/content/:contentNumber/plan/reopen', rwr, rf('aiChat'), rp('aiChat', 'use'), rejectIfDone(), planController.reopen);

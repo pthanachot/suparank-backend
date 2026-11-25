@@ -11,6 +11,7 @@
  * Keep the word lists in sync with that file.
  */
 const { stem } = require('./stemmer');
+const { effectiveTargetWords } = require('../config/wordTarget');
 
 const VERBS = [
   'ensure', 'include', 'understand', 'define', 'specify', 'provide', 'allow',
@@ -215,7 +216,8 @@ function servedBenchmark(content) {
   const benchmark = typeof stored.toObject === 'function' ? stored.toObject() : { ...stored };
   const lang = contentLanguage(content);
   const keyword = primaryKeyword(content);
-  const wordTarget = Number(content.targetWordCount) || Number(benchmark.avgWordCount) || 0;
+  // QA R5 review (S3): a stored target outside 300 to 10,000 is no target.
+  const wordTarget = effectiveTargetWords(Number(content.targetWordCount)) || Number(benchmark.avgWordCount) || 0;
 
   if (Array.isArray(benchmark.topNlpTerms)) {
     benchmark.topNlpTerms = benchmark.topNlpTerms.map((raw) => {

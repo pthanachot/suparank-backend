@@ -351,11 +351,16 @@ planSchema.statics.withdrawUnwrittenAndReconcile = async function (content) {
   );
   if (!moved) return null;
 
+  // R5 review (N1): the status flips are plain conditional updates, like
+  // approveAndReconcile's updateMany, not doc.save(). save() validates the
+  // whole plan, so a legacy plan that no longer validates threw AFTER the
+  // Content move and left the article on the old outline while that outline
+  // stayed superseded and the unwritten one stayed approved.
+  await this.updateOne({ _id: unwritten._id, status: 'approved' }, { $set: { status: 'archived' } });
   unwritten.status = 'archived';
-  await unwritten.save();
   if (prior) {
+    await this.updateOne({ _id: prior._id, status: 'superseded' }, { $set: { status: 'approved' } });
     prior.status = 'approved';
-    await prior.save();
   }
   return { withdrawn: unwritten, restored: prior || null };
 };

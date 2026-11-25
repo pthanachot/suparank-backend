@@ -34,6 +34,7 @@ const Sitemap = require('../src/models/Sitemap');
 const CrawlPage = require('../src/models/CrawlPage');
 const UsageTracker = require('../src/models/UsageTracker');
 const UserUsageTracker = require('../src/models/UserUsageTracker');
+const Organization = require('../src/models/Organization');
 
 const V1 = '61a000000000000000000001'; // the outline the current draft was written from
 const V2 = '61a000000000000000000002'; // a newer outline, approved, not written
@@ -60,8 +61,8 @@ function makeRes() {
 }
 const tick = () => new Promise((r) => setTimeout(r, 15));
 function stubQuota(stub, quota, counter) {
-  stub(tierService, 'getOrgTierConfig', async () => {
-    if (counter) counter.lookups++;
+  stub(tierService, 'getOrgTierConfig', async (orgId) => {
+    if (counter) { counter.lookups++; (counter.orgIds ||= []).push(String(orgId)); }
     return { tier: quota.tier, config: { maxArticlesPerMonth: quota.limit, articleLimitType: quota.limitType } };
   });
   stub(UserUsageTracker, 'getCount', async () => quota.used);
@@ -76,8 +77,8 @@ function makeSseBody(events) {
   return { getReader: () => ({ read: async () => (i < chunks.length ? { done: false, value: chunks[i++] } : { done: true }), cancel: async () => {} }) };
 }
 
-async function runAgent({ content, quota, events = [], creditContext, body }) {
-  const captured = { settle: null, preDeduct: null, refunded: 0, startAgent: null, slotClaims: 0, incremented: 0 };
+async function runAgent({ content, quota, events = [], creditContext, body, workspace = { _id: 'w1', organizationId: 'org1' }, setup }) {
+  const captured = { settle: null, preDeduct: null, refunded: 0, startAgent: null, slotClaims: 0, incremented: 0, lookups: 0 };
   const res = makeRes();
   await withStubs(async (stub) => {
     stub(Content, 'findByNumber', async () => content);
@@ -96,7 +97,8 @@ async function runAgent({ content, quota, events = [], creditContext, body }) {
     stub(Plan, 'findProposed', async () => null);
     stub(Plan, 'findDraft', async () => null);
     stub(Plan, 'findById', async () => null);
-    stubQuota(stub, quota);
+    stubQuota(stub, quota, captured);
+    if (setup) setup(stub);
     stub(tierService, 'incrementQuota', async () => { captured.incremented++; });
     stub(creditService, 'preDeduct', async (_o, _u, amount) => { captured.preDeduct = amount; return { transactionId: amount > 0 ? 'tx1' : null }; });
     stub(creditService, 'settle', async (txId, actual) => { captured.settle = { txId, actual }; return { refunded: 0 }; });
@@ -112,7 +114,7 @@ async function runAgent({ content, quota, events = [], creditContext, body }) {
     });
     const req = {
       params: { workspaceNumber: '1', contentNumber: '1' },
-      workspace: { _id: 'w1', organizationId: 'org1' },
+      workspace,
       user: { userId: 'u1' },
       body: body || { goal: 'write it', mode: 'freeform' },
       creditContext: { orgId: 'org1', userId: 'u1', workspaceId: 'w1', deductionEnabled: true, featureKey: 'aiAgent', tier: quota.tier, estimatedCredits: 0, ...creditContext },
@@ -132,7 +134,7 @@ const article1 = (over = {}) => ({
 
 // ─── B91: approve checks the allowance first ─────────────────
 
-async function runApprove(stub, { content, quota, draft }) {
+async function runApprove(stub, { content, quota, draft, workspace = { _id: 'w1', organizationId: 'org1' } }) {
   const calls = { approved: 0, contentWrites: 0, lookups: 0 };
   stub(Content, 'findByNumber', async () => content);
   stub(Plan, 'findProposed', async () => null);
@@ -142,7 +144,7 @@ async function runApprove(stub, { content, quota, draft }) {
   stub(Content, 'updateOne', async () => { calls.contentWrites++; return {}; });
   stubQuota(stub, quota, calls);
   const res = makeRes();
-  await planController.approve({ params: { contentNumber: 1 }, workspace: { _id: 'w1', organizationId: 'org1' }, user: { userId: 'u1' } }, res);
+  await planController.approve({ params: { contentNumber: 1 }, workspace, user: { userId: 'u1' } }, res);
   return { res, calls };
 }
 const draftV2 = () => ({ _id: V2, version: 2, status: 'draft', sections: [], toObject() { return { ...this }; } });
@@ -195,6 +197,56 @@ test('B91: approve answers 503 and changes nothing when the allowance cannot be 
   assert.equal(approved, 0);
 }));
 
+// Review round 1 (S2): POST /plan/approve has no creditGate, so the gate read
+// no org in a workspace without organizationId and let the approve through
+// (200 with 0 lookups), which locked the article again. The org is now
+// resolved like creditGate and requireQuota do: the owner's personal org.
+const personalOrg = (stub, lookups = []) => stub(Organization, 'findOne', (q) => {
+  lookups.push(q);
+  return { select: () => ({ lean: async () => ({ _id: 'personal-org' }) }) };
+});
+const orglessWorkspace = { _id: 'w1', userId: 'u1' };
+
+test('B91 review S2: approve at 3 of 3 in a workspace without organizationId is refused', () => withStubs(async (stub) => {
+  const lookups = [];
+  personalOrg(stub, lookups);
+  const { res, calls } = await runApprove(stub, { content: article1({ mode: 'plan', activePlanId: null }), quota: FREE_FULL, draft: draftV2(), workspace: orglessWorkspace });
+  assert.equal(res.statusCode, 429, JSON.stringify(res.body));
+  assert.equal(res.body.code, 'ARTICLE_LIMIT_REACHED');
+  assert.equal(calls.approved, 0, 'the plan is not approved');
+  assert.equal(calls.contentWrites, 0, 'the article mode is untouched');
+  assert.deepEqual(calls.orgIds, ['personal-org'], "the owner's personal org was checked");
+  assert.deepEqual(lookups, [{ ownerId: 'u1', isPersonal: true }], 'the same lookup creditGate makes');
+}));
+
+test('B91 review S2: with room left the org-less approve goes through, and a workspace org needs no lookup', () => withStubs(async (stub) => {
+  const lookups = [];
+  personalOrg(stub, lookups);
+  const roomy = await runApprove(stub, { content: article1({ mode: 'plan' }), quota: { ...FREE_FULL, used: 2 }, draft: draftV2(), workspace: orglessWorkspace });
+  assert.equal(roomy.res.statusCode, 200);
+  assert.equal(roomy.calls.approved, 1);
+  const withOrg = await runApprove(stub, { content: article1({ mode: 'plan' }), quota: FREE_FULL, draft: draftV2() });
+  assert.equal(withOrg.res.statusCode, 429);
+  assert.deepEqual(withOrg.calls.orgIds, ['org1']);
+  assert.equal(lookups.length, 1, 'only the org-less workspace looked up a personal org');
+}));
+
+test('B91 review S2: an agent run that creditGate let through without an org is gated the same way', async () => {
+  const { res, captured } = await runAgent({
+    content: article1({ mode: 'execute', activePlanId: V2 }),
+    quota: FREE_FULL,
+    workspace: orglessWorkspace,
+    // creditGate fails open with no org when deduction is off for the feature.
+    creditContext: { orgId: undefined, deductionEnabled: false },
+    setup: (stub) => personalOrg(stub),
+    body: { goal: 'What is this article about?', mode: 'freeform' },
+  });
+  assert.equal(res.statusCode, 429, JSON.stringify(res.jsonBody));
+  assert.equal(res.jsonBody.code, 'ARTICLE_LIMIT_REACHED');
+  assert.deepEqual(captured.orgIds, ['personal-org']);
+  assert.equal(captured.startAgent, null, 'engine never started');
+});
+
 // ─── B91: an article already stuck, and the way out ──────────
 
 test('B91: a run under an unwritten outline at the limit says why and is offered the way out', async () => {
@@ -224,9 +276,11 @@ test('B91: a never-analysed draft at the limit is refused without the way out (i
   assert.doesNotMatch(res.jsonBody.error, /Regenerating/);
 });
 
+// Review round 1 (N1): a plan row whose save() fails full validation, like a
+// legacy plan that no longer validates. The status flips must not use it.
 function planRow(over) {
-  const row = { contentId: 'c1', saves: [], ...over };
-  row.save = async function () { order.push(`${this.version}:${this.status}`); return this; };
+  const row = { contentId: 'c1', ...over };
+  row.save = async function () { throw new Error('Plan validation failed: sections.0.heading: Path `heading` is required.'); };
   return row;
 }
 let order = [];
@@ -236,6 +290,13 @@ async function runWithdraw(stub, { content, plans, moved = true }) {
   const writes = [];
   stub(Content, 'findByNumber', async () => content);
   stub(Plan, 'findOne', async (q) => plans.find((p) => String(p._id) === String(q._id) && p.status === q.status) || null);
+  stub(Plan, 'updateOne', async (filter, update) => {
+    const row = plans.find((p) => String(p._id) === String(filter._id) && p.status === filter.status);
+    if (!row) return { matchedCount: 0, modifiedCount: 0 };
+    row.status = update.$set.status;
+    order.push(`${row.version}:${row.status}`);
+    return { matchedCount: 1, modifiedCount: 1 };
+  });
   stub(Content, 'findOneAndUpdate', async (filter, update) => { writes.push({ filter, update }); return moved ? { _id: content._id } : null; });
   const res = makeRes();
   await planController.withdraw({ params: { contentNumber: 1 }, workspace: { _id: 'w1', organizationId: 'org1' }, user: { userId: 'u1' } }, res);
@@ -386,6 +447,42 @@ test('B112: clarify_timeout is a clean stop, not a system cut', () => {
     { credits: 0, reason: 'no_write', errored: false });
   // A stop the writer caused never leaves the next generation covered.
   assert.equal(aiController.generationOutcome({ stopReason: 'clarify_timeout' }), 'other');
+});
+
+// Review round 1 (S4): the Auto-write plan checklist no longer confirms
+// itself after 10 minutes; the engine ends the run with plan_timeout.
+test('B112 review S4: an Auto-write whose plan got no answer wrote nothing: refunded in full, no article used', async () => {
+  const pending = {
+    _id: `c-a4-${Math.random()}`, workspaceId: 'w1', contentNumber: 4, blocks: [], targetKeywords: [], mode: 'chat', activePlanId: null,
+    articleGeneratedAt: null, articleQuotaState: 'pending', articleQuotaCtx: { ...FREE_CTX, isUserLevel: false, lifetime: false },
+  };
+  const { res, captured } = await runAgent({
+    content: pending,
+    quota: { tier: 'standard', limit: 20, limitType: 'monthly', used: 5 },
+    body: { goal: 'Write a comprehensive article about coffee grind size.', mode: 'freeform', intent: 'auto-write' },
+    creditContext: { estimatedCredits: 100 },
+    events: [
+      { type: 'plan_created', payload: { steps: [{ id: 'step-1', title: 'Introduction' }, { id: 'step-2', title: 'Grind size' }] } },
+      { type: 'plan_timeout' },
+      { type: 'complete', completion: { stopReason: 'plan_timeout', documentChanged: false } },
+    ],
+  });
+  assert.equal(res.statusCode, 200);
+  assert.ok(captured.preDeduct > 0, 'the hold is taken at run start, as before');
+  assert.equal(captured.settle, null, 'nothing is kept');
+  assert.equal(captured.refunded, 1, 'the hold is given back');
+  assert.equal(captured.slotClaims, 0, 'the never-analysed article keeps its slot');
+  assert.equal(captured.incremented, 0, 'no article is counted');
+});
+
+test('B112 review S4: plan_timeout is a clean stop and not a system cut, with or without an earlier write', () => {
+  assert.deepEqual(computeSettlement({ kind: 'agent', billingClass: 'articleGenerate', reserved: 100, stopReason: 'plan_timeout', wrote: false }),
+    { credits: 0, reason: 'no_write', errored: false });
+  // A re-plan after sections were written keeps what they cost, unlabelled.
+  assert.deepEqual(computeSettlement({ kind: 'agent', billingClass: 'articleGenerate', reserved: 100, stopReason: 'plan_timeout', wrote: true }),
+    { credits: 100, reason: 'reserved', errored: false });
+  // The writer caused it: it never leaves the next generation covered.
+  assert.equal(aiController.generationOutcome({ stopReason: 'plan_timeout' }), 'other');
 });
 
 // ─── B81: the reduced settlement is explained ────────────────

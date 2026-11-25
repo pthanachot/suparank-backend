@@ -161,4 +161,9 @@ function requireCredits(featureKey, estimateCredits) {
   };
 }
 
-module.exports = { requireCredits };
+// resolveOrgId: QA R5 review (S2). The article allowance gate
+// (aiController.checkArticleAllowance) resolves the org with this same lookup
+// on routes that have no creditGate in front of them (POST /plan/approve), so
+// a workspace without organizationId is gated against its owner's personal
+// org, as it is here and in tierEnforcement.requireQuota.
+module.exports = { requireCredits, resolveOrgId: _resolveOrgId };

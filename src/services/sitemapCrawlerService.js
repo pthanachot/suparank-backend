@@ -679,12 +679,14 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES } = {}) {
 
     // ── 4. Validate homepage is reachable ─────────────────────────────────
     {
-      let { html, statusCode, error, responseTimeMs } = await fetchPage(startUrl);
+      // R5 review (N7): robotsTag too, so a homepage marked noindex by its
+      // X-Robots-Tag header is kept out of the link inventory like any page.
+      let { html, statusCode, error, responseTimeMs, robotsTag } = await fetchPage(startUrl);
 
       if (error || !html) {
         console.log(`[sitemap-crawler] homepage fetch failed (${error}), retrying in 3s...`);
         await new Promise((r) => setTimeout(r, 3000));
-        ({ html, statusCode, error, responseTimeMs } = await fetchPage(startUrl));
+        ({ html, statusCode, error, responseTimeMs, robotsTag } = await fetchPage(startUrl));
       }
 
       visited.add(startUrl);
@@ -743,7 +745,7 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES } = {}) {
         console.log(`[sitemap-crawler] thin-response diag for ${baseDomain}: ${JSON.stringify(crawlDiag)}`);
       }
 
-      results.push({ url: startUrl, title, statusCode, depth: 0, responseTimeMs, noindex: homeNoindex });
+      results.push({ url: startUrl, title, statusCode, depth: 0, responseTimeMs, noindex: homeNoindex || robotsSaysNoindex(robotsTag) });
       for (const link of links) {
         if (!queued.has(link)) {
           const linkPath = new URL(link).pathname;

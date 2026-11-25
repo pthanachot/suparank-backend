@@ -23,6 +23,9 @@
  * accepts a quote found in another readable context file (v6).
  */
 
+// The word target rule (300 to 10,000), kept in one place on this side.
+const { isTargetWordCount, MIN_TARGET_WORDS, MAX_TARGET_WORDS } = require('./writerConstraints');
+
 // ─── 1. Completeness ──────────────────────────────────────────────────
 
 // Evidence density floor. Both numbers are deliberately low: the gate exists
@@ -91,6 +94,21 @@ function collectPlanRefs(plan) {
   return out;
 }
 
+// QA B100: these messages reach the WRITER (the approve and approvable
+// endpoints, shown by the editor's "not ready to write yet" list). They are
+// written for the writer: plain words, no field names, tool names or file
+// formats, no em dashes. The rule ids are the contract (the parity fixture
+// with plan_completeness.go pins them); the engine's own messages are the
+// model's and live in Go.
+const STRATEGIC_MESSAGES = {
+  targetAudience: 'The plan does not say who the article is for yet.',
+  angle: 'The plan does not have an angle yet.',
+  thesis: 'The plan does not state the article\'s main point yet.',
+};
+
+const fmtWords = (n) => Number(n || 0).toLocaleString('en-US');
+const fmtSources = (n) => `${n} source${n === 1 ? '' : 's'}`;
+
 /**
  * Validate a Plan for ExitPlanMode readiness.
  *
@@ -103,13 +121,13 @@ function validateCompleteness(plan, brief) {
   const failures = [];
 
   if (!plan || typeof plan !== 'object') {
-    return { ok: false, failures: [{ rule: 'shape', message: 'Plan is missing or not an object' }] };
+    return { ok: false, failures: [{ rule: 'shape', message: 'There is no plan to check yet.' }] };
   }
 
   // Strategic frame
   for (const field of ['targetAudience', 'angle', 'thesis']) {
     if (!plan[field] || String(plan[field]).trim() === '') {
-      failures.push({ rule: `strategic.${field}`, message: `Plan.${field} is required` });
+      failures.push({ rule: `strategic.${field}`, message: STRATEGIC_MESSAGES[field] });
     }
   }
 
@@ -117,21 +135,21 @@ function validateCompleteness(plan, brief) {
   if (!Array.isArray(plan.alternatives) || plan.alternatives.length < 2) {
     failures.push({
       rule: 'alternatives.min',
-      message: 'Plan must consider at least 2 alternatives',
+      message: 'The plan should compare at least 2 approaches before it picks one.',
     });
   } else {
     const chosenCount = plan.alternatives.filter((a) => a.chosen).length;
     if (chosenCount !== 1) {
       failures.push({
         rule: 'alternatives.chosen',
-        message: 'Exactly one alternative must be marked chosen',
+        message: 'The plan should pick exactly one of its approaches.',
       });
     }
     plan.alternatives.forEach((alt, i) => {
       if (alt.chosen && (!alt.reason || alt.reason.trim() === '')) {
         failures.push({
           rule: `alternatives[${i}].reason`,
-          message: 'Chosen alternative must include a reason',
+          message: 'The plan should say why it picked its approach.',
         });
       }
     });
@@ -139,7 +157,7 @@ function validateCompleteness(plan, brief) {
 
   // Risks
   if (!Array.isArray(plan.risks) || plan.risks.length < 1) {
-    failures.push({ rule: 'risks.min', message: 'Plan must surface at least 1 risk' });
+    failures.push({ rule: 'risks.min', message: 'The plan should name at least one risk.' });
   }
 
   // Sections
@@ -160,15 +178,15 @@ function validateCompleteness(plan, brief) {
   if (cMax > 0 && sectionCount > cMax) {
     failures.push({
       rule: 'sections.max',
-      message: `The writer asked for at most ${cMax} sections (plan has ${sectionCount}). Remove or merge sections`,
+      message: `You asked for at most ${cMax} sections, and the plan has ${sectionCount}. Remove or merge sections.`,
     });
   }
   if (!Array.isArray(plan.sections) || plan.sections.length < minSections) {
     failures.push({
       rule: 'sections.min',
-      message: `Plan must have at least ${minSections} sections (has ${
+      message: `The plan needs at least ${minSections} sections (it has ${
         Array.isArray(plan.sections) ? plan.sections.length : 0
-      })`,
+      }).`,
     });
   }
 
@@ -184,7 +202,7 @@ function validateCompleteness(plan, brief) {
       if (seen.has(key)) {
         failures.push({
           rule: `sections[${i}].heading.duplicate`,
-          message: `Section heading "${section.heading}" is duplicated — each section must have a unique heading`,
+          message: `Two sections are called "${section.heading}". Give each section its own heading.`,
         });
       } else {
         seen.add(key);
@@ -197,13 +215,13 @@ function validateCompleteness(plan, brief) {
     if (!Array.isArray(section.keyPoints) || section.keyPoints.length === 0) {
       failures.push({
         rule: `sections[${i}].keyPoints`,
-        message: `Section "${section.heading || i}" needs at least one key point`,
+        message: `Section "${section.heading || i + 1}" has no points planned yet.`,
       });
     }
     if (!section.wordTarget || section.wordTarget <= 0) {
       failures.push({
         rule: `sections[${i}].wordTarget`,
-        message: `Section "${section.heading || i}" needs a word target`,
+        message: `Section "${section.heading || i + 1}" needs a word target.`,
       });
     }
     let missingEvidence = false;
@@ -212,9 +230,9 @@ function validateCompleteness(plan, brief) {
         missingEvidence = true;
         failures.push({
           rule: `sections[${i}].keyPoints[${j}].evidence`,
-          message: `Key point "${(kp.text || '').slice(0, 40)}" in section "${
-            section.heading || i
-          }" needs at least one evidence ref`,
+          message: `The point "${(kp.text || '').slice(0, 40)}" in section "${
+            section.heading || i + 1
+          }" has no source yet.`,
         });
       }
     });
@@ -241,12 +259,14 @@ function validateCompleteness(plan, brief) {
     if (!missingEvidence && !noKeyPoints) {
       const refs = countSectionRefs(plan, section);
       if (refs < MIN_EVIDENCE_PER_SECTION) {
+        // QA B100: never "add another key point". Read as the fix, it grew
+        // sections to 13 key points; a second source for a point it already
+        // makes is the fix.
         failures.push({
           rule: `sections[${i}].evidence.density`,
           message:
-            `Section "${section.heading || i}" rests on ${refs} citation${refs === 1 ? '' : 's'} — ` +
-            `needs at least ${MIN_EVIDENCE_PER_SECTION}. Add another key point with its own ` +
-            `evidence, or cite a second source for an existing point.`,
+            `Section "${section.heading || i + 1}" has ${fmtSources(refs)} and needs at least ` +
+            `${MIN_EVIDENCE_PER_SECTION}. Ask the AI to back one of its points with a second source.`,
         });
       }
     }
@@ -263,12 +283,12 @@ function validateCompleteness(plan, brief) {
       if (ref && ref.path) paths.add(String(ref.path));
     }
     if (paths.size > 0 && paths.size < MIN_DISTINCT_SOURCES) {
+      // Writer-facing (QA R5 B100 review): no internal context path.
       failures.push({
         rule: 'evidence.sources',
         message:
-          `Every citation in the plan points at ${[...paths].join(', ')} — ` +
-          `a plan must draw on at least ${MIN_DISTINCT_SOURCES} distinct sources. ` +
-          `Call ListContext and cite a second file.`,
+          'All of the plan\'s evidence comes from one source. ' +
+          `A plan needs at least ${MIN_DISTINCT_SOURCES} different sources. Ask the AI to add one.`,
       });
     }
   }
@@ -276,16 +296,19 @@ function validateCompleteness(plan, brief) {
   // Word budget — sum of section targets within 10% of brief target
   // B66: a word total the writer stated replaces the brief's target.
   const wordTarget = cWords > 0 ? cWords : ((brief && brief.targetWordCount) || 0);
-  const wordTargetSource = cWords > 0 ? "the writer's target" : 'brief target';
   if (wordTarget > 0 && Array.isArray(plan.sections) && plan.sections.length > 0) {
     const sum = plan.sections.reduce((acc, s) => acc + (s.wordTarget || 0), 0);
     const target = wordTarget;
     const delta = Math.abs(sum - target);
     const allowed = target * 0.1;
     if (delta > allowed) {
+      // QA B100: say WHOSE target it is and how to change it. A target read
+      // from the writer's own message is shown on the plan card with Change.
       failures.push({
         rule: 'wordBudget',
-        message: `Sum of section word targets (${sum}) is more than 10% off ${wordTargetSource} (${target})`,
+        message: cWords > 0
+          ? `The sections add up to ${fmtWords(sum)} words, more than 10% off your target of ${fmtWords(target)} words. Change the target on the plan, or ask the AI to resize the sections.`
+          : `The sections add up to ${fmtWords(sum)} words, more than 10% off the article's target of ${fmtWords(target)} words. Ask the AI to resize the sections.`,
       });
     }
   }
@@ -396,9 +419,28 @@ function validateOps(ops) {
     }
     if ((op.op === 'add' || op.op === 'replace') && op.value === undefined) {
       failures.push({ op, message: `op "${op.op}" requires a value` });
+      continue;
+    }
+    // QA R5 B100 review round 2: the writer's word target is a whole number
+    // from 300 to 10,000 (the content word count rule), or 0 to use the
+    // article's own target. The editor's field refuses anything else; this
+    // holds for any client of PATCH /plan.
+    const target = targetWordsIn(op);
+    if (target !== undefined && target !== 0 && !isTargetWordCount(target)) {
+      failures.push({ op, message: TARGET_WORDS_RULE });
     }
   }
   return { ok: failures.length === 0, failures };
+}
+
+const TARGET_WORDS_RULE = `The article target must be a whole number from ${MIN_TARGET_WORDS} to ${MAX_TARGET_WORDS.toLocaleString('en-US')} words, or 0 to use the article's own target.`;
+
+/** The word target an add/replace op writes, or undefined when it writes none. */
+function targetWordsIn(op) {
+  if (op.op !== 'add' && op.op !== 'replace') return undefined;
+  if (op.path === '/constraints/targetWords') return op.value;
+  if (op.path === '/constraints' && op.value && typeof op.value === 'object') return op.value.targetWords;
+  return undefined;
 }
 
 // ─── 3. Citation matching policy ──────────────────────────────────────

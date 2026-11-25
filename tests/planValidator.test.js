@@ -215,8 +215,10 @@ describe('validateCompleteness', () => {
     const result = v.validateCompleteness(plan, { targetWordCount: 1000 });
     assert.equal(hasRule(result, 'evidence.sources'), true, JSON.stringify(result.failures));
     const msg = result.failures.find((f) => f.rule === 'evidence.sources').message;
-    // A bare count is not actionable — the message has to name what it saw.
-    assert.ok(msg.includes('/competitors/a.md'), msg);
+    // QA R5 B100 review: the writer reads this message, so it says what is
+    // wrong and what to do in their words, without the internal file path.
+    assert.ok(!msg.includes('/competitors/a.md'), msg);
+    assert.ok(msg.includes('one source') && msg.includes('Ask the AI to add one'), msg);
   });
 
   it('stays quiet about source breadth when the plan cites nothing', () => {

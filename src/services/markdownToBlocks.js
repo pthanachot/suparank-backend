@@ -127,9 +127,12 @@ function literalBlockStart(line) {
  * Parse a markdown string into an array of editor blocks.
  *
  * @param {string} markdown
+ * @param {{faqBlocks?: boolean}} [opts] faqBlocks false keeps "## FAQ" and its
+ *   "### question" items as heading and paragraph blocks instead of one `faq`
+ *   block (the drift check reads headings, as the engine's parser does).
  * @returns {Array<{id: string, type: string, text: string, [key: string]: any}>}
  */
-function markdownToBlocks(markdown) {
+function markdownToBlocks(markdown, opts) {
   if (!markdown || typeof markdown !== 'string') return [];
 
   const blocks = [];
@@ -350,6 +353,7 @@ function markdownToBlocks(markdown) {
     }
   }
 
+  if (opts && opts.faqBlocks === false) return blocks;
   return postProcessFaqBlocks(blocks);
 }
 

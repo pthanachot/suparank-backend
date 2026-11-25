@@ -210,10 +210,10 @@ async function markSteersApplied(threadId, sinceMs) {
  *                   divider)
  *   meta            allowlist only: channel, docWrites, stopReason, turns,
  *                   runId, sessionId, applied, commandName, refusalRule,
- *                   reverted
+ *                   reverted, documentChanged
  *   mine            true when the viewer authored the row (no userId leaves)
  */
-const CLIENT_META_KEYS = ['channel', 'docWrites', 'stopReason', 'turns', 'runId', 'sessionId', 'applied', 'commandName', 'refusalRule', 'reverted'];
+const CLIENT_META_KEYS = ['channel', 'docWrites', 'stopReason', 'turns', 'runId', 'sessionId', 'applied', 'commandName', 'refusalRule', 'reverted', 'documentChanged'];
 
 /**
  * QA B43 residue: where a USER row came from, stored on the row at append
@@ -347,7 +347,7 @@ const REVERTED_MARK_RE = /\s*\(this run was stopped and its changes were reverte
 const INTERRUPTED_MARK_RE = /\s*\(response interrupted before completion\)\s*$/;
 
 /** A command reply stored before replies were factual: the line built from its own facts. */
-function legacyCommandReply(m) {
+function legacyCommandReply(m, command) {
   const meta = m.meta || {};
   const raw = m.text || '';
   const reverted = REVERTED_MARK_RE.test(raw);
@@ -360,7 +360,9 @@ function legacyCommandReply(m) {
     reverted,
     // p9 review M3: the block-lock /humanize closing line main's engine wrote
     // ("Rewrote 12 of 15 passages… Run the command again…") is engine facts.
-    closingSummary: ENGINE_COMMAND_LINE_RE.test(body.trim()) ? body : '',
+    // Only for /humanize (p9 verify V3): another command's "Nothing was
+    // changed. I fixed two commas…" is the model's narration.
+    closingSummary: command === 'humanize' && ENGINE_COMMAND_LINE_RE.test(body.trim()) ? body : '',
   }, body);
 }
 
@@ -417,7 +419,7 @@ function presentThreadRows(rows, { keepLegacyInline = false } = {}) {
     if (meta.channel !== 'agent') { out.push(m); continue; }
     const ownCommand = typeof meta.commandName === 'string' && meta.commandName.trim();
     const text = !ownCommand && meta.runId && commandOfRun.has(meta.runId)
-      ? legacyCommandReply(m)
+      ? legacyCommandReply(m, commandOfRun.get(meta.runId).replace(/^\//, ''))
       : (withoutEngineVocabulary(m.text || '') || runSummaryLine(meta.docWrites));
     const reverted = !meta.reverted && REVERTED_MARK_RE.test(m.text || '');
     if (text === m.text && !reverted) { out.push(m); continue; }

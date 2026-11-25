@@ -177,3 +177,28 @@ test('phase p4 clarify_timeout after an edit: stored as a cut-short ending, edit
   });
   assert.equal(row.text, QUESTION_TIMEOUT_KEPT_LINE);
 });
+
+// p9 verify V8 and V5 through the real handler and its real settlement.
+const NET_ZERO_REFUSED = { type: 'complete', completion: { stopReason: 'edits_refused', documentChanged: false, refusedEdits: 2, refusalRule: 'not_a_correction' } };
+
+test('V8: edits that cancelled out are "not charged" only when the run settles at 0', async () => {
+  const free = await runCommand({ commandName: 'grammar', script: [U, DIFF, DIFF, NET_ZERO_REFUSED] });
+  assert.match(free.text, /Nothing was changed and you were not charged\.$/);
+  assert.equal(free.meta.documentChanged, false, 'V5: the history knows the edits cancelled out');
+  // A run that bought an image is charged although its edits cancelled out.
+  const bought = await runCommand({
+    commandName: 'grammar',
+    script: [U, { type: 'image_usage', fullText: JSON.stringify({ images: 1, model: 'img' }) }, DIFF, DIFF, NET_ZERO_REFUSED],
+  });
+  assert.match(bought.text, /Nothing was changed\.$/);
+  assert.doesNotMatch(bought.text, /not charged/);
+  // An /image run is billed per image and run.
+  const image = await runCommand({ commandName: 'image', script: [U, DIFF, DIFF, NET_ZERO_REFUSED] });
+  assert.doesNotMatch(image.text, /not charged/);
+});
+
+test('V5: a run whose edits landed stores documentChanged true', async () => {
+  const row = await runCommand({ commandName: 'grammar', script: [U, DIFF, { type: 'complete', completion: { stopReason: 'done', documentChanged: true } }] });
+  assert.equal(row.meta.documentChanged, true);
+  assert.equal(row.text, 'Command complete. The AI made 1 edit.');
+});

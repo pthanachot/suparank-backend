@@ -26,6 +26,7 @@ const {
   storedCommandReply, withoutEngineVocabulary, namesEngineInternals, rulesRefusedLine, rulesUnfinishedLine,
   REFUSAL_REASONS, RULES_REFUSED_LINE, STOPPED_LINE,
   QUESTION_TIMEOUT_STOP, QUESTION_TIMEOUT_KEPT_LINE, QUESTION_TIMEOUT_NOTHING_LINE,
+  PLAN_TIMEOUT_STOP, PLAN_TIMEOUT_KEPT_LINE, PLAN_TIMEOUT_NOTHING_LINE,
 } = require('../src/services/commandRunReply');
 const threadService = require('../src/services/threadService');
 const flagService = require('../src/services/flagService');
@@ -181,7 +182,7 @@ test('withoutEngineVocabulary: names become plain words, nothing else changes (t
     ['Should I call UpdatePlan to add a pricing section, or keep the outline as it is?', 'Should I call the plan update to add a pricing section, or keep the outline as it is?'],
     ['I use WebSearchTool to find sources and EditTool to change your text.', 'I use web search to find sources and the editing tool to change your text.'],
     ['ฉันใช้ EditTool ปรับบทนำให้สั้นลงแล้ว ตอนนี้บทความพร้อมให้คุณตรวจ', 'ฉันใช้ editing tool ปรับบทนำให้สั้นลงแล้ว ตอนนี้บทความพร้อมให้คุณตรวจ'],
-    ['価格のセクションを追加しました。EditToolで導入部を修正しました。', '価格のセクションを追加しました。Editing toolで導入部を修正しました。'],
+    ['価格のセクションを追加しました。EditToolで導入部を修正しました。', '価格のセクションを追加しました。editing toolで導入部を修正しました。'],
     ['The Leatherman MultiTool is the best gift for campers.', 'The Leatherman MultiTool is the best gift for campers.'],
     ['Use this:\n```python\nfield = CharField(max_length=160)\n```\nDone.', 'Use this:\n```python\nfield = CharField(max_length=160)\n```\nDone.'],
     ['1. Called EditTool on the intro.', '1. Called the editing tool on the intro.'],
@@ -211,7 +212,7 @@ test('B125: the refusal line names the rule of the last refused edit, and stays 
   assert.strictEqual(row.text, `The AI could not make this change. ${REFUSAL_REASONS.not_cited} Nothing was changed and you were not charged.`);
   assert.strictEqual(row.meta.refusalRule, 'not_cited');
   assert.strictEqual(threadService.toClientThreadMessage(row).meta.refusalRule, 'not_cited', 'the history chip words the same rule');
-  assert.strictEqual(rulesUnfinishedLine('outside_headings'), 'The AI could not finish this change. Only the headings may change. The edits it did make are kept.');
+  assert.strictEqual(rulesUnfinishedLine('outside_headings'), 'The AI could not finish this change. Only the wording or level of existing headings may change. The edits it did make are kept.');
   assert.strictEqual(storedCommandReply({ commandRun: true, docWrites: 0, documentChanged: false, stopReason: 'edits_refused', refusedEdits: 2, refusedReason: 'size' }, ''),
     rulesRefusedLine('size'));
   assert.strictEqual(rulesRefusedLine('some_new_rule'), RULES_REFUSED_LINE);
@@ -228,11 +229,15 @@ test('B125: the refusal line names the rule of the last refused edit, and stays 
   }
 });
 
-test('the strict schema keeps refusalRule, reverted and origin (B43: origin was dropped before)', () => {
-  const doc = new AiThreadMessage({ threadId: new mongoose.Types.ObjectId(), seq: 1, kind: 'assistant', text: 'x', meta: { commandName: 'facts', refusalRule: 'not_cited', reverted: true } });
+test('the strict schema keeps refusalRule, reverted, documentChanged and origin (B43: origin was dropped before)', () => {
+  const doc = new AiThreadMessage({ threadId: new mongoose.Types.ObjectId(), seq: 1, kind: 'assistant', text: 'x', meta: { commandName: 'facts', refusalRule: 'not_cited', reverted: true, documentChanged: false } });
   assert.strictEqual(doc.toObject().meta.refusalRule, 'not_cited');
   assert.strictEqual(doc.toObject().meta.reverted, true);
   assert.strictEqual(doc.toObject().meta.commandName, 'facts');
+  // p9 verify V5: the net verdict reaches the history, so "edits applied" is
+  // never shown under "Nothing was changed".
+  assert.strictEqual(doc.toObject().meta.documentChanged, false);
+  assert.strictEqual(threadService.toClientThreadMessage(doc.toObject()).meta.documentChanged, false);
   const user = new AiThreadMessage({ threadId: new mongoose.Types.ObjectId(), seq: 0, kind: 'user', text: 'goal', displayText: '', meta: { origin: 'button' } });
   assert.strictEqual(user.toObject().meta.origin, 'button');
   assert.strictEqual(threadService.toClientThreadMessage(user.toObject()).text, 'Continue', 'a button row shows its label, never the goal');
@@ -264,8 +269,8 @@ test('presentThreadRows: old command narration becomes the factual line; inline 
   assert.strictEqual(bySeq[5], 'I added a pricing section. I can now call the plan proposal.');
   assert.strictEqual(bySeq[7], ROWS[7].text, 'a chat reply is untouched');
   assert.strictEqual(bySeq[9], ROWS[9].text, 'a factual row written today passes through');
-  const legacy = (text, meta) => threadService.presentThreadRows([
-    { seq: 0, kind: 'user', text: 'goal', meta: { runId: 'x', channel: 'agent', commandName: 'title' } },
+  const legacy = (text, meta, commandName = 'title') => threadService.presentThreadRows([
+    { seq: 0, kind: 'user', text: 'goal', meta: { runId: 'x', channel: 'agent', commandName } },
     { seq: 1, kind: 'assistant', text, meta: { runId: 'x', channel: 'agent', ...meta } },
   ])[1];
   const stopped = legacy('Done.\n\n(this run was stopped and its changes were reverted)', { docWrites: 0, stopReason: 'edits_refused' });
@@ -277,7 +282,14 @@ test('presentThreadRows: old command narration becomes the factual line; inline 
     'The title already matches the article, so nothing was changed.', 'an explanation of a no-change run is kept');
   // M3: an old block-lock /humanize row keeps the engine's line.
   const HUMANIZED = 'Rewrote 12 of 15 passages. 3 were left unchanged. The run reached its time limit before every passage was rewritten. Run the command again to continue with the rest.';
-  assert.strictEqual(legacy(HUMANIZED, { docWrites: 1, stopReason: 'done' }).text, HUMANIZED);
+  assert.strictEqual(legacy(HUMANIZED, { docWrites: 1, stopReason: 'done' }, 'humanize').text, HUMANIZED);
+  assert.strictEqual(legacy('Nothing was changed. All 3 passages already read naturally.', { docWrites: 0, stopReason: 'done' }, 'humanize').text,
+    'Nothing was changed. All 3 passages already read naturally.');
+  // p9 verify V3: only /humanize. Another command's "Nothing was changed. …"
+  // over writes that landed is the model's narration, so it gets the facts.
+  assert.strictEqual(legacy('Nothing was changed. I fixed two commas in the intro.', { docWrites: 2, stopReason: 'done' }, 'grammar').text,
+    'Command complete. The AI made 2 edits.');
+  assert.strictEqual(legacy(HUMANIZED, { docWrites: 1, stopReason: 'done' }, 'title').text, 'Command complete. The AI made 1 edit.');
 });
 
 test('S4: only the five old templates, written before the cutoff, are taken for legacy inline prompts', () => {
@@ -355,4 +367,80 @@ test('B108: the replay never tells the next run that landed edits failed', async
     assert.strictEqual(payload.lastSeq, 9, 'the seed marker still covers every stored row');
     payload.messages.forEach((m, i) => { if (i > 0) assert.notStrictEqual(m.role, payload.messages[i - 1].role); });
   } finally { restore(); restoreFlag(); }
+});
+
+// ─── p9 verify round 2 ─────────────────────────────────────────────
+
+test('V4: links, code and grammar (the same vectors as the frontend twin)', () => {
+  const cases = [
+    ['See [EditTool docs](https://example.com/EditTool) for details.', 'See [the editing tool docs](https://example.com/EditTool) for details.'],
+    ['Source: https://learn.example.com/api/ReadFile and https://x.dev/new_content?id=1', 'Source: https://learn.example.com/api/ReadFile and https://x.dev/new_content?id=1'],
+    ['Read www.example.com/EditTool first.', 'Read www.example.com/EditTool first.'],
+    ['See <https://example.com/EditTool>.', 'See <https://example.com/EditTool>.'],
+    ['Example:\n~~~python\nfield = CharField(max_length=160)\n~~~\nDone with EditTool.', 'Example:\n~~~python\nfield = CharField(max_length=160)\n~~~\nDone with the editing tool.'],
+    ['Example:\n\n    field = CharField(max_length=160)\n\nDone with EditTool.', 'Example:\n\n    field = CharField(max_length=160)\n\nDone with the editing tool.'],
+    ['Type ``` to start a code block. EditTool then formats it.', 'Type ``` to start a code block. The editing tool then formats it.'],
+    ['Example:\n```js\nconst max_length = 160; // EditTool', 'Example:\n```js\nconst max_length = 160; // EditTool'],
+    ['I made an UpdatePlan call and a ImageGenTool request.', 'I made a plan update call and an image generator request.'],
+    ['A EditTool call failed.', 'An editing tool call failed.'],
+    ['I made an `UpdatePlan` call.', 'I made a plan update call.'],
+    ['Some tools, e.g. EditTool, change text.', 'Some tools, e.g. the editing tool, change text.'],
+    ['The "EditTool" refused it.', 'The "editing tool" refused it.'],
+    ['The “EditTool” refused it.', 'The “editing tool” refused it.'],
+    ['The Windows ReadFile function reads bytes from a handle.', 'The Windows file reader function reads bytes from a handle.'],
+    ["Google's EditTool clone is different.", "Google's editing tool clone is different."],
+    ['가격 섹션을 추가했습니다. EditTool로 소개를 수정했습니다.', '가격 섹션을 추가했습니다. editing tool로 소개를 수정했습니다.'],
+    ['เพิ่มหัวข้อราคาแล้ว. EditTool แก้ไขบทนำ', 'เพิ่มหัวข้อราคาแล้ว. editing tool แก้ไขบทนำ'],
+    ['我用了EditTool，然后用WebSearchTool找资料。', '我用了editing tool，然后用web search找资料。'],
+    ['1. Called EditTool\n    then WebFetchTool read it.', '1. Called the editing tool\n    then the page reader read it.'],
+  ];
+  for (const [input, want] of cases) {
+    assert.strictEqual(withoutEngineVocabulary(input), want, input);
+    assert.strictEqual(withoutEngineVocabulary(want), want, `stable: ${input}`);
+  }
+});
+
+test('V6: each refusal sentence covers what its rule refuses', () => {
+  assert.match(REFUSAL_REASONS.not_additive, /only add new text/);
+  assert.match(REFUSAL_REASONS.not_additive, /repeat a heading or FAQ the article already has/);
+  assert.match(REFUSAL_REASONS.outside_headings, /wording or level of existing headings/);
+  assert.match(REFUSAL_REASONS.not_a_correction, /links, numbers or formatting/);
+});
+
+test('V8: "not charged" only for a run that settles at 0', () => {
+  const netZero = { commandRun: true, docWrites: 2, documentChanged: false, stopReason: 'edits_refused', refusedEdits: 2, refusalRule: 'not_a_correction' };
+  assert.match(storedCommandReply(netZero, ''), /Nothing was changed and you were not charged\.$/);
+  for (const charged of [{ images: 1 }, { imageRun: true }, { settledCredits: 2 }]) {
+    const line = storedCommandReply({ ...netZero, ...charged }, '');
+    assert.match(line, /Nothing was changed\.$/, JSON.stringify(charged));
+    assert.doesNotMatch(line, /not charged/, JSON.stringify(charged));
+  }
+  assert.match(storedCommandReply({ ...netZero, settledCredits: 0 }, ''), /not charged/);
+  assert.strictEqual(storedCommandReply({ commandRun: true, docWrites: 0, stopReason: 'clarify_timeout', images: 1 }, ''),
+    'The command stopped because its question got no answer. Nothing was changed.');
+});
+
+test('V8 against the real settlement: no line claims "not charged" for a charged run', () => {
+  const { computeSettlement } = require('../src/services/billing/computeSettlement');
+  let claims = 0;
+  for (const docWrites of [0, 2]) for (const documentChanged of [null, true, false])
+    for (const stopReason of ['done', 'edits_refused', 'clarify_timeout', 'plan_timeout', 'max_turns', 'nudges_exhausted'])
+      for (const images of [0, 1]) for (const billingClass of ['inlineAction', 'articleGenerate', 'imageGenerate']) {
+        const line = storedCommandReply({
+          commandRun: true, docWrites, documentChanged, stopReason, refusedEdits: 1, refusalRule: 'not_cited',
+          images, imageRun: billingClass === 'imageGenerate',
+        }, 'Edited one phrase.');
+        if (!/not charged/.test(line)) continue;
+        claims++;
+        const s = computeSettlement({ kind: 'agent', billingClass, reserved: 10, stopReason, wrote: docWrites > 0, images, documentChanged, tier: 'pro' });
+        assert.strictEqual(s.credits, 0, `${line} ${JSON.stringify({ docWrites, documentChanged, stopReason, images, billingClass })}`);
+      }
+  assert.ok(claims > 0);
+});
+
+test('phase p4 plan_timeout is handled like clarify_timeout', () => {
+  assert.strictEqual(PLAN_TIMEOUT_STOP, 'plan_timeout');
+  assert.strictEqual(storedCommandReply({ commandRun: true, docWrites: 1, documentChanged: true, stopReason: 'plan_timeout' }, ''), PLAN_TIMEOUT_KEPT_LINE);
+  assert.strictEqual(storedCommandReply({ commandRun: true, docWrites: 0, stopReason: 'plan_timeout', refusedEdits: 1 }, ''), PLAN_TIMEOUT_NOTHING_LINE);
+  for (const line of [PLAN_TIMEOUT_KEPT_LINE, PLAN_TIMEOUT_NOTHING_LINE]) assert.doesNotMatch(line, /Command complete|—/);
 });

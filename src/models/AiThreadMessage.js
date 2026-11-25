@@ -65,6 +65,10 @@ const aiThreadMessageSchema = new mongoose.Schema(
       // changes reverted or discarded. Such a run may have been charged the
       // small edit fee, so the history never words it as a free refusal.
       reverted: { type: Boolean, default: undefined },
+      // Agent assistant rows (p9 verify V5): the engine's net verdict. False
+      // when the run's edits cancelled out (docWrites stays above 0), so the
+      // history does not claim "edits applied" under "Nothing was changed".
+      documentChanged: { type: Boolean, default: undefined },
       // User rows (QA B43): where the row came from (threadService
       // USER_ORIGINS). Written since B43 but dropped by this strict schema
       // until it was declared, so stored rows always took the legacy rule.

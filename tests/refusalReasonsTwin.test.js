@@ -14,6 +14,7 @@ const path = require('path');
 const {
   REFUSAL_REASONS, ENGINE_TERM_WORDS, TRUNCATED_STOPS,
   QUESTION_TIMEOUT_STOP, QUESTION_TIMEOUT_KEPT_LINE, QUESTION_TIMEOUT_NOTHING_LINE,
+  PLAN_TIMEOUT_STOP, PLAN_TIMEOUT_KEPT_LINE, PLAN_TIMEOUT_NOTHING_LINE, NOT_CHARGED_TAIL, NOTHING_CHANGED_TAIL,
 } = require('../src/services/commandRunReply');
 
 const FE = path.join(__dirname, '../../suparank/components/editor/layout');
@@ -57,17 +58,24 @@ test('ENGINE_TERM_WORDS: same engine names, same plain words, live and stored', 
   for (const [name, words] of Object.entries(ENGINE_TERM_WORDS)) assert.deepStrictEqual(fe[name], words, `${name} reads differently`);
 });
 
-test('the unanswered-question ending (phase p4 clarify_timeout) and the cut-short stops match', (t) => {
+test('the unanswered endings (phase p4 clarify_timeout, plan_timeout), the charge tails and the cut-short stops match', (t) => {
   if (!frontendOrSkip(t)) return;
-  const chat = read('EditorChatBar.tsx');
-  const constant = (name) => {
-    const m = new RegExp(`export const ${name} = "((?:[^"\\\\]|\\\\.)*)";`).exec(chat);
+  const constantIn = (src) => (name) => {
+    const m = new RegExp(`export const ${name} = "((?:[^"\\\\]|\\\\.)*)";`).exec(src);
     assert.ok(m, `${name} not found`);
     return m[1];
   };
+  const constant = constantIn(read('EditorChatBar.tsx'));
   assert.strictEqual(constant('QUESTION_TIMEOUT_STOP'), QUESTION_TIMEOUT_STOP);
   assert.strictEqual(constant('QUESTION_TIMEOUT_KEPT_LINE'), QUESTION_TIMEOUT_KEPT_LINE);
   assert.strictEqual(constant('QUESTION_TIMEOUT_NOTHING_LINE'), QUESTION_TIMEOUT_NOTHING_LINE);
+  assert.strictEqual(constant('PLAN_TIMEOUT_STOP'), PLAN_TIMEOUT_STOP);
+  assert.strictEqual(constant('PLAN_TIMEOUT_KEPT_LINE'), PLAN_TIMEOUT_KEPT_LINE);
+  assert.strictEqual(constant('PLAN_TIMEOUT_NOTHING_LINE'), PLAN_TIMEOUT_NOTHING_LINE);
+  // p9 verify V8: the "not charged" ending and the one without the claim.
+  const reason = constantIn(read('refusalReason.ts'));
+  assert.strictEqual(reason('NOT_CHARGED_TAIL'), NOT_CHARGED_TAIL);
+  assert.strictEqual(reason('NOTHING_CHANGED_TAIL'), NOTHING_CHANGED_TAIL);
   const codes = [...read('truncation.ts').matchAll(/^\s+"([a-z_]+)",/gm)].map((m) => m[1]).sort();
   assert.deepStrictEqual(codes, [...TRUNCATED_STOPS].sort(), 'TRUNCATION_CODES and TRUNCATED_STOPS differ');
 });

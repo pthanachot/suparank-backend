@@ -3068,6 +3068,11 @@ const agent = async (req, res) => {
           interrupted: runAborted,
           reverted: revertFinal,
           closingSummary: usageTap.closingSummary(),
+          // p9 verify V8: "you were not charged" only for a run that settles
+          // at 0. An image run is charged even when its edits cancel out.
+          images: t.images,
+          imageRun: billingAction === 'imageGenerate',
+          settledCredits: settledAtStreamEnd,
         }, finalText);
       }
       // Review BUG-2: a SUCCESSFUL run whose model narrated nothing (tools
@@ -3097,6 +3102,10 @@ const agent = async (req, res) => {
             // charged the small edit fee; the history must not read it as a
             // free refusal.
             ...(revertFinal ? { reverted: true } : {}),
+            // p9 verify V5: the engine's net verdict. Edits that cancel out
+            // leave docWrites above 0, and the history must not then claim
+            // "edits applied" under a line that says nothing changed.
+            ...(!revertFinal && typeof t.documentChanged === 'boolean' ? { documentChanged: t.documentChanged } : {}),
             // B108/B58: the command on the reply row itself, so the history
             // knows this row is a command's factual line (and which command)
             // without joining it to its prompt row. B125: the refusing rule.

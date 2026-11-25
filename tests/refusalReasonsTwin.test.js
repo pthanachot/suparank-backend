@@ -16,6 +16,7 @@ const {
   QUESTION_TIMEOUT_STOP, QUESTION_TIMEOUT_KEPT_LINE, QUESTION_TIMEOUT_NOTHING_LINE,
   PLAN_TIMEOUT_STOP, PLAN_TIMEOUT_KEPT_LINE, PLAN_TIMEOUT_NOTHING_LINE, NOT_CHARGED_TAIL, NOTHING_CHANGED_TAIL,
   FEE_NOTE_NO_NEW_LINKS, FEE_NOTE_NOTHING_NEW, FEE_NOTE_CHARGED,
+  STOPPED_LINE, STOPPED_KEPT_LINE, STOPPED_PLAN_LINE, STOPPED_NOT_CHARGED, STOPPED_CHARGED_LEAD,
 } = require('../src/services/commandRunReply');
 
 const FE = path.join(__dirname, '../../suparank/components/editor/layout');
@@ -96,4 +97,23 @@ test('the B81 fee sentence (live note, stored row) is built from the same parts'
   assert.strictEqual(fee('FEE_NOTE_CHARGED'), FEE_NOTE_CHARGED);
   assert.match(src, /return `\$\{what\}, \$\{FEE_NOTE_CHARGED\} \$\{s\.charged\} credit\$\{s\.charged === 1 \? "" : "s"\}, not \$\{s\.full\}\.`;/,
     'the frontend assembles the sentence as the backend does');
+});
+
+test('a stopped typed run reads the same live and stored (p9 follow-up, E2E E7)', (t) => {
+  if (!frontendOrSkip(t)) return;
+  // Frontend components/editor/runOutcome.ts stoppedRunLine and
+  // commandRunReply.js stoppedRunLine.
+  const src = read('../runOutcome.ts');
+  const constant = (name) => {
+    const m = new RegExp(`export const ${name} = "((?:[^"\\\\]|\\\\.)*)";`).exec(src);
+    assert.ok(m, `${name} not found`);
+    return m[1];
+  };
+  assert.strictEqual(constant('STOPPED_KEPT_LINE'), STOPPED_KEPT_LINE);
+  assert.strictEqual(constant('STOPPED_PLAN_LINE'), STOPPED_PLAN_LINE);
+  assert.strictEqual(constant('STOPPED_NOTHING_LINE'), STOPPED_LINE);
+  assert.strictEqual(constant('STOPPED_NOT_CHARGED'), STOPPED_NOT_CHARGED);
+  assert.strictEqual(constant('STOPPED_CHARGED_LEAD'), STOPPED_CHARGED_LEAD);
+  assert.match(src, /return `\$\{STOPPED_CHARGED_LEAD\} \$\{charged\} credit\$\{charged === 1 \? "" : "s"\} for this run\.`;/,
+    'the frontend assembles the charge sentence as the backend does');
 });

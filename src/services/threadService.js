@@ -19,7 +19,7 @@ const AiThreadMessage = require('../models/AiThreadMessage');
 const { isFlagLive } = require('./flagService');
 const writingEngine = require('./writingEngine');
 const costLedger = require('./costLedgerService');
-const { commandRunReply, withoutEngineVocabulary, runSummaryLine } = require('./commandRunReply');
+const { commandRunReply, withoutEngineVocabulary, runSummaryLine, ENGINE_COMMAND_LINE_RE } = require('./commandRunReply');
 
 const MAX_TEXT = 32768;
 const MAX_DISPLAY = 200;
@@ -209,10 +209,11 @@ async function markSteersApplied(threadId, sinceMs) {
  *   compaction      text = '' (the summary is model-facing; the UI draws a
  *                   divider)
  *   meta            allowlist only: channel, docWrites, stopReason, turns,
- *                   runId, sessionId, applied, commandName, refusalRule
+ *                   runId, sessionId, applied, commandName, refusalRule,
+ *                   reverted
  *   mine            true when the viewer authored the row (no userId leaves)
  */
-const CLIENT_META_KEYS = ['channel', 'docWrites', 'stopReason', 'turns', 'runId', 'sessionId', 'applied', 'commandName', 'refusalRule'];
+const CLIENT_META_KEYS = ['channel', 'docWrites', 'stopReason', 'turns', 'runId', 'sessionId', 'applied', 'commandName', 'refusalRule', 'reverted'];
 
 /**
  * QA B43 residue: where a USER row came from, stored on the row at append
@@ -309,16 +310,37 @@ function toClientThreadMessage(m, viewerUserId = null) {
 
 /**
  * The pre-round-4 inline-edit fallback posted its engineered prompt to
- * /ai/chat with no label: "Expand the following text … Return ONLY the
- * expanded text, no explanation:\n\n<selection>" (removed in frontend
- * 9db113e4). Inline edits no longer write to the thread at all, but old
- * threads still hold these prompts and the bare rewrites they got back.
+ * /ai/chat with no label (frontend 9db113e4^ SupaEditor.tsx:3534-3548), one of
+ * exactly five shapes, then the selection. Inline edits no longer write to the
+ * thread at all, but old threads still hold these prompts and the bare
+ * rewrites they got back. p9 review S4: matched only as the whole template at
+ * the start of the row, and only on rows written before the cutoff, so a
+ * writer's own message that quotes the phrase is never taken for one.
+ * [template, action in plain words (null: the writer's own instruction)].
  */
-const LEGACY_INLINE_PROMPT_RE = /Return ONLY the (?:rewritten|expanded|shortened|edited) text, no explanation:/;
+const LEGACY_INLINE_TEMPLATES = [
+  [/^Rewrite the following text while preserving its meaning\. Return ONLY the rewritten text, no explanation:\n\n/, 'rewrite'],
+  [/^Expand the following text with more detail and depth\. Return ONLY the expanded text, no explanation:\n\n/, 'expand'],
+  [/^Make the following text shorter and more concise while keeping key information\. Return ONLY the shortened text, no explanation:\n\n/, 'shorten'],
+  [/^Rewrite the following text for better readability at a grade 8 level\. Use simpler words and shorter sentences\. Return ONLY the rewritten text, no explanation:\n\n/, 'improve readability'],
+  [/^Apply this instruction to the following text: ([\s\S]{1,2000}?)\n\nReturn ONLY the edited text, no explanation:\n\n/, null],
+];
+// 9db113e4 reached production on 24 Nov 2026 (about 16:00 UTC). A tab still
+// on the old bundle could post the old fallback for a while after, hence the
+// margin. Rows with no createdAt are never taken for legacy prompts.
+const LEGACY_INLINE_CUTOFF_MS = Date.parse('2026-11-25T00:00:00Z');
 
-function isLegacyInlinePrompt(m) {
-  return !!m && m.kind === 'user' && (m.meta?.channel || 'chat') === 'chat'
-    && !shortLabel(m.displayText) && LEGACY_INLINE_PROMPT_RE.test(m.text || '');
+/** A legacy inline-edit prompt row: its action and the selection, or null. */
+function legacyInlinePrompt(m) {
+  if (!m || m.kind !== 'user' || ((m.meta && m.meta.channel) || 'chat') !== 'chat' || shortLabel(m.displayText)) return null;
+  const at = m.createdAt ? new Date(m.createdAt).getTime() : NaN;
+  if (!Number.isFinite(at) || at >= LEGACY_INLINE_CUTOFF_MS) return null;
+  const text = m.text || '';
+  for (const [re, action] of LEGACY_INLINE_TEMPLATES) {
+    const hit = re.exec(text);
+    if (hit) return { action: action || hit[1].trim(), selection: text.slice(hit[0].length) };
+  }
+  return null;
 }
 
 const REVERTED_MARK_RE = /\s*\(this run was stopped and its changes were reverted\)\s*$/;
@@ -329,14 +351,17 @@ function legacyCommandReply(m) {
   const meta = m.meta || {};
   const raw = m.text || '';
   const reverted = REVERTED_MARK_RE.test(raw);
-  const body = raw.replace(REVERTED_MARK_RE, '');
+  const body = raw.replace(REVERTED_MARK_RE, '').replace(INTERRUPTED_MARK_RE, '');
   return commandRunReply({
     docWrites: meta.docWrites,
     stopReason: meta.stopReason,
     refusalRule: meta.refusalRule,
-    interrupted: INTERRUPTED_MARK_RE.test(body),
+    interrupted: INTERRUPTED_MARK_RE.test(raw.replace(REVERTED_MARK_RE, '')),
     reverted,
-  }, body.replace(INTERRUPTED_MARK_RE, ''));
+    // p9 review M3: the block-lock /humanize closing line main's engine wrote
+    // ("Rewrote 12 of 15 passages… Run the command again…") is engine facts.
+    closingSummary: ENGINE_COMMAND_LINE_RE.test(body.trim()) ? body : '',
+  }, body);
 }
 
 /**
@@ -348,14 +373,17 @@ function legacyCommandReply(m) {
  *    similar.") over edits that landed, told a reload and the next run that
  *    the edit failed. Such a reply (no meta.commandName on it, its prompt row
  *    names the command) gets the factual line the run would store today;
- *  - any other agent-run reply loses the sentences that name the engine's
- *    tools ("I can now call ExitPlanMode."), or becomes the run summary when
- *    that leaves nothing;
- *  - a legacy inline-edit prompt and the reply it got are left out.
+ *  - any other agent-run reply shows the engine's tool names in plain words
+ *    ("I can now call the plan proposal.");
+ *  - a reply whose run was stopped and reverted is marked meta.reverted, so
+ *    the history never words it as a free refusal;
+ *  - a legacy inline-edit prompt and the reply it got are left out, or, with
+ *    keepLegacyInline (the data export: every stored row stays), shown as
+ *    "Inline edit (action): <the writer's selection>".
  * Chat replies are untouched: the writer read them as they streamed. Pure;
  * the rows passed in are never mutated.
  */
-function presentThreadRows(rows) {
+function presentThreadRows(rows, { keepLegacyInline = false } = {}) {
   const list = Array.isArray(rows) ? rows : [];
   const commandOfRun = new Map();
   const hiddenRuns = new Set();
@@ -365,14 +393,19 @@ function presentThreadRows(rows) {
     if (meta.channel === 'agent' && typeof meta.commandName === 'string' && meta.commandName.trim()) {
       commandOfRun.set(meta.runId, meta.commandName.trim());
     }
-    if (isLegacyInlinePrompt(m)) hiddenRuns.add(meta.runId);
+    if (!keepLegacyInline && legacyInlinePrompt(m)) hiddenRuns.add(meta.runId);
   }
   const out = [];
   for (let i = 0; i < list.length; i++) {
     const m = list[i];
     if (!m) continue;
     const meta = m.meta || {};
-    if (isLegacyInlinePrompt(m)) {
+    const inline = m.kind === 'user' ? legacyInlinePrompt(m) : null;
+    if (inline && keepLegacyInline) {
+      out.push({ ...m, text: `Inline edit (${inline.action}): ${inline.selection}` });
+      continue;
+    }
+    if (inline) {
       // Its reply goes with it: by run id, or the next row for rows that
       // predate run ids.
       const next = list[i + 1];
@@ -386,7 +419,9 @@ function presentThreadRows(rows) {
     const text = !ownCommand && meta.runId && commandOfRun.has(meta.runId)
       ? legacyCommandReply(m)
       : (withoutEngineVocabulary(m.text || '') || runSummaryLine(meta.docWrites));
-    out.push(text === m.text ? m : { ...m, text });
+    const reverted = !meta.reverted && REVERTED_MARK_RE.test(m.text || '');
+    if (text === m.text && !reverted) { out.push(m); continue; }
+    out.push({ ...m, text, ...(reverted ? { meta: { ...meta, reverted: true } } : {}) });
   }
   return out;
 }

@@ -61,6 +61,14 @@ const aiThreadMessageSchema = new mongoose.Schema(
       // history words like the live chat. Declared because the strict schema
       // drops undeclared meta keys.
       refusalRule: { type: String, default: undefined },
+      // Agent assistant rows (p9 review S3): the run was stopped and its
+      // changes reverted or discarded. Such a run may have been charged the
+      // small edit fee, so the history never words it as a free refusal.
+      reverted: { type: Boolean, default: undefined },
+      // User rows (QA B43): where the row came from (threadService
+      // USER_ORIGINS). Written since B43 but dropped by this strict schema
+      // until it was declared, so stored rows always took the legacy rule.
+      origin: { type: String, default: undefined },
       // kind:'compaction' rows only (P3): the max seq this summary covers —
       // THE replay-window contract (getReplayPayload fetches seq > this).
       coversThroughSeq: { type: Number, default: undefined },

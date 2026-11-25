@@ -528,7 +528,7 @@ function makeUsageTap() {
       if (completionClosingSummary && !sawTextDelta) return completionClosingSummary;
       // QA B09: commentary-mode text (agent and plan runs) is narration written
       // against prompts full of tool names ("I can now call ExitPlanMode."). The
-      // live chat drops the sentences that name them (frontend
+      // live chat shows those names in plain words (frontend
       // withoutEngineVocabulary), so the record does too. Chat runs keep their
       // deltas untouched: the writer read every word as it streamed.
       const shown = (t) => (sawTextDelta ? t : withoutEngineVocabulary(t));
@@ -536,8 +536,6 @@ function makeUsageTap() {
       // live bubble showed — not the joined narration (which the FE keeps
       // session-only behind the "Working" toggle). Chat runs (sawTextDelta)
       // keep the full joined deltas: their live transcript showed all of it.
-      // A closing message that was ALL mechanics leaves nothing: the caller's
-      // run summary stands in, as the live chat's own fallback line does.
       if (completionFinalText && !sawTextDelta) return shown(completionFinalText);
       // A TRUNCATED commentary run has no closing message (completionFinalText
       // is captured only on stopReason === 'done') and its trailing segments are
@@ -563,6 +561,11 @@ function makeUsageTap() {
       const joined = deduped.join('\n\n').trim();
       if (joined) return shown(joined);
       return lastFullText === 'Cancelled' ? '' : shown(lastFullText.trim());
+    },
+    // p9 review M3: the engine's own closing line (completion.closingSummary),
+    // '' when the run sent none. A command row prefers it to an edit count.
+    closingSummary() {
+      return completionClosingSummary;
     },
     steeringWasApplied() {
       return steeringApplied;
@@ -3060,8 +3063,11 @@ const agent = async (req, res) => {
           refusedEdits: t.refusedEdits,
           refusedReason: t.refusedReason,
           refusalRule: t.refusalRule,
-          interrupted: !streamCompleted,
+          // The run record's rule (runAborted above): a cancelled read can
+          // resolve as a clean end of stream (B74), and that run was stopped.
+          interrupted: runAborted,
           reverted: revertFinal,
+          closingSummary: usageTap.closingSummary(),
         }, finalText);
       }
       // Review BUG-2: a SUCCESSFUL run whose model narrated nothing (tools
@@ -3086,6 +3092,11 @@ const agent = async (req, res) => {
             model: t.model, tokensIn: t.inputTokens, tokensOut: t.outputTokens,
             docWrites: revertFinal ? 0 : t.docWrites, stopReason: t.stopReason,
             turns: usageTap.turnCount(),
+            // p9 review S3: a stopped-and-reverted run can still carry the
+            // engine's stop reason (a late stop after edits_refused) and was
+            // charged the small edit fee; the history must not read it as a
+            // free refusal.
+            ...(revertFinal ? { reverted: true } : {}),
             // B108/B58: the command on the reply row itself, so the history
             // knows this row is a command's factual line (and which command)
             // without joining it to its prompt row. B125: the refusing rule.

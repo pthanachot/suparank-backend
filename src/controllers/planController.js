@@ -153,14 +153,10 @@ function introducedHeadingProblems(before, after, title) {
   return failures;
 }
 
-// An FAQ section heading: the words the engine's FAQ check uses
-// (seo.IsFAQHeadingText: "faq", "frequently asked", the Thai and Korean FAQ
-// titles), plus "common questions".
-const FAQ_HEADING_RE = /\bfaqs?\b|\bfrequently[\s-]+asked\b|\bcommon questions\b|คำถามที่พบบ่อย|คำถามพบบ่อย|자주\s*묻는\s*질문|자주 하는 질문/i;
-
-function isFaqHeading(heading) {
-  return FAQ_HEADING_RE.test(String(heading || ''));
-}
+// An FAQ section heading, by the one FAQ heading rule (services/faqHeading.js,
+// twin of the engine's seo.IsFAQHeadingText): QA R5 F8, a planned "Questions
+// and answers" or "F.A.Q." section is the FAQ too.
+const { isFaqHeadingText } = require('../services/faqHeading');
 
 /**
  * Fit a generated outline to the writer's stated limits and drop repeats and
@@ -188,7 +184,7 @@ function fitSectionsToConstraints(sections, constraints, title) {
       out = out.slice(0, 1);
     } else {
       const keep = new Set([out.length - 1]);
-      const faq = out.findIndex((sec) => isFaqHeading(sec.heading));
+      const faq = out.findIndex((sec) => isFaqHeadingText(sec.heading));
       if (faq !== -1 && max >= 3) keep.add(faq);
       for (let i = 0; i < out.length && keep.size < max; i++) keep.add(i);
       out = out.filter((_, i) => keep.has(i));

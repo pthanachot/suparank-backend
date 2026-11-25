@@ -352,3 +352,62 @@ test('B31: the reply route is POST comments/:commentId/replies with the comment 
   const src = require('fs').readFileSync(require('path').join(__dirname, '../src/routes/workspaceRoutes.js'), 'utf8');
   assert.match(src, /comments\/:commentId\/replies', rwr, rp\('content', 'comment'\), rejectIfLocked\(null, contentLockResolver\), contentController\.addReply/);
 });
+
+// ─── Review round 1: limits on comments and replies ───────────
+
+test('review: a comment, a reworded comment or a reply over 5,000 characters is a plain 400 and stores nothing', async () => {
+  await makeUsers();
+  const num = await makeDoc({ comments: [comment('c1', { authorId: String(VIEWER) })] });
+  const long = 'x'.repeat(5001);
+  const add = await call(contentController.addComment, num, { body: { blockId: 'b1', text: long }, role: 'viewer', userId: VIEWER });
+  assert.equal(add.statusCode, 400);
+  assert.equal(add.body.error, 'A comment can be at most 5,000 characters.');
+  const edit = await call(contentController.updateComment, num, { params: { commentId: 'c1' }, body: { text: long }, role: 'viewer', userId: VIEWER });
+  assert.equal(edit.statusCode, 400);
+  assert.equal(edit.body.error, 'A comment can be at most 5,000 characters.');
+  const rep = await call(contentController.addReply, num, { params: { commentId: 'c1' }, body: { text: long }, role: 'viewer', userId: VIEWER });
+  assert.equal(rep.statusCode, 400);
+  assert.equal(rep.body.error, 'A reply can be at most 5,000 characters.');
+  for (const msg of [add.body.error, rep.body.error]) assert.doesNotMatch(msg, /[—–]/);
+  // Exactly at the limit is fine.
+  const atLimit = await call(contentController.addReply, num, { params: { commentId: 'c1' }, body: { text: 'y'.repeat(5000) }, role: 'viewer', userId: VIEWER });
+  assert.equal(atLimit.statusCode, 200);
+  const s = await stored(num);
+  assert.equal(s.comments.length, 1);
+  assert.equal(s.comments[0].text, 'comment c1');
+  assert.equal(s.comments[0].replies.length, 1);
+});
+
+test('review: a long quoted selection is shortened (not refused); an oversized blockId is refused', async () => {
+  await makeUsers();
+  const num = await makeDoc();
+  const r = await call(contentController.addComment, num, { body: { blockId: 'b1', text: 'see this', selectedText: 'q'.repeat(9000) }, role: 'viewer', userId: VIEWER });
+  assert.equal(r.statusCode, 200);
+  assert.equal(r.body.comment.selectedText.length, 5000);
+  const bad = await call(contentController.addComment, num, { body: { blockId: 'b'.repeat(300), text: 'x' }, role: 'viewer', userId: VIEWER });
+  assert.equal(bad.statusCode, 400);
+  assert.equal((await stored(num)).comments.length, 1);
+});
+
+test('review: a comment takes at most 100 replies; the 101st is a plain 400; two racing at 99 cannot both land', async () => {
+  await makeUsers();
+  const replies = (n) => Array.from({ length: n }, (_, i) => ({ id: `r${i}`, text: `r${i}`, authorEmail: 'a@r5.test', createdAt: i }));
+  const num = await makeDoc({ comments: [comment('full', { replies: replies(99) }), comment('race', { replies: replies(99) })] });
+  const hundredth = await call(contentController.addReply, num, { params: { commentId: 'full' }, body: { text: 'the 100th' }, userId: VIEWER });
+  assert.equal(hundredth.statusCode, 200);
+  assert.equal(hundredth.body.comment.replies.length, 100);
+  const over = await call(contentController.addReply, num, { params: { commentId: 'full' }, body: { text: 'one more' }, userId: VIEWER });
+  assert.equal(over.statusCode, 400);
+  assert.equal(over.body.code, 'TOO_MANY_REPLIES');
+  assert.equal(over.body.error, 'This comment has 100 replies, which is the limit. Start a new comment to go on.');
+  const [a, b] = await Promise.all([
+    call(contentController.addReply, num, { params: { commentId: 'race' }, body: { text: 'A' }, userId: VIEWER }),
+    call(contentController.addReply, num, { params: { commentId: 'race' }, body: { text: 'B' }, userId: VIEWER }),
+  ]);
+  assert.deepEqual([a.statusCode, b.statusCode].sort(), [200, 400]);
+  const s = await stored(num);
+  assert.equal(s.comments.find((c) => c.id === 'full').replies.length, 100);
+  assert.equal(s.comments.find((c) => c.id === 'race').replies.length, 100);
+  // An unknown comment is still a 404, not the limit message.
+  assert.equal((await call(contentController.addReply, num, { params: { commentId: 'nope' }, body: { text: 'x' }, userId: VIEWER })).statusCode, 404);
+});

@@ -744,6 +744,16 @@ const { can } = require('../middleware/permissions.policy');
 
 const COMMENT_NOT_YOURS = 'You can only change or delete your own comments.';
 
+// QA R5 review: limits that keep an article from being pushed toward
+// MongoDB's 16 MB document limit through its comments. The JSON body limit is
+// 10 MB, and content.comment is held by viewers and agency clients too.
+const MAX_COMMENT_CHARS = 5000;
+const MAX_REPLIES_PER_COMMENT = 100;
+const MAX_BLOCK_ID_CHARS = 200;
+const COMMENT_TOO_LONG = `A comment can be at most ${MAX_COMMENT_CHARS.toLocaleString('en-US')} characters.`;
+const REPLY_TOO_LONG = `A reply can be at most ${MAX_COMMENT_CHARS.toLocaleString('en-US')} characters.`;
+const TOO_MANY_REPLIES = `This comment has ${MAX_REPLIES_PER_COMMENT} replies, which is the limit. Start a new comment to go on.`;
+
 /**
  * QA R5: who may edit or delete a comment. Its author, or a role that edits
  * the workspace's content (owner, admin, editor: the policy's content.edit).
@@ -774,13 +784,18 @@ const addComment = async (req, res) => {
     const workspace = req.workspace;
 
     const { blockId, selectedText, text } = req.body;
-    if (!blockId || !text) return res.status(400).json({ error: 'blockId and text are required' });
+    if (typeof blockId !== 'string' || !blockId || blockId.length > MAX_BLOCK_ID_CHARS || typeof text !== 'string' || !text) {
+      return res.status(400).json({ error: 'blockId and text are required' });
+    }
+    if (text.length > MAX_COMMENT_CHARS) return res.status(400).json({ error: COMMENT_TOO_LONG, code: 'COMMENT_TOO_LONG' });
 
     const user = await User.findById(req.user.userId).select('email profile.name').lean();
     const comment = {
       id: 'c' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
       blockId,
-      selectedText: selectedText || undefined,
+      // Only a quote of the commented text (the panel shows 80 characters), so
+      // a long selection is shortened rather than refused.
+      selectedText: typeof selectedText === 'string' && selectedText ? selectedText.slice(0, MAX_COMMENT_CHARS) : undefined,
       text,
       authorId: String(req.user.userId),
       authorEmail: user?.email || req.user.email,
@@ -791,7 +806,7 @@ const addComment = async (req, res) => {
     const content = await Content.findOneAndUpdate(
       { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) },
       { $push: { comments: comment } },
-      { new: true }
+      { new: true, projection: { _id: 1 } }
     );
     if (!content) return res.status(404).json({ error: 'Content not found' });
 
@@ -813,6 +828,7 @@ const updateComment = async (req, res) => {
     const update = {};
     if (req.body.text !== undefined) {
       if (typeof req.body.text !== 'string' || !req.body.text.trim()) return res.status(400).json({ error: 'text must be a non-empty string' });
+      if (req.body.text.length > MAX_COMMENT_CHARS) return res.status(400).json({ error: COMMENT_TOO_LONG, code: 'COMMENT_TOO_LONG' });
       update['comments.$.text'] = req.body.text;
     }
     if (req.body.resolvedAt !== undefined) update['comments.$.resolvedAt'] = req.body.resolvedAt;
@@ -829,7 +845,7 @@ const updateComment = async (req, res) => {
     const content = await Content.findOneAndUpdate(
       { ...filter, 'comments.id': commentId },
       { $set: update },
-      { new: true }
+      { new: true, projection: { comments: 1 } }
     );
     if (!content) return res.status(404).json({ error: 'Content or comment not found' });
 
@@ -860,7 +876,7 @@ const deleteComment = async (req, res) => {
     const content = await Content.findOneAndUpdate(
       filter,
       { $pull: { comments: { id: req.params.commentId } } },
-      { new: true }
+      { new: true, projection: { _id: 1 } }
     );
     if (!content) return res.status(404).json({ error: 'Content not found' });
 
@@ -880,7 +896,8 @@ const addReply = async (req, res) => {
     const workspace = req.workspace;
     const { commentId } = req.params;
     const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
-    if (!text) return res.status(400).json({ error: 'text is required' });
+    if (!text) return res.status(400).json({ error: 'A reply needs some text.' });
+    if (text.length > MAX_COMMENT_CHARS) return res.status(400).json({ error: REPLY_TOO_LONG, code: 'COMMENT_TOO_LONG' });
 
     const user = await User.findById(req.user.userId).select('email profile.name').lean();
     const reply = {
@@ -892,12 +909,22 @@ const addReply = async (req, res) => {
       createdAt: Date.now(),
     };
 
+    // The reply cap is part of the write: it only matches a comment that
+    // still has room (no reply at the last allowed index), so two replies
+    // racing at 99 cannot both land.
+    const filter = { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) };
     const content = await Content.findOneAndUpdate(
-      { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber), 'comments.id': commentId },
+      { ...filter, comments: { $elemMatch: { id: commentId, [`replies.${MAX_REPLIES_PER_COMMENT - 1}`]: { $exists: false } } } },
       { $push: { 'comments.$.replies': reply } },
-      { new: true }
+      { new: true, projection: { comments: 1 } }
     );
-    if (!content) return res.status(404).json({ error: 'Content or comment not found' });
+    if (!content) {
+      const { comment: full } = await findComment(filter, commentId);
+      if (full && Array.isArray(full.replies) && full.replies.length >= MAX_REPLIES_PER_COMMENT) {
+        return res.status(400).json({ error: TOO_MANY_REPLIES, code: 'TOO_MANY_REPLIES' });
+      }
+      return res.status(404).json({ error: 'Content or comment not found' });
+    }
 
     const comment = content.comments.find((c) => c.id === commentId);
     res.json({ reply, comment });

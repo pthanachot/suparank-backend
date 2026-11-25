@@ -87,3 +87,23 @@ test('B92: escaped tag names from the editor are stored as the text they are', (
     assert.equal(blocks[0].text, text);
   }
 });
+
+// ── Review round 1 ──────────────────────────────────────────────────────────
+
+test('the data export .md shows a code span as its text; the engine form keeps the references', () => {
+  const blocks = [{ id: 'p', type: 'p', text: 'Put it in the <code>&lt;title&gt;</code> tag &amp; go' }];
+  assert.equal(blocksToMarkdown(blocks, { audience: 'export' }), 'Put it in the `<title>` tag &amp; go');
+  assert.equal(blocksToMarkdown(blocks), 'Put it in the `&lt;title&gt;` tag &amp; go');
+  // The fence outgrows any backtick run inside; a typed "&amp;" shows as typed.
+  assert.equal(blocksToMarkdown([{ id: 'p', type: 'p', text: 'A <code>a`b</code> and <code>`x</code>' }], { audience: 'export' }), 'A ``a`b`` and `` `x ``');
+  assert.equal(blocksToMarkdown([{ id: 'p', type: 'p', text: 'Use <code>&amp;amp;</code> here' }], { audience: 'export' }), 'Use `&amp;` here');
+  // Placeholder characters in stored text cannot forge a code span.
+  assert.equal(blocksToMarkdown([{ id: 'p', type: 'p', text: 'x\u00010\u0002y <code>a</code>' }], { audience: 'export' }), 'x0y `a`');
+});
+
+test('the data export asks for the export audience', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = fs.readFileSync(path.join(__dirname, '../src/services/exportService.js'), 'utf8');
+  assert.match(src, /blocksToMarkdown\(blocks, \{ audience: 'export' \}\)/);
+});

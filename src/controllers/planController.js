@@ -525,14 +525,29 @@ const withdraw = async (req, res) => {
     if ((aiRunLock.isActive(content.aiRun) && !content.aiRun.ended) || activeAgentRuns.has(String(content._id))) {
       return res.status(409).json({ error: aiRunLock.RUN_BUSY_MESSAGE, code: 'busy' });
     }
-    const result = await Plan.withdrawUnwrittenAndReconcile(content);
+    // QA R5 integration (F3): a finished draft goes back to chat mode on its
+    // outline, as a completed draft run leaves it; only an unfinished one
+    // (or one a system limit cut short) goes back on the draft path.
+    const { isDraftComplete } = require('../services/conformance');
+    const { blocksToMarkdown } = require('../services/blocksToMarkdown');
+    // A check that fails leaves the draft path (execute mode), as before:
+    // the way out must not fail on it.
+    const isFinished = (prior) => {
+      try {
+        return content.articleGenIncomplete !== true && isDraftComplete(blocksToMarkdown(content.blocks || []), prior);
+      } catch (e) {
+        console.warn('plan/withdraw: draft completeness check failed (draft path kept):', e.message);
+        return false;
+      }
+    };
+    const result = await Plan.withdrawUnwrittenAndReconcile(content, { isFinished });
     if (!result) {
       return res.status(409).json({
         error: 'The outline changed in the meantime. Reload the page and try again.',
         code: 'PLAN_CHANGED',
       });
     }
-    const mode = result.restored ? 'execute' : 'chat';
+    const { mode } = result;
     res.json({
       // The plan the article is on now (null in chat mode), as /plan/reject
       // reports it, so the editor's reducer needs nothing new.

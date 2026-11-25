@@ -15,6 +15,7 @@ const {
   REFUSAL_REASONS, ENGINE_TERM_WORDS, TRUNCATED_STOPS,
   QUESTION_TIMEOUT_STOP, QUESTION_TIMEOUT_KEPT_LINE, QUESTION_TIMEOUT_NOTHING_LINE,
   PLAN_TIMEOUT_STOP, PLAN_TIMEOUT_KEPT_LINE, PLAN_TIMEOUT_NOTHING_LINE, NOT_CHARGED_TAIL, NOTHING_CHANGED_TAIL,
+  FEE_NOTE_NO_NEW_LINKS, FEE_NOTE_NOTHING_NEW, FEE_NOTE_CHARGED,
 } = require('../src/services/commandRunReply');
 
 const FE = path.join(__dirname, '../../suparank/components/editor/layout');
@@ -78,4 +79,21 @@ test('the unanswered endings (phase p4 clarify_timeout, plan_timeout), the charg
   assert.strictEqual(reason('NOTHING_CHANGED_TAIL'), NOTHING_CHANGED_TAIL);
   const codes = [...read('truncation.ts').matchAll(/^\s+"([a-z_]+)",/gm)].map((m) => m[1]).sort();
   assert.deepStrictEqual(codes, [...TRUNCATED_STOPS].sort(), 'TRUNCATION_CODES and TRUNCATED_STOPS differ');
+});
+
+test('the B81 fee sentence (live note, stored row) is built from the same parts', (t) => {
+  if (!frontendOrSkip(t)) return;
+  // QA R5 integration (F9): frontend components/editor/runOutcome.ts
+  // settledFeeNote and commandRunReply.js settledFeeNote.
+  const src = read('../runOutcome.ts');
+  const fee = (name) => {
+    const m = new RegExp(`export const ${name} = "((?:[^"\\\\]|\\\\.)*)";`).exec(src);
+    assert.ok(m, `${name} not found`);
+    return m[1];
+  };
+  assert.strictEqual(fee('FEE_NOTE_NO_NEW_LINKS'), FEE_NOTE_NO_NEW_LINKS);
+  assert.strictEqual(fee('FEE_NOTE_NOTHING_NEW'), FEE_NOTE_NOTHING_NEW);
+  assert.strictEqual(fee('FEE_NOTE_CHARGED'), FEE_NOTE_CHARGED);
+  assert.match(src, /return `\$\{what\}, \$\{FEE_NOTE_CHARGED\} \$\{s\.charged\} credit\$\{s\.charged === 1 \? "" : "s"\}, not \$\{s\.full\}\.`;/,
+    'the frontend assembles the sentence as the backend does');
 });

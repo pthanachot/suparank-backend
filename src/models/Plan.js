@@ -323,20 +323,30 @@ planSchema.statics.archiveAndReconcile = async function (planId) {
  * so an article with no allowance left could not use the AI at all, and no
  * exit led back. Side effects:
  *   - Content goes back to the outline its current draft was written from
- *     (articleGeneratedPlanId, revived from superseded) in execute mode, like a
- *     revival on reject; or, when that outline is not there to revive (a draft
- *     written outside plan mode), to chat mode with no active plan.
+ *     (articleGeneratedPlanId, revived from superseded); or, when that outline
+ *     is not there to revive (a draft written outside plan mode), to chat mode
+ *     with no active plan.
+ *   - On the revived outline, the mode is the one the draft left the article
+ *     in (QA R5 integration, F3): chat mode when that draft is finished
+ *     (`isFinished(prior)`, the run-end rule), as a completed draft run leaves
+ *     it; execute mode only for an unfinished draft, so Continue writing picks
+ *     it up. Execute mode for a finished draft made every typed edit a draft
+ *     run ("Writing your draft.", the "Your draft is ready" toast again) and
+ *     closed /plan until a Reopen.
  *   - The unwritten outline is archived (it stays in the plan history).
  * The article ends on an outline that already produced its generation (or on
- * none), so no run becomes a free regeneration.
+ * none), so no run becomes a free regeneration (isPlanArticleWrite needs
+ * execute mode on an outline other than articleGeneratedPlanId).
  *
  * The Content write is conditional on the article still being on that
  * outline, and runs first: a concurrent approve/reopen wins and nothing else
  * changes. Archived before the revival (one approved plan per content).
  *
- * @returns {Promise<{withdrawn, restored}|null>} null when the article moved on
+ * @param {object} content
+ * @param {{isFinished?: (prior: object) => boolean|Promise<boolean>}} [opts]
+ * @returns {Promise<{withdrawn, restored, mode}|null>} null when the article moved on
  */
-planSchema.statics.withdrawUnwrittenAndReconcile = async function (content) {
+planSchema.statics.withdrawUnwrittenAndReconcile = async function (content, { isFinished = () => false } = {}) {
   const Content = require('./Content');
   if (!content || !content.activePlanId) return null;
   const unwritten = await this.findOne({ _id: content.activePlanId, contentId: content._id, status: 'approved' });
@@ -345,9 +355,10 @@ planSchema.statics.withdrawUnwrittenAndReconcile = async function (content) {
     ? await this.findOne({ _id: content.articleGeneratedPlanId, contentId: content._id, status: 'superseded' })
     : null;
 
+  const mode = prior && !(await isFinished(prior)) ? 'execute' : 'chat';
   const moved = await Content.findOneAndUpdate(
     { _id: content._id, mode: 'execute', activePlanId: unwritten._id },
-    { $set: prior ? { mode: 'execute', activePlanId: prior._id } : { mode: 'chat', activePlanId: null } },
+    { $set: { mode, activePlanId: prior ? prior._id : null } },
   );
   if (!moved) return null;
 
@@ -362,7 +373,7 @@ planSchema.statics.withdrawUnwrittenAndReconcile = async function (content) {
     await this.updateOne({ _id: prior._id, status: 'superseded' }, { $set: { status: 'approved' } });
     prior.status = 'approved';
   }
-  return { withdrawn: unwritten, restored: prior || null };
+  return { withdrawn: unwritten, restored: prior || null, mode };
 };
 
 module.exports = mongoose.model('Plan', planSchema);

@@ -91,6 +91,29 @@ const NOT_CHARGED_TAIL = 'Nothing was changed and you were not charged.';
 const NOTHING_CHANGED_TAIL = 'Nothing was changed.';
 
 /**
+ * QA B81: the sentence after the line of a command that settled at the small
+ * edit fee (computeSettlement rule 5b: it changed the document but delivered
+ * none of what it is for, such as /external-link adding no new link). The live
+ * chat appended it, the stored row did not, so a reload lost why the run cost
+ * less than its label (QA R5 integration, F9). TWIN: the frontend's
+ * settledFeeNote (components/editor/runOutcome.ts); the parts are compared by
+ * tests/refusalReasonsTwin.test.js.
+ */
+const FEE_NOTE_NO_NEW_LINKS = 'It added no new links';
+const FEE_NOTE_NOTHING_NEW = 'It added nothing new';
+const FEE_NOTE_CHARGED = 'so you were charged a small edit fee of';
+
+/** The fee sentence for `settled` ({charged, full}, charged below full), or ''. */
+function settledFeeNote(settled, commandName) {
+  if (!settled || typeof settled !== 'object') return '';
+  const charged = Number(settled.charged);
+  const full = Number(settled.full);
+  if (!Number.isFinite(charged) || !Number.isFinite(full) || charged < 0 || charged >= full) return '';
+  const what = commandName === 'external-link' ? FEE_NOTE_NO_NEW_LINKS : FEE_NOTE_NOTHING_NEW;
+  return `${what}, ${FEE_NOTE_CHARGED} ${charged} credit${charged === 1 ? '' : 's'}, not ${full}.`;
+}
+
+/**
  * QA B125: the command rule behind the run's LAST refused edit, in plain words.
  * Keyed by the engine's stable category (CompletionPayload.refusalRule: the
  * validation's ErrorCode, or "size"), never by the refusal's wording, so the
@@ -429,10 +452,19 @@ const ENGINE_COMMAND_LINE_RE = /^(?:Rewrote \d+ of \d+ passages?\.|Nothing was c
  * @param {number}  [run.images]           images the run bought (p9 verify V8)
  * @param {boolean} [run.imageRun]         an /image run (billed per image)
  * @param {number|null} [run.settledCredits] what the run was settled at, when known
+ * @param {{charged: number, full: number}|null} [run.settledFee] settled at the small edit fee (B81)
+ * @param {string}  [run.commandName]      the command (the fee sentence names what it added)
  * @param {string}  modelText              the model's text: kept only to explain a run that wrote nothing
  * @returns {string} never empty
  */
 function commandRunReply(run, modelText) {
+  const line = commandRunLine(run, modelText);
+  // F9: the live chat's fee sentence, after whatever the line says.
+  const fee = settledFeeNote(run && run.settledFee, run && run.commandName);
+  return fee ? `${line} ${fee}` : line;
+}
+
+function commandRunLine(run, modelText) {
   const r = run || {};
   if (r.reverted) return STOPPED_LINE;
   const writes = Math.max(0, Math.floor(Number(r.docWrites) || 0));
@@ -500,4 +532,5 @@ module.exports = {
   runSummaryLine, namesEngineInternals, withoutEngineVocabulary, ENGINE_TERM_WORDS, ENGINE_COMMAND_LINE_RE,
   TRUNCATED_STOPS, QUESTION_TIMEOUT_STOP, QUESTION_TIMEOUT_KEPT_LINE, QUESTION_TIMEOUT_NOTHING_LINE,
   PLAN_TIMEOUT_STOP, PLAN_TIMEOUT_KEPT_LINE, PLAN_TIMEOUT_NOTHING_LINE, NOT_CHARGED_TAIL, NOTHING_CHANGED_TAIL,
+  settledFeeNote, FEE_NOTE_NO_NEW_LINKS, FEE_NOTE_NOTHING_NEW, FEE_NOTE_CHARGED,
 };

@@ -5,7 +5,7 @@ const BrandVoice = require('../models/BrandVoice');
 const Avatar = require('../models/Avatar');
 const CreditTransaction = require('../models/CreditTransaction');
 const Plan = require('../models/Plan');
-const { computeDrift, openDrift } = require('../services/conformance');
+const { isDraftComplete } = require('../services/conformance');
 const AgentUsageLog = require('../models/AgentUsageLog');
 const GenerationSnapshot = require('../models/GenerationSnapshot');
 const { blocksToMarkdown } = require('../services/blocksToMarkdown');
@@ -2838,6 +2838,10 @@ const agent = async (req, res) => {
     // it") settles down to inlineAction cost and never consumes a slot.
     const wroteDocument = usageTap.snapshot().docWrites > 0;
     let settledAtStreamEnd = null; // QA B74: null when held (or nothing reserved)
+    // QA B81 + R5 integration (F9): {charged, full} when a command settled at
+    // the small edit fee; the stored command line carries the same sentence
+    // the editor shows live.
+    let settledFee = null;
 
     if (creditTxId) {
       // computeSettlement owns the rules (see its header). In short:
@@ -2915,11 +2919,13 @@ const agent = async (req, res) => {
       // price, so the editor is told what was charged and why, before the
       // stream ends. An older editor ignores the event.
       const reservedCredits = req.creditContext?.estimatedCredits ?? 0;
-      if (!held && String(reason).startsWith('below_deliverable') && credits < reservedCredits
-          && !detached && !res.writableEnded) {
-        try {
-          res.write(`data: ${JSON.stringify({ type: 'run_settled', charged: credits, full: reservedCredits, reason: 'below_deliverable' })}\n\n`);
-        } catch { /* client gone */ }
+      if (!held && String(reason).startsWith('below_deliverable') && credits < reservedCredits) {
+        settledFee = { charged: credits, full: reservedCredits };
+        if (!detached && !res.writableEnded) {
+          try {
+            res.write(`data: ${JSON.stringify({ type: 'run_settled', charged: credits, full: reservedCredits, reason: 'below_deliverable' })}\n\n`);
+          } catch { /* client gone */ }
+        }
       }
       creditTxId = null;
     }
@@ -2952,9 +2958,7 @@ const agent = async (req, res) => {
         try {
           const doc = usageTap.lastDocumentContent();
           const plan = typeof doc === 'string' && doc.trim() ? await Plan.findById(content.activePlanId) : null;
-          if (plan && Array.isArray(plan.sections) && plan.sections.length > 0) {
-            draftComplete = openDrift(computeDrift(doc, plan).violations).length === 0;
-          }
+          draftComplete = isDraftComplete(doc, plan);
         } catch (e) {
           console.warn('[agent] draft conformance check failed (mode left as is):', e.message);
         }
@@ -3110,6 +3114,9 @@ const agent = async (req, res) => {
           images: t.images,
           imageRun: billingAction === 'imageGenerate',
           settledCredits: settledAtStreamEnd,
+          // F9: the B81 fee sentence, kept for a reload.
+          settledFee,
+          commandName,
         }, finalText);
       }
       // Review BUG-2: a SUCCESSFUL run whose model narrated nothing (tools

@@ -174,6 +174,9 @@ router.post('/:workspaceNumber/content/:contentNumber/retry-analysis', rwr, rf('
 router.post('/:workspaceNumber/content/:contentNumber/score-terms', rwr, rf('analysis'), rp('analysis', 'use'), analysisController.scoreTerms);
 router.post('/:workspaceNumber/content/:contentNumber/import-url', rwr, requirePermission('ai.generate'), rejectIfDone(), rc('importUrl', estFixed('importUrl')), analysisController.importUrl);
 router.post('/:workspaceNumber/content/:contentNumber/internal-links', rwr, requirePermission('ai.generate'), rejectIfDone(), rc('internalLinks', estFixed('internalLinks')), analysisController.internalLinks);
+// QA B102: the suggestions the last paid search found, kept on the article.
+// Read-only and free, like the available-links inventory above.
+router.get('/:workspaceNumber/content/:contentNumber/internal-links', rwr, rp('content', 'read'), analysisController.getInternalLinks);
 router.post('/:workspaceNumber/content/:contentNumber/readability-check', rwr, rf('analysis'), rp('analysis', 'use'), analysisController.readabilityCheck);
 router.post('/:workspaceNumber/content/:contentNumber/regenerate-outline', rwr, rf('analysis'), requirePermission('ai.generate'), rc('briefOutline', estFixed('briefOutline')), analysisController.regenerateOutline);
 
@@ -260,6 +263,9 @@ router.post('/:workspaceNumber/content/:contentNumber/plan/fast', rwr, rf('aiCha
 router.get('/:workspaceNumber/content/:contentNumber/plan', rwr, rf('aiChat'), rp('aiChat', 'use'), planController.get);
 router.patch('/:workspaceNumber/content/:contentNumber/plan', rwr, rf('aiChat'), rp('aiChat', 'use'), planController.patch);
 router.post('/:workspaceNumber/content/:contentNumber/plan/approve', rwr, rf('aiChat'), rp('aiChat', 'use'), rejectIfDone(), planController.approve);
+// QA B91: set aside an approved outline that has not been written yet (no
+// credits, no AI work), the way out of an article locked by it.
+router.post('/:workspaceNumber/content/:contentNumber/plan/withdraw', rwr, rf('aiChat'), rp('aiChat', 'use'), planController.withdraw);
 router.get('/:workspaceNumber/content/:contentNumber/plan/approvable', rwr, rf('aiChat'), rp('aiChat', 'use'), planController.approvable);
 router.post('/:workspaceNumber/content/:contentNumber/plan/reject', rwr, rf('aiChat'), rp('aiChat', 'use'), planController.reject);
 router.post('/:workspaceNumber/content/:contentNumber/plan/reopen', rwr, rf('aiChat'), rp('aiChat', 'use'), rejectIfDone(), planController.reopen);

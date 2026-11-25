@@ -12,6 +12,10 @@ const crawlPageSchema = new mongoose.Schema({
   discoveredFrom: { type: String, default: null },
   depth: { type: Number, default: null },
   responseTimeMs: { type: Number, default: null },
+  // QA B102: the page asks search engines not to index it (meta robots or
+  // X-Robots-Tag "noindex"/"none"). Kept in the crawl, never offered as an
+  // internal-link target (benchmarkToContentBrief.buildAvailableLinks).
+  noindex: { type: Boolean, default: false },
   diffStatus: {
     type: String,
     enum: ['new', 'unchanged', 'removed'],

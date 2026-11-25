@@ -396,6 +396,13 @@ const contentSchema = new mongoose.Schema(
     // No default: rows written before this read as "no list".
     reviewList: { type: mongoose.Schema.Types.Mixed, default: undefined },
 
+    // QA B102: the last internal-link suggestions a paid search found
+    // ({ suggestions[{url,title,anchor,section,snippet,relevance,score}],
+    // foundAt, draftSig }), kept so a reload shows them again for free.
+    // Written by analysisController.internalLinks (shaped and capped there);
+    // the next paid search replaces it. No default: older rows read as none.
+    internalLinkSuggestions: { type: mongoose.Schema.Types.Mixed, default: undefined },
+
     // Scheduling
     publishedAt: Date,
     scheduledAt: Date,

@@ -65,6 +65,9 @@ const CLEAN_STOPS = new Set([
   // QA B75: a question the model did not answer after the one retry (engine
   // StopNoAnswer). The run ended on its own terms and wrote nothing (0 credits).
   'no_answer',
+  // QA B112: the writer did not answer the AI's question in time (engine
+  // StopClarifyTimeout). The run stops there; one that wrote nothing is free.
+  'clarify_timeout',
 ]);
 
 function finiteNonNeg(n) {

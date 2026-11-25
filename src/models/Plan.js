@@ -316,5 +316,49 @@ planSchema.statics.archiveAndReconcile = async function (planId) {
   return plan;
 };
 
+/**
+ * QA B91: set aside an approved outline that has not produced its article yet
+ * (content.activePlanId while it differs from articleGeneratedPlanId). While
+ * such an outline is active, every AI run on the article is its article write,
+ * so an article with no allowance left could not use the AI at all, and no
+ * exit led back. Side effects:
+ *   - Content goes back to the outline its current draft was written from
+ *     (articleGeneratedPlanId, revived from superseded) in execute mode, like a
+ *     revival on reject; or, when that outline is not there to revive (a draft
+ *     written outside plan mode), to chat mode with no active plan.
+ *   - The unwritten outline is archived (it stays in the plan history).
+ * The article ends on an outline that already produced its generation (or on
+ * none), so no run becomes a free regeneration.
+ *
+ * The Content write is conditional on the article still being on that
+ * outline, and runs first: a concurrent approve/reopen wins and nothing else
+ * changes. Archived before the revival (one approved plan per content).
+ *
+ * @returns {Promise<{withdrawn, restored}|null>} null when the article moved on
+ */
+planSchema.statics.withdrawUnwrittenAndReconcile = async function (content) {
+  const Content = require('./Content');
+  if (!content || !content.activePlanId) return null;
+  const unwritten = await this.findOne({ _id: content.activePlanId, contentId: content._id, status: 'approved' });
+  if (!unwritten) return null;
+  const prior = content.articleGeneratedPlanId
+    ? await this.findOne({ _id: content.articleGeneratedPlanId, contentId: content._id, status: 'superseded' })
+    : null;
+
+  const moved = await Content.findOneAndUpdate(
+    { _id: content._id, mode: 'execute', activePlanId: unwritten._id },
+    { $set: prior ? { mode: 'execute', activePlanId: prior._id } : { mode: 'chat', activePlanId: null } },
+  );
+  if (!moved) return null;
+
+  unwritten.status = 'archived';
+  await unwritten.save();
+  if (prior) {
+    prior.status = 'approved';
+    await prior.save();
+  }
+  return { withdrawn: unwritten, restored: prior || null };
+};
+
 module.exports = mongoose.model('Plan', planSchema);
 module.exports.PLAN_STATUSES = PLAN_STATUSES;

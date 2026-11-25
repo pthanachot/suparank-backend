@@ -1488,6 +1488,59 @@ const importUrl = async (req, res) => {
 // each page's topic appears in the draft and propose an anchor + placement.
 // The draft sections come from the request (unsaved editor state).
 
+// QA B102: the suggestions kept on the article. They come from the engine, so
+// they are reshaped and capped before they are stored (a Mixed field takes
+// anything). draftSig is the editor's opaque fingerprint of the draft the
+// search ran on; it lets a reload say "your draft changed since".
+const MAX_KEPT_SUGGESTIONS = 50;
+function keptString(v, max) {
+  return typeof v === 'string' ? v.slice(0, max) : '';
+}
+function storedLinkSuggestions(suggestions, draftSig, now = new Date()) {
+  const kept = [];
+  for (const s of Array.isArray(suggestions) ? suggestions : []) {
+    if (!s || typeof s !== 'object' || typeof s.url !== 'string' || !s.url) continue;
+    kept.push({
+      url: keptString(s.url, 2048),
+      title: keptString(s.title, 300),
+      anchor: keptString(s.anchor, 300),
+      section: keptString(s.section, 300),
+      snippet: keptString(s.snippet, 600),
+      relevance: ['high', 'medium', 'low'].includes(s.relevance) ? s.relevance : 'low',
+      score: Number.isFinite(Number(s.score)) ? Number(s.score) : 0,
+    });
+    if (kept.length >= MAX_KEPT_SUGGESTIONS) break;
+  }
+  return {
+    suggestions: kept,
+    foundAt: now,
+    draftSig: typeof draftSig === 'string' && /^[a-z0-9]{1,32}$/.test(draftSig) ? draftSig : null,
+  };
+}
+
+// ─── GET /:contentNumber/internal-links — the kept suggestions ───
+// QA B102: a reload used to lose the suggestions a search had just been
+// charged for. Free and read-only: it returns what the last paid search found.
+const getInternalLinks = async (req, res) => {
+  try {
+    const content = await resolveContent(req, res);
+    if (!content) return;
+    const kept = content.internalLinkSuggestions;
+    if (!kept || !Array.isArray(kept.suggestions) || kept.suggestions.length === 0) {
+      return res.json({ suggestions: [], count: 0, foundAt: null, draftSig: null });
+    }
+    res.json({
+      suggestions: kept.suggestions,
+      count: kept.suggestions.length,
+      foundAt: kept.foundAt || null,
+      draftSig: kept.draftSig || null,
+    });
+  } catch (err) {
+    console.error('getInternalLinks error:', err.message);
+    res.status(500).json({ error: 'Failed to load link suggestions' });
+  }
+};
+
 const internalLinks = async (req, res) => {
   try {
     const content = await resolveContent(req, res);
@@ -1531,8 +1584,23 @@ const internalLinks = async (req, res) => {
     // (review MINOR). Phase 6: charge the internal-link run (10, infra) only when
     // the engine actually ran — the no-sitemap early return above bills nothing.
     const parsed = JSON.parse(body);
+    // QA B102: and only when it found something. A search that finds no link
+    // opportunity delivered nothing, so it costs nothing (it used to cost 10).
+    const found = Array.isArray(parsed && parsed.suggestions) ? parsed.suggestions : [];
+    if (found.length === 0) {
+      return res.json({ ...parsed, charged: false });
+    }
     await creditService.deductForRequest(req, { metadata: { contentId: content._id.toString() } });
-    res.json(parsed);
+    // QA B102: keep the results on the article, so a reload shows them for
+    // free instead of a second paid search. Best-effort: the writer still gets
+    // the results if this write fails.
+    const kept = storedLinkSuggestions(found, req.body.draftSig);
+    try {
+      await Content.updateOne({ _id: content._id }, { $set: { internalLinkSuggestions: kept } });
+    } catch (e) {
+      console.error('internalLinks: keeping the suggestions failed (non-fatal):', e.message);
+    }
+    res.json({ ...parsed, charged: true, foundAt: kept.foundAt });
   } catch (err) {
     if (err.name === 'TimeoutError' || err.name === 'AbortError') {
       return res.status(503).json({ error: 'Internal-link suggestion timed out' });
@@ -1759,7 +1827,7 @@ const getOutcomes = async (req, res) => {
 module.exports = {
   triggerAnalysis, getBenchmark, reanalyze, retryAnalysis, runAnalysis, startAnalysis,
   recoverInterruptedAnalyses, scoreTerms, importUrl, reanalyzeFreeFallthrough, countAuditOnSuccess,
-  internalLinks, readabilityCheck, regenerateOutline, curateCitationAppearance,
+  internalLinks, getInternalLinks, storedLinkSuggestions, readabilityCheck, regenerateOutline, curateCitationAppearance,
   getBotAccess, getOutcomes,
   // Exported for tests/notificationEvents.test.js — pins the recipient fallback
   // (actor → creator) and the guards, which are the parts easy to get wrong.

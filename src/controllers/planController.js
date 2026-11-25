@@ -413,6 +413,30 @@ const approve = async (req, res) => {
       });
     }
 
+    // QA B91: approving puts the article in execute mode on this outline, and
+    // from then on EVERY AI run on it is the outline's article write
+    // (isPlanArticleWrite: slot-gated whatever the request says). With no
+    // article left to write it, that approve locked the article's AI. So the
+    // draft run's own allowance check runs here first, on the article as it
+    // would be after the approve, and a refusal changes nothing.
+    const { checkArticleAllowance } = require('./aiController');
+    const after = {
+      ...(typeof content.toObject === 'function' ? content.toObject() : content),
+      mode: 'execute',
+      activePlanId: plan._id,
+    };
+    let gate;
+    try {
+      gate = await checkArticleAllowance(req, after);
+    } catch (e) {
+      console.error('plan/approve allowance check failed:', e.message);
+      return res.status(503).json({
+        error: 'Your article allowance could not be checked, so the outline was not approved. Try again in a moment.',
+        code: 'ALLOWANCE_CHECK_FAILED',
+      });
+    }
+    if (gate.blocked) return res.status(429).json(gate.payload);
+
     const approved = await Plan.approveAndReconcile(plan._id, req.user.userId);
     // M5: standardize the event envelope so the frontend's reducer can
     // unify plan_approved + mode_changed handling across endpoints.
@@ -430,6 +454,65 @@ const approve = async (req, res) => {
     if (handleSaveError(err, res)) return;
     console.error('plan/approve error:', err);
     res.status(500).json({ error: err.message || 'Failed to approve plan' });
+  }
+};
+
+// ─── POST /plan/withdraw ──────────────────────────────────────────────
+//
+// QA B91: the way out for an article that was approved onto a new outline
+// before approve checked the allowance. Every AI run under that unwritten
+// outline is its article write, so with no article left the article's AI was
+// refused for good, and Reopen / Back to the approved outline only led back to
+// the same outline. This puts the article back on the outline its current
+// draft was written from (or in the normal editor when the draft did not come
+// from an outline) and archives the unwritten one; see
+// Plan.withdrawUnwrittenAndReconcile. No credits, no article slot: nothing is
+// written.
+const withdraw = async (req, res) => {
+  try {
+    const content = await resolveContent(req, res);
+    if (!content) return;
+    const { isPlanArticleWrite } = require('../config/agentBilling');
+    if (!isPlanArticleWrite(content)) {
+      return res.status(409).json({
+        error: 'This article has no unwritten outline to set aside.',
+        code: 'NOTHING_TO_WITHDRAW',
+      });
+    }
+    // Not while a run is writing the article: it would land on an outline
+    // that is gone. The document lock (an ended run's grace period does not
+    // count) and this process's run registry (a run with no lock).
+    const aiRunLock = require('../services/aiRunLock');
+    const { activeAgentRuns } = require('./aiController');
+    if ((aiRunLock.isActive(content.aiRun) && !content.aiRun.ended) || activeAgentRuns.has(String(content._id))) {
+      return res.status(409).json({ error: aiRunLock.RUN_BUSY_MESSAGE, code: 'busy' });
+    }
+    const result = await Plan.withdrawUnwrittenAndReconcile(content);
+    if (!result) {
+      return res.status(409).json({
+        error: 'The outline changed in the meantime. Reload the page and try again.',
+        code: 'PLAN_CHANGED',
+      });
+    }
+    const mode = result.restored ? 'execute' : 'chat';
+    res.json({
+      // The plan the article is on now (null in chat mode), as /plan/reject
+      // reports it, so the editor's reducer needs nothing new.
+      plan: result.restored,
+      currentPlan: result.restored,
+      mode,
+      event: {
+        type: 'plan_withdrawn',
+        planId: result.withdrawn._id,
+        version: result.withdrawn.version,
+        modeChanged: { from: 'execute', to: mode },
+        revivedPlanId: result.restored ? result.restored._id : null,
+      },
+    });
+  } catch (err) {
+    if (handleSaveError(err, res)) return;
+    console.error('plan/withdraw error:', err);
+    res.status(500).json({ error: 'Failed to set the outline aside' });
   }
 };
 
@@ -818,6 +901,7 @@ module.exports = {
   get,
   patch,
   approve,
+  withdraw,
   approvable,
   reject,
   reopen,

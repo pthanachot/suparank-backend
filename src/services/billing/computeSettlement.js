@@ -71,6 +71,19 @@ const CLEAN_STOPS = new Set([
   // QA R5 review (S4): the writer did not confirm the AI's plan in time
   // (engine StopPlanTimeout). Same rule: nothing written, nothing charged.
   'plan_timeout',
+  // QA R5 follow-up (E11): the other endings the engine's `complete` carries.
+  // Without them every finished draft settled as "reserved_errored" (the
+  // number was right), which made that label useless to watch after a
+  // deploy. A finished draft (strategy_execute writing_complete), a finished
+  // planned run (strategy_agent all_steps_done), a sequential run without a
+  // command whitelist that reached its score (strategy_sequential
+  // target_score_reached), the writer's Stop (strategy_agent user_stopped),
+  // execute mode with no outline (no_plan), and the two plan-mode endings
+  // (strategy_plan plan_proposed, plan_needs_review). Label only: the number
+  // never reads the stop reason, and none of these ends a slash command (the
+  // only runs whose settlement can be held), so no hold decision changes.
+  'writing_complete', 'all_steps_done', 'target_score_reached', 'user_stopped',
+  'no_plan', 'plan_proposed', 'plan_needs_review',
 ]);
 
 function finiteNonNeg(n) {

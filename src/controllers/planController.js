@@ -203,6 +203,13 @@ function fitSectionsToConstraints(sections, constraints, title) {
   return out;
 }
 
+// QA R5 follow-up (N1): the mode an article leaves for plan mode, kept on the
+// plan as `enteredFromMode` so /plan/withdraw can put the article back in it.
+// Only chat and execute are modes to go back to.
+function enteredFrom(mode) {
+  return mode === 'chat' || mode === 'execute' ? { enteredFromMode: mode } : {};
+}
+
 // ─── POST /plan/enter ─────────────────────────────────────────────────
 
 const enter = async (req, res) => {
@@ -255,6 +262,11 @@ const enter = async (req, res) => {
 
     // Reuse an in-progress draft if there is one
     let plan = await Plan.findDraft(content._id);
+    if (plan && modeChanged && enteredFrom(priorMode).enteredFromMode) {
+      // N1: the article just left `priorMode` for this draft.
+      await Plan.updateOne({ _id: plan._id }, { $set: enteredFrom(priorMode) });
+      plan.enteredFromMode = priorMode;
+    }
     if (!plan) {
       // QA B99: a drafted article is back in chat mode with its approved plan
       // still active. /plan there used to start an EMPTY plan, so "add one
@@ -275,12 +287,15 @@ const enter = async (req, res) => {
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           const latest = await Plan.findLatestVersion(content._id);
-          plan = await Plan.create(buildSkeleton({
-            content,
-            version: latest + 1,
-            parentVersion: carryFrom ? carryFrom.version : null,
-            carryFrom,
-          }));
+          plan = await Plan.create({
+            ...buildSkeleton({
+              content,
+              version: latest + 1,
+              parentVersion: carryFrom ? carryFrom.version : null,
+              carryFrom,
+            }),
+            ...enteredFrom(priorMode),
+          });
           break;
         } catch (err) {
           if (!isDuplicateKey(err)) throw err;
@@ -521,9 +536,11 @@ const withdraw = async (req, res) => {
     if ((aiRunLock.isActive(content.aiRun) && !content.aiRun.ended) || activeAgentRuns.has(String(content._id))) {
       return res.status(409).json({ error: aiRunLock.RUN_BUSY_MESSAGE, code: 'busy' });
     }
-    // QA R5 integration (F3): a finished draft goes back to chat mode on its
-    // outline, as a completed draft run leaves it; only an unfinished one
-    // (or one a system limit cut short) goes back on the draft path.
+    // QA R5 integration (F3) + follow-up (N1): the article goes back to the
+    // mode it was in before it was planned again (the plan's enteredFromMode).
+    // For a plan made before that was recorded, a finished draft goes back to
+    // chat mode on its outline and only an unfinished one (or one a system
+    // limit cut short) goes back on the draft path.
     const { isDraftComplete } = require('../services/conformance');
     const { blocksToMarkdown } = require('../services/blocksToMarkdown');
     // A check that fails leaves the draft path (execute mode), as before:
@@ -545,8 +562,9 @@ const withdraw = async (req, res) => {
     }
     const { mode } = result;
     res.json({
-      // The plan the article is on now (null in chat mode), as /plan/reject
-      // reports it, so the editor's reducer needs nothing new.
+      // The plan the article is on now, as /plan/reject reports it, so the
+      // editor's reducer needs nothing new: the revived outline (in chat or
+      // execute mode), or null when there was none to go back to (chat mode).
       plan: result.restored,
       currentPlan: result.restored,
       mode,
@@ -650,6 +668,16 @@ const reopen = async (req, res) => {
       (await Plan.findOne({ contentId: content._id, status: 'approved' })) ||
       (await Plan.findDraft(content._id));
 
+    // N1: the mode the article leaves for plan mode. Reopened from plan mode,
+    // it is still the one the current planning began from, kept on the plan
+    // being planned (a proposed or draft outline; while a B99 draft is open
+    // the approved outline is `prior`, so the draft is looked up).
+    let entry = enteredFrom(content.mode || 'chat');
+    if (content.mode === 'plan') {
+      const planning = prior && prior.status !== 'approved' ? prior : await Plan.findDraft(content._id);
+      entry = enteredFrom(planning && planning.enteredFromMode);
+    }
+
     // B44: reopening a revision that was itself reopened from an approved
     // outline must keep pointing at that approved (now superseded) outline.
     // Pointing at the archived draft instead left the approved v1 stranded:
@@ -675,14 +703,15 @@ const reopen = async (req, res) => {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const latest = await Plan.findLatestVersion(content._id);
-        newPlan = await Plan.create(
-          buildSkeleton({
+        newPlan = await Plan.create({
+          ...buildSkeleton({
             content,
             version: latest + 1,
             parentVersion: revivalVersion,
             carryFrom: strategy === 'carry-forward' ? prior : null,
-          })
-        );
+          }),
+          ...entry,
+        });
         break;
       } catch (err) {
         if (!isDuplicateKey(err)) throw err;
@@ -812,9 +841,15 @@ const fast = async (req, res) => {
       });
     }
 
+    // N1: the mode the article leaves for plan mode (see enter).
+    const entry = content.mode === 'plan' ? {} : enteredFrom(content.mode || 'chat');
     if (content.mode !== 'plan') {
       content.mode = 'plan';
       await content.save();
+    }
+    if (plan && entry.enteredFromMode) {
+      await Plan.updateOne({ _id: plan._id }, { $set: entry });
+      plan.enteredFromMode = entry.enteredFromMode;
     }
 
     // Bug #B fix: mirror /plan/enter's race-safe Plan.create loop.
@@ -824,7 +859,7 @@ const fast = async (req, res) => {
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           const latest = await Plan.findLatestVersion(content._id);
-          plan = await Plan.create(buildSkeleton({ content, version: latest + 1 }));
+          plan = await Plan.create({ ...buildSkeleton({ content, version: latest + 1 }), ...entry });
           break;
         } catch (err) {
           if (!isDuplicateKey(err)) throw err;

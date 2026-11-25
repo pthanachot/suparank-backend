@@ -174,18 +174,26 @@ test('POST sanitises snapshot HTML and validates input', async () => {
   assert.equal((await post(999999, { blocks: [] })).statusCode, 404);
 });
 
-test('POST applies the tier retention window (org workspaces) but always keeps room for the new one', async () => {
+test('POST applies the tier retention window (org workspaces) to AUTOMATIC copies only and reports them (QA R5 B124)', async () => {
   const DAY = 86400000;
   const num = await makeDoc({ versions: [
     { id: 'fresh', label: 'Version 2', timestamp: Date.now() - DAY, blocks: [P('f')] },
-    { id: 'stale', label: 'Version 1', timestamp: Date.now() - 40 * DAY, blocks: [P('s')] },
+    { id: 'staleAuto', seq: 3, label: 'Before AI edit', timestamp: Date.now() - 40 * DAY, blocks: [P('a')] },
+    { id: 'staleManual', label: 'Version 1', timestamp: Date.now() - 40 * DAY, blocks: [P('s')] },
   ] });
   const orig = tierService.getOrgTierConfig;
   tierService.getOrgTierConfig = async () => ({ tier: 'free', config: { contentVersionHistoryDays: 7 } });
   try {
     const r = await post(num, { blocks: [P('n')] }, { workspace: { _id: WS, organizationId: new mongoose.Types.ObjectId() } });
     assert.equal(r.statusCode, 201);
-    assert.deepEqual((await stored(num)).versions.map((v) => v.id).slice(1), ['fresh']);
+    // A manual version is only ever deleted by the writer.
+    assert.deepEqual((await stored(num)).versions.map((v) => v.id).slice(1), ['fresh', 'staleManual']);
+    assert.deepEqual(r.body.expired, [{ id: 'staleAuto', label: 'Before AI edit', seq: 3 }]);
+    assert.equal(r.body.retentionDays, 7);
+    // Nothing expired: no `expired` key at all.
+    const again = await post(num, { blocks: [P('m')] }, { workspace: { _id: WS, organizationId: new mongoose.Types.ObjectId() } });
+    assert.equal(again.statusCode, 201);
+    assert.equal('expired' in again.body, false);
   } finally { tierService.getOrgTierConfig = orig; }
 });
 

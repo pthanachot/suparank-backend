@@ -88,7 +88,8 @@ test('another tab: body-changing save is refused with 409 AI_RUN_ACTIVE and noth
   assert.equal(r.statusCode, 409);
   assert.equal(r.body.code, 'AI_RUN_ACTIVE');
   assert.equal(r.body.runId, 'r1');
-  assert.equal(r.body.message, 'The AI is editing this article in another tab. Your typing will be kept here until it finishes.');
+  // QA R5 B86: the copy says what really happens (no "will be kept" promise).
+  assert.equal(r.body.message, 'The AI is editing this article in another tab. Your typing here is not saved yet. If the AI changes the article, you will choose which version to keep.');
   assert.ok(!r.body.message.includes('—'), 'no em dash in user copy');
   const s = await stored(num);
   assert.equal(s.title, 'orig');

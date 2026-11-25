@@ -37,7 +37,9 @@ const GRACE_MS = 30 * 1000;
 // Same, when the owner may be sitting on a confirm dialog before applying.
 const REVIEW_GRACE_MS = 2 * 60 * 1000;
 
-const MESSAGE = 'The AI is editing this article in another tab. Your typing will be kept here until it finishes.';
+// QA R5 B86: says what happens. The typing is held here, not saved; when the
+// run changed the article the writer gets Load latest / Keep mine (no merge).
+const MESSAGE = 'The AI is editing this article in another tab. Your typing here is not saved yet. If the AI changes the article, you will choose which version to keep.';
 
 function parseWriterId(value) {
   return typeof value === 'string' && WRITER_ID_RE.test(value) ? value : null;

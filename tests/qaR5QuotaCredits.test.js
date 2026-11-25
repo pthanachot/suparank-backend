@@ -35,6 +35,7 @@ const CrawlPage = require('../src/models/CrawlPage');
 const UsageTracker = require('../src/models/UsageTracker');
 const UserUsageTracker = require('../src/models/UserUsageTracker');
 const Organization = require('../src/models/Organization');
+const threadService = require('../src/services/threadService');
 
 const V1 = '61a000000000000000000001'; // the outline the current draft was written from
 const V2 = '61a000000000000000000002'; // a newer outline, approved, not written
@@ -303,15 +304,28 @@ async function runWithdraw(stub, { content, plans, moved = true }) {
   return { res, writes };
 }
 
-test('B91 way out: /plan/withdraw puts a stuck article back on the outline its draft came from', () => withStubs(async (stub) => {
-  const content = article1({ _id: 'c1', mode: 'execute', activePlanId: V2 });
-  const v1 = planRow({ _id: V1, version: 1, status: 'superseded' });
+// The outline V1 the current draft was written from, and that draft.
+const V1_SECTIONS = [
+  { id: 's1', heading: 'Why grind size matters', headingLevel: 2, wordTarget: 200 },
+  { id: 's2', heading: 'How to dial it in', headingLevel: 2, wordTarget: 200 },
+];
+const words = (p, n) => `${Array.from({ length: n }, (_, i) => `${p}${i}`).join(' ')}.`;
+const draftOf = (headings) => [
+  { id: 'h', type: 'h1', text: 'Coffee grind guide' },
+  ...headings.flatMap((h, i) => [{ id: `h${i}`, type: 'h2', text: h }, { id: `p${i}`, type: 'p', text: words(`w${i}x`, 160) }]),
+];
+
+test('B91 way out: /plan/withdraw puts a stuck article whose draft is unfinished back on its outline, on the draft path', () => withStubs(async (stub) => {
+  // One of the two planned sections is written: Continue writing picks it up.
+  const content = article1({ _id: 'c1', mode: 'execute', activePlanId: V2, blocks: draftOf([V1_SECTIONS[0].heading]) });
+  const v1 = planRow({ _id: V1, version: 1, status: 'superseded', sections: V1_SECTIONS });
   const v2 = planRow({ _id: V2, version: 2, status: 'approved' });
   const { res, writes } = await runWithdraw(stub, { content, plans: [v1, v2] });
   assert.equal(res.statusCode, 200, JSON.stringify(res.body));
   assert.equal(res.body.mode, 'execute');
   assert.equal(String(res.body.currentPlan._id), V1);
   assert.equal(res.body.event.type, 'plan_withdrawn');
+  assert.deepEqual(res.body.event.modeChanged, { from: 'execute', to: 'execute' });
   assert.deepEqual(writes, [{
     filter: { _id: 'c1', mode: 'execute', activePlanId: V2 },
     update: { $set: { mode: 'execute', activePlanId: V1 } },
@@ -323,6 +337,53 @@ test('B91 way out: /plan/withdraw puts a stuck article back on the outline its d
   // run is the plan's article write, so no free regeneration is possible...
   const after = { ...content, activePlanId: V1 };
   assert.equal(isPlanArticleWrite(after), false);
+}));
+
+// QA R5 integration (F3): before the stuck approve, a finished draft sat in
+// chat mode on its outline (a completed draft run leaves it there). Withdraw
+// used to put it in execute mode: every typed edit became a draft run and
+// /plan answered 409 until a Reopen.
+test('B91 integration F3: /plan/withdraw puts a FINISHED draft back in chat mode on its outline', () => withStubs(async (stub) => {
+  const content = article1({ _id: 'c1', mode: 'execute', activePlanId: V2, blocks: draftOf(V1_SECTIONS.map((s) => s.heading)) });
+  const v1 = planRow({ _id: V1, version: 1, status: 'superseded', sections: V1_SECTIONS });
+  const v2 = planRow({ _id: V2, version: 2, status: 'approved' });
+  const { res, writes } = await runWithdraw(stub, { content, plans: [v1, v2] });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(res.body.mode, 'chat');
+  assert.equal(String(res.body.currentPlan._id), V1, 'still on the outline it was written from');
+  assert.deepEqual(res.body.event.modeChanged, { from: 'execute', to: 'chat' });
+  assert.deepEqual(writes[0].update, { $set: { mode: 'chat', activePlanId: V1 } });
+  assert.equal(v1.status, 'approved');
+  assert.equal(v2.status, 'archived');
+  // Not the plan's article write, and not a draft run (both need execute mode).
+  assert.equal(isPlanArticleWrite({ ...content, mode: 'chat', activePlanId: V1 }), false);
+}));
+
+test('B91 integration F3: isDraftComplete is the run-end rule (every planned section written)', () => {
+  const { isDraftComplete } = require('../src/services/conformance');
+  const { blocksToMarkdown } = require('../src/services/blocksToMarkdown');
+  const plan = { sections: V1_SECTIONS };
+  assert.equal(isDraftComplete(blocksToMarkdown(draftOf(V1_SECTIONS.map((s) => s.heading))), plan), true);
+  assert.equal(isDraftComplete(blocksToMarkdown(draftOf([V1_SECTIONS[0].heading])), plan), false, 'a planned section missing');
+  assert.equal(isDraftComplete('', plan), false, 'an empty draft');
+  assert.equal(isDraftComplete('# T\n\n## A\n\nText.', { sections: [] }), false, 'an outline with no sections');
+  assert.equal(isDraftComplete('# T', null), false);
+});
+
+test('B91 integration F3: a completeness check that fails keeps the draft path, and the way out still works', () => withStubs(async (stub) => {
+  // A legacy outline whose sections the drift check cannot read.
+  const content = article1({ _id: 'c1', mode: 'execute', activePlanId: V2, blocks: draftOf(V1_SECTIONS.map((s) => s.heading)) });
+  const v1 = planRow({ _id: V1, version: 1, status: 'superseded', sections: [null] });
+  const { res } = await runWithdraw(stub, { content, plans: [v1, planRow({ _id: V2, version: 2, status: 'approved' })] });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(res.body.mode, 'execute');
+}));
+
+test('B91 integration F3: a draft a system limit cut short stays on the draft path, even when it reads complete', () => withStubs(async (stub) => {
+  const content = article1({ _id: 'c1', mode: 'execute', activePlanId: V2, articleGenIncomplete: true, articleGenCoveredCount: 0, blocks: draftOf(V1_SECTIONS.map((s) => s.heading)) });
+  const v1 = planRow({ _id: V1, version: 1, status: 'superseded', sections: V1_SECTIONS });
+  const { res } = await runWithdraw(stub, { content, plans: [v1, planRow({ _id: V2, version: 2, status: 'approved' })] });
+  assert.equal(res.body.mode, 'execute');
 }));
 
 test('B91 way out: afterwards /grammar and a typed question run again at 3 of 3', async () => {
@@ -525,6 +586,67 @@ test('B81: a run charged its full price sends no settlement note', async () => {
   assert.equal(res.chunks.some((c) => c.includes('run_settled')), false);
 });
 
+// QA R5 integration (F9): the live bubble said why the run cost the small fee,
+// the stored row ("Command complete. The AI made 1 edit.") did not, so a
+// reload lost it. The stored row now ends with the same sentence.
+const storedRows = () => {
+  const rows = [];
+  const setup = (stub) => {
+    stub(threadService, 'getOrCreateActiveThread', async () => ({ _id: 't1' }));
+    stub(threadService, 'appendMessage', async (_thread, msg) => { rows.push(msg); return { _id: `m${rows.length}` }; });
+    stub(threadService, 'recordTurns', async () => {});
+    stub(threadService, 'markSteersApplied', () => {});
+    stub(threadService, 'maybeCompactThread', async () => {});
+  };
+  return { rows, setup };
+};
+
+test('B81 integration F9: the stored row of a run settled at the small fee keeps the fee sentence', async () => {
+  const after = 'Intro that cites [helpful content](https://developers.google.com/search/docs/fundamentals/creating-helpful-content).\n\nSecond [paragraph](https://developers.google.com/search/docs/fundamentals/creating-helpful-content/).';
+  const { rows, setup } = storedRows();
+  const { captured } = await runAgent({
+    content: extArticle(), quota: FREE_FULL, setup,
+    body: { goal: '/external-link', mode: 'sequential', commandName: 'external-link' },
+    creditContext: { estimatedCredits: 25 },
+    events: [
+      { type: 'document_diff', documentContent: after },
+      { type: 'complete', completion: { stopReason: 'done', documentChanged: true } },
+    ],
+  });
+  assert.deepEqual(captured.settle, { txId: 'tx1', actual: 2 });
+  const stored = rows.find((r) => r.kind === 'assistant');
+  assert.ok(stored, 'an assistant row was stored');
+  assert.equal(stored.text, 'Command complete. The AI made 1 edit. It added no new links, so you were charged a small edit fee of 2 credits, not 25.');
+});
+
+test('B81 integration F9: a run charged its full price stores no fee sentence', async () => {
+  const after = 'Intro that cites [helpful content](https://developers.google.com/search/docs/fundamentals/creating-helpful-content).\n\nSecond [paragraph](https://example.org/new-source).';
+  const { rows, setup } = storedRows();
+  await runAgent({
+    content: extArticle(), quota: FREE_FULL, setup,
+    body: { goal: '/external-link', mode: 'sequential', commandName: 'external-link' },
+    creditContext: { estimatedCredits: 25 },
+    events: [
+      { type: 'document_diff', documentContent: after },
+      { type: 'complete', completion: { stopReason: 'done', documentChanged: true } },
+    ],
+  });
+  assert.equal(rows.find((r) => r.kind === 'assistant')?.text, 'Command complete. The AI made 1 edit.');
+});
+
+test('B81 integration F9: the stored fee sentence matches the live one, whatever line it follows', () => {
+  const { commandRunReply, settledFeeNote } = require('../src/services/commandRunReply');
+  const base = { commandRun: true, docWrites: 2, documentChanged: true, stopReason: 'done' };
+  assert.equal(commandRunReply({ ...base, settledFee: { charged: 1, full: 25 }, commandName: 'facts' }, ''),
+    'Command complete. The AI made 2 edits. It added nothing new, so you were charged a small edit fee of 1 credit, not 25.');
+  assert.equal(commandRunReply({ ...base, stopReason: 'max_turns', settledFee: { charged: 2, full: 25 }, commandName: 'external-link' }, ''),
+    'The command stopped before it finished. The AI made 2 edits. It added no new links, so you were charged a small edit fee of 2 credits, not 25.');
+  // Not a reduced settlement: no sentence.
+  for (const settledFee of [null, undefined, { charged: 25, full: 25 }, { charged: 'x', full: 25 }]) {
+    assert.equal(settledFeeNote(settledFee, 'external-link'), '');
+  }
+});
+
 // ─── B102: Internal Links charges only for results and keeps them ───
 
 async function runInternalLinks(stub, { suggestions, body = {} }) {
@@ -573,6 +695,75 @@ test('B102: a search that finds links is charged once and its results are kept o
   assert.equal(kept.draftSig, 'k3j9x');
   assert.ok(kept.foundAt instanceof Date);
   assert.deepEqual(kept.suggestions[1], { url: 'https://site.test/b', title: 'B page', anchor: 'b page', section: 'Intro', snippet: 'More.', relevance: 'low', score: 0 });
+}));
+
+// QA R5 integration (F2): a Refresh used to charge 10 credits for the same
+// pages the writer had already linked. The fake engine below suggests every
+// candidate it is sent (the worst case: the matcher finds them all again).
+async function runLinkSearch(stub, { inventory, body = {}, publishedUrl = '' }) {
+  const calls = { charged: 0, writes: [], engine: [] };
+  stub(Content, 'findByNumber', async () => ({ _id: 'c1', contentNumber: 1, workspaceId: 'w1', locked: false, targetKeywords: ['coffee grind size'], country: 'US', language: 'en', publishedUrl }));
+  stub(Content, 'updateOne', async (...a) => { calls.writes.push(a); return {}; });
+  stub(b2cb, 'buildAvailableLinks', async () => inventory.map((url) => ({ url, title: `Page ${url}`, relevance: 'high' })));
+  stub(creditService, 'deductForRequest', async () => { calls.charged++; return {}; });
+  const realFetch = global.fetch;
+  global.fetch = async (_url, init) => {
+    const sent = JSON.parse(init.body).links.map((l) => l.url);
+    calls.engine.push(sent);
+    const suggestions = sent.map((url) => ({ url, title: `Page ${url}`, anchor: 'grind size', section: 'Intro', snippet: '', relevance: 'high', score: 1 }));
+    return { ok: true, status: 200, text: async () => JSON.stringify({ suggestions, count: suggestions.length }) };
+  };
+  const res = makeRes();
+  try {
+    await analysisController.internalLinks({
+      params: { contentNumber: 1 }, workspace: { _id: 'w1' }, user: { userId: 'u1' },
+      body: { sections: [{ heading: 'Intro', text: 'Pick the grind size first.' }], draftSig: 'k3j9x', ...body },
+    }, res);
+  } finally {
+    global.fetch = realFetch;
+  }
+  return { res, calls };
+}
+
+test('B102 integration F2: a Refresh that would only find pages the draft already links is not charged', () => withStubs(async (stub) => {
+  // The editor sends its hrefs normalised (no trailing slash, host lower case);
+  // the inventory has them in another form.
+  const { res, calls } = await runLinkSearch(stub, {
+    inventory: ['https://site.test/guide/', 'https://Site.test/beans', 'https://site.test/water#top'],
+    body: { linked: ['https://site.test/guide', 'https://site.test/beans', 'https://site.test/water'] },
+  });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body.suggestions, []);
+  assert.equal(res.body.charged, false, 'the editor then says "You were not charged."');
+  assert.equal(res.body.reason, undefined, 'not the "no crawled pages" answer');
+  assert.equal(calls.engine.length, 0, 'nothing new to look for: the engine does not run');
+  assert.equal(calls.charged, 0);
+  assert.equal(calls.writes.length, 0, 'the kept results stay as they were');
+}));
+
+test('B102 integration F2: only pages the draft does not link are searched, charged and kept', () => withStubs(async (stub) => {
+  const { res, calls } = await runLinkSearch(stub, {
+    inventory: ['https://site.test/guide', 'https://site.test/beans', 'https://site.test/water'],
+    body: { linked: ['https://site.test/guide/', 'https://elsewhere.test/x'] },
+  });
+  assert.deepEqual(calls.engine, [['https://site.test/beans', 'https://site.test/water']]);
+  assert.deepEqual(res.body.suggestions.map((s) => s.url), ['https://site.test/beans', 'https://site.test/water']);
+  assert.equal(res.body.charged, true);
+  assert.equal(calls.charged, 1);
+  const kept = calls.writes[0][1].$set.internalLinkSuggestions;
+  assert.deepEqual(kept.suggestions.map((s) => s.url), ['https://site.test/beans', 'https://site.test/water']);
+}));
+
+test('B102 integration F2: an editor that sends no list keeps today\'s search, without the article\'s own page', () => withStubs(async (stub) => {
+  for (const linked of [undefined, 'not a list', [42, null, 'x'.repeat(3000)]]) {
+    const { res, calls } = await runLinkSearch(stub, {
+      inventory: ['https://site.test/guide', 'https://site.test/this-article'],
+      publishedUrl: 'https://site.test/this-article/',
+      body: linked === undefined ? {} : { linked },
+    });
+    assert.deepEqual(calls.engine, [['https://site.test/guide']], `linked=${JSON.stringify(linked)?.slice(0, 40)}`);
+    assert.equal(res.body.charged, true);
+  }
 }));
 
 test('B102: the kept results come back for free after a reload', () => withStubs(async (stub) => {

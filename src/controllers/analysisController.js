@@ -7,6 +7,7 @@ const creditService = require('../services/creditService');
 const { tierToPreset } = require('../config/modelPreset');
 const { engineFetch } = require('../services/analysisEngine');
 const { resolveLocale } = require('../config/locales');
+const { normalizeUrl } = require('../services/urlNormalize');
 const { recordObservation } = require('./observeController');
 const notificationService = require('../services/notificationService');
 const {
@@ -1494,6 +1495,26 @@ const importUrl = async (req, res) => {
 // each page's topic appears in the draft and propose an anchor + placement.
 // The draft sections come from the request (unsaved editor state).
 
+// QA R5 integration (F2): pages the article already links are not link
+// opportunities. The editor sends the hrefs in its draft as `linked`; with
+// the article's own published URL they are taken out of the candidates
+// before the engine runs, so a Refresh that finds only them again finds
+// nothing new and is not charged (B102: charge only for results). An editor
+// that sends no list (an older build) gets every candidate but the article's
+// own page. Compared with normalizeUrl (scheme and host case, trailing slash,
+// fragment), as the editor's "Inserted" mark compares them.
+const MAX_LINKED_URLS = 500;
+function alreadyLinkedUrls(linked, publishedUrl) {
+  const out = new Set();
+  const add = (u) => {
+    const n = typeof u === 'string' && u.length <= 2048 ? normalizeUrl(u) : '';
+    if (n) out.add(n);
+  };
+  if (Array.isArray(linked)) linked.slice(0, MAX_LINKED_URLS).forEach(add);
+  add(publishedUrl);
+  return out;
+}
+
 // QA B102: the suggestions kept on the article. They come from the engine, so
 // they are reshaped and capped before they are stored (a Mixed field takes
 // anything). draftSig is the editor's opaque fingerprint of the draft the
@@ -1568,11 +1589,18 @@ const internalLinks = async (req, res) => {
     if (!links.length) {
       return res.json({ suggestions: [], count: 0, reason: 'no_sitemap', charged: false });
     }
+    // F2: every candidate the article already links (or is): nothing new to
+    // find, no engine run, no charge.
+    const skip = alreadyLinkedUrls(req.body.linked, content.publishedUrl);
+    const candidates = links.filter((l) => !skip.has(normalizeUrl(l.url)));
+    if (!candidates.length) {
+      return res.json({ suggestions: [], count: 0, charged: false });
+    }
 
     const engineRes = await engineFetch('/api/internal-links', {
       body: {
         sections,
-        links: links.map((l) => ({ url: l.url, title: l.title, relevance: l.relevance })),
+        links: candidates.map((l) => ({ url: l.url, title: l.title, relevance: l.relevance })),
         max_suggestions: max_suggestions || undefined,
         language_code: (content.contentBrief && content.contentBrief.language) ||
           resolveLocale(content.country, content.language).languageCode, // B2: stem anchors in the brief's language

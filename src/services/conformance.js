@@ -374,6 +374,19 @@ function openDrift(violations) {
   return blockingDrift(violations).filter((v) => !advisoryDrift(v));
 }
 
+/**
+ * Is the draft in `documentMarkdown` finished against `plan`? Every planned
+ * section is written: no open drift. The backend's one rule for it: a draft
+ * run that ended by itself goes back to chat mode on it (aiController), and
+ * /plan/withdraw restores a finished draft the same way (QA R5 integration,
+ * F3). An empty document or a plan without sections is not a finished draft.
+ */
+function isDraftComplete(documentMarkdown, plan) {
+  if (typeof documentMarkdown !== 'string' || !documentMarkdown.trim()) return false;
+  if (!plan || !Array.isArray(plan.sections) || plan.sections.length === 0) return false;
+  return openDrift(computeDrift(documentMarkdown, plan).violations).length === 0;
+}
+
 function summarize(violations) {
   if (!violations.length) return '';
   let critical = 0, warn = 0, info = 0;
@@ -390,6 +403,6 @@ function summarize(violations) {
 }
 
 module.exports = {
-  computeDrift, parseDocSections, summarize, blockingDrift, openDrift, advisoryDrift,
+  computeDrift, parseDocSections, summarize, blockingDrift, openDrift, advisoryDrift, isDraftComplete,
   STUB_UNDERSHOOT_PERCENT, driftKey, countWords,
 };

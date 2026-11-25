@@ -250,6 +250,19 @@ planSchema.statics.approveAndReconcile = async function (planId, userId) {
 };
 
 /**
+ * The mode an article goes back to on a revived outline when `plan` is set
+ * aside (/plan/withdraw) or discarded (/plan/reject): the one it was in before
+ * it entered plan mode for `plan` (QA R5 follow-up N1: enteredFromMode). A
+ * finished draft sat in chat mode, an unfinished one in execute mode. For a
+ * plan made before the field, `isFinished(revived)` decides (the run-end
+ * rule): chat when the draft reads as finished, else execute.
+ */
+async function modeBeforePlanning(plan, revived, isFinished) {
+  if (plan.enteredFromMode === 'chat' || plan.enteredFromMode === 'execute') return plan.enteredFromMode;
+  return (await isFinished(revived)) ? 'chat' : 'execute';
+}
+
+/**
  * Reject a draft/proposed plan. Archives it.
  *
  * Revival semantics: if this plan was a revision (parentVersion set) of an
@@ -258,11 +271,20 @@ planSchema.statics.approveAndReconcile = async function (planId, userId) {
  * (Bug 3 fix — without this, rejecting a revision silently strands the user
  * in chat mode with no active plan even though v1 was approved.)
  *
+ * The article goes back to the mode it was in before the revision was planned
+ * (modeBeforePlanning; QA R5 follow-up). It always went to execute mode, so a
+ * FINISHED draft reopened with /plan/reopen and then discarded landed on the
+ * draft path: "Writing your draft." for a typed edit, a repeat "Your draft is
+ * ready", and /plan answering 409 until a Reopen. Without `isFinished` (other
+ * callers) a plan made before the field revives in execute mode, as before.
+ *
  * If no parent to revive: flip Content to chat and null activePlanId.
  *
- * @returns {{plan: PlanDocument, revivedParent: PlanDocument|null}}
+ * @param {*} planId
+ * @param {{isFinished?: (revived: object) => boolean|Promise<boolean>}} [opts]
+ * @returns {{plan: PlanDocument, revivedParent: PlanDocument|null, mode: string}}
  */
-planSchema.statics.rejectAndReconcile = async function (planId) {
+planSchema.statics.rejectAndReconcile = async function (planId, { isFinished = () => false } = {}) {
   const Content = require('./Content');
   const plan = await this.findById(planId);
   if (!plan) throw new Error('Plan not found');
@@ -282,11 +304,12 @@ planSchema.statics.rejectAndReconcile = async function (planId) {
     if (parent) {
       parent.status = 'approved';
       await parent.save();
+      const mode = await modeBeforePlanning(plan, parent, isFinished);
       await Content.updateOne(
         { _id: plan.contentId },
-        { $set: { mode: 'execute', activePlanId: parent._id } }
+        { $set: { mode, activePlanId: parent._id } }
       );
-      return { plan, revivedParent: parent };
+      return { plan, revivedParent: parent, mode };
     }
   }
 
@@ -300,7 +323,7 @@ planSchema.statics.rejectAndReconcile = async function (planId) {
     { $set: { mode: 'chat' } }
   );
 
-  return { plan, revivedParent: null };
+  return { plan, revivedParent: null, mode: 'chat' };
 };
 
 /**
@@ -364,11 +387,7 @@ planSchema.statics.withdrawUnwrittenAndReconcile = async function (content, { is
     ? await this.findOne({ _id: content.articleGeneratedPlanId, contentId: content._id, status: 'superseded' })
     : null;
 
-  const recorded = unwritten.enteredFromMode === 'chat' || unwritten.enteredFromMode === 'execute'
-    ? unwritten.enteredFromMode
-    : null;
-  let mode = 'chat';
-  if (prior) mode = recorded || ((await isFinished(prior)) ? 'chat' : 'execute');
+  const mode = prior ? await modeBeforePlanning(unwritten, prior, isFinished) : 'chat';
   const moved = await Content.findOneAndUpdate(
     { _id: content._id, mode: 'execute', activePlanId: unwritten._id },
     { $set: { mode, activePlanId: prior ? prior._id : null } },

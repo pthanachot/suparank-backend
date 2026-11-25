@@ -506,6 +506,24 @@ const approve = async (req, res) => {
   }
 };
 
+// The run-end rule "the draft on this outline is finished" for an article
+// whose plan was made before enteredFromMode was recorded (withdraw and
+// reject, via Plan's modeBeforePlanning): every planned section is written,
+// and no system limit cut the last generation short. A check that fails keeps
+// the draft path (execute mode), as before: the way out must not fail on it.
+function finishedDraftCheck(content) {
+  const { isDraftComplete } = require('../services/conformance');
+  const { blocksToMarkdown } = require('../services/blocksToMarkdown');
+  return (outline) => {
+    try {
+      return content.articleGenIncomplete !== true && isDraftComplete(blocksToMarkdown(content.blocks || []), outline);
+    } catch (e) {
+      console.warn('plan: draft completeness check failed (draft path kept):', e.message);
+      return false;
+    }
+  };
+}
+
 // ─── POST /plan/withdraw ──────────────────────────────────────────────
 //
 // QA B91: the way out for an article that was approved onto a new outline
@@ -541,19 +559,7 @@ const withdraw = async (req, res) => {
     // For a plan made before that was recorded, a finished draft goes back to
     // chat mode on its outline and only an unfinished one (or one a system
     // limit cut short) goes back on the draft path.
-    const { isDraftComplete } = require('../services/conformance');
-    const { blocksToMarkdown } = require('../services/blocksToMarkdown');
-    // A check that fails leaves the draft path (execute mode), as before:
-    // the way out must not fail on it.
-    const isFinished = (prior) => {
-      try {
-        return content.articleGenIncomplete !== true && isDraftComplete(blocksToMarkdown(content.blocks || []), prior);
-      } catch (e) {
-        console.warn('plan/withdraw: draft completeness check failed (draft path kept):', e.message);
-        return false;
-      }
-    };
-    const result = await Plan.withdrawUnwrittenAndReconcile(content, { isFinished });
+    const result = await Plan.withdrawUnwrittenAndReconcile(content, { isFinished: finishedDraftCheck(content) });
     if (!result) {
       return res.status(409).json({
         error: 'The outline changed in the meantime. Reload the page and try again.',
@@ -621,17 +627,20 @@ const reject = async (req, res) => {
       return res.status(404).json({ error: 'No plan to reject' });
     }
 
-    // rejectAndReconcile now returns {plan, revivedParent}. If parent was an
-    // approved plan that this revision superseded, it's re-promoted and the
-    // content goes back to execute mode. (Bug 3 fix.)
+    // rejectAndReconcile now returns {plan, revivedParent, mode}. If parent was
+    // an approved plan that this revision superseded, it's re-promoted (Bug 3
+    // fix) and the content goes back to the mode it was in before the
+    // revision was planned (QA R5 follow-up: a finished draft reopened from
+    // chat mode goes back to chat mode, not to the draft path).
     const priorMode = 'plan';
-    const { plan: rejected, revivedParent } = await Plan.rejectAndReconcile(plan._id);
-    const nextMode = revivedParent ? 'execute' : 'chat';
+    const { plan: rejected, revivedParent, mode } = await Plan.rejectAndReconcile(plan._id, { isFinished: finishedDraftCheck(content) });
+    const nextMode = mode || (revivedParent ? 'execute' : 'chat');
     res.json({
       plan: rejected,
       // B44: the plan the article is on NOW. `plan` above is the archived
       // revision (kept for older clients); a client that stored it showed the
-      // discarded sections under the execute banner. null = no plan (chat).
+      // discarded sections under the execute banner. The revived outline (in
+      // chat or execute mode), or null when there was none to go back to.
       currentPlan: revivedParent || null,
       mode: nextMode,
       revivedPlanId: revivedParent ? revivedParent._id : null,

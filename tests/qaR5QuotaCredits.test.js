@@ -515,6 +515,80 @@ test('B91 follow-up N1: /plan/fast records it too', () => withStubs(async (stub)
   assert.equal(created.enteredFromMode, 'chat');
 }));
 
+// ─── QA R5 follow-up (lead): discarding a revision restores the mode too ───
+// Plan.rejectAndReconcile revived a superseded parent in execute mode. A
+// finished draft reopened with /plan/reopen (chat mode) and then discarded
+// landed on the draft path: "Writing your draft." for typed edits, a repeat
+// "Your draft is ready", and /plan answering 409. Real controller and static,
+// stubbed models.
+async function runDiscard(stub, { content, revision, parent }) {
+  const writes = [];
+  const row = (fields) => ({ contentId: 'c1', ...fields, async save() { return this; } });
+  const rev = row(revision);
+  const par = parent ? row(parent) : null;
+  stub(Content, 'findByNumber', async () => content);
+  stub(Plan, 'findProposed', async () => null);
+  stub(Plan, 'findDraft', async () => rev);
+  stub(Plan, 'findById', async () => rev);
+  stub(Plan, 'findOne', async (q) => (par && q.status === par.status && q.version === par.version ? par : null));
+  stub(Content, 'updateOne', async (filter, update) => { writes.push({ filter, update }); return {}; });
+  const res = makeRes();
+  await planController.reject({ params: { contentNumber: 1 }, workspace: { _id: 'w1' }, user: { userId: 'u1' } }, res);
+  return { res, writes, rev, par };
+}
+const reopened = (over = {}) => article1({ _id: 'c1', mode: 'plan', activePlanId: null, articleGeneratedPlanId: V1, ...over });
+const revisionV2 = (over = {}) => ({ _id: V2, version: 2, parentVersion: 1, status: 'draft', ...over });
+const supersededV1 = () => ({ _id: V1, version: 1, status: 'superseded', sections: V1_SECTIONS });
+
+test('B91 follow-up: discarding a revision reopened from a finished draft goes back to chat mode on its outline', () => withStubs(async (stub) => {
+  // Headings renamed since the draft (/super-headings): the recorded mode decides, not the heading match.
+  const { res, writes, rev, par } = await runDiscard(stub, {
+    content: reopened({ blocks: renamedDraft() }), revision: revisionV2({ enteredFromMode: 'chat' }), parent: supersededV1(),
+  });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(rev.status, 'archived');
+  assert.equal(par.status, 'approved', 'the outline the draft came from is back');
+  assert.equal(res.body.mode, 'chat');
+  assert.equal(String(res.body.currentPlan._id), V1);
+  assert.deepEqual(res.body.event.modeChanged, { from: 'plan', to: 'chat' });
+  assert.deepEqual(writes, [{ filter: { _id: 'c1' }, update: { $set: { mode: 'chat', activePlanId: V1 } } }]);
+  // B91: not the outline's article write; B122: not a draft run (both need execute mode).
+  assert.equal(isPlanArticleWrite({ ...reopened(), mode: 'chat', activePlanId: V1 }), false);
+}));
+
+test('B91 follow-up: discarding a revision reopened from execute mode goes back to the draft path, as before', () => withStubs(async (stub) => {
+  const { res, writes } = await runDiscard(stub, {
+    content: reopened({ blocks: draftOf(V1_SECTIONS.map((s) => s.heading)) }), revision: revisionV2({ enteredFromMode: 'execute' }), parent: supersededV1(),
+  });
+  assert.equal(res.body.mode, 'execute');
+  assert.deepEqual(writes[0].update, { $set: { mode: 'execute', activePlanId: V1 } });
+}));
+
+test('B91 follow-up: a revision made before the field falls back to the drift check, like withdraw', () => withStubs(async (stub) => {
+  // A finished draft whose headings match its outline: chat mode.
+  let r = await runDiscard(stub, { content: reopened({ blocks: draftOf(V1_SECTIONS.map((s) => s.heading)) }), revision: revisionV2(), parent: supersededV1() });
+  assert.equal(r.res.body.mode, 'chat');
+  // An unfinished draft, and one a system limit cut short: the draft path.
+  r = await runDiscard(stub, { content: reopened({ blocks: draftOf([V1_SECTIONS[0].heading]) }), revision: revisionV2(), parent: supersededV1() });
+  assert.equal(r.res.body.mode, 'execute');
+  r = await runDiscard(stub, { content: reopened({ articleGenIncomplete: true, blocks: draftOf(V1_SECTIONS.map((s) => s.heading)) }), revision: revisionV2(), parent: supersededV1() });
+  assert.equal(r.res.body.mode, 'execute');
+}));
+
+test('B99 kept: discarding a draft started from a finished draft (the approved outline never superseded) is unchanged', () => withStubs(async (stub) => {
+  // /plan in chat mode keeps the approved outline active; there is no
+  // superseded parent to revive, so the article simply leaves plan mode.
+  const { res, writes } = await runDiscard(stub, {
+    content: reopened({ activePlanId: V1 }), revision: revisionV2({ enteredFromMode: 'chat' }), parent: null,
+  });
+  assert.equal(res.body.mode, 'chat');
+  assert.equal(res.body.currentPlan, null);
+  assert.deepEqual(writes.map((w) => w.update), [
+    { $set: { mode: 'chat', activePlanId: null } }, // only matches while the discarded draft is active
+    { $set: { mode: 'chat' } },
+  ]);
+}));
+
 test('B91 way out: afterwards /grammar and a typed question run again at 3 of 3', async () => {
   for (const body of [
     { goal: 'Fix grammar', mode: 'sequential', commandName: 'grammar' },

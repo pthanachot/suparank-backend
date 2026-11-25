@@ -8,18 +8,33 @@
 
 /**
  * Convert inline HTML to markdown.
- * Handles: links, bold, italic, underline, strikethrough.
+ * Handles: links, bold, italic, underline, strikethrough, inline code, line
+ * breaks.
+ *
+ * The same rules, in the same order, as the frontend's htmlInlineToMd
+ * (components/editor/utils.ts); the serializer-parity fixture pins the two.
+ * The frontend decodes entities at the very end because its form is only
+ * compared and shown; this one is what the engine reads, so character
+ * references stay as stored ("Fish &amp; Chips", "&lt;h2&gt;") and the
+ * frontend parser keeps them on the way back.
+ *
+ * Inline code used to be stripped here (no rule), so every AI run sent the
+ * engine "Run npm install" for "Run <code>npm install</code>", and the editor
+ * saw each such paragraph as edited and dropped its code formatting.
  * @param {string} html
  * @returns {string}
  */
 function htmlInlineToMd(html) {
   if (!html) return '';
   let s = html;
-  s = s.replace(/<a\s[^>]*href="([^"]*)"[^>]*>(.*?)<\/a>/gi, '[$2]($1)');
+  s = s.replace(/<span[^>]*>(.*?)<\/span>/gi, '$1');
+  s = s.replace(/<br\s*\/?>/gi, ' ');
   s = s.replace(/<(strong|b)>(.*?)<\/\1>/gi, '**$2**');
   s = s.replace(/<(em|i)>(.*?)<\/\1>/gi, '*$2*');
   s = s.replace(/<u>(.*?)<\/u>/gi, '$1');
   s = s.replace(/<(strike|s|del)>(.*?)<\/\1>/gi, '~~$2~~');
+  s = s.replace(/<code>(.*?)<\/code>/gi, '`$1`');
+  s = s.replace(/<a\s[^>]*href="([^"]*)"[^>]*>(.*?)<\/a>/gi, '[$2]($1)');
   s = s.replace(/<[^>]*>/g, '');
   return s;
 }

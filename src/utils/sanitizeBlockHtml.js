@@ -127,6 +127,19 @@ function normalizeStyle(raw) {
     .join(';');
 }
 
+/**
+ * QA B126: a span whose only style is font-weight:normal and/or
+ * font-style:normal. Chrome's bold/italic command writes one to "remove" the
+ * bold or italic a block's own style gives (every heading is bold, every quote
+ * italic); it un-bolds a word inside a heading in every export, which the
+ * writer never asked for. The editor no longer writes it; this cleans what is
+ * already stored.
+ */
+function isNormalOnlyStyle(style) {
+  const decls = String(style || '').split(';').map((d) => d.trim()).filter(Boolean);
+  return decls.length > 0 && decls.every((d) => /^font-(?:weight|style)\s*:\s*normal$/i.test(d));
+}
+
 function escText(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/ /g, '&nbsp;');
 }
@@ -183,6 +196,12 @@ function walk(nodes, state) {
       }
       const [attrs, attrChanged] = filterAttrs(tag, node.attribs);
       if (attrChanged) state.changed = true;
+      if (tag === 'span' && attrs.length === 1 && attrs[0][0] === 'style' && isNormalOnlyStyle(attrs[0][1])) {
+        // B126: unwrapped, text kept (see isNormalOnlyStyle).
+        state.changed = true;
+        html += walk(node.children, state);
+        continue;
+      }
       if (tag === 'a' && !attrs.some(([n]) => n === 'href') && node.attribs && 'href' in node.attribs) {
         // An anchor whose href was unsafe becomes plain text, not a dead link.
         html += walk(node.children, state);

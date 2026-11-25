@@ -180,7 +180,7 @@ describe('route wiring', () => {
   const guardOf = (l) => l.route.stack.map((s) => s.handle.doneGuard).find(Boolean);
 
   const GUARDED = ['ai/chat', 'ai/agent', 'ai/generate-image', 'ai/inline-edit', 'ai/clarify-answer', 'ai/plan-confirm',
-    'plan/enter', 'plan/fast', 'plan/approve', 'plan/reopen', 'import-url', 'internal-links'];
+    'plan/enter', 'plan/fast', 'plan/approve', 'plan/reopen', 'plan/withdraw', 'import-url', 'internal-links'];
   const OPEN = [['ai/stop'], ['ai/stop-revert'], ['ai/steer'], ['plan/reject'], ['plan', 'patch'], ['plan/continue'],
     ['ai/upload-image'], ['ai/rehost-image'], ['comments'], ['audit'], ['writing-quality'], ['reanalyze'], ['readability-check']];
 

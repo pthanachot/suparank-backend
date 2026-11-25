@@ -23,6 +23,7 @@ const { computeSettlement } = require('../services/billing/computeSettlement');
 const aiRunLedger = require('../services/aiRunLedger');
 const aiRunLock = require('../services/aiRunLock');
 const { claimArticleSlot, checkPendingRoom } = require('../services/articleQuotaService');
+const { resolveOrgId } = require('../middleware/creditGate');
 const systemSettings = require('../services/systemSettingsService');
 const UsageTracker = require('../models/UsageTracker');
 const UserUsageTracker = require('../models/UserUsageTracker');
@@ -849,6 +850,11 @@ const MAX_COVERED_REGENERATIONS = 2;
 const NOT_A_SYSTEM_CUT = new Set([
   '', 'done', 'all_steps_done', 'writing_complete', 'nudges_exhausted', 'stale',
   'cancelled', 'user_stopped', 'plan_proposed', 'plan_needs_review', 'no_plan', 'no_answer', 'busy',
+  // QA B112: the writer did not answer the AI's question; not a system limit.
+  'clarify_timeout',
+  // QA R5 review (S4): the writer did not confirm the AI's plan (engine
+  // StopPlanTimeout). The run stops unconfirmed; not a system limit either.
+  'plan_timeout',
 ]);
 const GENERATION_COMPLETE_STOPS = new Set(['done', 'all_steps_done', 'writing_complete']);
 // Endings of a draft run that are not a system cut, where the backend's
@@ -894,7 +900,13 @@ async function checkArticleAllowance(req, content) {
   // IS its count and must pass the limit check like a regeneration does.
   const slotPending = content.articleQuotaState === 'pending';
   const coveredFirstGen = isFirstGen && !slotPending;
-  const orgId = req.creditContext?.orgId || req.workspace?.organizationId || null;
+  // QA R5 review (S2): the org is resolved the way creditGate and
+  // requireQuota resolve it (the owner's personal org when the workspace has
+  // no organizationId). POST /plan/approve has no creditGate, so reading only
+  // creditContext and workspace.organizationId skipped this gate there.
+  const orgId = req.creditContext?.orgId
+    || (req.workspace ? await resolveOrgId(req.workspace) : null)
+    || null;
   if (!orgId) return { isFirstGen, slotPending, coveredRetry, blocked: false, quotaCtx: null };
 
   const { tier, config } = await tierService.getOrgTierConfig(orgId);
@@ -915,14 +927,21 @@ async function checkArticleAllowance(req, content) {
 
   if (used >= limit) {
     const isFree = tier === 'free';
+    // QA B91: say what would have used the article. Every run under an
+    // unwritten approved outline is that outline's article write (a typed
+    // question or /grammar too), which "regenerating an article" did not
+    // explain. A never-counted draft's first write needs no extra sentence.
+    const why = isPlanArticleWrite(content)
+      ? ' Writing the article from its new outline would use another one.'
+      : (isFirstGen ? '' : ' Regenerating an article uses another one.');
     return {
       isFirstGen,
       slotPending,
       blocked: true,
       payload: {
         error: isFree
-          ? `You've used all ${limit} articles included in the free plan (regenerating an article uses a slot). Upgrade to keep writing. Paid plans start at 20 articles per month.`
-          : `You've reached your plan's monthly article limit (${used} of ${limit} used, regenerations count too). Your allowance resets next billing cycle, or upgrade for a higher limit.`,
+          ? `You've used all ${limit} articles included in the free plan.${why} Upgrade to keep writing. Paid plans start at 20 articles per month.`
+          : `You've reached your plan's monthly article limit (${used} of ${limit} used).${why} Your allowance resets next billing cycle, or upgrade for a higher limit.`,
         code: 'ARTICLE_LIMIT_REACHED',
         quota: { used, limit, tier, limitKey: 'maxArticlesPerMonth', limitType },
         upgradeUrl: '/pricing',
@@ -2508,7 +2527,12 @@ const agent = async (req, res) => {
     if (slotGated) {
       articleGate = await checkArticleAllowance(req, content);
       if (articleGate.blocked) {
-        return res.status(429).json(articleGate.payload);
+        // QA B91: an article on an approved outline that has not been written
+        // yet is locked for every AI run here. When it already has a draft,
+        // POST /plan/withdraw puts it back on the outline that draft came
+        // from, and the editor offers that from this answer.
+        const planWithdrawable = isPlanArticleWrite(content) && !articleGate.slotPending && !articleGate.isFirstGen;
+        return res.status(429).json(planWithdrawable ? { ...articleGate.payload, planWithdrawable: true } : articleGate.payload);
       }
     } else {
       // QA B24 follow-up: a non-article run (freeform rewrite, slash command)
@@ -2884,6 +2908,18 @@ const agent = async (req, res) => {
       if (!held) {
         closeReservation(creditTxId, credits, 'agent');
         settledAtStreamEnd = credits;
+      }
+      // QA B81: a command that changed the document but delivered none of
+      // what it is for (/external-link that added no new link) settles at the
+      // small edit fee (computeSettlement rule 5b). Its label said the full
+      // price, so the editor is told what was charged and why, before the
+      // stream ends. An older editor ignores the event.
+      const reservedCredits = req.creditContext?.estimatedCredits ?? 0;
+      if (!held && String(reason).startsWith('below_deliverable') && credits < reservedCredits
+          && !detached && !res.writableEnded) {
+        try {
+          res.write(`data: ${JSON.stringify({ type: 'run_settled', charged: credits, full: reservedCredits, reason: 'below_deliverable' })}\n\n`);
+        } catch { /* client gone */ }
       }
       creditTxId = null;
     }
@@ -3484,6 +3520,14 @@ const inlineEdit = async (req, res) => {
       return res.status(400).json({ error: 'instruction too long' });
     }
 
+    // QA B24 rule: a never-analysed draft takes its article slot at the first
+    // AI run that writes it. Chat and agent runs check that there is room
+    // (checkPendingRoom) and count the slot when they write; the inline edit
+    // did neither, so a never-counted draft could be edited here with no slot.
+    // Checked before any engine or credit work, so a refusal costs nothing.
+    const room = await checkPendingRoom(content);
+    if (!room.ok) return res.status(429).json(room.payload);
+
     // Lean setup: reuse the shared session (1h contentSessionMap) and push ONLY
     // the current document — the engine's InlineEdit needs nothing else (finding
     // #2). Repeat quick-actions reuse the session; the doc re-push keeps the
@@ -3593,6 +3637,13 @@ const inlineEdit = async (req, res) => {
     }
 
     recordInlineEditCogs(false);
+    // QA B24 rule (see the room check above): a successful edit counts a
+    // never-counted draft's slot, once (atomic claim; a no-op otherwise), at
+    // the same point the edit is charged.
+    if (content.articleQuotaState === 'pending') {
+      claimArticleSlot(content, { enforce: false }).catch((e) =>
+        console.error('[article-quota] inline-edit claim failed (non-fatal):', e.message));
+    }
 
     // W5-a: return originalText + diff so the editor can render the accept/reject
     // preview. Included only when the engine provides them — the real engine

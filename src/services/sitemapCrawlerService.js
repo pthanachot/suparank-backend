@@ -422,7 +422,9 @@ async function fetchPage(url) {
     }
 
     const html = await res.text();
-    return { html, statusCode: res.status, contentType, responseTimeMs };
+    // QA B102: the header form of "noindex" (see robotsSaysNoindex).
+    const robotsTag = (res.headers.get('x-robots-tag') || '').toString();
+    return { html, statusCode: res.status, contentType, responseTimeMs, robotsTag };
   } catch (err) {
     const responseTimeMs = Date.now() - startTime;
     if (err.name === 'AbortError') {
@@ -436,11 +438,39 @@ async function fetchPage(url) {
 }
 
 /**
+ * QA B102: does a robots directive ("noindex, follow", "none", or an
+ * X-Robots-Tag value such as "googlebot: noindex") ask search engines not to
+ * index the page? Such a page is kept in the crawl (it exists, and the link
+ * allowlist must know it) but is never offered as an internal-link target.
+ */
+// Directives whose own value follows a colon ("max-image-preview: none" is
+// about image previews, not indexing). Any other "name:" is a user-agent
+// prefix ("googlebot: noindex").
+const VALUED_ROBOTS_DIRECTIVES = new Set(['max-snippet', 'max-image-preview', 'max-video-preview', 'unavailable_after']);
+function robotsSaysNoindex(value) {
+  if (typeof value !== 'string') return false;
+  return value.split(',').some((part) => {
+    let token = part.trim().toLowerCase();
+    const colon = token.indexOf(':');
+    if (colon !== -1) {
+      if (VALUED_ROBOTS_DIRECTIVES.has(token.slice(0, colon).trim())) return false;
+      token = token.slice(colon + 1).trim();
+    }
+    return token === 'noindex' || token === 'none';
+  });
+}
+
+/**
  * Extract internal links and page title from HTML using Cheerio.
  */
 function extractLinksAndTitle(html, pageUrl, baseDomain, originScheme = null) {
   const $ = cheerio.load(html);
   const title = $('title').first().text().trim() || '';
+  let noindex = false;
+  $('meta[name]').each((_, el) => {
+    const name = ($(el).attr('name') || '').trim().toLowerCase();
+    if ((name === 'robots' || name === 'googlebot') && robotsSaysNoindex($(el).attr('content'))) noindex = true;
+  });
 
   const links = new Set();
   // Include <area href> for HTML image maps (e.g. paulgraham.com uses
@@ -464,7 +494,7 @@ function extractLinksAndTitle(html, pageUrl, baseDomain, originScheme = null) {
     links.add(normalized);
   });
 
-  return { title, links: [...links] };
+  return { title, links: [...links], noindex };
 }
 
 /**
@@ -649,12 +679,14 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES } = {}) {
 
     // ── 4. Validate homepage is reachable ─────────────────────────────────
     {
-      let { html, statusCode, error, responseTimeMs } = await fetchPage(startUrl);
+      // R5 review (N7): robotsTag too, so a homepage marked noindex by its
+      // X-Robots-Tag header is kept out of the link inventory like any page.
+      let { html, statusCode, error, responseTimeMs, robotsTag } = await fetchPage(startUrl);
 
       if (error || !html) {
         console.log(`[sitemap-crawler] homepage fetch failed (${error}), retrying in 3s...`);
         await new Promise((r) => setTimeout(r, 3000));
-        ({ html, statusCode, error, responseTimeMs } = await fetchPage(startUrl));
+        ({ html, statusCode, error, responseTimeMs, robotsTag } = await fetchPage(startUrl));
       }
 
       visited.add(startUrl);
@@ -692,7 +724,7 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES } = {}) {
       } else {
 
       // Homepage succeeded — seed BFS with its links
-      const { title, links } = extractLinksAndTitle(html, startUrl, baseDomain, originScheme);
+      const { title, links, noindex: homeNoindex } = extractLinksAndTitle(html, startUrl, baseDomain, originScheme);
 
       // Capture diagnostic info (cheap — single cheerio parse already done).
       // Persisted on the Sitemap doc at the end of the crawl so customer-
@@ -713,7 +745,7 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES } = {}) {
         console.log(`[sitemap-crawler] thin-response diag for ${baseDomain}: ${JSON.stringify(crawlDiag)}`);
       }
 
-      results.push({ url: startUrl, title, statusCode, depth: 0, responseTimeMs });
+      results.push({ url: startUrl, title, statusCode, depth: 0, responseTimeMs, noindex: homeNoindex || robotsSaysNoindex(robotsTag) });
       for (const link of links) {
         if (!queued.has(link)) {
           const linkPath = new URL(link).pathname;
@@ -765,7 +797,7 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES } = {}) {
 
       const batchResults = await asyncPool(CONCURRENCY, batch, async (item) => {
         await new Promise((r) => setTimeout(r, deps.delayMs));
-        const { html, statusCode, error, responseTimeMs } = await fetchPage(item.url);
+        const { html, statusCode, error, responseTimeMs, robotsTag } = await fetchPage(item.url);
 
         // ok requires THREE things: no network error, response had HTML body,
         // AND HTTP status was 2xx/3xx (3xx is rare since fetch follows redirects).
@@ -778,8 +810,11 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES } = {}) {
           return { url: item.url, title: '', statusCode, depth: item.depth, responseTimeMs, links: [], ok: false };
         }
 
-        const { title, links } = extractLinksAndTitle(html, item.url, baseDomain, originScheme);
-        return { url: item.url, title, statusCode, depth: item.depth, responseTimeMs, links, ok: true };
+        const { title, links, noindex } = extractLinksAndTitle(html, item.url, baseDomain, originScheme);
+        return {
+          url: item.url, title, statusCode, depth: item.depth, responseTimeMs, links, ok: true,
+          noindex: noindex || robotsSaysNoindex(robotsTag),
+        };
       });
 
       for (const page of batchResults) {
@@ -795,6 +830,7 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES } = {}) {
             statusCode: page.statusCode,
             depth: page.depth,
             responseTimeMs: page.responseTimeMs,
+            noindex: page.noindex,
           });
         }
 
@@ -842,6 +878,7 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES } = {}) {
         statusCode: page.statusCode,
         depth: page.depth,
         responseTimeMs: page.responseTimeMs,
+        noindex: !!page.noindex,
         diffStatus: approvedUrls.has(page.url) ? 'unchanged' : 'new',
       });
     }
@@ -892,6 +929,7 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES } = {}) {
       statusCode: p.statusCode,
       depth: p.depth,
       responseTimeMs: p.responseTimeMs,
+      noindex: !!p.noindex,
       diffStatus: p.diffStatus,
       // XML export fields (replaces approvedPages)
       lastmod: p.diffStatus !== 'removed' ? now.toISOString().split('T')[0] : null,
@@ -1022,7 +1060,7 @@ module.exports = {
   generateSitemapXml,
   // Exposed for unit testing. Not intended for external use.
   _internals: {
-    normalizeUrl, shouldSkipUrl, extractLinksAndTitle, isSameDomain,
+    normalizeUrl, shouldSkipUrl, extractLinksAndTitle, isSameDomain, robotsSaysNoindex,
     parseRobotsTxt, isAllowedByRobots,
     fetchRobotsTxt, fetchSitemapXml, fetchPage, httpGet, resolveHost, nowMs,
     backoffNextCrawl, MAX_SITEMAP_DOCS, MAX_SITEMAP_DEPTH, MAX_SITEMAP_SEEDS,

@@ -15,6 +15,9 @@
 const anchors = require('./anchors');
 const slug = require('./slug');
 const { taskMarker } = require('../blocksToMarkdown');
+// QA R5 review (S3): the AI reads these files, so a stored word target
+// outside 300 to 10,000 shows as "not set", the same as everywhere else.
+const { effectiveTargetWords } = require('../../config/wordTarget');
 
 const ANCHORS_VERSION = 1;
 
@@ -60,7 +63,7 @@ function genIndex({ content, planContext }) {
       body: [
         `- Content type: ${content.contentType || 'article'}`,
         `- Title: ${content.title || 'Untitled'}`,
-        `- Target word count: ${content.targetWordCount || 'not set'}`,
+        `- Target word count: ${effectiveTargetWords(content.targetWordCount) || 'not set'}`,
         `- Country / device: ${content.country || 'any'} / ${content.device || 'any'}`,
         `- Current draft: ${draftWords} words, ${blockCount} blocks${hasDraft ? '' : ' (empty)'}`,
         `- Current mode: ${content.mode || 'chat'}`,
@@ -129,7 +132,7 @@ function genKeywordPrimary({ content }) {
         `- Intent: ${intent}`,
         `- Country: ${content.country || 'any'}`,
         `- Device: ${content.device || 'any'}`,
-        `- Word count target: ${content.targetWordCount || 'not set'}`,
+        `- Word count target: ${effectiveTargetWords(content.targetWordCount) || 'not set'}`,
       ].join('\n'),
     },
     {
@@ -440,7 +443,7 @@ function genDraftMeta({ content }) {
       body: [
         `- **Title**: ${content.title || 'Untitled'}`,
         `- **Description**: ${content.description || '(not set)'}`,
-        `- **Target word count**: ${content.targetWordCount || 'not set'}`,
+        `- **Target word count**: ${effectiveTargetWords(content.targetWordCount) || 'not set'}`,
         `- **Current word count**: ${content.wordCount || 0}`,
         `- **Status**: ${content.status || 'draft'}`,
         `- **Mode**: ${content.mode || 'chat'}`,
@@ -684,7 +687,7 @@ function genScoreSeo({ content }) {
       label: 'SEO score',
       body: [
         `- **Current score**: ${content.score || 0}/100`,
-        `- **Word count**: ${content.wordCount || 0} / ${content.targetWordCount || '?'}`,
+        `- **Word count**: ${content.wordCount || 0} / ${effectiveTargetWords(content.targetWordCount) || '?'}`,
       ].join('\n'),
     },
   ];

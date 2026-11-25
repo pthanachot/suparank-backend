@@ -1,0 +1,701 @@
+/**
+ * QA round 5, phase 4: article quota, credits, prices (B91, B102, B112, B81,
+ * B101, and the inline-edit pending-slot rule). Regression tests converted
+ * from the R5 validation's reproductions (billing_b91, billing_b102,
+ * billing_b112_b125_b81, billing_b24_b101), which pinned the bugs; these pin
+ * the fixes. Real controllers and services, every model and the engine
+ * stubbed (no DB, no network).
+ */
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const mongoose = require('mongoose');
+mongoose.set('bufferCommands', false);
+
+const aiController = require('../src/controllers/aiController');
+const planController = require('../src/controllers/planController');
+const analysisController = require('../src/controllers/analysisController');
+const contentController = require('../src/controllers/contentController');
+const planValidator = require('../src/services/planValidator');
+const b2cb = require('../src/services/benchmarkToContentBrief');
+const { _internals: crawler } = require('../src/services/sitemapCrawlerService');
+const { isPlanArticleWrite } = require('../src/config/agentBilling');
+const { computeSettlement } = require('../src/services/billing/computeSettlement');
+const writingEngine = require('../src/services/writingEngine');
+const systemSettings = require('../src/services/systemSettingsService');
+const tierService = require('../src/services/tierService');
+const creditService = require('../src/services/creditService');
+const auditService = require('../src/services/auditService');
+const Content = require('../src/models/Content');
+const Workspace = require('../src/models/Workspace');
+const BrandVoice = require('../src/models/BrandVoice');
+const Avatar = require('../src/models/Avatar');
+const Plan = require('../src/models/Plan');
+const Sitemap = require('../src/models/Sitemap');
+const CrawlPage = require('../src/models/CrawlPage');
+const UsageTracker = require('../src/models/UsageTracker');
+const UserUsageTracker = require('../src/models/UserUsageTracker');
+const Organization = require('../src/models/Organization');
+
+const V1 = '61a000000000000000000001'; // the outline the current draft was written from
+const V2 = '61a000000000000000000002'; // a newer outline, approved, not written
+const FREE_FULL = { tier: 'free', limit: 3, limitType: 'lifetime', used: 3 };
+const FREE_CTX = { orgId: 'org1', userId: 'u1', isUserLevel: true, orgCounted: true, lifetime: true, quotaSource: null, workspaceId: null };
+
+function withStubs(fn) {
+  const saved = [];
+  const stub = (o, k, v) => { saved.push([o, k, o[k]]); o[k] = v; };
+  return Promise.resolve(fn(stub)).finally(() => {
+    for (let i = saved.length - 1; i >= 0; i--) { const [o, k, v] = saved[i]; o[k] = v; }
+  });
+}
+function makeRes() {
+  const res = {
+    statusCode: 200, jsonBody: null, body: null, headersSent: false, chunks: [],
+    status(c) { res.statusCode = c; return res; },
+    json(b) { res.jsonBody = b; res.body = b; return res; },
+    writeHead() { res.headersSent = true; },
+    write(c) { res.chunks.push(String(c)); },
+    end() {},
+  };
+  return res;
+}
+const tick = () => new Promise((r) => setTimeout(r, 15));
+function stubQuota(stub, quota, counter) {
+  stub(tierService, 'getOrgTierConfig', async (orgId) => {
+    if (counter) { counter.lookups++; (counter.orgIds ||= []).push(String(orgId)); }
+    return { tier: quota.tier, config: { maxArticlesPerMonth: quota.limit, articleLimitType: quota.limitType } };
+  });
+  stub(UserUsageTracker, 'getCount', async () => quota.used);
+  stub(UsageTracker, 'getCount', async () => quota.used);
+}
+
+// ─── The agent harness (trimmed from agentArticleGate.test.js) ───
+
+function makeSseBody(events) {
+  const chunks = events.map((e) => Buffer.from(`data: ${JSON.stringify(e)}\n\n`));
+  let i = 0;
+  return { getReader: () => ({ read: async () => (i < chunks.length ? { done: false, value: chunks[i++] } : { done: true }), cancel: async () => {} }) };
+}
+
+async function runAgent({ content, quota, events = [], creditContext, body, workspace = { _id: 'w1', organizationId: 'org1' }, setup }) {
+  const captured = { settle: null, preDeduct: null, refunded: 0, startAgent: null, slotClaims: 0, incremented: 0, lookups: 0 };
+  const res = makeRes();
+  await withStubs(async (stub) => {
+    stub(Content, 'findByNumber', async () => content);
+    stub(Content, 'findByIdAndUpdate', async () => ({}));
+    stub(Content, 'findById', () => ({ select: () => ({ lean: async () => null }) }));
+    stub(Content, 'findOneAndUpdate', async (filter, update) => {
+      if (update?.$set?.mode) return null;
+      if (filter?.articleQuotaState !== 'pending' || content.articleQuotaState !== 'pending') return null;
+      content.articleQuotaState = 'counted';
+      captured.slotClaims++;
+      return { _id: content._id };
+    });
+    stub(Workspace, 'findById', () => ({ select: () => ({ lean: async () => ({ organizationId: 'org1', workspaceNumber: 1 }) }) }));
+    stub(BrandVoice, 'findOne', () => ({ lean: async () => null }));
+    stub(Avatar, 'findOne', () => ({ lean: async () => null }));
+    stub(Plan, 'findProposed', async () => null);
+    stub(Plan, 'findDraft', async () => null);
+    stub(Plan, 'findById', async () => null);
+    stubQuota(stub, quota, captured);
+    if (setup) setup(stub);
+    stub(tierService, 'incrementQuota', async () => { captured.incremented++; });
+    stub(creditService, 'preDeduct', async (_o, _u, amount) => { captured.preDeduct = amount; return { transactionId: amount > 0 ? 'tx1' : null }; });
+    stub(creditService, 'settle', async (txId, actual) => { captured.settle = { txId, actual }; return { refunded: 0 }; });
+    stub(creditService, 'refund', async () => { captured.refunded++; return { refunded: 0 }; });
+    for (const m of ['pushDocument', 'pushBrief', 'pushContextFiles', 'pushBrandVoice', 'pushImageStyle', 'pushMode', 'pushPlan', 'pushCFSConfig']) {
+      stub(writingEngine, m, async () => {});
+    }
+    stub(writingEngine, 'createSession', async () => `sess-${content._id}`);
+    stub(writingEngine, 'getEngineCapabilities', async () => ({ imageStorage: 'b2' }));
+    stub(writingEngine, 'startAgent', async (_s, _g, _t, _m, _sig, allowedTools, mode) => {
+      captured.startAgent = { allowedTools, mode };
+      return { body: makeSseBody(events) };
+    });
+    const req = {
+      params: { workspaceNumber: '1', contentNumber: '1' },
+      workspace,
+      user: { userId: 'u1' },
+      body: body || { goal: 'write it', mode: 'freeform' },
+      creditContext: { orgId: 'org1', userId: 'u1', workspaceId: 'w1', deductionEnabled: true, featureKey: 'aiAgent', tier: quota.tier, estimatedCredits: 0, ...creditContext },
+      on: () => {},
+    };
+    await aiController.agent(req, res);
+  });
+  return { res, captured };
+}
+
+// Article 1 of the tester's run: counted, its first draft written from V1.
+const article1 = (over = {}) => ({
+  _id: `c-a1-${Math.random()}`, workspaceId: 'w1', contentNumber: 1, blocks: [], targetKeywords: [],
+  articleQuotaState: 'counted', articleGeneratedAt: new Date('2026-11-21T05:00:00Z'), articleGeneratedPlanId: V1,
+  ...over,
+});
+
+// ─── B91: approve checks the allowance first ─────────────────
+
+async function runApprove(stub, { content, quota, draft, workspace = { _id: 'w1', organizationId: 'org1' } }) {
+  const calls = { approved: 0, contentWrites: 0, lookups: 0 };
+  stub(Content, 'findByNumber', async () => content);
+  stub(Plan, 'findProposed', async () => null);
+  stub(Plan, 'findDraft', async () => draft);
+  stub(planValidator, 'validateCompleteness', () => ({ ok: true, failures: [] }));
+  stub(Plan, 'approveAndReconcile', async () => { calls.approved++; return { ...draft, status: 'approved' }; });
+  stub(Content, 'updateOne', async () => { calls.contentWrites++; return {}; });
+  stubQuota(stub, quota, calls);
+  const res = makeRes();
+  await planController.approve({ params: { contentNumber: 1 }, workspace, user: { userId: 'u1' } }, res);
+  return { res, calls };
+}
+const draftV2 = () => ({ _id: V2, version: 2, status: 'draft', sections: [], toObject() { return { ...this }; } });
+
+test('B91: approve refuses a regeneration with no article left, and changes nothing', () => withStubs(async (stub) => {
+  const { res, calls } = await runApprove(stub, { content: article1({ mode: 'plan', activePlanId: null }), quota: FREE_FULL, draft: draftV2() });
+  assert.equal(res.statusCode, 429);
+  assert.equal(res.body.code, 'ARTICLE_LIMIT_REACHED');
+  assert.match(res.body.error, /You've used all 3 articles included in the free plan\. Writing the article from its new outline would use another one\./);
+  assert.equal(calls.approved, 0, 'the plan is not approved');
+  assert.equal(calls.contentWrites, 0, 'the article mode is untouched');
+  assert.equal(calls.lookups, 1, 'the allowance was looked up');
+}));
+
+test('B91: approve refuses a never-analysed draft at the limit (its first write would count it)', () => withStubs(async (stub) => {
+  const { res, calls } = await runApprove(stub, {
+    content: article1({ mode: 'plan', articleGeneratedAt: null, articleGeneratedPlanId: null, articleQuotaState: 'pending', articleQuotaCtx: FREE_CTX }),
+    quota: FREE_FULL, draft: draftV2(),
+  });
+  assert.equal(res.statusCode, 429);
+  assert.equal(calls.approved, 0);
+}));
+
+test('B91: approve goes through with room left, and when the draft is covered', () => withStubs(async (stub) => {
+  const roomy = await runApprove(stub, { content: article1({ mode: 'plan' }), quota: { ...FREE_FULL, used: 2 }, draft: draftV2() });
+  assert.equal(roomy.res.statusCode, 200);
+  assert.equal(roomy.res.body.event.type, 'plan_approved');
+  assert.equal(roomy.calls.approved, 1);
+  // A counted article's first write is covered by its own slot, even at 3 of 3.
+  const first = await runApprove(stub, { content: article1({ mode: 'plan', articleGeneratedAt: null, articleGeneratedPlanId: null }), quota: FREE_FULL, draft: draftV2() });
+  assert.equal(first.res.statusCode, 200);
+  // QA B39: a draft cut short by a system limit keeps the next one covered.
+  const retry = await runApprove(stub, { content: article1({ mode: 'plan', articleGenIncomplete: true, articleGenCoveredCount: 0 }), quota: FREE_FULL, draft: draftV2() });
+  assert.equal(retry.res.statusCode, 200);
+}));
+
+test('B91: approve answers 503 and changes nothing when the allowance cannot be checked', () => withStubs(async (stub) => {
+  stub(Content, 'findByNumber', async () => article1({ mode: 'plan' }));
+  stub(Plan, 'findProposed', async () => null);
+  stub(Plan, 'findDraft', async () => draftV2());
+  stub(planValidator, 'validateCompleteness', () => ({ ok: true, failures: [] }));
+  let approved = 0;
+  stub(Plan, 'approveAndReconcile', async () => { approved++; return {}; });
+  stub(tierService, 'getOrgTierConfig', async () => { throw new Error('tier store down'); });
+  const res = makeRes();
+  await planController.approve({ params: { contentNumber: 1 }, workspace: { _id: 'w1', organizationId: 'org1' }, user: { userId: 'u1' } }, res);
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.code, 'ALLOWANCE_CHECK_FAILED');
+  assert.doesNotMatch(res.body.error, /tier store down/, 'no internal error text');
+  assert.equal(approved, 0);
+}));
+
+// Review round 1 (S2): POST /plan/approve has no creditGate, so the gate read
+// no org in a workspace without organizationId and let the approve through
+// (200 with 0 lookups), which locked the article again. The org is now
+// resolved like creditGate and requireQuota do: the owner's personal org.
+const personalOrg = (stub, lookups = []) => stub(Organization, 'findOne', (q) => {
+  lookups.push(q);
+  return { select: () => ({ lean: async () => ({ _id: 'personal-org' }) }) };
+});
+const orglessWorkspace = { _id: 'w1', userId: 'u1' };
+
+test('B91 review S2: approve at 3 of 3 in a workspace without organizationId is refused', () => withStubs(async (stub) => {
+  const lookups = [];
+  personalOrg(stub, lookups);
+  const { res, calls } = await runApprove(stub, { content: article1({ mode: 'plan', activePlanId: null }), quota: FREE_FULL, draft: draftV2(), workspace: orglessWorkspace });
+  assert.equal(res.statusCode, 429, JSON.stringify(res.body));
+  assert.equal(res.body.code, 'ARTICLE_LIMIT_REACHED');
+  assert.equal(calls.approved, 0, 'the plan is not approved');
+  assert.equal(calls.contentWrites, 0, 'the article mode is untouched');
+  assert.deepEqual(calls.orgIds, ['personal-org'], "the owner's personal org was checked");
+  assert.deepEqual(lookups, [{ ownerId: 'u1', isPersonal: true }], 'the same lookup creditGate makes');
+}));
+
+test('B91 review S2: with room left the org-less approve goes through, and a workspace org needs no lookup', () => withStubs(async (stub) => {
+  const lookups = [];
+  personalOrg(stub, lookups);
+  const roomy = await runApprove(stub, { content: article1({ mode: 'plan' }), quota: { ...FREE_FULL, used: 2 }, draft: draftV2(), workspace: orglessWorkspace });
+  assert.equal(roomy.res.statusCode, 200);
+  assert.equal(roomy.calls.approved, 1);
+  const withOrg = await runApprove(stub, { content: article1({ mode: 'plan' }), quota: FREE_FULL, draft: draftV2() });
+  assert.equal(withOrg.res.statusCode, 429);
+  assert.deepEqual(withOrg.calls.orgIds, ['org1']);
+  assert.equal(lookups.length, 1, 'only the org-less workspace looked up a personal org');
+}));
+
+test('B91 review S2: an agent run that creditGate let through without an org is gated the same way', async () => {
+  const { res, captured } = await runAgent({
+    content: article1({ mode: 'execute', activePlanId: V2 }),
+    quota: FREE_FULL,
+    workspace: orglessWorkspace,
+    // creditGate fails open with no org when deduction is off for the feature.
+    creditContext: { orgId: undefined, deductionEnabled: false },
+    setup: (stub) => personalOrg(stub),
+    body: { goal: 'What is this article about?', mode: 'freeform' },
+  });
+  assert.equal(res.statusCode, 429, JSON.stringify(res.jsonBody));
+  assert.equal(res.jsonBody.code, 'ARTICLE_LIMIT_REACHED');
+  assert.deepEqual(captured.orgIds, ['personal-org']);
+  assert.equal(captured.startAgent, null, 'engine never started');
+});
+
+// ─── B91: an article already stuck, and the way out ──────────
+
+test('B91: a run under an unwritten outline at the limit says why and is offered the way out', async () => {
+  for (const body of [
+    { goal: 'Fix grammar', mode: 'sequential', commandName: 'grammar' },
+    { goal: 'What is this article about?', mode: 'freeform' },
+  ]) {
+    const { res, captured } = await runAgent({ content: article1({ mode: 'execute', activePlanId: V2 }), quota: FREE_FULL, body });
+    assert.equal(res.statusCode, 429);
+    assert.equal(res.jsonBody.code, 'ARTICLE_LIMIT_REACHED');
+    assert.equal(res.jsonBody.planWithdrawable, true);
+    assert.doesNotMatch(res.jsonBody.error, /regenerating an article uses a slot/, 'the old copy blamed a regeneration for /grammar');
+    assert.match(res.jsonBody.error, /new outline/);
+    assert.equal(captured.preDeduct, null, '0 credits');
+    assert.equal(captured.startAgent, null, 'engine never started');
+  }
+});
+
+test('B91: a never-analysed draft at the limit is refused without the way out (it would not help)', async () => {
+  const { res } = await runAgent({
+    content: article1({ mode: 'execute', activePlanId: V2, articleGeneratedAt: null, articleGeneratedPlanId: null, articleQuotaState: 'pending', articleQuotaCtx: FREE_CTX }),
+    quota: FREE_FULL,
+    body: { goal: 'Write the full draft from the approved plan.', mode: 'execute' },
+  });
+  assert.equal(res.statusCode, 429);
+  assert.equal(res.jsonBody.planWithdrawable, undefined);
+  assert.doesNotMatch(res.jsonBody.error, /Regenerating/);
+});
+
+// Review round 1 (N1): a plan row whose save() fails full validation, like a
+// legacy plan that no longer validates. The status flips must not use it.
+function planRow(over) {
+  const row = { contentId: 'c1', ...over };
+  row.save = async function () { throw new Error('Plan validation failed: sections.0.heading: Path `heading` is required.'); };
+  return row;
+}
+let order = [];
+
+async function runWithdraw(stub, { content, plans, moved = true }) {
+  order = [];
+  const writes = [];
+  stub(Content, 'findByNumber', async () => content);
+  stub(Plan, 'findOne', async (q) => plans.find((p) => String(p._id) === String(q._id) && p.status === q.status) || null);
+  stub(Plan, 'updateOne', async (filter, update) => {
+    const row = plans.find((p) => String(p._id) === String(filter._id) && p.status === filter.status);
+    if (!row) return { matchedCount: 0, modifiedCount: 0 };
+    row.status = update.$set.status;
+    order.push(`${row.version}:${row.status}`);
+    return { matchedCount: 1, modifiedCount: 1 };
+  });
+  stub(Content, 'findOneAndUpdate', async (filter, update) => { writes.push({ filter, update }); return moved ? { _id: content._id } : null; });
+  const res = makeRes();
+  await planController.withdraw({ params: { contentNumber: 1 }, workspace: { _id: 'w1', organizationId: 'org1' }, user: { userId: 'u1' } }, res);
+  return { res, writes };
+}
+
+test('B91 way out: /plan/withdraw puts a stuck article back on the outline its draft came from', () => withStubs(async (stub) => {
+  const content = article1({ _id: 'c1', mode: 'execute', activePlanId: V2 });
+  const v1 = planRow({ _id: V1, version: 1, status: 'superseded' });
+  const v2 = planRow({ _id: V2, version: 2, status: 'approved' });
+  const { res, writes } = await runWithdraw(stub, { content, plans: [v1, v2] });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(res.body.mode, 'execute');
+  assert.equal(String(res.body.currentPlan._id), V1);
+  assert.equal(res.body.event.type, 'plan_withdrawn');
+  assert.deepEqual(writes, [{
+    filter: { _id: 'c1', mode: 'execute', activePlanId: V2 },
+    update: { $set: { mode: 'execute', activePlanId: V1 } },
+  }], 'one conditional write: only while the article is still on the unwritten outline');
+  assert.equal(v2.status, 'archived');
+  assert.equal(v1.status, 'approved');
+  assert.deepEqual(order, ['2:archived', '1:approved'], 'archived before the revival (one approved plan per article)');
+  // The article is on an outline that already produced its generation: no
+  // run is the plan's article write, so no free regeneration is possible...
+  const after = { ...content, activePlanId: V1 };
+  assert.equal(isPlanArticleWrite(after), false);
+}));
+
+test('B91 way out: afterwards /grammar and a typed question run again at 3 of 3', async () => {
+  for (const body of [
+    { goal: 'Fix grammar', mode: 'sequential', commandName: 'grammar' },
+    { goal: 'What is this article about?', mode: 'freeform' },
+  ]) {
+    const { res, captured } = await runAgent({
+      content: article1({ mode: 'execute', activePlanId: V1 }),
+      quota: FREE_FULL, body,
+      events: [{ type: 'complete', completion: { stopReason: 'done' } }],
+    });
+    assert.equal(res.statusCode, 200, JSON.stringify(res.jsonBody));
+    assert.ok(captured.startAgent, 'engine started');
+  }
+});
+
+test('B91 way out: a draft written outside plan mode goes back to the normal editor', () => withStubs(async (stub) => {
+  const content = article1({ _id: 'c1', mode: 'execute', activePlanId: V2, articleGeneratedPlanId: null });
+  const v2 = planRow({ _id: V2, version: 2, status: 'approved' });
+  const { res, writes } = await runWithdraw(stub, { content, plans: [v2] });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.mode, 'chat');
+  assert.equal(res.body.currentPlan, null);
+  assert.deepEqual(writes[0].update, { $set: { mode: 'chat', activePlanId: null } });
+  assert.equal(v2.status, 'archived');
+}));
+
+test('B91 way out: refused when there is nothing to set aside, while a run writes, or when the article moved on', () => withStubs(async (stub) => {
+  const v1 = planRow({ _id: V1, version: 1, status: 'approved' });
+  // The outline on screen already produced the draft.
+  let r = await runWithdraw(stub, { content: article1({ _id: 'c1', mode: 'execute', activePlanId: V1 }), plans: [v1] });
+  assert.equal(r.res.statusCode, 409);
+  assert.equal(r.res.body.code, 'NOTHING_TO_WITHDRAW');
+  assert.equal(r.writes.length, 0);
+  // An AI run is still streaming on the article.
+  const live = { runId: 'run1', writerId: 'writer-12345', expiresAt: new Date(Date.now() + 60000), ended: false };
+  const v2 = planRow({ _id: V2, version: 2, status: 'approved' });
+  r = await runWithdraw(stub, { content: article1({ _id: 'c1', mode: 'execute', activePlanId: V2, aiRun: live }), plans: [v2] });
+  assert.equal(r.res.statusCode, 409);
+  assert.equal(r.res.body.code, 'busy');
+  assert.equal(r.writes.length, 0);
+  // An ended run's grace period does not block it.
+  r = await runWithdraw(stub, { content: article1({ _id: 'c1', mode: 'execute', activePlanId: V2, aiRun: { ...live, ended: true } }), plans: [planRow({ _id: V2, version: 2, status: 'approved' })] });
+  assert.equal(r.res.statusCode, 200);
+  // The article was approved onto another outline meanwhile.
+  const v2b = planRow({ _id: V2, version: 2, status: 'approved' });
+  r = await runWithdraw(stub, { content: article1({ _id: 'c1', mode: 'execute', activePlanId: V2 }), plans: [v2b], moved: false });
+  assert.equal(r.res.statusCode, 409);
+  assert.equal(r.res.body.code, 'PLAN_CHANGED');
+  assert.equal(v2b.status, 'approved', 'nothing archived when the guarded write did not match');
+}));
+
+// ─── The never-analysed draft rule on /ai/inline-edit ────────
+
+const ENGINE_METHODS = ['createSession', 'pushDocument', 'pushBrief', 'pushBrandVoice', 'pushImageStyle', 'pushMode', 'pushPlan', 'pushCFSConfig', 'pushContextFiles'];
+
+async function runInlineEdit(stub, { content, quota }) {
+  const calls = { engine: 0, claims: 0, incremented: 0, lookups: 0 };
+  for (const m of ENGINE_METHODS) stub(writingEngine, m, async () => {});
+  stub(writingEngine, 'createSession', async () => 'sess-1');
+  stub(writingEngine, 'inlineEdit', async () => { calls.engine++; return { editedText: 'A tighter sentence.' }; });
+  stub(Content, 'findByNumber', async () => content);
+  stub(Content, 'findOneAndUpdate', async (filter) => {
+    if (filter?.articleQuotaState === 'pending' && content.articleQuotaState === 'pending') { content.articleQuotaState = 'counted'; calls.claims++; return { _id: content._id }; }
+    return null;
+  });
+  stubQuota(stub, quota, calls);
+  stub(tierService, 'incrementQuota', async () => { calls.incremented++; });
+  const res = makeRes();
+  await aiController.inlineEdit({
+    params: { contentNumber: '1' }, workspace: { _id: 'w1' }, user: { userId: 'u1' },
+    body: { selectedText: 'A long and winding sentence.', instruction: 'Make it shorter.' },
+    creditContext: { deductionEnabled: false },
+  }, res);
+  await tick();
+  return { res, calls };
+}
+const inlineDoc = (over) => ({ _id: { toString: () => 'c1' }, workspaceId: { toString: () => 'w1' }, blocks: [], contentNumber: 1, ...over });
+
+test('B24 rule: inline AI on a never-analysed draft at the limit is refused before any engine work', () => withStubs(async (stub) => {
+  const { res, calls } = await runInlineEdit(stub, { content: inlineDoc({ articleQuotaState: 'pending', articleQuotaCtx: FREE_CTX }), quota: FREE_FULL });
+  assert.equal(res.statusCode, 429);
+  assert.equal(res.body.code, 'ARTICLE_LIMIT_REACHED');
+  assert.equal(calls.engine, 0);
+  assert.equal(calls.claims, 0);
+}));
+
+test('B24 rule: a successful inline edit counts a never-analysed draft once; counted drafts are untouched', () => withStubs(async (stub) => {
+  const pending = await runInlineEdit(stub, { content: inlineDoc({ articleQuotaState: 'pending', articleQuotaCtx: FREE_CTX }), quota: { ...FREE_FULL, used: 2 } });
+  assert.equal(pending.res.statusCode, 200);
+  assert.equal(pending.res.body.editedText, 'A tighter sentence.');
+  assert.equal(pending.calls.claims, 1, 'the slot is claimed once');
+  assert.equal(pending.calls.incremented, 1, 'and counted once');
+  const counted = await runInlineEdit(stub, { content: inlineDoc({ articleQuotaState: 'counted' }), quota: FREE_FULL });
+  assert.equal(counted.res.statusCode, 200, 'a counted draft is never refused here, even at 3 of 3');
+  assert.equal(counted.calls.lookups, 0, 'no allowance lookup for a counted draft');
+  assert.equal(counted.calls.claims, 0);
+}));
+
+// ─── B112: an unanswered question ends the run, free ─────────
+
+test('B112: a run that stopped on an unanswered question and wrote nothing is refunded in full', async () => {
+  const article2 = { _id: `c-a2-${Math.random()}`, workspaceId: 'w1', contentNumber: 2, blocks: [], targetKeywords: [], mode: 'chat', activePlanId: null, articleQuotaState: 'counted', articleGeneratedAt: new Date('2026-11-20') };
+  const { captured } = await runAgent({
+    content: article2, quota: FREE_FULL,
+    body: { goal: '/refresh', mode: 'sequential', commandName: 'refresh' },
+    creditContext: { estimatedCredits: 25 },
+    events: [
+      { type: 'clarify_request', clarify: { sessionId: 's', question: 'How thorough?', options: [{ label: 'Quick' }, { label: 'Thorough' }] } },
+      { type: 'clarify_resolved' },
+      { type: 'complete', completion: { stopReason: 'clarify_timeout', documentChanged: false } },
+    ],
+  });
+  assert.equal(captured.preDeduct, 25, 'the hold is taken at run start, as before');
+  assert.equal(captured.settle, null);
+  assert.equal(captured.refunded, 1, 'and given back');
+});
+
+test('B112: clarify_timeout is a clean stop, not a system cut', () => {
+  assert.deepEqual(computeSettlement({ kind: 'agent', billingClass: 'fullDocPass', reserved: 25, stopReason: 'clarify_timeout', wrote: false }),
+    { credits: 0, reason: 'no_write', errored: false });
+  // A stop the writer caused never leaves the next generation covered.
+  assert.equal(aiController.generationOutcome({ stopReason: 'clarify_timeout' }), 'other');
+});
+
+// Review round 1 (S4): the Auto-write plan checklist no longer confirms
+// itself after 10 minutes; the engine ends the run with plan_timeout.
+test('B112 review S4: an Auto-write whose plan got no answer wrote nothing: refunded in full, no article used', async () => {
+  const pending = {
+    _id: `c-a4-${Math.random()}`, workspaceId: 'w1', contentNumber: 4, blocks: [], targetKeywords: [], mode: 'chat', activePlanId: null,
+    articleGeneratedAt: null, articleQuotaState: 'pending', articleQuotaCtx: { ...FREE_CTX, isUserLevel: false, lifetime: false },
+  };
+  const { res, captured } = await runAgent({
+    content: pending,
+    quota: { tier: 'standard', limit: 20, limitType: 'monthly', used: 5 },
+    body: { goal: 'Write a comprehensive article about coffee grind size.', mode: 'freeform', intent: 'auto-write' },
+    creditContext: { estimatedCredits: 100 },
+    events: [
+      { type: 'plan_created', payload: { steps: [{ id: 'step-1', title: 'Introduction' }, { id: 'step-2', title: 'Grind size' }] } },
+      { type: 'plan_timeout' },
+      { type: 'complete', completion: { stopReason: 'plan_timeout', documentChanged: false } },
+    ],
+  });
+  assert.equal(res.statusCode, 200);
+  assert.ok(captured.preDeduct > 0, 'the hold is taken at run start, as before');
+  assert.equal(captured.settle, null, 'nothing is kept');
+  assert.equal(captured.refunded, 1, 'the hold is given back');
+  assert.equal(captured.slotClaims, 0, 'the never-analysed article keeps its slot');
+  assert.equal(captured.incremented, 0, 'no article is counted');
+});
+
+test('B112 review S4: plan_timeout is a clean stop and not a system cut, with or without an earlier write', () => {
+  assert.deepEqual(computeSettlement({ kind: 'agent', billingClass: 'articleGenerate', reserved: 100, stopReason: 'plan_timeout', wrote: false }),
+    { credits: 0, reason: 'no_write', errored: false });
+  // A re-plan after sections were written keeps what they cost, unlabelled.
+  assert.deepEqual(computeSettlement({ kind: 'agent', billingClass: 'articleGenerate', reserved: 100, stopReason: 'plan_timeout', wrote: true }),
+    { credits: 100, reason: 'reserved', errored: false });
+  // The writer caused it: it never leaves the next generation covered.
+  assert.equal(aiController.generationOutcome({ stopReason: 'plan_timeout' }), 'other');
+});
+
+// ─── B81: the reduced settlement is explained ────────────────
+
+const LINKED = '<a href="https://developers.google.com/search/docs/fundamentals/creating-helpful-content">helpful content</a>';
+const extArticle = () => ({
+  _id: `c-ext-${Math.random()}`, workspaceId: 'w1', contentNumber: 3, targetKeywords: [], mode: 'chat', activePlanId: null,
+  articleQuotaState: 'counted', articleGeneratedAt: new Date('2026-11-20'),
+  blocks: [{ id: 'b1', type: 'p', text: `Intro that cites ${LINKED}.` }, { id: 'b2', type: 'p', text: 'Second paragraph.' }],
+});
+
+test('B81: an /external-link run that added no new link tells the editor it settled at the small fee', async () => {
+  const after = 'Intro that cites [helpful content](https://developers.google.com/search/docs/fundamentals/creating-helpful-content).\n\nSecond [paragraph](https://developers.google.com/search/docs/fundamentals/creating-helpful-content/).';
+  const { res, captured } = await runAgent({
+    content: extArticle(), quota: FREE_FULL,
+    body: { goal: '/external-link', mode: 'sequential', commandName: 'external-link' },
+    creditContext: { estimatedCredits: 25 },
+    events: [
+      { type: 'document_diff', documentContent: after },
+      { type: 'complete', completion: { stopReason: 'done', documentChanged: true } },
+    ],
+  });
+  assert.deepEqual(captured.settle, { txId: 'tx1', actual: 2 });
+  const settled = res.chunks.map((c) => c.match(/^data: (.*)\n\n$/s)).filter(Boolean).map((m) => JSON.parse(m[1])).find((e) => e.type === 'run_settled');
+  assert.deepEqual(settled, { type: 'run_settled', charged: 2, full: 25, reason: 'below_deliverable' });
+});
+
+test('B81: a run charged its full price sends no settlement note', async () => {
+  const after = 'Intro that cites [helpful content](https://developers.google.com/search/docs/fundamentals/creating-helpful-content).\n\nSecond [paragraph](https://example.org/new-source).';
+  const { res, captured } = await runAgent({
+    content: extArticle(), quota: FREE_FULL,
+    body: { goal: '/external-link', mode: 'sequential', commandName: 'external-link' },
+    creditContext: { estimatedCredits: 25 },
+    events: [
+      { type: 'document_diff', documentContent: after },
+      { type: 'complete', completion: { stopReason: 'done', documentChanged: true } },
+    ],
+  });
+  assert.deepEqual(captured.settle, { txId: 'tx1', actual: 25 });
+  assert.equal(res.chunks.some((c) => c.includes('run_settled')), false);
+});
+
+// ─── B102: Internal Links charges only for results and keeps them ───
+
+async function runInternalLinks(stub, { suggestions, body = {} }) {
+  const calls = { charged: 0, writes: [] };
+  stub(Content, 'findByNumber', async () => ({ _id: 'c1', contentNumber: 1, workspaceId: 'w1', locked: false, targetKeywords: ['ai search optimization'], country: 'US', language: 'en' }));
+  stub(Content, 'updateOne', async (...a) => { calls.writes.push(a); return {}; });
+  stub(b2cb, 'buildAvailableLinks', async () => [{ url: 'https://site.test/a', title: 'A page', relevance: 'high' }]);
+  stub(creditService, 'deductForRequest', async () => { calls.charged++; return {}; });
+  const realFetch = global.fetch;
+  global.fetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ suggestions, count: suggestions.length }) });
+  const res = makeRes();
+  try {
+    await analysisController.internalLinks({
+      params: { contentNumber: 1 }, workspace: { _id: 'w1' }, user: { userId: 'u1' },
+      body: { sections: [{ heading: 'Intro', text: 'Some text.' }], ...body },
+    }, res);
+  } finally {
+    global.fetch = realFetch;
+  }
+  return { res, calls };
+}
+
+test('B102: a search that finds nothing is free and keeps nothing', () => withStubs(async (stub) => {
+  const { res, calls } = await runInternalLinks(stub, { suggestions: [] });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.charged, false);
+  assert.deepEqual(res.body.suggestions, []);
+  assert.equal(calls.charged, 0, 'no charge for no results');
+  assert.equal(calls.writes.length, 0);
+}));
+
+test('B102: a search that finds links is charged once and its results are kept on the article', () => withStubs(async (stub) => {
+  const found = [
+    { url: 'https://site.test/a', title: 'A page', anchor: 'a page', section: 'Intro', snippet: 'Some text.', relevance: 'high', score: 0.9 },
+    { url: 'https://site.test/b', title: 'B page', anchor: 'b page', section: 'Intro', snippet: 'More.', relevance: 'weird', score: 'x' },
+  ];
+  const { res, calls } = await runInternalLinks(stub, { suggestions: found, body: { draftSig: 'k3j9x' } });
+  assert.equal(res.body.charged, true);
+  assert.equal(res.body.suggestions.length, 2);
+  assert.ok(res.body.foundAt instanceof Date);
+  assert.equal(calls.charged, 1);
+  assert.equal(calls.writes.length, 1);
+  const [filter, update] = calls.writes[0];
+  assert.deepEqual(filter, { _id: 'c1' });
+  const kept = update.$set.internalLinkSuggestions;
+  assert.equal(kept.draftSig, 'k3j9x');
+  assert.ok(kept.foundAt instanceof Date);
+  assert.deepEqual(kept.suggestions[1], { url: 'https://site.test/b', title: 'B page', anchor: 'b page', section: 'Intro', snippet: 'More.', relevance: 'low', score: 0 });
+}));
+
+test('B102: the kept results come back for free after a reload', () => withStubs(async (stub) => {
+  const foundAt = new Date('2026-11-25T08:00:00Z');
+  const kept = { suggestions: [{ url: 'https://site.test/a', title: 'A page', anchor: 'a page', section: 'Intro', snippet: '', relevance: 'high', score: 1 }], foundAt, draftSig: 'abc' };
+  let doc = { _id: 'c1', locked: false, internalLinkSuggestions: kept };
+  stub(Content, 'findByNumber', async () => doc);
+  let res = makeRes();
+  await analysisController.getInternalLinks({ params: { contentNumber: 1 }, workspace: { _id: 'w1' } }, res);
+  assert.deepEqual(res.body, { suggestions: kept.suggestions, count: 1, foundAt, draftSig: 'abc' });
+  doc = { _id: 'c1', locked: false };
+  res = makeRes();
+  await analysisController.getInternalLinks({ params: { contentNumber: 1 }, workspace: { _id: 'w1' } }, res);
+  assert.deepEqual(res.body, { suggestions: [], count: 0, foundAt: null, draftSig: null });
+}));
+
+test('B102: kept suggestions are reshaped and capped (the engine reply is not stored as sent)', () => {
+  const many = Array.from({ length: 80 }, (_, i) => ({ url: `https://site.test/p${i}`, title: 'T'.repeat(500), anchor: 'x', relevance: 'medium', score: 1, extra: 'dropped' }));
+  const kept = analysisController.storedLinkSuggestions([null, { title: 'no url' }, ...many], 'NOT A SIG!');
+  assert.equal(kept.suggestions.length, 50);
+  assert.equal(kept.suggestions[0].title.length, 300);
+  assert.equal('extra' in kept.suggestions[0], false);
+  assert.equal(kept.draftSig, null);
+});
+
+test('B102: the link inventory drops sign-in, account, cart and checkout pages, and noindex pages', () => withStubs(async (stub) => {
+  b2cb.__resetCaches();
+  const chain = (rows) => ({ sort() { return this; }, select() { return this; }, limit() { return this; }, lean: async () => rows });
+  stub(Sitemap, 'find', () => chain([{ _id: 's1' }]));
+  stub(CrawlPage, 'find', () => chain([
+    { url: 'https://site.test/', title: 'Acme - AI Search Optimization Platform', depth: 0 },
+    { url: 'https://site.test/login', title: 'Log in | Acme', depth: 1 },
+    { url: 'https://site.test/register', title: 'Create your account | Acme', depth: 1 },
+    { url: 'https://site.test/en/sign-in', title: 'Sign in', depth: 1 },
+    { url: 'https://site.test/account/settings', title: 'Account settings', depth: 2 },
+    { url: 'https://site.test/reset-password', title: 'Reset your password', depth: 2 },
+    { url: 'https://site.test/cart', title: 'Your cart', depth: 1 },
+    { url: 'https://site.test/checkout/step-1', title: 'Checkout', depth: 2 },
+    { url: 'https://site.test/blog/ai-search-visibility', title: 'AI Search Visibility', depth: 2 },
+    { url: 'https://site.test/blog/how-to-login-to-wordpress', title: 'How to log in to WordPress', depth: 2 },
+    { url: 'https://site.test/thank-you', title: 'Thanks for signing up', depth: 2, noindex: true },
+  ]));
+  const links = await b2cb.buildAvailableLinks('000000000000000000000001', 'ai search optimization', []);
+  const urls = links.map((l) => l.url.replace('https://site.test', ''));
+  for (const gone of ['/login', '/register', '/en/sign-in', '/account/settings', '/reset-password', '/cart', '/checkout/step-1', '/thank-you']) {
+    assert.ok(!urls.includes(gone), `${gone} is not a link target`);
+  }
+  for (const kept of ['/', '/blog/ai-search-visibility', '/blog/how-to-login-to-wordpress']) {
+    assert.ok(urls.includes(kept), `${kept} stays a link target`);
+  }
+  // The allowlist (made-up link detection) still knows every crawled page.
+  b2cb.__resetCaches();
+  const allow = await b2cb.buildAllowlistUrls('000000000000000000000001');
+  assert.ok(allow.includes('https://site.test/login'));
+  assert.ok(allow.includes('https://site.test/thank-you'));
+}));
+
+test('B102: the crawler records noindex from meta robots, googlebot and X-Robots-Tag', () => {
+  const page = (meta) => `<html><head><title>T</title>${meta}</head><body><a href="/x">x</a></body></html>`;
+  assert.equal(crawler.extractLinksAndTitle(page('<meta name="robots" content="noindex, follow">'), 'https://x.test/', 'x.test').noindex, true);
+  assert.equal(crawler.extractLinksAndTitle(page('<meta name="Googlebot" content="none">'), 'https://x.test/', 'x.test').noindex, true);
+  assert.equal(crawler.extractLinksAndTitle(page('<meta name="robots" content="index, follow, max-snippet:-1">'), 'https://x.test/', 'x.test').noindex, false);
+  assert.equal(crawler.extractLinksAndTitle(page('<meta name="description" content="noindex is a word here">'), 'https://x.test/', 'x.test').noindex, false);
+  assert.equal(crawler.extractLinksAndTitle(page(''), 'https://x.test/', 'x.test').noindex, false);
+  assert.equal(crawler.robotsSaysNoindex('googlebot: noindex'), true);
+  assert.equal(crawler.robotsSaysNoindex('googlebot: noindex, nofollow'), true);
+  assert.equal(crawler.robotsSaysNoindex('NOINDEX,NOFOLLOW'), true);
+  assert.equal(crawler.robotsSaysNoindex('noindex'), true);
+  assert.equal(crawler.robotsSaysNoindex('unavailable_after: 2026-12-01'), false);
+  assert.equal(crawler.robotsSaysNoindex('max-image-preview: none'), false, 'about image previews, not indexing');
+  assert.equal(crawler.robotsSaysNoindex('max-image-preview:none, max-snippet:-1'), false);
+  assert.equal(crawler.robotsSaysNoindex('index, follow'), false);
+  assert.equal(crawler.robotsSaysNoindex(''), false);
+  assert.equal(crawler.robotsSaysNoindex(undefined), false);
+});
+
+// ─── B101: the word target is a whole number from 300 to 10,000 ───
+
+async function runUpdate(stub, body) {
+  const doc = { _id: 'c3', contentNumber: 3, analysisStatus: 'idle', targetKeywords: ['k'], locked: false, articleQuotaState: 'counted' };
+  let updated = null;
+  stub(Content, 'findOneAndUpdate', async (_q, set) => { updated = set; Object.assign(doc, set.$set || {}); return doc; });
+  stub(Content, 'findByIdAndUpdate', async () => ({}));
+  stub(Content, 'findById', async () => null);
+  stub(auditService, 'fromReq', () => {});
+  const res = makeRes();
+  await contentController.updateContent({ user: { userId: 'u1' }, workspace: { _id: 'w1' }, params: { contentNumber: '3' }, body }, res);
+  return { res, updated };
+}
+
+test('B101: update refuses a word target outside 300 to 10,000 or not a whole number, and stores nothing', () => withStubs(async (stub) => {
+  for (const bad of [-500, 0, 1, 50, 299, 10001, 999999, 1800.5, '1800', null, true]) {
+    const { res, updated } = await runUpdate(stub, { contentType: 'how-to', targetWordCount: bad });
+    assert.equal(res.statusCode, 400, `value ${JSON.stringify(bad)}`);
+    assert.equal(res.body.code, 'INVALID_WORD_COUNT');
+    assert.equal(updated, null, `nothing stored for ${JSON.stringify(bad)}`);
+  }
+  for (const good of [300, 1800, 10000]) {
+    const { res } = await runUpdate(stub, { contentType: 'how-to', targetWordCount: good });
+    assert.notEqual(res.statusCode, 400, `value ${good}`);
+  }
+}));
+
+test('B101: create refuses a bad word target before taking a content number, and stores a good one', () => withStubs(async (stub) => {
+  let numbers = 0;
+  let created = null;
+  stub(Content, 'getNextContentNumber', async () => { numbers++; return 42; });
+  stub(Content, 'create', async (doc) => { created = doc; return { ...doc, toObject() { return { ...doc }; } }; });
+  stub(tierService, 'getOrgTierConfig', async () => ({ tier: 'free', config: {} }));
+  stub(auditService, 'fromReq', () => {});
+  const req = (body) => ({ user: { userId: 'u1' }, workspace: { _id: 'w1', organizationId: 'org1' }, body: { title: 'T', deferAnalysis: true, ...body } });
+  let res = makeRes();
+  await contentController.createContent(req({ targetWordCount: 999999 }), res);
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.body.code, 'INVALID_WORD_COUNT');
+  assert.equal(numbers, 0, 'no content number taken');
+  assert.equal(created, null);
+  res = makeRes();
+  await contentController.createContent(req({ targetWordCount: 1800 }), res);
+  assert.equal(res.statusCode, 201);
+  assert.equal(created.targetWordCount, 1800);
+  res = makeRes();
+  await contentController.createContent(req({}), res);
+  assert.equal(res.statusCode, 201);
+  assert.equal('targetWordCount' in created, false, 'absent stays absent (schema default)');
+}));

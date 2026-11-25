@@ -10,6 +10,7 @@
  */
 const { servedBenchmark } = require('./termPhraseGate');
 const { filterRelevantQuestions } = require('./paaRelevance');
+const { effectiveTargetWords } = require('../config/wordTarget');
 
 function benchmarkToContentBrief(content) {
   // QA B41/B77/B21: read through the shared accessor so the AI gets the same
@@ -55,8 +56,9 @@ function benchmarkToContentBrief(content) {
     // stamped language (A15), fall back to the content field, then English.
     language: (content.contentBrief && content.contentBrief.language) || content.language || 'en',
 
-    // Content structure
-    targetWordCount: content.targetWordCount || benchmark.avgWordCount || 2000,
+    // Content structure. QA R5 review (S3): a stored target outside 300 to
+    // 10,000 is no target (config/wordTarget.js), so the benchmark decides.
+    targetWordCount: effectiveTargetWords(content.targetWordCount) || benchmark.avgWordCount || 2000,
     serpQuestions: extractSerpQuestions(peopleAlsoAsk, keywords[0] || ''),
     competitorHeadings: extractCompetitorHeadings(competitorPages),
     suggestedOutline: extractSuggestedOutline(recommendedOutline),
@@ -326,7 +328,7 @@ async function fetchCrawledPages(workspaceId) {
     diffStatus: { $ne: 'removed' },
     $or: [{ statusCode: 200 }, { statusCode: null }, { statusCode: { $exists: false } }],
   })
-    .select('url title depth priority updatedAt')
+    .select('url title depth priority updatedAt noindex')
     .lean();
 
   // Dedupe by url across sitemaps. Prefer a titled row over a titleless
@@ -345,6 +347,33 @@ async function fetchCrawledPages(workspaceId) {
   const pages = Array.from(byUrl.values());
   pagesCachePut(key, pages);
   return pages;
+}
+
+// QA B102: pages a reader cannot usefully land on from an article: sign-in,
+// sign-up, account, password and shop-flow pages. A crawl follows the site's
+// navigation, so they were in the inventory (and suggested: "/login" ranked
+// high among weak pages because it is one click from the homepage). Matched on
+// whole path segments, so "/blog/how-to-login-to-wordpress" stays a target.
+const NOT_A_LINK_TARGET_SEGMENTS = new Set([
+  'login', 'log-in', 'signin', 'sign-in', 'logout', 'log-out', 'signout', 'sign-out',
+  'register', 'registration', 'signup', 'sign-up',
+  'account', 'accounts', 'my-account', 'myaccount',
+  'password', 'forgot-password', 'reset-password', 'password-reset', 'lost-password',
+  'cart', 'basket', 'checkout',
+]);
+
+function isAccountOrCheckoutPage(url) {
+  let pathname;
+  try {
+    pathname = new URL(url).pathname;
+  } catch {
+    return false;
+  }
+  return pathname.toLowerCase().split('/').some((segment) => {
+    let s = segment;
+    try { s = decodeURIComponent(segment); } catch { /* keep the raw segment */ }
+    return NOT_A_LINK_TARGET_SEGMENTS.has(s.replace(/\.(php|html?|aspx?|jsp)$/, ''));
+  });
 }
 
 async function buildAvailableLinks(workspaceId, targetKeyword, secondaryKeywords = [], { limit = 30 } = {}) {
@@ -381,6 +410,10 @@ async function buildAvailableLinks(workspaceId, targetKeyword, secondaryKeywords
     // top-30 inventory needs a title (anchor text + relevance stemming), so
     // skip them here — matches the pre-R3 DB-level `title` filter.
     if (!page.title) continue;
+    // QA B102: never a link target: a page the site marks noindex, or an
+    // account / sign-in / cart / checkout page. They stay in the allowlist
+    // (buildAllowlistUrls): a link to them is a real page, not a made-up one.
+    if (page.noindex === true || isAccountOrCheckoutPage(page.url)) continue;
     let slugText = '';
     try {
       slugText = decodeURIComponent(new URL(page.url).pathname).replace(/[-_/]+/g, ' ');
@@ -481,4 +514,4 @@ function __resetCaches() {
   pagesCache.clear();
 }
 
-module.exports = { benchmarkToContentBrief, buildAvailableLinks, buildAllowlistUrls, invalidateLinksCache, __resetCaches };
+module.exports = { benchmarkToContentBrief, buildAvailableLinks, buildAllowlistUrls, invalidateLinksCache, isAccountOrCheckoutPage, __resetCaches };

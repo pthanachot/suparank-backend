@@ -110,6 +110,15 @@ test('import from URL: the button label key is the key the route charges (B60)',
   assert.match(read('components/NewArticleModal.tsx'), /importCostHint\(creditCosts\)/);
 });
 
+test('internal links: the button label key is the key the route charges (B102)', { skip }, () => {
+  const src = read('components/editor/commands/commandCost.ts');
+  const labelKey = feConst(src, 'INTERNAL_LINKS_COST_ACTION');
+  assert.equal(routeEstimateExpr('/internal-links'), `'${labelKey}'`);
+  assert.ok(ACTIVE_ACTIONS.includes(labelKey));
+  // The label is actually rendered on the panel's button.
+  assert.match(read('components/editor/sidebar/InternalLinksPanel.tsx'), /internalLinksButtonLabel\(creditCosts/);
+});
+
 test('one-shot image: the block label key is the key the route charges', { skip }, () => {
   const src = read('components/editor/blocks/ImageBlock.tsx');
   const keys = [...src.matchAll(/(?:costForAction|shapeForAction)\("([^"]+)"/g)].map((m) => m[1]);

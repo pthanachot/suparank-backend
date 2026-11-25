@@ -70,6 +70,18 @@ function toClientContent(doc) {
 // Workspace is resolved by the permissions middleware (resolveWorkspaceWithRole)
 // and available as req.workspace.
 
+// QA B101: the writer's word target (new-article wizard). The AI writer's
+// brief, the plan skeleton and the plan approve gate all read it, so 0, -500,
+// 999999 or "1e5" (stored as 1) steered the AI or made every plan fail
+// approval. A whole number from 300 to 10,000, the same rule the wizard shows
+// and every reader applies (config/wordTarget.js, the one source of the rule).
+const { isValidTargetWordCount } = require('../config/wordTarget');
+const INVALID_WORD_COUNT = Object.freeze({
+  error: 'Word count must be a whole number from 300 to 10,000.',
+  code: 'INVALID_WORD_COUNT',
+  field: 'targetWordCount',
+});
+
 // ─── Wave 5 Phase 6 (§9): approved-outline sanitising ──────────────────────
 // approvedOutline lands in a Mixed column, which accepts anything the client
 // sends. These caps keep a stored outline recognisably an outline and stop a
@@ -152,8 +164,11 @@ const createContent = async (req, res) => {
   try {
     const workspace = req.workspace;
 
+    const { title, slug, description, blocks, targetKeywords, targetPageUrl, strikingSnapshot, country, device, language, score, wordCount, status, folder, platform, versions, deferAnalysis, targetWordCount } = req.body;
+    if (targetWordCount !== undefined && !isValidTargetWordCount(targetWordCount)) {
+      return res.status(400).json(INVALID_WORD_COUNT);
+    }
     const contentNumber = await Content.getNextContentNumber();
-    const { title, slug, description, blocks, targetKeywords, targetPageUrl, strikingSnapshot, country, device, language, score, wordCount, status, folder, platform, versions, deferAnalysis } = req.body;
 
     // Validate the content language before persisting (W3). A falsy value
     // (absent/empty/null) defaults to English in the model. A tier-3 language is
@@ -213,6 +228,7 @@ const createContent = async (req, res) => {
       country,
       device,
       ...(language ? { language } : {}),
+      ...(targetWordCount !== undefined ? { targetWordCount } : {}),
       score,
       wordCount,
       status,
@@ -308,6 +324,11 @@ const updateContent = async (req, res) => {
       if (req.body[field] !== undefined) {
         updates[field] = req.body[field];
       }
+    }
+
+    // QA B101: refused, never clamped, so the wizard can say what is wrong.
+    if (updates.targetWordCount !== undefined && !isValidTargetWordCount(updates.targetWordCount)) {
+      return res.status(400).json(INVALID_WORD_COUNT);
     }
 
     // QA B85: a Published URL is empty or an absolute http(s) address. It is

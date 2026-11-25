@@ -36,16 +36,13 @@ const HAS_WORDS_RE = new RegExp(WORDS_RE.source);
 // editor's target field and the new-article word count hold (QA B101). A
 // stated total outside it is not an article length, and a part size under
 // 300 ("add a 200-word section") can never become the target again (B100).
-// The one copy of the bounds on this side; the plan PATCH checks against it
-// too (planValidator). Phase p4 has the same rule in config/wordTarget.js
-// (isValidTargetWordCount): use that one when the phases merge.
-const MIN_TARGET_WORDS = 300;
-const MAX_TARGET_WORDS = 10000;
-
-/** Is v an article word target: a whole number from 300 to 10,000? */
-function isTargetWordCount(v) {
-  return Number.isInteger(v) && v >= MIN_TARGET_WORDS && v <= MAX_TARGET_WORDS;
-}
+// One rule for every reader: config/wordTarget.js. Re-exported under the
+// names the plan PATCH check (planValidator) already uses.
+const {
+  MIN_TARGET_WORDS,
+  MAX_TARGET_WORDS,
+  isValidTargetWordCount: isTargetWordCount,
+} = require('../config/wordTarget');
 
 // QA B100: a word count tied to ONE part of the article is an edit request,
 // not the article's length.

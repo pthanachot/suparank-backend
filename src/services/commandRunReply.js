@@ -109,7 +109,7 @@ const REFUSAL_REASONS = {
   link_duplicate: 'The article already links that page, and each page is linked once.',
   outside_headings: 'Only the wording or level of existing headings may change.',
   keyword_headings: 'Too many headings would repeat the keyword.',
-  heading_wording: "A heading may not drop the title's promise, stop being a question, rename the FAQ or add a stock phrase.",
+  heading_wording: "A heading may not drop the title's promise, stop being a question, stop naming the FAQ or add a stock phrase.",
   not_a_refresh: 'Only out-of-date details such as a year, a figure or a link address can change, and a new figure must come from a page the AI read.',
   not_readability: 'Numbers, links, headings and formatting must stay the same.',
   not_additive: 'This command may only add new text. It may not change existing text or repeat a heading or FAQ the article already has.',

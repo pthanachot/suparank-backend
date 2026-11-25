@@ -137,6 +137,69 @@ describe('B100 parseWriterConstraints on plan-refinement messages', () => {
     const c = mergeConstraints(null, parseWriterConstraints('add a 200-word section about JavaScript links'));
     assert.equal(c.targetWords, 0);
   });
+
+  // Review round 2 (verifier finding 5): a sentence that opens on a part keeps
+  // a count of 1,000 words or more behind a comma as that part's size; main
+  // and round 0 recorded nothing for these, round 1 recorded the total.
+  for (const text of [
+    'For the pricing section, aim for 1,200 words',
+    'In the conclusion, about 1,000 words is fine',
+    'For each section, 1,000 words',
+    'On the FAQ, around 1,500 words',
+  ]) {
+    it(`part (sentence opens on it): ${JSON.stringify(text)}`, () => assert.equal(parseWriterConstraints(text), null));
+  }
+  for (const [text, want] of [
+    ['For the pricing section, keep the whole article at 1,800 words', 1800],
+    ['For the article, about 1,500 words', 1500],
+    ['For this guide, 2,000 words', 2000],
+  ]) {
+    it(`total (the opening is not a part, or the article is named): ${JSON.stringify(text)}`, () => assert.deepEqual(parseWriterConstraints(text), { targetWords: want }));
+  }
+});
+
+// ─── B100 review round 2: PATCH /plan checks the target's range ────────────
+describe('B100 PATCH /plan accepts only a word target from 300 to 10,000, or 0', () => {
+  afterEach(restoreAll);
+  const { isTargetWordCount, MIN_TARGET_WORDS, MAX_TARGET_WORDS } = require('../src/services/writerConstraints');
+
+  it('one rule: whole numbers from 300 to 10,000', () => {
+    assert.equal(MIN_TARGET_WORDS, 300);
+    assert.equal(MAX_TARGET_WORDS, 10000);
+    for (const v of [300, 1800, 10000]) assert.equal(isTargetWordCount(v), true, String(v));
+    for (const v of [0, 299, 10001, 1500.5, '1800', null, undefined, NaN, -300]) assert.equal(isTargetWordCount(v), false, String(v));
+  });
+
+  it('validateOps refuses any other target, on either path, and allows 0', () => {
+    const ok = (value, path = '/constraints/targetWords', op = 'replace') => planValidator.validateOps([{ op, path, value }]).ok;
+    for (const v of [0, 300, 1800, 10000]) assert.equal(ok(v), true, String(v));
+    for (const v of [50, 299, 10001, 99999, 1500.5, '1800', null]) assert.equal(ok(v), false, String(v));
+    assert.equal(ok({ minSections: 6, maxSections: 8, targetWords: 50 }, '/constraints', 'add'), false);
+    assert.equal(ok({ minSections: 6, maxSections: 8, targetWords: 1800 }, '/constraints', 'add'), true);
+    assert.equal(ok({ minSections: 6 }, '/constraints', 'add'), true);
+    assert.equal(planValidator.validateOps([{ op: 'remove', path: '/constraints/targetWords' }]).ok, true);
+    const msg = planValidator.validateOps([{ op: 'replace', path: '/constraints/targetWords', value: 50 }]).failures[0].message;
+    assert.equal(msg, "The article target must be a whole number from 300 to 10,000 words, or 0 to use the article's own target.");
+  });
+
+  it('an API PATCH of 50 or 99,999 is refused and nothing is stored', async () => {
+    for (const value of [50, 99999]) {
+      const draft = {
+        _id: 'p4', status: 'draft', sections: [], constraints: { minSections: 0, maxSections: 0, targetWords: 1800 },
+        toObject() { return { sections: this.sections, constraints: { ...this.constraints } }; },
+        markModified() {}, async save() { this.saved = true; return this; },
+      };
+      stub(Content, 'findByNumber', async () => ({ _id: 'c3', workspaceId: 'ws1', contentNumber: 3, title: 'T', mode: 'plan' }));
+      stub(Plan, 'findProposed', () => query(null));
+      stub(Plan, 'findDraft', () => query(draft));
+      const res = makeRes();
+      await planController.patch(makeReq({ body: { ops: [{ op: 'replace', path: '/constraints/targetWords', value }] } }), res);
+      assert.equal(res.statusCode, 400, String(value));
+      assert.equal(draft.saved, undefined);
+      assert.equal(draft.constraints.targetWords, 1800);
+      restoreAll();
+    }
+  });
 });
 
 // ─── B100: what the writer reads when the plan is not ready ───────────────

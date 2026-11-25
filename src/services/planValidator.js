@@ -23,6 +23,9 @@
  * accepts a quote found in another readable context file (v6).
  */
 
+// The word target rule (300 to 10,000), kept in one place on this side.
+const { isTargetWordCount, MIN_TARGET_WORDS, MAX_TARGET_WORDS } = require('./writerConstraints');
+
 // ─── 1. Completeness ──────────────────────────────────────────────────
 
 // Evidence density floor. Both numbers are deliberately low: the gate exists
@@ -416,9 +419,28 @@ function validateOps(ops) {
     }
     if ((op.op === 'add' || op.op === 'replace') && op.value === undefined) {
       failures.push({ op, message: `op "${op.op}" requires a value` });
+      continue;
+    }
+    // QA R5 B100 review round 2: the writer's word target is a whole number
+    // from 300 to 10,000 (the content word count rule), or 0 to use the
+    // article's own target. The editor's field refuses anything else; this
+    // holds for any client of PATCH /plan.
+    const target = targetWordsIn(op);
+    if (target !== undefined && target !== 0 && !isTargetWordCount(target)) {
+      failures.push({ op, message: TARGET_WORDS_RULE });
     }
   }
   return { ok: failures.length === 0, failures };
+}
+
+const TARGET_WORDS_RULE = `The article target must be a whole number from ${MIN_TARGET_WORDS} to ${MAX_TARGET_WORDS.toLocaleString('en-US')} words, or 0 to use the article's own target.`;
+
+/** The word target an add/replace op writes, or undefined when it writes none. */
+function targetWordsIn(op) {
+  if (op.op !== 'add' && op.op !== 'replace') return undefined;
+  if (op.path === '/constraints/targetWords') return op.value;
+  if (op.path === '/constraints' && op.value && typeof op.value === 'object') return op.value.targetWords;
+  return undefined;
 }
 
 // ─── 3. Citation matching policy ──────────────────────────────────────

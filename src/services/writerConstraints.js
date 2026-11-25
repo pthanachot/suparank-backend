@@ -36,8 +36,16 @@ const HAS_WORDS_RE = new RegExp(WORDS_RE.source);
 // editor's target field and the new-article word count hold (QA B101). A
 // stated total outside it is not an article length, and a part size under
 // 300 ("add a 200-word section") can never become the target again (B100).
+// The one copy of the bounds on this side; the plan PATCH checks against it
+// too (planValidator). Phase p4 has the same rule in config/wordTarget.js
+// (isValidTargetWordCount): use that one when the phases merge.
 const MIN_TARGET_WORDS = 300;
 const MAX_TARGET_WORDS = 10000;
+
+/** Is v an article word target: a whole number from 300 to 10,000? */
+function isTargetWordCount(v) {
+  return Number.isInteger(v) && v >= MIN_TARGET_WORDS && v <= MAX_TARGET_WORDS;
+}
 
 // QA B100: a word count tied to ONE part of the article is an edit request,
 // not the article's length.
@@ -53,7 +61,9 @@ const MAX_TARGET_WORDS = 10000;
 //      article ("add a section on pricing and keep the article at 1,800
 //      words"). A count of 1,000 words or more is only bound to a part named
 //      in the same phrase, not behind a comma ("Write an article about
-//      internal linking, with a section on tools, 1,500 words").
+//      internal linking, with a section on tools, 1,500 words"), unless the
+//      sentence opens on that part ("For the pricing section, aim for 1,200
+//      words": review round 2).
 // A plural "sections" is a section count ("6 to 8 sections, about 1,800
 // words"), not a part, unless it is "sections of".
 const PART_CUE_RE = /\b(?:sections?\s+of|section(?!s)|intro(?:duction)?|conclusion|paragraph|faqs?|summary|meta description|title)\b/g;
@@ -67,8 +77,14 @@ const ARTICLE_AFTER_RE = new RegExp(
 );
 const PER_PART_AFTER_RE = /^\s*(?:per|each|a|for each|in each)\b/;
 const PART_AFTER_RE = /^\s*(?:(?:for|to|in|on|into)\s+(?:(?:the|this|that|each|every|a|an|my|our)\s+)?(?:[\w'-]+\s+){0,3}?)?(?:section(?!s)|intro(?:duction)?|conclusion|paragraph|faqs?|summary)\b/;
+// A sentence that opens on the part it is about: "For the pricing section,",
+// "In the conclusion,".
+const PART_SCOPE_RE = new RegExp(
+  '^\\s*(?:for|in|on|within|regarding|as for|about)\\s+(?:(?:the|this|that|each|every|a|an|my|our|your)\\s+)?'
+  + `(?:[\\w'-]+\\s+){0,4}?${PART_WORD}\\s*$`,
+);
 const ENGLISH_CUES = {
-  part: PART_CUE_RE, article: ARTICLE_CUE_RE, articleAfter: ARTICLE_AFTER_RE, partAfter: [PER_PART_AFTER_RE, PART_AFTER_RE],
+  part: PART_CUE_RE, article: ARTICLE_CUE_RE, articleAfter: ARTICLE_AFTER_RE, partAfter: [PER_PART_AFTER_RE, PART_AFTER_RE], scope: PART_SCOPE_RE,
 };
 
 // The same rules for a Thai message (no word spacing, so no \b). หัวข้อ is a
@@ -98,12 +114,14 @@ function isPartSize(t, start, end, n, cues) {
   if (cues.partAfter.some((re) => re.test(after))) return true;
   // The clause before the number: the sentence it is in, at most 120 characters.
   let before = t.slice(Math.max(0, start - 120), start).split(/[.!?\n;]/).pop();
-  if (n >= 1000) before = before.split(',').pop();
+  if (n >= 1000) {
+    const phrases = before.split(',');
+    if (!(phrases.length > 1 && cues.scope && cues.scope.test(phrases[0]))) before = phrases.pop();
+  }
   const part = lastCueEnd(cues.part, before);
   return part > -1 && part > lastCueEnd(cues.article, before);
 }
 
-const isTarget = (n) => n >= MIN_TARGET_WORDS && n <= MAX_TARGET_WORDS;
 
 /**
  * The article's word total in t, or 0: a range first ("1500-1800 words"), then
@@ -126,7 +144,7 @@ function articleWordTarget(t) {
     singles.push({ start: m.index, end: m.index + m[0].length, n: toInt(m[1]) });
   }
   for (const c of [...ranges, ...singles]) {
-    if (isTarget(c.n) && !isPartSize(t, c.start, c.end, c.n, ENGLISH_CUES)) return c.n;
+    if (isTargetWordCount(c.n) && !isPartSize(t, c.start, c.end, c.n, ENGLISH_CUES)) return c.n;
   }
   return 0;
 }
@@ -139,7 +157,7 @@ const THAI_WORDS_RE = new RegExp(`${NUM}\\s*คำ(?![\\u0e00-\\u0e7f])(?!\\s*�
 function thaiWordTarget(t) {
   for (const m of t.matchAll(THAI_WORDS_RE)) {
     const n = toInt(m[1]);
-    if (isTarget(n) && !isPartSize(t, m.index, m.index + m[0].length, n, THAI_CUES)) return n;
+    if (isTargetWordCount(n) && !isPartSize(t, m.index, m.index + m[0].length, n, THAI_CUES)) return n;
   }
   return 0;
 }
@@ -245,4 +263,7 @@ async function applyWriterConstraints(content, text, PlanModel) {
   }
 }
 
-module.exports = { parseWriterConstraints, mergeConstraints, sameConstraints, applyWriterConstraints };
+module.exports = {
+  parseWriterConstraints, mergeConstraints, sameConstraints, applyWriterConstraints,
+  isTargetWordCount, MIN_TARGET_WORDS, MAX_TARGET_WORDS,
+};

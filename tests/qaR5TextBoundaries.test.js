@@ -26,6 +26,9 @@ const WIRE = [
   { html: 'Run <code>npm install</code> before you start.', wire: 'Run `npm install` before you start.' },
   { html: 'Map headings to <code>&lt;h2&gt;</code> and &lt;h3&gt; tags, Fish &amp; Chips.', wire: 'Map headings to `&lt;h2&gt;` and &lt;h3&gt; tags, Fish &amp; Chips.' },
   { html: 'First line<br>second line', wire: 'First line second line' },
+  // Review round 2 (N1): a writer's own backslash before an angle bracket.
+  { html: 'Save it to C:\\&lt;user&gt;\\docs', wire: 'Save it to C:\\&lt;user&gt;\\docs' },
+  { html: "Search with grep '\\&lt;the\\&gt;' for whole words.", wire: "Search with grep '\\&lt;the\\&gt;' for whole words." },
 ];
 
 for (const { html, wire } of WIRE) {

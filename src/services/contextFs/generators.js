@@ -222,8 +222,10 @@ function competitorOutline(content, match) {
     return '_This page was not crawled — no heading data. Use the competitors that were._';
   }
   // QA R5 B128: no page chrome ("See also", "Most popular pages") in the
-  // outline the AI plans from, for analyses stored before the engine cleaned it.
-  const page = require('../termPhraseGate').cleanCompetitorPage(found);
+  // outline the AI plans from, for analyses stored before the engine cleaned
+  // it, judged against the article's target keywords.
+  const { cleanCompetitorPage, targetKeywordList } = require('../termPhraseGate');
+  const page = cleanCompetitorPage(found, targetKeywordList(content));
   const lines = [];
   const add = (arr, prefix, cap) => {
     (Array.isArray(arr) ? arr : []).slice(0, cap).forEach((h) => {

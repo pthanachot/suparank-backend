@@ -157,26 +157,24 @@ function isPhraseShaped(term, lang, keyword) {
   return phraseShapeReason(term, lang, keyword) === '';
 }
 
-// QA R5 B41: twin of engine/internal/nlp/tfidf.go HasSearchModifier, with
-// the same word lists (keep them in sync). Search-query modifiers ("… pdf",
-// "… thing", "free …") are queries, not words an article should use. The
-// engine applied the rule at analysis time only, so analyses stored before
-// it (18-21 Nov) still served "… thing", "… pdf", "… book", "… course".
-// tests/fixtures/searchModifier/cases.json is run by both.
-const SEARCH_MODIFIER_WORDS = new Set([
-  'pdf', 'pdfs', 'ppt', 'pptx', 'doc', 'docx',
-  'book', 'books', 'ebook', 'ebooks',
-  'course', 'courses',
-  'free', 'download', 'downloads',
-  'template', 'templates',
-  'example', 'examples', 'sample', 'samples',
-  'worksheet', 'worksheets',
+// QA R5 B41: twin of engine/internal/nlp/tfidf.go HasPageTextModifier, with
+// the same word lists (keep them in sync). A term mined from page text whose
+// last word is a query-only tail ("… thing", "… pdf", "… course", "… jobs")
+// is a search query, not words an article should use. The engine applies the
+// rule at analysis time only, so analyses stored before it (18-21 Nov) still
+// served "… thing", "… pdf", "… book", "… course". This is the NARROW
+// page-text rule (review round 1): the engine's full query rule (template,
+// example, free, near me) stays on People Also Ask and related searches,
+// which are never re-filtered here. tests/fixtures/searchModifier/cases.json
+// ("page" column) is run by both.
+const PAGE_TEXT_MODIFIER_WORDS = new Set([
+  'pdf', 'pdfs', 'ebook', 'ebooks', 'book', 'books',
+  'course', 'courses', 'download', 'downloads',
   'reddit', 'youtube', 'quizlet',
   'thing', 'things', 'stuff',
   'agency', 'agencies', 'company', 'companies',
   'job', 'jobs', 'salary', 'salaries',
 ]);
-const LEADING_SEARCH_MODIFIER_WORDS = new Set(['free', 'download']);
 const MODIFIER_COMPOUND_EXCEPTIONS = new Set([
   'gluten free', 'sugar free', 'dairy free', 'fat free',
   'lactose free', 'caffeine free', 'alcohol free',
@@ -199,36 +197,44 @@ const MODIFIER_COMPOUND_EXCEPTIONS = new Set([
 
 const MODIFIER_TRIM = /^[.,;:!?"'()]+|[.,;:!?"'()]+$/g;
 
-/** True when a term is, or is decorated with, a search-query modifier. */
-function hasSearchModifier(term, lang, keyword) {
+/** Every word of the keywords, singular and plural (course/courses, agency/agencies). */
+function modifierExemptions(keywords) {
+  const exempt = new Set();
+  for (const keyword of keywords) {
+    for (const raw of String(keyword || '').toLowerCase().split(/[\s-]+/)) {
+      const w = raw.replace(MODIFIER_TRIM, '');
+      if (!w) continue;
+      exempt.add(w);
+      exempt.add(`${w}s`);
+      if (w.length > 1 && w.endsWith('s')) exempt.add(w.slice(0, -1));
+      if (w.length > 2 && w.endsWith('y')) exempt.add(`${w.slice(0, -1)}ies`);
+      if (w.length > 3 && w.endsWith('ies')) exempt.add(`${w.slice(0, -3)}y`);
+    }
+  }
+  return exempt;
+}
+
+/**
+ * True when a page-text term of two words or more ends in a query-only
+ * word. Words of every target keyword (primary and secondaries) are exempt.
+ */
+function hasPageTextModifier(term, lang, keywords) {
   if (!englishRulesApply(lang, term)) return false;
   const words = String(term || '').toLowerCase().split(/\s+/).filter(Boolean).map((w) => w.replace(MODIFIER_TRIM, ''));
-  if (words.length === 0) return false;
-  const exempt = new Set();
-  for (const raw of String(keyword || '').toLowerCase().split(/[\s-]+/)) {
-    const w = raw.replace(MODIFIER_TRIM, '');
-    if (!w) continue;
-    // Every modifier word pluralizes with -s (course/courses) or -y/-ies.
-    exempt.add(w);
-    exempt.add(`${w}s`);
-    if (w.length > 1 && w.endsWith('s')) exempt.add(w.slice(0, -1));
-    if (w.length > 2 && w.endsWith('y')) exempt.add(`${w.slice(0, -1)}ies`);
-    if (w.length > 3 && w.endsWith('ies')) exempt.add(`${w.slice(0, -3)}y`);
-  }
-  const isMod = (w) => SEARCH_MODIFIER_WORDS.has(w) && !exempt.has(w);
   const n = words.length;
-  if (n >= 2 && words[n - 2] === 'near' && words[n - 1] === 'me' && !(exempt.has('near') && exempt.has('me'))) return true;
-  if (isMod(words[n - 1]) && !(n >= 2 && MODIFIER_COMPOUND_EXCEPTIONS.has(`${words[n - 2]} ${words[n - 1]}`))) return true;
-  if (n >= 2 && LEADING_SEARCH_MODIFIER_WORDS.has(words[0]) && !exempt.has(words[0])
-    && !MODIFIER_COMPOUND_EXCEPTIONS.has(`${words[0]} ${words[1]}`)) return true;
-  return false;
+  if (n < 2 || !PAGE_TEXT_MODIFIER_WORDS.has(words[n - 1])) return false;
+  if (modifierExemptions(keywords || []).has(words[n - 1])) return false;
+  return !MODIFIER_COMPOUND_EXCEPTIONS.has(`${words[n - 2]} ${words[n - 1]}`);
 }
 
 // QA R5 B128: twin of engine/internal/crawler/chrome.go (IsChromeHeading,
-// StripSiteName), same lists (keep them in sync). Competitor outlines stored
-// before the engine cleaned them keep "See also", "References", "Most
-// popular pages", "GET STARTED WITH …", "303K", plan names, and titles end
-// in "- Wikipedia". tests/fixtures/competitorChrome/cases.json is run by both.
+// StripSiteName), same lists and rules (keep them in sync). Competitor
+// outlines stored before the engine cleaned them keep "See also",
+// "References", "Most popular pages", "GET STARTED WITH …", "303K", plan
+// names, and titles end in "- Wikipedia". Both rules read the article's
+// target keywords (review round 1): "Tags" is a section of "wordpress
+// categories vs tags", plan names are sections of "notion pricing".
+// tests/fixtures/competitorChrome/cases.json is run by both.
 const CHROME_HEADING_TEXTS = new Set([
   'see also', 'references', 'reference', 'external links',
   'external link', 'contents', 'table of contents',
@@ -282,6 +288,13 @@ const PLAN_NAME_HEADINGS = new Set([
   'essential', 'essentials', 'lite', 'personal',
   'individual', 'agency', 'unlimited', 'free',
 ]);
+// Plan names are sections when a keyword asks about pricing.
+const PRICING_INTENT_WORDS = new Set([
+  'price', 'prices', 'pricing', 'plan', 'plans', 'cost', 'costs', 'tier', 'tiers',
+  'subscription', 'subscriptions', 'vs', 'versus',
+]);
+// Look like stat counters, but name retirement accounts.
+const ACCOUNT_NAME_HEADINGS = new Set(['401k', '403b', '457b']);
 const STAT_HEADING_RE = /^\d[\d.,]*\s*(%|[kmb]|bn|mm|x|×)?(\s*\/\s*\d[\d.,]*)?$/;
 const YEAR_HEADING_RE = /^(19|20)\d\d$/;
 const LEADING_NUMBER_RE = /^\d{1,2}[.)]\s+/;
@@ -304,14 +317,47 @@ function normalizeHeading(h) {
   return s.replace(/^[^\p{L}\p{Nd}\p{M}]+|[^\p{L}\p{Nd}\p{M}]+$/gu, '');
 }
 
-/** A heading that labels page furniture, not a section of the article. */
-function isChromeHeading(heading) {
+/** Lowercased words of text (letters, digits, marks), as the engine splits them. */
+function headingWords(text) {
+  return String(text || '').toLowerCase().split(/[^\p{L}\p{Nd}\p{M}]+/u).filter(Boolean);
+}
+
+/** Every word of the target keywords, singular and plural. */
+function keywordWords(keywords) {
+  const out = new Set();
+  for (const k of keywords || []) {
+    for (const w of headingWords(k)) {
+      out.add(w);
+      out.add(`${w}s`);
+      out.add(w.endsWith('s') ? w.slice(0, -1) : w);
+      if (w.endsWith('y')) out.add(`${w.slice(0, -1)}ies`);
+      if (w.endsWith('ies')) out.add(`${w.slice(0, -3)}y`);
+    }
+  }
+  return out;
+}
+
+function allKeywordWords(text, kw) {
+  const words = headingWords(text);
+  return words.length > 0 && kw.size > 0 && words.every((w) => kw.has(w));
+}
+
+/**
+ * A heading that labels page furniture, not a section of an article on the
+ * given target keywords. A heading made only of keyword words is the topic.
+ */
+function isChromeHeading(heading, keywords) {
   const s = normalizeHeading(heading);
   if (!s) return false;
-  if (CHROME_HEADING_TEXTS.has(s) || PLAN_NAME_HEADINGS.has(s)) return true;
-  if (STAT_HEADING_RE.test(s) && !YEAR_HEADING_RE.test(s)) return true;
-  if (CHROME_HEADING_PREFIXES.some((p) => s.startsWith(p))) return true;
-  if ((s.startsWith('get started') || s.startsWith('try ')) && CTA_TAILS.some((t) => s.endsWith(t))) return true;
+  const kw = keywordWords(keywords);
+  if (allKeywordWords(s, kw)) return false;
+  if (CHROME_HEADING_TEXTS.has(s)) return true;
+  if (PLAN_NAME_HEADINGS.has(s) && ![...PRICING_INTENT_WORDS].some((w) => kw.has(w))) return true;
+  if (STAT_HEADING_RE.test(s) && !YEAR_HEADING_RE.test(s) && !ACCOUNT_NAME_HEADINGS.has(s)) return true;
+  if (CHROME_HEADING_PREFIXES.some((p) => s.startsWith(p) && !allKeywordWords(p, kw))) return true;
+  for (const lead of ['get started', 'try ']) {
+    if (s.startsWith(lead) && !allKeywordWords(lead, kw) && CTA_TAILS.some((t) => s.endsWith(t))) return true;
+  }
   return false;
 }
 
@@ -339,11 +385,39 @@ function namesSite(segment, labels) {
 
 const wordsOf = (s) => String(s || '').split(/\s+/).filter(Boolean);
 
-/** The title without the site's name: "X - Wikipedia" -> "X". Never shorter than two words. */
-function stripSiteName(title, pageUrl) {
-  let t = String(title || '').trim();
-  const labels = siteLabels(pageUrl);
-  if (!t || labels.length === 0) return t;
+const segmentsOf = (s) => String(s || '').split(new RegExp(TITLE_SEPARATOR));
+const namesSiteSomewhere = (text, labels) => segmentsOf(text).some((seg) => namesSite(seg, labels));
+const alnumLower = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{Nd}]/gu, '');
+
+/** The text names the site in a segment or a word. */
+function mentionsSite(text, labels) {
+  return namesSiteSomewhere(text, labels) || headingWords(text).some((w) => labels.includes(alnumLower(w)));
+}
+
+/** A word of a target keyword is the site's name ("obsidian" on obsidian.md). */
+function keywordNamesSite(keywords, labels) {
+  return (keywords || []).some((k) => headingWords(k).some((w) => labels.includes(alnumLower(w))));
+}
+
+// A site's root page, or a language root ("/en-us/"): its title names the product.
+const LOCALE_ROOT_RE = /^[a-z]{2}([-_][a-z]{2,4})?$/;
+function isHomePage(pageUrl) {
+  let u;
+  try {
+    u = new URL(String(pageUrl || '').trim());
+  } catch (_) {
+    return false;
+  }
+  if (!u.hostname) return false;
+  const p = u.pathname.replace(/^\/+|\/+$/g, '');
+  return p === '' || (!p.includes('/') && LOCALE_ROOT_RE.test(p.toLowerCase()));
+}
+
+/** One stripping pass: site-name and section suffixes, then (when none went) a site-name prefix. */
+function stripSiteSegment(input, labels, brandTargeted) {
+  let t = input;
+  // A targeted brand goes only when the rest of the title still names it.
+  const keepBrand = (rest) => brandTargeted && !mentionsSite(rest, labels);
   let stripped = false;
   for (let i = 0; i < 4; i++) {
     const seps = [...t.matchAll(new RegExp(TITLE_SEPARATOR, 'g'))];
@@ -352,9 +426,8 @@ function stripSiteName(title, pageUrl) {
     const head = t.slice(0, last.index).trim();
     const tail = t.slice(last.index + last[0].length).trim();
     if (wordsOf(head).length < 2 && [...head].length < 8) break;
-    const brand = namesSite(tail, labels);
-    const section = GENERIC_SITE_SECTIONS.has(tail.toLowerCase())
-      && (stripped || head.split(new RegExp(TITLE_SEPARATOR)).some((seg) => namesSite(seg, labels)));
+    const brand = namesSite(tail, labels) && !keepBrand(head);
+    const section = GENERIC_SITE_SECTIONS.has(tail.toLowerCase()) && (stripped || namesSiteSomewhere(head, labels));
     if (!brand && !section) break;
     t = head;
     stripped = true;
@@ -364,22 +437,42 @@ function stripSiteName(title, pageUrl) {
     if (sep) {
       const head = t.slice(0, sep.index).trim();
       const rest = t.slice(sep.index + sep[0].length).trim();
-      if (namesSite(head, labels) && wordsOf(rest).length >= 2) t = rest;
+      if (namesSite(head, labels) && wordsOf(rest).length >= 2 && !keepBrand(rest)) t = rest;
     }
   }
   return t;
 }
 
-/** One stored competitor page with its outline and title cleaned. */
-function cleanCompetitorPage(raw) {
-  const p = raw && typeof raw.toObject === 'function' ? raw.toObject() : { ...raw };
-  const clean = (list) => (Array.isArray(list) ? list.filter((h) => !isChromeHeading(h)) : list);
-  return { ...p, title: stripSiteName(p.title, p.url), h2s: clean(p.h2s), h3s: clean(p.h3s), h4s: clean(p.h4s) };
+/**
+ * The title without the site's name: "X - Wikipedia" -> "X". Never shorter
+ * than two words. A home page keeps its whole title, and so does a brand a
+ * target keyword names when the rest does not name it. Stripping twice
+ * changes nothing (the engine strips the titles it stores).
+ */
+function stripSiteName(title, pageUrl, keywords) {
+  let t = String(title || '').trim();
+  const labels = siteLabels(pageUrl);
+  if (!t || labels.length === 0 || isHomePage(pageUrl)) return t;
+  const brandTargeted = keywordNamesSite(keywords, labels);
+  for (;;) {
+    const next = stripSiteSegment(t, labels, brandTargeted);
+    if (next === t) return t;
+    t = next; // strictly shorter, so the loop ends
+  }
 }
 
-// Same rule as the engine's targetPages: under 300 words or a quarter of the
-// median length is a thin page (a gated teaser, a failed scrape), unless
-// short pages are the norm (median under 300).
+/** One stored competitor page with its outline and title cleaned for the target keywords. */
+function cleanCompetitorPage(raw, keywords) {
+  const p = raw && typeof raw.toObject === 'function' ? raw.toObject() : { ...raw };
+  const clean = (list) => (Array.isArray(list) ? list.filter((h) => !isChromeHeading(h, keywords)) : list);
+  return { ...p, title: stripSiteName(p.title, p.url, keywords), h2s: clean(p.h2s), h3s: clean(p.h3s), h4s: clean(p.h4s) };
+}
+
+// The engine's targetPages rule: under 300 words or a quarter of the median
+// length is a thin page (a gated teaser, a failed scrape), unless short pages
+// are the norm (median under 300). The engine takes the median over the whole
+// crawl; here only the stored top 5 are left, so this is used only for
+// analyses stored before the engine applied the rule (see servedCompetitorPages).
 const MIN_BENCHMARK_WORDS = 300;
 function withoutThinPages(pages) {
   const words = pages.map((p) => Number(p && p.wordCount) || 0).sort((a, b) => a - b);
@@ -392,13 +485,18 @@ function withoutThinPages(pages) {
 }
 
 /**
- * QA R5 B128: the competitor pages as they should be served: thin pages
- * left out, chrome headings removed, titles without the site name. The
- * stored document is never changed.
+ * QA R5 B128: the competitor pages as they should be served: chrome headings
+ * removed and titles without the site name (for the article's target
+ * keywords), and thin pages left out. The stored document is never changed.
+ * Pages the engine chose after its own thin-page screen (thinScreened, over
+ * the whole crawl) are not screened again by the stored top 5's median
+ * (review round 1): that could drop a page the AI outline was built from.
  */
 function servedCompetitorPages(content) {
   const pages = Array.isArray(content && content.competitorPages) ? content.competitorPages.filter(Boolean) : [];
-  return withoutThinPages(pages.map(cleanCompetitorPage));
+  const keywords = targetKeywordList(content);
+  const cleaned = pages.map((p) => cleanCompetitorPage(p, keywords));
+  return cleaned.some((p) => p.thinScreened === true) ? cleaned : withoutThinPages(cleaned);
 }
 
 // QA B77: same constant and formula as engine TopicTermCeiling.
@@ -475,18 +573,20 @@ function targetKeywordList(content) {
 
 /**
  * Why a stored term must not be served: a sentence fragment or (QA R5 B41)
- * a search-query modifier. The article's own target keywords are never
- * hidden: the engine protects them the same way.
+ * a query-only tail. The article's own target keywords are never hidden,
+ * and their words never make a term a query (the engine protects them the
+ * same way).
  */
 function hiddenTermReason(term, lang, keyword, targets) {
-  if (targets.has(String(term).trim().toLowerCase())) return '';
+  if (targets.set.has(String(term).trim().toLowerCase())) return '';
   const shape = phraseShapeReason(term, lang, keyword);
   if (shape) return shape;
-  return hasSearchModifier(term, lang, keyword) ? 'search_modifier' : '';
+  return hasPageTextModifier(term, lang, targets.list) ? 'search_modifier' : '';
 }
 
 function targetSet(content) {
-  return new Set(targetKeywordList(content).map((k) => k.toLowerCase()));
+  const list = targetKeywordList(content);
+  return { list, set: new Set(list.map((k) => k.toLowerCase())) };
 }
 
 /**
@@ -502,11 +602,12 @@ function servedBenchmark(content) {
   const benchmark = typeof stored.toObject === 'function' ? stored.toObject() : { ...stored };
   const lang = contentLanguage(content);
   const keyword = primaryKeyword(content);
-  const targets = targetSet(content);
   const wordTarget = Number(content.targetWordCount) || Number(benchmark.avgWordCount) || 0;
+
   // QA R5 B114: the editor shows these, and benchmarkToContentBrief hands
   // keywords.slice(1) to the writing engine as secondaryKeywords.
   benchmark.keywords = targetKeywordList(content);
+  const targets = targetSet(content);
 
   if (Array.isArray(benchmark.topNlpTerms)) {
     benchmark.topNlpTerms = benchmark.topNlpTerms.map((raw) => {
@@ -596,7 +697,7 @@ module.exports = {
   phraseShapeReason,
   isPhraseShaped,
   isKeywordSubPhrase,
-  hasSearchModifier,
+  hasPageTextModifier,
   isChromeHeading,
   stripSiteName,
   cleanCompetitorPage,

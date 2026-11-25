@@ -810,6 +810,9 @@ function stripTags(html) {
 
 function blocksToText(blocks) {
   return (blocks || []).map((b) => {
+    // QA R5 B119: an image is not text. Older image blocks keep their alt in
+    // `text` (newer ones in `alt` only), which the audit read as a paragraph.
+    if (b.type === 'img') return '';
     const text = stripTags(b.text);
     if (b.type === 'h1') return '# ' + text;
     if (b.type === 'h2') return '## ' + text;
@@ -831,6 +834,12 @@ function blocksToText(blocks) {
     if (b.type === 'divider') return '---';
     return text;
   }).filter(Boolean).join('\n\n');
+}
+
+/** The article's word count for the audit prompts: image blocks are not words (QA R5 B119). */
+function auditWordCount(blocks) {
+  const text = (blocks || []).filter((b) => b && b.type !== 'img').map((b) => stripTags(b.text)).join(' ');
+  return text.trim().split(/\s+/).filter(Boolean).length;
 }
 
 function computeContentHash(blocks) {
@@ -1298,8 +1307,7 @@ const runAudit = async (req, res) => {
 
     const markdown = blocksToText(content.blocks);
     const keyword = content.targetKeywords?.[0] || req.body.keyword || '';
-    const blocksText = (content.blocks || []).map((b) => stripTags(b.text)).join(' ');
-    const wordCount = blocksText.trim().split(/\s+/).filter(Boolean).length;
+    const wordCount = auditWordCount(content.blocks);
 
     await streamAudit(req, res, {
       prompt: buildAuditPrompt(markdown, keyword, wordCount),
@@ -1392,8 +1400,7 @@ const runWritingQualityAudit = async (req, res) => {
     }
 
     const markdown = blocksToText(content.blocks);
-    const blocksText = (content.blocks || []).map((b) => stripTags(b.text)).join(' ');
-    const wordCount = blocksText.trim().split(/\s+/).filter(Boolean).length;
+    const wordCount = auditWordCount(content.blocks);
 
     await streamAudit(req, res, {
       prompt: buildWritingQualityPrompt(markdown, wordCount),
@@ -1507,3 +1514,7 @@ const getMovement = async (req, res) => {
 module.exports = { listContents, getContent, getAvailableLinks, getMovement, createContent, updateContent, deleteContent, setFavorite, addComment, updateComment, deleteComment, runAudit, runWritingQualityAudit,
   // Exported for test coverage (cost-ledger usage capture). Not part of the runtime API surface.
   streamAudit };
+
+// Exported for test coverage (QA R5 B119: the audit's text and word count).
+module.exports.blocksToText = blocksToText;
+module.exports.auditWordCount = auditWordCount;

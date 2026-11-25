@@ -10,11 +10,8 @@ const { benchmarkToContentBrief } = require('../src/services/benchmarkToContentB
 
 const KW = 'how to write a content brief';
 const FRAGMENTS = ['briefs ensure', 'helps guide', 'creators understand', 'success metrics include', 'clearly define', 'specify target'];
-// QA R5 B41: search-query modifiers are hidden on read too ("template" is
-// one, and this keyword does not contain it).
-const MODIFIERS = ['content brief template'];
 const GOOD = [
-  'content brief', 'target audience', 'search intent', 'brand voice',
+  'content brief', 'target audience', 'search intent', 'brand voice', 'content brief template',
   'create flashcards', 'classroom use', 'keyword research', 'content strategy', 'style guide',
   'word count', 'internal links', 'call to action', 'buyer persona', 'competitor analysis',
   'success metrics', 'user friendly', 'define target audience', 'how to define goals', 'experience required',
@@ -23,7 +20,7 @@ const GOOD = [
 function storedContent(extra = {}) {
   return {
     targetKeywords: [KW],
-    contentBrief: { language: 'en', terms: [...FRAGMENTS, ...MODIFIERS, ...GOOD].map((term) => ({ term })) },
+    contentBrief: { language: 'en', terms: [...FRAGMENTS, ...GOOD].map((term) => ({ term })) },
     benchmark: {
       keywords: [KW],
       avgWordCount: 1900,
@@ -34,7 +31,6 @@ function storedContent(extra = {}) {
         { term: 'write a content brief', usageRange: { min: 1, recommended: 2, max: 3 }, category: 'nlp' },
         { term: 'brand voice', usageRange: { min: 1, recommended: 2, max: 3 }, category: 'nlp' },
         ...FRAGMENTS.map((term) => ({ term, usageRange: { min: 1, recommended: 2, max: 3 }, category: 'headings' })),
-        ...MODIFIERS.map((term) => ({ term, usageRange: { min: 1, recommended: 2, max: 3 }, category: 'nlp' })),
         ...GOOD.map((term) => ({ term, usageRange: { min: 2, recommended: 3, max: 5 }, category: 'nlp' })),
       ],
     },
@@ -68,9 +64,9 @@ describe('servedBenchmark', () => {
     const before = content.benchmark.topNlpTerms.length;
     const served = servedBenchmark(content);
     const names = served.topNlpTerms.map((t) => t.term);
-    for (const f of [...FRAGMENTS, ...MODIFIERS]) assert.ok(!names.includes(f), `${f} was served`);
+    for (const f of FRAGMENTS) assert.ok(!names.includes(f), `${f} was served`);
     for (const g of GOOD) assert.ok(names.includes(g), `${g} was dropped`);
-    assert.equal(served.hiddenTermCount, FRAGMENTS.length + MODIFIERS.length);
+    assert.equal(served.hiddenTermCount, FRAGMENTS.length);
     assert.equal(content.benchmark.topNlpTerms.length, before);
     assert.equal(content.benchmark.avgH2Count, 12);
   });
@@ -103,7 +99,7 @@ describe('servedBenchmark', () => {
   it('flags hidden terms on contentBrief.terms', () => {
     const brief = servedContentBrief(storedContent());
     const hidden = brief.terms.filter((t) => t.hidden).map((t) => t.term);
-    assert.deepEqual(hidden.sort(), [...FRAGMENTS, ...MODIFIERS].sort());
+    assert.deepEqual(hidden.sort(), [...FRAGMENTS].sort());
   });
 
   it('returns null when nothing is stored', () => {

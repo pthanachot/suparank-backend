@@ -13,7 +13,7 @@ const {
   ANALYSIS_ERROR_CODES, classifyAnalysisFailure, failureFields, presentAnalysisError,
 } = require('../services/analysisErrors');
 const { claimArticleSlot } = require('../services/articleQuotaService');
-const { servedBenchmark, servedContentBrief, servedCompetitorPages, aiSearchStatus } = require('../services/termPhraseGate');
+const { servedBenchmark, servedContentBrief, servedCompetitorPages, targetKeywordList, aiSearchStatus } = require('../services/termPhraseGate');
 
 // Workspace resolved by permissions middleware (req.workspace).
 // This helper finds the content within that workspace.
@@ -907,6 +907,7 @@ async function runAnalysis(contentId, opts = {}) {
         preset,
         body: {
           keyword: keywords[0],
+          keywords, // QA R5 B128: the heading cleanup reads every target keyword
           competitor_pages: competitorPages,
           people_also_ask: discoverData.people_also_ask || [],
           related_searches: discoverData.related_searches || [],
@@ -992,6 +993,9 @@ async function runAnalysis(contentId, opts = {}) {
         h2s: p.h2s || [],
         h3s: p.h3s || [],
         h4s: p.h4s || [],
+        // QA R5 B128: the engine dropped thin pages over the whole crawl
+        // before choosing these, so the read-time repair does not re-screen.
+        ...(p.thin_screened === true ? { thinScreened: true } : {}),
       })),
       recommendedOutline: curateRecommendedOutline(recommendedOutline),
       aiConversations,
@@ -1603,7 +1607,9 @@ const regenerateOutline = async (req, res) => {
     }
 
     const keyword = (content.benchmark.keywords && content.benchmark.keywords[0]) || '';
-    const competitorPages = (content.competitorPages || []).map((p) => ({
+    // QA R5 B128: the pages as served (chrome headings and site names
+    // removed for the target keywords, thin pages out), as the brief uses.
+    const competitorPages = servedCompetitorPages(content).map((p) => ({
       url: p.url || '',
       title: p.title || '',
       position: p.position || 0,
@@ -1630,6 +1636,7 @@ const regenerateOutline = async (req, res) => {
       preset,
       body: {
         keyword,
+        keywords: targetKeywordList(content),
         competitor_pages: competitorPages,
         people_also_ask: (content.peopleAlsoAsk || []).slice(0, 5),
         related_searches: (content.relatedSearches || []).slice(0, 5),

@@ -1,5 +1,5 @@
 {
-  "_comment": "QA B128: competitor-outline cleaning. The SEO engine (internal/crawler/chrome.go, IsChromeHeading and StripSiteName) and the backend read-time repair (src/services/termPhraseGate.js, isChromeHeading and stripSiteName) both run this file; keep the two copies identical (engine internal/crawler/testdata/chrome_vectors.json, backend tests/fixtures/competitorChrome/cases.json).",
+  "_comment": "QA B128: competitor-outline cleaning, judged against the article's target keywords (optional 'keywords'; none = no keyword). The SEO engine (internal/crawler/chrome.go, IsChromeHeading and StripSiteName) and the backend read-time repair (src/services/termPhraseGate.js, isChromeHeading and stripSiteName) both run this file, and both check that stripping a title twice changes nothing; keep the two copies identical (engine internal/crawler/testdata/chrome_vectors.json, backend tests/fixtures/competitorChrome/cases.json).",
   "headings": [
     { "text": "See also", "chrome": true },
     { "text": "References", "chrome": true },
@@ -49,7 +49,28 @@
     { "text": "What is GEO?", "chrome": false },
     { "text": "วิธีเขียนบรีฟ", "chrome": false },
     { "text": "콘텐츠 브리프 작성법", "chrome": false },
-    { "text": "", "chrome": false }
+    { "text": "", "chrome": false },
+    { "text": "Free", "keywords": ["notion pricing"], "chrome": false },
+    { "text": "Plus", "keywords": ["notion pricing"], "chrome": false },
+    { "text": "Business", "keywords": ["notion pricing"], "chrome": false },
+    { "text": "Enterprise", "keywords": ["hubspot crm pricing"], "chrome": false },
+    { "text": "Pro", "keywords": ["notion vs obsidian"], "chrome": false },
+    { "text": "Starter", "keywords": ["generative engine optimization services"], "chrome": true },
+    { "text": "Enterprise", "keywords": ["what is generative engine optimization"], "chrome": true },
+    { "text": "Categories", "keywords": ["wordpress categories vs tags"], "chrome": false },
+    { "text": "Tags", "keywords": ["wordpress categories vs tags"], "chrome": false },
+    { "text": "Tags", "keywords": ["wordpress categories", "wordpress tags"], "chrome": false },
+    { "text": "Tags", "keywords": ["how to write a content brief"], "chrome": true },
+    { "text": "401k", "keywords": ["roth ira vs 401k"], "chrome": false },
+    { "text": "401k", "chrome": false },
+    { "text": "403(b)", "chrome": false },
+    { "text": "303K", "keywords": ["roth ira vs 401k"], "chrome": true },
+    { "text": "Comments", "keywords": ["code comments best practices"], "chrome": false },
+    { "text": "Comment", "keywords": ["code comments best practices"], "chrome": false },
+    { "text": "Comments", "keywords": ["how to write a content brief"], "chrome": true },
+    { "text": "References", "keywords": ["apa references"], "chrome": false },
+    { "text": "Book a demo with our team", "keywords": ["how to book a demo call"], "chrome": false },
+    { "text": "Book a demo with our team", "keywords": ["crm software"], "chrome": true }
   ],
   "titles": [
     { "title": "Generative engine optimization - Wikipedia", "url": "https://en.wikipedia.org/wiki/Generative_engine_optimization", "want": "Generative engine optimization" },
@@ -66,6 +87,18 @@
     { "title": "Multi-step forms - Acme", "url": "https://acme.io/forms", "want": "Multi-step forms" },
     { "title": "Semrush", "url": "https://www.semrush.com/", "want": "Semrush" },
     { "title": "  Plain title  ", "url": "not a url", "want": "Plain title" },
-    { "title": "", "url": "https://www.semrush.com/", "want": "" }
+    { "title": "", "url": "https://www.semrush.com/", "want": "" },
+    { "title": "Obsidian - Sharpen your thinking", "url": "https://obsidian.md/", "keywords": ["notion vs obsidian"], "want": "Obsidian - Sharpen your thinking" },
+    { "title": "Obsidian - Sharpen your thinking", "url": "https://obsidian.md/", "want": "Obsidian - Sharpen your thinking" },
+    { "title": "Notion – The all-in-one workspace for your notes and tasks", "url": "https://www.notion.so/", "want": "Notion – The all-in-one workspace for your notes and tasks" },
+    { "title": "Ahrefs - SEO Tools & Resources To Grow Your Search Traffic", "url": "https://ahrefs.com/en-us/", "want": "Ahrefs - SEO Tools & Resources To Grow Your Search Traffic" },
+    { "title": "Obsidian | Pricing plans", "url": "https://obsidian.md/pricing", "keywords": ["notion vs obsidian"], "want": "Obsidian | Pricing plans" },
+    { "title": "Obsidian | Pricing plans", "url": "https://obsidian.md/pricing", "want": "Pricing plans" },
+    { "title": "Notion Pricing Plans | Notion", "url": "https://www.notion.so/pricing", "keywords": ["notion pricing"], "want": "Notion Pricing Plans" },
+    { "title": "Plans and pricing | Notion", "url": "https://www.notion.so/pricing", "keywords": ["notion pricing"], "want": "Plans and pricing | Notion" },
+    { "title": "Plans and pricing | Notion", "url": "https://www.notion.so/pricing", "keywords": ["best project management software"], "want": "Plans and pricing" },
+    { "title": "Semrush Blog | Content Brief Guide | Semrush", "url": "https://www.semrush.com/blog/content-brief/", "want": "Content Brief Guide" },
+    { "title": "Acme | Great Guide | Acme", "url": "https://acme.io/guide", "want": "Great Guide" },
+    { "title": "Content Brief Guide", "url": "https://www.semrush.com/blog/content-brief/", "want": "Content Brief Guide" }
   ]
 }

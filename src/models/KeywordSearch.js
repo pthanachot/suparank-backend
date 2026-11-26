@@ -3,10 +3,15 @@ const mongoose = require('mongoose');
 const keywordItemSchema = new mongoose.Schema({
   keyword: { type: String, required: true },
   searchVolume: { type: Number, default: 0 },
-  keywordDifficulty: { type: Number, default: 0 },
+  // KR-07 / KR-50: null = the vendor sent no value. Rows cached before this
+  // change hold 0 / 'informational' for missing data and age out within the
+  // 14-day TTL.
+  keywordDifficulty: { type: Number, default: null },
   cpc: { type: Number, default: 0 },
-  searchIntent: { type: String, default: 'informational' },
+  searchIntent: { type: String, default: null },
   monthlySearches: { type: [Number], default: [] },
+  // KR-36: "YYYY-MM" for each monthlySearches entry; [] when unknown.
+  monthlyPeriods: { type: [String], default: [] },
   serpFeatures: { type: [String], default: [] },
   isQuestion: { type: Boolean, default: false },
 }, { _id: false });

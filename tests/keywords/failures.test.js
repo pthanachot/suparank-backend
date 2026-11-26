@@ -86,7 +86,7 @@ describe('DataForSEO failure modes', () => {
     });
   }
 
-  it('empty-but-valid result: 200 with zero rows, zero charge, quota consumed, SHORT negative TTL (K3)', { timeout: 60_000 }, async () => {
+  it('empty-but-valid result: 200 with zero rows, zero charge, NO quota, no history, SHORT negative TTL (K3, KR-09)', { timeout: 60_000 }, async () => {
     const world = await seedWorld();
     vendorMock.script({ dataforseo: [vendorMock.jsonReply(fx.dfsEmpty)] });
     const before = await ledger.snapshot(world.orgId);
@@ -99,6 +99,9 @@ describe('DataForSEO failure modes', () => {
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.totalCount, 0);
     await ledger.assertConservation(before, world.orgId, { settled: 0, label: 'empty (0 rows → 0 credits)' });
+    // KR-09 (approved 2026-11-25): no data delivered → no lookup spent, nothing in history.
+    assert.equal(await UsageTracker.countDocuments({ organizationId: world.orgId }), 0, 'empty result consumed quota');
+    assert.equal(await KeywordResearchHistory.countDocuments({ workspaceId: world.ws._id }), 0, 'empty result written to history');
     const cached = await KeywordSearch.findOne({}).lean();
     assert.ok(cached, 'written, so a hot empty keyword does not re-bill the vendor every time');
     const ageMs = Date.now() - new Date(cached.fetchedAt).getTime();

@@ -131,21 +131,25 @@ const PROBES = [
   {
     id: 'dataforseo',
     key: ['DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD'],
-    run: () => keywordService.fetchRelatedKeywords('seo tools', 'United States', 'en'),
+    run: () => keywordService.fetchRelatedKeywords('seo tools', 'United States'),
     // Mirrors the field paths tests/keywords/schema-contract.test.js pins
     // against fixtures. If DataForSEO renames one, the mapper defaults it to
-    // 0 and the product silently shows zeros — only a LIVE call catches that.
+    // 0 (or null, for difficulty since KR-07) and the product silently shows
+    // no data — only a LIVE call catches that.
     verify: (r) => {
       if (!r || !Array.isArray(r.related)) return 'related not an array';
       if (r.related.length === 0) return 'zero related keywords for a common seed';
       const row = r.related[0];
       if (typeof row.keyword !== 'string' || !row.keyword) return 'row.keyword missing';
       if (typeof row.searchVolume !== 'number') return 'row.searchVolume not a number';
-      if (typeof row.keywordDifficulty !== 'number') return 'row.keywordDifficulty not a number';
+      if (row.keywordDifficulty !== null && typeof row.keywordDifficulty !== 'number') return 'row.keywordDifficulty neither a number nor null';
       if (!Array.isArray(row.monthlySearches)) return 'row.monthlySearches not an array';
-      // Every metric reading exactly 0 is the fingerprint of a renamed field.
-      const allZero = r.related.every((x) => x.searchVolume === 0 && x.keywordDifficulty === 0 && x.cpc === 0);
+      // Every metric empty is the fingerprint of a renamed field. A missing
+      // difficulty is null now (KR-07), so null counts as "empty" here.
+      const allZero = r.related.every((x) => x.searchVolume === 0 && !x.keywordDifficulty && x.cpc === 0);
       if (allZero) return 'EVERY metric is 0 — probable vendor field rename mapping to defaults';
+      // A US head term with no difficulty on ANY row means the field moved.
+      if (r.related.every((x) => x.keywordDifficulty == null)) return 'NO row has a keyword difficulty — keyword_difficulty may have moved';
       return null;
     },
   },
@@ -190,10 +194,21 @@ const PROBES = [
       } finally {
         clearTimeout(timeout);
       }
+      // code → { name, iso, languages }. KR-02: the languages were read and
+      // thrown away, so a published location whose language we send wrong
+      // ("zh" for Taiwan, which Labs serves only as "zh-TW") passed this probe
+      // while every real search for it failed.
       const published = new Map();
       for (const task of body.tasks || []) {
         for (const row of task.result || []) {
-          if (row.location_code != null) published.set(row.location_code, row.location_name);
+          if (row.location_code == null) continue;
+          const entry = published.get(row.location_code)
+            || { name: row.location_name, iso: row.country_iso_code || null, languages: new Set() };
+          for (const lang of row.available_languages || []) {
+            if (lang?.language_code) entry.languages.add(lang.language_code);
+          }
+          if (row.language_code) entry.languages.add(row.language_code); // flat (CSV-style) rows
+          published.set(row.location_code, entry);
         }
       }
       return { published, ours: COUNTRY_LOCALES };
@@ -202,24 +217,47 @@ const PROBES = [
       if (published.size === 0) return 'could not read the published locations list';
       const bad = [];
       const mismatched = [];
+      const badLanguage = [];
       for (const [code, entry] of Object.entries(ours)) {
         if (entry.locationCode == null) continue;
-        if (!published.has(entry.locationCode)) {
+        // Knowingly unsupported (China): rejected by the API and absent from
+        // the picker. Counting it kept this probe permanently red, which
+        // makes a real regression indistinguishable from the known gap.
+        if (entry.countryName && keywordService.DATAFORSEO_UNSUPPORTED_COUNTRIES.has(entry.countryName)) continue;
+        const pub = published.get(entry.locationCode);
+        if (!pub) {
           bad.push(`${code}: location_code ${entry.locationCode} is not published`);
           continue;
         }
-        // F9: presence alone was checked, which cannot detect the failure the
-        // comment above describes. A code that EXISTS but denotes a different
-        // country returns data for the wrong market with no error — the whole
-        // point of validating these. The name was already in hand and unused.
-        const publishedName = published.get(entry.locationCode);
-        if (publishedName && entry.locationName && publishedName !== entry.locationName) {
-          mismatched.push(`${code}: ${entry.locationCode} is "${publishedName}", we call it "${entry.locationName}"`);
+        // Older fixtures map code → name string; the live run maps code → object.
+        const pubName = typeof pub === 'string' ? pub : pub.name;
+        const pubIso = typeof pub === 'string' ? null : pub.iso;
+        // F9: a code that EXISTS but denotes a different country returns data
+        // for the wrong market with no error. Compare ISO codes when the list
+        // carries them: names legitimately differ ("Turkiye", "Czechia"), and
+        // keyword research sends the CODE, not the name (KR-02).
+        if (pubIso) {
+          if (pubIso.toUpperCase() !== code.toUpperCase()) {
+            mismatched.push(`${code}: ${entry.locationCode} is ${pubIso} ("${pubName}")`);
+          }
+        } else if (pubName && entry.locationName && pubName !== entry.locationName) {
+          mismatched.push(`${code}: ${entry.locationCode} is "${pubName}", we call it "${entry.locationName}"`);
+        }
+        // KR-02: the language keyword research actually sends must be one the
+        // location is published with.
+        if (typeof pub !== 'string' && pub.languages && pub.languages.size > 0) {
+          const sent = keywordService.labsLocale({ ...entry, country: code }).language_code;
+          if (!pub.languages.has(sent)) {
+            badLanguage.push(`${code}: we send "${sent}", published [${[...pub.languages].join(', ')}]`);
+          }
         }
       }
       if (bad.length) return `${bad.length} invalid location_code(s): ${bad.slice(0, 5).join('; ')}`;
       if (mismatched.length) {
         return `${mismatched.length} location_code(s) point at the WRONG COUNTRY: ${mismatched.slice(0, 5).join('; ')}`;
+      }
+      if (badLanguage.length) {
+        return `${badLanguage.length} unsupported language_code(s): ${badLanguage.slice(0, 5).join('; ')}`;
       }
       return null;
     },

@@ -74,7 +74,8 @@ describe('mapDataForSEOKeyword (via fetchRelatedKeywords)', () => {
     const { related } = await fetchRelatedKeywords('seed', 'United States', 'en');
     const row = related[0];
     assert.equal(row.searchVolume, 0);
-    assert.equal(row.keywordDifficulty, 0);
+    // KR-07: a missing difficulty is null (unknown), never 0 — 0 rendered as "Easy".
+    assert.equal(row.keywordDifficulty, null);
     assert.equal(row.cpc, 0);
     assert.ok(Array.isArray(row.monthlySearches));
     assert.ok(Array.isArray(row.serpFeatures));
@@ -89,6 +90,10 @@ describe('mapDataForSEOKeyword (via fetchRelatedKeywords)', () => {
     assert.equal(body.keyword, 'payload check');
     assert.equal(body.include_seed_keyword, true);
     assert.equal(body.language_code, 'en');
+    // KR-02 / KR-52: the code (not the name) and an explicit depth.
+    assert.equal(body.location_code, 2840);
+    assert.equal(body.location_name, undefined);
+    assert.equal(body.depth, 2);
   });
 });
 

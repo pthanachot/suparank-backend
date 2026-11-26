@@ -74,6 +74,28 @@ function singleFlightSearch(key, work) {
   return p;
 }
 
+/**
+ * KR-17 — canonical form of a keyword for cache keys, history rows and the
+ * vendor request: trimmed, inner whitespace runs collapsed to one space,
+ * lowercased. "seo     tools" was sent verbatim, came back empty, spent a
+ * lookup, and showed up in history looking identical to "seo tools" (HTML
+ * collapses the spaces on render).
+ */
+function normalizeKeyword(input) {
+  return String(input).trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/**
+ * KR-09 — a result with nothing in it: no seed metrics AND no related rows.
+ * The user received no data, so it is not charged, not counted against the
+ * lookup quota and not written to history (approved 2026-11-25). Distinct from
+ * K3's `isEmpty` (zero related rows), which governs only the cache TTL — a
+ * seed-only result is still data and is billed as before.
+ */
+function hasNoData(seed, related) {
+  return !seed && (!Array.isArray(related) || related.length === 0);
+}
+
 function normalizeCountryCode(input) {
   const raw = (input == null ? '' : String(input)).trim();
   if (!raw) return 'US';
@@ -121,7 +143,7 @@ async function searchKeywords(req, res) {
       });
     }
 
-    const seedKeyword = keyword.trim().toLowerCase();
+    const seedKeyword = normalizeKeyword(keyword);
     // K2: ONE canonical country representation everywhere (see normalizeCountryCode).
     // A non-string country (array/object/number from a hand-rolled client) must
     // fall back rather than throw inside resolveCountry.
@@ -145,6 +167,12 @@ async function searchKeywords(req, res) {
     });
 
     if (cached) {
+      // KR-09: a negatively-cached "no data" row is served free, exactly like
+      // the fresh fetch that produced it.
+      if (hasNoData(cached.seedMetrics, cached.relatedKeywords)) {
+        return res.json({ seedMetrics: null, relatedKeywords: [], totalCount: 0 });
+      }
+
       // Record in workspace history (fire-and-forget)
       // Reset locked=false so re-searching an old locked keyword unlocks it
       KeywordResearchHistory.findOneAndUpdate(
@@ -178,7 +206,7 @@ async function searchKeywords(req, res) {
     // requests so one vendor call serves them all (K6).
     const { seed, related } = await singleFlightSearch(
       `${seedKeyword}|${countryCode}`,
-      () => fetchRelatedKeywords(seedKeyword, countryConfig.locationName, countryConfig.languageCode),
+      () => fetchRelatedKeywords(seedKeyword, countryConfig.countryName),
     );
 
     const totalCount = related.length;
@@ -209,6 +237,17 @@ async function searchKeywords(req, res) {
     );
     if (isEmpty) {
       console.warn(`[keywordController] empty result for "${seedKeyword}" (${countryCode}) — short negative TTL (K3)`);
+    }
+
+    // KR-09: no data delivered → no history row, no quota, no charge.
+    if (hasNoData(seed, related)) {
+      recordObservation('keyword_search', {
+        workspaceNumber: workspace.workspaceNumber,
+        country: countryCode,
+        rows: 0,
+        cacheHit: false,
+      }, req.user?.userId, req.user?.impersonatedBy);
+      return res.json({ seedMetrics: null, relatedKeywords: [], totalCount: 0 });
     }
 
     // Record in workspace history (fire-and-forget)
@@ -248,49 +287,122 @@ async function searchKeywords(req, res) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// GET /:workspaceNumber/keywords/detail?kw=...&country=US
+// GET /:workspaceNumber/keywords/detail?kw=...&country=US[&cacheOnly=1]
 // ═══════════════════════════════════════════════════════════════════════════════
+
+/** Validate + canonicalise the /detail query. Returns { error } or the parts. */
+function parseDetailQuery(query) {
+  const { kw, country } = query || {};
+  if (!kw || typeof kw !== 'string' || !kw.trim()) {
+    return { error: 'kw query parameter is required' };
+  }
+  // C3: same bound as /search — Serper is a real (if unbilled) vendor call.
+  if (kw.trim().length > MAX_KEYWORD_LENGTH) {
+    return { error: `kw must be ${MAX_KEYWORD_LENGTH} characters or fewer` };
+  }
+  const keyword = normalizeKeyword(kw); // KR-17
+  const countryConfig = resolveCountry(typeof country === 'string' && country.trim() ? country : 'United States');
+  const countryCode = normalizeCountryCode(countryConfig.gl); // K2
+  return { keyword, countryConfig, countryCode };
+}
+
+/**
+ * Serve a cached SERP detail, if there is one. Cache hits are FREE — only
+ * fresh fetches (a real Serper call) burn quota; the /cached endpoint enforces
+ * the same rule and customers expect parity.
+ *
+ * Returns true when it answered the request.
+ */
+async function respondFromDetailCache(req, res, keyword, countryCode) {
+  const cached = await KeywordDetail.findOne({
+    keyword,
+    country: countryCode,
+    fetchedAt: { $gte: new Date(Date.now() - CACHE_TTL_MS) },
+  });
+  if (!cached) return false;
+  recordObservation('keyword_detail_opened', {
+    workspaceNumber: req.workspace.workspaceNumber,
+    cacheHit: true,
+  }, req.user?.userId, req.user?.impersonatedBy);
+  res.json({
+    keyword: cached.keyword,
+    serpResults: cached.serpResults,
+    paaQuestions: cached.paaQuestions,
+    fromCache: true,
+  });
+  return true;
+}
+
+/**
+ * Is `keyword` part of a search THIS workspace ran (and paid for)? `from` is
+ * the seed of the result set the detail was opened from. True when the
+ * workspace has an unlocked history entry for that seed + country and the
+ * keyword is the seed itself or one of its cached rows — the same ownership
+ * rule /cached applies (K1).
+ */
+async function workspaceOwnsKeyword(workspaceId, keyword, from, countryCode) {
+  if (!workspaceId || typeof from !== 'string' || !from.trim() || from.length > MAX_KEYWORD_LENGTH) return false;
+  const seed = normalizeKeyword(from);
+  const hist = await KeywordResearchHistory.findOne({
+    workspaceId, seedKeyword: seed, country: countryCode, locked: { $ne: true },
+  }).select('_id').lean();
+  if (!hist) return false;
+  if (keyword === seed) return true;
+  const search = await KeywordSearch.findOne({ seedKeyword: seed, country: countryCode })
+    .select('relatedKeywords.keyword').lean();
+  return !!search?.relatedKeywords?.some((r) => normalizeKeyword(r?.keyword || '') === keyword);
+}
+
+const DETAIL_NOT_CACHED = { error: 'This keyword\'s details have not been loaded yet', code: 'DETAIL_NOT_CACHED' };
+
+/**
+ * Route middleware that runs BEFORE the quota gate on /detail.
+ *
+ * Missed by the QA report: requireQuota sat in front of the cache check, so a
+ * user at their lookup limit got 429 even for details of their own searches
+ * that were already cached and would have cost nothing. For a keyword from a
+ * search this workspace owns (`from`, see workspaceOwnsKeyword), a cache hit
+ * is answered here, free at any quota level. Anything else proceeds to the
+ * quota gate exactly as before (the controller still serves cache hits free
+ * below the limit — the existing policy).
+ *
+ * `cacheOnly=1` (KR-05 / KR-14): the client is restoring a detail view from
+ * the URL (reload, Back/Forward, a shared link) rather than from a click, so
+ * nothing may be spent: a miss answers 404 DETAIL_NOT_CACHED and the page
+ * offers an explicit "Load". Review fix: cacheOnly is honoured only for owned
+ * keywords. Otherwise it answers the same 404 whether or not a cache row
+ * exists, so it cannot be used as a free, unlimited probe of whether some
+ * OTHER tenant researched a keyword.
+ */
+async function serveCachedDetail(req, res, next) {
+  try {
+    const parsed = parseDetailQuery(req.query);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    const cacheOnly = req.query.cacheOnly === '1' || req.query.cacheOnly === 'true';
+    const owned = await workspaceOwnsKeyword(req.workspace?._id, parsed.keyword, req.query.from, parsed.countryCode);
+    if (owned && await respondFromDetailCache(req, res, parsed.keyword, parsed.countryCode)) return undefined;
+    if (cacheOnly) return res.status(404).json(DETAIL_NOT_CACHED);
+    // An owned miss needs no second cache read in the controller.
+    req.keywordDetailQuery = { ...parsed, cacheChecked: owned };
+    return next();
+  } catch (err) {
+    console.error('[keywordController] serveCachedDetail error:', err.message); // K5: generic to client
+    return res.status(500).json({ error: 'Failed to get keyword detail' });
+  }
+}
 
 async function getKeywordDetail(req, res) {
   try {
     const workspace = req.workspace;
 
-    const { kw, country } = req.query;
-    if (!kw || typeof kw !== 'string' || !kw.trim()) {
-      return res.status(400).json({ error: 'kw query parameter is required' });
-    }
+    // Normally pre-parsed (and cache-checked) by serveCachedDetail; direct
+    // callers (tests, any future route) still get the full behaviour.
+    const parsed = req.keywordDetailQuery || parseDetailQuery(req.query);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    const { keyword, countryConfig, countryCode } = parsed;
 
-    // C3: same bound as /search — Serper is a real (if unbilled) vendor call.
-    if (kw.trim().length > MAX_KEYWORD_LENGTH) {
-      return res.status(400).json({ error: `kw must be ${MAX_KEYWORD_LENGTH} characters or fewer` });
-    }
-
-    const keyword = kw.trim().toLowerCase();
-    const countryConfig = resolveCountry(typeof country === 'string' && country.trim() ? country : 'United States');
-    const countryCode = normalizeCountryCode(countryConfig.gl); // K2
-
-    // Check cache (global)
-    const cached = await KeywordDetail.findOne({
-      keyword,
-      country: countryCode,
-      fetchedAt: { $gte: new Date(Date.now() - CACHE_TTL_MS) },
-    });
-
-    if (cached) {
-      // Cache hits are FREE — only fresh fetches (which cost a real Serper
-      // API call) burn quota. The /cached endpoint enforces the same rule
-      // and customers expect parity. Smoking gun: the smoke test showed
-      // /detail incrementing quota even when no Serper call was made.
-      recordObservation('keyword_detail_opened', {
-        workspaceNumber: workspace.workspaceNumber,
-        cacheHit: true,
-      }, req.user?.userId, req.user?.impersonatedBy);
-      return res.json({
-        keyword: cached.keyword,
-        serpResults: cached.serpResults,
-        paaQuestions: cached.paaQuestions,
-        fromCache: true,
-      });
+    if (!parsed.cacheChecked && await respondFromDetailCache(req, res, keyword, countryCode)) {
+      return undefined;
     }
 
     // Fetch from Serper
@@ -321,6 +433,9 @@ async function getKeywordDetail(req, res) {
       keyword,
       serpResults: organic,
       paaQuestions: peopleAlsoAsk,
+      // KR-05/KR-38: tells the client this view used a lookup, so it can
+      // refresh the counter immediately instead of on the next search.
+      fromCache: false,
     });
   } catch (err) {
     console.error('[keywordController] getKeywordDetail error:', err.message); // K5: generic to client
@@ -428,7 +543,7 @@ async function getCachedResults(req, res) {
       return res.status(400).json({ error: 'kw query parameter is required' });
     }
 
-    const seedKeyword = kw.trim().toLowerCase();
+    const seedKeyword = normalizeKeyword(kw); // KR-17: same key the write path uses
     // K2: same canonicalisation as the write paths — previously this
     // uppercased the raw input, so 'GB' and display names never matched the
     // 'UK'-keyed rows written by /search.
@@ -484,6 +599,7 @@ async function getCachedResults(req, res) {
 
 module.exports = {
   searchKeywords,
+  serveCachedDetail,
   getKeywordDetail,
   getSearchHistory,
   deleteSearchHistory,
@@ -492,4 +608,4 @@ module.exports = {
 };
 
 // Exported for tests only (Phase A / plan Part II) — not part of the API.
-module.exports.__test = { normalizeCountryCode, singleFlightSearch, CACHE_TTL_MS };
+module.exports.__test = { normalizeCountryCode, normalizeKeyword, hasNoData, singleFlightSearch, CACHE_TTL_MS };

@@ -27,6 +27,13 @@ const getTierInfo = async (req, res) => {
   try {
     let orgId = req.query.orgId;
 
+    // KR-41: a malformed orgId (repeated as ?orgId=a&orgId=b → an array, or
+    // not an ObjectId — see the CastError branch below) was reported as 500
+    // "Failed to get tier info". It is a client error; say so.
+    if (orgId !== undefined && typeof orgId !== 'string') {
+      return res.status(400).json({ error: 'Invalid orgId' });
+    }
+
     // If no orgId supplied, try personal org
     if (!orgId) {
       const personalOrg = await Organization.findOne({
@@ -258,6 +265,10 @@ const getTierInfo = async (req, res) => {
       creditCosts, creditCostShapes, disabledCommands,
     });
   } catch (err) {
+    // KR-41: Organization.findById('not-an-id') throws a CastError.
+    if (err?.name === 'CastError') {
+      return res.status(400).json({ error: 'Invalid orgId' });
+    }
     console.error('getTierInfo error:', err.message);
     res.status(500).json({ error: 'Failed to get tier info' });
   }

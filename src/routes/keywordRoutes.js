@@ -29,7 +29,12 @@ router.post('/:workspaceNumber/keywords/search', ...rwrKw, requirePermission('ke
 // Get SERP detail for a single keyword (Serper). NOT credit-billed: the SERP
 // fetch maps to serpDeepDive, which is INACTIVE in creditCosts (a distinct
 // metered action isn't built) — it stays entitlement-gated (keywordSearches) only.
-router.get('/:workspaceNumber/keywords/detail', ...rwrKw, requirePermission('keywords.search'), rq('keywordSearches', 'maxKeywordLookupsPerMonth', 'keywordLimitType'), keywordController.getKeywordDetail);
+// serveCachedDetail answers cache hits (free) BEFORE the quota gate for
+// keywords from this workspace's own searches (?from=<seed>), so a user at
+// their limit can still reopen details of research they paid for. Everything
+// else reaches rq() as before.
+const { serveCachedDetail } = keywordController;
+router.get('/:workspaceNumber/keywords/detail', ...rwrKw, requirePermission('keywords.search'), serveCachedDetail, rq('keywordSearches', 'maxKeywordLookupsPerMonth', 'keywordLimitType'), keywordController.getKeywordDetail);
 
 // Research history
 router.get('/:workspaceNumber/keywords/history', ...rwrKw, rp('keywords', 'read'), keywordController.getSearchHistory);

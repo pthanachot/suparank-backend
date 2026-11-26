@@ -1,0 +1,390 @@
+{
+  "source": "https://cdn.dataforseo.com/v3/locations/locations_and_languages_dataforseo_labs_2026_11_02.csv",
+  "note": "Rows for the location codes in src/config/locales.js only. Regenerate from a newer CSV when DataForSEO updates it.",
+  "locations": {
+    "2032": {
+      "location_name": "Argentina",
+      "country_iso_code": "AR",
+      "languages": [
+        "es"
+      ]
+    },
+    "2036": {
+      "location_name": "Australia",
+      "country_iso_code": "AU",
+      "languages": [
+        "en"
+      ]
+    },
+    "2040": {
+      "location_name": "Austria",
+      "country_iso_code": "AT",
+      "languages": [
+        "de"
+      ]
+    },
+    "2050": {
+      "location_name": "Bangladesh",
+      "country_iso_code": "BD",
+      "languages": [
+        "bn"
+      ]
+    },
+    "2056": {
+      "location_name": "Belgium",
+      "country_iso_code": "BE",
+      "languages": [
+        "fr",
+        "nl",
+        "de"
+      ]
+    },
+    "2076": {
+      "location_name": "Brazil",
+      "country_iso_code": "BR",
+      "languages": [
+        "pt"
+      ]
+    },
+    "2124": {
+      "location_name": "Canada",
+      "country_iso_code": "CA",
+      "languages": [
+        "en",
+        "fr"
+      ]
+    },
+    "2152": {
+      "location_name": "Chile",
+      "country_iso_code": "CL",
+      "languages": [
+        "es"
+      ]
+    },
+    "2158": {
+      "location_name": "Taiwan",
+      "country_iso_code": "TW",
+      "languages": [
+        "zh-TW"
+      ]
+    },
+    "2170": {
+      "location_name": "Colombia",
+      "country_iso_code": "CO",
+      "languages": [
+        "es"
+      ]
+    },
+    "2203": {
+      "location_name": "Czechia",
+      "country_iso_code": "CZ",
+      "languages": [
+        "cs"
+      ]
+    },
+    "2208": {
+      "location_name": "Denmark",
+      "country_iso_code": "DK",
+      "languages": [
+        "da"
+      ]
+    },
+    "2246": {
+      "location_name": "Finland",
+      "country_iso_code": "FI",
+      "languages": [
+        "fi"
+      ]
+    },
+    "2250": {
+      "location_name": "France",
+      "country_iso_code": "FR",
+      "languages": [
+        "fr"
+      ]
+    },
+    "2276": {
+      "location_name": "Germany",
+      "country_iso_code": "DE",
+      "languages": [
+        "de"
+      ]
+    },
+    "2300": {
+      "location_name": "Greece",
+      "country_iso_code": "GR",
+      "languages": [
+        "el",
+        "en"
+      ]
+    },
+    "2344": {
+      "location_name": "Hong Kong",
+      "country_iso_code": "HK",
+      "languages": [
+        "en",
+        "zh-TW"
+      ]
+    },
+    "2348": {
+      "location_name": "Hungary",
+      "country_iso_code": "HU",
+      "languages": [
+        "hu"
+      ]
+    },
+    "2356": {
+      "location_name": "India",
+      "country_iso_code": "IN",
+      "languages": [
+        "en",
+        "hi"
+      ]
+    },
+    "2360": {
+      "location_name": "Indonesia",
+      "country_iso_code": "ID",
+      "languages": [
+        "en",
+        "id"
+      ]
+    },
+    "2372": {
+      "location_name": "Ireland",
+      "country_iso_code": "IE",
+      "languages": [
+        "en"
+      ]
+    },
+    "2376": {
+      "location_name": "Israel",
+      "country_iso_code": "IL",
+      "languages": [
+        "he",
+        "ar"
+      ]
+    },
+    "2380": {
+      "location_name": "Italy",
+      "country_iso_code": "IT",
+      "languages": [
+        "it"
+      ]
+    },
+    "2392": {
+      "location_name": "Japan",
+      "country_iso_code": "JP",
+      "languages": [
+        "ja"
+      ]
+    },
+    "2404": {
+      "location_name": "Kenya",
+      "country_iso_code": "KE",
+      "languages": [
+        "en"
+      ]
+    },
+    "2410": {
+      "location_name": "South Korea",
+      "country_iso_code": "KR",
+      "languages": [
+        "ko"
+      ]
+    },
+    "2458": {
+      "location_name": "Malaysia",
+      "country_iso_code": "MY",
+      "languages": [
+        "en",
+        "ms"
+      ]
+    },
+    "2484": {
+      "location_name": "Mexico",
+      "country_iso_code": "MX",
+      "languages": [
+        "es"
+      ]
+    },
+    "2528": {
+      "location_name": "Netherlands",
+      "country_iso_code": "NL",
+      "languages": [
+        "nl"
+      ]
+    },
+    "2554": {
+      "location_name": "New Zealand",
+      "country_iso_code": "NZ",
+      "languages": [
+        "en"
+      ]
+    },
+    "2566": {
+      "location_name": "Nigeria",
+      "country_iso_code": "NG",
+      "languages": [
+        "en"
+      ]
+    },
+    "2578": {
+      "location_name": "Norway",
+      "country_iso_code": "NO",
+      "languages": [
+        "nb"
+      ]
+    },
+    "2586": {
+      "location_name": "Pakistan",
+      "country_iso_code": "PK",
+      "languages": [
+        "en",
+        "ur"
+      ]
+    },
+    "2604": {
+      "location_name": "Peru",
+      "country_iso_code": "PE",
+      "languages": [
+        "es"
+      ]
+    },
+    "2608": {
+      "location_name": "Philippines",
+      "country_iso_code": "PH",
+      "languages": [
+        "en",
+        "tl"
+      ]
+    },
+    "2616": {
+      "location_name": "Poland",
+      "country_iso_code": "PL",
+      "languages": [
+        "pl"
+      ]
+    },
+    "2620": {
+      "location_name": "Portugal",
+      "country_iso_code": "PT",
+      "languages": [
+        "pt"
+      ]
+    },
+    "2642": {
+      "location_name": "Romania",
+      "country_iso_code": "RO",
+      "languages": [
+        "ro"
+      ]
+    },
+    "2682": {
+      "location_name": "Saudi Arabia",
+      "country_iso_code": "SA",
+      "languages": [
+        "ar",
+        "en"
+      ]
+    },
+    "2702": {
+      "location_name": "Singapore",
+      "country_iso_code": "SG",
+      "languages": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "2704": {
+      "location_name": "Vietnam",
+      "country_iso_code": "VN",
+      "languages": [
+        "en",
+        "vi"
+      ]
+    },
+    "2710": {
+      "location_name": "South Africa",
+      "country_iso_code": "ZA",
+      "languages": [
+        "en"
+      ]
+    },
+    "2724": {
+      "location_name": "Spain",
+      "country_iso_code": "ES",
+      "languages": [
+        "es"
+      ]
+    },
+    "2752": {
+      "location_name": "Sweden",
+      "country_iso_code": "SE",
+      "languages": [
+        "sv"
+      ]
+    },
+    "2756": {
+      "location_name": "Switzerland",
+      "country_iso_code": "CH",
+      "languages": [
+        "de",
+        "fr",
+        "it"
+      ]
+    },
+    "2764": {
+      "location_name": "Thailand",
+      "country_iso_code": "TH",
+      "languages": [
+        "th"
+      ]
+    },
+    "2784": {
+      "location_name": "United Arab Emirates",
+      "country_iso_code": "AE",
+      "languages": [
+        "ar",
+        "en"
+      ]
+    },
+    "2792": {
+      "location_name": "Turkiye",
+      "country_iso_code": "TR",
+      "languages": [
+        "tr"
+      ]
+    },
+    "2804": {
+      "location_name": "Ukraine",
+      "country_iso_code": "UA",
+      "languages": [
+        "uk",
+        "ru"
+      ]
+    },
+    "2818": {
+      "location_name": "Egypt",
+      "country_iso_code": "EG",
+      "languages": [
+        "ar",
+        "en"
+      ]
+    },
+    "2826": {
+      "location_name": "United Kingdom",
+      "country_iso_code": "GB",
+      "languages": [
+        "en"
+      ]
+    },
+    "2840": {
+      "location_name": "United States",
+      "country_iso_code": "US",
+      "languages": [
+        "en",
+        "es"
+      ]
+    }
+  }
+}

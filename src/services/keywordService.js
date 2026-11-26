@@ -51,14 +51,49 @@ function filterSerpFeatures(serpItemTypes) {
 // ─── DataForSEO: Related Keywords ────────────────────────────────────────────
 
 /**
+ * KR-02: DataForSEO Labs language codes that differ from a country's default
+ * CONTENT language (COUNTRY_LOCALES.languageCode, which content analysis also
+ * uses and must keep). Labs publishes no plain "zh" or "no": Taiwan and Hong
+ * Kong are served only as "zh-TW", Norway only as "nb". Sending the content
+ * code made every Taiwan / Hong Kong search a task error (surfaced as a 500).
+ *
+ * Verified against the Labs locations_and_languages CSV dated 2026-11-02; the
+ * `dataforseo-location-codes` smoke probe re-checks it live.
+ */
+const LABS_LANGUAGE_OVERRIDES = Object.freeze({ TW: 'zh-TW', HK: 'zh-TW', NO: 'nb' });
+
+/**
+ * KR-52: related_keywords returns ~8 rows at its default depth of 1, so the
+ * `limit: 100` below never had anything to cap and every search showed 6-8
+ * keywords. Depth 2 returns up to ~72. Billing is unchanged in kind (1 credit
+ * per delivered row, capped at 50, Free count-gated) — approved 2026-11-25.
+ */
+const RELATED_KEYWORDS_DEPTH = 2;
+
+/**
+ * The location + language pair a Labs request needs for one country.
+ *
+ * KR-02: location_CODE, not location_name. Our display names drift from the
+ * vendor's (it lists Turkey as "Turkiye", Czech Republic as "Czechia"), and a
+ * name it doesn't know fails the whole task. The numeric codes are stable.
+ *
+ * @param {{ country?: string, locationCode: number, languageCode: string }} countryConfig
+ */
+function labsLocale(countryConfig) {
+  return {
+    location_code: countryConfig.locationCode,
+    language_code: LABS_LANGUAGE_OVERRIDES[countryConfig.country] || countryConfig.languageCode,
+  };
+}
+
+/**
  * Fetch related keywords from DataForSEO Labs.
  *
  * @param {string} seedKeyword
- * @param {string} locationName - e.g. "United States"
- * @param {string} languageCode - e.g. "en"
+ * @param {string} countryName - display name, e.g. "United States" (unknown → US)
  * @returns {Promise<{ seed: Object|null, related: Object[] }>}
  */
-async function fetchRelatedKeywords(seedKeyword, locationName = 'United States', languageCode = 'en') {
+async function fetchRelatedKeywords(seedKeyword, countryName = 'United States') {
   const login = process.env.DATAFORSEO_LOGIN;
   const password = process.env.DATAFORSEO_PASSWORD;
   if (!login || !password) throw new Error('DataForSEO credentials not configured');
@@ -75,8 +110,8 @@ async function fetchRelatedKeywords(seedKeyword, locationName = 'United States',
       },
       body: JSON.stringify([{
         keyword: seedKeyword,
-        location_name: locationName,
-        language_code: languageCode,
+        ...labsLocale(resolveCountry(countryName)),
+        depth: RELATED_KEYWORDS_DEPTH,
         limit: 100,
         include_seed_keyword: true,
         include_serp_info: true,
@@ -120,15 +155,23 @@ async function fetchRelatedKeywords(seedKeyword, locationName = 'United States',
     }
 
     // Extract related keywords
+    // KR-52: at depth 2 the vendor walks several "related searches" branches,
+    // and one keyword can be reached from more than one of them. Keep the
+    // first occurrence only: a duplicate row would be billed (1 credit per
+    // row) and rendered twice.
+    const seen = new Set();
     for (const item of items) {
       const kd = item.keyword_data;
       if (!kd) continue;
       const mapped = mapDataForSEOKeyword(kd);
+      const key = mapped.keyword.toLowerCase();
       // Skip the seed keyword in related list
-      if (mapped.keyword.toLowerCase() === seedKeyword.toLowerCase()) {
+      if (key === seedKeyword.toLowerCase()) {
         if (!seed) seed = mapped;
         continue;
       }
+      if (seen.has(key)) continue;
+      seen.add(key);
       related.push(mapped);
     }
 
@@ -149,20 +192,35 @@ function mapDataForSEOKeyword(kd) {
 
   // monthly_searches: array of { year, month, search_volume } → sorted chronologically → number[]
   let monthlySearches = [];
+  // KR-36: the months those values belong to ("YYYY-MM", same order), so the
+  // chart can label the real months instead of counting back from today.
+  // Empty when any entry lacks a usable year/month — a partial label set
+  // would misalign every point after the gap.
+  let monthlyPeriods = [];
   if (Array.isArray(info.monthly_searches)) {
-    monthlySearches = [...info.monthly_searches]
+    const months = [...info.monthly_searches]
       .filter((m) => m != null && typeof m === 'object')
-      .sort((a, b) => (a.year - b.year) || (a.month - b.month))
-      .map((m) => m.search_volume ?? 0);
+      .sort((a, b) => (a.year - b.year) || (a.month - b.month));
+    monthlySearches = months.map((m) => m.search_volume ?? 0);
+    const datable = months.every((m) => Number.isInteger(m.year) && Number.isInteger(m.month) && m.month >= 1 && m.month <= 12);
+    monthlyPeriods = datable ? months.map((m) => `${m.year}-${String(m.month).padStart(2, '0')}`) : [];
   }
+
+  // KR-07: a missing difficulty is UNKNOWN, not 0. Defaulting to 0 rendered
+  // "0 Easy" for head terms with millions of searches in most non-US markets.
+  const difficulty = props.keyword_difficulty;
+  // KR-50: a missing intent is unknown too; it used to be reported as
+  // "informational", which the UI could not tell apart from a real label.
+  const intent = typeof intentInfo.main_intent === 'string' ? intentInfo.main_intent.trim().toLowerCase() : '';
 
   return {
     keyword: kd.keyword || '',
     searchVolume: info.search_volume ?? 0,
-    keywordDifficulty: props.keyword_difficulty ?? 0,
+    keywordDifficulty: Number.isFinite(difficulty) ? difficulty : null,
     cpc: info.cpc ?? 0,
-    searchIntent: (intentInfo.main_intent || 'informational').toLowerCase(),
+    searchIntent: intent || null,
     monthlySearches,
+    monthlyPeriods,
     serpFeatures: filterSerpFeatures(serp.serp_item_types),
     isQuestion: isQuestionKeyword(kd.keyword || ''),
   };
@@ -266,6 +324,9 @@ module.exports = {
   resolveCountry,
   fetchRelatedKeywords,
   fetchSerpResults,
+  labsLocale,
   SUPPORTED_COUNTRIES,
   DATAFORSEO_UNSUPPORTED_COUNTRIES,
+  LABS_LANGUAGE_OVERRIDES,
+  RELATED_KEYWORDS_DEPTH,
 };

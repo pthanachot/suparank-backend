@@ -254,8 +254,9 @@ planSchema.statics.approveAndReconcile = async function (planId, userId) {
  * aside (/plan/withdraw) or discarded (/plan/reject): the one it was in before
  * it entered plan mode for `plan` (QA R5 follow-up N1: enteredFromMode). A
  * finished draft sat in chat mode, an unfinished one in execute mode. For a
- * plan made before the field, `isFinished(revived)` decides (the run-end
- * rule): chat when the draft reads as finished, else execute.
+ * plan made before the field, the caller's `isFinished(revived)` decides:
+ * chat when it holds, else execute (planController.finishedDraftCheck: only a
+ * draft a system limit cut short goes back on the draft path, QA R6 N1).
  */
 async function modeBeforePlanning(plan, revived, isFinished) {
   if (plan.enteredFromMode === 'chat' || plan.enteredFromMode === 'execute') return plan.enteredFromMode;
@@ -362,9 +363,8 @@ planSchema.statics.archiveAndReconcile = async function (planId) {
  *     an unfinished one sat in execute mode, so Continue writing picks it up.
  *     Execute mode for a finished draft made every typed edit a draft run
  *     ("Writing your draft.", the "Your draft is ready" toast again) and closed
- *     /plan until a Reopen. Plans made before the field fall back to
- *     `isFinished(prior)` (the run-end rule), which reads a draft whose
- *     headings were edited since (/super-headings) as unfinished.
+ *     /plan until a Reopen. Plans made before the field fall back to the
+ *     caller's `isFinished(prior)` (see modeBeforePlanning).
  *   - The unwritten outline is archived (it stays in the plan history).
  * The article ends on an outline that already produced its generation (or on
  * none), so no run becomes a free regeneration (isPlanArticleWrite needs

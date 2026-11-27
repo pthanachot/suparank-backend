@@ -107,6 +107,8 @@ async function runAgent({ content, quota, events = [], creditContext, body, work
     for (const m of ['pushDocument', 'pushBrief', 'pushContextFiles', 'pushBrandVoice', 'pushImageStyle', 'pushMode', 'pushPlan', 'pushCFSConfig']) {
       stub(writingEngine, m, async () => {});
     }
+    // QA R6 (N1): the mode the engine session is given (it picks the strategy).
+    stub(writingEngine, 'pushMode', async (_s, mode) => { captured.pushedMode = mode; });
     stub(writingEngine, 'createSession', async () => `sess-${content._id}`);
     stub(writingEngine, 'getEngineCapabilities', async () => ({ imageStorage: 'b2' }));
     stub(writingEngine, 'startAgent', async (_s, _g, _t, _m, _sig, allowedTools, mode) => {
@@ -240,7 +242,8 @@ test('B91 review S2: an agent run that creditGate let through without an org is 
     // creditGate fails open with no org when deduction is off for the feature.
     creditContext: { orgId: undefined, deductionEnabled: false },
     setup: (stub) => personalOrg(stub),
-    body: { goal: 'What is this article about?', mode: 'freeform' },
+    // The outline's draft (QA R6: a typed question is not slot-gated).
+    body: { goal: 'Write the full draft from the approved plan.', mode: 'execute' },
   });
   assert.equal(res.statusCode, 429, JSON.stringify(res.jsonBody));
   assert.equal(res.jsonBody.code, 'ARTICLE_LIMIT_REACHED');
@@ -250,10 +253,10 @@ test('B91 review S2: an agent run that creditGate let through without an org is 
 
 // ─── B91: an article already stuck, and the way out ──────────
 
-test('B91: a run under an unwritten outline at the limit says why and is offered the way out', async () => {
+test('B91: the draft of an unwritten outline at the limit says why and is offered the way out', async () => {
   for (const body of [
-    { goal: 'Fix grammar', mode: 'sequential', commandName: 'grammar' },
-    { goal: 'What is this article about?', mode: 'freeform' },
+    { goal: 'Write the full draft from the approved plan.', mode: 'execute' }, // Write the draft / Continue writing
+    { goal: 'Write the full draft from the approved plan.', mode: 'sequential' }, // the pre-B64 editor's Write the draft
   ]) {
     const { res, captured } = await runAgent({ content: article1({ mode: 'execute', activePlanId: V2 }), quota: FREE_FULL, body });
     assert.equal(res.statusCode, 429);
@@ -263,6 +266,27 @@ test('B91: a run under an unwritten outline at the limit says why and is offered
     assert.match(res.jsonBody.error, /new outline/);
     assert.equal(captured.preDeduct, null, '0 credits');
     assert.equal(captured.startAgent, null, 'engine never started');
+  }
+});
+
+// QA R6 (B91 re-test): the article quota applies to drafting only. Under an
+// unwritten outline at the limit, every command and a plain question used to
+// be refused ("the outline's article write"); they run now, as ordinary runs
+// with the engine in chat mode, and they use no article.
+test('B91 R6: under an unwritten outline at the limit, a command and a question still run, and use no article', async () => {
+  for (const body of [
+    { goal: 'Fix grammar', mode: 'sequential', commandName: 'grammar' },
+    { goal: 'What is this article about?', mode: 'freeform' },
+  ]) {
+    const { res, captured } = await runAgent({
+      content: article1({ mode: 'execute', activePlanId: V2 }), quota: FREE_FULL, body,
+      events: [{ type: 'document_diff', patches: [{ op: 'replace' }] }, { type: 'complete', completion: { stopReason: 'done', documentChanged: true } }],
+    });
+    assert.equal(res.statusCode, 200, `${body.mode}: ${JSON.stringify(res.jsonBody)}`);
+    assert.ok(captured.startAgent, 'engine started');
+    assert.equal(captured.pushedMode, 'chat', 'never the plan-draft strategy');
+    assert.notEqual(captured.startAgent.mode, 'execute');
+    assert.equal(captured.incremented + captured.slotClaims, 0, 'no article used');
   }
 });
 
@@ -292,7 +316,7 @@ test('B91 follow-up E5: a never-analysed draft on an approved outline is not tol
     assert.equal(res.jsonBody.error, "You've used all 3 articles included in the free plan. Upgrade to keep writing. Paid plans start at 20 articles per month.");
   }
   // The two "another one" sentences stay where an article was already used.
-  const onNewOutline = await runAgent({ content: article1({ mode: 'execute', activePlanId: V2 }), quota: FREE_FULL, body: { goal: 'Fix grammar', mode: 'sequential', commandName: 'grammar' } });
+  const onNewOutline = await runAgent({ content: article1({ mode: 'execute', activePlanId: V2 }), quota: FREE_FULL, body: { goal: 'Write the full draft from the approved plan.', mode: 'execute' } });
   assert.match(onNewOutline.res.jsonBody.error, / Writing the article from its new outline would use another one\. /);
   const regen = await runAgent({ content: article1({ mode: 'chat', activePlanId: null }), quota: FREE_FULL, body: { goal: 'Write it again', mode: 'freeform', intent: 'auto-write' } });
   assert.equal(regen.res.statusCode, 429);
@@ -337,9 +361,10 @@ const draftOf = (headings) => [
   ...headings.flatMap((h, i) => [{ id: `h${i}`, type: 'h2', text: h }, { id: `p${i}`, type: 'p', text: words(`w${i}x`, 160) }]),
 ];
 
-test('B91 way out: /plan/withdraw puts a stuck article whose draft is unfinished back on its outline, on the draft path', () => withStubs(async (stub) => {
-  // One of the two planned sections is written: Continue writing picks it up.
-  const content = article1({ _id: 'c1', mode: 'execute', activePlanId: V2, blocks: draftOf([V1_SECTIONS[0].heading]) });
+test('B91 way out: /plan/withdraw puts a stuck article whose draft was cut short back on its outline, on the draft path', () => withStubs(async (stub) => {
+  // One of the two planned sections is written, and a system limit cut the
+  // draft short: Continue writing picks it up.
+  const content = article1({ _id: 'c1', mode: 'execute', activePlanId: V2, articleGenIncomplete: true, articleGenCoveredCount: 0, blocks: draftOf([V1_SECTIONS[0].heading]) });
   const v1 = planRow({ _id: V1, version: 1, status: 'superseded', sections: V1_SECTIONS });
   const v2 = planRow({ _id: V2, version: 2, status: 'approved' });
   const { res, writes } = await runWithdraw(stub, { content, plans: [v1, v2] });
@@ -392,14 +417,42 @@ test('B91 integration F3: isDraftComplete is the run-end rule (every planned sec
   assert.equal(isDraftComplete('# T', null), false);
 });
 
-test('B91 integration F3: a completeness check that fails keeps the draft path, and the way out still works', () => withStubs(async (stub) => {
-  // A legacy outline whose sections the drift check cannot read.
-  const content = article1({ _id: 'c1', mode: 'execute', activePlanId: V2, blocks: draftOf(V1_SECTIONS.map((s) => s.heading)) });
-  const v1 = planRow({ _id: V1, version: 1, status: 'superseded', sections: [null] });
-  const { res } = await runWithdraw(stub, { content, plans: [v1, planRow({ _id: V2, version: 2, status: 'approved' })] });
-  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
-  assert.equal(res.body.mode, 'execute');
+// QA R6 (N1): the tester's article 1. Its new outline was approved before the
+// mode was recorded on plans, and its finished draft's headings had been
+// edited since. The heading match read the draft as unfinished, so withdraw
+// put it back on the draft path and the next question ("Question only, do not
+// edit anything") wrote the outline's "missing" sections. Without a recorded
+// mode only a draft a system limit cut short goes back on the draft path.
+test('B91 R6 N1: a plan made before the field, on a draft whose headings were edited, goes back to chat mode', () => withStubs(async (stub) => {
+  for (const blocks of [renamedDraft(), draftOf([V1_SECTIONS[0].heading]), draftOf(V1_SECTIONS.map((s) => s.heading))]) {
+    const content = article1({ _id: 'c1', mode: 'execute', activePlanId: V2, blocks });
+    // An outline the heading match could not even read changes nothing either.
+    for (const sections of [V1_SECTIONS, [null]]) {
+      const v1 = planRow({ _id: V1, version: 1, status: 'superseded', sections });
+      const { res, writes } = await runWithdraw(stub, { content, plans: [v1, planRow({ _id: V2, version: 2, status: 'approved' })] });
+      assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+      assert.equal(res.body.mode, 'chat');
+      assert.equal(String(res.body.currentPlan._id), V1, 'still on the outline it was written from');
+      assert.deepEqual(writes[0].update, { $set: { mode: 'chat', activePlanId: V1 } });
+    }
+  }
 }));
+
+test('B91 R6 N1: right after the way out, the question is an ordinary run on the restored outline, in either mode', async () => {
+  // Chat mode (a finished draft), and execute mode (a cut-short one, or a plan
+  // recorded from execute mode): a typed question never drafts.
+  for (const mode of ['chat', 'execute']) {
+    const { res, captured } = await runAgent({
+      content: article1({ mode, activePlanId: V1, blocks: renamedDraft() }),
+      quota: FREE_FULL,
+      body: { goal: 'Question only, do not edit anything: how many H2 headings are there?', mode: 'freeform' },
+      events: [{ type: 'text_delta', textDelta: 'There are 2.' }, { type: 'complete', completion: { stopReason: 'done', documentChanged: false } }],
+    });
+    assert.equal(res.statusCode, 200, JSON.stringify(res.jsonBody));
+    assert.equal(captured.pushedMode, 'chat', `${mode}: the engine never gets execute mode for it`);
+    assert.equal(captured.startAgent.mode, 'freeform');
+  }
+});
 
 test('B91 integration F3: a draft a system limit cut short stays on the draft path, even when it reads complete', () => withStubs(async (stub) => {
   const content = article1({ _id: 'c1', mode: 'execute', activePlanId: V2, articleGenIncomplete: true, articleGenCoveredCount: 0, blocks: draftOf(V1_SECTIONS.map((s) => s.heading)) });
@@ -564,14 +617,15 @@ test('B91 follow-up: discarding a revision reopened from execute mode goes back 
   assert.deepEqual(writes[0].update, { $set: { mode: 'execute', activePlanId: V1 } });
 }));
 
-test('B91 follow-up: a revision made before the field falls back to the drift check, like withdraw', () => withStubs(async (stub) => {
-  // A finished draft whose headings match its outline: chat mode.
-  let r = await runDiscard(stub, { content: reopened({ blocks: draftOf(V1_SECTIONS.map((s) => s.heading)) }), revision: revisionV2(), parent: supersededV1() });
-  assert.equal(r.res.body.mode, 'chat');
-  // An unfinished draft, and one a system limit cut short: the draft path.
-  r = await runDiscard(stub, { content: reopened({ blocks: draftOf([V1_SECTIONS[0].heading]) }), revision: revisionV2(), parent: supersededV1() });
-  assert.equal(r.res.body.mode, 'execute');
-  r = await runDiscard(stub, { content: reopened({ articleGenIncomplete: true, blocks: draftOf(V1_SECTIONS.map((s) => s.heading)) }), revision: revisionV2(), parent: supersededV1() });
+test('B91 follow-up: a revision made before the field falls back like withdraw (R6: only a cut-short draft takes the draft path)', () => withStubs(async (stub) => {
+  // A finished draft, one whose headings were edited, one with a section
+  // missing: chat mode on the outline.
+  for (const blocks of [draftOf(V1_SECTIONS.map((s) => s.heading)), renamedDraft(), draftOf([V1_SECTIONS[0].heading])]) {
+    const r = await runDiscard(stub, { content: reopened({ blocks }), revision: revisionV2(), parent: supersededV1() });
+    assert.equal(r.res.body.mode, 'chat');
+  }
+  // One a system limit cut short: the draft path.
+  const r = await runDiscard(stub, { content: reopened({ articleGenIncomplete: true, blocks: draftOf(V1_SECTIONS.map((s) => s.heading)) }), revision: revisionV2(), parent: supersededV1() });
   assert.equal(r.res.body.mode, 'execute');
 }));
 

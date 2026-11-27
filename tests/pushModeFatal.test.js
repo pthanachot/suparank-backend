@@ -83,6 +83,29 @@ test('a failed pushMode ABORTS setup when the mode is execute', async () => {
   }
 });
 
+// QA R6 (N1): execute mode only for a draft run. Any other run on an article
+// in execute mode (a typed question, a command, a chat turn) gets chat mode, so
+// the engine never picks ExecuteModeStrategy (write the outline) for it; a lost
+// push there is fatal too, since a reused session may still be in execute mode.
+test('an article in execute mode gets execute mode for a draft run only, and a lost chat push there is fatal', async () => {
+  const pushed = [];
+  let restore = stubEngine({ createSession: async () => 'sess-x', pushMode: async (_s, mode) => { pushed.push(mode); } });
+  try {
+    await aiController.setupSession(makeContent('c-exec-question', 'execute'));
+    await aiController.setupSession(makeContent('c-exec-draft', 'execute'), { draftRun: true });
+    await aiController.setupSession(makeContent('c-chat-draft', 'chat'), { draftRun: true });
+    assert.deepEqual(pushed, ['chat', 'execute', 'chat']);
+  } finally {
+    restore();
+  }
+  restore = stubEngine({ createSession: async () => 'sess-y', pushMode: async () => { throw new Error('engine refused mode'); } });
+  try {
+    await assert.rejects(() => aiController.setupSession(makeContent('c-exec-lost', 'execute')), /engine refused mode/);
+  } finally {
+    restore();
+  }
+});
+
 test('a failed pushMode is still NON-fatal for chat', async () => {
   const restore = stubEngine({
     createSession: async () => 'sess-chat',

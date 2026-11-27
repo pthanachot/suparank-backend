@@ -188,6 +188,8 @@ test('article limit: 429 ARTICLE_LIMIT_REACHED with the plan copy', async () => 
   const { res, captured } = await run('agent', {
     content: makeContent({ mode: 'execute', activePlanId: P2, articleGeneratedAt: new Date('2026-01-01'), articleGeneratedPlanId: P1, blocks: [] }),
     quota: { tier: 'free', limit: 3, limitType: 'lifetime', used: 3 },
+    // The new outline's draft (Write the draft); QA R6: a typed message is not slot-gated.
+    body: { goal: 'Write the full draft from the approved plan.', mode: 'execute' },
   });
   assert.equal(res.statusCode, 429);
   assert.equal(res.jsonBody.code, 'ARTICLE_LIMIT_REACHED');

@@ -64,6 +64,9 @@ function curateBenchmark(brief) {
     avgH3Count: stats.avg_h3_count || 0,
     avgInternalLinks: stats.avg_internal_links || 0,
     avgExternalLinks: stats.avg_external_links || 0,
+    // QA R6 N2: the engine counted main-content links only (absent on older
+    // engines, which counted navigation and footer links too).
+    ...(stats.links_in_body === true ? { linksInBody: true } : {}),
     avgImages: stats.avg_images || 0,
     // QA B41: the engine now reports these (optional; absent on older builds
     // and on cached analyses → 0, the previous hard-coded value).

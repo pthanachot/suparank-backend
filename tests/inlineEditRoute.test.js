@@ -380,3 +380,60 @@ test('402 when the balance vanished: nothing settled', async () => {
     assert.strictEqual(settled, 0);
   } finally { s.restore(); creditService.preDeduct = savedPre; creditService.settle = savedSettle; }
 });
+
+// ─── QA R6 N11: a reply that only repeats the words around the selection ───
+//
+// Expand on the fragment "There are" in "There are two errors in this
+// sentence." returned "two errors in this sentence.", the words that follow.
+// The editor (set D) drops repeated neighbour words and changes nothing when
+// none are left; the route charged 1 for it. It now decides first, on the
+// plain text around the selection the editor sends.
+const { trimRepeatedNeighbours, repeatsOnlySurroundings, REPEAT_ONLY_ERROR } = require('../src/services/inlineEditValidation');
+
+test('N11: trimRepeatedNeighbours is the editor\'s rule (set D\'s qaR6EditorD cases)', () => {
+  const after = ' two errors in this sentence.';
+  assert.strictEqual(trimRepeatedNeighbours('two errors in this sentence.', '', after), '');
+  assert.strictEqual(trimRepeatedNeighbours('There are clearly two errors in this sentence.', '', after), 'There are clearly');
+  assert.strictEqual(trimRepeatedNeighbours('In this text, there are', 'Note: in this text,', ' two errors'), 'there are');
+  assert.strictEqual(trimRepeatedNeighbours('There are, in fact, two', '', after), 'There are, in fact, two');
+  assert.strictEqual(trimRepeatedNeighbours('There are **two errors**', '', ' two errors here'), 'There are **two errors**');
+  assert.strictEqual(trimRepeatedNeighbours('There are several', '', after), 'There are several');
+});
+
+test('N11: only an all-repeat reply counts; no surroundings (an older editor) decides nothing', () => {
+  assert.strictEqual(repeatsOnlySurroundings('two errors in this sentence.', '', ' two errors in this sentence.'), true);
+  assert.strictEqual(repeatsOnlySurroundings('There are clearly two errors in this sentence.', '', ' two errors in this sentence.'), false);
+  assert.strictEqual(repeatsOnlySurroundings('two errors in this sentence.', undefined, undefined), false);
+  assert.strictEqual(repeatsOnlySurroundings('two errors in this sentence.', '', ''), false);
+  assert.strictEqual(repeatsOnlySurroundings('two errors', 'x'.repeat(8001), ' two errors'), false, 'oversized surroundings are not read');
+});
+
+test('N11 cost 0: an Expand reply that only repeats the next words is a 422 and is not charged', async () => {
+  const { res, ledger } = await runCharged({
+    body: { ...MD, selectedText: 'There are', context: 'There are two errors in this sentence.', textBefore: '', textAfter: ' two errors in this sentence.' },
+    inlineEdit: async () => ({ editedText: 'two errors in this sentence.', usage: { input_tokens: 900, output_tokens: 30 } }),
+  });
+  assert.strictEqual(res.statusCode, 422);
+  assert.strictEqual(res.body.error, REPEAT_ONLY_ERROR);
+  assert.strictEqual(res.body.code, 'repeat_only');
+  assert.deepStrictEqual(ledger, { reserved: [], settled: [] });
+});
+
+test('N11 charged 1: a reply that expands and runs into the next words still changes the text', async () => {
+  const { res, ledger } = await runCharged({
+    body: { ...MD, selectedText: 'There are', context: 'There are two errors in this sentence.', textBefore: '', textAfter: ' two errors in this sentence.' },
+    inlineEdit: async () => ({ editedText: 'There are clearly two errors in this sentence.' }),
+  });
+  assert.strictEqual(res.statusCode, 200);
+  assert.strictEqual(res.body.editedText, 'There are clearly two errors in this sentence.', 'the reply is returned as is; the editor trims it');
+  assert.deepStrictEqual(ledger, { reserved: [1], settled: [1] });
+});
+
+test('N11 old editor: the same repeat with no surroundings sent is charged as before', async () => {
+  const { res, ledger } = await runCharged({
+    body: { ...MD, selectedText: 'There are', context: 'There are two errors in this sentence.' },
+    inlineEdit: async () => ({ editedText: 'two errors in this sentence.' }),
+  });
+  assert.strictEqual(res.statusCode, 200);
+  assert.deepStrictEqual(ledger, { reserved: [1], settled: [1] });
+});

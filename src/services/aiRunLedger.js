@@ -269,6 +269,22 @@ async function endRun(runId, { aborted = false, userStopped = false, settledCred
   }
 }
 
+/**
+ * QA R6 (set F item 2): the server saw that this run's edits never reached
+ * the editor (a review run that ended on an engine error the editor stops
+ * at), and settled it as not received. Recorded as the outcome "discarded" so
+ * the catch-up banner never offers it and the first-report-wins rule keeps
+ * any later report from changing it. Best effort.
+ */
+async function markUndelivered(runId, now = Date.now()) {
+  if (!runId || !ready()) return;
+  try {
+    await store.claim({ runId, outcome: '' }, { outcome: 'discarded', outcomeAt: new Date(now) });
+  } catch (e) {
+    console.warn('[ai-run] undelivered mark failed:', e.message);
+  }
+}
+
 // ─── credit hold ────────────────────────────────────────────────
 
 /**
@@ -519,7 +535,7 @@ async function outcomeFor(runId) {
 module.exports = {
   OUTCOMES, NOT_DELIVERED, HOLD_MS, OUTCOME_WINDOW_MS, HOLDABLE_CLASSES,
   isHoldable, creditsForOutcome, checkOutcome, shouldOfferCatchUp,
-  startRun, readStopRequest, requestStop, markUserStopped, endRun,
+  startRun, readStopRequest, requestStop, markUserStopped, endRun, markUndelivered,
   holdReservation, expireHold, recordOutcome, outcomeFor,
   claimReducedSlot, reducedForRun, noteOwnerSave, recoverHolds, reducedPerDay,
   REDUCED_PER_DAY_DEFAULT, REDUCED_WINDOW_MS, RECOVERY_MARGIN_MS, LIMIT_MESSAGE, SAVED_MESSAGE,

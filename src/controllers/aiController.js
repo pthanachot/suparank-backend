@@ -17,7 +17,7 @@ const { toGoPlan } = require('../services/planSerializer');
 const imageStorage = require('../services/imageStorage');
 const creditService = require('../services/creditService');
 const { resolveCredits, INLINE_EDIT_PRICE_KEY, inlineEditCredits } = require('../config/creditRules');
-const { inlineReplyProblem } = require('../services/inlineEditValidation');
+const { inlineReplyProblem, repeatsOnlySurroundings, REPEAT_ONLY_ERROR } = require('../services/inlineEditValidation');
 const { classifyAgentRun, isPlanArticleWrite, resolveAgentRun, commandDeliverable, engineAgentParams, isDraftRun } = require('../config/agentBilling');
 const { computeSettlement } = require('../services/billing/computeSettlement');
 const aiRunLedger = require('../services/aiRunLedger');
@@ -220,7 +220,7 @@ const EMPTY_CHUNK = Buffer.alloc(0);
 // past this bound is forwarded as it stands and not parsed (see addChunk).
 const TAP_HELD_LINE_MAX = 8 * 1024 * 1024;
 
-function makeUsageTap() {
+function makeUsageTap({ holdsEdits = false } = {}) {
   // Wave 0 (§4c-3): the tap is created at request entry, so this is the run's
   // start time — persisted on AgentUsageLog, whose row is otherwise created at
   // stream end (createdAt ≈ completedAt, duration lost).
@@ -245,6 +245,8 @@ function makeUsageTap() {
   let maxTurnInputTokens = 0;
   let model = '';
   let docWrites = 0;
+  // QA R6 (set F item 2): the stream carried an error the editor stops at.
+  let editorStopsAtError = false;
   // W4-c prerequisite: capture the run's terminal metadata from the complete
   // event so the run record (AgentUsageLog) can persist stopReason — the
   // future catch-up UI needs to tell a finished run from a died one.
@@ -356,7 +358,7 @@ function makeUsageTap() {
         try {
           const ev = JSON.parse(data);
           if (ev && (ev.type === 'error' || (ev.type === 'complete' && typeof ev.error === 'string' && ev.error))) {
-            const shown = clientPresenter.presentEngineEvent(ev, { scope: 'ai.stream' });
+            const shown = clientPresenter.presentEngineEvent(ev, { scope: 'ai.stream', holdsEdits });
             if (shown !== ev) {
               if (!rewritten) rewritten = lines.slice();
               // Keep the line's own ending (CRLF streams end in \r here).
@@ -433,6 +435,12 @@ function makeUsageTap() {
           if (ev && ev.type === 'error' && typeof ev.code === 'string' && ev.code) {
             stopReason = ev.code;
           }
+          // QA R6 (set F item 2): the editor stops reading a run at an `error`
+          // event that is not a truncation (EditorChatBar: isTruncationCode),
+          // so a slash command's held edits are never applied after one.
+          if (ev && ev.type === 'error' && !TRUNCATED_STOPS.has(typeof ev.code === 'string' ? ev.code : '')) {
+            editorStopsAtError = true;
+          }
           // Terminal image-spend report. fullText carries the JSON payload,
           // matching how the engine ships other structured events
           // (agent_progress). Last one wins — there is exactly one per run.
@@ -501,11 +509,11 @@ function makeUsageTap() {
         console.warn('[ai-stream] cut-off event with error text dropped at stream end');
         return EMPTY_CHUNK;
       }
-      const shown = clientPresenter.presentEngineEvent(ev, { scope: 'ai.stream' });
+      const shown = clientPresenter.presentEngineEvent(ev, { scope: 'ai.stream', holdsEdits });
       return shown === ev ? rest : Buffer.from(`data: ${JSON.stringify(shown)}`, 'utf8');
     },
     snapshot() {
-      return { inputTokens, outputTokens, maxTurnInputTokens, model, docWrites, stopReason, images, imageModel, documentChanged, refusedEdits, refusedReason, refusalRule };
+      return { inputTokens, outputTokens, maxTurnInputTokens, model, docWrites, stopReason, images, imageModel, documentChanged, refusedEdits, refusedReason, refusalRule, editorStopsAtError };
     },
     // QA B54: the last full document the engine streamed (null when it sent none).
     lastDocumentContent() {
@@ -2759,7 +2767,9 @@ const agent = async (req, res) => {
     // client-side in EditorChatBar.tsx. This eliminates per-event JSON
     // parse/serialize overhead for text_delta and thinking_delta events.
     const reader = agentRes.body.getReader();
-    usageTap = makeUsageTap();
+    // QA R6 (set F item 2): a review run's edits wait in the editor until the
+    // stream ends; its engine-error line must not say they were kept.
+    usageTap = makeUsageTap({ holdsEdits: reviewRun });
 
     let firstByteAt = 0; // W0: time-to-first-engine-byte
     const processEvents = async () => {
@@ -2917,6 +2927,19 @@ const agent = async (req, res) => {
     // run that only talked (e.g. a question asked in execute mode before "write
     // it") settles down to inlineAction cost and never consumes a slot.
     const wroteDocument = usageTap.snapshot().docWrites > 0;
+    // QA R6 (set F item 2): a review run (a slash command; the editor holds
+    // its edits until the stream ends) that wrote and then ended on an engine
+    // error the editor stops at. The editor never applies those edits, old or
+    // new, yet the run settled `reserved_errored` at the full price under the
+    // line "Edits already made are kept". Nothing reached the writer: it is
+    // settled like a run they did not receive (computeSettlement's reverted
+    // rule: the small edit fee for a run that wrote, 0 when its edits netted
+    // out), never offered again, and its lines say nothing was applied.
+    // Server-observed, so the daily cap on client-reported discards does not
+    // apply.
+    const undeliveredFinal = reviewRun && wroteDocument && !revertFinal && !!usageTap.snapshot().editorStopsAtError;
+    // The writer did not receive this run's edits: reverted, or never applied.
+    const notReceived = revertFinal || undeliveredFinal;
     let settledAtStreamEnd = null; // QA B74: null when held (or nothing reserved)
     let heldAtStreamEnd = false; // p9 follow-up: the charge is decided later (outcome or hold timeout)
     // QA B81 + R5 integration (F9): {charged, full} when a command settled at
@@ -2950,7 +2973,7 @@ const agent = async (req, res) => {
         // it is for (/external-link with no new link) settles to the small fee.
         deliverable: commandDeliverable(commandName, myRunEntry.markdownBefore, usageTap.lastDocumentContent()),
       });
-      let { credits, reason } = settleWith(revertFinal);
+      let { credits, reason } = settleWith(revertFinal || undeliveredFinal);
       // Review (abuse): a Stop on a review run settles like a revert only while
       // the user has reduced settlements left today and the server has not seen
       // the edits saved (aiRunLedger.reducedForRun). Past that it settles what
@@ -3004,6 +3027,13 @@ const agent = async (req, res) => {
       // price, so the editor is told what was charged and why, before the
       // stream ends. An older editor ignores the event.
       const reservedCredits = req.creditContext?.estimatedCredits ?? 0;
+      // QA R6 (set F item 2): a review run that never reached the editor says
+      // what it was charged (0 is told below, with B125's free event).
+      if (!held && undeliveredFinal && credits > 0 && credits < reservedCredits && !detached && !res.writableEnded) {
+        try {
+          res.write(`data: ${JSON.stringify({ type: 'run_settled', charged: credits, full: reservedCredits, reason: 'undelivered' })}\n\n`);
+        } catch { /* client gone */ }
+      }
       if (!held && String(reason).startsWith('below_deliverable') && credits < reservedCredits) {
         settledFee = { charged: credits, full: reservedCredits };
         if (!detached && !res.writableEnded) {
@@ -3054,12 +3084,12 @@ const agent = async (req, res) => {
     // lines never say "not charged" alone then (a Free draft costs 0 credits
     // and one of the writer's three articles).
     let articleUsed = null;
-    if (articleGate && wroteDocument && !revertFinal) {
+    if (articleGate && wroteDocument && !notReceived) {
       articleUsed = await commitArticleGeneration(content, articleGate, genOutcome);
-    } else if (!articleGate && wroteDocument && !revertFinal && content.articleQuotaState !== 'pending') {
+    } else if (!articleGate && wroteDocument && !notReceived && content.articleQuotaState !== 'pending') {
       // A run that is not slot-gated (Continue) and finishes the draft.
       await clearIncompleteGeneration(content, genOutcome);
-    } else if (!articleGate && wroteDocument && !revertFinal && content.articleQuotaState === 'pending') {
+    } else if (!articleGate && wroteDocument && !notReceived && content.articleQuotaState === 'pending') {
       // QA B24 follow-up: see the pre-run checkPendingRoom above.
       const slot = await claimArticleSlot(content, { enforce: false }).catch((e) => {
         console.error('[article-quota] agent claim failed (non-fatal):', e.message);
@@ -3109,7 +3139,7 @@ const agent = async (req, res) => {
     // (chat, commands, an old engine, a Stop before the end) leaves the stored
     // one alone, and a reverted run's list describes text that is gone. Awaited
     // before the stream closes, so a reload right after the run reads it.
-    if (!revertFinal) await persistReviewList(content._id, usageTap.reviewList(), runId);
+    if (!notReceived) await persistReviewList(content._id, usageTap.reviewList(), runId);
     if (revertFinal && wroteDocument) {
       // Names the class rather than asserting inlineAction: an /image revert is
       // billed base + images (Phase 3), so the old wording told operators a
@@ -3141,7 +3171,9 @@ const agent = async (req, res) => {
     // save of the reverted blocks) all converge on the pre-run state. Best
     // effort: on failure the poison marker below still forces a re-push of
     // the FE's (reverted) content on the next run.
-    if (revertFinal && wroteDocument && runEntry?.markdownBefore) {
+    // QA R6 (set F item 2): an undelivered run's edits are in the engine copy
+    // only; put it back the same way, so the next run starts from the editor's.
+    if (notReceived && wroteDocument && runEntry?.markdownBefore) {
       // Review V2: AWAIT the restore before recording the doc-write marker so
       // the ordering is deterministic — a late fire-and-forget push could
       // otherwise interleave with the next run's setup.
@@ -3156,7 +3188,7 @@ const agent = async (req, res) => {
     // W2-b: gate the next setup's document-push skip on whether THIS run
     // wrote to the engine-side document. A reverted run poisons the marker
     // so the next setup re-pushes regardless of the restore's hash.
-    recordRunDocWrites(content._id.toString(), sessionId, revertFinal ? -1 : usageTap.snapshot().docWrites);
+    recordRunDocWrites(content._id.toString(), sessionId, notReceived ? -1 : usageTap.snapshot().docWrites);
     // aborted reflects whether the RUN finished, not whether the CLIENT stayed:
     // a detached run that completed server-side is NOT aborted (the catch-up UI
     // reads this to show "finished while you were away" vs "was stopped").
@@ -3171,12 +3203,16 @@ const agent = async (req, res) => {
         userStopped: !!myRunEntry.userStopped || discardFinal || (abortCtrl.signal.aborted && !!myRunEntry.revertIntent),
         settledCredits: settledAtStreamEnd,
       });
+      // QA R6 (set F item 2): recorded as not received, so the "finished while
+      // you were away" banner never offers these edits (at the fee) and a
+      // later outcome report changes nothing.
+      if (undeliveredFinal) await aiRunLedger.markUndelivered(runId);
     }
     // p9 follow-up (E7, integration N4): what the run cost, as far as it is
     // decided now. A reservation refunded above (nothing written, or a stop
     // and revert) or never taken costs 0; a held one is decided later (null).
     const runCharge = heldAtStreamEnd ? null : (settledAtStreamEnd ?? 0);
-    resolveRunSettled({ charged: runCharge, kept: wroteDocument && !revertFinal, articleUsed });
+    resolveRunSettled({ charged: runCharge, kept: wroteDocument && !notReceived, articleUsed });
     if (aiLock) {
       // QA B86: the owning tab applies and saves AFTER the stream ends, so the
       // lock is kept for a grace period (its save, the outcome, or expiry
@@ -3190,7 +3226,7 @@ const agent = async (req, res) => {
       // Review: awaited, so the lock's new state is stored before the stream
       // closes. The same tab's next run (Continue) takes the lock only when it
       // is ended or gone, and must not race this write. Neither call throws.
-      if (revertFinal || detached) await aiRunLock.release(Content, aiLock.contentId, runId);
+      if (notReceived || detached) await aiRunLock.release(Content, aiLock.contentId, runId);
       else await aiRunLock.markEnded(Content, aiLock.contentId, runId, { review: aiLock.review });
     }
     // Threads Phase 1: record the assistant turn at the convergence point —
@@ -3235,6 +3271,8 @@ const agent = async (req, res) => {
           // resolve as a clean end of stream (B74), and that run was stopped.
           interrupted: runAborted,
           reverted: revertFinal,
+          // QA R6 (set F item 2): the editor never applied this run's edits.
+          undelivered: undeliveredFinal,
           closingSummary: usageTap.closingSummary(),
           // p9 verify V8: "you were not charged" only for a run that settles
           // at 0. An image run is charged even when its edits cancel out.
@@ -3269,17 +3307,19 @@ const agent = async (req, res) => {
           meta: {
             runId, sessionId, channel: 'agent',
             model: t.model, tokensIn: t.inputTokens, tokensOut: t.outputTokens,
-            docWrites: revertFinal ? 0 : t.docWrites, stopReason: t.stopReason,
+            docWrites: notReceived ? 0 : t.docWrites, stopReason: t.stopReason,
             turns: usageTap.turnCount(),
             // p9 review S3: a stopped-and-reverted run can still carry the
             // engine's stop reason (a late stop after edits_refused) and was
             // charged the small edit fee; the history must not read it as a
             // free refusal.
-            ...(revertFinal ? { reverted: true } : {}),
+            // R6 (set F item 2): an undelivered run reads like one: no chip, no
+            // "edits applied" digest (its line says nothing was applied).
+            ...(notReceived ? { reverted: true } : {}),
             // p9 verify V5: the engine's net verdict. Edits that cancel out
             // leave docWrites above 0, and the history must not then claim
             // "edits applied" under a line that says nothing changed.
-            ...(!revertFinal && typeof t.documentChanged === 'boolean' ? { documentChanged: t.documentChanged } : {}),
+            ...(!notReceived && typeof t.documentChanged === 'boolean' ? { documentChanged: t.documentChanged } : {}),
             // p9 follow-up (integration N4): what the run was settled at, so
             // the history says "not charged" only when it was 0 (a run that
             // bought images is charged even when its edits cancel out).
@@ -3766,6 +3806,16 @@ const inlineEdit = async (req, res) => {
       if (problem) {
         recordInlineEditCogs(true);
         return res.status(422).json({ error: problem });
+      }
+      // QA R6 N11: the editor drops the words a reply repeats from around the
+      // selection (Expand on "There are" returned the sentence's next words),
+      // and when nothing is left it changes nothing. A run that changed
+      // nothing is never charged, so the same check runs here, before the
+      // charge, on the plain text around the selection the editor sends. An
+      // older editor sends none: unchanged.
+      if (repeatsOnlySurroundings(result.editedText, rb.textBefore, rb.textAfter)) {
+        recordInlineEditCogs(true);
+        return res.status(422).json({ error: REPEAT_ONLY_ERROR, code: 'repeat_only' });
       }
     }
 

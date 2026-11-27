@@ -62,6 +62,12 @@ const RUN_ENDED_EARLY_LINE = 'The run ended before it finished.';
 /** Stopped, and the edits were not kept (the live chat's outcomeNotice lead). */
 const STOPPED_LINE = 'Stopped. Nothing was changed.';
 /**
+ * QA R6 (set F item 2): a slash command whose edits the editor held until the
+ * end, that wrote and then ended on an engine error. The editor never applied
+ * the edits; the run was settled as not received. Followed by the charge tail.
+ */
+const UNDELIVERED_LEAD = 'The command stopped on an error before its edits were applied.';
+/**
  * Phase p4's stop reason: the run asked the writer a question, got no answer
  * in time, and ended there (engine `clarify_timeout`; a run that wrote nothing
  * settles at 0). A cut-short ending: never "Command complete". TWIN: the
@@ -515,6 +521,11 @@ function commandRunReply(run, modelText) {
 function commandRunLine(run, modelText) {
   const r = run || {};
   if (r.reverted) return STOPPED_LINE;
+  if (r.undelivered) {
+    // "Not charged" only when the run was settled at 0 (its edits netted out).
+    const free = r.settledCredits === 0 && !articleUsedSentence(r.articleUsed);
+    return `${UNDELIVERED_LEAD} ${free ? NOT_CHARGED_TAIL : NOTHING_CHANGED_TAIL}`;
+  }
   const writes = Math.max(0, Math.floor(Number(r.docWrites) || 0));
   const rule = runRefusalRule(r);
   // p9 review M3: an engine-built closing line (block-lock /humanize: "Rewrote
@@ -578,7 +589,7 @@ function storedCommandReply(run, modelText) {
 module.exports = {
   storedCommandReply, commandRunReply, claimsEdits, RULES_REFUSED_LINE, RULES_UNFINISHED_LINE, NO_CHANGES_LINE,
   FREEFORM_REFUSED_LINE, FREEFORM_SIZE_REFUSED_LINE, COMMAND_DONE_LINE, COMMAND_CUT_SHORT_LINE,
-  RUN_ENDED_EARLY_LINE, STOPPED_LINE, REFUSAL_REASONS, refusalReasonText, rulesRefusedLine, rulesUnfinishedLine,
+  RUN_ENDED_EARLY_LINE, STOPPED_LINE, UNDELIVERED_LEAD, REFUSAL_REASONS, refusalReasonText, rulesRefusedLine, rulesUnfinishedLine,
   runSummaryLine, namesEngineInternals, withoutEngineVocabulary, ENGINE_TERM_WORDS, ENGINE_COMMAND_LINE_RE,
   TRUNCATED_STOPS, QUESTION_TIMEOUT_STOP, QUESTION_TIMEOUT_KEPT_LINE, QUESTION_TIMEOUT_NOTHING_LINE,
   PLAN_TIMEOUT_STOP, PLAN_TIMEOUT_KEPT_LINE, PLAN_TIMEOUT_NOTHING_LINE, NOT_CHARGED_TAIL, NOTHING_CHANGED_TAIL,

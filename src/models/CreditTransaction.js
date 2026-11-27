@@ -75,6 +75,14 @@ const creditTransactionSchema = new mongoose.Schema(
 
 creditTransactionSchema.index({ organizationId: 1, createdAt: -1 });
 
+// QA B112 (R6): the open reservations (creditService.getHeld, read by every
+// tier-info call, and the orphan sweep). Partial, so it holds only the few rows
+// still `pending`, never the ledger's history.
+creditTransactionSchema.index(
+  { status: 1, createdAt: 1 },
+  { partialFilterExpression: { status: 'pending' } }
+);
+
 // Money-safety: at most ONE transaction may carry a given Stripe checkout
 // session id. This unique partial index is the concurrency gate for
 // idempotent one-time purchases (grantGeneralCreditsIdempotent) — a racing

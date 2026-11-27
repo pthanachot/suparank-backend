@@ -14,7 +14,8 @@ const systemSettings = require('../services/systemSettingsService');
 const Site = require('../models/Site');
 const Sitemap = require('../models/Sitemap');
 const { ACTIVE_ACTIONS, CHAT_RESERVE_TOKENS } = require('../config/creditCosts');
-const { resolveCredits, agentRunCostShape, FREE_SAMPLE_POOL_CREDITS, INLINE_EDIT_PRICE_KEY, inlineEditCredits } = require('../config/creditRules');
+const { resolveCredits, agentRunCostShape, FREE_SAMPLE_POOL_CREDITS, INLINE_EDIT_PRICE_KEY, inlineEditCredits, REPLY_ONLY_PRICE_KEY, replyOnlyChatCredits } = require('../config/creditRules');
+const creditService = require('../services/creditService');
 
 /**
  * GET /api/org/tier-info?orgId=...
@@ -180,6 +181,14 @@ const getTierInfo = async (req, res) => {
     // 200). Balances can legitimately EXCEED the cap — admins top up user_free
     // directly — so consumers must clamp, never assume used = cap - balance.
     const userFreeCap = FREE_SAMPLE_POOL_CREDITS;
+    // QA B112 (R6): the pools above are already net of any run still in
+    // progress (preDeduct takes its reservation at the start), so a command
+    // waiting minutes for the writer's answer read as charged. `held` says how
+    // much of the gap is a hold that settles at the run's end; the editor shows
+    // the balance with it added back. `total` stays what can be spent now.
+    // Best effort: no figure (null) when the read fails.
+    const held = await creditService.getHeld(orgId, req.user.userId, { orgPools: canViewOrgCredits })
+      .catch((e) => { console.error('[tier-info] held credits read failed:', e.message); return null; });
     const creditBalance = canViewOrgCredits ? {
       subscription: creditDoc?.subscriptionCredits || 0,
       general: creditDoc?.generalCredits || 0,
@@ -187,6 +196,7 @@ const getTierInfo = async (req, res) => {
       userFreeCap,
       total: (creditDoc?.subscriptionCredits || 0) + userFree + (creditDoc?.generalCredits || 0),
       expiresAt: creditDoc?.subscriptionCreditsExpireAt || null,
+      held,
     } : {
       subscription: null,
       general: null,
@@ -194,6 +204,7 @@ const getTierInfo = async (req, res) => {
       userFreeCap,
       total: userFree,
       expiresAt: null,
+      held, // own pool only (orgPools: false above)
     };
 
     // Always include free-tier lifetime usage so paid users can see
@@ -235,6 +246,9 @@ const getTierInfo = async (req, res) => {
     // The selection toolbar's inline edit: the exact number the route reserves
     // and settles (creditRules.inlineEditCredits), so the chip cannot disagree.
     try { creditCosts[INLINE_EDIT_PRICE_KEY] = inlineEditCredits({ tier }); } catch { /* skip unresolvable */ }
+    // QA B81 (R6): a text-deliverable chat command (/meta-description) is
+    // reserved and settled at this price (0); its menu label reads it.
+    creditCosts[REPLY_ONLY_PRICE_KEY] = replyOnlyChatCredits({ tier });
 
     // Phase 3: actions whose AGENT-RUN price is not the single number above.
     // /image is base + per-image, so creditCosts.imageGenerate (10) is the

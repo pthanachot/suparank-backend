@@ -1107,3 +1107,62 @@ test('REVIEW B54: /external-link deliverable counts new link targets only (slash
   assert.equal(commandDeliverable('faq', before, before), null, 'no rule: never changes a price');
   assert.equal(commandDeliverable('external-link', before, ''), null, 'unknown document: never changes a price');
 });
+
+// ═══ QA R6 (set F item 2): a review command that wrote, then hit an engine error ═══
+// The editor holds a slash command's edits until the stream ends and stops at
+// an engine error, so those edits never reach the article. The run settled
+// `reserved_errored` at the full 25 under "Edits already made are kept".
+const STUCK = { type: 'error', code: 'repeated_tool_failure', error: 'The AI got stuck on actions that keep failing, so the run was stopped. old_string not found' };
+const STUCK_DONE = { type: 'complete', completion: { stopReason: 'repeated_tool_failure' } };
+
+test('R6 F2: a review command that wrote and then hit an engine error settles at the small fee 2, is never offered again, and says so', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res, captured } = await go('agent', { ...REVIEW, script: [U(100), DIFF, STUCK, STUCK_DONE] });
+    box.ledger = ledger;
+    assertLedgerInvariants(ledger, 'undelivered');
+    assert.equal(charged(ledger), 2, 'not the full 25');
+    const events = sseEvents(res);
+    const err = events.find((e) => e.type === 'error');
+    assert.match(err.error, /Nothing from this run was applied\./);
+    assert.doesNotMatch(err.error, /Edits already made are kept/);
+    assert.deepEqual(events.find((e) => e.type === 'run_settled'), { type: 'run_settled', charged: 2, full: 25, reason: 'undelivered' });
+    const run = store.rows.find((r) => r.runId === runIdOf(res));
+    assert.equal(run.outcome, 'discarded', 'recorded as not received: the catch-up banner never offers it');
+    assert.equal(run.holdState, '', 'settled at stream end, not held');
+    const late = await report(store, runIdOf(res), 'applied');
+    assert.equal(late.recorded, false, 'a later report changes nothing');
+    assert.equal(charged(ledger), 2);
+    const row = captured.appended.find((m) => m.kind === 'assistant');
+    assert.equal(row.text, 'The command stopped on an error before its edits were applied. Nothing was changed.');
+    assert.equal(row.meta.docWrites, 0);
+    assert.equal(row.meta.reverted, true);
+  });
+});
+
+test('R6 F2: edits that netted out before the error: 0, and the free event', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res, captured } = await go('agent', { ...REVIEW, script: [U(100), DIFF, STUCK, { type: 'complete', completion: { stopReason: 'repeated_tool_failure', documentChanged: false } }] });
+    box.ledger = ledger;
+    assert.equal(charged(ledger), 0);
+    assert.deepEqual(sseEvents(res).filter((e) => e.type === 'run_settled'), [{ type: 'run_settled', charged: 0, full: 25, reason: 'free' }]);
+    assert.equal(captured.appended.find((m) => m.kind === 'assistant').text, 'The command stopped on an error before its edits were applied. Nothing was changed and you were not charged.');
+  });
+});
+
+test('R6 F2 unchanged: a truncation (the editor applies the edits) keeps the price; a typed run that applied live keeps it too', async () => {
+  await withRunLedger(async (store, box) => {
+    const cut = await go('agent', { ...REVIEW, script: [U(100), DIFF, { type: 'complete', completion: { stopReason: 'max_iterations' } }, { type: 'error', code: 'max_iterations', error: 'cap' }] });
+    box.ledger = cut.ledger;
+    assert.equal(sseEvents(cut.res).some((e) => e.type === 'run_settled' && e.reason === 'undelivered'), false);
+    assert.notEqual(store.rows.find((r) => r.runId === runIdOf(cut.res)).outcome, 'discarded');
+  });
+  const typed = await go('agent', { script: [U(100), DIFF, STUCK, STUCK_DONE] });
+  assertLedgerInvariants(typed.ledger);
+  assert.equal(charged(typed.ledger), 10, 'freeform edits were applied live: full price');
+  assert.match(sseEvents(typed.res).find((e) => e.type === 'error').error, /Edits already made are kept\./);
+});
+
+test('R6 F2 old editor (no outcomeAck): settled at stream end as before', async () => {
+  const { ledger } = await go('agent', { ...REVIEW, body: { ...REVIEW.body, outcomeAck: undefined }, script: [U(100), DIFF, STUCK, STUCK_DONE] });
+  assert.equal(charged(ledger), 25);
+});

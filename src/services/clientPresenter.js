@@ -259,6 +259,15 @@ const ENGINE_EVENT_COPY = Object.freeze({
   cancelled: 'The run was cancelled.',
 });
 
+// QA R6 (set F item 2): a slash command holds its edits in the editor until
+// the stream ends cleanly, and an engine error ends it before they are
+// applied (the editor stops at the error). For such a run the general line's
+// "Edits already made are kept" was false: nothing reached the article. The
+// run is settled as not delivered (aiController), and its line says so.
+const ENGINE_EVENT_COPY_HELD = Object.freeze({
+  repeated_tool_failure: 'The AI got stuck on a change that kept failing, so the run was stopped. Nothing from this run was applied. Try again, or word the request differently.',
+});
+
 // Sentences the engine already words for the writer. An event carrying exactly
 // one of these keeps it (so "busy, wait a moment" is not flattened into
 // "unavailable"). Anything else is replaced.
@@ -291,6 +300,8 @@ function presentEngineEvent(ev, opts = {}) {
   let ref;
   if (ENGINE_SAFE_SENTENCES.has(raw)) {
     message = raw;
+  } else if (opts.holdsEdits && code && Object.prototype.hasOwnProperty.call(ENGINE_EVENT_COPY_HELD, code)) {
+    message = ENGINE_EVENT_COPY_HELD[code];
   } else if (code && Object.prototype.hasOwnProperty.call(ENGINE_EVENT_COPY, code)) {
     message = ENGINE_EVENT_COPY[code];
   } else if (!code && /^cancelled$/i.test(raw.trim())) {
@@ -312,6 +323,7 @@ function presentEngineEvent(ev, opts = {}) {
 
 module.exports = {
   ENGINE_EVENT_COPY,
+  ENGINE_EVENT_COPY_HELD,
   presentEngineEvent,
   ERROR_COPY,
   GENERIC_CODE,

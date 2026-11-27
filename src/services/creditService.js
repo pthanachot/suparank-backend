@@ -106,6 +106,43 @@ async function getBalance(orgId, userId = null) {
 }
 
 /**
+ * QA B112 (R6): credits a running operation holds (its preDeduct reservation,
+ * rows still `pending`), per pool. preDeduct takes them out of the pools at
+ * the start, so the pool balances read lower for the whole run, including the
+ * minutes an AI run waits for the writer's answer, and the run then settles
+ * (or refunds) them at its end. The balance a writer sees adds these back: a
+ * hold is not a charge until settle() decides it. Spending checks keep using
+ * getBalance (the pools), so a hold still cannot be spent twice.
+ *
+ * Org pools are counted for the org; the personal free pool for the user,
+ * whichever org the hold was taken in (that pool is the user's, like
+ * getBalance's userFree).
+ *
+ * @param {string} orgId
+ * @param {string} [userId]
+ * @param {{ orgPools?: boolean }} [opts] orgPools:false counts only the user's own pool
+ * @returns {Promise<{ subscription: number, general: number, userFree: number, total: number }>}
+ */
+async function getHeld(orgId, userId = null, { orgPools = true } = {}) {
+  const or = [];
+  if (orgPools && orgId) or.push({ organizationId: orgId, pool: { $in: ['subscription', 'general'] } });
+  if (userId) or.push({ userId, pool: 'user_free' });
+  const held = { subscription: 0, general: 0, userFree: 0, total: 0 };
+  if (or.length === 0) return held;
+  const rows = await CreditTransaction.find({ type: 'deduction', status: 'pending', $or: or })
+    .select('amount pool')
+    .lean();
+  for (const r of rows) {
+    const n = Math.max(0, -(Number(r.amount) || 0));
+    const key = r.pool === 'user_free' ? 'userFree' : r.pool;
+    if (!Object.prototype.hasOwnProperty.call(held, key)) continue;
+    held[key] += n;
+    held.total += n;
+  }
+  return held;
+}
+
+/**
  * Check if organization + user can afford a credit cost.
  */
 async function canAfford(orgId, amount, userId = null) {
@@ -1558,6 +1595,7 @@ module.exports = {
   isFeatureEnabled,
   getOrCreateCredit,
   getBalance,
+  getHeld,
   canAfford,
   preDeduct,
   // D2: typed reservation errors + classifiers for the call sites.

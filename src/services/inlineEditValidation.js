@@ -95,4 +95,65 @@ function inlineReplyProblem(selectedMd, editedMd, actionId) {
   return problem ? PROBLEM_ERRORS[problem] : null;
 }
 
-module.exports = { inlineReplyProblem, REVIEW_SOFTEN_ACTION };
+/**
+ * QA R6 N11: the reply without the words it repeats from around the
+ * selection. TWIN of the editor's trimRepeatedNeighbours
+ * (suparank/components/editor/inlineSelection.ts, set D): Expand on the
+ * fragment "There are" in "There are two errors in this sentence." returned
+ * "two errors in this sentence.", the words that follow. The editor drops the
+ * reply's last words when they are the words right after the selection, and
+ * its first words when they are the words right before it: two or more
+ * words, or all of them (case and punctuation ignored); a repeat that
+ * carries Markdown formatting is left alone. '' when the reply was only a
+ * repeat: the editor then changes nothing, so the route must not charge.
+ * tests/inlineEditRepeat.test.js replays the editor's cases.
+ */
+function trimRepeatedNeighbours(reply, before, after) {
+  const norm = (w) => w.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const tokens = (t) => [...t.matchAll(/\S+/g)].map((m) => ({ w: norm(m[0]), at: m.index ?? 0, end: (m.index ?? 0) + m[0].length }));
+  const MD = /[*_`\\[\]()~]/;
+  let out = String(reply).trim();
+  const nextWords = tokens(after).filter((t) => t.w);
+  let rw = tokens(out).filter((t) => t.w);
+  for (let k = Math.min(rw.length, nextWords.length); k >= 1; k--) {
+    if (k < 2 && k < nextWords.length) break;
+    const tail = rw.slice(rw.length - k);
+    if (tail.every((t, i) => t.w === nextWords[i].w)) {
+      const cut = out.slice(tail[0].at);
+      if (!MD.test(cut)) out = out.slice(0, tail[0].at).trimEnd();
+      break;
+    }
+  }
+  const prevWords = tokens(before).filter((t) => t.w);
+  rw = tokens(out).filter((t) => t.w);
+  for (let k = Math.min(rw.length, prevWords.length); k >= 1; k--) {
+    if (k < 2 && k < prevWords.length) break;
+    const head = rw.slice(0, k);
+    if (head.every((t, i) => t.w === prevWords[prevWords.length - k + i].w)) {
+      const cut = out.slice(0, head[k - 1].end);
+      if (!MD.test(cut)) out = out.slice(head[k - 1].end).trimStart();
+      break;
+    }
+  }
+  return out;
+}
+
+/** The 422 error of a reply that only repeated the text around the selection. */
+const REPEAT_ONLY_ERROR = 'edit only repeated the text around the selection';
+/** Longest surrounding text the route reads (the block context cap). */
+const MAX_SURROUNDING = 8000;
+
+/**
+ * QA R6 N11: is the reply only the words around the selection? Read only when
+ * the editor sent the plain text before and after the selection (an older
+ * editor sends neither, and the route then charges as before).
+ * @returns {boolean}
+ */
+function repeatsOnlySurroundings(editedMd, textBefore, textAfter) {
+  const ok = (v) => typeof v === 'string' && v.length <= MAX_SURROUNDING;
+  if (typeof editedMd !== 'string' || !ok(textBefore) || !ok(textAfter)) return false;
+  if (!textBefore.trim() && !textAfter.trim()) return false;
+  return editedMd.trim() !== '' && trimRepeatedNeighbours(editedMd, textBefore, textAfter) === '';
+}
+
+module.exports = { inlineReplyProblem, REVIEW_SOFTEN_ACTION, trimRepeatedNeighbours, repeatsOnlySurroundings, REPEAT_ONLY_ERROR };

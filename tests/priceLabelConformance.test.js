@@ -20,6 +20,8 @@ const path = require('node:path');
 const { COMMAND_BILLING, classifyAgentRun } = require('../src/config/agentBilling');
 const { ACTIVE_ACTIONS } = require('../src/config/creditCosts');
 const aiController = require('../src/controllers/aiController');
+const { REPLY_ONLY_PRICE_KEY, replyOnlyChatCredits } = require('../src/config/creditRules');
+const { computeSettlement } = require('../src/services/billing/computeSettlement');
 
 const FE = path.resolve(__dirname, '../../suparank');
 const read = (rel) => fs.readFileSync(path.join(FE, rel), 'utf8');
@@ -54,16 +56,21 @@ function feCommandMap(src) {
 }
 
 test('slash commands: every label key equals the key the agent run is billed with', { skip }, () => {
+  const registrySrc = read('components/editor/commands/registry.ts');
   const map = feCommandMap(read('components/editor/commands/commandCost.ts'));
   assert.ok(Object.keys(map).length >= 10, 'parsed the command map');
   for (const [cmd, labelKey] of Object.entries(map)) {
-    assert.ok(ACTIVE_ACTIONS.includes(labelKey), `/${cmd} label key ${labelKey} is not a published price`);
     if (Object.prototype.hasOwnProperty.call(COMMAND_BILLING, cmd)) {
+      assert.ok(ACTIVE_ACTIONS.includes(labelKey), `/${cmd} label key ${labelKey} is not a published price`);
       assert.equal(labelKey, COMMAND_BILLING[cmd], `/${cmd}: label reads ${labelKey}, server bills ${COMMAND_BILLING[cmd]}`);
       assert.equal(classifyAgentRun({ mode: 'sequential', commandName: cmd }, {}), COMMAND_BILLING[cmd]);
     } else {
-      // Not an agent command: it runs through /ai/chat, which settles the chat price.
-      assert.equal(labelKey, 'aiChatMessage', `/${cmd} is not in COMMAND_BILLING, so it must be labelled with the chat price`);
+      // QA B81 (R6): not an agent command. It is a chatMode command, which the
+      // editor runs through /ai/chat with replyOnly: true; that turn writes
+      // nothing and settles 0, and the route reserves the reply-only price. The
+      // label read the ordinary chat price ("~2") and the run charged 0.
+      assert.equal(labelKey, REPLY_ONLY_PRICE_KEY, `/${cmd} is not in COMMAND_BILLING, so it must be labelled with the reply-only chat price`);
+      assert.match(registrySrc, new RegExp(`name: "${cmd}",[\\s\\S]*?chatMode: true`), `/${cmd} must be a chatMode command`);
     }
   }
   // And the other way round: a billed command must not be shown without a price.
@@ -130,4 +137,21 @@ test('auto-write: the article label key is the class an auto-write run is billed
   const labelKey = feConst(read('components/editor/commands/commandCost.ts'), 'ARTICLE_COST_ACTION');
   assert.equal(labelKey, classifyAgentRun({ mode: 'freeform', intent: 'auto-write' }, {}));
   assert.ok(ACTIVE_ACTIONS.includes(labelKey));
+});
+
+test('reply-only chat (B81 R6): the label, the reservation and the settlement are one number', { skip }, () => {
+  // The editor sends every chatMode command with replyOnly: true.
+  assert.match(read('components/editor/layout/EditorChatBar.tsx'), /commandName: cmd\.name, replyOnly: true/);
+  // The route reserves the reply-only price for such a turn.
+  const line = routesSrc.split('\n').find((l) => l.includes("/ai/chat'") && l.includes('router.post('));
+  assert.ok(line && /estChat/.test(line), 'the chat route reserves with estChat');
+  assert.match(routesSrc, /replyOnly === true\s*\n?\s*\?\s*replyOnlyChatCredits\(/, 'estChat reserves the reply-only price for a replyOnly turn');
+  // tier-info publishes it under the label key.
+  const tierSrc = fs.readFileSync(path.resolve(__dirname, '../src/controllers/tierController.js'), 'utf8');
+  assert.match(tierSrc, /creditCosts\[REPLY_ONLY_PRICE_KEY\] = replyOnlyChatCredits\(/);
+  // And the settlement of such a turn (aiController.chat: wrote is false for replyOnly) is that price.
+  for (const tier of ['free', 'standard']) {
+    const { credits } = computeSettlement({ kind: 'chat', reserved: 2, wrote: false, tokens: 9000, tier });
+    assert.equal(credits, replyOnlyChatCredits({ tier }));
+  }
 });

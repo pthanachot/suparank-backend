@@ -106,6 +106,10 @@ const STRATEGIC_MESSAGES = {
   thesis: 'The plan does not state the article\'s main point yet.',
 };
 
+// The plan's `origin` for the one-click outline /plan/fast builds (QA R6 N13).
+const PLAN_ORIGIN_FAST = 'fast';
+const isQuickOutline = (plan) => Boolean(plan && plan.origin === PLAN_ORIGIN_FAST);
+
 const fmtWords = (n) => Number(n || 0).toLocaleString('en-US');
 const fmtSources = (n) => `${n} source${n === 1 ? '' : 's'}`;
 
@@ -124,15 +128,26 @@ function validateCompleteness(plan, brief) {
     return { ok: false, failures: [{ rule: 'shape', message: 'There is no plan to check yet.' }] };
   }
 
+  // QA R6 N13: the /plan/fast outline (origin 'fast') is an outline, not a
+  // researched plan. It is held to the outline rules (section count, the
+  // writer's limits, unique headings, word targets, the word budget) and not
+  // to the planning-depth rules (frame, approaches, risks, key points,
+  // evidence), which it never has: "Write the draft" refused every one-click
+  // outline with eight problems. Mirrors plan_completeness.go; the parity
+  // fixture pins both.
+  const quick = isQuickOutline(plan);
+
   // Strategic frame
   for (const field of ['targetAudience', 'angle', 'thesis']) {
-    if (!plan[field] || String(plan[field]).trim() === '') {
+    if (!quick && (!plan[field] || String(plan[field]).trim() === '')) {
       failures.push({ rule: `strategic.${field}`, message: STRATEGIC_MESSAGES[field] });
     }
   }
 
   // Alternatives — required once we're considering proposing
-  if (!Array.isArray(plan.alternatives) || plan.alternatives.length < 2) {
+  if (quick) {
+    // planning depth: not for a quick outline
+  } else if (!Array.isArray(plan.alternatives) || plan.alternatives.length < 2) {
     failures.push({
       rule: 'alternatives.min',
       message: 'The plan should compare at least 2 approaches before it picks one.',
@@ -156,14 +171,16 @@ function validateCompleteness(plan, brief) {
   }
 
   // Risks
-  if (!Array.isArray(plan.risks) || plan.risks.length < 1) {
+  if (!quick && (!Array.isArray(plan.risks) || plan.risks.length < 1)) {
     failures.push({ rule: 'risks.min', message: 'The plan should name at least one risk.' });
   }
 
   // Sections
+  // A quick outline is built FROM the subtopics (repeats and the title
+  // dropped), so the one-per-subtopic floor does not apply to it.
   let minSections = Math.max(
     3,
-    Array.isArray(brief && brief.subtopics) ? brief.subtopics.length : 0
+    !quick && Array.isArray(brief && brief.subtopics) ? brief.subtopics.length : 0
   );
   // B66: the writer's explicit limits beat the benchmark floor. Mirrors
   // plan_completeness.go; the parity fixture pins both.
@@ -212,7 +229,7 @@ function validateCompleteness(plan, brief) {
 
   // Per-section: key points + word target + evidence on every key point
   (plan.sections || []).forEach((section, i) => {
-    if (!Array.isArray(section.keyPoints) || section.keyPoints.length === 0) {
+    if (!quick && (!Array.isArray(section.keyPoints) || section.keyPoints.length === 0)) {
       failures.push({
         rule: `sections[${i}].keyPoints`,
         message: `Section "${section.heading || i + 1}" has no points planned yet.`,
@@ -224,6 +241,7 @@ function validateCompleteness(plan, brief) {
         message: `Section "${section.heading || i + 1}" needs a word target.`,
       });
     }
+    if (quick) return; // key points and evidence are planning depth (see above)
     let missingEvidence = false;
     (section.keyPoints || []).forEach((kp, j) => {
       if (!Array.isArray(kp.evidence) || kp.evidence.length === 0) {
@@ -277,7 +295,7 @@ function validateCompleteness(plan, brief) {
   // floor against monoculture, not a quality lever: all three measured runs
   // drew on 2-4 distinct paths, so it is set where it catches the pathological
   // case without second-guessing runs that already look reasonable.
-  if (Array.isArray(plan.sections) && plan.sections.length > 0) {
+  if (!quick && Array.isArray(plan.sections) && plan.sections.length > 0) {
     const paths = new Set();
     for (const ref of collectPlanRefs(plan)) {
       if (ref && ref.path) paths.add(String(ref.path));
@@ -544,4 +562,6 @@ module.exports = {
   PATCH_ALLOWED_OPS,
   MIN_EVIDENCE_PER_SECTION,
   MIN_DISTINCT_SOURCES,
+  PLAN_ORIGIN_FAST,
+  isQuickOutline,
 };

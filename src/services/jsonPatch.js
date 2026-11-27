@@ -89,7 +89,11 @@ function applyOp(target, op) {
       if (idx >= parent.length) throw new Error(`replace target out of bounds: ${op.path}`);
       parent[idx] = op.value;
     } else if (op.op === 'remove') {
-      if (idx >= parent.length) throw new Error(`remove target out of bounds: ${op.path}`);
+      // QA R6 B100: say why, so a planner cutting sections can fix the patch.
+      if (idx >= parent.length) {
+        throw new Error(`remove target out of bounds: ${op.path} (the list has ${parent.length} items at this op: `
+          + 'each remove shifts the items after it, so remove from the highest index down)');
+      }
       parent.splice(idx, 1);
     } else {
       throw new Error(`Unsupported op "${op.op}"`);

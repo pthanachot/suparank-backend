@@ -159,6 +159,12 @@ const planSchema = new mongoose.Schema(
     // plans made before the field. /plan/withdraw puts the article back in
     // this mode when it sets the plan aside unwritten.
     enteredFromMode: { type: String, enum: ['chat', 'execute'] },
+
+    // QA R6 N13: 'fast' for the one-click outline /plan/fast builds from the
+    // brief (and the plans carried from it). The completeness check holds such
+    // an outline to the outline rules only (planValidator isQuickOutline).
+    // Unset for a plan the planner builds. Not writable by a plan PATCH.
+    origin: { type: String, enum: ['fast'] },
   },
   { timestamps: true }
 );

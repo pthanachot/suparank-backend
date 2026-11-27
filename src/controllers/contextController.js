@@ -197,6 +197,27 @@ const touchesConstraints = (ops) => ops.some((op) => {
   return p === '/constraints' || p.startsWith('/constraints/') || from === '/constraints' || from.startsWith('/constraints/');
 });
 
+/**
+ * QA R6 B100/B66: the writer's section maximum binds the planner's edits too.
+ * A writer who asked for 5 sections got 17: nothing refused a patch that kept
+ * adding sections past the limit, only approve did, at the end. A patch that
+ * leaves the plan over the maximum AND with more sections than it had is
+ * refused here (a patch that cuts toward the limit is always allowed, even
+ * when the plan is still over it). Returns the 400 body, or null.
+ */
+function sectionLimitGrowth(before, after) {
+  const max = Number(before && before.constraints && before.constraints.maxSections) || 0;
+  const had = Array.isArray(before && before.sections) ? before.sections.length : 0;
+  const now = Array.isArray(after && after.sections) ? after.sections.length : 0;
+  if (max <= 0 || now <= max || now <= had) return null;
+  return {
+    error: `Not applied: the writer asked for at most ${max} sections, and this change would make ${now}. `
+      + `Nothing was changed. Keep the plan within ${max} sections: to cut it, send one op `
+      + `{"op":"replace","path":"/sections","value":[...]} with the ${max} sections to keep.`,
+    failures: [{ path: 'sections', message: `at most ${max} sections (the writer's limit)`, kind: 'limit' }],
+  };
+}
+
 // PATCH (internal-only, /plans/active.md only — used by Go's UpdatePlan tool)
 const writeOp = async (req, res, content) => {
   const path = typeof req.query.path === 'string' ? req.query.path : '';
@@ -230,6 +251,8 @@ const writeOp = async (req, res, content) => {
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
+  const growth = sectionLimitGrowth(plan, pojo);
+  if (growth) return res.status(400).json(growth);
   // `constraints` is deliberately not writable here (see touchesConstraints).
   const writableFields = [
     'targetAudience', 'angle', 'thesis', 'differentiation',
@@ -296,4 +319,5 @@ module.exports = {
   // exposed for tests
   buildPlanContext,
   pickLatestHistoricalVersion,
+  sectionLimitGrowth,
 };

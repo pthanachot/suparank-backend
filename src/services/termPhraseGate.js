@@ -594,7 +594,8 @@ function targetSet(content) {
  * The benchmark as it should be served: a shallow copy of content.benchmark
  * with fragment and search-modifier terms flagged `hidden`, topic-term
  * ceilings raised to a finite density-based value, heading targets clamped,
- * and `keywords` listing every target keyword (primary first). Returns null
+ * a whole-page link count dropped as a target (QA R6 N2), and `keywords`
+ * listing every target keyword (primary first). Returns null
  * when there is no benchmark. Never mutates the stored document.
  */
 function servedBenchmark(content) {
@@ -637,6 +638,13 @@ function servedBenchmark(content) {
   }
 
   Object.assign(benchmark, clampHeadingTargets(benchmark.avgH2Count, benchmark.avgH3Count, Number(benchmark.avgWordCount) || wordTarget));
+  // QA R6 N2: an analysis stored before the engine counted body links only
+  // holds the competitors' whole-page link count (navigation, footer and
+  // related posts: 133 for a 1,200-word article). That is no target, and it
+  // cannot be recounted without a new analysis, so it is served as "no
+  // benchmark": the editor gauge and the writing engine then both use their
+  // inventory fallback, min(5, links in the site's list).
+  if (benchmark.linksInBody !== true) benchmark.avgInternalLinks = 0;
   return benchmark;
 }
 

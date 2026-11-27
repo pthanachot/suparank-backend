@@ -553,6 +553,10 @@ const REPLAY_TOKEN_BUDGET = COMPACT_TRIGGER_TOKENS;
 // the token budget re-caps inside this window anyway).
 const REPLAY_MAX_ROWS = 200;
 
+// QA R6 N7: what the replayed summary is (see shapeThreadForReplay).
+const SUMMARY_BACKGROUND_NOTE = '[This summary is background. The requests in it were already handled, and what it says '
+  + 'about the article or the plan describes them at that time, not now. Reply to the newest message.]';
+
 /** Channel-aware replay prefix so mid-run inputs read coherently as history. */
 function replayText(m) {
   const channel = m.meta?.channel || '';
@@ -660,9 +664,13 @@ function shapeThreadForReplay(messages, { compaction = null, forceTruncatedNote 
     const ack = leadingAssistant
       ? `Understood — continuing from that context.\n\n${leadingAssistant.content}`
       : 'Understood — continuing from that context.';
+    // QA R6 N7: the summary leads the replay as a user turn, so a request it
+    // records read as one still waiting ("/plan" carried out a Round 5
+    // instruction) and a fact about the article read as its current state
+    // ("This article has 5 H2 headings" when it had 8). It is background.
     const summaryContent = truncated && !noteCarried
-      ? `[Summary of the earlier conversation]\n${compaction.text}\n\n${NOTE}`
-      : `[Summary of the earlier conversation]\n${compaction.text}`;
+      ? `[Summary of the earlier conversation]\n${compaction.text}\n\n${SUMMARY_BACKGROUND_NOTE}\n\n${NOTE}`
+      : `[Summary of the earlier conversation]\n${compaction.text}\n\n${SUMMARY_BACKGROUND_NOTE}`;
     out.unshift(
       { role: 'user', content: summaryContent },
       { role: 'assistant', content: ack },

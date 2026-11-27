@@ -19,6 +19,7 @@ const Content = require('../models/Content');
 const Plan = require('../models/Plan');
 const AgentUsageLog = require('../models/AgentUsageLog');
 const planValidator = require('../services/planValidator');
+const { PLAN_ORIGIN_FAST } = planValidator;
 const { applyPatch } = require('../services/jsonPatch');
 const { buildSkeleton, buildValidatorBrief } = require('../services/planSkeleton');
 const { benchmarkToContentBrief } = require('../services/benchmarkToContentBrief');
@@ -951,6 +952,11 @@ const fast = async (req, res) => {
         plan.sections = fitSectionsToConstraints(generated.sections, plan.constraints, content.title);
         const fittedWords = Number(plan.constraints && plan.constraints.targetWords) || 0;
         if (fittedWords > 0) plan.wordBudget = fittedWords;
+        // QA R6 N13: this is the one-click outline. "Write the draft" checks it
+        // with the outline rules (planValidator isQuickOutline), not with the
+        // researched-plan rules it can never meet (frame, approaches, risks,
+        // key points, evidence).
+        plan.origin = PLAN_ORIGIN_FAST;
       }
       try {
         await plan.save();

@@ -390,6 +390,32 @@
             ] }
         ]
       }
+    },
+    {
+      "name": "R6 N13: a quick outline (/plan/fast) is held to the outline rules only",
+      "expectedRules": [],
+      "_note": "No frame, approaches, risks, key points or evidence: what /plan/fast builds. Writable as an outline.",
+      "plan": {
+        "origin": "fast",
+        "sections": [
+          { "id": "s1", "heading": "What is GEO?", "headingLevel": 2, "wordTarget": 340, "keyPoints": [] },
+          { "id": "s2", "heading": "SEO vs GEO", "headingLevel": 2, "wordTarget": 330, "keyPoints": [] },
+          { "id": "s3", "heading": "How to start", "headingLevel": 2, "wordTarget": 330, "keyPoints": [] }
+        ]
+      }
+    },
+    {
+      "name": "R6 N13: a quick outline still keeps the writer's section limit and needs word targets",
+      "expectedRules": ["sections.max", "sections[2].wordTarget"],
+      "plan": {
+        "origin": "fast",
+        "constraints": { "maxSections": 2 },
+        "sections": [
+          { "id": "s1", "heading": "One", "headingLevel": 2, "wordTarget": 500, "keyPoints": [] },
+          { "id": "s2", "heading": "Two", "headingLevel": 2, "wordTarget": 500, "keyPoints": [] },
+          { "id": "s3", "heading": "Three", "headingLevel": 2, "wordTarget": 0, "keyPoints": [] }
+        ]
+      }
     }
   ]
 }

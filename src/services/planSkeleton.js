@@ -62,6 +62,9 @@ function buildSkeleton({ content, version, parentVersion = null, carryFrom = nul
     skeleton.risks = (carryFrom.risks || []).map(deepClone);
     skeleton.openQuestions = (carryFrom.openQuestions || []).map(deepClone);
     skeleton.sources = (carryFrom.sources || []).map(deepClone);
+    // QA R6 N13: a plan carried from the /plan/fast outline is still that
+    // outline, held to the same readiness rules.
+    if (carryFrom.origin) skeleton.origin = carryFrom.origin;
   }
 
   return skeleton;

@@ -18,7 +18,7 @@ const imageStorage = require('../services/imageStorage');
 const creditService = require('../services/creditService');
 const { resolveCredits, INLINE_EDIT_PRICE_KEY, inlineEditCredits } = require('../config/creditRules');
 const { inlineReplyProblem } = require('../services/inlineEditValidation');
-const { classifyAgentRun, isPlanArticleWrite, resolveAgentRun, commandDeliverable, engineAgentParams, isDraftRun } = require('../config/agentBilling');
+const { classifyAgentRun, isPlanArticleWrite, resolveAgentRun, commandDeliverable, engineAgentParams, isDraftRun, engineSessionMode } = require('../config/agentBilling');
 const { computeSettlement } = require('../services/billing/computeSettlement');
 const aiRunLedger = require('../services/aiRunLedger');
 const aiRunLock = require('../services/aiRunLock');
@@ -220,7 +220,11 @@ const EMPTY_CHUNK = Buffer.alloc(0);
 // past this bound is forwarded as it stands and not parsed (see addChunk).
 const TAP_HELD_LINE_MAX = 8 * 1024 * 1024;
 
-function makeUsageTap() {
+// opts.articleMode: the article's own mode. A chat turn on an article in
+// execute mode runs with the engine in chat mode (QA R6 N1: engineSessionMode),
+// and the engine announces that mode in its `mode_transition` event; the
+// editor reads that event as the article's mode, so it is re-worded to it.
+function makeUsageTap({ articleMode } = {}) {
   // Wave 0 (§4c-3): the tap is created at request entry, so this is the run's
   // start time — persisted on AgentUsageLog, whose row is otherwise created at
   // stream end (createdAt ≈ completedAt, duration lost).
@@ -362,6 +366,10 @@ function makeUsageTap() {
               // Keep the line's own ending (CRLF streams end in \r here).
               rewritten[li] = `data: ${JSON.stringify(shown)}${line.endsWith('\r') ? '\r' : ''}`;
             }
+          }
+          if (ev && ev.type === 'mode_transition' && articleMode && ev.mode !== articleMode) {
+            if (!rewritten) rewritten = lines.slice();
+            rewritten[li] = `data: ${JSON.stringify({ ...ev, mode: articleMode })}${line.endsWith('\r') ? '\r' : ''}`;
           }
           if (ev && (ev.type === 'text_delta' || ev.type === 'agent_commentary') && typeof ev.textDelta === 'string') {
             currentSegment += ev.textDelta;
@@ -1251,7 +1259,9 @@ function answerCreditReserveFailure(res, creditErr, { scope, runId, ids = '' }) 
   return res.status(p.status).json(clientPresenter.errorBody(p));
 }
 
-async function setupSession(content, { avatarId, reuseSession, secondary, memoryRun = true } = {}) {
+// opts.draftRun: this run drafts the article's outline (isDraftRun). Only then
+// does an article in execute mode reach the engine in execute mode.
+async function setupSession(content, { avatarId, reuseSession, secondary, memoryRun = true, draftRun = false } = {}) {
   const contentId = content._id.toString();
   let sessionId;
   // W0: per-push timing map, logged as one [timing] line at the end so a
@@ -1446,7 +1456,7 @@ async function setupSession(content, { avatarId, reuseSession, secondary, memory
     // 6. Plan-mode orchestration: mode + plan + CFS. Aggregated and non-fatal,
     //    EXCEPT a failed non-chat mode push, which aborts setup (see below).
     const taskPlanMode = () =>
-      timed(timings, 'planModeContext', () => pushPlanModeContext(sessionId, content, timings, hashes, skipped));
+      timed(timings, 'planModeContext', () => pushPlanModeContext(sessionId, content, timings, hashes, skipped, draftRun));
 
     // 7. Threads Phase 2: seed the session's conversation from the durable
     // thread (THE SEEDING INVARIANT). A session's history is valid only when
@@ -1761,7 +1771,7 @@ async function setupSessionAutocomplete(content) {
  * Go tools can't authenticate against /api/internal/cfs/* and would
  * fail mid-call. Better to fail loudly here than silently in the loop.
  */
-async function pushPlanModeContext(sessionId, content, timings = {}, hashes = {}, skipped = []) {
+async function pushPlanModeContext(sessionId, content, timings = {}, hashes = {}, skipped = [], draftRun = false) {
   // Bug #H fix: aggregate failures into one structured log line at the
   // end so a misconfigured session is visible in a single grep, not
   // spread across three separate errors. Includes sessionId + content
@@ -1773,7 +1783,9 @@ async function pushPlanModeContext(sessionId, content, timings = {}, hashes = {}
   // swallowed this function's rejection entirely, the throw was invisible too.
   // Net effect: the CFS-misconfiguration error line this code exists to emit
   // has never once been logged.
-  const mode = content.mode || 'chat';
+  // QA R6 (N1): execute mode only for a draft run; any other run on an
+  // article in execute mode is given chat mode (engineSessionMode).
+  const mode = engineSessionMode(content, draftRun);
 
   // W2-a: the three pushes are independent engine session fields (mutex-
   // guarded per field; the run starts only after all pushes settle), so run
@@ -1804,7 +1816,10 @@ async function pushPlanModeContext(sessionId, content, timings = {}, hashes = {}
       // default IS chat (state.NewSession), so a lost chat push leaves the
       // session in exactly the state we wanted — failing the run there would
       // block the common path for no gain.
-      if (mode !== 'chat') {
+      // QA R6 (N1): also fatal for the chat mode given to a non-draft run on
+      // an article in execute mode. Its reused session may still be in
+      // execute mode from a draft run, and would draft the outline.
+      if (mode !== 'chat' || content.mode === 'execute') {
         err.fatalStep = 'pushMode';
         throw err;
       }
@@ -2107,7 +2122,7 @@ const chat = async (req, res) => {
     writeSetupWarnings(res, setupWarnings);
 
     const reader = chatRes.body.getReader();
-    const usageTap = makeUsageTap();
+    const usageTap = makeUsageTap({ articleMode: content.mode || 'chat' });
     chatStreamStarted = true;
 
     let firstByteAt = 0; // W0: time-to-first-engine-byte
@@ -2436,10 +2451,11 @@ const agent = async (req, res) => {
     // would route to the freeform agent while this tier treated it as a
     // slash command.
     const safeMode = runGate.mode;
-    // The plan draft run ("Write the draft", Continue), whichever shape the
-    // editor sent it in (mode "execute", or the old sequential/no-command).
-    // Decided from server state, never from the mode word.
-    const draftRun = isDraftRun(runGate, content);
+    // The plan draft run ("Write the draft", Continue writing, Auto-write),
+    // whichever shape the editor sent it in (mode "execute", or the old
+    // sequential/no-command), and only on an article in execute mode (server
+    // state). QA R6 (N1): a typed message is never one.
+    const draftRun = isDraftRun(runGate, content, req.body);
 
     // Article count-gate (Phase 6): runs classified as articleGenerate consume
     // the article allowance on RE-generation. Classification is content-aware:
@@ -2451,18 +2467,20 @@ const agent = async (req, res) => {
     // the finite-pool pricing is only the spoof backstop (AT-2). The slot is
     // consumed at COMPLETION and only if the run actually wrote the document.
     billingAction = classifyAgentRun(req.body, content);
-    // SLOT enforcement is decoupled from the client-declared billing class
-    // (review BLOCKER-1): a spoofed mode/commandName can lower the PRICE — an
-    // accepted, pool-bounded floor — but must NEVER bypass the article
-    // allowance or the plan's one-generation stamp. isPlanArticleWrite reads
-    // only server-side content state, so any run under an unwritten approved
-    // plan is slot-gated no matter what the body claims.
+    // SLOT enforcement (review BLOCKER-1): a spoofed mode/commandName can
+    // lower the PRICE — an accepted, pool-bounded floor — but must NEVER
+    // bypass the article allowance or the plan's one-generation stamp. QA R6
+    // (B91, N1): only a draft run writes an outline's draft (every other run
+    // reaches the engine in chat mode), and a draft run under an unwritten
+    // outline always classifies articleGenerate. So a question, a typed edit
+    // or /grammar on such an article is an ordinary run and is never refused
+    // by the article limit; they used to be the outline's article write.
     // Known accepted limits: (a) the allowance check→increment is TOCTOU like
     // the platform-wide requireQuota pattern — two concurrent re-gens can land
-    // used=limit+1 once, then block; (b) typed freeform rewrites on NON-plan
-    // docs bill inlineAction with no slot (intent is client-declared there) —
-    // bounded by the finite pools.
-    const slotGated = billingAction === 'articleGenerate' || isPlanArticleWrite(content);
+    // used=limit+1 once, then block; (b) typed freeform rewrites bill
+    // inlineAction with no slot (intent is client-declared there) — bounded
+    // by the finite pools.
+    const slotGated = billingAction === 'articleGenerate';
     let articleGate = null;
 
     // Conversations Phase 8: refuse rather than SHADOW a live run.
@@ -2593,10 +2611,11 @@ const agent = async (req, res) => {
     if (slotGated) {
       articleGate = await checkArticleAllowance(req, content);
       if (articleGate.blocked) {
-        // QA B91: an article on an approved outline that has not been written
-        // yet is locked for every AI run here. When it already has a draft,
-        // POST /plan/withdraw puts it back on the outline that draft came
-        // from, and the editor offers that from this answer.
+        // QA B91: the draft of an approved outline that has not been written
+        // yet is refused here (other runs are not slot-gated, R6). When the
+        // article already has a draft, POST /plan/withdraw puts it back on
+        // the outline that draft came from, and the editor offers that from
+        // this answer.
         const planWithdrawable = isPlanArticleWrite(content) && !articleGate.slotPending && !articleGate.isFirstGen;
         return res.status(429).json(planWithdrawable ? { ...articleGate.payload, planWithdrawable: true } : articleGate.payload);
       }
@@ -2620,7 +2639,7 @@ const agent = async (req, res) => {
     // mode). P2: memoryRun mirrors isFreeform — sequential runs are outside
     // the memory contract (D5): no seed (the engine wipes it), no marker.
     const isFreeform = safeMode === 'freeform';
-    const { sessionId, markdown: markdownBefore, warnings: setupWarnings } = await setupSession(content, { avatarId, reuseSession: isFreeform, memoryRun: isFreeform });
+    const { sessionId, markdown: markdownBefore, warnings: setupWarnings } = await setupSession(content, { avatarId, reuseSession: isFreeform, memoryRun: isFreeform, draftRun });
     // Complete the reservation placed above. Until this line the entry holds the
     // slot but matches no sessionId, so stop/stop-revert correctly report "no
     // matching run in flight" rather than acting on a run that has not started.
@@ -2728,12 +2747,12 @@ const agent = async (req, res) => {
     const tConnect = Date.now();
     // QA B64: a draft run is sized by the engine from the plan, not by the
     // editor's default of 5 iterations (see engineAgentParams).
-    const engineParams = engineAgentParams(runGate, content, safeIterations);
+    const engineParams = engineAgentParams(runGate, content, safeIterations, req.body);
     const agentRes = await writingEngine.startAgent(
       sessionId, goal, safeTargetScore, engineParams.maxIterations, abortCtrl.signal, enforcedTools, engineParams.mode, agentPreset, runGate.imagePass, runGate.imageBudget, runGate.editPolicy,
       // A run that writes the whole article has no word-loss budget (a
       // regenerated draft may be shorter than the one it replaces).
-      (billingAction === 'articleGenerate' || isPlanArticleWrite(content)) ? 1 : undefined
+      billingAction === 'articleGenerate' ? 1 : undefined
     );
     console.log(`[timing] ai.agent engine-connect=${Date.now() - tConnect}ms (request+${Date.now() - tReq}ms)`);
 
@@ -3057,8 +3076,10 @@ const agent = async (req, res) => {
     if (articleGate && wroteDocument && !revertFinal) {
       articleUsed = await commitArticleGeneration(content, articleGate, genOutcome);
     } else if (!articleGate && wroteDocument && !revertFinal && content.articleQuotaState !== 'pending') {
-      // A run that is not slot-gated (Continue) and finishes the draft.
-      await clearIncompleteGeneration(content, genOutcome);
+      // A draft run that is not slot-gated (Continue writing) and finishes
+      // the draft. QA R6 (N1): any other run cannot write the draft, so it
+      // never ends the cover a system cut left.
+      if (draftRun) await clearIncompleteGeneration(content, genOutcome);
     } else if (!articleGate && wroteDocument && !revertFinal && content.articleQuotaState === 'pending') {
       // QA B24 follow-up: see the pre-run checkPendingRoom above.
       const slot = await claimArticleSlot(content, { enforce: false }).catch((e) => {

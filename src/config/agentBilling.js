@@ -25,17 +25,24 @@
  *
  * Client-declared fields (mode/commandName/intent) are spoofable. The design
  * goal is not "unspoofable" — it's "lying never gets unlimited free work":
- *  - The ARTICLE SLOT is enforced server-side, independent of this price
- *    class: aiController slot-gates any run where isPlanArticleWrite(content)
- *    holds, whatever the body claims (review BLOCKER-1).
+ *  - The ARTICLE SLOT goes with the plan DRAFT, and the draft is only ever
+ *    written by a draft run (isDraftRun: an explicit draft action on an
+ *    article in execute mode). Every other run reaches the engine in chat
+ *    mode (engineSessionMode), so it cannot run the plan-draft strategy, and
+ *    a draft run under an unwritten outline always classifies articleGenerate
+ *    (slot-gated). Lowering the price by sending another shape also loses the
+ *    draft (QA R6 N1, B91: a question or /grammar on such an article used to
+ *    be the outline's article write, refused at the limit or written as one).
  *  - Spoofing the PRICE down (sequential+cheap-command, mode-typos, or
  *    chat-with-EditTool) lands at the 1-2 credit floor on FINITE pools —
  *    Free: ≤100-200 budget-preset runs lifetime from the non-renewing 200
  *    sample. Bounded, attributable via the cost ledger; accepted.
  *  - KNOWN GAP (accepted): typed freeform goals ("rewrite the whole article")
- *    on NON-plan docs bill inlineAction with no slot — full-rewrite intent is
- *    client-side there. Same pool bound applies. The gated honest paths are
- *    Auto-write (intent), plan-execute (server state), and slash commands.
+ *    bill inlineAction with no slot — full-rewrite intent is client-side
+ *    there, on a planned article too (R6: a typed message is never a draft
+ *    run). Same pool bound applies. The gated honest paths are Auto-write
+ *    (intent), the plan draft (Write the draft / Continue writing), and slash
+ *    commands.
  */
 
 // Price table only — creditCosts requires nothing, so this stays acyclic.
@@ -70,7 +77,7 @@ const COMMAND_BILLING = {
 
 /**
  * True when this content is in plan-execute mode under an approved plan that
- * has NOT yet produced its article — i.e. the next freeform run is the plan's
+ * has NOT yet produced its article — i.e. the next draft run is the plan's
  * article write. SERVER-SIDE state (content.mode/activePlanId are set by
  * planController at approve time; articleGeneratedPlanId is stamped by
  * aiController on write completion) — not client-spoofable, unlike intent.
@@ -87,11 +94,28 @@ function isPlanArticleWrite(content) {
 }
 
 /**
+ * QA R6 (N1): did the editor ask for the article to be written? Only its
+ * explicit draft actions do: "Write the draft" and "Continue writing" send
+ * mode "execute", Auto-write sends intent "auto-write", and an editor from
+ * before B64 sent "Write the draft" as mode "sequential" with no command
+ * (resolveAgentRun accepts that shape only under an unwritten outline). A
+ * typed message is mode "freeform" (or none): never a draft, also in execute
+ * mode, where it used to be one ("Question only, do not edit anything: how
+ * many H2 headings…" wrote 49 blocks of the outline).
+ */
+function requestsDraft(body = {}) {
+  const mode = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : '';
+  if (mode === 'execute' || body.intent === 'auto-write') return true;
+  const name = body.commandName;
+  return mode === 'sequential' && (name === undefined || name === null || name === '');
+}
+
+/**
  * Classify an agent run into a creditCosts action.
  * @param {object} body - the /ai/agent request body ({ mode, commandName, intent })
  * @param {object} [content] - the Content doc (mode/activePlanId/articleGeneratedPlanId);
- *   when provided, freeform runs in plan-execute mode classify as the plan's
- *   article write (see isPlanArticleWrite).
+ *   when provided, a draft request in plan-execute mode classifies as the
+ *   plan's article write (see isPlanArticleWrite, requestsDraft).
  * @returns {string} creditCosts.js action key
  */
 function classifyAgentRun(body = {}, content = null) {
@@ -104,7 +128,10 @@ function classifyAgentRun(body = {}, content = null) {
   const mode = canonicalMode(body.mode) || 'sequential';
   if (mode === 'freeform') {
     if (body.intent === 'auto-write') return 'articleGenerate';
-    if (isPlanArticleWrite(content)) return 'articleGenerate';
+    // QA R6 (B91, N1): only the draft is the outline's article write. A typed
+    // message or a question under it is an ordinary run (it never drafts:
+    // the engine gets it in chat mode, see engineSessionMode).
+    if (isPlanArticleWrite(content) && requestsDraft(body)) return 'articleGenerate';
     return 'inlineAction';
   }
   // sequential (slash-command) path — default-to-expensive on unknown commands.
@@ -326,8 +353,9 @@ function canonicalMode(raw) {
   // mode "execute". It is read as FREEFORM here: no tool whitelist, and priced
   // by classifyAgentRun's freeform branch (the plan's article write while it
   // is unproduced, an ordinary adjustment after), which is never more than the
-  // sequential shape it replaces. Whether the engine really runs in execute
-  // mode is decided from server state by engineAgentParams, not by this word.
+  // sequential shape it replaces. The engine runs it in execute mode only on
+  // an article that is in execute mode (isDraftRun, server state); elsewhere
+  // the word buys nothing.
   if (m === 'execute') return 'freeform';
   return m === 'freeform' || m === 'sequential' ? m : null;
 }
@@ -479,31 +507,48 @@ function commandDeliverable(commandName, markdownBefore, markdownAfter) {
   return rule(markdownBefore, markdownAfter);
 }
 
-// ─── Draft runs (QA B64) ─────────────────────────────────────────
-// A run on an article that is in execute mode under a plan, with no command
-// whitelist, drafts that plan: "Write the draft" (which arrives as mode
-// "sequential" with no commandName and maxIterations 5), Continue, and a typed
-// message. The engine sizes such a run from the plan (ExecuteModeStrategy), so
-// it is sent as mode "execute"; sent as "sequential" the engine ran the legacy
-// pipeline under the editor's default of 5 iterations, which capped a
-// six-section draft. This changes which engine strategy runs, never the price:
-// classifyAgentRun and isPlanArticleWrite are untouched.
+// ─── Draft runs (QA B64, R6 N1) ──────────────────────────────────
+// An explicit draft action (requestsDraft: Write the draft, Continue writing,
+// Auto-write) on an article that is in execute mode under a plan, with no
+// command whitelist, drafts that plan. The engine sizes such a run from the
+// plan (ExecuteModeStrategy), so it is sent as mode "execute"; sent as
+// "sequential" the engine ran the legacy pipeline under the editor's default
+// of 5 iterations, which capped a six-section draft.
+// QA R6 (N1): a typed message used to be a draft run too, so a question
+// ("Question only, do not edit anything") wrote the outline's missing
+// sections. It is an ordinary run now, and the engine gets it in chat mode
+// (engineSessionMode), exactly as on a finished draft.
 const DRAFT_ENGINE_MODE = 'execute';
 
-function isDraftRun(runGate, content) {
+function isDraftRun(runGate, content, body) {
   return !!(
     runGate && runGate.ok
     && !(Array.isArray(runGate.allowedTools) && runGate.allowedTools.length > 0)
     && content && content.mode === 'execute' && content.activePlanId
+    && requestsDraft(body)
   );
+}
+
+/**
+ * The mode the engine session is given for a run (setupSession's mode push).
+ * The engine picks its strategy from it, for /agent and /chat alike, and runs
+ * ExecuteModeStrategy (write the outline's missing sections) in execute mode.
+ * So execute mode is only for a draft run; every other run on an article in
+ * execute mode (a typed message, a command, a chat turn) runs in chat mode,
+ * with the outline still pushed as context. The article's own mode is
+ * unchanged.
+ */
+function engineSessionMode(content, draftRun) {
+  const mode = (content && content.mode) || 'chat';
+  return mode === 'execute' && !draftRun ? 'chat' : mode;
 }
 
 /**
  * What POST /ai/agent sends the engine as mode and maxIterations.
  * @returns {{mode: string, maxIterations: number, draftRun: boolean}}
  */
-function engineAgentParams(runGate, content, safeIterations) {
-  if (isDraftRun(runGate, content)) {
+function engineAgentParams(runGate, content, safeIterations, body) {
+  if (isDraftRun(runGate, content, body)) {
     // maxIterations is forwarded unchanged on purpose: in mode "execute" the
     // engine does not read it (the plan sizes the run), and raising it would
     // only raise the ceiling of a run whose engine session lost execute mode.
@@ -513,7 +558,7 @@ function engineAgentParams(runGate, content, safeIterations) {
 }
 
 module.exports = {
-  isDraftRun, engineAgentParams, DRAFT_ENGINE_MODE,
+  isDraftRun, engineAgentParams, engineSessionMode, requestsDraft, DRAFT_ENGINE_MODE,
   commandDeliverable, externalLinkUrls,
   COMMAND_BILLING, COMMAND_TOOLS, COMMAND_IMAGE_PASS, COMMAND_IMAGE_BUDGET, COMMAND_EDIT_POLICY,
   ENGINE_EDIT_POLICIES, NO_EDIT_POLICY, COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION,

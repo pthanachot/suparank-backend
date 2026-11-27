@@ -533,22 +533,18 @@ const approve = async (req, res) => {
   }
 };
 
-// The run-end rule "the draft on this outline is finished" for an article
-// whose plan was made before enteredFromMode was recorded (withdraw and
-// reject, via Plan's modeBeforePlanning): every planned section is written,
-// and no system limit cut the last generation short. A check that fails keeps
-// the draft path (execute mode), as before: the way out must not fail on it.
+// The mode to go back to for an article whose plan was made before
+// enteredFromMode was recorded (withdraw and reject, via Plan's
+// modeBeforePlanning): the revived outline already produced a draft, so the
+// draft path (execute mode) is only for one a system limit cut short
+// (articleGenIncomplete, QA B39), where Continue writing picks it up; every
+// other draft goes back to chat mode on its outline.
+// QA R6 (N1): this used to match the draft's headings against the outline
+// (the run-end rule). Article 1's finished draft had its headings edited since,
+// read as unfinished, went back on the draft path, and the next typed question
+// wrote the outline's "missing" sections (67 to 112 blocks).
 function finishedDraftCheck(content) {
-  const { isDraftComplete } = require('../services/conformance');
-  const { blocksToMarkdown } = require('../services/blocksToMarkdown');
-  return (outline) => {
-    try {
-      return content.articleGenIncomplete !== true && isDraftComplete(blocksToMarkdown(content.blocks || []), outline);
-    } catch (e) {
-      console.warn('plan: draft completeness check failed (draft path kept):', e.message);
-      return false;
-    }
-  };
+  return () => content.articleGenIncomplete !== true;
 }
 
 // ─── POST /plan/withdraw ──────────────────────────────────────────────
@@ -583,9 +579,9 @@ const withdraw = async (req, res) => {
     }
     // QA R5 integration (F3) + follow-up (N1): the article goes back to the
     // mode it was in before it was planned again (the plan's enteredFromMode).
-    // For a plan made before that was recorded, a finished draft goes back to
-    // chat mode on its outline and only an unfinished one (or one a system
-    // limit cut short) goes back on the draft path.
+    // For a plan made before that was recorded, only a draft a system limit
+    // cut short goes back on the draft path; any other goes back to chat mode
+    // on its outline (QA R6 N1, finishedDraftCheck).
     const result = await Plan.withdrawUnwrittenAndReconcile(content, { isFinished: finishedDraftCheck(content) });
     if (!result) {
       return res.status(409).json({

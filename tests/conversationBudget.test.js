@@ -50,8 +50,11 @@ test('ECONOMIC REGRESSION: the same gesture costs 2 or 100 depending on the body
   const rows = [
     { what: 're-sends intent:auto-write', body: { mode: 'freeform', intent: 'auto-write' }, content: NON_PLAN, expect: 'articleGenerate' },
     { what: 'plain goal, non-plan doc', body: { mode: 'freeform' }, content: NON_PLAN, expect: 'inlineAction' },
-    { what: 'plan-execute, prior run WROTE', body: { mode: 'freeform' }, content: PLAN_WRITTEN, expect: 'inlineAction' },
-    { what: 'plan-execute, prior run wrote NOTHING', body: { mode: 'freeform' }, content: PLAN_UNWRITTEN, expect: 'articleGenerate' },
+    { what: 'plan-execute, prior run WROTE', body: { mode: 'execute' }, content: PLAN_WRITTEN, expect: 'inlineAction' },
+    { what: 'plan-execute, prior run wrote NOTHING', body: { mode: 'execute' }, content: PLAN_UNWRITTEN, expect: 'articleGenerate' },
+    // QA R6 (N1): a typed message under the outline is not its draft (the
+    // engine gets it in chat mode), so it is never the article's price.
+    { what: 'plan-execute, a typed message', body: { mode: 'freeform' }, content: PLAN_UNWRITTEN, expect: 'inlineAction' },
   ];
 
   for (const r of rows) {

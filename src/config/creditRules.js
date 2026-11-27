@@ -199,6 +199,20 @@ function inlineEditCredits(ctx = {}) {
   return resolveCredits('aiChatMessage', { tier: ctx.tier, tokens: 0 });
 }
 
+/**
+ * QA B81 (R6): a text-deliverable chat command (/meta-description: the editor
+ * sends `replyOnly: true` for every chatMode command) writes nothing by
+ * contract, and computeSettlement charges a turn that wrote nothing 0 (rule 2;
+ * aiController.chat passes `wrote: false` for replyOnly). The menu still
+ * quoted the chat price ("~2") from aiChatMessage, so a run that always costs
+ * 0 was labelled 2. ONE price: the /ai/chat gate reserves this for a replyOnly
+ * turn and tier-info publishes it under REPLY_ONLY_PRICE_KEY for the label.
+ */
+const REPLY_ONLY_PRICE_KEY = 'replyOnlyChat';
+function replyOnlyChatCredits() {
+  return 0;
+}
+
 /** True if the action exists end-to-end and may be billed today. */
 function isActive(action) {
   return CREDIT_COSTS[action]?.active === true;
@@ -216,5 +230,7 @@ module.exports = {
   agentRunCostShape,
   INLINE_EDIT_PRICE_KEY,
   inlineEditCredits,
+  REPLY_ONLY_PRICE_KEY,
+  replyOnlyChatCredits,
   isActive,
 };

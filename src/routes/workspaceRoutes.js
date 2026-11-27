@@ -21,7 +21,7 @@ const { resolveWorkspaceWithRole: rwr, requirePermission: rp, requireFeature: rf
 const { requirePermission } = require('../middleware/permissions.policy');
 const { requireQuota: rq } = require('../middleware/tierEnforcement');
 const { requireCredits: rc } = require('../middleware/creditGate');
-const { resolveCredits, agentRunCredits, inlineEditCredits } = require('../config/creditRules');
+const { resolveCredits, agentRunCredits, inlineEditCredits, replyOnlyChatCredits } = require('../config/creditRules');
 const { CHAT_RESERVE_TOKENS } = require('../config/creditCosts');
 const { rejectIfLocked, contentLockResolver, rejectIfDone } = require('../middleware/lockGuard');
 const rateLimit = require('express-rate-limit');
@@ -48,7 +48,12 @@ const autocompleteLimiter = rateLimit({
 // The gate passes { tier } as the 2nd arg. Pre-flight estimates for variable
 // actions are conservative (max) and reconciled to actual by the controller.
 const estAudit = (_req, { tier }) => resolveCredits('contentAudit', { tier });
-const estChat = (_req, { tier }) => resolveCredits('aiChatMessage', { tier, tokens: CHAT_RESERVE_TOKENS }); // reserve 2, settle down
+// reserve 2, settle down. QA B81 (R6): a replyOnly turn (/meta-description)
+// writes nothing and settles 0, so it reserves its own price (0) and holds no
+// credits while it streams; tier-info publishes the same number for its label.
+const estChat = (req, { tier }) => (req.body?.replyOnly === true
+  ? replyOnlyChatCredits({ tier })
+  : resolveCredits('aiChatMessage', { tier, tokens: CHAT_RESERVE_TOKENS }));
 // Agent runs are classified per-command (see agentBilling.js): slash commands
 // price as their mapped action (edit passes 25/2, image per-image); Auto-write,
 // unknown commands, and plan-execute writes price as articleGenerate (100,

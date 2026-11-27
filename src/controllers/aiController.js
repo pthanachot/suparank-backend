@@ -3074,6 +3074,18 @@ const agent = async (req, res) => {
         res.write(`data: ${JSON.stringify({ type: 'article_used', kind: articleUsed })}\n\n`);
       } catch { /* client gone */ }
     }
+    // QA B125 (R6): a run that ended on an engine error ("The AI got stuck on
+    // a change that kept failing") and wrote nothing is refunded here, after
+    // the error line was already on screen, and the line never said so. Tell
+    // the editor the run settled at 0, only now that it has (never before),
+    // and only when no article was used (Y1). Same event as B81's fee note; an
+    // older editor ignores it.
+    const reservedAtStart = req.creditContext?.estimatedCredits ?? 0;
+    if (settledAtStreamEnd === 0 && reservedAtStart > 0 && !articleUsed && !detached && !res.writableEnded) {
+      try {
+        res.write(`data: ${JSON.stringify({ type: 'run_settled', charged: 0, full: reservedAtStart, reason: 'free' })}\n\n`);
+      } catch { /* client gone */ }
+    }
     // The draft is written: the article goes back to chat mode, with the plan
     // still approved and still the active plan. AFTER the commit above (it
     // stamps the plan id only while the article is in execute mode) and BEFORE

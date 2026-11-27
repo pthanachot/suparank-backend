@@ -20,6 +20,7 @@ const UsageTracker = require('../src/models/UsageTracker');
 const Credit = require('../src/models/Credit');
 const UserCredit = require('../src/models/UserCredit');
 const UserUsageTracker = require('../src/models/UserUsageTracker');
+const CreditTransaction = require('../src/models/CreditTransaction');
 const tierService = require('../src/services/tierService');
 const seatService = require('../src/services/seatService');
 
@@ -49,6 +50,7 @@ async function tierInfo(config) {
   stub(UserUsageTracker, 'getUsage', async () => ({ creditsUsed: 0, articlesCreated: 2 }));
   stub(Credit, 'findOne', () => lean(null));
   stub(UserCredit, 'findOne', () => lean({ freeCredits: 163 }));
+  stub(CreditTransaction, 'find', () => ({ select: () => ({ lean: async () => [] }) })); // B112: no open hold
   stub(tierService, 'getOrgTierConfig', async () => ({ tier: config.tier, config }));
   stub(tierService, 'getTierConfig', async () => ({}));
   const res = { statusCode: 200, body: null, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; } };
@@ -91,7 +93,9 @@ test('tier-info quotes chat at its reservation (2), not its floor (1)', async ()
 
 test('the chat route pre-flight uses the same shared reservation', () => {
   const src = require('fs').readFileSync(require('path').join(__dirname, '../src/routes/workspaceRoutes.js'), 'utf8');
-  assert.match(src, /const estChat = [^\n]*tokens: CHAT_RESERVE_TOKENS/);
+  // B81 (R6): a replyOnly turn reserves its own price (0) first, so the
+  // ordinary chat reservation is on the next line of the same estimator.
+  assert.match(src, /const estChat = [^;]*tokens: CHAT_RESERVE_TOKENS/);
   assert.doesNotMatch(src, /tokens: 8001/, 'no second copy of the reserve size');
 });
 

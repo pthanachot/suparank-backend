@@ -850,6 +850,53 @@ test('B81: a run charged its full price sends no settlement note', async () => {
   assert.equal(res.chunks.some((c) => c.includes('run_settled')), false);
 });
 
+// QA B125 (R6): /external-link on article 1 ended on "The AI got stuck on a
+// change that kept failing" with 0 links and was refunded a few seconds later;
+// the line never said so. The server now says the run settled at 0, after the
+// settlement and after the engine's error.
+const sseEvents = (res) => res.chunks.map((c) => c.match(/^data: (.*)\n\n$/s)).filter(Boolean).map((m) => JSON.parse(m[1]));
+
+test('B125 (R6): a run that ended on an engine error and wrote nothing tells the editor it settled at 0, after the error', async () => {
+  const { res, captured } = await runAgent({
+    content: extArticle(), quota: FREE_FULL,
+    body: { goal: '/external-link', mode: 'sequential', commandName: 'external-link' },
+    creditContext: { estimatedCredits: 25 },
+    events: [
+      { type: 'error', code: 'repeated_tool_failure', error: 'The AI got stuck on actions that keep failing, so the run was stopped. old_string not found' },
+      { type: 'complete', completion: { stopReason: 'repeated_tool_failure', documentChanged: false } },
+    ],
+  });
+  assert.equal(captured.refunded, 1, 'refunded in full');
+  assert.equal(captured.settle, null);
+  const events = sseEvents(res);
+  const errorAt = events.findIndex((e) => e.type === 'error');
+  const settledAt = events.findIndex((e) => e.type === 'run_settled');
+  assert.ok(errorAt >= 0, 'the error line reaches the editor');
+  assert.deepEqual(events[settledAt], { type: 'run_settled', charged: 0, full: 25, reason: 'free' });
+  assert.ok(settledAt > errorAt, 'the settlement is told after the error, once it is decided');
+});
+
+test('B125 (R6): an unanswered question that wrote nothing is told free the same way (B112 path)', async () => {
+  const article2 = { _id: `c-a2-${Math.random()}`, workspaceId: 'w1', contentNumber: 2, blocks: [], targetKeywords: [], mode: 'chat', activePlanId: null, articleQuotaState: 'counted', articleGeneratedAt: new Date('2026-11-20') };
+  const { res } = await runAgent({
+    content: article2, quota: FREE_FULL,
+    body: { goal: '/refresh', mode: 'sequential', commandName: 'refresh' },
+    creditContext: { estimatedCredits: 25 },
+    events: [{ type: 'complete', completion: { stopReason: 'clarify_timeout', documentChanged: false } }],
+  });
+  assert.deepEqual(sseEvents(res).filter((e) => e.type === 'run_settled'), [{ type: 'run_settled', charged: 0, full: 25, reason: 'free' }]);
+});
+
+test('B125 (R6): nothing reserved (a free command) sends no settlement note', async () => {
+  const { res } = await runAgent({
+    content: extArticle(), quota: FREE_FULL,
+    body: { goal: '/external-link', mode: 'sequential', commandName: 'external-link' },
+    creditContext: { estimatedCredits: 0 },
+    events: [{ type: 'complete', completion: { stopReason: 'done', documentChanged: false } }],
+  });
+  assert.equal(res.chunks.some((c) => c.includes('run_settled')), false);
+});
+
 // QA R5 integration (F9): the live bubble said why the run cost the small fee,
 // the stored row ("Command complete. The AI made 1 edit.") did not, so a
 // reload lost it. The stored row now ends with the same sentence.

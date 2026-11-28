@@ -76,7 +76,7 @@ function upstream(status, message) {
     ok: false,
     status,
     body: null,
-    json: async () => ({ error: { message } }),
+    text: async () => JSON.stringify({ error: { code: status, message } }),
   });
 }
 
@@ -107,6 +107,8 @@ for (const [status, providerText, code] of CASES) {
     const line = logs.find((l) => l.includes(`status=${status}`));
     assert.ok(line, `one log line carries the upstream status (got: ${logs.join(' || ')})`);
     assert.ok(line.includes(providerText), 'the body summary is in the log');
+    assert.ok(line.includes(`code=${code}`) && line.includes(`provider_code=${status}`) && line.includes('cause='),
+      'the client code, the provider code and a plain cause are in the log');
     assert.ok(!logs.join('\n').includes('SECRETKEYMATERIAL'), 'no key material in logs');
     assert.equal(deducted, 0, 'nothing charged');
     assert.equal(rows.length, 0);
@@ -123,16 +125,80 @@ test('a network failure answers 503 llm_unreachable with a log line', async () =
   assert.ok(logs.some((l) => l.includes('upstream request failed') && l.includes('fetch failed')));
 });
 
-test('a missing key answers 503 llm_auth without naming the provider', async () => {
-  delete process.env.OPENROUTER_API_KEY;
-  let called = false;
-  global.fetch = async () => { called = true; };
+// R8: a blank value used to pass the `!apiKey` check and go out as an empty
+// bearer (a provider 401), while /health reported the key as missing. A value
+// with a line break inside made fetch throw with the whole header in the error
+// text: the key was logged and the writer was told to try again.
+const NO_USABLE_KEY = [
+  ['missing', undefined, 'key_missing'],
+  ['blank', '  \n', 'key_missing'],
+  ['broken by a line break', 'sk-or-v1-abc\nSECRETKEYMATERIAL', 'key_malformed'],
+  ['holding a pasted zero-width space', 'sk-or-v1-abc\u200bSECRETKEYMATERIAL', 'key_malformed'],
+];
+for (const [label, value, cause] of NO_USABLE_KEY) {
+  test(`a key that is ${label} answers 503 llm_auth without calling or naming the provider, and the log says ${cause}`, async () => {
+    if (value === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = value;
+    let called = false;
+    // What fetch does with a header it cannot send.
+    global.fetch = async (url, opts) => { called = true; throw new TypeError(`Headers.append: "${opts.headers.Authorization}" is an invalid header value.`); };
+    const res = makeRes();
+    await streamAudit(makeReq(), res, ARGS);
+    assert.equal(called, false);
+    assert.equal(res._status, 503);
+    assert.equal(res._body.code, 'llm_auth');
+    assert.ok(!/openrouter/i.test(JSON.stringify(res._body)));
+    assert.ok(logs.some((l) => l.includes('no usable OPENROUTER_API_KEY') && l.includes(`cause=${cause} (`)), logs.join(' || '));
+    assert.ok(!logs.join('\n').includes('SECRETKEYMATERIAL'), 'no key material in logs');
+  });
+}
+
+test('a key with stray whitespace is sent trimmed', async () => {
+  process.env.OPENROUTER_API_KEY = ' sk-or-test-SECRETKEYMATERIAL\n';
+  let auth = null;
+  global.fetch = async (url, opts) => { auth = opts.headers.Authorization; return upstream(401, 'User not found.')(); };
+  await streamAudit(makeReq(), makeRes(), ARGS);
+  assert.equal(auth, 'Bearer sk-or-test-SECRETKEYMATERIAL');
+});
+
+// R8: the provider reports a failure after the 200 as a chunk with a top-level
+// `error`. It was skipped, so the audit ended as an uncoded "AI returned
+// invalid response." with only a JSON parse error in the log.
+test('a provider error inside the stream is logged with its code and message, and the writer gets the coded error', async () => {
+  let cancelled = false;
+  global.fetch = async () => {
+    const chunks = [
+      'data: {"model":"google/gemini-2.5-flash","choices":[{"delta":{"content":"{\\"overallScore\\": 7"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":""},"finish_reason":"error"}],"error":{"code":502,"message":"Provider returned an empty response","metadata":{"provider_name":"Google AI Studio"}}}\n\n',
+      'data: {"choices":[{"delta":{"content":"never read"}}]}\n\n',
+    ];
+    let i = 0;
+    return {
+      ok: true, status: 200,
+      body: { getReader: () => ({
+        read: async () => (i < chunks.length ? { done: false, value: Buffer.from(chunks[i++]) } : { done: true }),
+        cancel: async () => { cancelled = true; },
+      }) },
+    };
+  };
   const res = makeRes();
   await streamAudit(makeReq(), res, ARGS);
-  assert.equal(called, false);
-  assert.equal(res._status, 503);
-  assert.equal(res._body.code, 'llm_auth');
-  assert.ok(!/openrouter/i.test(JSON.stringify(res._body)));
+  await settle();
+
+  const errEvt = res.written.find((w) => w.includes('"type":"error"'));
+  assert.ok(errEvt && errEvt.includes('"code":"llm_stream_failed"'), 'a coded error, not "AI returned invalid response."');
+  assert.ok(errEvt.includes('You were not charged'));
+  assert.ok(!errEvt.includes('empty response') && !errEvt.includes('Google AI Studio'), 'provider text stays out of the event');
+  assert.equal(res.ended, true);
+  const line = logs.find((l) => l.includes('provider error inside the stream'));
+  assert.ok(line, `logged (got: ${logs.join(' || ')})`);
+  assert.ok(line.includes('status=200') && line.includes('provider_code=502') && line.includes('Provider returned an empty response'));
+  assert.ok(line.includes('model=google/gemini-2.5-flash') && line.includes('provider=Google AI Studio'));
+  assert.ok(!logs.join('\n').includes('SECRETKEYMATERIAL'));
+  assert.ok(!logs.some((l) => l.includes('final JSON parse error')), 'not reported as a parse error');
+  assert.equal(cancelled, true, 'the upstream reader is released');
+  assert.equal(rows.length, 1, 'the tokens spent are recorded');
+  assert.equal(deducted, 0, 'the writer is not charged');
 });
 
 test('the request carries a fallback models list and the answering model is recorded', async () => {

@@ -35,6 +35,24 @@ test('probe verdicts: ok, invalid, unreachable', async () => {
   assert.equal(seen[0].opts.redirect, 'manual', 'never follow a redirect with the key attached');
 });
 
+// R8 (B35): a key over its own spend limit is accepted by GET /key (200)
+// while every completion answers 403 "Key limit exceeded". /health said "ok".
+test('a key whose spend limit is used up reads limit_reached, not ok', async () => {
+  const f = (data) => async () => jsonRes(200, { data });
+  assert.equal((await probeOpenRouterKey(SECRET, f({ limit: 10, usage: 10.02, limit_remaining: -0.02 }))).status, 'limit_reached');
+  assert.equal((await probeOpenRouterKey(SECRET, f({ limit: 10, usage: 10 }))).status, 'limit_reached', 'derived when limit_remaining is absent');
+  assert.equal((await probeOpenRouterKey(SECRET, f({ limit: 10, usage: 2.05, limit_remaining: 7.95 }))).status, 'ok');
+  assert.equal((await probeOpenRouterKey(SECRET, f({ limit: null, usage: 400, limit_remaining: null }))).status, 'ok', 'no limit on the key');
+
+  const log = quietLog();
+  const probe = createCredentialProbe({ getKey: () => SECRET, fetchImpl: f({ limit: 10, usage: 10, limit_remaining: 0 }), enabled: () => true, log });
+  probe.getStatus();
+  await probe._settle();
+  assert.equal(probe.getStatus().status, 'limit_reached');
+  assert.ok(log.lines.some((l) => l.includes('ERROR') && l.includes('spend limit is used up')));
+  assert.ok(!log.lines.join('\n').includes('SUPERSECRET'), 'no key material in logs');
+});
+
 test('getStatus never waits on the provider and caches the verdict for the TTL', async () => {
   let calls = 0;
   let release;

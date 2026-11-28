@@ -15,8 +15,10 @@
  * - Skipped under test and when no key is set.
  * - Never logs or returns key material, only a verdict and a time.
  *
- * Verdicts: ok | invalid | unreachable | unchecked | missing.
+ * Verdicts: ok | invalid | limit_reached | unreachable | unchecked | missing.
  */
+
+const { openRouterKey } = require('./openRouter');
 
 const OPENROUTER_KEY_URL = 'https://openrouter.ai/api/v1/key';
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
@@ -48,6 +50,12 @@ async function probeOpenRouterKey(apiKey, fetchImpl = fetch, timeoutMs = PROBE_T
     if (!body || typeof body !== 'object' || body.data == null) {
       return { status: 'unreachable', reason: '200 but not a key response' };
     }
+    // A key over its own spend limit is still accepted here, while every
+    // completion made with it answers 403 "Key limit exceeded".
+    const { limit, usage, limit_remaining: remaining } = body.data;
+    const left = typeof remaining === 'number' ? remaining
+      : (typeof limit === 'number' && typeof usage === 'number' ? limit - usage : null);
+    if (left !== null && left <= 0) return { status: 'limit_reached', reason: 'the key is valid but its spend limit is used up' };
     return { status: 'ok', reason: 'provider accepted the key' };
   }
   if (res.status === 401 || res.status === 403) {
@@ -60,7 +68,7 @@ async function probeOpenRouterKey(apiKey, fetchImpl = fetch, timeoutMs = PROBE_T
 
 function createCredentialProbe({
   name = 'OPENROUTER_API_KEY',
-  getKey = () => process.env.OPENROUTER_API_KEY,
+  getKey = openRouterKey,
   fetchImpl,
   now = () => Date.now(),
   ttlMs = DEFAULT_TTL_MS,
@@ -87,6 +95,7 @@ function createCredentialProbe({
       if (status !== prev) {
         if (status === 'ok') log.log(`[credentials] ${name} accepted by the provider`);
         else if (status === 'invalid') log.error(`[credentials] ERROR: the provider REJECTED ${name} (${reason}). Content Audit, Writing Quality and the AI Tracker analyzer will fail until it is replaced.`);
+        else if (status === 'limit_reached') log.error(`[credentials] ERROR: ${name} is accepted, but ${reason}. Content Audit, Writing Quality and the AI Tracker analyzer will fail until the limit is raised or the key is replaced.`);
         else log.warn(`[credentials] could not validate ${name}: ${reason}. This says nothing about the key itself.`);
       }
     })().catch(() => { /* probeOpenRouterKey never throws; belt and braces */ })

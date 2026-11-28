@@ -733,8 +733,9 @@ app.get('/health', async (req, res) => {
     // QA N5/B34: credential/config PRESENCE, booleans only (never values).
     config: require('./config/configStatus').configStatus(),
     // QA B35: credential VALIDITY, reported separately from presence. A
-    // cached verdict (ok | invalid | unreachable | unchecked | missing) from a
-    // free background probe; reading it never calls the provider inline.
+    // cached verdict (ok | invalid | limit_reached | unreachable | unchecked |
+    // missing) from a free background probe; reading it never calls the
+    // provider inline.
     credentials: require('./services/credentialProbe').credentialStatus(),
     uptime: Math.floor(process.uptime()),
   });

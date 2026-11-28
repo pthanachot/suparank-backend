@@ -263,7 +263,9 @@ async function getAdoption() {
       { $group: { _id: '$outlineEdit.depth', count: { $sum: 1 } } },
     ]),
     Content.aggregate([
-      { $match: { ...LIVE, 'citabilitySnapshot.total': { $gt: 0 } } },
+      // AI Search audit B12 / C6: only articles currently marked done. A
+      // reopened draft (or one that never reached done) is not "marked done".
+      { $match: { $and: [LIVE, { status: 'done' }], 'citabilitySnapshot.total': { $gt: 0 } } },
       {
         $group: {
           _id: null,

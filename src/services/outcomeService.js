@@ -83,7 +83,12 @@ async function snapshotContent(content, { source = 'cron', gscCtx, now = new Dat
   // AI visibility from tracker scans (Rec 11) — best-effort.
   if (Array.isArray(content.trackedPrompts) && content.trackedPrompts.length > 0) {
     try {
-      const { series } = await trackerSeries.getScanSeriesForPrompts(content.workspaceId, content.trackedPrompts, 14);
+      // AI Search audit B11: read only the article's linked monitor when known
+      // (legacy rows without trackedTrackerId still read every monitor).
+      const { series } = await trackerSeries.getScanSeriesForPrompts(
+        content.workspaceId, content.trackedPrompts, 14,
+        { trackerId: content.trackedTrackerId || null },
+      );
       const latest = series[series.length - 1];
       if (latest) {
         fields.aiCited = latest.cited;
@@ -145,7 +150,7 @@ async function runOutcomeSweep({ batchSize = 100, maxTotal = 1000, now = new Dat
     })
       .sort({ updatedAt: -1 })
       .limit(Math.min(batchSize, maxTotal - seen))
-      .select('score targetKeywords trackedPrompts workspaceId publishedUrl');
+      .select('score targetKeywords trackedPrompts trackedTrackerId workspaceId publishedUrl');
 
     // Belt-and-suspenders: drop anything already attempted even if the query
     // didn't exclude it (guarantees termination regardless of store behavior).

@@ -161,6 +161,18 @@ const auditResultSchema = new mongoose.Schema(
   { _id: false }
 );
 
+// AI Search audit C2/D4: the inputs that decide what an analysis is about.
+// keywords are trimmed and lowercased (services/analysisErrors.analysisInputsOf).
+const analysisInputsSchema = new mongoose.Schema(
+  {
+    keywords: { type: [String], default: undefined },
+    country: String,
+    language: String,
+    contentType: String,
+  },
+  { _id: false }
+);
+
 /* ───────────── main content schema ───────────── */
 
 const contentSchema = new mongoose.Schema(
@@ -282,6 +294,64 @@ const contentSchema = new mongoose.Schema(
     // the legacy 'transient: ' prefix when the retry is free. '' when not failed
     // and on rows written before this field existed.
     analysisErrorCode: { type: String, default: '' },
+
+    // AI Search audit C2/A2: the analysis run that owns this row. Every route
+    // claims a run atomically (analysisController.claimAnalysisRun) with a new
+    // id, and every write the run makes is filtered on it, so a superseded or
+    // swept run can never overwrite a newer one. '' = no run ever claimed.
+    analysisRunId: { type: String, default: '' },
+    analysisStartedAt: { type: Date, default: null },
+    // A5/A16: the run touches this every 30 s. The runtime sweeper fails a
+    // pending/analyzing row whose heartbeat is older than 3 minutes.
+    analysisHeartbeatAt: { type: Date, default: null },
+    // D4: inputs of the in-flight or most recent run, and of the last run that
+    // reached `ready`. keywords are trimmed and lowercased.
+    analysisInputs: { type: analysisInputsSchema, default: null },
+    analyzedInputs: { type: analysisInputsSchema, default: null },
+    // D2: the credit reservation (creditService.preDeduct) of the in-flight
+    // paid run. Settled on a complete result, refunded otherwise.
+    analysisCreditTxId: { type: String, default: '' },
+    // AI Search re-trace A3: the audit the in-flight paid run counted when it
+    // was claimed (the requireQuota counter fields tierService.decrementQuota
+    // needs). Whoever ends the run without a complete result gives it back:
+    // the run itself, or the stranded-run sweep that wins the row. Cleared by
+    // every terminal write. null = no audit held. Never served.
+    analysisAuditQuota: {
+      type: new mongoose.Schema({
+        counterKey: String,
+        orgId: String,
+        userId: String,
+        period: String,
+        isUserLevel: Boolean,
+        workspaceId: String,
+        workspacePeriod: String,
+      }, { _id: false }),
+      default: null,
+    },
+    // D3: the parts of the last ready run that failed on our or a provider's
+    // side. null = complete.
+    analysisDegraded: {
+      type: new mongoose.Schema({
+        parts: { type: [{ type: String, enum: ['ai_search', 'discover', 'format', 'outline'] }], default: [] },
+        at: Date,
+      }, { _id: false }),
+      default: null,
+    },
+    // D3/D4: set when a run ends transient-failed or degraded. The free retry
+    // is allowed only while the current inputs equal these.
+    analysisRetryFreeInputs: { type: analysisInputsSchema, default: null },
+    // C2/B6: what the engine said about the AI search part of the last run that
+    // reached it (status, user-safe reason, per-engine status).
+    aiSearchState: {
+      type: new mongoose.Schema({
+        status: String,
+        reason: String,
+        engines: { type: [new mongoose.Schema({ engine: String, status: String, answers: Number }, { _id: false })], default: [] },
+        at: Date,
+      }, { _id: false }),
+      default: null,
+    },
+
     // Per-URL competitor-crawl failures surfaced by the engine's /analyze
     // (SSRF rejection, timeout, 4xx, empty body) — these explain WHY a
     // requested competitor page is absent from the benchmark.
@@ -293,8 +363,8 @@ const contentSchema = new mongoose.Schema(
 
     // Exactly-once marker for the "analysis ready" email. Claimed atomically
     // BEFORE the send (analysisController.emailAnalysisReady) so two concurrent
-    // runs on the same piece cannot both mail the author — /analyze only 409s
-    // on 'analyzing', not 'pending', so a double start is reachable.
+    // runs on the same piece cannot both mail the author. (Starts are atomic
+    // since AI Search audit A2; the claim stays as defence in depth.)
     // `default: null` matters: the claim filters on `analysisReadyEmailedAt: null`,
     // which in Mongo also matches documents predating this field.
     analysisReadyEmailedAt: { type: Date, default: null },
@@ -317,6 +387,9 @@ const contentSchema = new mongoose.Schema(
     // scanned by the existing scheduler — this array only links content →
     // prompts for the editor's trend display.
     trackedPrompts: { type: [String], default: [] },
+    // AI Search audit C2: the AiTracker monitor the tracked prompts live on
+    // (written by aiTrackerController's track-keyword). null = not linked.
+    trackedTrackerId: { type: mongoose.Schema.Types.ObjectId, ref: 'AiTracker', default: null },
     intent: {
       type: mongoose.Schema.Types.Mixed,
       default: null,
@@ -603,6 +676,11 @@ contentSchema.index({ workspaceId: 1, contentNumber: 1 });
 contentSchema.index({ workspaceId: 1, status: 1 });
 contentSchema.index({ workspaceId: 1, folder: 1 });
 contentSchema.index({ workspaceId: 1, updatedAt: -1 });
+// AI Search re-trace N-A2: the stranded-run sweep (analysisController
+// sweepStrandedAnalyses, every minute on every instance) filters on
+// analysisStatus in pending/analyzing plus the heartbeat age. Without this it
+// scanned the whole collection each minute.
+contentSchema.index({ analysisStatus: 1, analysisHeartbeatAt: 1 });
 
 // Generate random 8-digit content number (10000000–99999999)
 contentSchema.statics.getNextContentNumber = async function () {
@@ -620,9 +698,12 @@ contentSchema.statics.getNextContentNumber = async function () {
   return counter.seq + 10000000;
 };
 
-// Find by workspace and contentNumber
-contentSchema.statics.findByNumber = function (workspaceId, contentNumber) {
-  return this.findOne({ workspaceId, contentNumber: Number(contentNumber) });
+// Find by workspace and contentNumber. AI Search audit B14: an optional
+// projection makes it a lean, projected read (getBenchmark polls every 4 s and
+// must not hydrate blocks, versions, comments or audits).
+contentSchema.statics.findByNumber = function (workspaceId, contentNumber, projection) {
+  const filter = { workspaceId, contentNumber: Number(contentNumber) };
+  return projection ? this.findOne(filter, projection, { lean: true }) : this.findOne(filter);
 };
 
 // List contents for a workspace (used by workspace dashboard)

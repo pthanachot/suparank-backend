@@ -49,7 +49,10 @@ const EXPECTED_GATES = {
   'POST /:workspaceNumber/ai-tracker/scan': { policy: 'tracker.refreshAll', credits: true },
   'POST /:workspaceNumber/ai-tracker/prompts/:promptId/refresh': { policy: 'tracker.refreshOne', credits: true },
   'POST /:workspaceNumber/ai-tracker/prompts': { policy: 'tracker.managePrompts', quota: true },
-  'POST /:workspaceNumber/content/:contentNumber/track-keyword': { policy: 'tracker.managePrompts', quota: true },
+  // AI Search audit B7: no rq() on track-keyword; the controller checks the
+  // prompt quota itself, only for the prompts it creates.
+  'POST /:workspaceNumber/content/:contentNumber/track-keyword': { policy: 'tracker.managePrompts' },
+  'DELETE /:workspaceNumber/content/:contentNumber/track-keyword': { policy: 'tracker.managePrompts' },
   'POST /:workspaceNumber/ai-tracker/prompts/bulk-delete': { policy: 'tracker.managePrompts' },
   'PUT /:workspaceNumber/ai-tracker/prompts/:promptId': { policy: 'tracker.managePrompts' },
   'DELETE /:workspaceNumber/ai-tracker/prompts/:promptId': { policy: 'tracker.managePrompts' },
@@ -90,6 +93,7 @@ const TENANCY_COVERAGE = {
   'POST /:workspaceNumber/ai-tracker/prompts/:promptId/refresh': { probe: 'refreshPrompt legacy: foreign promptId' },
   'POST /:workspaceNumber/ai-tracker/prompts': { exempt: 'creates under own resolveTracker(workspace) tracker' },
   'POST /:workspaceNumber/content/:contentNumber/track-keyword': { probe: 'trackContentKeyword: foreign contentNumber' },
+  'DELETE /:workspaceNumber/content/:contentNumber/track-keyword': { probe: 'untrackContentKeyword: foreign contentNumber' },
   'POST /:workspaceNumber/ai-tracker/prompts/bulk-delete': { probe: 'legacy bulk-delete: foreign promptIds survive' },
   'PUT /:workspaceNumber/ai-tracker/prompts/:promptId': { probe: 'legacy updatePrompt: foreign promptId' },
   'DELETE /:workspaceNumber/ai-tracker/prompts/:promptId': { probe: 'legacy removePrompt: foreign promptId' },

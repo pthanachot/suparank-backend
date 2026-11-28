@@ -55,6 +55,7 @@ async function runAndCapture(tier, contentType) {
   const saved = {
     findById: Content.findById,
     update: Content.findByIdAndUpdate,
+    claim: Content.findOneAndUpdate,
     wsFind: Workspace.findById,
     tier: tierService.getOrgTierConfig,
     fetch: global.fetch,
@@ -66,6 +67,8 @@ async function runAndCapture(tier, contentType) {
     ...(contentType ? { contentType } : {}),
   });
   Content.findByIdAndUpdate = async () => ({});
+  // AI Search audit A2: run writes are findOneAndUpdate filtered on the run id.
+  Content.findOneAndUpdate = async () => ({});
   Workspace.findById = () => ({ select: () => ({ lean: async () => ({ organizationId: 'org1' }) }) });
   tierService.getOrgTierConfig = async () => ({ tier });
   global.fetch = async (url, opts = {}) => {
@@ -92,6 +95,7 @@ async function runAndCapture(tier, contentType) {
   } finally {
     Content.findById = saved.findById;
     Content.findByIdAndUpdate = saved.update;
+    Content.findOneAndUpdate = saved.claim;
     Workspace.findById = saved.wsFind;
     tierService.getOrgTierConfig = saved.tier;
     global.fetch = saved.fetch;
@@ -114,6 +118,10 @@ test('runAnalysis(Free): analyze job + /recommend-outline carry body preset "bud
   assert.equal(bodies['analyze/jobs'].preset, 'budget');
   assert.ok(bodies['recommend-outline'], 'recommend-outline was called');
   assert.equal(bodies['recommend-outline'].preset, 'budget');
+  // AI Search audit E7/A6: the fallback format call (engine sent no
+  // ai_format) carries the preset and the run's locale too.
+  assert.equal(bodies['ai-format-recommend'].preset, 'budget');
+  assert.equal(bodies['ai-format-recommend'].gl, 'us');
   // Header still rides along for proxy-log visibility.
   assert.equal(headers['analyze/jobs']['X-Model-Preset'], 'budget');
   assert.equal(headers['recommend-outline']['X-Model-Preset'], 'budget');

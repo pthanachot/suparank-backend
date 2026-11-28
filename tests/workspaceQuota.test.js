@@ -193,3 +193,40 @@ describe('incrementQuota — dual counter bump', () => {
     assert.equal(wsIncs[0].k, 'articlesCreated');
   });
 });
+
+// AI Search re-trace A3: the give-back of an audit counted at a paid claim.
+describe('decrementQuota — mirror of incrementQuota, never below 0', () => {
+  const saved = { ut: UsageTracker.updateOne, uut: UserUsageTracker.updateOne, wut: WorkspaceUsageTracker.updateOne };
+  let calls;
+  beforeEach(() => {
+    calls = [];
+    UsageTracker.updateOne = async (f, u) => { calls.push({ m: 'org', f, u }); };
+    UserUsageTracker.updateOne = async (f, u) => { calls.push({ m: 'user', f, u }); };
+    WorkspaceUsageTracker.updateOne = async (f, u) => { calls.push({ m: 'ws', f, u }); };
+  });
+  after(() => {
+    UsageTracker.updateOne = saved.ut;
+    UserUsageTracker.updateOne = saved.uut;
+    WorkspaceUsageTracker.updateOne = saved.wut;
+  });
+
+  it('decrements the same counters incrementQuota bumped, only while above 0, never upserting', async () => {
+    await tierService.decrementQuota({
+      orgId: 'org1', counterKey: 'auditsRun', period: '2026-11', workspaceId: 'ws1', workspacePeriod: '2026-11',
+    });
+    assert.deepEqual(calls.map((c) => c.m), ['org', 'ws']);
+    assert.deepEqual(calls[0].f, { organizationId: 'org1', period: '2026-11', auditsRun: { $gt: 0 } });
+    assert.deepEqual(calls[0].u, { $inc: { auditsRun: -1 } });
+    assert.deepEqual(calls[1].f, { workspaceId: 'ws1', period: '2026-11', auditsRun: { $gt: 0 } });
+  });
+
+  it('a lifetime quota decrements the user counter; no counter key is a no-op', async () => {
+    await tierService.decrementQuota({ userId: 'u1', counterKey: 'auditsRun', isUserLevel: true, period: 'lifetime' });
+    assert.deepEqual(calls.map((c) => c.m), ['user']);
+    assert.deepEqual(calls[0].f, { userId: 'u1', auditsRun: { $gt: 0 } });
+    calls = [];
+    await tierService.decrementQuota({ orgId: 'org1' });
+    await tierService.decrementQuota(null);
+    assert.equal(calls.length, 0);
+  });
+});

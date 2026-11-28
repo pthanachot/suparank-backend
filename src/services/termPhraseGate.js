@@ -12,6 +12,7 @@
  */
 const { stem } = require('./stemmer');
 const { effectiveTargetWords } = require('../config/wordTarget');
+const { analysisInputsOf, sameAnalysisInputs } = require('./analysisErrors');
 
 const VERBS = [
   'ensure', 'include', 'understand', 'define', 'specify', 'provide', 'allow',
@@ -653,6 +654,9 @@ function servedContentBrief(content) {
   const stored = content && content.contentBrief;
   if (!stored) return null;
   const brief = typeof stored.toObject === 'function' ? stored.toObject() : { ...stored };
+  // AI Search audit B13/D9: the engine's cost estimate is internal COGS (the
+  // ledger records it). Never served, to any role.
+  delete brief.pipelineCost;
   if (!Array.isArray(brief.terms)) return brief;
   const lang = contentLanguage(content);
   const keyword = primaryKeyword(content);
@@ -674,36 +678,156 @@ function visibleNlpTerms(content) {
   return terms.filter((t) => t && t.term && !t.hidden && t.validated !== false);
 }
 
+// ─── AI Search status (QA B84, AI Search audit B5/B6/C4) ───────────────────
+// Backend-owned copy. Plain short sentences, no em dashes, no provider names.
+const AI_SEARCH_REASONS = Object.freeze({
+  ok: '',
+  no_conversations: 'AI search engines returned no answers for this keyword.',
+  engines_unavailable: 'We could not reach the AI search engines for this analysis. Your SEO score is not affected.',
+  // QA R5 B123: no "run the analysis again" here. The editor decides which
+  // control to offer from analysisRetryFree.
+  failed: 'The AI answers were collected, but their phrases could not be analyzed. Your SEO score is not affected.',
+  timeout: 'The AI search step took too long and was stopped. Your SEO score is not affected.',
+});
+const RUNNING_WITH_PREVIOUS = 'A new analysis is running. These AI search results are from the last analysis.';
+const RUNNING_EMPTY = 'AI search results appear when the analysis finishes.';
+const STALE_FAILED_REASON = 'The last analysis did not finish. Showing AI Search results from an earlier analysis.';
+const STALE_DEGRADED_REASON = 'The last analysis could not refresh AI Search. Showing AI Search results from an earlier analysis.';
+// C1 engine names and statuses; anything else is dropped from `engines`.
+const AI_ENGINE_NAMES = ['chatgpt', 'gemini', 'google_aio', 'perplexity'];
+const AI_ENGINE_STATUSES = ['ok', 'empty', 'error', 'rate_limited', 'timeout', 'disabled'];
+
+/** C1-shaped engine rows only: { engine, status, answers }. */
+function cleanEngineStatuses(list) {
+  return (Array.isArray(list) ? Array.from(list) : [])
+    .filter((e) => e && AI_ENGINE_NAMES.includes(e.engine) && AI_ENGINE_STATUSES.includes(e.status))
+    .map((e) => ({ engine: e.engine, status: e.status, answers: Math.max(0, Math.floor(Number(e.answers) || 0)) }));
+}
+const OUTDATED_REASON = 'The keyword, country or language changed since the last analysis. Re-analyze to see AI search results for the new settings.';
+
+/** Friendly copy for a stored AI search status ('' for ok or unknown). */
+function aiSearchReason(status) {
+  return Object.prototype.hasOwnProperty.call(AI_SEARCH_REASONS, status) ? AI_SEARCH_REASONS[status] : '';
+}
+
+function hasAiSearchData(content) {
+  const a = content.aiAnswerAnalysis;
+  if (a && Array.isArray(a.query_groups) && a.query_groups.length > 0) return true;
+  return Array.isArray(content.aiConversations) && content.aiConversations.length > 0;
+}
+
+// The first analysed keyword of a row stored before analyzedInputs existed.
+function legacyAnalysedKeyword(content) {
+  const b = content.benchmark || {};
+  const k = (Array.isArray(b.keywords) && b.keywords[0]) || (content.contentBrief && content.contentBrief.keyword) || '';
+  return String(k).trim();
+}
+
 /**
- * QA B84: why the AI Search card is (or is not) filled, derived from what is
- * stored, so it is truthful for articles analysed before the engine reported
- * a status. Mirrors engine aisearch.AnswerAnalysisStatus.
- *   ok               phrases are available
- *   no_conversations no AI engine returned an answer for this keyword
- *   failed           answers were collected but the phrase analysis did not run
- *   null             analysis has not finished yet (nothing to say)
+ * C4: do the stored AI results belong to the article's current keyword,
+ * country and language? AI Search re-trace N-B6: only the PRIMARY keyword
+ * (targetKeywords[0], trimmed, lowercased) counts, because the AI search
+ * sample is built from it alone; new and legacy rows now behave the same.
+ * Legacy rows (no analyzedInputs) compare the first analysed keyword only.
  */
-function aiSearchStatus(content) {
-  if (!content || content.analysisStatus !== 'ready') return { status: null, reason: '' };
+function analysedInputsMatch(content) {
+  const current = analysisInputsOf(content);
+  if (content.analyzedInputs) {
+    return sameAnalysisInputs(current, content.analyzedInputs, { withContentType: false, primaryOnly: true });
+  }
+  const stored = legacyAnalysedKeyword(content).toLowerCase();
+  if (!stored) return true; // nothing to compare against: never claim outdated without evidence
+  return stored === (current.keywords[0] || '');
+}
+
+/**
+ * The primary keyword the stored analysis (and its AI answers and fanout
+ * queries) is about, trimmed and lowercased, or '' when unknown. AI Search
+ * re-trace N-B2: track-keyword takes fanout prompts only from an analysis of
+ * the current primary keyword.
+ */
+function analysedPrimaryKeyword(content) {
+  if (!content) return '';
+  const kws = content.analyzedInputs && Array.isArray(content.analyzedInputs.keywords)
+    ? Array.from(content.analyzedInputs.keywords)
+    : [];
+  const first = kws.map((k) => String(k == null ? '' : k).trim().toLowerCase()).find(Boolean);
+  return first || legacyAnalysedKeyword(content).toLowerCase();
+}
+
+/**
+ * C4: the AI Search status for the editor, plus whether the stored AI data
+ * (aiConversations, aiAnswerAnalysis) may be served with it.
+ *   null        never analysed and nothing running
+ *   running     pending/analyzing (previous data only for the same inputs)
+ *   stale       last run failed or degraded for ai_search, earlier data served
+ *   outdated    keyword, country or language changed: data withheld
+ *   ok | no_conversations | engines_unavailable | failed | timeout
+ *               from the stored aiSearchState (legacy rows: derived)
+ */
+function aiSearchView(content) {
+  const make = (status, reason, serveAiData, extra = {}) => ({
+    status: { status, reason, engines: extra.engines || [], analyzedFor: extra.analyzedFor || null },
+    serveAiData,
+  });
+  if (!content) return make(null, '', true);
+  // AI Search re-trace B5: serveAiData false (running for other inputs,
+  // outdated) also withholds aiFormatData in getBenchmark.
+  const st = content.analysisStatus;
+  const running = st === 'pending' || st === 'analyzing';
+  const analysed = !!content.analyzedAt || st === 'ready';
+  if (!analysed && !running) return make(null, '', true);
+
+  const state = content.aiSearchState || null;
+  const engines = state ? cleanEngineStatuses(state.engines) : [];
+  let analyzedFor = null;
+  if (analysed) {
+    const kws = content.analyzedInputs && Array.isArray(content.analyzedInputs.keywords)
+      ? Array.from(content.analyzedInputs.keywords)
+      : (legacyAnalysedKeyword(content) ? [legacyAnalysedKeyword(content)] : []);
+    analyzedFor = { keywords: kws, at: content.analyzedAt || null };
+  }
+  const same = analysed && analysedInputsMatch(content);
+
+  if (running) {
+    if (!same) return make('running', RUNNING_EMPTY, false, { analyzedFor });
+    const previous = hasAiSearchData(content);
+    return make('running', previous ? RUNNING_WITH_PREVIOUS : RUNNING_EMPTY, true, { analyzedFor, engines: previous ? engines : [] });
+  }
+  if (!same) return make('outdated', OUTDATED_REASON, false, { analyzedFor });
+
+  const degradedParts = (content.analysisDegraded && content.analysisDegraded.parts) || [];
+  const aiDegraded = st === 'failed' || Array.from(degradedParts).includes('ai_search');
+  if (aiDegraded && hasAiSearchData(content)) {
+    return make('stale', st === 'failed' ? STALE_FAILED_REASON : STALE_DEGRADED_REASON, true, { analyzedFor, engines });
+  }
+
+  if (state && state.status && Object.prototype.hasOwnProperty.call(AI_SEARCH_REASONS, state.status)) {
+    return make(state.status, AI_SEARCH_REASONS[state.status], true, { analyzedFor, engines });
+  }
+  // Legacy rows (analysed before aiSearchState): derived from what is stored,
+  // mirroring engine aisearch.AnswerAnalysisStatus.
   const analysis = content.aiAnswerAnalysis;
   if (analysis && Array.isArray(analysis.query_groups) && analysis.query_groups.length > 0) {
-    return { status: 'ok', reason: '' };
+    return make('ok', '', true, { analyzedFor });
   }
   const conversations = Array.isArray(content.aiConversations) ? content.aiConversations : [];
-  if (conversations.length === 0) {
-    return { status: 'no_conversations', reason: 'AI search engines returned no answers for this keyword.' };
-  }
-  // QA R5 B123: no "run the analysis again". With a finished analysis the
-  // editor has no re-run control, and a re-run would be paid for the
-  // engine's own failure.
-  return {
-    status: 'failed',
-    reason: 'The AI answers were collected, but their phrases could not be analyzed. Your SEO score is not affected.',
-  };
+  if (conversations.length === 0) return make('no_conversations', AI_SEARCH_REASONS.no_conversations, true, { analyzedFor });
+  return make('failed', AI_SEARCH_REASONS.failed, true, { analyzedFor });
+}
+
+/** C4 `aiSearchStatus` object ({ status, reason, engines, analyzedFor }). */
+function aiSearchStatus(content) {
+  return aiSearchView(content).status;
 }
 
 module.exports = {
   aiSearchStatus,
+  aiSearchView,
+  aiSearchReason,
+  analysedInputsMatch,
+  analysedPrimaryKeyword,
+  cleanEngineStatuses,
   phraseShapeReason,
   isPhraseShaped,
   isKeywordSubPhrase,

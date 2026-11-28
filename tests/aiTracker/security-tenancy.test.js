@@ -281,4 +281,20 @@ describe('legacy-route probes: tenant B workspace × foreign child ids', () => {
     assert.equal(res.statusCode, 404, 'Content.findByNumber must scope by workspace');
     assertNoLeak(res, ['Tenant A secret article', 'tenant a keyword']);
   });
+
+  probe('untrackContentKeyword: foreign contentNumber', async () => {
+    const content = await Content.create({
+      workspaceId: A.ws._id,
+      userId: A.ws.userId,
+      contentNumber: 424243,
+      title: 'Tenant A tracked article',
+      targetKeywords: ['tenant a keyword'],
+      trackedPrompts: ['tenant a keyword'],
+    });
+    const res = await runLegacy('untrackContentKeyword', { params: { contentNumber: String(content.contentNumber) } });
+    assert.equal(res.statusCode, 404, 'Content.findByNumber must scope by workspace');
+    assertNoLeak(res, ['Tenant A tracked article', 'tenant a keyword']);
+    const stored = await Content.findById(content._id).select('trackedPrompts').lean();
+    assert.deepEqual(stored.trackedPrompts, ['tenant a keyword'], "A's link untouched");
+  });
 });

@@ -104,9 +104,11 @@ function mkRes() {
 }
 
 async function callRetry(row) {
-  const saved = { findByNumber: Content.findByNumber, upd: Content.findByIdAndUpdate, findById: Content.findById };
+  const saved = { findByNumber: Content.findByNumber, upd: Content.findByIdAndUpdate, claim: Content.findOneAndUpdate, findById: Content.findById };
   Content.findByNumber = async () => ({ _id: 'c1', contentNumber: 5, locked: false, targetKeywords: ['k'], ...row });
   Content.findByIdAndUpdate = async () => ({});
+  // AI Search audit A2: the run is claimed with an atomic findOneAndUpdate.
+  Content.findOneAndUpdate = async () => ({ _id: 'c1' });
   Content.findById = async () => null;
   const res = mkRes();
   try {
@@ -114,6 +116,7 @@ async function callRetry(row) {
   } finally {
     Content.findByNumber = saved.findByNumber;
     Content.findByIdAndUpdate = saved.upd;
+    Content.findOneAndUpdate = saved.claim;
     Content.findById = saved.findById;
   }
   return res;
@@ -130,6 +133,12 @@ test('retry-analysis is free for a provider 401, coded or legacy', async () => {
 
 test('getBenchmark never sends the raw stored error', async () => {
   const saved = Content.findByNumber;
+  // AI Search audit C4/C5: getBenchmark also asks the tracker helpers (a flag
+  // and tier read without a DB here), so they are stubbed.
+  const trackerSeries = require('../src/services/trackerSeriesService');
+  const savedTracking = { forContent: trackerSeries.trackingForContent, eligibility: trackerSeries.trackingEligibility };
+  trackerSeries.trackingForContent = async () => undefined;
+  trackerSeries.trackingEligibility = async () => ({ allowed: true, code: null });
   Content.findByNumber = async () => ({
     _id: 'c1', contentNumber: 5, locked: false, analysisStatus: 'failed',
     analysisError: 'Engine returned 502: openrouter returned status 401: {"error":"User not found."}',
@@ -139,6 +148,8 @@ test('getBenchmark never sends the raw stored error', async () => {
     await analysisController.getBenchmark({ params: { contentNumber: 5 }, workspace: { _id: 'w1' }, user: { userId: 'u1' }, query: {} }, res);
   } finally {
     Content.findByNumber = saved;
+    trackerSeries.trackingForContent = savedTracking.forContent;
+    trackerSeries.trackingEligibility = savedTracking.eligibility;
   }
   assert.equal(res.body.analysisErrorCode, 'provider_auth');
   assert.equal(res.body.analysisRetryFree, true);

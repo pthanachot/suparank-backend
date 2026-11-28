@@ -2,7 +2,9 @@ const mongoose = require('mongoose');
 const Content = require('../models/Content');
 // startAnalysis, not runAnalysis: both call sites below are fire-and-forget, and
 // the wrapper guarantees the promise can never reject and kill the process.
-const { startAnalysis } = require('./analysisController');
+// claimAnalysisRun (AI Search audit A2/C3): the same atomic run claim every
+// analysis route uses.
+const { startAnalysis, claimAnalysisRun } = require('./analysisController');
 const imageStorage = require('../services/imageStorage');
 const auditService = require('../services/auditService');
 const creditService = require('../services/creditService');
@@ -49,8 +51,18 @@ function asClientSees(current) {
 function toClientContent(doc) {
   if (!doc) return doc;
   const obj = typeof doc.toObject === 'function' ? doc.toObject() : { ...doc };
+  // analysisCreditTxId (AI Search audit C2): an internal credit reservation id.
+  // analysisAuditQuota (AI Search re-trace A3): internal usage-counter keys.
   // eslint-disable-next-line no-unused-vars
-  const { favoritedBy, articleQuotaCtx, lastWriter, ...rest } = obj;
+  const { favoritedBy, articleQuotaCtx, lastWriter, analysisCreditTxId, analysisAuditQuota, ...rest } = obj;
+  // AI Search re-trace B13: contentBrief.pipelineCost is internal COGS (D9).
+  // New analyses no longer store it; rows analysed before still hold it, and
+  // GET, PUT, POST and the 409 conflict body all return this shape. Copied
+  // first, so the caller's document is never changed.
+  if (rest.contentBrief && typeof rest.contentBrief === 'object' && 'pipelineCost' in rest.contentBrief) {
+    const { pipelineCost, ...brief } = rest.contentBrief; // eslint-disable-line no-unused-vars
+    rest.contentBrief = brief;
+  }
   if (Array.isArray(rest.blocks)) {
     rest.blocks = rest.blocks.map((block) => {
       if (block && block.type === 'img' && block.src) {
@@ -93,6 +105,31 @@ const MAX_HEADING = 300;
 
 const nonNegInt = (v) => (Number.isFinite(v) && v >= 0 ? Math.floor(v) : null);
 const heading = (v) => (typeof v === 'string' ? v.slice(0, MAX_HEADING) : '');
+
+// AI Search audit B12/C6: citabilitySnapshot counts are whole numbers from 0
+// to 100,000 (no article has more phrases); numeric strings are read with
+// Number. The schema's all-null default is the "no snapshot" state.
+const SNAPSHOT_MAX_COUNT = 100000;
+const EMPTY_CITABILITY_SNAPSHOT = Object.freeze({ score: null, covered: null, total: null, at: null });
+function snapshotCount(v) {
+  const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v;
+  return typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= SNAPSHOT_MAX_COUNT ? n : null;
+}
+function citabilitySnapshotFrom(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...EMPTY_CITABILITY_SNAPSHOT };
+  const total = snapshotCount(raw.total);
+  const sentCovered = snapshotCount(raw.covered);
+  if (total === null || sentCovered === null) return { ...EMPTY_CITABILITY_SNAPSHOT };
+  const covered = Math.min(sentCovered, total);
+  return {
+    // Recomputed from covered/total rather than trusting a sent score, so the
+    // ratio and the score can never disagree.
+    score: total > 0 ? Math.round((covered / total) * 100) : 0,
+    covered,
+    total,
+    at: new Date(), // server clock
+  };
+}
 
 /** Keep only the outline shape: h1, sections[].h2, sections[].children[].h3. */
 function sanitizeOutline(raw) {
@@ -260,13 +297,18 @@ const createContent = async (req, res) => {
       // to close the window where concurrent creates all passed that check.
       const slot = await claimArticleSlot(content);
       if (slot.ok) {
-        await Content.findByIdAndUpdate(content._id, { $set: { analysisStatus: 'pending' } });
-        content.analysisStatus = 'pending';
-        // This analysis was started FOR the user, not BY them, so they may well
-        // have navigated away — hence the "analysis ready" email. No flag is
-        // threaded for it: runAnalysis decides from the content's own state
-        // (analyzedAt unset = first run), so every entry point behaves the same.
-        startAnalysis(content._id);
+        // AI Search audit A2/C3: the same atomic claim as every analysis
+        // route (a new run id the run's writes are filtered on). Free (D1).
+        const runId = await claimAnalysisRun(content, { conditions: { analyzedAt: null } });
+        if (runId) {
+          content.analysisStatus = 'pending';
+          content.analysisRunId = runId;
+          // This analysis was started FOR the user, not BY them, so they may well
+          // have navigated away — hence the "analysis ready" email. No flag is
+          // threaded for it: runAnalysis decides from the content's own state
+          // (analyzedAt unset = first run), so every entry point behaves the same.
+          startAnalysis(content._id, { runId });
+        }
       } else {
         analysisBlocked = slot.payload;
       }
@@ -382,19 +424,26 @@ const updateContent = async (req, res) => {
         };
       }
     }
-    if (req.body.citabilitySnapshot !== undefined) {
-      const c = req.body.citabilitySnapshot || {};
-      const total = nonNegInt(c.total);
-      if (total !== null) {
-        const covered = Math.min(nonNegInt(c.covered) ?? 0, total);
-        updates.citabilitySnapshot = {
-          // Recomputed from covered/total rather than trusting the sent score,
-          // so the ratio and the score can never disagree.
-          score: total > 0 ? Math.round((covered / total) * 100) : 0,
-          covered,
-          total,
-          at: new Date(),
-        };
+    // AI Search audit B12/C6/D8: the snapshot belongs to the done transition.
+    // The PUT that marks the article done stores a valid one, and a null,
+    // missing (an older editor with no countable phrases) or invalid one
+    // clears it, so an earlier analysis's numbers never survive. Reopening
+    // (back to draft) clears it. On any other PUT the key is ignored.
+    // AI Search re-trace N-B4: only on a REAL transition, read from the stored
+    // status. A stale tab (or an API client) that sends status 'done' for an
+    // article already done, or 'draft' for one already a draft, leaves the
+    // snapshot alone instead of clearing or re-stamping another tab's.
+    if (updates.status === 'done' || updates.status === 'draft') {
+      const stored = await Content.findOne(
+        { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) },
+        { status: 1 },
+        { lean: true },
+      );
+      const storedStatus = stored ? stored.status : undefined;
+      if (updates.status === 'done' && storedStatus !== 'done') {
+        updates.citabilitySnapshot = citabilitySnapshotFrom(req.body.citabilitySnapshot);
+      } else if (updates.status === 'draft' && storedStatus === 'done') {
+        updates.citabilitySnapshot = { ...EMPTY_CITABILITY_SNAPSHOT };
       }
     }
 
@@ -617,8 +666,7 @@ const updateContent = async (req, res) => {
     // startAnalysis directive (wizard Content Type step): kick off the deferred
     // first analysis now that the declared page type is saved. Deliberately
     // mirrors createContent's auto-trigger — same fire-and-forget, same billing
-    // (NOT the audited POST /analyze route, so the first analysis stays free
-    // exactly as it was when creation auto-triggered it). Guarded to the
+    // (free, like every first analysis since AI Search audit D1). Guarded to the
     // never-analyzed state so it cannot restart or double-run an analysis; the
     // directive itself is not in allowedFields, so nothing persists.
     let analysisBlocked = null;
@@ -636,19 +684,21 @@ const updateContent = async (req, res) => {
         // Atomic claim: only one concurrent request can flip idle → pending.
         // The status check above is a stale read — a double-clicked Continue or
         // a second wizard tab could both pass it and start two engine runs.
-        // Losing claimants match no document and do nothing.
-        const claimed = await Content.findOneAndUpdate(
-          { _id: content._id, analysisStatus: 'idle' },
-          { $set: { analysisStatus: 'pending' } },
-        );
+        // Losing claimants match no document and do nothing. AI Search audit
+        // A2/C3: the shared claim helper, so the run carries a run id too.
+        // AI Search re-trace N-A5: and only a row that never reached ready.
+        // This start is free (D1), so an analysed article that ended up idle
+        // must not get a free run of any keyword through it.
+        const runId = await claimAnalysisRun(content, { conditions: { analysisStatus: 'idle', analyzedAt: null } });
         // Same as the creation auto-trigger above: this IS that analysis, just
         // deferred by the wizard, so it emails for the same reason. Double-send
         // is prevented in emailAnalysisReady by an atomic claim rather than by
         // reasoning about which path ran — the wizard's step-1 fallback can also
         // start this piece's first analysis, through POST /analyze.
-        if (claimed) {
+        if (runId) {
           content.analysisStatus = 'pending';
-          startAnalysis(content._id);
+          content.analysisRunId = runId;
+          startAnalysis(content._id, { runId });
         }
       }
     }
@@ -1710,3 +1760,7 @@ module.exports.auditWordCount = auditWordCount;
 // The client shape of a document, for the 409 an AI run answers when its
 // editor is behind the stored copy (aiController.answerStaleRunBase).
 module.exports.toClientContent = toClientContent;
+// AI Search re-trace B12: the mark-done snapshot rule, so
+// tests/contentTier2Writes.test.js tests the real sanitiser (it re-implemented
+// an old one).
+module.exports.citabilitySnapshotFrom = citabilitySnapshotFrom;

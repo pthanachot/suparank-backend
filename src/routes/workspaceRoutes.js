@@ -153,7 +153,10 @@ router.post('/:workspaceNumber/content/:contentNumber/audit', rwr, rf('analysis'
 router.post('/:workspaceNumber/content/:contentNumber/writing-quality', rwr, rf('analysis'), requirePermission('ai.audit'), rq('auditsRun', 'maxAuditsPerMonth', 'auditLimitType'), rc('writingQualityAudit', estAudit), contentController.runWritingQualityAudit);
 
 // Analysis under content: /api/workspace/:workspaceNumber/content/:contentNumber/...
-router.post('/:workspaceNumber/content/:contentNumber/analyze', rwr, rf('analysis'), rp('analysis', 'use'), rq('auditsRun', 'maxAuditsPerMonth', 'auditLimitType'), analysisController.triggerAnalysis);
+// AI Search audit A11/D1: POST /analyze is the FIRST analysis only (the
+// controller answers 409 ALREADY_ANALYZED otherwise), and a first analysis is
+// free from every entry point: no audit gate here, no credits.
+router.post('/:workspaceNumber/content/:contentNumber/analyze', rwr, rf('analysis'), rp('analysis', 'use'), analysisController.triggerAnalysis);
 router.get('/:workspaceNumber/content/:contentNumber/benchmark', rwr, rf('analysis'), rp('analysis', 'read'), analysisController.getBenchmark);
 
 // Outcome feedback (Rec 14) — score/position/clicks history + deltas for the
@@ -173,9 +176,13 @@ router.post('/:workspaceNumber/opportunities/:id/dismiss', rwr, rf('analysis'), 
 // Internal-link inventory (same list pushed to the writing engine as brief.availableLinks)
 router.get('/:workspaceNumber/content/:contentNumber/available-links', rwr, rp('content', 'read'), contentController.getAvailableLinks);
 router.get('/:workspaceNumber/content/:contentNumber/movement', rwr, rp('content', 'read'), contentController.getMovement);
+// AI Search audit C3: the fallthrough serves a never-analysed article and an
+// available free retry for free; everything else goes through the audit gate,
+// the fast 402 credit pre-check, and reanalyze, which reserves the credits.
 router.post('/:workspaceNumber/content/:contentNumber/reanalyze', rwr, rf('analysis'), requirePermission('ai.audit'), analysisController.reanalyzeFreeFallthrough, rq('auditsRun', 'maxAuditsPerMonth', 'auditLimitType'), rc('reScore', estFixed('reScore')), analysisController.reanalyze);
-// Phase 1: free retry after a TRANSIENT engine failure — deliberately NO rq/rc
-// billing (our fault, not the user's). Server-gated to transient-failed content.
+// Phase 1: free retry after a failure on our side or a degraded run (AI
+// Search audit D3/D4) — deliberately NO rq/rc billing (our fault, not the
+// user's). Server-gated: only while the inputs are those of that run.
 router.post('/:workspaceNumber/content/:contentNumber/retry-analysis', rwr, rf('analysis'), requirePermission('ai.audit'), analysisController.retryAnalysis);
 // NOTE: the /score endpoint (backend scorer) was removed — scoring is done
 // entirely client-side in the editor (scoreContent.ts). Term counts still come

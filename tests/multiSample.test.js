@@ -20,6 +20,7 @@ const { runAnalysis } = require('../src/controllers/analysisController');
 const originals = {
   cFindById: Content.findById,
   cFindByIdAndUpdate: Content.findByIdAndUpdate,
+  cFindOneAndUpdate: Content.findOneAndUpdate,
   wFindById: Workspace.findById,
   tierCfg: tierService.getOrgTierConfig,
   fetch: global.fetch,
@@ -27,6 +28,7 @@ const originals = {
 after(() => {
   Content.findById = originals.cFindById;
   Content.findByIdAndUpdate = originals.cFindByIdAndUpdate;
+  Content.findOneAndUpdate = originals.cFindOneAndUpdate;
   Workspace.findById = originals.wFindById;
   tierService.getOrgTierConfig = originals.tierCfg;
   global.fetch = originals.fetch;
@@ -41,6 +43,8 @@ describe('runAnalysis multiSample passthrough', () => {
       _id: 'c1', workspaceId: 'ws1', targetKeywords: ['crm software'], contentNumber: 5,
     });
     Content.findByIdAndUpdate = async () => ({});
+    // AI Search audit A2: run writes are findOneAndUpdate filtered on the run id.
+    Content.findOneAndUpdate = async () => ({});
     Workspace.findById = () => ({ select: () => ({ lean: async () => ({ organizationId: 'org1' }) }) });
     global.fetch = async (url, opts) => {
       // Phase E: runAnalysis submits to /api/analyze/jobs first (and would

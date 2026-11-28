@@ -51,6 +51,25 @@ const TRUNCATED_STOPS = new Set([
 const FREEFORM_REFUSED_LINE = 'The AI did not make that change. Nothing was changed.';
 /** ... and the refusal was the size budget. */
 const FREEFORM_SIZE_REFUSED_LINE = 'It would have removed most of the article. Ask for the removal explicitly if you want it.';
+/**
+ * ... and the refusal was a typed run's link rule (QA R8 N14, the engine's
+ * link_guard.go): the edit would have removed or re-pointed a link the article
+ * already had (refusalRule "link_changed"), or added a link to an address that
+ * came from nowhere ("invented_link"). Each line says how to ask for it.
+ * TWIN: the frontend's FREEFORM_LINK_CHANGED_LINE / FREEFORM_INVENTED_LINK_LINE.
+ */
+const FREEFORM_LINK_CHANGED_LINE = 'It would have changed a link that is already in the article. Ask for the link change explicitly if you want it.';
+const FREEFORM_INVENTED_LINK_LINE = 'It tried to link to a page whose address it could not confirm. Put the address in your message if you want that link.';
+
+/** The line of a chat (freeform) run whose edits were all refused, by the rule
+ *  of its last refused edit. Twin of the frontend's freeformRefusedReply. */
+function freeformRefusedLine(run) {
+  const r = run || {};
+  if (r.refusedReason === 'size') return FREEFORM_SIZE_REFUSED_LINE;
+  if (r.refusalRule === 'link_changed') return FREEFORM_LINK_CHANGED_LINE;
+  if (r.refusalRule === 'invented_link') return FREEFORM_INVENTED_LINK_LINE;
+  return FREEFORM_REFUSED_LINE;
+}
 /** A command run ended without writing anything. */
 const NO_CHANGES_LINE = 'No changes were made.';
 /** A command run whose edits landed. */
@@ -583,14 +602,15 @@ function storedCommandReply(run, modelText) {
   // never store the model's claim of an edit. Twin of the frontend's
   // freeformRefusedReply.
   if (r.documentChanged !== true && (Number(r.refusedEdits) || 0) > 0) {
-    return r.refusedReason === 'size' ? FREEFORM_SIZE_REFUSED_LINE : FREEFORM_REFUSED_LINE;
+    return freeformRefusedLine(r);
   }
   return text;
 }
 
 module.exports = {
   storedCommandReply, commandRunReply, claimsEdits, RULES_REFUSED_LINE, RULES_UNFINISHED_LINE, NO_CHANGES_LINE,
-  FREEFORM_REFUSED_LINE, FREEFORM_SIZE_REFUSED_LINE, COMMAND_DONE_LINE, COMMAND_CUT_SHORT_LINE,
+  FREEFORM_REFUSED_LINE, FREEFORM_SIZE_REFUSED_LINE, FREEFORM_LINK_CHANGED_LINE, FREEFORM_INVENTED_LINK_LINE,
+  COMMAND_DONE_LINE, COMMAND_CUT_SHORT_LINE,
   RUN_ENDED_EARLY_LINE, STOPPED_LINE, UNDELIVERED_LEAD, REFUSAL_REASONS, refusalReasonText, rulesRefusedLine, rulesUnfinishedLine,
   runSummaryLine, namesEngineInternals, withoutEngineVocabulary, ENGINE_TERM_WORDS, ENGINE_COMMAND_LINE_RE,
   TRUNCATED_STOPS, QUESTION_TIMEOUT_STOP, QUESTION_TIMEOUT_KEPT_LINE, QUESTION_TIMEOUT_NOTHING_LINE,

@@ -148,3 +148,21 @@ test('a run that used one of the writer\'s articles says so, live and stored (p9
   const feKinds = [...type[1].matchAll(/"([a-z]+)"/g)].map((m) => m[1]).sort();
   assert.deepStrictEqual(feKinds, [...AiThreadMessage.schema.path('meta.articleUsed').enumValues].sort(), 'article kinds differ');
 });
+
+test('edits that could not be saved read the same live and stored, and the lock copy is the editor\'s (QA R8 N19)', (t) => {
+  if (!frontendOrSkip(t)) return;
+  const { SAVE_FAILED_LEAD, unsavedRunLine } = require('../src/services/commandRunReply');
+  const aiRunLock = require('../src/services/aiRunLock');
+  const constant = (src, name) => {
+    const m = new RegExp(`export const ${name} = "((?:[^"\\\\]|\\\\.)*)";`).exec(src);
+    assert.ok(m, `${name} not found`);
+    return m[1];
+  };
+  const outcome = read('../runOutcome.ts');
+  assert.strictEqual(constant(outcome, 'SAVE_FAILED_LEAD'), SAVE_FAILED_LEAD);
+  // The stored row's charge sentences are the live chat's (stoppedChargeSentence).
+  assert.strictEqual(unsavedRunLine(0), `${SAVE_FAILED_LEAD} ${constant(outcome, 'STOPPED_NOT_CHARGED')}`);
+  assert.strictEqual(unsavedRunLine(2), `${SAVE_FAILED_LEAD} ${constant(outcome, 'STOPPED_CHARGED_LEAD')} 2 credits for this run.`);
+  // The other tab's banner and the server's 409 say the same thing.
+  assert.strictEqual(constant(read('../hooks/useAutoSave.ts'), 'AI_LOCKED_ELSEWHERE_MESSAGE'), aiRunLock.MESSAGE);
+});

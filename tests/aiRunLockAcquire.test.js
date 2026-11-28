@@ -422,3 +422,164 @@ test('E1 review: a detached review run nobody reports on settles the full price 
     assert.equal((await reopenedSave(r.num)).statusCode, 200);
   } finally { aiRunLedger._setCreditService(null); }
 });
+
+// ── QA R8 N19: the AI's edit lost to the other tab ───────────────────────────
+// The tester: article open in two tabs, /grammar in tab A, typing in another
+// paragraph in tab B. Tab B showed no warning and its typing saved; tab A's
+// save then failed with a conflict; the fix was never stored; 2 credits.
+// The write the lock cannot refuse is the one that lands BEFORE the lock: tab
+// B's typing, sent by its tab-hide flush. Tab A was then a revision behind,
+// and the run started anyway on a document its tab did not have.
+
+const GRAMMAR = { goal: 'fix the grammar', mode: 'sequential', commandName: 'grammar', outcomeAck: true, writerId: TAB_A };
+const TAB_B_TYPED = [{ id: 'b1', type: 'p', text: 'hello' }, { id: 'b2', type: 'p', text: 'typed in tab B' }];
+const NOTHING_STARTED = { createSession: 0, preDeduct: 0, appendMessage: 0, startAgent: 0, pushes: 0 };
+
+test('N19: a run from a tab that is a revision behind is refused before anything is set up, with the stored copy; on the stored revision it runs', async () => {
+  const { num, id } = await makeDoc();
+  // Tab B's typing reaches the server first (revision 0 -> 1).
+  assert.equal((await put(num, { title: 'orig', blocks: TAB_B_TYPED, baseRevision: 0, writer: { id: TAB_B, seq: 1 } })).statusCode, 200);
+
+  // Tab A still holds revision 0 and runs /grammar.
+  const { res, calls } = await runAgent(num, { body: { ...GRAMMAR, baseRevision: 0 } });
+  assert.equal(res.statusCode, 409, 'the run does not start on a document its tab does not have');
+  assert.equal(res.jsonBody.code, 'STALE_DOCUMENT');
+  assert.equal(res.jsonBody.error, 'revision_conflict', 'the save conflict\'s own shape, so the editor resolves it the same way');
+  assert.equal(res.jsonBody.message, aiRunLock.STALE_MESSAGE);
+  assert.equal(res.jsonBody.revision, 1);
+  assert.deepEqual(res.jsonBody.content.blocks.map((b) => b.text), ['hello', 'typed in tab B']);
+  assert.deepEqual(res.jsonBody.lastWriter, { id: TAB_B, seq: 1 });
+  assert.deepEqual(calls, NOTHING_STARTED, 'no session, no credits, no thread row');
+  assert.equal((await stored(num)).aiRun, undefined, 'the lock taken for the check is released');
+  assert.equal(aiController.activeAgentRuns.has(String(id)), false, 'the in-process slot is freed');
+
+  // Tab A loads the stored copy (revision 1) and runs again.
+  const again = await runAgent(num, { body: { ...GRAMMAR, baseRevision: 1 }, events: [DIFF, DONE] });
+  assert.equal(again.res.statusCode, 200, JSON.stringify(again.res.jsonBody));
+  assert.equal(again.calls.startAgent, 1);
+  // Tab B's save of new typing is now refused until tab A has saved.
+  const late = await put(num, { title: 'orig', blocks: [...TAB_B_TYPED, { id: 'b3', type: 'p', text: 'more' }], baseRevision: 1, writer: { id: TAB_B, seq: 2 } });
+  assert.equal(late.body.code, 'AI_RUN_ACTIVE');
+});
+
+test('N19: the stored copy being this tab\'s own last write is not "behind"; an editor that sends no base revision is never refused', async () => {
+  const { num } = await makeDoc();
+  // Tab A's own tab-hide flush landed and its answer was never read.
+  assert.equal((await put(num, { title: 'orig', blocks: TAB_B_TYPED, baseRevision: 0, writer: { id: TAB_A, seq: 1 } })).statusCode, 200);
+  const own = await runAgent(num, { body: { ...GRAMMAR, baseRevision: 0 }, events: [DIFF, DONE] });
+  assert.equal(own.res.statusCode, 200, JSON.stringify(own.res.jsonBody));
+  // An older editor: no baseRevision, no check (as before).
+  await Content.updateOne({ contentNumber: num }, { $unset: { aiRun: 1 }, $set: { lastWriter: { id: TAB_B, seq: 9 } } });
+  const old = await runAgent(num, { body: GRAMMAR, events: [DIFF, DONE] });
+  assert.equal(old.res.statusCode, 200, JSON.stringify(old.res.jsonBody));
+});
+
+test('N19: after the stream the owner keeps the lock alive until it has saved; nobody else can, and a lapsed lock is not brought back', async () => {
+  const { num, id } = await makeDoc();
+  await runAgent(num, { body: { ...GRAMMAR, baseRevision: 0 }, events: [DIFF, DONE] });
+  const ended = (await stored(num)).aiRun;
+  assert.equal(ended.ended, true);
+  const t0 = Date.now();
+  // A typed run gets a grace a background tab's slowed timers still meet.
+  assert.ok(aiRunLock.GRACE_MS >= 90 * 1000);
+
+  // The owner is still busy (a question, a save retry) past the first grace.
+  const later = t0 + aiRunLock.REVIEW_GRACE_MS - 1000;
+  assert.equal(await aiRunLock.keepAlive(Content, id, { writerId: TAB_A, userId: String(USER) }, later), true);
+  const kept = (await stored(num)).aiRun;
+  assert.equal(new Date(kept.expiresAt).getTime(), later + aiRunLock.GRACE_MS);
+  // Past the original grace, tab B is still refused: the AI tab has not saved.
+  const stillHeld = later + aiRunLock.GRACE_MS - 1000;
+  assert.equal(aiRunLock.blocksWriter(kept, { id: TAB_B, seq: 1 }, stillHeld), true);
+  // Never shortened by an early keep-alive.
+  assert.equal(await aiRunLock.keepAlive(Content, id, { writerId: TAB_A, userId: String(USER) }, t0), true);
+  assert.equal(new Date((await stored(num)).aiRun.expiresAt).getTime(), later + aiRunLock.GRACE_MS);
+  // Not for another tab, another user, or a malformed id.
+  assert.equal(await aiRunLock.keepAlive(Content, id, { writerId: TAB_B, userId: String(USER) }, later), false);
+  assert.equal(await aiRunLock.keepAlive(Content, id, { writerId: TAB_A, userId: 'someone-else' }, later), false);
+  assert.equal(await aiRunLock.keepAlive(Content, id, { writerId: 'x', userId: String(USER) }, later), false);
+  // Not once it has lapsed, and not past the maximum age.
+  assert.equal(await aiRunLock.keepAlive(Content, id, { writerId: TAB_A, userId: String(USER) }, later + aiRunLock.GRACE_MS + 1), false);
+  await Content.updateOne({ _id: id }, { $set: { 'aiRun.expiresAt': new Date(t0 + 2 * aiRunLock.MAX_HOLD_MS) } });
+  assert.equal(await aiRunLock.keepAlive(Content, id, { writerId: TAB_A, userId: String(USER) }, t0 + aiRunLock.MAX_HOLD_MS + 60 * 1000), false);
+
+  // The owner's save of the run's edits releases it, as before.
+  const save = await put(num, { title: 'orig', blocks: [{ id: 'b1', type: 'p', text: 'the AI draft' }], baseRevision: 0, writer: { id: TAB_A, seq: 1 } });
+  assert.equal(save.statusCode, 200, JSON.stringify(save.body));
+  await tick(); // the release is not awaited by the save
+  assert.equal((await stored(num)).aiRun, undefined);
+});
+
+test('N19: a streaming lock is not the keep-alive\'s to extend (the run handler heartbeats it)', async () => {
+  const { num, id } = await makeDoc();
+  await aiRunLock.tryAcquire(Content, id, { runId: 'r1', writerId: TAB_A, userId: String(USER) });
+  const before = (await stored(num)).aiRun.expiresAt;
+  assert.equal(await aiRunLock.keepAlive(Content, id, { writerId: TAB_A, userId: String(USER) }), false);
+  assert.deepEqual((await stored(num)).aiRun.expiresAt, before);
+});
+
+// ── N19: the run whose edits could not be saved (outcome "save_failed") ──────
+
+const AiThread = require('../src/models/AiThread');
+const AiThreadMessage = require('../src/models/AiThreadMessage');
+const { unsavedRunLine, SAVE_FAILED_LEAD } = require('../src/services/commandRunReply');
+
+async function outcome(num, body) {
+  const real = await Content.findOne({ contentNumber: num });
+  const origFind = Content.findByNumber;
+  Content.findByNumber = async () => real;
+  const res = { statusCode: 200, body: null };
+  res.status = (c) => { res.statusCode = c; return res; };
+  res.json = (b) => { res.body = b; return res; };
+  try {
+    await aiController.runOutcome({
+      params: { workspaceNumber: '1', contentNumber: String(num) }, workspace: { _id: WS, organizationId: 'org1' },
+      user: { userId: String(USER) }, body,
+    }, res);
+  } finally { Content.findByNumber = origFind; }
+  return res;
+}
+
+test('N19: the unsaved line says what happened and the true charge, and never "applied" or "not charged" above 0', () => {
+  assert.equal(unsavedRunLine(2), `${SAVE_FAILED_LEAD} You were charged 2 credits for this run.`);
+  assert.equal(unsavedRunLine(1), `${SAVE_FAILED_LEAD} You were charged 1 credit for this run.`);
+  assert.equal(unsavedRunLine(0), `${SAVE_FAILED_LEAD} You were not charged for this run.`);
+  assert.equal(unsavedRunLine(null), SAVE_FAILED_LEAD, 'no figure, no claim');
+  assert.doesNotMatch(SAVE_FAILED_LEAD, /appl|—/);
+});
+
+test('N19: save_failed for an inline-priced command (/grammar): the stored row stops saying the edit was applied, the charge is told, the lock is released', async () => {
+  const { num, id } = await makeDoc();
+  // /grammar runs at the small edit price, so it is settled at the stream end.
+  const run = await runAgent(num, { body: { ...GRAMMAR, baseRevision: 0 }, events: [DIFF, DONE], credits: 2 });
+  const runId = runIdOf(run.res);
+  assert.ok(runId);
+  assert.deepEqual(run.settles, [{ txId: 'tx1', actual: 2 }], 'not holdable: its price is the small edit fee');
+  // The row the run stored at its end (the harness stubs the thread writes).
+  const thread = await AiThread.create({ workspaceId: WS, contentId: id });
+  await AiThreadMessage.create({
+    threadId: thread._id, seq: 1, kind: 'assistant', text: 'Command complete. The AI made 1 edit.',
+    meta: { runId, channel: 'agent', commandName: 'grammar', docWrites: 1, documentChanged: true, charged: 2 },
+  });
+  assert.equal((await stored(num)).aiRun.ended, true);
+
+  // Tab A's save hit a conflict: the edits never reached the server.
+  const out = await outcome(num, { runId, outcome: 'save_failed' });
+  assert.equal(out.statusCode, 200, JSON.stringify(out.body));
+  assert.equal(out.body.outcome, 'save_failed');
+  assert.equal(out.body.charged, 2, 'the true charge, for the editor\'s line');
+  assert.equal(out.body.reduced, false);
+  const row = await AiThreadMessage.findOne({ threadId: thread._id }).lean();
+  assert.equal(row.text, unsavedRunLine(2));
+  assert.equal(row.meta.docWrites, 0, 'the history shows no "1 edit applied"');
+  assert.equal(row.meta.reverted, true, 'and no result chip');
+  assert.equal(row.meta.documentChanged, undefined);
+  assert.equal(row.meta.charged, 2);
+  await tick();
+  assert.equal((await stored(num)).aiRun, undefined, 'nothing left to protect');
+
+  // "applied" (or a repeat) never rewrites a row.
+  await AiThreadMessage.updateOne({ _id: row._id }, { $set: { text: 'kept' } });
+  await outcome(num, { runId, outcome: 'save_failed' });
+  assert.equal((await AiThreadMessage.findById(row._id).lean()).text, 'kept', 'the first report wins');
+});

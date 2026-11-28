@@ -22,6 +22,7 @@ const { classifyAgentRun, isPlanArticleWrite, resolveAgentRun, commandDeliverabl
 const { computeSettlement } = require('../services/billing/computeSettlement');
 const aiRunLedger = require('../services/aiRunLedger');
 const aiRunLock = require('../services/aiRunLock');
+const { conflictBody } = require('../services/contentRevision');
 const { onClientGone } = require('../utils/clientGone');
 const { claimArticleSlot, checkPendingRoom } = require('../services/articleQuotaService');
 const { resolveOrgId } = require('../middleware/creditGate');
@@ -31,7 +32,7 @@ const UserUsageTracker = require('../models/UserUsageTracker');
 const costLedger = require('../services/costLedgerService');
 const tierService = require('../services/tierService');
 const threadService = require('../services/threadService');
-const { storedCommandReply, withoutEngineVocabulary, runSummaryLine, stoppedRunSummary, TRUNCATED_STOPS } = require('../services/commandRunReply');
+const { storedCommandReply, withoutEngineVocabulary, runSummaryLine, stoppedRunSummary, unsavedRunLine, TRUNCATED_STOPS } = require('../services/commandRunReply');
 const clientPresenter = require('../services/clientPresenter');
 const { sanitizeReviewList, storedReviewList, carryReviewChecks, reviewListStoreUpdate } = require('../services/reviewList');
 const { tierToPreset } = require('../config/modelPreset');
@@ -1989,6 +1990,33 @@ async function pushPlanModeContext(sessionId, content, timings = {}, hashes = {}
   return { cfsUnavailable };
 }
 
+/**
+ * QA R8 N19: refuse an AI run whose editor is behind the stored article
+ * (aiRunLock.staleBase). Answers 409 in the save conflict's own shape
+ * (contentRevision.conflictBody) with code STALE_DOCUMENT, so the editor
+ * resolves it exactly like a conflicting save: merge, or Load latest / Keep
+ * mine. Nothing was run or reserved.
+ * `releaseLock` drops the lock this run took and is awaited BEFORE the answer:
+ * the editor runs again as soon as it has the stored copy, and that run must
+ * find the document free.
+ * @returns {Promise<boolean>} true when it answered (the caller returns)
+ */
+async function answerStaleRunBase(req, res, content, releaseLock) {
+  const stale = await aiRunLock.staleBase(Content, content._id, {
+    baseRevision: req.body?.baseRevision, writerId: req.body?.writerId,
+  });
+  if (!stale) return false;
+  await releaseLock();
+  console.warn(`[ai] refusing run on a stale editor copy content=${content.contentNumber} `
+    + `editor=${req.body.baseRevision} stored=${Number(stale.revision) || 0}`);
+  res.status(409).json({
+    ...conflictBody(require('./contentController').toClientContent(stale), stale.lastWriter),
+    code: 'STALE_DOCUMENT',
+    message: aiRunLock.STALE_MESSAGE,
+  });
+  return true;
+}
+
 // ─────────────────────────────────────────────────────────────
 // POST /:workspaceNumber/content/:contentNumber/ai/chat
 // SSE streaming chat — streams thinking_delta, text_delta, tool events,
@@ -2028,6 +2056,23 @@ const chat = async (req, res) => {
     if (!replyOnly) {
       const room = await checkPendingRoom(content);
       if (!room.ok) return res.status(429).json(room.payload);
+    }
+
+    // QA B86 (chat): a chat turn edits the document live, so it takes the same
+    // document lock as /ai/agent (services/aiRunLock): other tabs and teammates
+    // get 409 AI_RUN_ACTIVE on body saves meanwhile. Only when the editor named
+    // its writer id; never for a replyOnly turn (it cannot write); never over a
+    // lock that is already in force (an agent run keeps its own).
+    // QA R8 N19: taken HERE, before the session is set up (setup pushes the
+    // stored document to the engine; a save from another tab during it used
+    // to slip in under the turn), and the turn starts only on the revision
+    // its editor has. Nothing is set up, reserved or recorded for a refused
+    // turn; the finally releases the lock on every early exit.
+    if (!replyOnly) {
+      aiHold = await aiRunLock.holdForStream(Content, content._id, {
+        runId, writerId: req.body?.writerId, userId: req.user?.userId,
+      });
+      if (await answerStaleRunBase(req, res, content, async () => { if (aiHold) await aiHold.release(); })) return;
     }
 
     // Set up Writing Engine session. Threads P2: chat is STATELESS — a fresh
@@ -2098,18 +2143,6 @@ const chat = async (req, res) => {
       chatClientGone = true;
       if (aiHold) aiHold.release();
     });
-
-    // QA B86 (chat): a chat turn edits the document live, so it takes the same
-    // document lock as /ai/agent (services/aiRunLock): other tabs and teammates
-    // get 409 AI_RUN_ACTIVE on body saves meanwhile. Only when the editor named
-    // its writer id; never for a replyOnly turn (it cannot write); never over a
-    // lock that is already in force (an agent run keeps its own).
-    if (!replyOnly) {
-      aiHold = await aiRunLock.holdForStream(Content, content._id, {
-        runId, writerId: req.body?.writerId, userId: req.user?.userId,
-      });
-      if (aiHold && chatClientGone) aiHold.release(); // left while it was being taken
-    }
 
     // Start streaming request to the engine (Phase 4: tier preset → model set)
     const preset = await resolvePreset(req);
@@ -2607,6 +2640,18 @@ const agent = async (req, res) => {
       }
       if (got.status === 'acquired') aiLock = { contentId: content._id, review: false, ended: false };
     }
+    // QA R8 N19: with the lock held, the run must start on the revision its
+    // editor has. A save from another tab that landed before the lock (its
+    // tab-hide flush) left this tab a revision behind; the engine was then
+    // given the stored document, the tab applied the result to its older copy
+    // and its save was a certain 409 (edits lost, run charged). Refused here,
+    // before any session, credit or thread work: the lock is released before
+    // the answer, the finally frees the registry slot, and the editor loads
+    // or merges the stored copy and sends the run again.
+    if (await answerStaleRunBase(req, res, content, async () => {
+      if (aiLock) await aiRunLock.release(Content, aiLock.contentId, runId);
+      aiLock = null;
+    })) return;
 
     // The article allowance is checked AFTER the shadow guard, not before.
     // Ordered the other way, a free-tier document at its article limit with a
@@ -4314,6 +4359,15 @@ const runOutcome = async (req, res) => {
     if (r.recorded && aiRunLedger.NOT_DELIVERED.has(r.outcome)) {
       aiRunLock.release(Content, content._id, runId);
     }
+    // QA R8 N19: the run's stored row was written at the stream end, when its
+    // edits were on their way to the editor ("Command complete. The AI made 1
+    // edit.", "1 edit applied"). They were never saved, so the row says that
+    // instead, with what the run cost; awaited, so a reload reads it.
+    if (r.recorded && r.outcome === 'save_failed') {
+      await threadService.markRunUnsaved(content._id, runId, {
+        text: unsavedRunLine(r.charged), charged: r.charged,
+      });
+    }
     return res.json({
       status: r.recorded ? 'ok' : 'already_recorded',
       outcome: r.outcome, charged: r.charged, fee: r.fee, full: r.full, reduced: !!r.reduced,
@@ -4324,6 +4378,27 @@ const runOutcome = async (req, res) => {
   } catch (err) {
     console.error('Run-outcome error:', err);
     return clientPresenter.sendError(res, err, { scope: 'ai.run-outcome' });
+  }
+};
+
+// ─────────────────────────────────────────────────────────────
+// POST /:workspaceNumber/content/:contentNumber/ai/run-lock
+// QA R8 N19: the tab that ran the AI still has the run's edits to save (it is
+// answering a question, retrying a save, or in the background), so its
+// document lock is kept (aiRunLock.keepAlive).
+//   body: { writerId }      200: { held: boolean }
+// ─────────────────────────────────────────────────────────────
+const runLockKeepAlive = async (req, res) => {
+  try {
+    const content = await resolveContent(req, res);
+    if (!content) return;
+    const held = await aiRunLock.keepAlive(Content, content._id, {
+      writerId: req.body?.writerId, userId: req.user?.userId,
+    });
+    return res.json({ held });
+  } catch (err) {
+    console.error('Run-lock keep-alive error:', err);
+    return clientPresenter.sendError(res, err, { scope: 'ai.run-lock' });
   }
 };
 
@@ -4808,7 +4883,7 @@ async function resyncBriefIfActive(contentId) {
   }
 }
 
-module.exports = { chat, agent, generateImage, inlineEdit, INLINE_EDIT_COST_ACTION, recheckReviewList, autocomplete, rehostImage, uploadImage, clarifyAnswer, planConfirm, steer, stopRevert, stopRun, runOutcome, engineContent, runStatus, getThread, newThread, listThreads, activateThread, renameThread, deleteThread, listSkills, resyncBriefIfActive,
+module.exports = { chat, agent, generateImage, inlineEdit, INLINE_EDIT_COST_ACTION, recheckReviewList, autocomplete, rehostImage, uploadImage, clarifyAnswer, planConfirm, steer, stopRevert, stopRun, runOutcome, runLockKeepAlive, engineContent, runStatus, getThread, newThread, listThreads, activateThread, renameThread, deleteThread, listSkills, resyncBriefIfActive,
   // Exported for test coverage (cost-ledger usage tap + Phase-4 preset resolver).
   // Not part of the runtime API surface.
   makeUsageTap, resolvePreset, clampAgentBudget, persistReviewList,

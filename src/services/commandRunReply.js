@@ -68,6 +68,14 @@ const STOPPED_LINE = 'Stopped. Nothing was changed.';
  */
 const UNDELIVERED_LEAD = 'The command stopped on an error before its edits were applied.';
 /**
+ * QA R8 N19: the run's edits reached the editor, and the editor could not
+ * save them (another tab had changed the article). Stored over the run's row
+ * when the editor reports the outcome "save_failed" (unsavedRunLine). TWIN:
+ * the frontend's SAVE_FAILED_LEAD (runOutcome.ts), compared by
+ * tests/refusalReasonsTwin.test.js.
+ */
+const SAVE_FAILED_LEAD = "The AI's edits were not saved, because the article was changed in another tab while the AI was working.";
+/**
  * Phase p4's stop reason: the run asked the writer a question, got no answer
  * in time, and ended there (engine `clarify_timeout`; a run that wrote nothing
  * settles at 0). A cut-short ending: never "Command complete". TWIN: the
@@ -257,6 +265,19 @@ function runRefusalRule(run) {
   const r = run || {};
   if (typeof r.refusalRule === 'string' && r.refusalRule) return r.refusalRule;
   return r.refusedReason === 'size' ? 'size' : '';
+}
+
+/**
+ * The stored row of a run whose edits the editor could not save, with what
+ * the run cost when the server knows (0 is "not charged"; a held run that
+ * settled later has no figure here, and the line then makes no claim).
+ */
+function unsavedRunLine(charged) {
+  const n = Number(charged);
+  if (typeof charged !== 'number' || !Number.isFinite(n) || n < 0) return SAVE_FAILED_LEAD;
+  return n === 0
+    ? `${SAVE_FAILED_LEAD} You were not charged for this run.`
+    : `${SAVE_FAILED_LEAD} You were charged ${n} credit${n === 1 ? '' : 's'} for this run.`;
 }
 
 function madeEditsLine(n) {
@@ -597,4 +618,5 @@ module.exports = {
   PLAN_TIMEOUT_STOP, PLAN_TIMEOUT_KEPT_LINE, PLAN_TIMEOUT_NOTHING_LINE, NOT_CHARGED_TAIL, NOTHING_CHANGED_TAIL,
   settledFeeNote, FEE_NOTE_NO_NEW_LINKS, FEE_NOTE_NOTHING_NEW, FEE_NOTE_CHARGED,
   stoppedRunSummary, articleUsedSentence, ARTICLE_USED_FREE, ARTICLE_USED_MONTHLY,
+  SAVE_FAILED_LEAD, unsavedRunLine,
 };

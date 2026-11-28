@@ -1708,3 +1708,6 @@ module.exports = { listContents, getContent, getAvailableLinks, getMovement, cre
 // Exported for test coverage (QA R5 B119: the audit's text and word count).
 module.exports.blocksToText = blocksToText;
 module.exports.auditWordCount = auditWordCount;
+// The client shape of a document, for the 409 an AI run answers when its
+// editor is behind the stored copy (aiController.answerStaleRunBase).
+module.exports.toClientContent = toClientContent;

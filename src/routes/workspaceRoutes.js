@@ -238,6 +238,8 @@ router.post('/:workspaceNumber/content/:contentNumber/ai/stop-revert', rwr, rf('
 router.post('/:workspaceNumber/content/:contentNumber/ai/stop', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.stopRun);
 // QA B74: the editor reports how a run ended (applied / discarded / stopped / save_failed).
 router.post('/:workspaceNumber/content/:contentNumber/ai/run-outcome', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.runOutcome);
+// QA R8 N19: the tab that ran the AI keeps its document lock until it has saved.
+router.post('/:workspaceNumber/content/:contentNumber/ai/run-lock', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.runLockKeepAlive);
 router.get('/:workspaceNumber/content/:contentNumber/ai/run-status', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.runStatus);
 router.get('/:workspaceNumber/content/:contentNumber/ai/engine-content', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.engineContent);
 // V8 "Check again": the review list recomputed for the saved document by the

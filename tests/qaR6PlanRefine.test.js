@@ -152,7 +152,7 @@ describe('N7: the replayed summary of compacted turns is background', () => {
       { compaction: { seq: 8, text: 'The user asked to drop the FAQ and the Tools sections. The article had 5 H2 headings.' } },
     );
     assert.match(out[0].content, /^\[Summary of the earlier conversation\]\nThe user asked to drop/);
-    assert.match(out[0].content, /The requests in it were already handled, and what it says about the article or the plan describes them at that time, not now\. Reply to the newest message\.\]$/);
+    assert.match(out[0].content, /The requests and questions in it were already handled, also where it calls one unresolved, open or pending, and what it says about the article or the plan describes them at that time, not now\. Reply to the newest message\.\]$/);
     assert.equal(out[1].role, 'assistant');
   });
 });

@@ -20,13 +20,28 @@ const a = (text, meta = {}) => ({ seq: 0, kind: 'assistant', text, meta });
 
 // ─── Rule coverage: shapeThreadForReplay ─────────────────────
 
-test('rule 1/2: plain alternation maps kinds→roles using full text (never displayText)', () => {
+test('rule 1/2: plain alternation maps kinds→roles; a typed row replays its full text (never displayText)', () => {
+  const typed = 'the writer typed all of this, far past the label cap';
+  const out = shapeThreadForReplay([
+    { kind: 'user', text: typed, displayText: typed.slice(0, 10), meta: { origin: 'typed' } },
+    a('I did the thing.'),
+  ]);
+  assert.deepStrictEqual(out, [
+    { role: 'user', content: typed },
+    { role: 'assistant', content: 'I did the thing.' },
+  ]);
+});
+
+// QA R8 N7: this row pinned the cause. A command's `text` is its engineered
+// goal, and it was replayed to the model as a new instruction from the writer
+// (the full cases: qaR8LongThreadReplay.test.js).
+test('rule 2: a command row (label, no origin: an old frontend) replays as what was run, not its goal', () => {
   const out = shapeThreadForReplay([
     { kind: 'user', text: 'the full engineered goal', displayText: '/auto-optimize', meta: {} },
     a('I did the thing.'),
   ]);
   assert.deepStrictEqual(out, [
-    { role: 'user', content: 'the full engineered goal' },
+    { role: 'user', content: '[Ran the /auto-optimize command]' },
     { role: 'assistant', content: 'I did the thing.' },
   ]);
 });

@@ -1271,7 +1271,8 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
   if (!orRes.ok || !orRes.body) {
     const failure = await readUpstreamFailure(orRes, apiKey);
     console.error(`[${dbField}] ${errorPrefix}: upstream code=${failure.code} models=${models.join(',')} ${failure.line}`);
-    // A rejected key is the health probe's business too: re-check it now.
+    // A refused key or account is the health probe's business too: re-check
+    // it now (free).
     if (failure.code === 'llm_auth') {
       try { require('../services/credentialProbe').openRouterProbe.markSuspect(); } catch { /* health is best effort */ }
     }

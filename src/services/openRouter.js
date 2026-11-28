@@ -41,6 +41,9 @@ const NOT_JSON = /^non-JSON body/;
 // First match wins. The client code follows from the status alone; a pattern
 // only picks the wording for the log, so an unknown message still gets the
 // right code and its text is in the line either way.
+// llm_auth is "the key or its account needs the operator": 401, 402 and 403.
+// A 402 used to answer llm_model_unavailable, whose copy tells the writer to
+// try again in a few minutes, which is false for an account with no credit.
 const RULES = [
   [401, /no auth|missing auth/i, 'llm_auth', 'key_not_sent', 'the provider found no credential in the request, so the value is not a key it can read'],
   [401, null, 'llm_auth', 'key_rejected', 'the provider does not accept this key, which is wrong, revoked, disabled or expired: replace it'],
@@ -48,7 +51,7 @@ const RULES = [
   [403, /moderation|flagged/i, 'llm_auth', 'input_flagged', 'the provider moderation refused this text; the key is fine'],
   [403, NOT_JSON, 'llm_auth', 'edge_blocked', 'an edge or firewall page answered instead of the API; the key was not judged'],
   [403, null, 'llm_auth', 'access_denied', 'the provider refused this key for this request: a key or account restriction, or a provider or region policy'],
-  [402, null, 'llm_model_unavailable', 'no_credit', 'the account or key cannot pay for this request: add credit'],
+  [402, null, 'llm_auth', 'no_credit', 'the account or key cannot pay for this request: add credit'],
   [404, /data policy/i, 'llm_model_unavailable', 'data_policy', 'the account privacy settings exclude every provider of these models'],
   [404, null, 'llm_model_unavailable', 'no_endpoint', 'no provider serves these models for this account: a retired model id or a provider filter'],
   [400, /not a valid model/i, 'llm_unreachable', 'invalid_model_id', 'a model id in the request does not exist'],
@@ -87,7 +90,7 @@ function explainProviderError(status, error, apiKey, fallback = '(no message)') 
   if (meta.provider_name) parts.push(`provider=${clean(meta.provider_name, apiKey, 40)}`);
   // Says whether the value has the provider's key shape, nothing about its
   // content: another provider's key pasted into this variable is a 401 too.
-  if (code === 'llm_auth') parts.push(`key_format=${/^sk-or-/.test(apiKey) ? 'sk-or' : 'not sk-or'}`);
+  if (classStatus === 401 || classStatus === 403) parts.push(`key_format=${/^sk-or-/.test(apiKey) ? 'sk-or' : 'not sk-or'}`);
   parts.push(`body=${message}`);
   if (meta.raw != null) parts.push(`raw=${clean(meta.raw, apiKey, 200)}`);
   return { code, cause, line: parts.join(' ') };

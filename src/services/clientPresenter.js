@@ -58,8 +58,12 @@ const ERROR_COPY = Object.freeze({
     retryable: true,
     status: 503,
   },
+  // The key, or the account behind it, needs the operator: refused, over its
+  // limit or out of credit. Nothing notifies anyone, so the copy does not say
+  // so, and it promises no quick recovery. Not retryable: an immediate retry
+  // cannot succeed; trying again later is the writer's only step.
   llm_auth: {
-    message: 'The review service is unavailable right now. You were not charged. Our team has been notified.',
+    message: 'The review could not run because of a problem on our side. You were not charged. Try again later.',
     retryable: false,
     status: 503,
   },

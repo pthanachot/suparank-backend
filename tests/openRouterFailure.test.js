@@ -22,7 +22,7 @@ const CASES = [
   [403, or(403, 'Key limit exceeded (total limit). Manage it using https://openrouter.ai/settings/keys'), 'llm_auth', 'key_limit_reached'],
   [403, or(403, 'openai/gpt-5 requires moderation on OpenRouter. Your input was flagged for "violence".'), 'llm_auth', 'input_flagged'],
   [403, or(403, 'Provider returned error', { provider_name: 'Novita', raw: '{"message":"region not supported"}' }), 'llm_auth', 'access_denied'],
-  [402, or(402, 'Insufficient credits. Add more using https://openrouter.ai/settings/credits'), 'llm_model_unavailable', 'no_credit'],
+  [402, or(402, 'Insufficient credits. Add more using https://openrouter.ai/settings/credits'), 'llm_auth', 'no_credit'],
   [404, or(404, 'No endpoints found matching your data policy.'), 'llm_model_unavailable', 'data_policy'],
   [404, or(404, 'No endpoints found for moonshotai/kimi-k2-0905.'), 'llm_model_unavailable', 'no_endpoint'],
   [400, or(400, 'moonshotai/kimi-k9 is not a valid model ID'), 'llm_unreachable', 'invalid_model_id'],
@@ -47,12 +47,14 @@ for (const [status, body, code, cause] of CASES) {
   });
 }
 
-test('only 401 and 403 are llm_auth; the status decides the code, the message only the wording', async () => {
-  for (const status of [400, 402, 404, 408, 409, 422, 429, 500, 502, 503]) {
+// A 402 is here by decision (R8): the account cannot pay, so "try again in a
+// few minutes" (the llm_model_unavailable copy it used to get) is false.
+test('only 401, 402 and 403 are llm_auth; the status decides the code, the message only the wording', async () => {
+  for (const status of [400, 404, 408, 409, 422, 429, 500, 502, 503]) {
     const f = await readUpstreamFailure(jsonRes(status, or(status, 'Key limit exceeded. User not found.')), KEY);
     assert.notEqual(f.code, 'llm_auth', `status ${status}`);
   }
-  for (const status of [401, 403]) {
+  for (const status of [401, 402, 403]) {
     assert.equal((await readUpstreamFailure(jsonRes(status, or(status, 'something new')), KEY)).code, 'llm_auth');
   }
 });
@@ -90,13 +92,16 @@ test('the key never reaches the line, even when the provider echoes it', async (
   assert.ok(f.line.includes('[key]'));
 });
 
-test('key_format says only whether the value has the provider key shape, and only for llm_auth', async () => {
+test('key_format says only whether the value has the provider key shape, and only when the key was refused (401, 403)', async () => {
   const body = or(401, 'User not found.');
   assert.ok((await readUpstreamFailure(jsonRes(401, body), KEY)).line.includes('key_format=sk-or '));
   const other = await readUpstreamFailure(jsonRes(401, body), 'sk-proj-ANOTHERPROVIDERKEY');
   assert.ok(other.line.includes('key_format=not sk-or '));
   assert.ok(!other.line.includes('ANOTHERPROVIDERKEY'));
-  assert.ok(!(await readUpstreamFailure(jsonRes(429, or(429, 'Rate limit exceeded')), KEY)).line.includes('key_format'));
+  assert.ok((await readUpstreamFailure(jsonRes(403, or(403, 'Key limit exceeded')), KEY)).line.includes('key_format=sk-or '));
+  for (const status of [402, 429]) {
+    assert.ok(!(await readUpstreamFailure(jsonRes(status, or(status, 'Insufficient credits')), KEY)).line.includes('key_format'), `status ${status}`);
+  }
 });
 
 test('an error sent inside a 200 stream is classified by its own code', () => {

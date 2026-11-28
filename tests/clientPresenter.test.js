@@ -114,6 +114,18 @@ test('no copy in the table uses an em dash or names an internal service', () => 
   }
 });
 
+// R8 (B35): the llm_auth copy ended "Our team has been notified." Nothing
+// notifies anyone: the only signal is a log line. It now says what is true.
+test('no copy claims a notification nobody gets; llm_auth says what is true', () => {
+  for (const [code, c] of Object.entries(p.ERROR_COPY)) {
+    assert.doesNotMatch(c.message, /notified|been alerted|been informed/i, code);
+  }
+  const { message, retryable } = p.ERROR_COPY.llm_auth;
+  assert.equal(message, 'The review could not run because of a problem on our side. You were not charged. Try again later.');
+  assert.doesNotMatch(message, /few minutes|in a minute|right now/, 'no promise of a quick recovery');
+  assert.equal(retryable, false, 'an immediate retry cannot succeed');
+});
+
 test('aiController no longer answers a catch block with the raw err.message', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'controllers', 'aiController.js'), 'utf8');
   const raw = src.match(/\.json\(\{\s*error:\s*err\.message(?!\s*,\s*code:\s*'INVALID_IMAGE_URL')/g) || [];

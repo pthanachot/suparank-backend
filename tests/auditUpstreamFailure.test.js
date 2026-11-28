@@ -83,7 +83,7 @@ function upstream(status, message) {
 const CASES = [
   [401, 'User not found.', 'llm_auth'],
   [403, 'Key limit exceeded', 'llm_auth'],
-  [402, 'Insufficient credits', 'llm_model_unavailable'],
+  [402, 'Insufficient credits', 'llm_auth'],
   [404, 'No endpoints found for moonshotai/kimi-k2-0905.', 'llm_model_unavailable'],
   [429, 'Rate limit exceeded', 'llm_rate_limited'],
   [503, 'Provider returned error', 'llm_unreachable'],
@@ -114,6 +114,22 @@ for (const [status, providerText, code] of CASES) {
     assert.equal(rows.length, 0);
   });
 }
+
+// R8 decision: no credit is the operator's problem, like a refused key. It
+// answered llm_model_unavailable, whose copy says "Try again in a few minutes".
+test('a 402 (no credit) answers llm_auth: no promise of a quick recovery, no claim that anyone was notified, the log says no_credit', async () => {
+  global.fetch = upstream(402, 'Insufficient credits. Add more using https://openrouter.ai/settings/credits');
+  const res = makeRes();
+  await streamAudit(makeReq(), res, ARGS);
+  assert.equal(res._status, 503);
+  assert.equal(res._body.code, 'llm_auth');
+  assert.equal(res._body.retryable, false);
+  assert.match(res._body.message, /problem on our side\. You were not charged\. Try again later\./);
+  assert.doesNotMatch(res._body.message, /few minutes|notified|insufficient|openrouter/i);
+  const line = logs.find((l) => l.includes('status=402'));
+  assert.ok(line && line.includes('code=llm_auth') && line.includes('cause=no_credit ('), logs.join(' || '));
+  assert.equal(deducted, 0);
+});
 
 test('a network failure answers 503 llm_unreachable with a log line', async () => {
   global.fetch = async () => { const e = new TypeError('fetch failed'); throw e; };

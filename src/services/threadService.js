@@ -553,24 +553,58 @@ const REPLAY_TOKEN_BUDGET = COMPACT_TRIGGER_TOKENS;
 // the token budget re-caps inside this window anyway).
 const REPLAY_MAX_ROWS = 200;
 
-// QA R6 N7: what the replayed summary is (see shapeThreadForReplay).
-const SUMMARY_BACKGROUND_NOTE = '[This summary is background. The requests in it were already handled, and what it says '
+// QA R6 N7: what the replayed summary is (see shapeThreadForReplay). Added at
+// replay, so it covers every stored summary. QA R8 N7: one written before the
+// R6 summary prompt lists "unresolved questions", hence the middle clause.
+const SUMMARY_BACKGROUND_NOTE = '[This summary is background. The requests and questions in it were already handled, '
+  + 'also where it calls one unresolved, open or pending, and what it says '
   + 'about the article or the plan describes them at that time, not now. Reply to the newest message.]';
 
-/** Channel-aware replay prefix so mid-run inputs read coherently as history. */
+// The editor appends the words the writer typed with a command to the command's
+// goal after this marker (suparank commands/commandGoal.ts buildCommandGoal;
+// the engine reads the same marker).
+const INSTRUCTION_MARK = '\n\nUser instruction: ';
+
+/** The writer's own words typed with a command, or ''. */
+function commandInstruction(text) {
+  const s = typeof text === 'string' ? text : '';
+  const at = s.lastIndexOf(INSTRUCTION_MARK);
+  return at < 0 ? '' : s.slice(at + INSTRUCTION_MARK.length).trim();
+}
+
+/**
+ * What a stored row says when it is replayed to the model as history (the
+ * engine seed and the compaction input).
+ *
+ * QA R8 N7: a row the writer typed is replayed as typed. A run started by a
+ * slash command or a button stores its engineered goal in `text` (the whole
+ * /facts or /meta-description prompt), and replaying that put the prompt back
+ * in front of the model as a fresh instruction from the writer on every later
+ * run: in a 40-row thread, 13 of the 20 user turns and 34 KB of their 37 KB
+ * were old command prompts, next to a 54-byte question. Such a row is replayed
+ * as what the writer did: the label the history shows (clientUserText) and the
+ * words they typed with it, never the prompt.
+ */
 function replayText(m) {
-  const channel = m.meta?.channel || '';
+  const meta = m.meta || {};
+  const channel = meta.channel || '';
   if (channel === 'steer') {
     // Review fidelity CAVEAT-2: a steer the engine provably DROPPED must not
     // replay as if it was followed — the model would claim compliance with an
     // instruction that never reached it. Label it honestly; never exclude it
     // (it is real user input the history panel shows).
-    return m.meta?.applied === false
+    return meta.applied === false
       ? `[Mid-run steering note — the run ended before this was applied] ${m.text}`
       : `[Mid-run steering note] ${m.text}`;
   }
   if (channel === 'clarify') return `[Answer to the AI's question] ${m.text}`;
-  return m.text; // plan-confirm rows already start "[Plan decision]"
+  // plan-confirm rows already start "[Plan decision]"
+  if (m.kind !== 'user' || channel === 'plan-confirm' || meta.origin === 'typed') return m.text;
+  const shown = clientUserText(m, meta);
+  if (shown === m.text) return m.text; // a row from before origins that the writer typed
+  const label = shown.startsWith('/') ? `[Ran the ${shown} command]` : `[${shown}]`;
+  const said = commandInstruction(m.text);
+  return said ? `${label} ${said}` : label;
 }
 
 /**
@@ -581,7 +615,9 @@ function replayText(m) {
  * `messages`: ascending rows { seq, kind, text, meta }. `compaction`: the
  * latest kind:'compaction' row or null. Rows AFTER the compaction only.
  *
- * Rules: (2) full `text`, never displayText; (3) compaction renders as a
+ * Rules: (2) each row as replayText words it: the writer's own words in full
+ * (never the capped displayText), a command or button run as what was asked,
+ * never its prompt; (3) compaction renders as a
  * leading user/assistant pair; (4) consecutive same-role rows coalesce with
  * \n\n (Anthropic-routed models 400 on consecutive same-role — the engine
  * itself guards this, query.go:1146); (5) must start with user; (6) must end
@@ -598,21 +634,21 @@ function shapeThreadForReplay(messages, { compaction = null, forceTruncatedNote 
   for (let i = source.length - 1; i >= 0; i--) {
     const m = source[i];
     if (!m || (m.kind !== 'user' && m.kind !== 'assistant') || !m.text || !String(m.text).trim()) continue;
-    const cost = estimateTokens(m.text);
+    // Rule 2. The budget counts what is replayed, not the stored prompt.
+    const content = replayText(m);
+    const cost = estimateTokens(content);
     if (budget - cost < 0 && tail.length > 0) {
       truncated = true;
       console.warn(`[threads] replay truncated at ${tail.length} rows (token budget)`);
       break;
     }
     budget -= cost;
-    tail.unshift(m);
+    tail.unshift({ role: m.kind === 'user' ? 'user' : 'assistant', content });
   }
 
-  // Rules 2+4: map to roles with channel prefixes, coalescing same-role runs.
+  // Rule 4: coalesce same-role runs.
   const out = [];
-  for (const m of tail) {
-    const role = m.kind === 'user' ? 'user' : 'assistant';
-    const content = replayText(m);
+  for (const { role, content } of tail) {
     if (out.length && out[out.length - 1].role === role) {
       out[out.length - 1].content += `\n\n${content}`;
     } else {

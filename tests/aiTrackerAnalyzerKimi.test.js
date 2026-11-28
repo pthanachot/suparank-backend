@@ -101,6 +101,43 @@ describe('Phase 3: Kimi/OpenRouter tracker analyzer', () => {
     const r = await analyzeResponse(AI_RESPONSE, 'q', 'Suparank', 'suparank.com', null);
     assert.equal(r.position, null); // fallback
   });
+
+  // R8 (B35): the analyzer is the other user of the backend's key. Its failure
+  // is silent to the user (regex fallback), so the log line is the only
+  // witness: it carries the provider's status, code and message, never the key.
+  it('a rejected key falls back and logs why, without the key', async () => {
+    process.env.OPENROUTER_API_KEY = ' sk-or-v1-TRACKERSECRET ';
+    let auth = null;
+    global.fetch = async (url, opts) => {
+      auth = opts.headers.Authorization;
+      return { ok: false, status: 401, text: async () => JSON.stringify({ error: { code: 401, message: 'User not found.' } }) };
+    };
+    const warned = [];
+    const realWarn = console.warn;
+    console.warn = (...a) => warned.push(a.map(String).join(' '));
+    let r;
+    try {
+      r = await analyzeResponse(AI_RESPONSE, 'q', 'Suparank', 'suparank.com', null);
+    } finally {
+      console.warn = realWarn;
+    }
+    assert.equal(r.position, null); // fallback
+    assert.equal(auth, 'Bearer sk-or-v1-TRACKERSECRET', 'the key is sent trimmed');
+    const line = warned.find((l) => l.includes('analyzeResponse failed'));
+    assert.ok(line, 'one line');
+    assert.ok(line.includes('code=llm_auth') && line.includes('status=401') && line.includes('cause=key_rejected'));
+    assert.ok(line.includes('provider_code=401') && line.includes('User not found.'));
+    assert.ok(!warned.join('\n').includes('TRACKERSECRET'));
+  });
+
+  it('a blank key is no key: regex fallback, no call', async () => {
+    process.env.OPENROUTER_API_KEY = '   ';
+    let called = false;
+    global.fetch = async () => { called = true; return orResponse(GOOD_JSON); };
+    const r = await analyzeResponse(AI_RESPONSE, 'q', 'Suparank', 'suparank.com', null);
+    assert.equal(called, false);
+    assert.equal(r.position, null);
+  });
 });
 
 // QA Nov 2026 (c09): the analyzer shares the audit's key and model. A failed

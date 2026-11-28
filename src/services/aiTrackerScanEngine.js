@@ -8,6 +8,7 @@
 
 const costLedger = require('./costLedgerService');
 const { auditModels } = require('./auditModels');
+const { openRouterKey, readUpstreamFailure } = require('./openRouter');
 
 const PLATFORMS = [
   { id: 'chatgpt', name: 'ChatGPT' },
@@ -1064,7 +1065,7 @@ async function analyzeResponse(aiResponse, query, targetBrand, domain, ctx) {
   // Phase 3: the analyzer runs on Kimi K2 (moonshotai/kimi-k2-0905) via OpenRouter
   // — stronger structured extraction than Haiku 4.5 at ~40% lower cost
   // ($0.60/$2.50 vs $1/$5 per Mtok). Same model family the content audit uses.
-  const apiKey = process.env.OPENROUTER_API_KEY;
+  const apiKey = openRouterKey();
   if (!apiKey || !aiResponse) {
     return _fallbackAnalysis(aiResponse, targetBrand, domain);
   }
@@ -1148,7 +1149,13 @@ Return ONLY valid JSON, no other text. Example:
       }
 
       if (!res.ok) {
-        console.warn(`[ai-tracker] analyzeResponse failed: ${res.status}`);
+        // The same key as Content Audit, so the same line: the provider's
+        // status, code and message, and what they mean (never the key).
+        const failure = await readUpstreamFailure(res, apiKey);
+        console.warn(`[ai-tracker] analyzeResponse failed: code=${failure.code} ${failure.line}`);
+        if (failure.code === 'llm_auth') {
+          try { require('./credentialProbe').openRouterProbe.markSuspect(); } catch { /* health is best effort */ }
+        }
         clearTimeout(timeout);
         return _fallbackAnalysis(aiResponse, targetBrand, domain);
       }

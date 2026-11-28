@@ -1191,22 +1191,15 @@ function extractCriteria(buffer) {
 // The list lives in services/auditModels so the AI Tracker analyzer (same key,
 // same model) degrades the same way.
 const { auditModels } = require('../services/auditModels');
+// The key, and what a refusal of it means: the status to client code mapping
+// and the log line live there, shared with the AI Tracker analyzer.
+const { openRouterKey, keyDefect, explainProviderError, readUpstreamFailure } = require('../services/openRouter');
 // Time allowed for OpenRouter to answer with headers. A hung upstream used to
 // be bounded only by the edge.
 const AUDIT_FIRST_BYTE_TIMEOUT_MS = 45000;
 // Time allowed between two chunks once the stream has started. A stream that
 // stalled after its first byte used to hang until the edge cut it.
 const AUDIT_IDLE_TIMEOUT_MS = 30000;
-
-/** Stable client code for an upstream audit failure (status 0 = no answer). */
-function auditFailureCode(status, err) {
-  if (err) return err.name === 'TimeoutError' || err.name === 'AbortError' ? 'llm_timeout' : 'llm_unreachable';
-  if (status === 401 || status === 403) return 'llm_auth';
-  if (status === 402 || status === 404) return 'llm_model_unavailable';
-  if (status === 429) return 'llm_rate_limited';
-  if (status === 408) return 'llm_timeout';
-  return 'llm_unreachable';
-}
 
 /**
  * Answer an audit failure that happened before the stream started. 503, not
@@ -1219,9 +1212,9 @@ function answerAuditFailure(res, code) {
 }
 
 async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, errorPrefix, tierQuota, idleTimeoutMs = AUDIT_IDLE_TIMEOUT_MS }) {
-  const apiKey = process.env.OPENROUTER_API_KEY;
+  const apiKey = openRouterKey();
   if (!apiKey) {
-    console.error(`[${dbField}] ${errorPrefix}: OPENROUTER_API_KEY is not configured on the backend`);
+    console.error(`[${dbField}] ${errorPrefix}: no usable OPENROUTER_API_KEY on the backend, the provider was not called code=llm_auth cause=${keyDefect()}`);
     return answerAuditFailure(res, 'llm_auth');
   }
   const models = auditModels();
@@ -1268,22 +1261,22 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
   } catch (e) {
     clearTimeout(firstByteTimer);
     if (clientDisconnected) return;
-    const code = firstByteTimedOut ? 'llm_timeout' : auditFailureCode(0, e);
+    const timedOut = firstByteTimedOut || e.name === 'TimeoutError' || e.name === 'AbortError';
+    const code = timedOut ? 'llm_timeout' : 'llm_unreachable';
     console.error(`[${dbField}] ${errorPrefix}: upstream request failed code=${code} cause=${e.name}: ${e.message}`);
     return answerAuditFailure(res, code);
   }
   clearTimeout(firstByteTimer);
 
   if (!orRes.ok || !orRes.body) {
-    const err = await orRes.json().catch(() => ({}));
-    const summary = String(err.error?.message || err.message || '(no body)').replace(/\s+/g, ' ').slice(0, 300);
-    const code = auditFailureCode(orRes.status);
-    console.error(`[${dbField}] ${errorPrefix}: upstream status=${orRes.status} code=${code} models=${models.join(',')} body=${summary}`);
-    // A rejected key is the health probe's business too: re-check it now.
-    if (orRes.status === 401 || orRes.status === 403) {
+    const failure = await readUpstreamFailure(orRes, apiKey);
+    console.error(`[${dbField}] ${errorPrefix}: upstream code=${failure.code} models=${models.join(',')} ${failure.line}`);
+    // A refused key or account is the health probe's business too: re-check
+    // it now (free).
+    if (failure.code === 'llm_auth') {
       try { require('../services/credentialProbe').openRouterProbe.markSuspect(); } catch { /* health is best effort */ }
     }
-    return answerAuditFailure(res, code);
+    return answerAuditFailure(res, failure.code);
   }
 
   // Start SSE response
@@ -1349,9 +1342,23 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
   });
   aborted.catch(() => {});
 
+  // One exit for every way the audit can die after the 200. The tokens
+  // streamed so far were spent, so the cost is recorded; the writer is not
+  // charged (the credit deduction only happens after a completed audit) and
+  // gets the coded error. The reason goes to the log only.
+  const failStream = (reason) => {
+    console.error(`[${dbField}] ${errorPrefix}: ${reason}`);
+    recordAuditCost();
+    if (clientDisconnected) return;
+    const copy = clientPresenter.ERROR_COPY.llm_stream_failed;
+    res.write(`data: ${JSON.stringify({ type: 'error', code: 'llm_stream_failed', error: copy.message, retryable: copy.retryable })}\n\n`);
+    res.end();
+  };
+  let providerError = null; // an `error` chunk the provider sent after the 200
+
   try {
     armIdle();
-    while (true) {
+    while (!providerError) {
       const { done, value } = await Promise.race([reader.read(), aborted]);
       if (done) break;
       armIdle();
@@ -1370,6 +1377,7 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
           // Final usage chunk (choices empty). Capture for the cost ledger.
           if (event.usage) usage = event.usage;
           if (typeof event.model === 'string' && event.model) answeredModel = event.model;
+          if (event.error) { providerError = event.error; break; }
           const delta = event.choices?.[0]?.delta?.content || '';
           if (delta) {
             fullContent += delta;
@@ -1389,34 +1397,25 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
     }
   } catch (e) {
     clearTimeout(idleTimer);
-    if (idleTimedOut && !clientDisconnected) {
-      // Stalled mid-response: the tokens streamed so far were spent, so the
-      // cost is recorded; the writer is not charged (the credit deduction only
-      // happens after a completed audit) and gets the coded error.
-      console.error(`[${dbField}] ${errorPrefix}: stream idle for ${idleTimeoutMs}ms mid-response model=${answeredModel}, stopped`);
-      recordAuditCost();
-      const copy = clientPresenter.ERROR_COPY.llm_stream_failed;
-      res.write(`data: ${JSON.stringify({ type: 'error', code: 'llm_stream_failed', error: copy.message, retryable: copy.retryable })}\n\n`);
-      res.end();
-      return;
-    }
+    // Stalled mid-response.
+    if (idleTimedOut && !clientDisconnected) return failStream(`stream idle for ${idleTimeoutMs}ms mid-response model=${answeredModel}, stopped`);
     if (clientDisconnected || abortCtrl.signal.aborted) {
       console.log(`[${dbField}-sse] stream aborted by client disconnect`);
       return;
     }
     // B35 review: this branch used to send the raw cause to the client, log
     // nothing and skip the cost ledger.
-    console.error(`[${dbField}] ${errorPrefix}: stream failed mid-response model=${answeredModel} cause=${e.name}: ${e.message}`);
-    recordAuditCost();
-    if (!clientDisconnected) {
-      const copy = clientPresenter.ERROR_COPY.llm_stream_failed;
-      res.write(`data: ${JSON.stringify({ type: 'error', code: 'llm_stream_failed', error: copy.message, retryable: copy.retryable })}\n\n`);
-      res.end();
-    }
-    return;
+    return failStream(`stream failed mid-response model=${answeredModel} cause=${e.name}: ${e.message}`);
   }
 
   clearTimeout(idleTimer);
+  // The provider reports a failure after the 200 as a chunk with a top-level
+  // `error`. It used to be skipped, so the audit ended as "AI returned invalid
+  // response." with only a JSON parse error in the log.
+  if (providerError) {
+    Promise.resolve().then(() => reader.cancel()).catch(() => {});
+    return failStream(`provider error inside the stream code=llm_stream_failed model=${answeredModel} ${explainProviderError(200, providerError, apiKey).line}`);
+  }
   // Placed BEFORE the parse so a billed-but-unparseable response still lands
   // in the ledger (the tokens were spent either way).
   recordAuditCost();

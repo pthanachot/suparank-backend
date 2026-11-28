@@ -43,10 +43,14 @@ test('outline edit depth is grouped, with approvals as the denominator', async (
 });
 
 test('AEO coverage reports bands, not just an average', async () => {
-  await add({ citability: { covered: 0, total: 10 } });   // ignored every phrase
-  await add({ citability: { covered: 9, total: 10 } });   // used most
-  await add({ citability: { covered: 3, total: 10 } });   // partial
-  await add({ citability: { covered: 0, total: 0 } });    // nothing offered — excluded
+  await add({ status: 'done', citability: { covered: 0, total: 10 } });   // ignored every phrase
+  await add({ status: 'done', citability: { covered: 9, total: 10 } });   // used most
+  await add({ status: 'done', citability: { covered: 3, total: 10 } });   // partial
+  await add({ status: 'done', citability: { covered: 0, total: 0 } });    // nothing offered — excluded
+  // AI Search audit B12 / C6: only articles currently marked done count. A
+  // reopened draft or an optimizing article keeping an old snapshot does not.
+  await add({ status: 'draft', citability: { covered: 10, total: 10 } });
+  await add({ status: 'optimizing', citability: { covered: 10, total: 10 } });
 
   const { aeoPhrases } = await getAdoption();
   assert.equal(aeoPhrases.articlesWithPhrases, 3, 'articles offered nothing are not in the denominator');
@@ -68,7 +72,7 @@ test('acceptance counts articles, and says it has no offer denominator', async (
 });
 
 test('P5-2: archived articles are excluded everywhere', async () => {
-  await add({ keywords: ['live'], outlineEdit: { depth: 'unedited' }, citability: { covered: 5, total: 10 }, gsc: ['q'] });
+  await add({ keywords: ['live'], status: 'done', outlineEdit: { depth: 'unedited' }, citability: { covered: 5, total: 10 }, gsc: ['q'] });
   await add({ keywords: ['deleted'], status: 'archived', outlineEdit: { depth: 'heavy' }, citability: { covered: 0, total: 10 }, gsc: ['q'] });
 
   const r = await getContentChoices();

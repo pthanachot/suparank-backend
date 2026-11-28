@@ -42,6 +42,7 @@ async function runCreate(body) {
     create: Content.create,
     next: Content.getNextContentNumber,
     upd: Content.findByIdAndUpdate,
+    claim: Content.findOneAndUpdate,
     findById: Content.findById,
     audit: auditService.fromReq,
   };
@@ -49,6 +50,9 @@ async function runCreate(body) {
   Content.getNextContentNumber = async () => 42;
   Content.create = async (doc) => ({ _id: 'c1', ...doc });
   Content.findByIdAndUpdate = async (_id, u) => { statusUpdates.push(u); return {}; };
+  // AI Search audit A2/C3: the creation-time start uses the shared atomic
+  // run claim (a findOneAndUpdate), like every analysis route.
+  Content.findOneAndUpdate = async (_q, u) => { statusUpdates.push(u); return { _id: 'c1' }; };
   Content.findById = async () => null; // fire-and-forget runAnalysis early-returns
   auditService.fromReq = () => {};
   const req = { user: { userId: 'u1' }, workspace: { _id: 'w1' }, body };
@@ -59,6 +63,7 @@ async function runCreate(body) {
     Content.create = saved.create;
     Content.getNextContentNumber = saved.next;
     Content.findByIdAndUpdate = saved.upd;
+    Content.findOneAndUpdate = saved.claim;
     Content.findById = saved.findById;
     auditService.fromReq = saved.audit;
   }
@@ -135,7 +140,14 @@ test('updateContent(startAnalysis) claims and starts the deferred analysis when 
   );
   assert.equal(claimAttempts.length, 1, 'idle + startAnalysis must attempt the CAS claim');
   assert.equal(claimsWon, 1);
-  assert.deepEqual(claimAttempts[0], { $set: { analysisStatus: 'pending' } });
+  // AI Search audit A2/C3: the shared claim also stamps a new run id, the
+  // start time, the heartbeat and the run's inputs (it set only the status).
+  const set = claimAttempts[0].$set;
+  assert.equal(set.analysisStatus, 'pending');
+  assert.equal(typeof set.analysisRunId, 'string');
+  assert.ok(set.analysisRunId.length > 0);
+  assert.ok(set.analysisStartedAt instanceof Date);
+  assert.deepEqual(set.analysisInputs.keywords, ['best seo tool']);
 });
 
 test('updateContent(startAnalysis) is a no-op when analysis already ran', async () => {

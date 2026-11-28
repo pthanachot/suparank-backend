@@ -143,12 +143,38 @@ async function incrementQuota(tierQuota) {
   }
 }
 
+/**
+ * AI Search re-trace A3: give back one count that incrementQuota made, on the
+ * same counters (a paid re-analysis counts its audit when its run is claimed
+ * and returns it when the run does not deliver a complete result). Never goes
+ * below 0 and never creates a counter document.
+ *
+ * @param {object} tierQuota - the same shape incrementQuota took
+ */
+async function decrementQuota(tierQuota) {
+  if (!tierQuota?.counterKey) return;
+  const key = tierQuota.counterKey;
+  const dec = { $inc: { [key]: -1 } };
+  if (tierQuota.isUserLevel && tierQuota.userId) {
+    await UserUsageTracker.updateOne({ userId: tierQuota.userId, [key]: { $gt: 0 } }, dec);
+  } else if (tierQuota.orgId && tierQuota.period) {
+    await UsageTracker.updateOne({ organizationId: tierQuota.orgId, period: tierQuota.period, [key]: { $gt: 0 } }, dec);
+  }
+  if (tierQuota.workspaceId && tierQuota.workspacePeriod) {
+    await WorkspaceUsageTracker.updateOne(
+      { workspaceId: tierQuota.workspaceId, period: tierQuota.workspacePeriod, [key]: { $gt: 0 } },
+      dec
+    );
+  }
+}
+
 module.exports = {
   getOrgTier,
   getTierConfig,
   getOrgTierConfig,
   getPeriod,
   incrementQuota,
+  decrementQuota,
   clearTierCache,
   _upgradeHint,
   TIER_ORDER,

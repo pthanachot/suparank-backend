@@ -17,6 +17,7 @@ const real = {
   fetch: global.fetch,
   findById: Content.findById,
   findByIdAndUpdate: Content.findByIdAndUpdate,
+  findOneAndUpdate: Content.findOneAndUpdate,
   wsFindById: Workspace.findById,
   getTier: tierService.getOrgTierConfig,
 };
@@ -25,6 +26,7 @@ afterEach(() => {
   global.fetch = real.fetch;
   Content.findById = real.findById;
   Content.findByIdAndUpdate = real.findByIdAndUpdate;
+  Content.findOneAndUpdate = real.findOneAndUpdate;
   Workspace.findById = real.wsFindById;
   tierService.getOrgTierConfig = real.getTier;
 });
@@ -32,6 +34,8 @@ afterEach(() => {
 function stub(content) {
   Content.findById = async () => content;
   Content.findByIdAndUpdate = async () => ({});
+  // AI Search audit A2: run writes are findOneAndUpdate filtered on the run id.
+  Content.findOneAndUpdate = async () => ({});
   Workspace.findById = () => ({ select: () => ({ lean: async () => ({ organizationId: null }) }) });
   tierService.getOrgTierConfig = async () => ({ tier: '' });
 

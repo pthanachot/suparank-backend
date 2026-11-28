@@ -92,9 +92,16 @@ router.post('/:workspaceNumber/ai-tracker/prompts/:promptId/refresh', ...rwrAiTr
 // Prompt CRUD → Editor+ (tracker.managePrompts)
 router.post('/:workspaceNumber/ai-tracker/prompts', ...rwrAiTracker, requirePermission('tracker.managePrompts'), rq('aiTrackerPromptsCreated', 'maxAiTrackerPromptsPerMonth', 'aiTrackerPromptLimitType'), aiTrackerController.addPrompt);
 // Rec 11: "Track this keyword" from the editor — adds the content's keyword
-// (+ up to 2 fanout queries) as ordinary tracker prompts. Same stack as
-// addPrompt: quota-gated at add time; scans bill per-scan via the scheduler.
-router.post('/:workspaceNumber/content/:contentNumber/track-keyword', ...rwrAiTracker, requirePermission('tracker.managePrompts'), rq('aiTrackerPromptsCreated', 'maxAiTrackerPromptsPerMonth', 'aiTrackerPromptLimitType'), aiTrackerController.trackContentKeyword);
+// (+ up to 2 fanout queries) as ordinary tracker prompts.
+// AI Search audit B10 / D7: the weekly scheduled scans of these prompts are
+// free (zero-credit cron path); nothing here bills credits.
+// AI Search audit B7: no rq() on this route. The controller checks the monthly
+// prompt quota itself, only when it will create prompts, for the exact batch
+// size and the Phase 17 workspace ceiling (rq() 429'd calls that create nothing).
+router.post('/:workspaceNumber/content/:contentNumber/track-keyword', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.trackContentKeyword);
+// AI Search audit B2 / C5: unlink the article (its prompts stay on the AI
+// Tracker page). Same gates as POST, no quota.
+router.delete('/:workspaceNumber/content/:contentNumber/track-keyword', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.untrackContentKeyword);
 router.post('/:workspaceNumber/ai-tracker/prompts/bulk-delete', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.bulkDeletePrompts);
 router.put('/:workspaceNumber/ai-tracker/prompts/:promptId', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.updatePrompt);
 router.delete('/:workspaceNumber/ai-tracker/prompts/:promptId', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.removePrompt);

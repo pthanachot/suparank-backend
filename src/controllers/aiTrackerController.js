@@ -1,7 +1,6 @@
 const AiTracker = require('../models/AiTracker');
 const AiTrackerPrompt = require('../models/AiTrackerPrompt');
 const Content = require('../models/Content');
-const Site = require('../models/Site');
 const AiTrackerCompetitor = require('../models/AiTrackerCompetitor');
 const AiTrackerScan = require('../models/AiTrackerScan');
 const Workspace = require('../models/Workspace');
@@ -3971,136 +3970,383 @@ const getScanDetails = async (req, res) => {
 
 // ─── Rec 11: "Track this keyword" — content-scoped opt-in tracking ─────────
 // Links a content's primary keyword (+ up to 2 stored fanout queries) to the
-// workspace's AiTracker as ordinary prompts. The existing daily scheduler and
-// per-scan credit deduction then apply unchanged — this endpoint only adds
-// prompts (quota-gated like addPrompt; scans bill at scan time, not here).
-// Idempotent: a second click returns current state, adds nothing.
+// workspace's AiTracker as ordinary prompts, which the weekly scheduler then
+// scans.
+// AI Search audit B10 / D7: scheduled weekly scans are ZERO-CREDIT (executeScan
+// step 4 bills only on-demand force/single runs), so nothing here or at scan
+// time charges credits for tracking. This endpoint only spends the monthly
+// prompt quota, and only for prompts it actually creates.
+// Idempotent: a call on a healthy link returns current state, adds nothing.
+
+// Namespace require (not destructured) so tests can stub the helpers.
+const trackerSeries = require('../services/trackerSeriesService');
+const { can: canPolicy } = require('../middleware/permissions.policy');
+const { analysedPrimaryKeyword } = require('../services/termPhraseGate');
+
+// AI Search audit B8: lean projected read. The handler never saves the
+// hydrated document (save() re-validated every stored path and could fail
+// after prompts were created and counted).
+// AI Search re-trace N-B2: plus the analysed keyword the fanout queries
+// belong to (analyzedInputs, or the legacy benchmark / brief keyword).
+const TRACK_CONTENT_FIELDS = '_id workspaceId locked targetKeywords trackedPrompts trackedTrackerId aiConversations.fanout_queries.query analyzedInputs.keywords benchmark.keywords contentBrief.keyword';
+const TRACK_TRACKER_FIELDS = '_id scanStatus nextScanAt';
+const PROMPT_COUNTER = 'aiTrackerPromptsCreated';
+const PROMPT_LIMIT_KEY = 'maxAiTrackerPromptsPerMonth';
+const PROMPT_LIMIT_TYPE_KEY = 'aiTrackerPromptLimitType';
+
+const normPrompt = (s) => String(s == null ? '' : s).trim().toLowerCase();
+
+// Primary target keyword + up to 2 fanout queries from the stored
+// conversations (dedup case-insensitively, cap 3).
+function buildTrackPrompts(primary, aiConversations) {
+  const prompts = [primary];
+  for (const conv of aiConversations || []) {
+    for (const fq of conv?.fanout_queries || []) {
+      const q = String(fq?.query || '').trim();
+      if (q && q.length <= 500 && !prompts.some((p) => normPrompt(p) === normPrompt(q))) {
+        prompts.push(q);
+      }
+      if (prompts.length >= 3) break;
+    }
+    if (prompts.length >= 3) break;
+  }
+  return prompts;
+}
+
+// AI Search audit B7: the monthly prompt quota is checked here, for the exact
+// number of prompts this call creates, instead of by rq() on the route. rq()
+// 429'd calls that would create nothing (already tracked, or the keyword
+// already a prompt) and checked the Phase 17 workspace ceiling for one prompt
+// only. Same resolution as middleware/tierEnforcement.js requireQuota (its
+// pieces are not exported, keep the two in step): quotaSource override,
+// Phase 17 ceiling, unlimited, lifetime per user vs monthly per org, and the
+// same fail-open on lookup errors.
+// → { tierQuota } (null = do not count) or { deny: <429 body> }
+async function checkTrackPromptQuota(req, workspace, tierInfo, count) {
+  try {
+    const orgId = workspace.organizationId;
+    const tier = tierInfo?.tier;
+    const config = tierInfo?.config;
+    if (!orgId || !config) return { tierQuota: null };
+
+    let activeConfig = config;
+    let activeTier = tier;
+    const quotaSource = req.body?.quotaSource;
+    if (quotaSource === 'free' && tier !== 'free') {
+      const freeConfig = await tierService.getTierConfig('free');
+      if (!freeConfig) return { tierQuota: null };
+      activeConfig = freeConfig;
+      activeTier = 'free';
+    }
+
+    let wsQuota = {};
+    const wsLimits = await workspaceQuotaService.resolveWorkspacePlanLimits(workspace._id);
+    if (wsLimits) {
+      const wsPeriod = tierService.getPeriod('monthly');
+      const wsLimit = wsLimits[PROMPT_LIMIT_KEY];
+      if (wsLimit != null) {
+        const wsUsed = await WorkspaceUsageTracker.getCount(workspace._id, PROMPT_COUNTER, wsPeriod);
+        if (wsUsed + count > wsLimit) {
+          return {
+            deny: {
+              error: 'Client plan limit reached for this workspace',
+              code: 'QUOTA_EXCEEDED',
+              quota: { limit: wsLimit, used: wsUsed, requested: count, scope: 'workspace', limitKey: PROMPT_LIMIT_KEY, limitType: 'monthly' },
+            },
+          };
+        }
+      }
+      wsQuota = { workspaceId: workspace._id, workspacePeriod: wsPeriod };
+    }
+
+    const userId = req.user?.userId;
+    const limit = activeConfig[PROMPT_LIMIT_KEY];
+    if (limit == null) {
+      return { tierQuota: { orgId, userId, counterKey: PROMPT_COUNTER, period: null, isUserLevel: false, ...wsQuota } };
+    }
+    const limitType = activeConfig[PROMPT_LIMIT_TYPE_KEY] || 'monthly';
+    const isUserLevel = limitType === 'lifetime' && !!userId;
+    const period = tierService.getPeriod(limitType);
+    const used = isUserLevel
+      ? await UserUsageTracker.getCount(userId, PROMPT_COUNTER)
+      : await UsageTracker.getCount(orgId, PROMPT_COUNTER, period);
+    if (used + count > limit) {
+      return {
+        deny: {
+          error: 'Tracking these prompts would go over your plan\'s monthly prompt limit',
+          code: 'QUOTA_EXCEEDED',
+          quota: {
+            limit, used, requested: count, tier: activeTier, limitKey: PROMPT_LIMIT_KEY, limitType,
+            upgradeHint: tierService._upgradeHint(tier, PROMPT_LIMIT_KEY),
+          },
+        },
+      };
+    }
+    return { tierQuota: { orgId, userId, counterKey: PROMPT_COUNTER, period, limit, used, isUserLevel, ...wsQuota } };
+  } catch (err) {
+    console.error('[trackContentKeyword] quota check failed:', err.message);
+    return { tierQuota: null };
+  }
+}
+
 const trackContentKeyword = async (req, res) => {
   try {
     const workspace = req.workspace;
-    const content = await Content.findByNumber(workspace._id, req.params.contentNumber);
+    const content = await Content.findByNumber(workspace._id, req.params.contentNumber)
+      .select(TRACK_CONTENT_FIELDS).lean();
     if (!content) return res.status(404).json({ error: 'Content not found' });
     // B4: same lock gate as getContent — no keyword tracking on locked content
     // (it mutates content.trackedPrompts and consumes tracker quota).
     if (content.locked) return res.status(403).json({ error: 'This content is locked. Upgrade your plan to regain access.', locked: true });
 
-    // Idempotency: already tracking → report state, no mutation, no quota.
-    if (Array.isArray(content.trackedPrompts) && content.trackedPrompts.length > 0) {
+    // AI Search audit B1 / D5: weekly tracking needs a paid org. executeScan
+    // step 2a refuses and unschedules scheduled scans for an org-less
+    // workspace or a Free-tier org, so prompts created here would never be
+    // scanned while still spending prompt slots. Refuse before any write.
+    const orgId = workspace.organizationId || null;
+    const tierInfo = orgId ? await tierService.getOrgTierConfig(orgId) : null;
+    if (!orgId || tierInfo?.tier === 'free') {
+      return res.status(403).json({
+        error: 'Weekly keyword tracking needs a paid plan. Upgrade to track this keyword.',
+        code: 'TRACKING_REQUIRES_PAID_PLAN',
+      });
+    }
+    const tierConfig = tierInfo?.config || null;
+
+    const primary = ((content.targetKeywords || [])[0] || '').trim();
+    if (!primary) {
+      return res.status(400).json({ error: 'This article has no target keyword to track.', code: 'NO_KEYWORD' });
+    }
+
+    // AI Search audit B2: while the primary keyword is unchanged the article
+    // keeps (and here repairs) its current prompt set. A changed keyword
+    // rebuilds the set from the new keyword.
+    const tracked = (Array.isArray(content.trackedPrompts) ? content.trackedPrompts : [])
+      .map((p) => String(p == null ? '' : p).trim()).filter(Boolean);
+    const keywordUnchanged = tracked.length > 0 && normPrompt(tracked[0]) === normPrompt(primary);
+    // AI Search re-trace N-B2: the stored fanout queries belong to the keyword
+    // that was last analysed. They are added only when that is the current
+    // primary keyword; otherwise ("Track the new keyword" before a
+    // re-analysis) the set is the primary keyword alone, never off-topic
+    // prompts of the old keyword that would spend quota and fill the trend.
+    const fanoutsMatch = analysedPrimaryKeyword(content) === normPrompt(primary);
+    const prompts = keywordUnchanged ? tracked : buildTrackPrompts(primary, fanoutsMatch ? content.aiConversations : []);
+
+    // The linked monitor first; else the workspace's (same pick as resolveTracker).
+    let tracker = null;
+    if (content.trackedTrackerId) {
+      tracker = await AiTracker.findOne({ _id: content.trackedTrackerId, workspaceId: workspace._id })
+        .select(TRACK_TRACKER_FIELDS).lean();
+    }
+    if (!tracker) {
+      tracker = await AiTracker.findOne({ workspaceId: workspace._id }).select(TRACK_TRACKER_FIELDS).lean();
+    }
+
+    // AI Search audit B9 / D6: creating a monitor is Admin+ (tracker.manageMonitor,
+    // like POST /ai-tracker/setup) and goes through setup's checks: a valid
+    // domain and the maxAiTrackerMonitors cap. The monitor itself is created
+    // only after the prompt checks below pass.
+    let newTrackerDomain = null;
+    if (!tracker) {
+      if (!canPolicy(req.workspaceRole, 'tracker.manageMonitor')) {
+        return res.status(409).json({
+          error: 'Ask a workspace admin to set up AI Tracker first.',
+          code: 'TRACKER_SETUP_REQUIRED',
+          needsAdmin: true,
+        });
+      }
+      newTrackerDomain = await trackerSeries.resolveSiteDomain(workspace._id);
+      if (!newTrackerDomain) {
+        return res.status(409).json({
+          error: 'Set up AI Tracker or add your site before tracking keywords.',
+          code: 'TRACKER_SETUP_REQUIRED',
+          needsAdmin: false,
+        });
+      }
+      const monitorCap = tierConfig?.maxAiTrackerMonitors;
+      if (monitorCap != null) {
+        const monitorCount = await AiTracker.countDocuments({ workspaceId: workspace._id });
+        if (monitorCount >= monitorCap) {
+          return res.status(429).json({
+            error: `Your ${tierInfo.tier} plan allows up to ${monitorCap} AI Tracker monitor${monitorCap !== 1 ? 's' : ''} per workspace`,
+            code: 'QUOTA_EXCEEDED',
+            quota: { limit: monitorCap, used: monitorCount, tier: tierInfo.tier, limitKey: 'maxAiTrackerMonitors' },
+          });
+        }
+      }
+    }
+
+    // AI Search audit B2: classify against the monitor's prompts, active or
+    // not. Missing → create. Paused (active:false) → reactivate. Locked by a
+    // downgrade → cannot be reactivated here, reported back.
+    const existing = tracker
+      ? await AiTrackerPrompt.find({ trackerId: tracker._id }).select('_id prompt active locked').lean()
+      : [];
+    const byText = new Map();
+    for (const p of existing || []) byText.set(normPrompt(p.prompt), p);
+    const toCreate = [];
+    const toReactivate = [];
+    const lockedPrompts = [];
+    for (const p of prompts) {
+      const doc = byText.get(normPrompt(p));
+      if (!doc) toCreate.push(p);
+      else if (doc.locked === true) lockedPrompts.push(p);
+      else if (doc.active === false) toReactivate.push(doc);
+    }
+
+    // Healthy link: same monitor (still scheduled), keyword unchanged, every
+    // prompt present. Report state; no write, no quota.
+    // AI Search re-trace N-B3: a link whose only problem is a prompt locked by
+    // a plan downgrade is answered the same way. Nothing here can unlock it, so
+    // it does not create or relink; it reports the locked prompts and the
+    // tracking (state prompts_locked), so Track again no longer loops.
+    const sameTracker = !!(tracker && content.trackedTrackerId
+      && String(content.trackedTrackerId) === String(tracker._id));
+    if (sameTracker && keywordUnchanged && tracker.nextScanAt
+        && toCreate.length === 0 && toReactivate.length === 0) {
       return res.json({
         enabled: true,
-        prompts: content.trackedPrompts,
+        prompts,
         created: 0,
+        reactivated: 0,
+        lockedPrompts,
         alreadyTracking: true,
-        estimatedCreditsPerScan: resolveCredits('trackerRefreshAll', { activePrompts: content.trackedPrompts.length }),
         frequency: 'Weekly',
+        scheduledScansFree: true,
+        tracking: await trackerSeries.trackingForContent(workspace, content),
       });
     }
 
-    // Prompts: primary target keyword + up to 2 fanout queries from the
-    // stored conversations (dedup, cap 3 — each prompt costs per-scan credits;
-    // v1 stays conservative).
-    const primary = ((content.targetKeywords || [])[0] || '').trim();
-    if (!primary) return res.status(400).json({ error: 'Content has no target keyword to track' });
-    const prompts = [primary];
-    for (const conv of content.aiConversations || []) {
-      for (const fq of conv.fanout_queries || []) {
-        const q = String(fq.query || '').trim();
-        if (q && q.length <= 500 && !prompts.some((p) => p.toLowerCase() === q.toLowerCase())) {
-          prompts.push(q);
-        }
-        if (prompts.length >= 3) break;
-      }
-      if (prompts.length >= 3) break;
+    let tierQuota = null;
+    if (toCreate.length > 0) {
+      const quota = await checkTrackPromptQuota(req, workspace, tierInfo, toCreate.length);
+      if (quota.deny) return res.status(429).json(quota.deny);
+      tierQuota = quota.tierQuota;
     }
 
-    // Resolve the workspace tracker; create a minimal one when absent (domain
-    // comes from the workspace's site — the tracker needs it for brand/mention
-    // detection, so without a site the user must run tracker setup first).
-    let tracker = await AiTracker.findOne({ workspaceId: workspace._id });
-    if (!tracker) {
-      const site = await Site.findOne({ workspaceId: workspace._id, url: { $nin: [null, ''] } }).lean();
-      let domain = null;
-      if (site) {
-        try { domain = new URL(site.url).hostname.replace(/^www\./, ''); } catch { domain = null; }
-      }
-      if (!domain) {
-        return res.status(409).json({
-          error: 'Set up AI Tracker (or add your site) before tracking keywords',
-          code: 'TRACKER_SETUP_REQUIRED',
-        });
-      }
-      tracker = await AiTracker.create({ workspaceId: workspace._id, domain });
-    }
-
-    // Set semantics against existing prompts (never 409 like addPrompt —
-    // an already-tracked prompt just doesn't need creating).
-    const existing = await AiTrackerPrompt.find({ trackerId: tracker._id }).select('prompt').lean();
-    const existingSet = new Set(existing.map((p) => String(p.prompt).trim().toLowerCase()));
-    const toCreate = prompts.filter((p) => !existingSet.has(p.toLowerCase()));
-
-    // Exact monthly-quota accounting: rq pre-validated room for ONE creation,
-    // but this endpoint may create up to 3 prompts. req.tierQuota carries
-    // {limit, used} only when a finite limit applies — guard the whole batch.
-    // Absent limit (unlimited) or absent tierQuota (rq failed open) → skip,
-    // preserving rq's own semantics.
-    if (toCreate.length > 0 && req.tierQuota?.limit != null
-        && req.tierQuota.used + toCreate.length > req.tierQuota.limit) {
-      return res.status(429).json({
-        error: 'Tracking these prompts would exceed your plan\'s monthly prompt limit',
-        code: 'QUOTA_EXCEEDED',
-        quota: { limit: req.tierQuota.limit, used: req.tierQuota.used, requested: toCreate.length },
-      });
-    }
-
-    // Per-monitor active-prompt cap (mirrors addPrompt's F4-15 check).
-    let tierInfo = null;
-    if (workspace.organizationId) tierInfo = await tierService.getOrgTierConfig(workspace.organizationId);
-    if (toCreate.length > 0 && tierInfo?.config?.maxAiTrackerPromptsPerMonitor != null) {
-      const cap = tierInfo.config.maxAiTrackerPromptsPerMonitor;
-      const active = await AiTrackerPrompt.countDocuments({
-        trackerId: tracker._id, active: { $ne: false }, locked: { $ne: true },
-      });
-      if (active + toCreate.length > cap) {
+    // Per-monitor active-prompt cap (addPrompt F4-15). Reactivations count
+    // too, like updatePrompt's F5-02 check.
+    const adding = toCreate.length + toReactivate.length;
+    const promptCap = tierConfig?.maxAiTrackerPromptsPerMonitor;
+    if (adding > 0 && promptCap != null) {
+      const active = tracker
+        ? await AiTrackerPrompt.countDocuments({ trackerId: tracker._id, active: { $ne: false }, locked: { $ne: true } })
+        : 0;
+      if (active + adding > promptCap) {
         return res.status(429).json({
-          error: `Your ${tierInfo.tier} plan allows up to ${cap} active prompts per monitor`,
+          error: `Your ${tierInfo.tier} plan allows up to ${promptCap} active prompts per monitor`,
           code: 'PROMPT_CAP_REACHED',
-          quota: { limit: cap, used: active, tier: tierInfo.tier, limitKey: 'maxAiTrackerPromptsPerMonitor' },
+          quota: { limit: promptCap, used: active, tier: tierInfo.tier, limitKey: 'maxAiTrackerPromptsPerMonitor' },
         });
+      }
+    }
+
+    if (!tracker) {
+      // Engines: setup's default (all, clamped to the tier). Name = domain.
+      // No forced first scan (that path bills): the cron's scheduled scan is free.
+      const platformIds = PLATFORM_DISPLAY.map((p) => p.platformId);
+      const maxPlatforms = tierConfig?.maxAiTrackerPlatforms ?? platformIds.length;
+      try {
+        const created = await AiTracker.create({
+          workspaceId: workspace._id,
+          name: newTrackerDomain,
+          domain: newTrackerDomain,
+          defaultModels: platformIds.slice(0, maxPlatforms),
+        });
+        tracker = { _id: created._id, scanStatus: created.scanStatus, nextScanAt: created.nextScanAt };
+      } catch (createErr) {
+        // A concurrent click created it ({workspaceId, name} is unique): use it.
+        if (createErr?.code !== 11000) throw createErr;
+        tracker = await AiTracker.findOne({ workspaceId: workspace._id, name: newTrackerDomain })
+          .select(TRACK_TRACKER_FIELDS).lean();
+        if (!tracker) throw createErr;
       }
     }
 
     // createdOnPlan — same derivation as addPrompt (F5-01 semantics).
     let createdOnPlan = 'free';
-    if (req.tierQuota?.isUserLevel) createdOnPlan = 'free';
+    if (tierQuota?.isUserLevel) createdOnPlan = 'free';
     else if (tierInfo) createdOnPlan = tierInfo.tier === 'free' ? 'free' : 'paid';
 
+    let created = 0;
     for (const p of toCreate) {
-      await AiTrackerPrompt.create({ trackerId: tracker._id, prompt: p, createdOnPlan });
-      // One quota bump per created prompt — mirrors addPrompt's accounting.
-      if (req.tierQuota) await tierService.incrementQuota(req.tierQuota);
+      try {
+        await AiTrackerPrompt.create({ trackerId: tracker._id, prompt: p, createdOnPlan });
+      } catch (createErr) {
+        // AI Search audit B8: E11000 on {trackerId, prompt} means a concurrent
+        // call created it. It exists now: link it, do not count it.
+        if (createErr?.code === 11000) continue;
+        throw createErr;
+      }
+      created += 1;
+      // One quota bump per prompt actually created.
+      if (tierQuota) await tierService.incrementQuota(tierQuota);
+    }
+
+    let reactivated = 0;
+    if (toReactivate.length > 0) {
+      const r = await AiTrackerPrompt.updateMany(
+        { _id: { $in: toReactivate.map((d) => d._id) }, trackerId: tracker._id, active: false, locked: { $ne: true } },
+        { $set: { active: true } },
+      );
+      reactivated = r?.modifiedCount ?? 0;
     }
 
     // Kick the scheduler (F19-04 idiom): idle/never-scanned trackers are not
     // selected by the cron until scanStatus is ready and nextScanAt is due.
-    if (toCreate.length > 0) {
+    // Also when the cron unscheduled it (nextScanAt null, e.g. while on Free).
+    if (created > 0 || reactivated > 0 || !tracker.nextScanAt) {
       const kick = { nextScanAt: new Date() };
       if (tracker.scanStatus === 'idle') kick.scanStatus = 'ready';
       await AiTracker.updateOne({ _id: tracker._id }, { $set: kick });
     }
 
-    content.trackedPrompts = prompts;
-    await content.save();
+    // AI Search audit B8: targeted write of the link only (no full-document
+    // save()), and the monitor it belongs to (C2 trackedTrackerId).
+    await Content.updateOne(
+      { _id: content._id, workspaceId: workspace._id },
+      { $set: { trackedPrompts: prompts, trackedTrackerId: tracker._id } },
+    );
 
+    const tracking = await trackerSeries.trackingForContent(workspace, {
+      ...content, trackedPrompts: prompts, trackedTrackerId: tracker._id,
+    });
     res.json({
       enabled: true,
       prompts,
-      created: toCreate.length,
-      estimatedCreditsPerScan: resolveCredits('trackerRefreshAll', { activePrompts: prompts.length }),
+      created,
+      reactivated,
+      lockedPrompts,
       frequency: 'Weekly',
+      scheduledScansFree: true,
+      tracking,
     });
   } catch (err) {
     console.error('trackContentKeyword error:', err.message);
     res.status(500).json({ error: 'Failed to track keyword' });
+  }
+};
+
+// AI Search audit B2 / C5: unlink an article from tracking. Before this the
+// link could never be removed from the editor. The prompts stay on the AI
+// Tracker page (they can be shared with other articles or edited there).
+// No quota and no plan gate: unlinking must work after a downgrade too.
+const untrackContentKeyword = async (req, res) => {
+  try {
+    const workspace = req.workspace;
+    const content = await Content.findByNumber(workspace._id, req.params.contentNumber)
+      .select('_id locked').lean();
+    if (!content) return res.status(404).json({ error: 'Content not found' });
+    if (content.locked) return res.status(403).json({ error: 'This content is locked. Upgrade your plan to regain access.', locked: true });
+
+    await Content.updateOne(
+      { _id: content._id, workspaceId: workspace._id },
+      { $set: { trackedPrompts: [], trackedTrackerId: null } },
+    );
+    res.json({ enabled: false });
+  } catch (err) {
+    console.error('untrackContentKeyword error:', err.message);
+    res.status(500).json({ error: 'Failed to stop tracking' });
   }
 };
 
@@ -4115,6 +4361,7 @@ module.exports = {
   refreshPrompt,
   addPrompt,
   trackContentKeyword,
+  untrackContentKeyword,
   updatePrompt,
   removePrompt,
   bulkDeletePrompts,

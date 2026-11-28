@@ -152,6 +152,66 @@ function classifyAnalysisFailure(raw) {
   return 'unknown';
 }
 
+// ─── AI Search audit D4: analysis inputs ───────────────────────
+// What an analysis is about: the primary-keyword list (trimmed, lowercased),
+// country, language and contentType. A free retry (transient failure or
+// degraded run) is free only while these equal the inputs of that run, so a
+// free-class failure cannot buy a free analysis of a different topic (A12).
+
+const IN_PROGRESS = Object.freeze(['pending', 'analyzing']);
+
+const normText = (v) => String(v == null ? '' : v).trim().toLowerCase();
+// The schema defaults language to 'en'; a lean read of an older row has no
+// field at all. Both must compare equal.
+const normLanguage = (v) => normText(v) || 'en';
+
+/** The inputs of an analysis of `content` as it is now. */
+function analysisInputsOf(content) {
+  const kws = Array.isArray(content?.targetKeywords) ? content.targetKeywords : [];
+  return {
+    keywords: kws.map(normText).filter(Boolean),
+    country: normText(content?.country),
+    language: normLanguage(content?.language),
+    contentType: String(content?.contentType || '').trim(),
+  };
+}
+
+/**
+ * Same inputs? The full compare (every keyword in order, country, language,
+ * contentType) is the D4 free-retry rule and the D3 keep-previous rule.
+ * `withContentType: false, primaryOnly: true` compares only what the AI
+ * search sample depends on (the PRIMARY keyword, country, language), used for
+ * running / stale / outdated (AI Search re-trace N-B6: the engine samples AI
+ * answers for keywords[0] only, so a secondary keyword change does not make
+ * the AI results outdated).
+ */
+function sameAnalysisInputs(a, b, { withContentType = true, primaryOnly = false } = {}) {
+  if (!a || !b) return false;
+  const ka = Array.from(a.keywords || []).map(normText).filter(Boolean);
+  const kb = Array.from(b.keywords || []).map(normText).filter(Boolean);
+  if (primaryOnly) {
+    if ((ka[0] || '') !== (kb[0] || '')) return false;
+  } else if (ka.length !== kb.length || ka.some((k, i) => k !== kb[i])) {
+    return false;
+  }
+  if (normText(a.country) !== normText(b.country)) return false;
+  if (normLanguage(a.language) !== normLanguage(b.language)) return false;
+  if (withContentType && String(a.contentType || '').trim() !== String(b.contentType || '').trim()) return false;
+  return true;
+}
+
+// D4: the inputs a stored free retry is bound to. Rows failed before runs
+// carried inputs have neither field and keep the old rule (free).
+function freeRetryInputsMatch(content) {
+  const bound = content?.analysisRetryFreeInputs || content?.analysisInputs;
+  return bound ? sameAnalysisInputs(analysisInputsOf(content), bound) : true;
+}
+
+// D4: a free-class failure whose keyword or settings changed since. Copy rule:
+// plain, no em dashes, no promise about cost (a never-analysed article is
+// still free under D1).
+const INPUTS_CHANGED_MESSAGE = 'The last analysis did not finish. The keyword or settings changed since then, so the next run is a new analysis.';
+
 /** The fields to $set on Content for a failure. Never includes the raw text. */
 function failureFields(raw, forcedCode) {
   const code = isCode(forcedCode) ? forcedCode : classifyAnalysisFailure(raw);
@@ -189,6 +249,17 @@ function presentAnalysisError(content) {
     if (stored.startsWith('transient:') && !CODES[code].retryFree) code = 'server_error';
   }
   const spec = CODES[code];
+  // AI Search audit D4/A12: the free retry holds only while the inputs are
+  // those of the failed run. Without the 'transient: ' prefix older clients
+  // route to the paid path, and the copy no longer promises a free retry.
+  if (spec.retryFree && !freeRetryInputsMatch(content)) {
+    return {
+      analysisError: INPUTS_CHANGED_MESSAGE,
+      analysisErrorCode: code,
+      analysisErrorMessage: INPUTS_CHANGED_MESSAGE,
+      analysisRetryFree: false,
+    };
+  }
   return {
     analysisError: (spec.retryFree ? FREE_PREFIX : '') + spec.message,
     analysisErrorCode: code,
@@ -197,10 +268,27 @@ function presentAnalysisError(content) {
   };
 }
 
+/**
+ * AI Search audit D3/D4: is a FREE retry available right now? True after a
+ * free-class failure or a degraded run, while the inputs are unchanged.
+ * Never while a run is in progress.
+ */
+function retryFreeAvailable(content) {
+  if (!content || IN_PROGRESS.includes(content.analysisStatus)) return false;
+  if (content.analysisStatus === 'failed') return presentAnalysisError(content).analysisRetryFree === true;
+  const bound = content.analysisRetryFreeInputs;
+  return !!(content.analysisDegraded && bound && sameAnalysisInputs(analysisInputsOf(content), bound));
+}
+
 module.exports = {
   ANALYSIS_ERROR_CODES: CODES,
   FREE_PREFIX,
+  IN_PROGRESS,
+  INPUTS_CHANGED_MESSAGE,
   classifyAnalysisFailure,
   failureFields,
   presentAnalysisError,
+  analysisInputsOf,
+  sameAnalysisInputs,
+  retryFreeAvailable,
 };

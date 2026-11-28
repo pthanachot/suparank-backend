@@ -90,8 +90,10 @@ connectDB()
     // Recover analyses stranded mid-run by a restart. A content doc sits at
     // 'analyzing' for the minutes the engine pipeline takes, and every re-run
     // route 409s while it reads that way — so without this sweep an interrupted
-    // article is permanently un-analyzable. See
-    // analysisController.recoverInterruptedAnalyses for the full rationale.
+    // article is permanently un-analyzable. AI Search audit A5/A16: the boot
+    // sweep is the stranded-run sweep (stale heartbeat only, so another
+    // instance's live runs are left alone; refunds and notifies); the cron
+    // below repeats it every minute. See analysisController.sweepStrandedAnalyses.
     // Wrapped: a failed recovery sweep must not stop the API from booting.
     try {
       const { recoverInterruptedAnalyses } = require('./controllers/analysisController');
@@ -405,6 +407,28 @@ cron.schedule(cronSchedule, async () => {
     // Anything that escapes the inner try (e.g., a programmer bug in this
     // file). Never mute these — operator needs to see them.
     console.error('[cron] unexpected handler error:', err.message, err.stack);
+  }
+});
+
+// ─── Stranded analysis sweep (every minute) ────────────────────────────────
+// AI Search audit A5/A16: a live analysis run writes a heartbeat every 30 s.
+// A pending/analyzing row whose heartbeat is older than 3 minutes belongs to
+// a run that died with its process (a deploy that overlapped the old
+// instance, a crash, a failed final write): it is failed with a free retry,
+// its credit reservation refunded, and the writer notified. Without this a
+// stranded row 409'd every start route until the next boot.
+let analysisSweepRunning = false;
+cron.schedule('* * * * *', async () => {
+  if (analysisSweepRunning || require('mongoose').connection.readyState !== 1) return;
+  analysisSweepRunning = true;
+  try {
+    const { sweepStrandedAnalyses } = require('./controllers/analysisController');
+    const n = await sweepStrandedAnalyses();
+    if (n > 0) console.log(`[cron] recovered ${n} stranded analysis/analyses`);
+  } catch (e) {
+    console.error('[cron] stranded analysis sweep failed:', e.message);
+  } finally {
+    analysisSweepRunning = false;
   }
 });
 

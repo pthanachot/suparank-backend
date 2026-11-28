@@ -106,6 +106,15 @@ describe('servedBenchmark', () => {
     assert.equal(servedBenchmark({}), null);
     assert.equal(servedContentBrief({}), null);
   });
+
+  // AI Search audit B13/D9: internal COGS is never served.
+  it('never serves contentBrief.pipelineCost', () => {
+    const content = storedContent();
+    content.contentBrief.pipelineCost = 0.0421;
+    assert.equal('pipelineCost' in servedContentBrief(content), false);
+    assert.equal('pipelineCost' in servedContentBrief({ contentBrief: { pipelineCost: 1 } }), false);
+    assert.equal(content.contentBrief.pipelineCost, 0.0421, 'the stored brief is not mutated');
+  });
 });
 
 describe('benchmarkToContentBrief (B49)', () => {
@@ -163,8 +172,9 @@ describe('aiSearchStatus (B84)', () => {
   it('says no_conversations when no engine answered', () => {
     assert.equal(aiSearchStatus({ analysisStatus: 'ready', aiConversations: [] }).status, 'no_conversations');
   });
-  it('has no status while analysis is still running', () => {
-    assert.equal(aiSearchStatus({ analysisStatus: 'analyzing' }).status, null);
+  // AI Search audit C4: a run in progress now says so (it was null).
+  it('says running while analysis is still running', () => {
+    assert.equal(aiSearchStatus({ analysisStatus: 'analyzing' }).status, 'running');
   });
 });
 
@@ -251,9 +261,14 @@ describe('servedBenchmark language fallback', () => {
 
 // Review: AI Search status for stored articles.
 describe('aiSearchStatus stored-article states', () => {
-  it('idle, pending, analyzing and failed analyses have no status', () => {
-    for (const analysisStatus of ['idle', 'pending', 'analyzing', 'failed', undefined]) {
+  // AI Search audit C4: null only when never analysed and nothing running
+  // (pending/analyzing used to be null too; they are `running` now).
+  it('never-analysed idle and failed articles have no status, a run in progress is running', () => {
+    for (const analysisStatus of ['idle', 'failed', undefined]) {
       assert.equal(aiSearchStatus({ analysisStatus, aiConversations: [{ prompt: 'q' }] }).status, null, String(analysisStatus));
+    }
+    for (const analysisStatus of ['pending', 'analyzing']) {
+      assert.equal(aiSearchStatus({ analysisStatus, aiConversations: [{ prompt: 'q' }] }).status, 'running', analysisStatus);
     }
     assert.equal(aiSearchStatus(null).status, null);
   });
@@ -265,5 +280,87 @@ describe('aiSearchStatus stored-article states', () => {
     for (const c of [{ analysisStatus: 'ready' }, { analysisStatus: 'ready', aiConversations: [{}] }]) {
       assert.ok(!/[\u2013\u2014]/.test(aiSearchStatus(c).reason));
     }
+  });
+});
+
+// AI Search audit B5/B6/C4: running / stale / outdated and the stored state.
+describe('aiSearchView (C4)', () => {
+  const { aiSearchView } = require('../src/services/termPhraseGate');
+  const groups = { query_groups: [{ parent_prompt: 'q', nlp_phrases: [{ phrase: 'p' }] }] };
+  const inputs = { keywords: ['crm software'], country: '', language: 'en', contentType: '' };
+  const analysed = (extra = {}) => ({
+    analysisStatus: 'ready', analyzedAt: new Date('2026-11-01'), targetKeywords: ['CRM software'],
+    analyzedInputs: inputs, aiConversations: [{ prompt: 'q', answer: 'a' }], aiAnswerAnalysis: groups, ...extra,
+  });
+
+  it('reads the stored aiSearchState, with its engines and what it was analysed for', () => {
+    const v = aiSearchView(analysed({ aiSearchState: { status: 'engines_unavailable', engines: [
+      { engine: 'chatgpt', status: 'error', answers: 0 },
+      // Only C1 engine names and statuses are served.
+      { engine: 'bing', status: 'ok', answers: 1 }, { engine: 'gemini', status: 'weird', answers: 1 },
+    ] } }));
+    assert.equal(v.status.status, 'engines_unavailable');
+    assert.ok(v.status.reason.length > 0);
+    assert.deepEqual(v.status.engines, [{ engine: 'chatgpt', status: 'error', answers: 0 }]);
+    assert.deepEqual(v.status.analyzedFor.keywords, ['crm software']);
+    assert.equal(v.serveAiData, true);
+  });
+
+  it('outdated when the keyword, country or language changed: data withheld', () => {
+    for (const change of [{ targetKeywords: ['crm tools'] }, { country: 'DE' }, { language: 'th' }]) {
+      const v = aiSearchView(analysed(change));
+      assert.equal(v.status.status, 'outdated', JSON.stringify(change));
+      assert.equal(v.serveAiData, false);
+    }
+    // contentType is not part of the AI search sample.
+    assert.equal(aiSearchView(analysed({ contentType: 'blog-post' })).status.status, 'ok');
+  });
+
+  // AI Search re-trace N-B6: the AI search sample uses the primary keyword
+  // only, so a secondary keyword change is not "outdated" (D4 still compares
+  // the whole list for the free retry).
+  it('only the primary keyword counts: a secondary keyword change is not outdated', () => {
+    const added = aiSearchView(analysed({ targetKeywords: ['CRM software', 'crm pricing'] }));
+    assert.equal(added.status.status, 'ok');
+    assert.equal(added.serveAiData, true);
+    const reordered = aiSearchView(analysed({
+      targetKeywords: ['crm software', 'crm pricing'], analyzedInputs: { ...inputs, keywords: ['crm software', 'crm tools'] },
+      analysisStatus: 'analyzing',
+    }));
+    assert.equal(reordered.serveAiData, true, 'a run for a new secondary keyword still shows the earlier answers');
+    assert.equal(aiSearchView(analysed({ targetKeywords: ['crm pricing', 'crm software'] })).status.status, 'outdated');
+  });
+
+  it('running serves the previous data only for the same inputs', () => {
+    const same = aiSearchView(analysed({ analysisStatus: 'analyzing' }));
+    assert.equal(same.status.status, 'running');
+    assert.equal(same.serveAiData, true);
+    const changed = aiSearchView(analysed({ analysisStatus: 'pending', targetKeywords: ['crm tools'] }));
+    assert.equal(changed.status.status, 'running');
+    assert.equal(changed.serveAiData, false);
+  });
+
+  it('stale after a failed run, or a run degraded for ai_search, when earlier data exists', () => {
+    assert.equal(aiSearchView(analysed({ analysisStatus: 'failed' })).status.status, 'stale');
+    const degraded = aiSearchView(analysed({ analysisDegraded: { parts: ['ai_search'], at: new Date() } }));
+    assert.equal(degraded.status.status, 'stale');
+    assert.equal(degraded.serveAiData, true);
+    // A run degraded for another part only does not make AI search stale.
+    assert.equal(aiSearchView(analysed({ analysisDegraded: { parts: ['outline'], at: new Date() } })).status.status, 'ok');
+  });
+
+  it('legacy rows (no analyzedInputs) compare the first analysed keyword, case-insensitive', () => {
+    const legacy = { analysisStatus: 'ready', analyzedAt: new Date(), benchmark: { keywords: ['CRM Software'] }, aiAnswerAnalysis: groups };
+    assert.equal(aiSearchView({ ...legacy, targetKeywords: ['crm software'] }).status.status, 'ok');
+    assert.equal(aiSearchView({ ...legacy, targetKeywords: ['crm tools'] }).status.status, 'outdated');
+    assert.equal(aiSearchView({ ...legacy, benchmark: {}, contentBrief: { keyword: 'crm tools' }, targetKeywords: ['crm tools'] }).status.status, 'ok');
+  });
+
+  it('every reason is plain copy: no em dash, no semicolon', () => {
+    const views = [
+      analysed({ analysisStatus: 'analyzing' }), analysed({ analysisStatus: 'failed' }), analysed({ targetKeywords: ['x'] }),
+      ...['ok', 'no_conversations', 'engines_unavailable', 'failed', 'timeout'].map((status) => analysed({ aiSearchState: { status } })),
+    ].map(aiSearchView);
+    for (const v of views) assert.ok(!/[\u2013\u2014;]/.test(v.status.reason), v.status.reason);
   });
 });

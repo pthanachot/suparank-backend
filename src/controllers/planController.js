@@ -24,7 +24,7 @@ const { applyPatch } = require('../services/jsonPatch');
 const { buildSkeleton, buildValidatorBrief } = require('../services/planSkeleton');
 const { benchmarkToContentBrief } = require('../services/benchmarkToContentBrief');
 const writingEngine = require('../services/writingEngine');
-const { parseWriterConstraints, mergeConstraints } = require('../services/writerConstraints');
+const { statedConstraints } = require('../services/writerConstraints');
 
 // ─── Error mapping (Bug 5 fix) ────────────────────────────────────────
 //
@@ -940,11 +940,12 @@ const fast = async (req, res) => {
         // B66: the generator knows nothing of the writer's limits. Limits typed
         // with the request are recorded on the plan, and the outline is fitted
         // to them (and cleaned of repeats and the title) before it is saved.
-        const stated = parseWriterConstraints(
+        const stated = statedConstraints(
+          plan.constraints,
           typeof req.body?.instructions === 'string' ? req.body.instructions
             : (typeof req.body?.goal === 'string' ? req.body.goal : '')
         );
-        if (stated) plan.constraints = mergeConstraints(plan.constraints, stated);
+        if (stated) plan.constraints = stated;
         plan.sections = fitSectionsToConstraints(generated.sections, plan.constraints, content.title);
         const fittedWords = Number(plan.constraints && plan.constraints.targetWords) || 0;
         if (fittedWords > 0) plan.wordBudget = fittedWords;

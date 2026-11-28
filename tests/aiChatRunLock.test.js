@@ -306,3 +306,49 @@ test('QA R5 E1: a chat turn whose writer leaves mid-stream releases the lock at 
   await tick();
   assert.equal((await stored(num)).aiRun, undefined, 'the end of the turn takes no lock back');
 });
+
+// ── QA R8 N19 (chat): the lock and the base check come before the setup ──────
+
+test('N19: a chat turn from a tab that is a revision behind is refused before any setup, and leaves no lock', async () => {
+  const { num } = await makeDoc();
+  // Another tab's save landed first (revision 0 -> 1).
+  assert.equal((await put(num, { title: 'changed elsewhere', blocks: BLOCKS, baseRevision: 0, writer: { id: 'tabBBBBBBBBB', seq: 1 } })).statusCode, 200);
+  let setups = 0;
+  const origCreate = writingEngine.createSession;
+  const chat = await startChat(num, { body: { writerId: TAB_A, baseRevision: 0 } });
+  writingEngine.createSession = async () => { setups++; return 'sess-1'; };
+  try { await chat.finished; } finally { writingEngine.createSession = origCreate; }
+  assert.equal(chat.res.statusCode, 409);
+  assert.equal(chat.res.jsonBody.code, 'STALE_DOCUMENT');
+  assert.equal(chat.res.jsonBody.error, 'revision_conflict');
+  assert.equal(chat.res.jsonBody.revision, 1);
+  assert.equal(chat.res.jsonBody.content.title, 'changed elsewhere');
+  assert.equal(setups, 0, 'no engine session was set up');
+  assert.equal(chat.res.headersSent, false, 'no stream was opened');
+  assert.equal((await stored(num)).aiRun, undefined, 'released before the answer, so the turn can be sent again at once');
+});
+
+test('N19: the chat lock is in force while the session is being set up, so another tab cannot save under the turn', async () => {
+  const { num } = await makeDoc();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const origCreate = writingEngine.createSession;
+  const chat = await startChat(num, { body: { writerId: TAB_A, baseRevision: 0 } });
+  // startChat stubbed createSession synchronously; hold the setup open here.
+  writingEngine.createSession = async () => { await gate; return 'sess-1'; };
+  try {
+    await tick();
+    const during = await stored(num);
+    assert.equal(during.aiRun && during.aiRun.writerId, TAB_A, 'locked before the stored document is read for the engine');
+    const other = await put(num, { title: 'typed in another tab', blocks: BLOCKS, baseRevision: 0, writer: { id: 'tabBBBBBBBBB', seq: 1 } });
+    assert.equal(other.statusCode, 409);
+    assert.equal(other.body.code, 'AI_RUN_ACTIVE');
+  } finally {
+    release();
+    writingEngine.createSession = origCreate;
+  }
+  await chat.streamStarted;
+  chat.push({ type: 'complete', completion: { stopReason: 'done' } });
+  chat.finish();
+  await chat.finished;
+});

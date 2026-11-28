@@ -20,6 +20,15 @@
  *     it ended. It is released by the owner's first body save after that, by
  *     the run outcome, or by expiry (crash safety, heartbeat-extended while the
  *     stream is alive).
+ *   - QA R8 N19: after the stream the OWNER keeps it alive (keepAlive, POST
+ *     /ai/run-lock) for as long as it still has the run's edits to save: a
+ *     question it is answering, a save it is retrying, a background tab whose
+ *     timers the browser slowed down. A fixed grace alone let the lock lapse
+ *     before that save, and the other tab's save then won.
+ *   - QA R8 N19: a run starts only on the revision its editor has (staleBase).
+ *     A save from another tab that landed BEFORE the lock was taken is the one
+ *     write the lock cannot refuse; the run used to start anyway, on a
+ *     document its own tab did not have, and its save was then a certain 409.
  *   - an old frontend sends no writerId: no lock is taken and nothing changes.
  *
  * The revision + writer {id, seq} scheme (services/contentRevision) is
@@ -32,14 +41,24 @@ const WRITER_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 // so a crashed process releases the lock within this window.
 const LIVE_TTL_MS = 90 * 1000;
 const HEARTBEAT_MS = 30 * 1000;
-// After the stream ends: time for the owning tab to apply and autosave.
-const GRACE_MS = 30 * 1000;
-// Same, when the owner may be sitting on a confirm dialog before applying.
+// After the stream ends: time for the owning tab to apply and autosave, and
+// the reach of one keepAlive. QA R8 N19: 90 s, not 30. A browser runs a
+// background tab's timers as rarely as once a minute, and the owner's save
+// (a 1.5 s timer) and its keepAlive both wait for one.
+const GRACE_MS = 90 * 1000;
+// Same, when the owner may be sitting on a confirm dialog before applying (an
+// older editor sends no keepAlive, so its dialog still gets this long).
 const REVIEW_GRACE_MS = 2 * 60 * 1000;
+// A keepAlive never holds a lock past this age: a tab that keeps asking for
+// ever (a bug, or a client that is not the editor) cannot pin the article.
+const MAX_HOLD_MS = 60 * 60 * 1000;
 
-// QA R5 B86: says what happens. The typing is held here, not saved; when the
-// run changed the article the writer gets Load latest / Keep mine (no merge).
-const MESSAGE = 'The AI is editing this article in another tab. Your typing here is not saved yet. If the AI changes the article, you will choose which version to keep.';
+// QA R5 B86: says what happens. The typing is held here, not saved. QA R8: it
+// is merged in when the run changed other paragraphs (the editor's
+// mergeConcurrentEdits); only the same paragraph asks Load latest / Keep mine.
+const MESSAGE = 'The AI is editing this article in another tab. Your typing here is not saved yet. It is saved when the AI finishes. If the AI changed the same paragraph, you will choose which version to keep.';
+// What a run refused by staleBase tells an editor that cannot resolve it.
+const STALE_MESSAGE = 'This article was changed in another tab or by a teammate, so the AI did not run. Load the latest version, then try again.';
 
 function parseWriterId(value) {
   return typeof value === 'string' && WRITER_ID_RE.test(value) ? value : null;
@@ -208,6 +227,58 @@ function markEnded(Content, contentId, runId, { review = false } = {}, now = Dat
   )).catch(() => {});
 }
 
+/**
+ * QA R8 N19: the owning tab says it still has this run's edits to save. Only
+ * an ENDED lock in force that is this writer's (a streaming one has the run
+ * handler's heartbeat; an expired or released one is never brought back), and
+ * never past MAX_HOLD_MS. $max: a keepAlive never shortens the expiry.
+ * @returns {Promise<boolean>} whether a lock was kept
+ */
+async function keepAlive(Content, contentId, { writerId, userId }, now = Date.now()) {
+  const id = parseWriterId(writerId);
+  if (!id) return false;
+  try {
+    const r = await Content.updateOne(
+      {
+        _id: contentId,
+        'aiRun.writerId': id,
+        'aiRun.userId': userId ? String(userId) : '',
+        'aiRun.ended': true,
+        'aiRun.expiresAt': { $gt: new Date(now) },
+        'aiRun.startedAt': { $gt: new Date(now - MAX_HOLD_MS) },
+      },
+      { $max: { 'aiRun.expiresAt': new Date(now + GRACE_MS) } },
+    );
+    return !!(r && r.matchedCount > 0);
+  } catch (e) {
+    console.warn('[ai-lock] keep-alive failed:', e.message);
+    return false;
+  }
+}
+
+/**
+ * QA R8 N19: is the editor that asks for this run behind the stored article?
+ * Read AFTER the lock is taken, so no other writer can save between this
+ * answer and the run. `baseRevision` is the revision the editor's tab holds
+ * (the one its saves carry). The stored copy being this writer's own last
+ * write (a tab-hide flush whose answer it never read) is not "behind".
+ * An editor that sends no baseRevision (an older one) is never refused.
+ * @returns {Promise<object|null>} the stored document when the run must be
+ *   refused (the caller answers 409 with it), else null
+ */
+async function staleBase(Content, contentId, { baseRevision, writerId }) {
+  if (!Number.isInteger(baseRevision) || baseRevision < 0) return null;
+  try {
+    const row = await Content.findOne({ _id: contentId }, { revision: 1, lastWriter: 1 }, { lean: true });
+    if (!row || (Number(row.revision) || 0) === baseRevision) return null;
+    if (row.lastWriter && row.lastWriter.id && row.lastWriter.id === parseWriterId(writerId)) return null;
+    return await Content.findOne({ _id: contentId });
+  } catch (e) {
+    console.warn('[ai-lock] base revision check failed (run continues):', e.message);
+    return null;
+  }
+}
+
 /** Drop the lock. Identity-checked so a newer run's lock is never removed. */
 function release(Content, contentId, runId) {
   return Promise.resolve(Content.updateOne(
@@ -289,7 +360,7 @@ async function holdForStream(Content, contentId, { runId, writerId, userId }, no
 
 module.exports = {
   holdForStream,
-  LIVE_TTL_MS, HEARTBEAT_MS, GRACE_MS, REVIEW_GRACE_MS, MESSAGE, RUN_BUSY_MESSAGE, tryAcquire,
+  LIVE_TTL_MS, HEARTBEAT_MS, GRACE_MS, REVIEW_GRACE_MS, MAX_HOLD_MS, MESSAGE, STALE_MESSAGE, RUN_BUSY_MESSAGE, tryAcquire,
   parseWriterId, isActive, blocksWriter, lockBody,
-  refuseSave, checkSave, writeFilter, acquire, extend, markEnded, release, releaseAfterOwnerSave,
+  refuseSave, checkSave, writeFilter, acquire, extend, markEnded, keepAlive, staleBase, release, releaseAfterOwnerSave,
 };

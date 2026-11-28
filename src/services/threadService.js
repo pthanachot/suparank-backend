@@ -192,6 +192,34 @@ async function markSteersApplied(threadId, sinceMs) {
 }
 
 /**
+ * QA R8 N19: the editor could not save this run's edits (run outcome
+ * "save_failed"), after the run's assistant row was already stored as a run
+ * that wrote. The row becomes `text` (what happened and what it cost), with
+ * no document writes and the `reverted` mark, so the history shows neither
+ * "edits applied" nor a result chip for it and later runs are not told the
+ * edit is in the article. Best effort, never throws.
+ */
+async function markRunUnsaved(contentId, runId, { text, charged } = {}) {
+  if (!contentId || !runId || !text) return;
+  try {
+    const threads = await AiThread.find({ contentId }).select('_id').lean();
+    if (!threads.length) return;
+    await AiThreadMessage.updateOne(
+      { threadId: { $in: threads.map((t) => t._id) }, kind: 'assistant', 'meta.runId': String(runId) },
+      {
+        $set: {
+          text: safeSlice(text, 32768), 'meta.docWrites': 0, 'meta.reverted': true,
+          ...(typeof charged === 'number' && Number.isFinite(charged) ? { 'meta.charged': charged } : {}),
+        },
+        $unset: { 'meta.documentChanged': 1 },
+      },
+    );
+  } catch (err) {
+    console.error('[threads] markRunUnsaved failed:', err.message);
+  }
+}
+
+/**
  * QA Nov 2026 (B43, N3): the CLIENT shape of one thread message.
  *
  * Threads are shared per document by design (CONVERSATION-THREADS-PLAN D1:
@@ -1325,6 +1353,7 @@ module.exports = {
   getOrCreateActiveThread,
   appendMessage,
   markSteersApplied,
+  markRunUnsaved,
   getThreadHistory,
   toClientThreadMessage,
   presentThreadRows,

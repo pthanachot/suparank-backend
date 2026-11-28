@@ -51,13 +51,16 @@ test('"none" is never sent to the engine; every sent policy is one the engine kn
   }
 });
 
-test('an instruction that does not answer the questions still removes AskUserTool only for the five commands', () => {
-  const faq = resolveAgentRun({ commandName: 'faq', mode: 'sequential', instruction: 'make it good' }, null, new Set());
-  assert.ok(faq.ok);
-  assert.ok(!faq.allowedTools.includes('AskUserTool'));
-  assert.ok(faq.allowedTools.includes('EditTool'));
-  const blank = resolveAgentRun({ commandName: 'faq', mode: 'sequential', instruction: '   ' }, null, new Set());
+test('an instruction that does not answer the questions still removes AskUserTool only for the four commands', () => {
+  const research = resolveAgentRun({ commandName: 'research', mode: 'sequential', instruction: 'make it good' }, null, new Set());
+  assert.ok(research.ok);
+  assert.ok(!research.allowedTools.includes('AskUserTool'));
+  assert.ok(research.allowedTools.includes('EditTool'));
+  const blank = resolveAgentRun({ commandName: 'research', mode: 'sequential', instruction: '   ' }, null, new Set());
   assert.ok(blank.allowedTools.includes('AskUserTool'), 'a blank instruction is no instruction');
+  // QA R8 B53: /faq never asks, so a blank instruction changes nothing for it.
+  const faq = resolveAgentRun({ commandName: 'faq', mode: 'sequential', instruction: '   ' }, null, new Set());
+  assert.deepStrictEqual(faq.allowedTools, ['AddFAQ']);
   const opt = resolveAgentRun({ commandName: 'auto-optimize', mode: 'sequential', instruction: 'focus on headings' }, null, new Set());
   if (opt.ok) assert.ok(opt.allowedTools.includes('AskUserTool'), '/auto-optimize keeps its questions');
 });

@@ -196,8 +196,8 @@ test('M3: block-lock /humanize stores the engine closing line, not an edit count
 
 test('phase p4 clarify_timeout after an edit: stored as a cut-short ending, edits kept', async () => {
   const row = await runCommand({
-    commandName: 'faq',
-    script: [U, DIFF, { type: 'agent_commentary', textDelta: 'Should the FAQ cover pricing?' }, { type: 'complete', completion: { stopReason: 'clarify_timeout', documentChanged: true } }],
+    commandName: 'research', // /faq no longer asks (QA R8 B53)
+    script: [U, DIFF, { type: 'agent_commentary', textDelta: 'Should the section cover pricing?' }, { type: 'complete', completion: { stopReason: 'clarify_timeout', documentChanged: true } }],
   });
   assert.equal(row.text, QUESTION_TIMEOUT_KEPT_LINE);
 });

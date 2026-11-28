@@ -457,3 +457,41 @@ test('p9 follow-up (E2E E2): the run summary the model reads is grammatical; the
   assert.strictEqual(stoppedRunSummary({ kept: false, planning: true }), '(run summary: stopped by the writer; the outline is saved)');
   assert.strictEqual(stoppedRunSummary({ kept: false }), '(run summary: stopped by the writer before any document change)');
 });
+
+// ─── QA R8 (B108, N10) ───────────────────────────────────────────────────
+// The chat showed "The text to replace '---' appears multiple times...": the
+// model's account of an EditTool error, shown and stored as /faq's reply. The
+// engine now ends such a run as refused with the failure's code, and sends its
+// own closing line when a tool call failed in a run that changed nothing. The
+// completions below are the ones it sends (writing-engine
+// cmd/server/faq_endpoint_test.go).
+
+test('R8 B108: a failed edit or tool call is never stored as a command reply', () => {
+  const NARRATION = "The old_string '---' appears multiple times in the document, so I could not add the FAQ.";
+  const tap = aiController.makeUsageTap();
+  tap.addChunk(sse({ type: 'agent_commentary', textDelta: NARRATION })); tap.addChunk(usage());
+  tap.addChunk(sse({ type: 'complete', fullText: NARRATION, completion: {
+    stopReason: 'edits_refused', documentChanged: false, refusedEdits: 1, refusalRule: 'ambiguous', finalText: NARRATION, closingSummary: 'No changes were made.',
+  } }));
+  const row = storedRow(tap, { commandRun: true });
+  assert.strictEqual(row.text, 'The AI could not make this change. The text it meant to change is in the article more than once. Nothing was changed and you were not charged.');
+  assert.strictEqual(row.meta.refusalRule, 'ambiguous');
+  assert.strictEqual(rulesRefusedLine('not_found'), 'The AI could not make this change. It could not find the text it meant to change in the article. Nothing was changed and you were not charged.');
+
+  // A tool that is not an edit failed: the engine's line is the row.
+  const fetch = aiController.makeUsageTap();
+  fetch.addChunk(sse({ type: 'agent_commentary', textDelta: 'WebFetchTool failed with HTTP 404.' })); fetch.addChunk(usage());
+  fetch.addChunk(sse({ type: 'complete', completion: { stopReason: 'done', documentChanged: false, finalText: 'WebFetchTool failed with HTTP 404.', closingSummary: 'No changes were made.' } }));
+  assert.strictEqual(storedRow(fetch, { commandRun: true, commandName: 'refresh' }).text, 'No changes were made.');
+});
+
+test('R8 N10: /faq stores the engine count of what it added, and words its one refusal', () => {
+  const ADDED = 'Added 3 questions in a new FAQ at the end of the article.';
+  const tap = aiController.makeUsageTap();
+  tap.addChunk(sse({ type: 'document_diff', documentContent: '# T\n\n<!-- sr:faq -->\n\n## FAQ\n\n### Q?\n\nA.\n\n<!-- sr:/faq -->' }));
+  tap.addChunk(sse({ type: 'agent_commentary', textDelta: 'I added three questions with AddFAQ.' })); tap.addChunk(usage());
+  tap.addChunk(sse({ type: 'complete', completion: { stopReason: 'done', documentChanged: true, finalText: 'I added three questions with AddFAQ.', closingSummary: ADDED } }));
+  assert.strictEqual(storedRow(tap, { commandRun: true }).text, ADDED);
+  assert.strictEqual(rulesRefusedLine('faq_repeat'), 'The AI could not make this change. The questions it wrote are ones the article already asks. Nothing was changed and you were not charged.');
+  assert.strictEqual(withoutEngineVocabulary('I will call AddFAQ once.'), 'I will call the new questions step once.');
+});

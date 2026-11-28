@@ -463,7 +463,9 @@ test('every COMMAND_EDIT_POLICY entry names a real command with EditTool, and a 
   const { ENGINE_EDIT_POLICIES, NO_EDIT_POLICY } = require('../src/config/agentBilling');
   for (const [name, policy] of Object.entries(COMMAND_EDIT_POLICY)) {
     assert.ok(COMMAND_TOOLS[name], `${name} is a known command`);
-    assert.ok(COMMAND_TOOLS[name].includes('EditTool'), `${name} edits with EditTool`);
+    // QA R8 N10: /faq edits with AddFAQ, which runs under the same policy's
+    // run record (the writer's count, the place, no repeated question).
+    assert.ok(COMMAND_TOOLS[name].includes(name === 'faq' ? 'AddFAQ' : 'EditTool'), `${name} edits with its policy's tool`);
     assert.ok(policy === NO_EDIT_POLICY || ENGINE_EDIT_POLICIES.includes(policy),
       `${name}: "${policy}" is not a policy the engine knows (internal/tools/edit/policy.go)`);
   }
@@ -474,7 +476,7 @@ test('every COMMAND_EDIT_POLICY entry names a real command with EditTool, and a 
 // under (or an explicit "none").
 test('CONFORMANCE: every document-editing command declares an edit policy', () => {
   const { COMMAND_EDIT_POLICY, ENGINE_EDIT_POLICIES, NO_EDIT_POLICY } = require('../src/config/agentBilling');
-  const EDITING_TOOLS = ['EditTool', 'ReplaceSection', 'WriteTool'];
+  const EDITING_TOOLS = ['EditTool', 'ReplaceSection', 'WriteTool', 'AddFAQ'];
   for (const [name, tools] of Object.entries(COMMAND_TOOLS)) {
     if (!tools.some((t) => EDITING_TOOLS.includes(t))) continue;
     const policy = Object.prototype.hasOwnProperty.call(COMMAND_EDIT_POLICY, name) ? COMMAND_EDIT_POLICY[name] : undefined;
@@ -532,7 +534,7 @@ test('resolveAgentRun: /external-link "link-only", /refresh "refresh", /facts "c
 // QA B53: a command run with a typed instruction is not offered AskUserTool.
 test('resolveAgentRun: an instruction removes AskUserTool for the commands scoped to it, and only those', () => {
   const run = (commandName, instruction) => resolveAgentRun({ mode: 'sequential', commandName, instruction }, null, []);
-  for (const name of ['research', 'faq', 'external-link', 'facts', 'refresh']) {
+  for (const name of ['research', 'external-link', 'facts', 'refresh']) {
     assert.ok(run(name).allowedTools.includes('AskUserTool'), `${name}: no instruction keeps the questions`);
     assert.ok(run(name, '   ').allowedTools.includes('AskUserTool'), `${name}: a blank instruction is no instruction`);
     assert.ok(run(name, 42).allowedTools.includes('AskUserTool'), `${name}: a non-string is no instruction`);
@@ -545,6 +547,21 @@ test('resolveAgentRun: an instruction removes AskUserTool for the commands scope
     assert.ok(run(name, 'something').allowedTools.includes('AskUserTool'), name);
   }
   assert.ok(COMMAND_TOOLS.research.includes('AskUserTool'), 'the registry itself is not mutated');
+});
+
+// QA R8 (B53, B112, N10): "/faq" with nothing typed asked "How many new FAQ
+// entries?" and "What topics?" while the editor was locked and 25 credits were
+// held. /faq has no question tool at all now, and one tool to edit with.
+test('resolveAgentRun: /faq is never offered AskUserTool, with or without an instruction', () => {
+  const run = (instruction) => resolveAgentRun({ mode: 'sequential', commandName: 'faq', instruction }, null, []);
+  for (const instruction of [undefined, '', 'Add 3 short FAQ questions at the end. Do not ask me questions.']) {
+    const gate = run(instruction);
+    assert.equal(gate.ok, true);
+    assert.deepEqual(gate.allowedTools, ['AddFAQ'], `instruction ${JSON.stringify(instruction)}`);
+    assert.equal(gate.editPolicy, 'additive');
+  }
+  const { COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION } = require('../src/config/agentBilling');
+  assert.equal(COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION.has('faq'), false, 'nothing to skip: /faq has no questions');
 });
 
 test('startAgent forwards editPolicy to the engine only when set', async () => {

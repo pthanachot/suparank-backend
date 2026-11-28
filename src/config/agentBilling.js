@@ -163,7 +163,11 @@ const COMMAND_TOOLS = {
   // RESEARCH_MAX_CALLS_PER_RUN calls per run (default 3).
   research: ['AskUserTool', 'WebSearchTool', 'WebFetchTool', 'ResearchTool', 'EditTool'],
   'alt-text': ['EditTool'],
-  faq: ['AskUserTool', 'EditTool'],
+  // QA R8 (N10, B53, B112): /faq never asks, and it no longer edits with
+  // EditTool. The model sends questions and answers to AddFAQ and the engine
+  // places them (the article's FAQ, or a new FAQ block at the end), holds the
+  // count and leaves out repeats (writing-engine tools/edit/add_faq.go).
+  faq: ['AddFAQ'],
   'external-link': ['AskUserTool', 'WebSearchTool', 'WebFetchTool', 'EditTool'],
   facts: ['AskUserTool', 'WebSearchTool', 'WebFetchTool', 'EditTool'],
   refresh: ['AskUserTool', 'WebSearchTool', 'WebFetchTool', 'EditTool'],
@@ -238,9 +242,10 @@ const COMMAND_EDIT_POLICY = {
  * instruction with the command ("/facts add 5 stats on remote work"). For
  * these, a run with an instruction is not offered AskUserTool at all, so the
  * model cannot ask what the instruction already answers. Scoped per command:
- * /image, /title and /auto-optimize keep their questions.
+ * /image, /title and /auto-optimize keep their questions. /faq is not here:
+ * it has no question tool at all (QA R8 B53).
  */
-const COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION = new Set(['research', 'faq', 'external-link', 'facts', 'refresh']);
+const COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION = new Set(['research', 'external-link', 'facts', 'refresh']);
 
 /** The writer's own instruction for a command run, or '' (body.instruction). */
 function runInstruction(body) {

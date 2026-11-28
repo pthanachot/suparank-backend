@@ -214,6 +214,12 @@ const REFUSAL_REASONS = {
   duplicate_section: 'It would have added a section the article already has.',
   duplicate_text: 'It would have repeated text the article already has.',
   policy_unknown: "This command's rules are not available right now.",
+  // QA R8 B108: an edit that failed for a reason other than a rule (the engine
+  // reports it like a refusal now, see the frontend twin).
+  not_found: 'It could not find the text it meant to change in the article.',
+  ambiguous: 'The text it meant to change is in the article more than once.',
+  // QA R8 N10: /faq wrote only questions the article already asks.
+  faq_repeat: 'The questions it wrote are ones the article already asks.',
 };
 
 /** The plain sentence for a refusal rule, or '' for none or an unknown rule. */
@@ -324,6 +330,7 @@ const ENGINE_TERM_WORDS = {
   WriteTool: ['writing tool', true],
   EditTool: ['editing tool', true],
   ReplaceSection: ['section rewrite', true],
+  AddFAQ: ['new questions step', true],
   OutlineTool: ['outline tool', true],
   StyleTool: ['style check', true],
   FormatTool: ['formatting tool', true],

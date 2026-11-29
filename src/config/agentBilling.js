@@ -47,6 +47,8 @@
 
 // Price table only — creditCosts requires nothing, so this stays acyclic.
 const { IMAGE_MAX_BILLED_IMAGES } = require('./creditCosts');
+// QA R9 8: a leaf module (requires nothing), so this stays acyclic too.
+const { hasArticleBody } = require('../services/articleBody');
 
 // Every agent-invoking slash command in suparank/components/editor/commands/
 // registry.ts MUST appear here (conformance-tested). chatMode commands (e.g.
@@ -58,11 +60,11 @@ const COMMAND_BILLING = {
   faq: 'fullDocPass',
   'external-link': 'fullDocPass',
   facts: 'fullDocPass',
-  refresh: 'fullDocPass',
   readability: 'fullDocPass',
   humanize: 'fullDocPass',
-  'super-headings': 'fullDocPass',
   'writer-tone': 'fullDocPass',
+  // QA R9 (items 7, 9): the refresh and headings commands were removed. A
+  // request naming one is refused 400 UNKNOWN_COMMAND (RETIRED_AGENT_COMMANDS below).
 
   // Targeted, no-web-search edits → inlineAction (2)
   title: 'inlineAction',
@@ -168,14 +170,29 @@ const COMMAND_TOOLS = {
   // places them (the article's FAQ, or a new FAQ block at the end), holds the
   // count and leaves out repeats (writing-engine tools/edit/add_faq.go).
   faq: ['AddFAQ'],
-  'external-link': ['AskUserTool', 'WebSearchTool', 'WebFetchTool', 'EditTool'],
-  facts: ['AskUserTool', 'WebSearchTool', 'WebFetchTool', 'EditTool'],
-  refresh: ['AskUserTool', 'WebSearchTool', 'WebFetchTool', 'EditTool'],
+  // QA R9 (item 1, N21): /external-link and /facts no longer edit with
+  // EditTool. The model names a block and sends the words and the page
+  // (AddLink) or the sentence, the figure and the page (AddFact); the engine
+  // finds the place, checks it and writes the link or the citation itself
+  // (writing-engine tools/edit/add_link.go, add_fact.go). Policies and prices
+  // are unchanged.
+  'external-link': ['AskUserTool', 'WebSearchTool', 'WebFetchTool', 'AddLink'],
+  facts: ['AskUserTool', 'WebSearchTool', 'WebFetchTool', 'AddFact'],
   readability: ['StyleTool', 'EditTool'],
   humanize: ['HumanizerTool', 'EditTool'],
-  'super-headings': ['EditTool'],
   'writer-tone': ['EditTool'],
 };
+
+// QA R9 (items 7, 9): commands removed from the product. They are in no table
+// above, so they are not runnable or priced: resolveAgentRun refuses a request
+// naming one with 400 UNKNOWN_COMMAND, like any unknown name. Listed only so a
+// stored admin setting that still names one loads and saves (it is dropped).
+const RETIRED_AGENT_COMMANDS = Object.freeze(['refresh', 'super-headings']);
+
+/** disabledAgentCommands with the retired names left out (admin settings). */
+function withoutRetiredCommands(names) {
+  return Array.isArray(names) ? names.filter((n) => !RETIRED_AGENT_COMMANDS.includes(n)) : names;
+}
 
 /**
  * Phase 5: per-command EditTool policy, enforced by the writing engine
@@ -191,10 +208,6 @@ const COMMAND_TOOLS = {
  * link or a number the replaced text did not have (the eval caught a made-up
  * example.com citation).
  *
- * "headings" (/super-headings): an edit may change heading lines only. The
- * document's other lines must read the same before and after, and the number
- * of headings is fixed (QA B63: the command rewrote and doubled the body).
- *
  * "additive" (/faq, /research; /facts through "cite"): everything in old_string must still be
  * in new_string, in order; no heading may be removed; no second FAQ heading
  * may be added (QA B70: /faq deleted the writer's answers).
@@ -204,15 +217,17 @@ const COMMAND_TOOLS = {
  * must have an entry here (conformance-tested), so a new command cannot ship
  * unguarded by accident. The engine refuses every edit of a run whose policy
  * name it does not know, so a typo here fails closed, not open.
+ *
+ * QA R9 (items 7, 9, G9): "headings" and "refresh" left with the two removed
+ * commands, here and in the engine (policy.go) in the same release.
  */
 const ENGINE_EDIT_POLICIES = Object.freeze([
-  'proofread', 'rewrite', 'headings', 'additive', 'link-only', 'refresh', 'cite', 'readable',
+  'proofread', 'rewrite', 'additive', 'link-only', 'cite', 'readable',
 ]);
 const NO_EDIT_POLICY = 'none';
 const COMMAND_EDIT_POLICY = {
   grammar: 'proofread',
   humanize: 'rewrite',
-  'super-headings': 'headings',
   faq: 'additive',
   research: 'additive',
   // "cite" (QA B47) = "additive", plus every added sentence carries a number
@@ -223,9 +238,6 @@ const COMMAND_EDIT_POLICY = {
   // the edit adds a new absolute http(s) link. A refused reword writes nothing,
   // so the run settles as a no-write (0 credits).
   'external-link': 'link-only',
-  // "refresh" (QA B46): only sentences holding a year, number, version or link
-  // may change; nothing is appended. Zero changes is a valid, free result.
-  refresh: 'refresh',
   // "readable": numbers, links and headings frozen; punctuation-only edits
   // refused.
   readability: 'readable',
@@ -245,7 +257,18 @@ const COMMAND_EDIT_POLICY = {
  * /image, /title and /auto-optimize keep their questions. /faq is not here:
  * it has no question tool at all (QA R8 B53).
  */
-const COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION = new Set(['research', 'external-link', 'facts', 'refresh']);
+// QA R9 (item 7): 'refresh' left with the command. Mirrored by the editor's
+// SKIPS_QUESTIONS_WITH_INSTRUCTION (commandGoal.ts).
+const COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION = new Set(['research', 'external-link', 'facts']);
+
+/**
+ * QA R9 5: commands that take a scope ("Apply to" in the editor, or a part
+ * named in the instruction), enforced by the engine (services/commandScope).
+ * Mirrors the editor's SCOPED_COMMANDS (commands/commandScope.ts), checked by
+ * a conformance test. /faq places its FAQ itself, and /meta-description writes
+ * text, so neither takes one. Never a price input.
+ */
+const COMMAND_SCOPE = new Set(['humanize', 'readability', 'research', 'facts', 'external-link', 'grammar', 'writer-tone']);
 
 /** The writer's own instruction for a command run, or '' (body.instruction). */
 function runInstruction(body) {
@@ -545,6 +568,9 @@ function isDraftRun(runGate, content, body) {
  */
 function engineSessionMode(content, draftRun) {
   const mode = (content && content.mode) || 'chat';
+  // QA R9 8: never plan mode for an article that already has content (plans
+  // are only for new articles), even when closing its plan was skipped.
+  if (mode === 'plan' && hasArticleBody(content.blocks)) return 'chat';
   return mode === 'execute' && !draftRun ? 'chat' : mode;
 }
 
@@ -566,7 +592,8 @@ module.exports = {
   isDraftRun, engineAgentParams, engineSessionMode, requestsDraft, DRAFT_ENGINE_MODE,
   commandDeliverable, externalLinkUrls,
   COMMAND_BILLING, COMMAND_TOOLS, COMMAND_IMAGE_PASS, COMMAND_IMAGE_BUDGET, COMMAND_EDIT_POLICY,
-  ENGINE_EDIT_POLICIES, NO_EDIT_POLICY, COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION,
+  ENGINE_EDIT_POLICIES, NO_EDIT_POLICY, COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION, COMMAND_SCOPE,
   IMAGE_BUDGET_PER_RUN, DEFAULT_DISABLED_AGENT_COMMANDS,
+  RETIRED_AGENT_COMMANDS, withoutRetiredCommands,
   classifyAgentRun, isPlanArticleWrite, resolveAgentRun, canonicalMode,
 };

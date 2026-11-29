@@ -129,33 +129,90 @@ async function putContent(workspaceId, contentNumber, body) {
   return r;
 }
 
-// AI Search re-trace N-B4: the snapshot rule applies on a real transition
-// only, so a stale tab (or an API client) that re-sends the stored status
-// neither clears nor re-stamps another tab's snapshot.
-test('the citability snapshot changes only on a real done or reopen transition', async () => {
+// QA R9 item 2 (owner decision, reverses D8): citabilitySnapshot is the live
+// AI Search score and changes on ANY PUT that sends it. The done-time copy is
+// citabilityAtDone, and AI Search re-trace N-B4 still holds for it: only a
+// real transition sets or clears it, so a stale tab that re-sends the stored
+// status neither clears nor re-stamps another tab's copy.
+test('the live snapshot follows every PUT, the done copy only a real transition', async () => {
   const workspaceId = new mongoose.Types.ObjectId();
   await Content.create({ userId: new mongoose.Types.ObjectId(), workspaceId, contentNumber: 9200, title: 't', status: 'draft' });
-  const snapshot = async () => (await Content.findOne({ contentNumber: 9200 }).lean()).citabilitySnapshot || {};
+  const row = async () => Content.findOne({ contentNumber: 9200 }).lean();
 
+  // A draft stores its live score (it used to be ignored), and nothing else.
+  assert.equal((await putContent(workspaceId, 9200, { citabilitySnapshot: { covered: 3, total: 10 } })).statusCode, 200);
+  assert.equal((await row()).citabilitySnapshot.score, 30, 'a draft keeps its current score');
+  assert.ok((await row()).citabilitySnapshot.at instanceof Date);
+  assert.equal((await row()).citabilityAtDone.at, null, 'no done copy on a draft');
+
+  // Draft to done with a snapshot: both hold it.
   assert.equal((await putContent(workspaceId, 9200, { status: 'done', citabilitySnapshot: { covered: 6, total: 10 } })).statusCode, 200);
-  assert.equal((await snapshot()).score, 60, 'draft to done stores it');
+  assert.equal((await row()).citabilitySnapshot.score, 60);
+  assert.equal((await row()).citabilityAtDone.score, 60, 'draft to done stores the done copy');
 
-  // Already done: a second Mark done with nothing to count leaves it alone.
-  await putContent(workspaceId, 9200, { status: 'done', citabilitySnapshot: null });
-  assert.equal((await snapshot()).score, 60);
+  // Already done: the live score moves, the done copy does not.
   await putContent(workspaceId, 9200, { status: 'done', citabilitySnapshot: { covered: 1, total: 10 } });
-  assert.equal((await snapshot()).score, 60, 'not re-stamped either');
+  assert.equal((await row()).citabilitySnapshot.score, 10, 'the live score follows the PUT');
+  assert.equal((await row()).citabilityAtDone.score, 60, 'not re-stamped by a second Mark done');
+  await putContent(workspaceId, 9200, { citabilitySnapshot: null });
+  assert.equal((await row()).citabilitySnapshot.score, null, 'null clears the live score');
+  assert.equal((await row()).citabilityAtDone.score, 60);
 
-  // Reopen clears; a draft PUT on a draft changes nothing.
+  // Reopen clears the done copy and keeps the live one; draft to draft is no transition.
+  await putContent(workspaceId, 9200, { citabilitySnapshot: { covered: 4, total: 10 } });
   await putContent(workspaceId, 9200, { status: 'draft' });
-  assert.equal((await snapshot()).score, null);
-  await Content.updateOne({ contentNumber: 9200 }, { $set: { citabilitySnapshot: { score: 40, covered: 4, total: 10, at: new Date() } } });
+  assert.equal((await row()).citabilityAtDone.score, null, 'reopen clears the done copy');
+  assert.equal((await row()).citabilitySnapshot.score, 40, 'reopen keeps the live score');
+  await Content.updateOne({ contentNumber: 9200 }, { $set: { citabilityAtDone: { score: 70, covered: 7, total: 10, at: new Date() } } });
   await putContent(workspaceId, 9200, { status: 'draft' });
-  assert.equal((await snapshot()).score, 40, 'draft to draft is no transition');
+  assert.equal((await row()).citabilityAtDone.score, 70, 'draft to draft is no transition');
+  await Content.updateOne({ contentNumber: 9200 }, { $set: { citabilityAtDone: { score: null, covered: null, total: null, at: null } } });
 
-  // Done again, with no countable phrases: cleared.
+  // Done with no snapshot in the PUT (the editor had nothing settled): the
+  // stored live score is copied. Done with null (settled, nothing countable): empty.
+  await putContent(workspaceId, 9200, { status: 'done' });
+  assert.equal((await row()).citabilityAtDone.score, 40, 'falls back to the stored live score');
+  await putContent(workspaceId, 9200, { status: 'draft' });
   await putContent(workspaceId, 9200, { status: 'done', citabilitySnapshot: null });
-  assert.equal((await snapshot()).score, null);
+  assert.equal((await row()).citabilityAtDone.score, null);
+  assert.equal((await row()).citabilitySnapshot.score, null);
+});
+
+// QA R9 item 2: the score sync is not an edit (B32). A PUT of only score,
+// wordCount and citabilitySnapshot moves neither updatedAt nor the revision,
+// and passes the done lock.
+test('a citability-only PUT is metrics-only, also on a done article', async () => {
+  const workspaceId = new mongoose.Types.ObjectId();
+  await Content.create({ userId: new mongoose.Types.ObjectId(), workspaceId, contentNumber: 9202, title: 't', status: 'done', revision: 5 });
+  const before = await Content.findOne({ contentNumber: 9202 }).lean();
+  await new Promise((r) => setTimeout(r, 15));
+  const r = await putContent(workspaceId, 9202, { score: 50, wordCount: 900, citabilitySnapshot: { covered: 2, total: 8 }, writer: { id: 'tab-a-0001', seq: 1 } });
+  assert.equal(r.statusCode, 200);
+  const after = await Content.findOne({ contentNumber: 9202 }).lean();
+  assert.equal(after.citabilitySnapshot.score, 25);
+  assert.equal(after.revision, 5, 'no revision bump');
+  assert.equal(after.updatedAt.getTime(), before.updatedAt.getTime(), 'updatedAt does not move');
+  assert.equal(after.citabilityAtDone.at, null, 'no transition, no done copy');
+});
+
+// QA R9 item 2: the boot backfill copies the D8 done-time snapshot once.
+test('migrateCitabilityAtDone backfills done rows once and never a live score', async () => {
+  const { migrateCitabilityAtDone } = require('../src/services/citabilityAtDone');
+  const at = new Date('2026-11-01T00:00:00Z');
+  await Content.collection.insertMany([
+    { contentNumber: 9300, title: 'done', status: 'done', citabilitySnapshot: { score: 50, covered: 5, total: 10, at }, createdAt: at, updatedAt: at },
+    { contentNumber: 9301, title: 'done, never scored', status: 'done', createdAt: at, updatedAt: at },
+    { contentNumber: 9302, title: 'draft', status: 'draft', citabilitySnapshot: { score: 90, covered: 9, total: 10, at }, createdAt: at, updatedAt: at },
+    { contentNumber: 9303, title: 'migrated', status: 'done', citabilitySnapshot: { score: 80, covered: 8, total: 10, at }, citabilityAtDone: { score: 20, covered: 2, total: 10, at }, createdAt: at, updatedAt: at },
+  ]);
+  assert.equal(await migrateCitabilityAtDone(Content), 2);
+  const by = async (n) => Content.collection.findOne({ contentNumber: n });
+  assert.equal((await by(9300)).citabilityAtDone.score, 50);
+  assert.equal((await by(9301)).citabilityAtDone.score, null);
+  assert.equal((await by(9302)).citabilityAtDone, undefined, 'drafts get their copy at the transition');
+  assert.equal((await by(9303)).citabilityAtDone.score, 20, 'a row that has the field is left alone');
+  assert.equal((await by(9300)).updatedAt.getTime(), at.getTime(), 'not an edit');
+  assert.equal(await migrateCitabilityAtDone(Content), 0, 'idempotent');
 });
 
 // AI Search re-trace B13 / D9: pipelineCost is internal COGS.

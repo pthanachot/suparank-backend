@@ -482,7 +482,7 @@ test('R8 B108: a failed edit or tool call is never stored as a command reply', (
   const fetch = aiController.makeUsageTap();
   fetch.addChunk(sse({ type: 'agent_commentary', textDelta: 'WebFetchTool failed with HTTP 404.' })); fetch.addChunk(usage());
   fetch.addChunk(sse({ type: 'complete', completion: { stopReason: 'done', documentChanged: false, finalText: 'WebFetchTool failed with HTTP 404.', closingSummary: 'No changes were made.' } }));
-  assert.strictEqual(storedRow(fetch, { commandRun: true, commandName: 'refresh' }).text, 'No changes were made.');
+  assert.strictEqual(storedRow(fetch, { commandRun: true, commandName: 'facts' }).text, 'No changes were made.'); // QA R9 (item 7): was /refresh
 });
 
 test('R8 N10: /faq stores the engine count of what it added, and words its one refusal', () => {

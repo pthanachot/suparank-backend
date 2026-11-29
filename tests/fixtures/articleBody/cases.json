@@ -1,0 +1,33 @@
+{
+  "about": "QA R9 item 8: when an article has body content (plan mode is only for a new, empty article). Read by backend tests/qaR9PlanContent.test.js and by the editor's components/editor/articleBody.test.ts from its copy at components/editor/__fixtures__/article-body-cases.json. Keep both copies the same.",
+  "cases": [
+    { "name": "no blocks", "blocks": [], "hasBody": false },
+    { "name": "a new article (empty H1 and paragraph)", "blocks": [{ "id": "h", "type": "h1", "text": "" }, { "id": "p", "type": "p", "text": "" }], "hasBody": false },
+    { "name": "only a titled H1", "blocks": [{ "id": "h", "type": "h1", "text": "How to Write a Content Brief" }], "hasBody": false },
+    { "name": "H1 and blank paragraphs", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "p1", "type": "p", "text": "   " }, { "id": "p2", "type": "p", "text": "<br>" }, { "id": "p3", "type": "p", "text": "&nbsp;&#160;" }, { "id": "p4", "type": "p", "text": "\u200b" }], "hasBody": false },
+    { "name": "a paragraph", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "p", "type": "p", "text": "Content briefs save editors time." }], "hasBody": true },
+    { "name": "a paragraph and no H1", "blocks": [{ "id": "p", "type": "p", "text": "Intro" }], "hasBody": true },
+    { "name": "a paragraph that is only markup around text", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "p", "type": "p", "text": "<strong>Speed</strong>" }], "hasBody": true },
+    { "name": "an H2 only", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "s", "type": "h2", "text": "What is GEO?" }], "hasBody": true },
+    { "name": "a second H1 with text", "blocks": [{ "id": "h", "type": "h1", "text": "" }, { "id": "h2", "type": "h1", "text": "Another title" }], "hasBody": true },
+    { "name": "a list item", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "l", "type": "li", "text": "Step one" }], "hasBody": true },
+    { "name": "a numbered item", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "o", "type": "ol", "text": "First" }], "hasBody": true },
+    { "name": "a quote", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "q", "type": "quote", "text": "Write for people." }], "hasBody": true },
+    { "name": "an image", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "i", "type": "img", "text": "", "src": "https://cdn.example.com/a.png" }], "hasBody": true },
+    { "name": "an image with no src", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "i", "type": "img", "text": "", "src": "" }], "hasBody": false },
+    { "name": "a table with a cell", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "t", "type": "table", "text": "", "tableData": { "headers": ["", ""], "rows": [["", "Price"]] } }], "hasBody": true },
+    { "name": "a table with a header", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "t", "type": "table", "text": "", "tableData": { "headers": ["Plan"], "rows": [[""]] } }], "hasBody": true },
+    { "name": "an empty table", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "t", "type": "table", "text": "", "tableData": { "headers": ["", ""], "rows": [["", ""], ["", ""]] } }], "hasBody": false },
+    { "name": "an FAQ with a question", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "f", "type": "faq", "text": "", "faqItems": [{ "question": "What is a brief?", "answer": "" }] }], "hasBody": true },
+    { "name": "an FAQ with only an answer", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "f", "type": "faq", "text": "", "faqItems": [{ "question": "", "answer": "A plan for one article." }] }], "hasBody": true },
+    { "name": "an empty FAQ", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "f", "type": "faq", "text": "", "faqItems": [{ "question": "", "answer": "" }] }], "hasBody": false },
+    { "name": "code", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "c", "type": "code", "text": "", "codeData": { "language": "js", "code": "let a = 1;" } }], "hasBody": true },
+    { "name": "blank code", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "c", "type": "code", "text": "", "codeData": { "language": "js", "code": "  " } }], "hasBody": false },
+    { "name": "a toggle with a summary", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "g", "type": "toggle", "text": "", "toggleData": { "summary": "More", "content": "" } }], "hasBody": true },
+    { "name": "an empty toggle", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "g", "type": "toggle", "text": "", "toggleData": { "summary": "", "content": "" } }], "hasBody": false },
+    { "name": "an embed", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "e", "type": "embed", "text": "", "embedData": { "url": "https://youtu.be/x", "embedType": "youtube" } }], "hasBody": true },
+    { "name": "a call to action", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "a", "type": "cta", "text": "", "ctaData": { "buttonText": "Start free", "url": "", "description": "" } }], "hasBody": true },
+    { "name": "an empty call to action", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "a", "type": "cta", "text": "", "ctaData": { "buttonText": "", "url": "", "description": "" } }], "hasBody": false },
+    { "name": "a table of contents and a divider", "blocks": [{ "id": "h", "type": "h1", "text": "Title" }, { "id": "c", "type": "toc", "text": "Contents" }, { "id": "d", "type": "divider", "text": "" }], "hasBody": false }
+  ]
+}

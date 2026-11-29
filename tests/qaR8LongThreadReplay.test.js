@@ -87,6 +87,8 @@ function testerThread() {
   typed('Add an FAQ section with exactly 3 questions at the very end of the article.', "I've added the FAQ section with three questions at the end of the article.");
   typed(NEWEST, KEYWORD_REPLY);
   command('faq', 'exactly 3 questions', 'Nothing was changed. The edit was refused: it may only add new text.');
+  // QA R9 (items 7, 9): kept on purpose. These are old-conversation rows of
+  // the removed /refresh and /super-headings: history must still replay them.
   command('refresh', 'Thorough. Only the section "What belongs in a content brief"', 'Nothing was changed. No outdated detail was found.');
   command('super-headings', '', '(2 headings updated by Super headings)', 2);
   chatCommand('meta-description', META_REPLY);

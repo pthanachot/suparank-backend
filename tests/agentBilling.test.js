@@ -465,7 +465,9 @@ test('every COMMAND_EDIT_POLICY entry names a real command with EditTool, and a 
     assert.ok(COMMAND_TOOLS[name], `${name} is a known command`);
     // QA R8 N10: /faq edits with AddFAQ, which runs under the same policy's
     // run record (the writer's count, the place, no repeated question).
-    assert.ok(COMMAND_TOOLS[name].includes(name === 'faq' ? 'AddFAQ' : 'EditTool'), `${name} edits with its policy's tool`);
+    // QA R9 (item 1): /facts with AddFact and /external-link with AddLink.
+    const tool = { faq: 'AddFAQ', facts: 'AddFact', 'external-link': 'AddLink' }[name] || 'EditTool';
+    assert.ok(COMMAND_TOOLS[name].includes(tool), `${name} edits with its policy's tool`);
     assert.ok(policy === NO_EDIT_POLICY || ENGINE_EDIT_POLICIES.includes(policy),
       `${name}: "${policy}" is not a policy the engine knows (internal/tools/edit/policy.go)`);
   }
@@ -476,7 +478,7 @@ test('every COMMAND_EDIT_POLICY entry names a real command with EditTool, and a 
 // under (or an explicit "none").
 test('CONFORMANCE: every document-editing command declares an edit policy', () => {
   const { COMMAND_EDIT_POLICY, ENGINE_EDIT_POLICIES, NO_EDIT_POLICY } = require('../src/config/agentBilling');
-  const EDITING_TOOLS = ['EditTool', 'ReplaceSection', 'WriteTool', 'AddFAQ'];
+  const EDITING_TOOLS = ['EditTool', 'ReplaceSection', 'WriteTool', 'AddFAQ', 'AddFact', 'AddLink'];
   for (const [name, tools] of Object.entries(COMMAND_TOOLS)) {
     if (!tools.some((t) => EDITING_TOOLS.includes(t))) continue;
     const policy = Object.prototype.hasOwnProperty.call(COMMAND_EDIT_POLICY, name) ? COMMAND_EDIT_POLICY[name] : undefined;
@@ -512,18 +514,18 @@ test('resolveAgentRun: /research is offered ResearchTool and keeps its additive 
     '/research edits only through EditTool, which the additive policy guards');
 });
 
-test('resolveAgentRun: /super-headings runs under "headings"; /faq and /research under "additive"; "none" is never sent', () => {
+// QA R9 (item 9): the /super-headings assert left with the command.
+test('resolveAgentRun: /faq and /research run under "additive"; "none" is never sent', () => {
   const run = (commandName) => resolveAgentRun({ mode: 'sequential', commandName }, null, []);
-  assert.equal(run('super-headings').editPolicy, 'headings');
   for (const name of ['faq', 'research']) assert.equal(run(name).editPolicy, 'additive', name);
   for (const name of ['writer-tone', 'title']) assert.equal(run(name).editPolicy, undefined, name);
 });
 
-// QA B54, B46, B47, /readability: each command runs under its own engine policy.
-test('resolveAgentRun: /external-link "link-only", /refresh "refresh", /facts "cite", /readability "readable"', () => {
+// QA B54, B47, /readability: each command runs under its own engine policy.
+// QA R9 (item 7): the /refresh assert left with the command.
+test('resolveAgentRun: /external-link "link-only", /facts "cite", /readability "readable"', () => {
   const run = (commandName, extra = {}) => resolveAgentRun({ mode: 'sequential', commandName, ...extra }, null, []);
   assert.equal(run('external-link').editPolicy, 'link-only');
-  assert.equal(run('refresh').editPolicy, 'refresh');
   assert.equal(run('facts').editPolicy, 'cite');
   assert.equal(run('readability').editPolicy, 'readable');
   // The body cannot drop or swap it, with or without an instruction.
@@ -534,13 +536,15 @@ test('resolveAgentRun: /external-link "link-only", /refresh "refresh", /facts "c
 // QA B53: a command run with a typed instruction is not offered AskUserTool.
 test('resolveAgentRun: an instruction removes AskUserTool for the commands scoped to it, and only those', () => {
   const run = (commandName, instruction) => resolveAgentRun({ mode: 'sequential', commandName, instruction }, null, []);
-  for (const name of ['research', 'external-link', 'facts', 'refresh']) {
+  for (const name of ['research', 'external-link', 'facts']) {
     assert.ok(run(name).allowedTools.includes('AskUserTool'), `${name}: no instruction keeps the questions`);
     assert.ok(run(name, '   ').allowedTools.includes('AskUserTool'), `${name}: a blank instruction is no instruction`);
     assert.ok(run(name, 42).allowedTools.includes('AskUserTool'), `${name}: a non-string is no instruction`);
     const withInstr = run(name, 'add 2 recent stats');
     assert.equal(withInstr.allowedTools.includes('AskUserTool'), false, `${name}: an instruction means no questions`);
-    assert.ok(withInstr.allowedTools.includes('EditTool'));
+    // QA R9 (item 1): each keeps its own edit tool.
+    const editTool = { facts: 'AddFact', 'external-link': 'AddLink' }[name] || 'EditTool';
+    assert.ok(withInstr.allowedTools.includes(editTool), `${name} keeps ${editTool}`);
   }
   // /image, /title and /auto-optimize rely on their questions.
   for (const name of ['image', 'title', 'auto-optimize']) {
@@ -562,6 +566,41 @@ test('resolveAgentRun: /faq is never offered AskUserTool, with or without an ins
   }
   const { COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION } = require('../src/config/agentBilling');
   assert.equal(COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION.has('faq'), false, 'nothing to skip: /faq has no questions');
+});
+
+// QA R9 (items 7, 9): /refresh and /super-headings are removed. A stale editor
+// that still sends one is refused like any unknown command, before any hold,
+// thread row or engine call; neither is priced, whitelisted or guarded, and the
+// engine's policies for them are gone from the list the engine is told about.
+test('resolveAgentRun: a retired command is refused 400 UNKNOWN_COMMAND and is in no registry table', () => {
+  const {
+    RETIRED_AGENT_COMMANDS, COMMAND_EDIT_POLICY, ENGINE_EDIT_POLICIES, COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION,
+  } = require('../src/config/agentBilling');
+  assert.deepEqual([...RETIRED_AGENT_COMMANDS], ['refresh', 'super-headings']);
+  for (const name of RETIRED_AGENT_COMMANDS) {
+    for (const instruction of [undefined, 'Update this article for 2026']) {
+      const gate = resolveAgentRun({ mode: 'sequential', commandName: name, instruction }, null, []);
+      assert.equal(gate.ok, false, name);
+      assert.equal(gate.status, 400, name);
+      assert.equal(gate.code, 'UNKNOWN_COMMAND', name);
+      assert.equal(gate.error, `/${name} isn't available. Type / to see the commands you can run.`);
+    }
+    for (const table of [COMMAND_BILLING, COMMAND_TOOLS, COMMAND_EDIT_POLICY]) {
+      assert.equal(Object.prototype.hasOwnProperty.call(table, name), false, `${name} is still a registry key`);
+    }
+    assert.equal(COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION.has(name), false, name);
+    // The pre-gate estimate stays default-to-expensive for a stale tab.
+    assert.equal(classifyAgentRun({ mode: 'sequential', commandName: name }), 'articleGenerate');
+  }
+  assert.deepEqual([...COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION].sort(), ['external-link', 'facts', 'research']);
+  for (const policy of ['headings', 'refresh']) assert.equal(ENGINE_EDIT_POLICIES.includes(policy), false, policy);
+});
+
+test('withoutRetiredCommands drops only the retired names and keeps null as null', () => {
+  const { withoutRetiredCommands } = require('../src/config/agentBilling');
+  assert.deepEqual(withoutRetiredCommands(['image', 'refresh', 'title', 'super-headings']), ['image', 'title']);
+  assert.deepEqual(withoutRetiredCommands([]), []);
+  assert.equal(withoutRetiredCommands(null), null);
 });
 
 test('startAgent forwards editPolicy to the engine only when set', async () => {

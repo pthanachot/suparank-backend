@@ -23,6 +23,8 @@ const EVENTS = Object.freeze({
   drift_observed: { lane: 'client', description: 'Execute-mode drift violations observed (non-empty only)' },
   time_to_approval: { lane: 'client', description: 'ms from plan_proposed to approve/reject' },
   plan_approval_rate: { lane: 'client', description: 'Plan outcome {outcome, turnCount}' },
+  // QA R9 8: plans are only for new articles; an open one found on an article with content was closed.
+  plan_closed_on_load: { lane: 'client', description: 'An open plan on an article with content was closed when the editor loaded it' },
 
   // ── Phase 7 product metrics ────────────────────────────────────────────
   ai_edit_applied: { lane: 'client', description: 'AI edit applied {rung, commandName?}' },

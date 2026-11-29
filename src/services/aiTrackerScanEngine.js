@@ -1155,6 +1155,8 @@ Return ONLY valid JSON, no other text. Example:
         console.warn(`[ai-tracker] analyzeResponse failed: code=${failure.code} ${failure.line}`);
         if (failure.code === 'llm_auth') {
           try { require('./credentialProbe').openRouterProbe.markSuspect(); } catch { /* health is best effort */ }
+          // QA R9 item 2: the same key as Content Audit, so the same alert.
+          try { void require('./opsAlert').noteBackendCallFailure(failure.cause, failure.line); } catch { /* alerts are best effort */ }
         }
         clearTimeout(timeout);
         return _fallbackAnalysis(aiResponse, targetBrand, domain);
@@ -1162,6 +1164,8 @@ Return ONLY valid JSON, no other text. Example:
 
       data = await res.json();
       clearTimeout(timeout);
+      // QA R9 item 2: a completed call closes the backend key call alert.
+      try { void require('./opsAlert').noteBackendCallSuccess(); } catch { /* alerts are best effort */ }
       recordTrackerCost(ctx, {
         // The model that actually answered (a fallback bills at its own rate).
         model: (typeof data.model === 'string' && data.model) || models[0], engine: 'kimi', step: 'analyze',

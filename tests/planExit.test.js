@@ -116,7 +116,8 @@ describe('B44 plan exits', () => {
     stub(Plan, 'findDraft', () => query(null));
     const res = makeRes();
     await planController.get(makeReq(), res);
-    assert.deepEqual(res.body, { plan: null, kind: null, mode: 'chat', rejectRevivesApproved: false });
+    // QA R9 8: plus the server's view of the saved blocks, and no close.
+    assert.deepEqual(res.body, { plan: null, kind: null, mode: 'chat', rejectRevivesApproved: false, articleHasBody: false, closedOnLoad: null });
   });
 
   it('POST /plan/reject hands back the revived outline as currentPlan', async () => {

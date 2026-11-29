@@ -19,6 +19,10 @@ const creditService = require('../services/creditService');
 const { resolveCredits, INLINE_EDIT_PRICE_KEY, inlineEditCredits } = require('../config/creditRules');
 const { inlineReplyProblem, repeatsOnlySurroundings, REPEAT_ONLY_ERROR } = require('../services/inlineEditValidation');
 const { classifyAgentRun, isPlanArticleWrite, resolveAgentRun, commandDeliverable, engineAgentParams, isDraftRun, engineSessionMode } = require('../config/agentBilling');
+// QA R9 8: plans only for new articles (services/planClosure.js).
+const planClosure = require('../services/planClosure');
+const { hasArticleBody } = require('../services/articleBody');
+const commandScope = require('../services/commandScope'); // QA R9 5
 const { computeSettlement } = require('../services/billing/computeSettlement');
 const aiRunLedger = require('../services/aiRunLedger');
 const aiRunLock = require('../services/aiRunLock');
@@ -32,8 +36,9 @@ const UserUsageTracker = require('../models/UserUsageTracker');
 const costLedger = require('../services/costLedgerService');
 const tierService = require('../services/tierService');
 const threadService = require('../services/threadService');
-const { storedCommandReply, withoutEngineVocabulary, runSummaryLine, stoppedRunSummary, unsavedRunLine, TRUNCATED_STOPS } = require('../services/commandRunReply');
+const { storedCommandReply, withoutEngineVocabulary, runSummaryLine, stoppedRunSummary, unsavedRunLine, TRUNCATED_STOPS, KEPT_EDITS_STOPS } = require('../services/commandRunReply');
 const clientPresenter = require('../services/clientPresenter');
+const runEndService = require('../services/runEnd'); // QA R9 4: a command run's one last message
 const { sanitizeReviewList, storedReviewList, carryReviewChecks, reviewListStoreUpdate } = require('../services/reviewList');
 const { tierToPreset } = require('../config/modelPreset');
 
@@ -226,7 +231,12 @@ const TAP_HELD_LINE_MAX = 8 * 1024 * 1024;
 // and the engine announces that mode in its `mode_transition` event; the
 // editor reads that event as the article's mode, so it is re-worded to it.
 // opts.holdsEdits: the run holds its edits until the end (QA R6 F, undelivered held edits).
-function makeUsageTap({ articleMode, holdsEdits = false } = {}) {
+// opts.absorbErrors (QA R9 4): a command run whose editor reads the run's last
+// message from the server (runEndAck). The engine's error events (other than a
+// truncation, whose chip carries Continue, and busy) are counted but not
+// forwarded: the run_end event says what happened, so the editor never stops
+// reading the run at an error and drops what it did.
+function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } = {}) {
   // Wave 0 (§4c-3): the tap is created at request entry, so this is the run's
   // start time — persisted on AgentUsageLog, whose row is otherwise created at
   // stream end (createdAt ≈ completedAt, duration lost).
@@ -310,6 +320,16 @@ function makeUsageTap({ articleMode, holdsEdits = false } = {}) {
   // the dedicated event wins over the completion copy. null = the run sent none.
   let reviewListFromEvent = null;
   let reviewListFromCompletion = null;
+  // QA R9 5: the scope the engine read for a scoped command (run_scope event).
+  let runScopeEvent = null;
+  // QA R9 4: the command run's outcome (completion.outcome), checked.
+  let runOutcomeData = null;
+  // QA R9 4 (review): the engine said how the run ended (a `complete` event).
+  let completeSeen = false;
+  const absorbed =(ev) => absorbErrors && ev && ev.type === 'error' && !TRUNCATED_STOPS.has(typeof ev.code === 'string' ? ev.code : '') && ev.code !== 'busy';
+  // QA R9 3: a runEndAck editor applies the held edits at a kept-edits code,
+  // so it is never told "nothing was applied" there (addChunk and flush alike).
+  const holdsFor = (ev) => holdsEdits && !(absorbErrors && KEPT_EDITS_STOPS.has(typeof ev?.code === 'string' ? ev.code : ''));
   return {
     /**
      * Observe a chunk of engine SSE bytes and return the bytes to forward to
@@ -364,13 +384,21 @@ function makeUsageTap({ articleMode, holdsEdits = false } = {}) {
         try {
           const ev = JSON.parse(data);
           if (ev && (ev.type === 'error' || (ev.type === 'complete' && typeof ev.error === 'string' && ev.error))) {
-            const shown = clientPresenter.presentEngineEvent(ev, { scope: 'ai.stream', holdsEdits });
+            const shown = clientPresenter.presentEngineEvent(ev, { scope: 'ai.stream', holdsEdits: holdsFor(ev) }); // QA R9 3
             if (shown !== ev) {
               if (!rewritten) rewritten = lines.slice();
               // Keep the line's own ending (CRLF streams end in \r here).
               rewritten[li] = `data: ${JSON.stringify(shown)}${line.endsWith('\r') ? '\r' : ''}`;
             }
           }
+          if (absorbed(ev)) {
+            if (!rewritten) rewritten = lines.slice();
+            rewritten[li] = ''; // QA R9 4: counted below, said by run_end
+          }
+          if (ev && ev.type === 'complete' && ev.completion && ev.completion.outcome) {
+            runOutcomeData = runEndService.sanitizeOutcome(ev.completion.outcome) || runOutcomeData;
+          }
+          if (ev && ev.type === 'complete') completeSeen = true;
           if (ev && ev.type === 'mode_transition' && articleMode && ev.mode !== articleMode) {
             if (!rewritten) rewritten = lines.slice();
             rewritten[li] = `data: ${JSON.stringify({ ...ev, mode: articleMode })}${line.endsWith('\r') ? '\r' : ''}`;
@@ -392,6 +420,7 @@ function makeUsageTap({ articleMode, holdsEdits = false } = {}) {
             const fromEvent = sanitizeReviewList(ev.reviewList);
             if (fromEvent) reviewListFromEvent = fromEvent;
           }
+          if (ev && ev.type === 'run_scope') runScopeEvent = commandScope.rowScopeOf(ev.scope); // QA R9 5
           if (ev && ev.type === 'complete' && ev.completion && typeof ev.completion.documentChanged === 'boolean') {
             // Review: the engine compares against the start of ITS turn loop.
             // If one stream carries more than one `complete`, a later "no
@@ -448,7 +477,10 @@ function makeUsageTap({ articleMode, holdsEdits = false } = {}) {
           // QA R6 (set F item 2): the editor stops reading a run at an `error`
           // event that is not a truncation (EditorChatBar: isTruncationCode),
           // so a slash command's held edits are never applied after one.
-          if (ev && ev.type === 'error' && !TRUNCATED_STOPS.has(typeof ev.code === 'string' ? ev.code : '')) {
+          // QA R9 3: an editor without runEndAck does not know the kept-edits
+          // codes either, and stops at them too.
+          const errCode = ev && ev.type === 'error' && typeof ev.code === 'string' ? ev.code : '';
+          if (ev && ev.type === 'error' && (!TRUNCATED_STOPS.has(errCode) || (!absorbErrors && KEPT_EDITS_STOPS.has(errCode)))) {
             editorStopsAtError = true;
           }
           // Terminal image-spend report. fullText carries the JSON payload,
@@ -519,7 +551,8 @@ function makeUsageTap({ articleMode, holdsEdits = false } = {}) {
         console.warn('[ai-stream] cut-off event with error text dropped at stream end');
         return EMPTY_CHUNK;
       }
-      const shown = clientPresenter.presentEngineEvent(ev, { scope: 'ai.stream', holdsEdits });
+      if (absorbed(ev)) return EMPTY_CHUNK; // QA R9 4: run_end says it
+      const shown = clientPresenter.presentEngineEvent(ev, { scope: 'ai.stream', holdsEdits: holdsFor(ev) }); // QA R9 3: as in addChunk
       return shown === ev ? rest : Buffer.from(`data: ${JSON.stringify(shown)}`, 'utf8');
     },
     snapshot() {
@@ -528,6 +561,18 @@ function makeUsageTap({ articleMode, holdsEdits = false } = {}) {
     // QA B54: the last full document the engine streamed (null when it sent none).
     lastDocumentContent() {
       return lastDocumentContent;
+    },
+    // QA R9 5: {scopeKind, scopeLabel} the engine reported, or null.
+    runScope() {
+      return runScopeEvent;
+    },
+    // QA R9 4: the engine's outcome of a command run, or null (older engine).
+    outcome() {
+      return runOutcomeData;
+    },
+    // QA R9 4 (review): did the engine send a `complete` event?
+    sawComplete() {
+      return completeSeen;
     },
     // The run's review list in its stored shape, or null when the run sent none
     // (chat replies, commands, an old engine, a run stopped before its end).
@@ -873,6 +918,10 @@ const NOT_A_SYSTEM_CUT = new Set([
   // QA R5 review (S4): the writer did not confirm the AI's plan (engine
   // StopPlanTimeout). The run stops unconfirmed; not a system limit either.
   'plan_timeout',
+  // QA R9 (G3, item 5): failed edits in a row, and a scope that is not in the
+  // article or is in it twice. A command's own ending, not a system limit.
+  'edits_failed', 'scope_not_found', 'scope_ambiguous',
+  'scope_lost', // QA R9 5: a picked part that no longer fits, a free stop
 ]);
 const GENERATION_COMPLETE_STOPS = new Set(['done', 'all_steps_done', 'writing_complete']);
 // Endings of a draft run that are not a system cut, where the backend's
@@ -1662,11 +1711,13 @@ function answerSetupFailureAsSse(err, res) {
  * a fresh session simply doesn't need them for an inline edit. A later chat call
  * reuses this session and runs the full setup itself.
  */
-async function setupSessionLite(content) {
+async function setupSessionLite(content, { ownSession = false } = {}) {
   const contentId = content._id.toString();
   let sessionId;
 
-  const existing = contentSessionMap.get(contentId);
+  // QA R9 3: ownSession = a one-shot session that never becomes the primary
+  // (inlineEdit while an agent run holds the primary session).
+  const existing = ownSession ? null : contentSessionMap.get(contentId);
   let reused = false;
   if (existing) {
     existing.lastUsed = Date.now();
@@ -1676,7 +1727,8 @@ async function setupSessionLite(content) {
     // Signal: session creation is sub-second; without it a hung engine holds
     // the request on undici's ~300s default (first edit per content).
     sessionId = await writingEngine.createSession(AbortSignal.timeout(10000));
-    rememberSession(contentId, sessionId);
+    if (ownSession) rememberSessionSecondary(contentId, sessionId);
+    else rememberSession(contentId, sessionId);
   }
 
   // Push the current document so the engine can locate selectedText verbatim.
@@ -1829,7 +1881,12 @@ async function pushPlanModeContext(sessionId, content, timings = {}, hashes = {}
       // QA R6 (N1): also fatal for the chat mode given to a non-draft run on
       // an article in execute mode. Its reused session may still be in
       // execute mode from a draft run, and would draft the outline.
-      if (mode !== 'chat' || content.mode === 'execute') {
+      // QA R9 8: also fatal when the article is still in plan mode (chat is
+      // pushed for one with content, engineSessionMode), or this session was
+      // last pushed a mode other than chat (hashes.mode is set only after a
+      // successful push, so a set one here is plan or execute): such a reused
+      // session would plan an article whose plan was just closed.
+      if (mode !== 'chat' || content.mode === 'execute' || content.mode === 'plan' || !!hashes.mode) {
         err.fatalStep = 'pushMode';
         throw err;
       }
@@ -2038,6 +2095,8 @@ const chat = async (req, res) => {
   try {
     const content = await resolveContent(req, res);
     if (!content) return;
+    // QA R9 8: an open plan on an article with content is closed first.
+    const planClosed = (await planClosure.closeIfArticleHasBody(content)).closed;
 
     const { prompt, avatarId, displayLabel } = req.body;
     // QA B33: text-deliverable commands (/meta-description) want the reply,
@@ -2117,6 +2176,12 @@ const chat = async (req, res) => {
       meta: {
         runId, sessionId, userId: req.user?.userId || null, channel: 'chat',
         ...userOriginMeta(req.body?.origin, '', displayLabel),
+        // QA R9 5 (N26): a chat-mode command (/meta-description) works on the
+        // whole article; its bubble shows that and the words typed with it.
+        ...(req.body?.origin === 'command' ? {
+          scopeKind: 'whole', scopeLabel: 'Whole article',
+          ...(commandScope.storedInstruction(req.body) ? { instruction: commandScope.storedInstruction(req.body) } : {}),
+        } : {}),
       },
     });
 
@@ -2147,7 +2212,11 @@ const chat = async (req, res) => {
     // Start streaming request to the engine (Phase 4: tier preset → model set)
     const preset = await resolvePreset(req);
     const tConnect = Date.now();
-    const chatRes = await writingEngine.sendChatMessageStream(sessionId, prompt, abortCtrl.signal, preset, { replyOnly });
+    const chatRes = await writingEngine.sendChatMessageStream(sessionId, prompt, abortCtrl.signal, preset, {
+      replyOnly,
+      // QA R9 8: no planning tools on an article with content.
+      ...(planClosure.engineArticleHasBody(content) ? { articleHasBody: true } : {}),
+    });
     console.log(`[timing] ai.chat engine-connect=${Date.now() - tConnect}ms (request+${Date.now() - tReq}ms)`);
 
     // Set up SSE headers for the client
@@ -2157,11 +2226,16 @@ const chat = async (req, res) => {
       'Connection': 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
+    if (planClosed) res.write(`data: ${JSON.stringify(planClosure.planClosedEvent())}\n\n`); // QA R9 8
 
     // Raw byte pipe — forward Go engine SSE stream directly to the client.
     // All event transformation (document_diff → patch/draft) is now handled
     // client-side in EditorChatBar.tsx.
     writeSetupWarnings(res, setupWarnings);
+    // QA R9 4: the run id this turn's row is stored under, so an Undo in the
+    // editor can be stored with it (POST /ai/run-state). An older editor
+    // ignores the event.
+    res.write(`data: ${JSON.stringify({ type: 'run_info', runId })}\n\n`);
 
     const reader = chatRes.body.getReader();
     const usageTap = makeUsageTap({ articleMode: content.mode || 'chat' });
@@ -2400,12 +2474,19 @@ const agent = async (req, res) => {
   // kept and cost; POST /ai/stop answers with it. Hoisted so the catch can
   // release a waiting stop request too.
   let resolveRunSettled = () => {};
+  // QA R9 4: a command run whose editor reads the run's last message from the
+  // server; the outer catch stores a minimal failed row for it.
+  let failedRowCtx = null;
   const tReq = Date.now(); // W0: request-start reference for [timing] lines
   // Threads Phase 1: backend-minted run identifier (see chat).
   const runId = crypto.randomUUID();
   try {
     const content = await resolveContent(req, res);
     if (!content) return;
+    // QA R9 8: an open plan on an article with content is closed before any
+    // gate, so no command is paused by it (B99). Skipped while another run
+    // holds the article; that run's busy answer then comes below.
+    const planClosed = (await planClosure.closeIfArticleHasBody(content)).closed;
 
     // allowedTools is deliberately NOT destructured: the body's tool list is
     // never read. resolveAgentRun below is the only source of a whitelist.
@@ -2441,7 +2522,9 @@ const agent = async (req, res) => {
     // message was appended to the thread, and it said so in engine words.
     // Refused here instead, before all of that, in the writer's words.
     // Freeform messages are not refused: in plan mode they refine the plan.
-    if (runGate.mode === 'sequential' && content.mode === 'plan') {
+    // QA R9 8: only a new article can be in plan mode now. With content (its
+    // close skipped as busy), the busy or lock refusal below answers instead.
+    if (runGate.mode === 'sequential' && content.mode === 'plan' && !hasArticleBody(content.blocks)) {
       console.warn(`[agent] refusing command in plan mode content=${content.contentNumber} `
         + `command=${JSON.stringify(req.body?.commandName ?? null)}`);
       return res.status(409).json({
@@ -2681,6 +2764,20 @@ const agent = async (req, res) => {
       if (!room.ok) return res.status(429).json(room.payload);
     }
 
+    // QA R9 5: the part of the article the writer picked ("Apply to"), checked
+    // against the saved blocks before any session, credit or thread work. A
+    // part that is no longer there is refused, free, and leaves no trace
+    // (like the stale-base refusal above, whose lock release this mirrors).
+    const scopeGate = commandScope.resolveRunScope({
+      scope: req.body.scope, content, commandName: safeMode === 'sequential' ? commandName : '',
+    });
+    if (!scopeGate.ok) {
+      console.warn(`[agent] refusing run: ${scopeGate.payload.code} content=${content.contentNumber} command=${JSON.stringify(commandName ?? null)}`);
+      if (aiLock) await aiRunLock.release(Content, aiLock.contentId, runId);
+      aiLock = null;
+      return res.status(scopeGate.status).json(scopeGate.payload);
+    }
+
     // B66: a planning message that states a limit ("6 to 8 sections", "1,800
     // words") is recorded on the draft plan BEFORE the plan is pushed, so the
     // engine's completeness check and the approve gate both honour it.
@@ -2725,6 +2822,13 @@ const agent = async (req, res) => {
     // reservation held for the outcome. An old frontend sends no outcomeAck
     // and is settled at stream end exactly as before.
     const reviewRun = safeMode === 'sequential' && req.body.outcomeAck === true;
+    // QA R9 4 (SPEC-R9 G5): the editor reads this command run's last message
+    // from the server (the run_end event) and applies its held edits whenever
+    // that message says some landed, also after an engine error. Billing and
+    // held-edit rules that rest on that (nothing charged for discarded held
+    // edits within the daily cap, the small fee past it, 2-credit commands
+    // held) apply only then. An older editor keeps today's rules.
+    const runEndRun = reviewRun && !draftRun && typeof commandName === 'string' && !!commandName && req.body.runEndAck === true;
     const ledgerOn = await aiRunLedger.startRun({
       runId, contentId: content._id, workspaceId: content.workspaceId, userId: req.user?.userId,
       sessionId, mode: safeMode, billingClass: billingAction, reviewRun,
@@ -2752,8 +2856,13 @@ const agent = async (req, res) => {
         runId, sessionId, userId: req.user?.userId || null, channel: 'agent',
         commandName: typeof commandName === 'string' ? commandName.slice(0, 64) : '',
         ...userOriginMeta(req.body?.origin, commandName, displayLabel),
+        // QA R9 5 (N26): the bubble shows the scope and the typed words, live
+        // and after a reload. A typed scope is added when the engine reads it.
+        ...(commandName && commandScope.storedInstruction(req.body) ? { instruction: commandScope.storedInstruction(req.body) } : {}),
+        ...scopeGate.meta,
       },
     });
+    if (runEndRun && userAppended) failedRowCtx = { thread, content, sessionId }; // QA R9 4
 
     // W4-c-2 DETACHED RUNS: a passive client disconnect (tab close / navigate
     // away) no longer aborts the engine — the run keeps going server-side and
@@ -2806,7 +2915,11 @@ const agent = async (req, res) => {
       sessionId, goal, safeTargetScore, engineParams.maxIterations, abortCtrl.signal, enforcedTools, engineParams.mode, agentPreset, runGate.imagePass, runGate.imageBudget, runGate.editPolicy,
       // A run that writes the whole article has no word-loss budget (a
       // regenerated draft may be shorter than the one it replaces).
-      billingAction === 'articleGenerate' ? 1 : undefined
+      billingAction === 'articleGenerate' ? 1 : undefined,
+      // QA R9 8: no planning tools on an article with content (the article's
+      // own writes keep theirs).
+      // QA R9 5: the command's scope, as line spans or "typed".
+      { articleHasBody: planClosure.engineArticleHasBody(content, { articleWrite: billingAction === 'articleGenerate' || engineParams.draftRun }), ...(scopeGate.engineScope ? { scope: scopeGate.engineScope } : {}) },
     );
     console.log(`[timing] ai.agent engine-connect=${Date.now() - tConnect}ms (request+${Date.now() - tReq}ms)`);
 
@@ -2823,8 +2936,11 @@ const agent = async (req, res) => {
       });
       // Emit session_init event so frontend knows the sessionId for mid-run actions
       // runId (QA B74): what the editor reports the run's outcome against.
-      res.write(`data: ${JSON.stringify({ type: 'session_init', sessionId, runId })}\n\n`);
+      // QA R9 5: a picked scope rides along (a typed one comes as the engine's run_scope).
+      res.write(`data: ${JSON.stringify({ type: 'session_init', sessionId, runId, ...(scopeGate.sessionScope ? { scope: scopeGate.sessionScope } : {}) })}\n\n`);
       writeSetupWarnings(res, setupWarnings);
+      // QA R9 8: this request closed the article's open plan; the editor re-reads it.
+      if (planClosed) res.write(`data: ${JSON.stringify(planClosure.planClosedEvent())}\n\n`);
     }
 
     // Raw byte pipe — forward Go engine SSE stream directly to the client.
@@ -2834,7 +2950,7 @@ const agent = async (req, res) => {
     const reader = agentRes.body.getReader();
     // QA R6 (set F item 2): a review run's edits wait in the editor until the
     // stream ends; its engine-error line must not say they were kept.
-    usageTap = makeUsageTap({ holdsEdits: reviewRun });
+    usageTap = makeUsageTap({ holdsEdits: reviewRun, absorbErrors: runEndRun }); // QA R9 4: run_end says how it ended
 
     let firstByteAt = 0; // W0: time-to-first-engine-byte
     const processEvents = async () => {
@@ -3002,7 +3118,10 @@ const agent = async (req, res) => {
     // out), never offered again, and its lines say nothing was applied.
     // Server-observed, so the daily cap on client-reported discards does not
     // apply.
-    const undeliveredFinal = reviewRun && wroteDocument && !revertFinal && !!usageTap.snapshot().editorStopsAtError;
+    // QA R9 4: settled at 0 now (computeSettlement notReceived, SPEC-R9 G2),
+    // and never for a runEndAck editor, which reads on past the error and
+    // applies what landed (the run_end event says it), so nothing is undelivered.
+    const undeliveredFinal = reviewRun && !runEndRun && wroteDocument && !revertFinal && !!usageTap.snapshot().editorStopsAtError;
     // The writer did not receive this run's edits: reverted, or never applied.
     const notReceived = revertFinal || undeliveredFinal;
     let settledAtStreamEnd = null; // QA B74: null when held (or nothing reserved)
@@ -3011,6 +3130,10 @@ const agent = async (req, res) => {
     // the small edit fee; the stored command line carries the same sentence
     // the editor shows live.
     let settledFee = null;
+    // QA R9 4: why the run cost what it did, for its last message (runEnd.js
+    // chargeLine), and what a held run costs once applied.
+    let chargeWhy = '';
+    let heldFull = null;
 
     if (creditTxId) {
       // computeSettlement owns the rules (see its header). In short:
@@ -3037,14 +3160,35 @@ const agent = async (req, res) => {
         // QA B54: a command that changed something but delivered none of what
         // it is for (/external-link with no new link) settles to the small fee.
         deliverable: commandDeliverable(commandName, myRunEntry.markdownBefore, usageTap.lastDocumentContent()),
+        // QA R9 4 (G2): the server saw that nothing reached the article: free.
+        notReceived: undeliveredFinal,
       });
       let { credits, reason } = settleWith(revertFinal || undeliveredFinal);
+      if (myRunEntry.revertIntent && credits > 0 && reason.startsWith('reverted')) chargeWhy = 'reverted'; // QA R9 4: today's fee, stated
       // Review (abuse): a Stop on a review run settles like a revert only while
       // the user has reduced settlements left today and the server has not seen
       // the edits saved (aiRunLedger.reducedForRun). Past that it settles what
       // a plain Stop cost before the discard existed. An explicit Stop and
       // revert is not part of this: its price is unchanged.
-      if (discardFinal && !myRunEntry.revertIntent) {
+      // QA R9 final review bill-01: an /image run that bought images keeps base
+      // plus images (G2), so it takes the older branch, which never lowers it.
+      const boughtImages = billingAction === 'imageGenerate' && (snap.images || 0) > 0;
+      if (discardFinal && !myRunEntry.revertIntent && runEndRun && !boughtImages) {
+        // QA R9 4 (G2): the writer stopped a run whose edits were held, so
+        // nothing reached the article: free within the daily cap on reduced
+        // settlements, past it (or once its edits were saved) the small fee,
+        // never the full price. The run's last message names the fee and why.
+        const plain = settleWith(false);
+        if (plain.credits > 0) {
+          const capFee = resolveCredits('inlineAction', { tier: req.creditContext?.tier });
+          const r = await aiRunLedger.reducedForRun(runId, req.user?.userId, { full: plain.credits, fee: 0, capFee });
+          credits = r.charged;
+          reason = `discarded${r.note ? `:${r.note}` : ''}`;
+          chargeWhy = r.note === 'daily_limit_fee' || r.note === 'save_landed_fee' ? r.note : '';
+        } else {
+          credits = 0;
+        }
+      } else if (discardFinal && !myRunEntry.revertIntent) {
         const plain = settleWith(false);
         if (credits < plain.credits) {
           const r = await aiRunLedger.reducedForRun(runId, req.user?.userId, { full: plain.credits, fee: credits });
@@ -3065,18 +3209,28 @@ const agent = async (req, res) => {
       // the credit reservation only and never keeps the document lock, which
       // a detached run releases at its end (below).
       let held = false;
-      if (reason === 'reserved' && streamCompleted && ledgerOn && !discardFinal) {
-        const fee = resolveCredits('inlineAction', { tier: req.creditContext?.tier });
-        if (aiRunLedger.isHoldable({ reviewRun, billingClass: billingAction, full: credits, fee })) {
-          held = await aiRunLedger.holdReservation(runId, { txId: creditTxId, full: credits, fee });
+      // QA R9 4: a runEndAck editor applies what landed also after an engine
+      // error, so such a run is held like a clean one (its reason carries the
+      // "_errored" label only).
+      const holdReason = runEndRun ? String(reason).replace(/_errored$/, '') : reason;
+      if (holdReason === 'reserved' && streamCompleted && ledgerOn && !discardFinal) {
+        // QA R9 4 (G2): a runEndAck run is held with fee 0 (nothing received is
+        // free within the daily cap) and the small fee as its most past it.
+        const smallFee = resolveCredits('inlineAction', { tier: req.creditContext?.tier });
+        const fee = runEndRun ? 0 : smallFee;
+        const capFee = runEndRun ? smallFee : null;
+        if (aiRunLedger.isHoldable({ reviewRun, billingClass: billingAction, full: credits, fee, runEnd: runEndRun })) {
+          held = await aiRunLedger.holdReservation(runId, { txId: creditTxId, full: credits, fee, capFee });
+          if (held) heldFull = credits;
           if (!held) {
             // The hold was refused because an outcome is already recorded (it
             // raced the last stream event). Settle to that outcome now, under
             // the same conditions as a report against a held run.
             const early = await aiRunLedger.outcomeFor(runId);
             if (early && aiRunLedger.NOT_DELIVERED.has(early.outcome)) {
-              const r = await aiRunLedger.reducedForRun(runId, req.user?.userId, { full: credits, fee });
+              const r = await aiRunLedger.reducedForRun(runId, req.user?.userId, { full: credits, fee, capFee });
               credits = r.charged;
+              if (r.note === 'daily_limit_fee' || r.note === 'save_landed_fee') chargeWhy = r.note;
             }
           }
         }
@@ -3101,6 +3255,7 @@ const agent = async (req, res) => {
       }
       if (!held && String(reason).startsWith('below_deliverable') && credits < reservedCredits) {
         settledFee = { charged: credits, full: reservedCredits };
+        chargeWhy = 'below_deliverable'; // QA R9 4
         if (!detached && !res.writableEnded) {
           try {
             res.write(`data: ${JSON.stringify({ type: 'run_settled', charged: credits, full: reservedCredits, reason: 'below_deliverable' })}\n\n`);
@@ -3109,6 +3264,10 @@ const agent = async (req, res) => {
       }
       creditTxId = null;
     }
+    // QA R9 4 (review): the run is settled (or held) now. A throw from here on
+    // must not store "not charged" over a charge already taken, or send a
+    // second run_end after this run's own: the catch writes no failed row.
+    failedRowCtx = null;
 
     // Article count-gate: commit whenever the run ACTUALLY WROTE — including
     // abort-after-write (the article was delivered; see BLOCKER-2 above) —
@@ -3182,6 +3341,41 @@ const agent = async (req, res) => {
       try {
         res.write(`data: ${JSON.stringify({ type: 'run_settled', charged: 0, full: reservedAtStart, reason: 'free' })}\n\n`);
       } catch { /* client gone */ }
+    }
+    // QA R9 4 (N22, N23): the command run's ONE last message, built once now
+    // that its charge is decided, sent as `run_end` and stored as the row's
+    // text below, so a reload reads what the chat showed. A held run is worded
+    // with what it costs once applied (ifApplied); the outcome report rebuilds
+    // it when the writer does not receive it.
+    let runEnd = null;
+    // QA R9 4 (review): a run that bounced off the engine's busy lock did not
+    // run: the editor keeps its busy notice (the error is not absorbed), so no
+    // run message is built or stored for it.
+    const busyBounce = usageTap.snapshot().stopReason === 'busy' && !wroteDocument;
+    if (runEndRun && !busyBounce) {
+      const t = usageTap.snapshot();
+      runEnd = runEndService.buildRunEnd({
+        commandName, outcome: usageTap.outcome(), stopReason: t.stopReason,
+        docWrites: notReceived ? 0 : t.docWrites, documentChanged: t.documentChanged,
+        refusalRule: t.refusalRule, refusedEdits: t.refusedEdits,
+        closingSummary: usageTap.closingSummary(), modelText: usageTap.finalAssistantText(),
+        stopped: discardFinal || !!myRunEntry.revertIntent,
+        // QA R9 4 (review): cut short server-side (a run-time limit) or a
+        // stream that ended with no `complete`: worded as unfinished, never
+        // "Command complete".
+        interrupted: !streamCompleted || abortCtrl.signal.aborted || (!usageTap.sawComplete() && !t.stopReason),
+        charge: {
+          charged: heldFull !== null ? heldFull : (settledAtStreamEnd ?? 0),
+          full: reservedAtStart, why: chargeWhy, articleUsed,
+        },
+      });
+      if (!detached && !res.writableEnded) {
+        try {
+          res.write(`data: ${JSON.stringify(runEndService.runEndEvent(runEnd, {
+            runId, charged: heldFull !== null ? null : (settledAtStreamEnd ?? 0), held: heldFull !== null, ifApplied: heldFull,
+          }))}\n\n`);
+        } catch { /* client gone */ }
+      }
     }
     // The draft is written: the article goes back to chat mode, with the plan
     // still approved and still the active plan. AFTER the commit above (it
@@ -3279,7 +3473,8 @@ const agent = async (req, res) => {
     // decided now. A reservation refunded above (nothing written, or a stop
     // and revert) or never taken costs 0; a held one is decided later (null).
     const runCharge = heldAtStreamEnd ? null : (settledAtStreamEnd ?? 0);
-    resolveRunSettled({ charged: runCharge, kept: wroteDocument && !notReceived, articleUsed });
+    // QA R9 4: and its last message, so the Stop answer's line is the server's.
+    resolveRunSettled({ charged: runCharge, kept: wroteDocument && !notReceived, articleUsed, ...(runEnd ? { runEnd } : {}) });
     if (aiLock) {
       // QA B86: the owning tab applies and saves AFTER the stream ends, so the
       // lock is kept for a grace period (its save, the outcome, or expiry
@@ -3354,6 +3549,8 @@ const agent = async (req, res) => {
           articleUsed,
         }, finalText);
       }
+      // QA R9 4: a runEndAck command run stores the message the chat showed.
+      if (commandRun && runEnd && runEnd.text) finalText = runEnd.text;
       // Review BUG-2: a SUCCESSFUL run whose model narrated nothing (tools
       // only) must still record an assistant row, else the thread ends in a
       // dangling user message and the Phase-2 replay shaper brands a
@@ -3366,6 +3563,11 @@ const agent = async (req, res) => {
       // A command's line, and a stopped run's, already says how it ended.
       if (finalText && !streamCompleted && !revertFinal && !commandRun && !stoppedTyped) {
         finalText += '\n\n(response interrupted before completion)';
+      }
+      // QA R9 5: a scope the engine read from the instruction goes on the
+      // run's user row too, so a reload shows the bubble the run showed.
+      if (usageTap.runScope() && !scopeGate.meta.scopeKind) {
+        await threadService.setUserRowScope(thread, runId, usageTap.runScope());
       }
       if (finalText) {
         const appended = await threadService.appendMessage(thread, {
@@ -3401,6 +3603,12 @@ const agent = async (req, res) => {
             ...(commandRun ? {
               commandName: typeof commandName === 'string' ? commandName.slice(0, 64) : '',
               ...(t.refusalRule ? { refusalRule: t.refusalRule } : {}),
+            } : {}),
+            // QA R9 4: the message in parts, and what became of the edits
+            // (the editor's outcome report, Undo and restore keep it current).
+            ...(commandRun && runEnd ? {
+              runEnd: runEndService.storedRunEnd(runEnd),
+              runState: runEndService.initialRunState((runEnd.state === 'done' || runEnd.state === 'partial') && wroteDocument && !notReceived && t.documentChanged !== false),
             } : {}),
           },
         }, content); // re-resolve target if the thread was archived mid-run
@@ -3439,6 +3647,7 @@ const agent = async (req, res) => {
     // when the run that ordered them dies. Refunding those in full made a
     // failing run cheaper than a working one; settling to the images made
     // charges for the spend and forgives the rest. Mirrors the abort path.
+    let catchCharged = 0; // QA R9 4: for the failed row below
     if (creditTxId) {
       // usageTap is null when the throw beat the stream (bad content, engine
       // unreachable) — nothing was generated, so the full refund is right.
@@ -3457,6 +3666,7 @@ const agent = async (req, res) => {
           tier: req.creditContext?.tier,
         });
         closeReservation(creditTxId, credits, 'agent error');
+        catchCharged = credits;
       } else {
         creditService.refund(creditTxId).catch((e) =>
           console.error('[credit] agent error refund failed:', e.message)
@@ -3464,6 +3674,26 @@ const agent = async (req, res) => {
       }
     }
 
+    // QA R9 4: a command run of a runEndAck editor that died here, after its
+    // stream began, still gets its one last message, stored and sent, instead
+    // of no row at all (D6): nothing reached the article and it was not
+    // charged. A failure before the stream answers with an error as before
+    // and stores nothing, so the history matches what the editor showed.
+    if (failedRowCtx && err.name !== 'AbortError' && res.headersSent && !res.writableEnded) {
+      const failedEnd = runEndService.buildRunEnd({
+        commandName: req.body?.commandName, stopReason: 'internal_error', docWrites: 0,
+        charge: { charged: catchCharged },
+      });
+      await threadService.appendMessage(failedRowCtx.thread, {
+        kind: 'assistant', text: failedEnd.text,
+        meta: {
+          runId, sessionId: failedRowCtx.sessionId, channel: 'agent', docWrites: 0, stopReason: 'internal_error',
+          charged: catchCharged, commandName: String(req.body?.commandName || '').slice(0, 64),
+          runEnd: runEndService.storedRunEnd(failedEnd), runState: 'not_applied',
+        },
+      }, failedRowCtx.content).catch(() => null);
+      try { res.write(`data: ${JSON.stringify(runEndService.runEndEvent(failedEnd, { runId, charged: catchCharged, runState: 'not_applied' }))}\n\n`); } catch { /* client gone */ }
+    }
     // AbortError from fetch when client disconnected — silent.
     if (err.name === 'AbortError') {
       console.log('[agent-sse] upstream fetch aborted');
@@ -3813,7 +4043,11 @@ const inlineEdit = async (req, res) => {
     // the current document — the engine's InlineEdit needs nothing else (finding
     // #2). Repeat quick-actions reuse the session; the doc re-push keeps the
     // engine in sync so selectedText resolves verbatim.
-    const { sessionId } = await setupSessionLite(content);
+    // QA R9 3 (N20): while an agent run is in flight on this article (a
+    // second tab), its session is the primary one, and pushing the stored
+    // document into it would take the run's own edits away mid-run. The
+    // inline edit gets a session of its own then.
+    const { sessionId } = await setupSessionLite(content, { ownSession: activeAgentRuns.has(content._id.toString()) });
 
     let result;
     try {
@@ -4319,6 +4553,9 @@ const stopRun = async (req, res) => {
       status: 'ok',
       ...(settled ? { charged: settled.charged, kept: settled.kept } : {}),
       ...(settled && settled.articleUsed ? { articleUsed: settled.articleUsed } : {}),
+      // QA R9 4: a runEndAck command run's last message, so the Stop line is
+      // the one the server stored.
+      ...(settled && settled.runEnd ? { runEnd: { state: settled.runEnd.state, text: settled.runEnd.text } } : {}),
     });
   } catch (err) {
     console.error('Stop-run error:', err);
@@ -4359,11 +4596,36 @@ const runOutcome = async (req, res) => {
     if (r.recorded && aiRunLedger.NOT_DELIVERED.has(r.outcome)) {
       aiRunLock.release(Content, content._id, runId);
     }
+    // QA R9 4: a runEndAck command run's stored message follows the outcome:
+    // applied keeps it (with what it cost) and marks the edits applied; a run
+    // the writer did not receive says so, with its charge. Awaited, so a
+    // reload reads it. Returned too, so the chat shows the same line.
+    let runEnd = null;
+    if (r.recorded) {
+      const why = r.note === 'daily_limit_fee' || r.note === 'save_landed_fee' ? r.note : '';
+      const charge = { charged: typeof r.charged === 'number' ? r.charged : null, why };
+      runEnd = await threadService.updateRunEnd(content._id, runId, (prev, cmd, meta) => {
+        // A run that had nothing to apply (failed, stopped) keeps its message:
+        // the editor reports those as discarded too.
+        // QA R9 final review regB-clean-run-discarded: so does a clean run that
+        // wrote nothing (/grammar on clean text: 'done', stored 'not_applied').
+        const delivered = prev && (prev.state === 'done' || prev.state === 'partial') && !(meta && meta.runState === 'not_applied');
+        if (!delivered) return { runState: 'not_applied' };
+        // QA R9 4 (review): applied keeps the message as the chat showed it.
+        // Its charge sentence already names what an applied run costs (a held
+        // run's ifApplied price, or the fee settled at stream end with its why,
+        // such as B81's), and a rebuild would drop that why.
+        return aiRunLedger.NOT_DELIVERED.has(r.outcome)
+          ? { runEnd: runEndService.notAppliedRunEnd(prev, r.outcome, charge, cmd), runState: 'not_applied', docWrites: 0, reverted: true, ...(typeof r.charged === 'number' ? { charged: r.charged } : {}) }
+          : { runState: 'applied', ...(typeof r.charged === 'number' ? { charged: r.charged } : {}) };
+      });
+    }
     // QA R8 N19: the run's stored row was written at the stream end, when its
     // edits were on their way to the editor ("Command complete. The AI made 1
     // edit.", "1 edit applied"). They were never saved, so the row says that
     // instead, with what the run cost; awaited, so a reload reads it.
-    if (r.recorded && r.outcome === 'save_failed') {
+    // (QA R9 4: a row that carries a run message was rewritten above.)
+    if (r.recorded && r.outcome === 'save_failed' && !runEnd) {
       await threadService.markRunUnsaved(content._id, runId, {
         text: unsavedRunLine(r.charged), charged: r.charged,
       });
@@ -4374,10 +4636,55 @@ const runOutcome = async (req, res) => {
       // Review: set when a not-delivered run still settled in full (the daily
       // limit on reduced charges, or its edits were already saved).
       ...(r.message ? { limited: !!r.limited, note: r.note, message: r.message } : {}),
+      ...(runEnd ? { runEnd: { state: runEnd.state, text: runEndService.composeText(runEnd) } } : {}),
     });
   } catch (err) {
     console.error('Run-outcome error:', err);
     return clientPresenter.sendError(res, err, { scope: 'ai.run-outcome' });
+  }
+};
+
+// ─────────────────────────────────────────────────────────────
+// POST /:workspaceNumber/content/:contentNumber/ai/run-state
+// QA R9 4 (N22): what became of a run's edits after its stream, stored with
+// the run so a reload shows the state the chat showed ("Undone" instead of
+// "1 edit applied"). No credit effect, idempotent.
+//   body: { runId, state: 'undone' | 'partly_undone' | 'applied' }
+//         only the run's own author (its user row says who started it);
+//         any run with a stored row, typed chat runs included.
+//   body: { restoredFrom: ISO time }
+//         a version restore put the article back to that time: every run
+//         applied after it is undone (any writer of the article).
+//   200:  { runState } | { undone: [runId] }
+// ─────────────────────────────────────────────────────────────
+const RUN_STATES_FROM_EDITOR = new Set(['undone', 'partly_undone', 'applied']);
+const runState = async (req, res) => {
+  try {
+    const { runId, state, restoredFrom } = req.body || {};
+    if (typeof restoredFrom === 'string' && restoredFrom) {
+      const since = new Date(restoredFrom);
+      if (Number.isNaN(since.getTime())) return res.status(400).json({ error: 'restoredFrom must be a date', code: 'INVALID_TIME' });
+      const content = await resolveContent(req, res);
+      if (!content) return;
+      const undone = await threadService.markRunsUndoneSince(content._id, since);
+      return res.json({ undone });
+    }
+    if (typeof runId !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(runId)) {
+      return res.status(400).json({ error: 'runId is required', code: 'INVALID_RUN_ID' });
+    }
+    if (!RUN_STATES_FROM_EDITOR.has(state)) {
+      return res.status(400).json({ error: 'state must be undone, partly_undone or applied', code: 'INVALID_STATE' });
+    }
+    const content = await resolveContent(req, res);
+    if (!content) return;
+    const r = await threadService.setRunState(content._id, runId, state, { userId: req.user?.userId });
+    if (r === 'not_found') return res.status(404).json({ error: 'No such run on this article.', code: 'RUN_NOT_FOUND' });
+    if (r === 'not_owner') return res.status(403).json({ error: 'Only the person who started this run can change how it is recorded.', code: 'NOT_RUN_OWNER' });
+    if (r !== 'ok') return res.status(503).json({ error: 'The run could not be updated. Try again.', code: 'RUN_STATE_UNAVAILABLE' });
+    return res.json({ runState: state });
+  } catch (err) {
+    console.error('Run-state error:', err);
+    return clientPresenter.sendError(res, err, { scope: 'ai.run-state' });
   }
 };
 
@@ -4883,7 +5190,7 @@ async function resyncBriefIfActive(contentId) {
   }
 }
 
-module.exports = { chat, agent, generateImage, inlineEdit, INLINE_EDIT_COST_ACTION, recheckReviewList, autocomplete, rehostImage, uploadImage, clarifyAnswer, planConfirm, steer, stopRevert, stopRun, runOutcome, runLockKeepAlive, engineContent, runStatus, getThread, newThread, listThreads, activateThread, renameThread, deleteThread, listSkills, resyncBriefIfActive,
+module.exports = { chat, agent, generateImage, inlineEdit, INLINE_EDIT_COST_ACTION, recheckReviewList, autocomplete, rehostImage, uploadImage, clarifyAnswer, planConfirm, steer, stopRevert, stopRun, runOutcome, runState, runLockKeepAlive, engineContent, runStatus, getThread, newThread, listThreads, activateThread, renameThread, deleteThread, listSkills, resyncBriefIfActive,
   // Exported for test coverage (cost-ledger usage tap + Phase-4 preset resolver).
   // Not part of the runtime API surface.
   makeUsageTap, resolvePreset, clampAgentBudget, persistReviewList,

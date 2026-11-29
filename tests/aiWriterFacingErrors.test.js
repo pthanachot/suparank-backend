@@ -230,7 +230,8 @@ test('plan mode without context: the SSE error keeps the plan copy and code', as
   process.env.INTERNAL_API_KEY = 'test-internal-key';
   try {
     const { res, captured } = await run('agent', {
-      content: makeContent({ mode: 'plan' }),
+      // QA R9 8: plan mode is only for a new article (no body yet).
+      content: makeContent({ mode: 'plan', blocks: [{ type: 'h1', text: 'A new article' }] }),
       engine: { pushCFSConfig: async () => { throw engineErr('push cfs', 400); } },
     });
     assert.equal(res.statusCode, 200);

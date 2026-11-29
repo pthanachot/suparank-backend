@@ -161,6 +161,19 @@ describe('updateSystemSettings validation', () => {
     assert.equal((await put({ disabledAgentCommands: ['toString'] })).statusCode, 400);
     assert.equal(state.updateCalls.length, 0);
   });
+
+  // QA R9 (items 7, 9): /refresh and /super-headings were removed. A console
+  // holding a stored list that still names one sends it back on every toggle;
+  // the name is dropped rather than refused, so the save still works.
+  it('drops a removed command name instead of refusing the save', async () => {
+    assert.equal((await put({ disabledAgentCommands: ['image', 'refresh'] })).statusCode, 200);
+    assert.deepEqual(state.updateCalls[0], { disabledAgentCommands: ['image'] });
+    assert.equal((await put({ disabledAgentCommands: ['super-headings'] })).statusCode, 200);
+    assert.deepEqual(state.updateCalls[1], { disabledAgentCommands: [] });
+    // Any other unknown name is still a 400, with or without a retired one.
+    assert.equal((await put({ disabledAgentCommands: ['refresh', 'nope'] })).statusCode, 400);
+    assert.equal(state.updateCalls.length, 2);
+  });
 });
 
 // ── Admin accounts ─────────────────────────────────────────────
@@ -261,6 +274,24 @@ describe('getSystemSettings — admin console payload', () => {
     for (const name of res.body.defaultDisabledAgentCommands) {
       assert.ok(res.body.knownAgentCommands.includes(name),
         `default-disabled "${name}" is not a known command`);
+    }
+  });
+
+  // QA R9 (items 7, 9): no toggle for a removed command, and a stored list
+  // that still names one is shown without it (the console sends what it shows).
+  it('lists no removed command and leaves removed names out of the stored list', async () => {
+    const stored = state.settings.disabledAgentCommands;
+    state.settings.disabledAgentCommands = ['image', 'refresh', 'super-headings', 'title'];
+    try {
+      const res = await get();
+      for (const name of ['refresh', 'super-headings']) {
+        assert.equal(res.body.knownAgentCommands.includes(name), false, name);
+      }
+      assert.deepEqual(res.body.settings.disabledAgentCommands, ['image', 'title']);
+      assert.deepEqual(state.settings.disabledAgentCommands, ['image', 'refresh', 'super-headings', 'title'],
+        'the cached settings object is not mutated');
+    } finally {
+      state.settings.disabledAgentCommands = stored;
     }
   });
 });

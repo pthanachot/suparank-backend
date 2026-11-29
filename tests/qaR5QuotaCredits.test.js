@@ -463,7 +463,7 @@ test('B91 integration F3: a draft a system limit cut short stays on the draft pa
 
 // ─── QA R5 follow-up (N1): the mode the article left for plan mode ─────────
 // F3 judged "finished" by matching the draft's headings against the old
-// outline, so a finished draft polished by /super-headings, an allowed
+// outline, so a finished draft whose headings were renamed, an allowed
 // "FAQs" -> "Common Questions" rename (B105), or an FAQ held in an editor FAQ
 // block read as unfinished and was withdrawn into execute mode. The mode the
 // article was in when it entered plan mode is now kept on the plan.
@@ -594,7 +594,7 @@ const revisionV2 = (over = {}) => ({ _id: V2, version: 2, parentVersion: 1, stat
 const supersededV1 = () => ({ _id: V1, version: 1, status: 'superseded', sections: V1_SECTIONS });
 
 test('B91 follow-up: discarding a revision reopened from a finished draft goes back to chat mode on its outline', () => withStubs(async (stub) => {
-  // Headings renamed since the draft (/super-headings): the recorded mode decides, not the heading match.
+  // Headings renamed since the draft: the recorded mode decides, not the heading match.
   const { res, writes, rev, par } = await runDiscard(stub, {
     content: reopened({ blocks: renamedDraft() }), revision: revisionV2({ enteredFromMode: 'chat' }), parent: supersededV1(),
   });
@@ -747,7 +747,7 @@ test('B112: a run that stopped on an unanswered question and wrote nothing is re
   const article2 = { _id: `c-a2-${Math.random()}`, workspaceId: 'w1', contentNumber: 2, blocks: [], targetKeywords: [], mode: 'chat', activePlanId: null, articleQuotaState: 'counted', articleGeneratedAt: new Date('2026-11-20') };
   const { captured } = await runAgent({
     content: article2, quota: FREE_FULL,
-    body: { goal: '/refresh', mode: 'sequential', commandName: 'refresh' },
+    body: { goal: '/facts', mode: 'sequential', commandName: 'facts' }, // QA R9 (item 7): /refresh was removed
     creditContext: { estimatedCredits: 25 },
     events: [
       { type: 'clarify_request', clarify: { sessionId: 's', question: 'How thorough?', options: [{ label: 'Quick' }, { label: 'Thorough' }] } },
@@ -934,7 +934,7 @@ test('B125 (R6): an unanswered question that wrote nothing is told free the same
   const article2 = { _id: `c-a2-${Math.random()}`, workspaceId: 'w1', contentNumber: 2, blocks: [], targetKeywords: [], mode: 'chat', activePlanId: null, articleQuotaState: 'counted', articleGeneratedAt: new Date('2026-11-20') };
   const { res } = await runAgent({
     content: article2, quota: FREE_FULL,
-    body: { goal: '/refresh', mode: 'sequential', commandName: 'refresh' },
+    body: { goal: '/facts', mode: 'sequential', commandName: 'facts' }, // QA R9 (item 7): /refresh was removed
     creditContext: { estimatedCredits: 25 },
     events: [{ type: 'complete', completion: { stopReason: 'clarify_timeout', documentChanged: false } }],
   });

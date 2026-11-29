@@ -1,7 +1,7 @@
 /**
  * The assistant row stored for a command run that wrote nothing.
  *
- * Replay, Nov 2026: /super-headings had its one edit refused by the command's
+ * Replay, Nov 2026: a headings command (since removed) had its one edit refused by the command's
  * rules and the model then said "Edited one phrase.". The live chat replaced
  * that sentence; the thread stored it, so a reload showed the false claim and
  * later runs replayed it as memory. storedCommandReply is the backend twin of
@@ -138,4 +138,26 @@ test('the stream tap reports refusedReason from the completion event', () => {
   tap.addChunk(Buffer.from(`data: ${JSON.stringify({ type: 'complete', completion: { stopReason: 'done', documentChanged: false, refusedEdits: 2, refusedReason: 'size' } })}\n`));
   assert.strictEqual(tap.snapshot().refusedEdits, 2);
   assert.strictEqual(tap.snapshot().refusedReason, 'size');
+});
+
+// QA R9 (item 1, G3): the stop after 3 failed edits in a row reads like a
+// refusal stop, by the rule of the last failed edit, and each block-tool check
+// has its own sentence. Twin of the frontend's refusalReason.test.ts R9 cases.
+test('R9: edits_failed is worded like edits_refused, with the exact rule', () => {
+  const { isRefusalStop, rulesUnfinishedLine, REFUSAL_REASONS } = require('../src/services/commandRunReply');
+  assert.ok(isRefusalStop('edits_failed') && isRefusalStop('edits_refused') && !isRefusalStop('done'));
+  const nothing = storedCommandReply(cmd({ stopReason: 'edits_failed', refusedEdits: 3, refusalRule: 'fact_figure_not_on_page' }), 'Added 2 stats.');
+  assert.strictEqual(nothing, "The AI could not make this change. The figure wasn't on the page the AI read. Nothing was changed and you were not charged.");
+  const some = storedCommandReply(cmd({ stopReason: 'edits_failed', docWrites: 1, documentChanged: true, refusalRule: 'anchor_in_link' }), '');
+  assert.strictEqual(some, rulesUnfinishedLine('anchor_in_link'));
+  for (const code of ['block_not_found', 'block_locked', 'fact_no_figure', 'fact_figure_not_in_sentence', 'fact_future_year',
+    'fact_has_link', 'fact_not_one_sentence', 'anchor_not_in_block', 'not_full_url', 'link_limit', 'invalid_input', 'empty_document']) {
+    assert.ok(REFUSAL_REASONS[code], code);
+    assert.ok(!/—|;/.test(REFUSAL_REASONS[code]), `${code}: no em dash or semicolon`);
+  }
+});
+
+test('R9: the new stops are clean endings, never an engine error', () => {
+  const { isErrorStop } = require('../src/services/billing/computeSettlement');
+  for (const stop of ['edits_failed', 'scope_not_found', 'scope_ambiguous']) assert.strictEqual(isErrorStop(stop), false, stop);
 });

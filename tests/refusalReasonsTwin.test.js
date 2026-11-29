@@ -81,6 +81,10 @@ test('the unanswered endings (phase p4 clarify_timeout, plan_timeout), the charg
   assert.strictEqual(reason('NOTHING_CHANGED_TAIL'), NOTHING_CHANGED_TAIL);
   const codes = [...read('truncation.ts').matchAll(/^\s+"([a-z_]+)",/gm)].map((m) => m[1]).sort();
   assert.deepStrictEqual(codes, [...TRUNCATED_STOPS].sort(), 'TRUNCATION_CODES and TRUNCATED_STOPS differ');
+  // QA R9 (G3): the failed-edits stop, worded like edits_refused on both sides.
+  const { EDITS_FAILED_STOP } = require('../src/services/commandRunReply');
+  assert.strictEqual(reason('EDITS_FAILED_STOP'), EDITS_FAILED_STOP);
+  assert.match(read('refusalReason.ts'), /return stopReason === "edits_refused" \|\| stopReason === EDITS_FAILED_STOP;/);
 });
 
 test('the B81 fee sentence (live note, stored row) is built from the same parts', (t) => {
@@ -165,4 +169,21 @@ test('edits that could not be saved read the same live and stored, and the lock 
   assert.strictEqual(unsavedRunLine(2), `${SAVE_FAILED_LEAD} ${constant(outcome, 'STOPPED_CHARGED_LEAD')} 2 credits for this run.`);
   // The other tab's banner and the server's 409 say the same thing.
   assert.strictEqual(constant(read('../hooks/useAutoSave.ts'), 'AI_LOCKED_ELSEWHERE_MESSAGE'), aiRunLock.MESSAGE);
+  // QA R9 4: the next step of the server-built message is the live chat's.
+  assert.strictEqual(constant(outcome, 'SAVE_FAILED_NEXT'), require('../src/services/runEnd').SAVE_FAILED_NEXT);
+});
+
+// QA R9 4: the stop reasons the editor's twin sets know (layout/runEnd.ts).
+test('the run_end states and stop sets are the editor\'s (QA R9 4)', (t) => {
+  if (!frontendOrSkip(t)) return;
+  const src = read('runEnd.ts');
+  const list = (name) => {
+    const m = new RegExp(`export const ${name}[^=]*= \\[([^\\]]*)\\]`).exec(src);
+    assert.ok(m, `${name} not found`);
+    return [...m[1].matchAll(/"([a-z_]+)"/g)].map((x) => x[1]).sort();
+  };
+  const runEnd = require('../src/services/runEnd');
+  assert.deepStrictEqual(list('RUN_END_STATES'), [...runEnd.RUN_END_STATES].sort());
+  assert.deepStrictEqual(list('RUN_STATES'), [...runEnd.RUN_STATES].sort());
+  assert.deepStrictEqual(list('RUN_STATES'), [...AiThreadMessage.schema.path('meta.runState').enumValues].sort());
 });

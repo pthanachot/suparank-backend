@@ -86,6 +86,37 @@ const aiThreadMessageSchema = new mongoose.Schema(
       // USER_ORIGINS). Written since B43 but dropped by this strict schema
       // until it was declared, so stored rows always took the legacy rule.
       origin: { type: String, default: undefined },
+      // Command user rows (QA R9 5, N26): the words the writer typed with the
+      // command, and the part of the article it ran on, so the bubble shows
+      // "/humanize · Pricing" with the instruction under it after a reload.
+      // Absent on older rows (the history then derives the instruction from
+      // the stored goal, and shows no scope). scopeBlockId (a picked section's
+      // heading block) is never returned to the client.
+      instruction: { type: String, maxlength: 2000, default: undefined },
+      scopeKind: { type: String, enum: ['whole', 'section', 'selection'], default: undefined },
+      scopeLabel: { type: String, maxlength: 160, default: undefined },
+      scopeBlockId: { type: String, maxlength: 200, default: undefined },
+      // Command assistant rows of a runEndAck editor (QA R9 4): the run's last
+      // message as the chat showed it (the row's text is the same message
+      // joined), in parts, so a later change (outcome report, held charge
+      // settled) rebuilds it. state: done | partial | failed | stopped |
+      // not_applied (services/runEnd.js RUN_END_STATES).
+      runEnd: {
+        type: new mongoose.Schema({
+          state: { type: String, enum: ['done', 'partial', 'failed', 'stopped', 'not_applied'] },
+          asked: { type: String, maxlength: 200, default: '' },
+          result: { type: String, maxlength: 4000, default: '' },
+          reason: { type: String, maxlength: 600, default: '' },
+          charge: { type: String, maxlength: 600, default: '' },
+          next: { type: String, maxlength: 300, default: '' },
+          stopReason: { type: String, maxlength: 40, default: '' },
+        }, { _id: false }),
+        default: undefined,
+      },
+      // Assistant rows (QA R9 4): what became of the run's edits in the
+      // article, kept up to date after the stream (outcome report, Undo,
+      // version restore), so a reload shows the state the chat showed.
+      runState: { type: String, enum: ['pending', 'applied', 'undone', 'partly_undone', 'not_applied'], default: undefined },
       // kind:'compaction' rows only (P3): the max seq this summary covers —
       // THE replay-window contract (getReplayPayload fetches seq > this).
       coversThroughSeq: { type: Number, default: undefined },

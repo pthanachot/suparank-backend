@@ -9,7 +9,7 @@
  * conversation memory. Keep the regexes, the sentences, the refusal reasons
  * and the order of the rules in step: change one side, change the other.
  *
- * Replay, Nov 2026: /super-headings tried one edit, the command's rules
+ * Replay, Nov 2026: a headings command (since removed) tried one edit, the command's rules
  * refused it, and the model then said "Edited one phrase.". The live chat
  * replaced that sentence, but the thread stored it, so a reload showed the
  * false claim and the next run was told the edit had happened.
@@ -45,7 +45,34 @@ const TRUNCATED_STOPS = new Set([
   'max_turns', 'max_edits', 'max_iterations', 'token_budget', 'output_limit',
   // QA B64: strategy_execute.go, five edit calls in a row changed nothing.
   'edits_no_effect',
+  // QA R9 3 (N20): a command run that ended on an error after its edits
+  // landed (engine kept_edits.go). See KEPT_EDITS_STOPS.
+  'api_error_after_edits', 'repeated_failure_after_edits',
 ]);
+
+/**
+ * QA R9 3 (N20, D4): the engine ends a command run that hits a provider error,
+ * or its repeated-failure breaker, after its edits landed like a truncation
+ * (complete first, then an error with one of these codes), so the editor
+ * applies the held edits. An editor from before this change (no runEndAck)
+ * does not know them and stops at the error, as it does at api_error: the tap
+ * counts that as the editor stopping (makeUsageTap), so such a run is settled
+ * as not received.
+ */
+const KEPT_EDITS_STOPS = new Set(['api_error_after_edits', 'repeated_failure_after_edits']);
+
+/**
+ * QA R9 (G3): the engine's stop after its edits failed 3 times in a row
+ * (engine StopEditsFailed, failed_edits.go). Worded like edits_refused, by the
+ * rule of the last failed edit. TWIN: the frontend's isRefusalStop
+ * (layout/refusalReason.ts).
+ */
+const EDITS_FAILED_STOP = 'edits_failed';
+
+/** A run that ended because its edits were refused, or kept failing. */
+function isRefusalStop(stopReason) {
+  return stopReason === 'edits_refused' || stopReason === EDITS_FAILED_STOP;
+}
 
 /** A chat (freeform) run's edits were all refused by the engine. */
 const FREEFORM_REFUSED_LINE = 'The AI did not make that change. Nothing was changed.';
@@ -208,6 +235,8 @@ const REFUSAL_REASONS = {
   not_link_only: 'A link can only go on words the sentence already has, with a full web address.',
   link_not_read: 'A link must go to a page the AI opened and read in this run.',
   link_duplicate: 'The article already links that page, and each page is linked once.',
+  // QA R9 (items 7, 9): history only. The next four are the rules of the
+  // removed headings and refresh commands; old thread rows still carry them.
   outside_headings: 'Only the wording or level of existing headings may change.',
   keyword_headings: 'Too many headings would repeat the keyword.',
   heading_wording: 'A heading change must improve the heading and keep its promise, question, FAQ name and score, with no stock phrase or copy of another.',
@@ -228,6 +257,25 @@ const REFUSAL_REASONS = {
   ambiguous: 'The text it meant to change is in the article more than once.',
   // QA R8 N10: /faq wrote only questions the article already asks.
   faq_repeat: 'The questions it wrote are ones the article already asks.',
+  // QA R9 (item 1): one code per check of the block tools (AddFact, AddLink,
+  // EditTool with a block id), so the line says which check failed.
+  block_not_found: "The AI pointed at a part of the article that isn't there.",
+  block_locked: "That part of the article (a heading, a table, an image or the FAQ) can't take this change.",
+  fact_no_figure: 'Each new fact needs a number from the page the AI read.',
+  fact_figure_not_in_sentence: 'Each new fact needs a number from the page the AI read.',
+  fact_figure_not_on_page: "The figure wasn't on the page the AI read.",
+  fact_future_year: "A fact can't name a year later than this one.",
+  fact_has_link: 'Each new fact must be one sentence. The app adds its source link.',
+  fact_not_one_sentence: 'Each new fact must be one sentence. The app adds its source link.',
+  anchor_not_in_block: 'A link can only go on words that part of the article already has.',
+  anchor_in_link: 'Those words already have a link.',
+  not_full_url: 'A link needs a full web address that starts with https://.',
+  link_limit: 'That would add more links than you asked for.',
+  invalid_input: 'The AI sent the change in a form the app could not read.',
+  empty_document: 'The article is empty, so there is nothing to change.',
+  // QA R9 5: a change outside the part of the article the writer chose
+  // ("Apply to", or the part the instruction names).
+  scope_outside: 'Each change had to stay inside the part of the article you chose, and the AI tried to change text outside it.',
 };
 
 /** The plain sentence for a refusal rule, or '' for none or an unknown rule. */
@@ -352,6 +400,9 @@ const ENGINE_TERM_WORDS = {
   EditTool: ['editing tool', true],
   ReplaceSection: ['section rewrite', true],
   AddFAQ: ['new questions step', true],
+  // QA R9 (item 1): the /facts and /external-link tools.
+  AddFact: ['facts step', true],
+  AddLink: ['links step', true],
   OutlineTool: ['outline tool', true],
   StyleTool: ['style check', true],
   FormatTool: ['formatting tool', true],
@@ -377,6 +428,8 @@ const ENGINE_TERM_WORDS = {
   AddSource: ['source list', true],
   old_string: ['text to replace', true],
   new_string: ['new text', true],
+  block_id: ['block reference', true],
+  source_url: ['source address', true],
   full_rewrite: ['full rewrite option', true],
   confirm_shrink: ['shrink confirmation', true],
   default_index: ['default choice', true],
@@ -582,7 +635,7 @@ function commandRunLine(run, modelText) {
   // more than an edit count: that whole rewrite lands as ONE document write.
   const summary = withoutEngineVocabulary(typeof r.closingSummary === 'string' ? r.closingSummary : '').trim();
   if (writes > 0 && r.documentChanged !== false) {
-    if (r.stopReason === 'edits_refused') return rulesUnfinishedLine(rule);
+    if (isRefusalStop(r.stopReason)) return rulesUnfinishedLine(rule);
     const made = madeEditsLine(writes);
     if (r.interrupted) return `${RUN_ENDED_EARLY_LINE} ${made}`;
     const unanswered = unansweredLine(r.stopReason, true);
@@ -599,7 +652,7 @@ function commandRunLine(run, modelText) {
   // The unanswered question or plan ended the run, whatever was refused before it.
   const unanswered = unansweredLine(r.stopReason, false, free);
   if (unanswered) return withArticleUsed(unanswered, r.articleUsed);
-  if (r.documentChanged !== true && (r.stopReason === 'edits_refused' || (Number(r.refusedEdits) || 0) > 0)) {
+  if (r.documentChanged !== true && (isRefusalStop(r.stopReason) || (Number(r.refusedEdits) || 0) > 0)) {
     return withArticleUsed(rulesRefusedLine(rule, free), r.articleUsed);
   }
   if (summary) return summary;
@@ -641,9 +694,9 @@ module.exports = {
   COMMAND_DONE_LINE, COMMAND_CUT_SHORT_LINE,
   RUN_ENDED_EARLY_LINE, STOPPED_LINE, UNDELIVERED_LEAD, REFUSAL_REASONS, refusalReasonText, rulesRefusedLine, rulesUnfinishedLine,
   runSummaryLine, namesEngineInternals, withoutEngineVocabulary, ENGINE_TERM_WORDS, ENGINE_COMMAND_LINE_RE,
-  TRUNCATED_STOPS, QUESTION_TIMEOUT_STOP, QUESTION_TIMEOUT_KEPT_LINE, QUESTION_TIMEOUT_NOTHING_LINE,
+  TRUNCATED_STOPS, KEPT_EDITS_STOPS, QUESTION_TIMEOUT_STOP, QUESTION_TIMEOUT_KEPT_LINE, QUESTION_TIMEOUT_NOTHING_LINE,
   PLAN_TIMEOUT_STOP, PLAN_TIMEOUT_KEPT_LINE, PLAN_TIMEOUT_NOTHING_LINE, NOT_CHARGED_TAIL, NOTHING_CHANGED_TAIL,
   settledFeeNote, FEE_NOTE_NO_NEW_LINKS, FEE_NOTE_NOTHING_NEW, FEE_NOTE_CHARGED,
   stoppedRunSummary, articleUsedSentence, ARTICLE_USED_FREE, ARTICLE_USED_MONTHLY,
-  SAVE_FAILED_LEAD, unsavedRunLine,
+  SAVE_FAILED_LEAD, unsavedRunLine, EDITS_FAILED_STOP, isRefusalStop,
 };

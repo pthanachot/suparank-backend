@@ -22,9 +22,12 @@ const getSystemSettings = async (req, res) => {
   // because nobody has touched the setting, versus off by an admin's decision:
   // `disabledAgentCommands: null` means "use the default", and showing that as
   // an empty selection would misreport /image (and three others) as enabled.
-  const { COMMAND_TOOLS, DEFAULT_DISABLED_AGENT_COMMANDS } = require('../config/agentBilling');
+  const { COMMAND_TOOLS, DEFAULT_DISABLED_AGENT_COMMANDS, withoutRetiredCommands } = require('../config/agentBilling');
+  const settings = getSettings();
   res.json({
-    settings: getSettings(),
+    // QA R9 (items 7, 9): a stored list may still name a removed command. The
+    // console sends the whole list back on every toggle, so it never sees one.
+    settings: { ...settings, disabledAgentCommands: withoutRetiredCommands(settings.disabledAgentCommands) },
     knownAgentCommands: Object.keys(COMMAND_TOOLS).sort(),
     defaultDisabledAgentCommands: [...DEFAULT_DISABLED_AGENT_COMMANDS].sort(),
   });
@@ -86,6 +89,7 @@ const updateSystemSettings = async (req, res) => {
       // null resets to the built-in default; an array (even []) is an explicit
       // admin decision. Names are validated against the server command
       // registry so a typo can't silently disable nothing.
+      let names = disabledAgentCommands;
       if (disabledAgentCommands !== null) {
         if (!Array.isArray(disabledAgentCommands) || disabledAgentCommands.some((c) => typeof c !== 'string')) {
           return res.status(400).json({ error: 'disabledAgentCommands must be an array of command names, or null for the default' });
@@ -93,17 +97,21 @@ const updateSystemSettings = async (req, res) => {
         if (disabledAgentCommands.length > 100) {
           return res.status(400).json({ error: 'disabledAgentCommands is too long' });
         }
-        const { COMMAND_TOOLS } = require('../config/agentBilling');
+        const { COMMAND_TOOLS, withoutRetiredCommands } = require('../config/agentBilling');
+        // QA R9 (items 7, 9): a removed command (RETIRED_AGENT_COMMANDS) is
+        // dropped, not refused, so a console holding an old list can still
+        // save. Any other unknown name is still a 400.
+        names = withoutRetiredCommands(disabledAgentCommands);
         // Own-property check: a bare lookup accepts inherited keys, so
         // "constructor" would validate as a real command name.
-        const unknown = disabledAgentCommands.filter(
+        const unknown = names.filter(
           (c) => !Object.prototype.hasOwnProperty.call(COMMAND_TOOLS, c)
         );
         if (unknown.length > 0) {
           return res.status(400).json({ error: `Unknown command name(s): ${unknown.join(', ')}` });
         }
       }
-      patch.disabledAgentCommands = disabledAgentCommands;
+      patch.disabledAgentCommands = names;
     }
 
     if (Object.keys(patch).length === 0) {

@@ -78,11 +78,13 @@ test('429 body and Retry-After header', () => {
   assert.equal(headers['Retry-After'], String(body.retryAfter));
 });
 
-test('skip list is unchanged: internal, notifications, observe, autocomplete', () => {
+test('skip list: internal, notifications, observe, autocomplete, and (QA R9 item 6) the sync poll and score-terms', () => {
   assert.equal(skip({ originalUrl: '/api/internal/cfs/1/2/read' }), true);
   assert.equal(skip({ originalUrl: '/api/notifications/feed' }), true);
   assert.equal(skip({ originalUrl: '/api/observe' }), true);
   assert.equal(skip({ originalUrl: '/api/workspace/1/content/2/ai/autocomplete' }), true);
+  assert.equal(skip({ originalUrl: '/api/workspace/1/content/2/sync?rev=1&writer=abcdefgh' }), true);
+  assert.equal(skip({ originalUrl: '/api/workspace/1/content/2/score-terms' }), true);
   assert.equal(skip({ originalUrl: '/api/workspace/1/content/2' }), false);
 });
 

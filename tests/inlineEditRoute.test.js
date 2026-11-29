@@ -177,6 +177,35 @@ test('reuses the engine session across calls (createSession called once)', async
   } finally { s.restore(); }
 });
 
+// QA R9 3 (N20): an inline edit from a second tab while an agent run is in
+// flight must not push the stored document into the run's session (the
+// primary one): the run would lose its own edits mid-run. It gets a one-shot
+// session; the primary is reused again once the run is over.
+test('R9 3: while an agent run is in flight, the inline edit uses its own session and never pushes into the run\'s', async () => {
+  const uniqueContent = { ...fakeContent, _id: { toString: () => 'c-r9-run' }, blocks: [{ id: 'b1', type: 'paragraph', content: 'Some text.' }] };
+  const s = withStubs({ inlineEdit: async () => ({ editedText: 'ok', applied: true }), contentFn: async () => uniqueContent });
+  let n = 0;
+  const pushedTo = [];
+  const usedFor = [];
+  writingEngine.createSession = async () => `sess-r9-${++n}`;
+  writingEngine.pushDocument = async (sid) => { pushedTo.push(sid); };
+  writingEngine.inlineEdit = async (sid) => { usedFor.push(sid); return { editedText: 'ok', applied: true }; };
+  try {
+    await aiController.inlineEdit(mockReq({ selectedText: 'x', instruction: 'Rewrite.' }), mockRes());
+    assert.deepStrictEqual(usedFor, ['sess-r9-1'], 'no run: the shared session');
+    aiController.activeAgentRuns.set('c-r9-run', { sessionId: 'sess-r9-1', startedAt: Date.now() });
+    try {
+      await aiController.inlineEdit(mockReq({ selectedText: 'y', instruction: 'Rewrite.' }), mockRes());
+    } finally {
+      aiController.activeAgentRuns.delete('c-r9-run');
+    }
+    assert.strictEqual(usedFor[1], 'sess-r9-2', 'a run in flight: a session of its own');
+    assert.ok(!pushedTo.slice(1).includes('sess-r9-1'), 'nothing pushed into the running session');
+    await aiController.inlineEdit(mockReq({ selectedText: 'z', instruction: 'Rewrite.' }), mockRes());
+    assert.strictEqual(usedFor[2], 'sess-r9-1', 'after the run: the shared (primary) session again');
+  } finally { s.restore(); }
+});
+
 // ─── B68/B69: self-contained Markdown shape ──────────────────
 
 test('B68: forwards selectionFormat, context and action to the engine', async () => {

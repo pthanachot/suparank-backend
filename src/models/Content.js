@@ -351,6 +351,21 @@ const contentSchema = new mongoose.Schema(
       }, { _id: false }),
       default: null,
     },
+    // QA R9 item 2: the free re-score of a legacy row's stored AI answers
+    // (services/aiSearchRescore). At most one start per 24 h. null = never.
+    aiSearchRescore: {
+      type: new mongoose.Schema({
+        status: String, // running | done | failed
+        runId: String,
+        startedAt: Date,
+        finishedAt: Date,
+        reason: String, // the engine's status when it failed
+      }, { _id: false }),
+      default: null,
+    },
+    // QA R9 item 2 (G7): when the last free analysis retries started (the
+    // last 3 kept). At most 3 per article per 24 h.
+    analysisFreeRetryLog: { type: [Date], default: undefined },
 
     // Per-URL competitor-crawl failures surfaced by the engine's /analyze
     // (SSRF rejection, timeout, 4xx, empty body) — these explain WHY a
@@ -460,7 +475,18 @@ const contentSchema = new mongoose.Schema(
     // article actually uses. The editor already computes this on every render
     // and threw it away; persisting it at done-mark turns "did the suggestion
     // get adopted" from unanswerable into a number.
+    // QA R9 item 2 (owner decision, reverses D8): this is now the CURRENT AI
+    // Search score, written by the editor like `score`. The done-time copy
+    // the adoption report reads moved to citabilityAtDone.
     citabilitySnapshot: {
+      score: { type: Number, default: null, min: 0, max: 100 },
+      covered: { type: Number, default: null, min: 0 },
+      total: { type: Number, default: null, min: 0 },
+      at: { type: Date, default: null },
+    },
+    // QA R9 item 2: the AI Search score when the article was marked done (a
+    // real draft to done transition), cleared on reopen. getAdoption reads it.
+    citabilityAtDone: {
       score: { type: Number, default: null, min: 0, max: 100 },
       covered: { type: Number, default: null, min: 0 },
       total: { type: Number, default: null, min: 0 },
@@ -582,6 +608,16 @@ const contentSchema = new mongoose.Schema(
       type: new mongoose.Schema({
         runId: String, writerId: String, userId: String,
         startedAt: Date, expiresAt: Date, ended: Boolean,
+      }, { _id: false }),
+      default: undefined,
+    },
+    // QA R9 item 6: who made the last body write (every revision bump), so an
+    // open tab that syncs (GET /content/:n/sync) can say "updated in another
+    // tab (AI edit)". 'ai' when the writer held the AI run lock. Absent on rows
+    // not saved since this field was added (the sync then answers lastEdit: null).
+    lastBodyEdit: {
+      type: new mongoose.Schema({
+        source: { type: String, enum: ['ai', 'person'] }, userId: String, at: Date,
       }, { _id: false }),
       default: undefined,
     },

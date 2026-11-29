@@ -25,6 +25,11 @@ const { buildSkeleton, buildValidatorBrief } = require('../services/planSkeleton
 const { benchmarkToContentBrief } = require('../services/benchmarkToContentBrief');
 const writingEngine = require('../services/writingEngine');
 const { statedConstraints } = require('../services/writerConstraints');
+// QA R9 8: plans are only for new, empty articles (services/planClosure.js).
+const { hasArticleBody } = require('../services/articleBody');
+const {
+  refusePlanOnArticleWithBody, closeIfArticleHasBody, closedOnLoadOf, finishedDraftCheck,
+} = require('../services/planClosure');
 
 // ─── Error mapping (Bug 5 fix) ────────────────────────────────────────
 //
@@ -244,6 +249,8 @@ const enter = async (req, res) => {
   try {
     const content = await resolveContent(req, res);
     if (!content) return;
+    // QA R9 8: no plan on an article that already has content.
+    if (refusePlanOnArticleWithBody(content, res)) return;
 
     // 409: another tab/session is awaiting approval — don't start a parallel one.
     const proposed = await Plan.findProposed(content._id);
@@ -366,26 +373,34 @@ const get = async (req, res) => {
     const content = await resolveContent(req, res);
     if (!content) return;
 
+    // QA R9 8: the editor reads this on every load, so this is where an open
+    // plan on an article with content is closed (the article is not changed).
+    // `closedOnLoad` is set only on the request that closed it, so the editor
+    // says so once; `articleHasBody` is the server's view of the saved blocks.
+    // Both are additive; an older client ignores them.
+    const closure = await closeIfArticleHasBody(content);
+    const extra = { articleHasBody: hasArticleBody(content.blocks), closedOnLoad: closedOnLoadOf(closure) };
+
     // B44: `mode` is the server's own answer (the client used to infer it from
     // the plan's status), and `rejectRevivesApproved` labels the exit control.
     // Both are additive; an older client ignores them.
     const mode = content.mode || 'chat';
     const proposed = await Plan.findProposed(content._id);
     if (proposed) {
-      return res.json({ plan: proposed, kind: 'proposed', mode, rejectRevivesApproved: await rejectRevivesApproved(proposed) });
+      return res.json({ plan: proposed, kind: 'proposed', mode, rejectRevivesApproved: await rejectRevivesApproved(proposed), ...extra });
     }
 
     const draft = await Plan.findDraft(content._id);
     if (draft) {
-      return res.json({ plan: draft, kind: 'draft', mode, rejectRevivesApproved: await rejectRevivesApproved(draft) });
+      return res.json({ plan: draft, kind: 'draft', mode, rejectRevivesApproved: await rejectRevivesApproved(draft), ...extra });
     }
 
     if (content.activePlanId) {
       const active = await Plan.findById(content.activePlanId);
-      if (active) return res.json({ plan: active, kind: 'approved', mode, rejectRevivesApproved: false });
+      if (active) return res.json({ plan: active, kind: 'approved', mode, rejectRevivesApproved: false, ...extra });
     }
 
-    res.json({ plan: null, kind: null, mode, rejectRevivesApproved: false });
+    res.json({ plan: null, kind: null, mode, rejectRevivesApproved: false, ...extra });
   } catch (err) {
     console.error('plan/get error:', err);
     res.status(500).json({ error: err.message || 'Failed to get plan' });
@@ -471,6 +486,8 @@ const approve = async (req, res) => {
   try {
     const content = await resolveContent(req, res);
     if (!content) return;
+    // QA R9 8: "Write the draft" is only for a new article.
+    if (refusePlanOnArticleWithBody(content, res)) return;
 
     let plan = await Plan.findProposed(content._id);
     if (!plan) plan = await Plan.findDraft(content._id);
@@ -534,19 +551,8 @@ const approve = async (req, res) => {
   }
 };
 
-// The mode to go back to for an article whose plan was made before
-// enteredFromMode was recorded (withdraw and reject, via Plan's
-// modeBeforePlanning): the revived outline already produced a draft, so the
-// draft path (execute mode) is only for one a system limit cut short
-// (articleGenIncomplete, QA B39), where Continue writing picks it up; every
-// other draft goes back to chat mode on its outline.
-// QA R6 (N1): this used to match the draft's headings against the outline
-// (the run-end rule). Article 1's finished draft had its headings edited since,
-// read as unfinished, went back on the draft path, and the next typed question
-// wrote the outline's "missing" sections (67 to 112 blocks).
-function finishedDraftCheck(content) {
-  return () => content.articleGenIncomplete !== true;
-}
+// finishedDraftCheck (the mode a revived outline goes back to) moved to
+// services/planClosure.js in QA R9 (item 8), which closes plans with it too.
 
 // ─── POST /plan/withdraw ──────────────────────────────────────────────
 //
@@ -689,6 +695,8 @@ const reopen = async (req, res) => {
   try {
     const content = await resolveContent(req, res);
     if (!content) return;
+    // QA R9 8: reopening puts the article in plan mode, so not with content.
+    if (refusePlanOnArticleWithBody(content, res)) return;
 
     const { strategy = 'carry-forward', feedback = '' } = req.body || {};
     if (!['carry-forward', 'clean-slate'].includes(strategy)) {
@@ -852,6 +860,8 @@ const fast = async (req, res) => {
   try {
     const content = await resolveContent(req, res);
     if (!content) return;
+    // QA R9 8: before any draft is made or the engine is called.
+    if (refusePlanOnArticleWithBody(content, res)) return;
 
     // 409 if a proposed plan is already pending — same guard as /plan/enter.
     const proposed = await Plan.findProposed(content._id);

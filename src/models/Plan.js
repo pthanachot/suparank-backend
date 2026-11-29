@@ -165,6 +165,12 @@ const planSchema = new mongoose.Schema(
     // an outline to the outline rules only (planValidator isQuickOutline).
     // Unset for a plan the planner builds. Not writable by a plan PATCH.
     origin: { type: String, enum: ['fast'] },
+
+    // QA R9 8: why an open plan was archived without the writer discarding it.
+    // 'article_has_content': plans are only for new articles, so a draft or
+    // proposed plan on an article with content is closed when the editor loads
+    // it (closeOpenPlansForExistingArticle). Unset otherwise. Not PATCH-writable.
+    closedReason: { type: String, enum: ['article_has_content'] },
   },
   { timestamps: true }
 );
@@ -261,7 +267,7 @@ planSchema.statics.approveAndReconcile = async function (planId, userId) {
  * it entered plan mode for `plan` (QA R5 follow-up N1: enteredFromMode). A
  * finished draft sat in chat mode, an unfinished one in execute mode. For a
  * plan made before the field, the caller's `isFinished(revived)` decides:
- * chat when it holds, else execute (planController.finishedDraftCheck: only a
+ * chat when it holds, else execute (planClosure.finishedDraftCheck: only a
  * draft a system limit cut short goes back on the draft path, QA R6 N1).
  */
 async function modeBeforePlanning(plan, revived, isFinished) {
@@ -331,6 +337,97 @@ planSchema.statics.rejectAndReconcile = async function (planId, { isFinished = (
   );
 
   return { plan, revivedParent: null, mode: 'chat' };
+};
+
+/**
+ * QA R9 8: close every draft and proposed plan of an article that already has
+ * content (services/planClosure.closeIfArticleHasBody decides when). The same
+ * outcome as the writer discarding the newest one (rejectAndReconcile): an
+ * approved outline it revised comes back, in the mode the article was in
+ * before (modeBeforePlanning), else the article goes back to chat mode.
+ *
+ * Unlike rejectAndReconcile:
+ *   - the status flips are conditional updates, not save() (as in
+ *     withdrawUnwrittenAndReconcile): a legacy plan that no longer validates
+ *     must not leave the article half closed;
+ *   - the Content writes pass { timestamps: false }: closing a plan is not an
+ *     edit, so the article keeps its updatedAt (the article list's "last
+ *     edited" and its order), like contentController's non-edit writes. The
+ *     article's blocks, revision and versions are never written.
+ * Idempotent: a second call (another tab loading at once) finds nothing open.
+ *
+ * @param {object} content
+ * @param {{isFinished?: (revived: object) => boolean|Promise<boolean>}} [opts]
+ * @returns {Promise<{closed: boolean, closedPlans: Array<{_id, version}>,
+ *   mode: string, activePlanId?: *, revivedParent: object|null}>}
+ *   activePlanId is set only when it changed.
+ */
+planSchema.statics.closeOpenPlansForExistingArticle = async function (content, { isFinished = () => false } = {}) {
+  const Content = require('./Content');
+  const contentId = content._id;
+  const open = await this.find({ contentId, status: { $in: ['draft', 'proposed'] } }).sort({ version: -1 });
+  const closedPlans = [];
+  for (const plan of open) {
+    const r = await this.updateOne(
+      { _id: plan._id, status: { $in: ['draft', 'proposed'] } },
+      { $set: { status: 'archived', closedReason: 'article_has_content' } },
+    );
+    if (r && r.modifiedCount > 0) closedPlans.push({ _id: plan._id, version: plan.version, parentVersion: plan.parentVersion, enteredFromMode: plan.enteredFromMode });
+  }
+  const noTimestamps = { timestamps: false };
+
+  // Revival, as rejectAndReconcile, from the newest plan closed.
+  const newest = closedPlans[0];
+  if (newest && newest.parentVersion != null) {
+    const parent = await this.findOne({ contentId, version: newest.parentVersion, status: 'superseded' });
+    if (parent) {
+      const flipped = await this.updateOne({ _id: parent._id, status: 'superseded' }, { $set: { status: 'approved' } })
+        .catch((err) => {
+          // one_approved_per_content: another outline is approved. Leave that
+          // one in place and close to chat mode below.
+          console.error(`[plan] close: could not bring back outline v${parent.version}:`, err.message);
+          return null;
+        });
+      if (flipped && flipped.modifiedCount > 0) {
+        parent.status = 'approved';
+        const mode = await modeBeforePlanning(newest, parent, isFinished);
+        await Content.updateOne({ _id: contentId }, { $set: { mode, activePlanId: parent._id } }, noTimestamps);
+        return { closed: true, closedPlans: strip(closedPlans), mode, activePlanId: parent._id, revivedParent: parent };
+      }
+    }
+  }
+
+  // No revival: chat mode. activePlanId is cleared only when it pointed at a
+  // plan closed here (an approved outline the draft was carried from stays).
+  let activePlanId;
+  const pointedAtClosed = content.activePlanId
+    && closedPlans.some((p) => String(p._id) === String(content.activePlanId));
+  if (pointedAtClosed) {
+    await Content.updateOne({ _id: contentId, activePlanId: content.activePlanId }, { $set: { mode: 'chat', activePlanId: null } }, noTimestamps);
+    activePlanId = null;
+  }
+  const moved = await Content.updateOne({ _id: contentId, mode: 'plan' }, { $set: { mode: 'chat' } }, noTimestamps);
+  const modeClosed = !!moved && moved.modifiedCount > 0;
+  // Closed by THIS call: a plan it archived, or plan mode with no plan at all.
+  // A call that found a plan another one archived first (two tabs loading at
+  // once) closed nothing, so only one load shows the notice.
+  // QA R9 final review: a call that found nothing open because another load
+  // archived the plan a moment ago (between that load's archive and its mode
+  // write) also moves the mode here. Only a mode with no plan ever closed
+  // for this reason is this call's close, so two loads still show one notice.
+  const closedByAnother = closedPlans.length === 0 && open.length === 0 && modeClosed
+    && !!(await this.exists({ contentId, status: 'archived', closedReason: 'article_has_content' }));
+  const closed = closedPlans.length > 0 || (open.length === 0 && modeClosed && !closedByAnother);
+  const result = { closed, closedPlans: strip(closedPlans), mode: 'chat', revivedParent: null };
+  if (activePlanId !== undefined) result.activePlanId = activePlanId;
+  // An article outside plan mode keeps its mode (a stray draft beside an
+  // approved outline in execute mode).
+  if (!modeClosed && !pointedAtClosed && content.mode && content.mode !== 'plan') result.mode = content.mode;
+  return result;
+
+  function strip(list) {
+    return list.map((p) => ({ _id: p._id, version: p.version }));
+  }
 };
 
 /**

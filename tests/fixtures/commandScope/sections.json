@@ -1,0 +1,42 @@
+{
+  "comment": "QA R9 5: the 'Apply to' section rule, pinned in both repos. IDENTICAL COPY at suparank components/editor/__fixtures__/command-scope-sections.json (backend tests/qaR9CommandScope.test.js checks the two are equal). A heading of level L runs to the block before the next heading of level L or higher (the FAQ block reads as an H2), or to the end. A heading with no text is no heading. A heading with nothing under it right above the FAQ block takes the FAQ block in, and the FAQ block then has no entry of its own. Article 1's duplicated H2 is here twice on purpose.",
+  "blocks": [
+    { "id": "h1", "type": "h1", "text": "AI search optimization" },
+    { "id": "p0", "type": "p", "text": "Intro." },
+    { "id": "g1", "type": "h2", "text": "What is Generative Engine Optimization (GEO)?" },
+    { "id": "p1", "type": "p", "text": "GEO one." },
+    { "id": "c1", "type": "h2", "text": "How AI Answer Engines Choose Sources" },
+    { "id": "p2", "type": "p", "text": "Choose." },
+    { "id": "c2", "type": "h3", "text": "Competitor gaps" },
+    { "id": "p3", "type": "p", "text": "Gap &amp; <b>table</b>." },
+    { "id": "m1", "type": "h2", "text": "Measuring your <em>AI</em> visibility" },
+    { "id": "p4", "type": "p", "text": "Measure." },
+    { "id": "e1", "type": "h2", "text": "" },
+    { "id": "g2", "type": "h2", "text": "What is Generative Engine Optimization (GEO)?" },
+    { "id": "p5", "type": "p", "text": "GEO two." },
+    { "id": "f0", "type": "h2", "text": "Frequently Asked Questions" },
+    { "id": "faq", "type": "faq", "faqItems": [{ "question": "Does GEO replace SEO?", "answer": "No.\nIt builds on it." }] },
+    { "id": "p6", "type": "p", "text": "After the FAQ." },
+    { "id": "l1", "type": "h2", "text": "Links &amp; sources" },
+    { "id": "p7", "type": "p", "text": "Links." }
+  ],
+  "options": [
+    { "blockId": "g1", "text": "What is Generative Engine Optimization (GEO)?", "level": 2, "position": 1, "nth": 1, "dupCount": 2 },
+    { "blockId": "c1", "text": "How AI Answer Engines Choose Sources", "level": 2, "position": 2, "nth": 1, "dupCount": 1 },
+    { "blockId": "c2", "text": "Competitor gaps", "level": 3, "position": 3, "nth": 1, "dupCount": 1 },
+    { "blockId": "m1", "text": "Measuring your AI visibility", "level": 2, "position": 4, "nth": 1, "dupCount": 1 },
+    { "blockId": "g2", "text": "What is Generative Engine Optimization (GEO)?", "level": 2, "position": 5, "nth": 2, "dupCount": 2 },
+    { "blockId": "f0", "text": "Frequently Asked Questions", "level": 2, "position": 6, "nth": 1, "dupCount": 1 },
+    { "blockId": "l1", "text": "Links & sources", "level": 2, "position": 7, "nth": 1, "dupCount": 1 }
+  ],
+  "sections": {
+    "g1": "p1",
+    "c1": "p3",
+    "c2": "p3",
+    "m1": "e1",
+    "g2": "p5",
+    "f0": "faq",
+    "faq": "faq",
+    "l1": "p7"
+  }
+}

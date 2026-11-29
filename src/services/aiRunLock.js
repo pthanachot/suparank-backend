@@ -112,6 +112,9 @@ async function refuseSave(Content, docFilter, writer, changes, now = Date.now())
  *            (the very loss this lock exists to prevent)
  *   owner    the owning writer, after the stream ended; `changed` says whether
  *            this save changes the stored body (the AI edits arriving)
+ * QA R9 item 6: both of the owner's answers also carry `ownLock: true`, so the
+ * save can be labelled an AI edit for the other tabs (content.lastBodyEdit).
+ * Additive: no caller branches on it for the lock itself.
  */
 async function checkSave(Content, docFilter, writer, changes, now = Date.now()) {
   const row = await Content.findOne(docFilter, { aiRun: 1 }, { lean: true });
@@ -119,9 +122,9 @@ async function checkSave(Content, docFilter, writer, changes, now = Date.now()) 
   if (!isActive(aiRun, now)) return { status: 'free' };
   const readBody = () => Content.findOne(docFilter, { title: 1, slug: 1, description: 1, blocks: 1 }, { lean: true });
   if (!blocksWriter(aiRun, writer, now)) {
-    if (!aiRun.ended) return { status: 'free' };
+    if (!aiRun.ended) return { status: 'free', ownLock: true };
     const current = await readBody();
-    return { status: 'owner', runId: aiRun.runId, changed: !!(current && changes(current)) };
+    return { status: 'owner', ownLock: true, runId: aiRun.runId, changed: !!(current && changes(current)) };
   }
   const current = await readBody();
   if (!current) return { status: 'free' };

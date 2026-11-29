@@ -41,6 +41,11 @@ const aiRunSchema = new mongoose.Schema(
     holdTxId: { type: String, default: '' },
     holdFull: { type: Number, default: 0 },
     holdFee: { type: Number, default: 0 },
+    // QA R9 4 (G2): a run whose editor reads the run's last message from the
+    // server (runEndAck) is held with fee 0. Past the daily cap on reduced
+    // settlements, or once its edits were saved, it costs this small fee
+    // (inlineAction) instead of the full class price. null for other holds.
+    holdCapFee: { type: Number, default: null },
     holdUntil: { type: Date, default: null },
     settledCredits: { type: Number, default: null },
     settledBy: { type: String, default: '' },
@@ -55,7 +60,8 @@ const aiRunSchema = new mongoose.Schema(
     // arrived, so a later 'discarded' cannot reduce the charge.
     ownerSavedAt: { type: Date, default: null },
     // Why a not-delivered run still settled in full: 'daily_limit' | 'save_landed'
-    // (or 'recovery_refund' for a hold refunded after a restart).
+    // (or 'recovery_refund' for a hold refunded after a restart). QA R9 4:
+    // 'daily_limit_fee' | 'save_landed_fee' when it settled at holdCapFee.
     settleNote: { type: String, default: '' },
   },
   { timestamps: true }

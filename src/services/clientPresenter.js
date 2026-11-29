@@ -258,6 +258,10 @@ const ENGINE_EVENT_COPY = Object.freeze({
   output_limit: 'The response was too long to finish in one go. The partial result is saved. Try a smaller request or split the task.',
   repeated_tool_failure: 'The AI got stuck on a change that kept failing, so the run was stopped. Edits already made are kept. Try again, or word the request differently.',
   edits_no_effect: 'The AI tried several edits that changed nothing, so the run was stopped. Try again, or word the request differently.',
+  // QA R9 3 (N20): a command run that ended on an error after its edits
+  // landed (a truncation: the editor applies the held edits).
+  api_error_after_edits: 'The AI service stopped responding before the run finished. The edits it made are kept. Send another message to continue.',
+  repeated_failure_after_edits: 'The AI got stuck on a change that kept failing, so the run was stopped. Edits already made are kept. Send another message to continue.',
   image_storage_unavailable: 'Images cannot be generated right now. Nothing was changed. Try again later.',
   image_budget_spent: 'This run reached its image limit, so no more images were added.',
   cancelled: 'The run was cancelled.',
@@ -270,6 +274,10 @@ const ENGINE_EVENT_COPY = Object.freeze({
 // run is settled as not delivered (aiController), and its line says so.
 const ENGINE_EVENT_COPY_HELD = Object.freeze({
   repeated_tool_failure: 'The AI got stuck on a change that kept failing, so the run was stopped. Nothing from this run was applied. Try again, or word the request differently.',
+  // QA R9 3: an editor from before R9 does not know these codes, stops at
+  // them and drops the held edits (the run is settled as not received).
+  api_error_after_edits: 'The AI service stopped responding before the run finished. Nothing from this run was applied. Try again in a minute.',
+  repeated_failure_after_edits: 'The AI got stuck on a change that kept failing, so the run was stopped. Nothing from this run was applied. Try again, or word the request differently.',
 });
 
 // Sentences the engine already words for the writer. An event carrying exactly

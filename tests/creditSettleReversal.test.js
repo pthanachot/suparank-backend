@@ -121,3 +121,43 @@ describe('refund() — full reversal by authoritative amount', () => {
     assert.equal(wsIncs.length, 0, 'no workspace counter touched when not client-billed');
   });
 });
+
+// QA R9 final review bill-02: part of a SETTLED group given back once (a held
+// AI run its timer settled in full, then reported not received).
+describe('refundSettledPart() — part of a settled group back to its pools', () => {
+  const realFindById = CreditTransaction.findById;
+  after(() => { CreditTransaction.findById = realFindById; });
+  let pools;
+  beforeEach(() => {
+    pools = [];
+    primaryTx = { ...primaryTx, status: 'settled', metadata: { ...primaryTx.metadata, estimatedTotal: 25 } };
+    relatedTxs = [
+      { _id: 'tx1', amount: -20, pool: 'subscription', organizationId: 'org1' },
+      { _id: 'tx2', amount: -5, pool: 'user_free', userId: 'u1', organizationId: 'org1' },
+    ];
+    CreditTransaction.findById = async () => primaryTx;
+    Credit.findOneAndUpdate = async (q, u) => { pools.push(['org', u.$inc]); return {}; };
+    UserCredit.findOneAndUpdate = async (q, u) => { pools.push(['user', u.$inc]); return {}; };
+  });
+
+  it('settled in full: gives back the amount in settle()\'s order and reverses the counters by it', async () => {
+    const r = await creditService.refundSettledPart('tx1', { settled: 25, amount: 23 });
+    assert.equal(r.refunded, 23);
+    assert.deepEqual(pools, [['user', { freeCredits: 5 }], ['org', { subscriptionCredits: 18 }]]);
+    assert.deepEqual(orgIncs, [-23]);
+    assert.deepEqual(wsIncs, [-23]);
+  });
+
+  it('skips what settle() already gave back, and never gives back more than was paid', async () => {
+    const r = await creditService.refundSettledPart('tx1', { settled: 10, amount: 40 });
+    assert.equal(r.refunded, 10);
+    assert.deepEqual(pools, [['org', { subscriptionCredits: 10 }]]);
+  });
+
+  it('a group that is not settled (still pending, or refunded) is left alone', async () => {
+    primaryTx.status = 'pending';
+    assert.equal((await creditService.refundSettledPart('tx1', { settled: 25, amount: 25 })).refunded, 0);
+    assert.equal(pools.length, 0);
+    assert.equal(orgIncs.length, 0);
+  });
+});

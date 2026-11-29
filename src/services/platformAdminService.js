@@ -195,6 +195,7 @@ async function getHealthBoard() {
     clientPay, nClientPay,
     agencyPay, nAgencyPay,
     offboarding, nOffboarding,
+    openAlerts,
   ] = await Promise.all([
     Domain.find(failedDomainQ).select('hostname organizationId statusDetail lastCheckedAt').limit(HEALTH_ITEM_CAP).lean(),
     Domain.countDocuments(failedDomainQ),
@@ -206,6 +207,8 @@ async function getHealthBoard() {
     Subscription.countDocuments(agencyPayQ),
     Organization.find(offboardingQ).select('name lifecycleStatus lifecycleReason windDownStartedAt suspendAt purgeAt').limit(HEALTH_ITEM_CAP).lean(),
     Organization.countDocuments(offboardingQ),
+    // QA R9 item 2: open ops alerts (never throws, [] without a database).
+    require('./opsAlert').listOpen(),
   ]);
 
   return {
@@ -223,6 +226,13 @@ async function getHealthBoard() {
     failingClientPayments: { count: nClientPay, items: clientPay },
     failingAgencyPayments: { count: nAgencyPay, items: agencyPay },
     agenciesOffboarding: { count: nOffboarding, items: offboarding },
+    // QA R9 item 2: AI provider keys refused or failing (services/opsAlert),
+    // plus the backend key check's own verdict. Causes and counts only.
+    providerCredentials: {
+      count: openAlerts.length,
+      items: openAlerts,
+      backendOpenRouter: require('./credentialProbe').openRouterProbe.getStatus(),
+    },
   };
 }
 

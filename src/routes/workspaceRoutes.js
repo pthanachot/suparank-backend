@@ -3,6 +3,7 @@ const router = express.Router();
 require('../middleware/validateIdParams')(router);
 const workspaceController = require('../controllers/workspaceController');
 const contentController = require('../controllers/contentController');
+const contentSyncController = require('../controllers/contentSyncController'); // QA R9 item 6
 const contentVersionController = require('../controllers/contentVersionController');
 const reviewListController = require('../controllers/reviewListController');
 const analysisController = require('../controllers/analysisController');
@@ -42,6 +43,22 @@ const autocompleteLimiter = rateLimit({
   keyGenerator: (req) => String(req.user?.userId || req.ip),
   handler: (_req, res) => res.status(200).json({ completion: '' }),
 });
+// QA R9 item 6: every visible editor tab polls GET .../sync every 3 s, and a
+// tab that takes in another tab's save then re-counts its terms. Both are
+// excluded from the global per-user bucket (apiRateLimit skip), which the
+// writer's own autosaves share, and metered here per user instead. 120 a
+// minute is six visible tabs; a JSON 429 with Retry-After past that.
+const { makeHandler: rateLimitedHandler } = require('../middleware/apiRateLimit');
+const perUserLimiter = (max) => rateLimit({
+  windowMs: 60 * 1000,
+  max,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => String(req.user?.userId || req.ip),
+  handler: rateLimitedHandler(60 * 1000),
+});
+const syncLimiter = perUserLimiter(120);
+const scoreTermsLimiter = perUserLimiter(120);
 
 // Phase 6 credit-cost estimators (pull the amount from creditCosts/creditRules
 // so Option B (Free fixed-bundle → 0) and mode-aware costs apply consistently).
@@ -114,6 +131,9 @@ router.get('/:workspaceNumber/export', rf('dataExport'), rwr, rp('brandVoice', '
 router.delete('/:workspaceNumber/erase', denyImpersonation, rf('dataErasure'), rwr, erasureController.eraseWorkspace);
 router.post('/:workspaceNumber/content', rwr, rp('content', 'create'), rq('articlesCreated', 'maxArticlesPerMonth', 'articleLimitType'), contentController.createContent);
 router.get('/:workspaceNumber/content/:contentNumber', rwr, rp('content', 'read'), contentController.getContent);
+// QA R9 item 6: what an open tab learns about other tabs' and teammates' saves
+// and AI runs (controllers/contentSyncController). content:read, so viewers get it too.
+router.get('/:workspaceNumber/content/:contentNumber/sync', syncLimiter, rwr, rp('content', 'read'), contentSyncController.getSyncState);
 router.put('/:workspaceNumber/content/:contentNumber', rwr, rp('content', 'update'), rejectIfLocked(null, contentLockResolver), contentController.updateContent);
 router.delete('/:workspaceNumber/content/:contentNumber', rwr, rp('content', 'delete'), contentController.deleteContent);
 
@@ -187,7 +207,8 @@ router.post('/:workspaceNumber/content/:contentNumber/retry-analysis', rwr, rf('
 // NOTE: the /score endpoint (backend scorer) was removed — scoring is done
 // entirely client-side in the editor (scoreContent.ts). Term counts still come
 // from the engine via /score-terms below.
-router.post('/:workspaceNumber/content/:contentNumber/score-terms', rwr, rf('analysis'), rp('analysis', 'use'), analysisController.scoreTerms);
+// QA R9 item 6: own per-user limiter (see scoreTermsLimiter above).
+router.post('/:workspaceNumber/content/:contentNumber/score-terms', scoreTermsLimiter, rwr, rf('analysis'), rp('analysis', 'use'), analysisController.scoreTerms);
 router.post('/:workspaceNumber/content/:contentNumber/import-url', rwr, requirePermission('ai.generate'), rejectIfDone(), rc('importUrl', estFixed('importUrl')), analysisController.importUrl);
 router.post('/:workspaceNumber/content/:contentNumber/internal-links', rwr, requirePermission('ai.generate'), rejectIfDone(), rc('internalLinks', estFixed('internalLinks')), analysisController.internalLinks);
 // QA B102: the suggestions the last paid search found, kept on the article.
@@ -245,6 +266,8 @@ router.post('/:workspaceNumber/content/:contentNumber/ai/stop-revert', rwr, rf('
 router.post('/:workspaceNumber/content/:contentNumber/ai/stop', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.stopRun);
 // QA B74: the editor reports how a run ended (applied / discarded / stopped / save_failed).
 router.post('/:workspaceNumber/content/:contentNumber/ai/run-outcome', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.runOutcome);
+// QA R9 4: what became of a run's edits after the stream (Undo, a version restore), stored with the run.
+router.post('/:workspaceNumber/content/:contentNumber/ai/run-state', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.runState);
 // QA R8 N19: the tab that ran the AI keeps its document lock until it has saved.
 router.post('/:workspaceNumber/content/:contentNumber/ai/run-lock', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.runLockKeepAlive);
 router.get('/:workspaceNumber/content/:contentNumber/ai/run-status', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.runStatus);

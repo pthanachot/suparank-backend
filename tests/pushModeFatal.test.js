@@ -28,12 +28,16 @@ process.env.INTERNAL_API_KEY = process.env.INTERNAL_API_KEY || 'test-internal-ke
 
 const ENGINE_PUSH = ['pushDocument', 'pushBrief', 'pushContextFiles', 'pushBrandVoice', 'pushImageStyle', 'pushMode', 'pushPlan', 'pushCFSConfig'];
 
-function makeContent(id, mode) {
+function makeContent(id, mode, blocks) {
   return {
     _id: { toString: () => id },
     workspaceId: 'w1',
     contentNumber: 7,
-    blocks: [{ type: 'p', text: 'Hello world, this is the document body.' }],
+    // QA R9 8: plan mode is only for a new article, so a plan-mode article
+    // has no body yet. One with content is given chat mode (see the R9 tests).
+    blocks: blocks || (mode === 'plan'
+      ? [{ type: 'h1', text: 'A new article' }]
+      : [{ type: 'p', text: 'Hello world, this is the document body.' }]),
     mode,
   };
 }
@@ -362,5 +366,48 @@ test('the aggregate failure log prints instead of throwing ReferenceError', asyn
     console.error = savedError;
     restore();
     if (savedKey !== undefined) process.env.INTERNAL_API_KEY = savedKey;
+  }
+});
+
+// ─── QA R9 8: plan mode is only for new articles ─────────────────────
+const R9_BODY = [{ type: 'h1', text: 'AI search optimization' }, { type: 'p', text: 'This article already has content.' }];
+
+test('QA R9 8: an article with content in plan mode is given chat mode, and a lost push there is fatal', async () => {
+  const pushed = [];
+  let restore = stubEngine({ createSession: async () => 'sess-r9', pushMode: async (_s, mode) => { pushed.push(mode); } });
+  try {
+    await aiController.setupSession(makeContent('c-r9-body', 'plan', R9_BODY));
+    await aiController.setupSession(makeContent('c-r9-new', 'plan'));
+    assert.deepEqual(pushed, ['chat', 'plan'], 'chat for the article with content, plan for the new one');
+  } finally {
+    restore();
+  }
+  restore = stubEngine({ createSession: async () => 'sess-r9-lost', pushMode: async () => { throw new Error('engine refused mode'); } });
+  try {
+    await assert.rejects(() => aiController.setupSession(makeContent('c-r9-lost', 'plan', R9_BODY)), /engine refused mode/);
+  } finally {
+    restore();
+  }
+});
+
+test('QA R9 8: a lost chat push on a reused session that was last pushed plan mode is fatal', async () => {
+  let calls = 0;
+  const restore = stubEngine({
+    createSession: async () => 'sess-r9-reuse',
+    pushMode: async () => { calls++; if (calls > 1) throw new Error('engine refused mode'); },
+  });
+  try {
+    // A new article being planned: its session is in plan mode.
+    await aiController.setupSession(makeContent('c-r9-reuse', 'plan'), { reuseSession: true });
+    // Its plan was closed (the article has content now) and the article is in
+    // chat mode. The same session still says plan, so a lost chat push there
+    // would plan an article with content.
+    await assert.rejects(
+      () => aiController.setupSession(makeContent('c-r9-reuse', 'chat', R9_BODY), { reuseSession: true }),
+      /engine refused mode/,
+    );
+    assert.strictEqual(calls, 2);
+  } finally {
+    restore();
   }
 });

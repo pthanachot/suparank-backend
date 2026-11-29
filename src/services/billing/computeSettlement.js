@@ -37,6 +37,11 @@
  *                                         before/after comparison says the edits
  *                                         cancelled out; only when it says so
  *                                         explicitly, `documentChanged === false`)
+ *   2c. agent, not received             → 0  (QA R9 4, SPEC-R9 G2: the server
+ *                                         saw the edits never reach the article,
+ *                                         such as a held command that ended on
+ *                                         an error the editor stops at. Images
+ *                                         bought keep rule 4.)
  *   5. agent, explicitly reverted       → inlineAction (anti-abuse: the streamed
  *                                         article could otherwise be kept free)
  *   5b. agent, deliverable reported 0   → inlineAction (QA B54: the command
@@ -62,6 +67,14 @@ const CLEAN_STOPS = new Set([
   // A slash command ended because its edits kept being refused by the
   // command's edit rules (engine StopEditsRefused). Not an engine error.
   'edits_refused',
+  // QA R9 (G3): the run stopped after its edits failed 3 times in a row
+  // (engine StopEditsFailed). The next two are a scope the instruction names
+  // that is not in the article, or is in it twice (item 5): a free stop
+  // before any search. Labels only, as above.
+  'edits_failed', 'scope_not_found', 'scope_ambiguous',
+  // QA R9 5: the part picked in the editor no longer fits the article the
+  // engine was given (engine StopScopeLost). A free stop before any model call.
+  'scope_lost',
   // QA B75: a question the model did not answer after the one retry (engine
   // StopNoAnswer). The run ended on its own terms and wrote nothing (0 credits).
   'no_answer',
@@ -105,6 +118,7 @@ function isErrorStop(stopReason) {
  * @param {number} [p.tokens]        chat: largest single-turn input tokens
  * @param {number} [p.images]        agent: images actually generated
  * @param {boolean} [p.reverted]     agent: explicit stop-and-revert
+ * @param {boolean} [p.notReceived]  agent: the server saw the edits never reach the article (QA R9 4)
  * @param {string} [p.tier]          org tier (Free Option B pricing)
  * @param {boolean|null} [p.documentChanged]  engine net verdict; only `false` matters
  * @param {number|null} [p.deliverable]  units of the command's deliverable; only `0` matters
@@ -112,12 +126,18 @@ function isErrorStop(stopReason) {
  */
 function computeSettlement({
   kind, billingClass, reserved, stopReason = '', wrote, tokens = 0, images = 0, reverted = false, tier,
-  documentChanged = null, deliverable = null,
+  documentChanged = null, deliverable = null, notReceived = false,
 } = {}) {
   const cap = finiteNonNeg(reserved);
   const errored = isErrorStop(stopReason);
   if (cap <= 0) return { credits: 0, reason: 'nothing_reserved', errored };
   if (!wrote) return { credits: 0, reason: 'no_write', errored };
+  // QA R9 4 (G2): nothing reached the article, as the server saw it, so the run
+  // is free and its line says so. It used to settle at the small edit fee here
+  // (rule 5), which a 2-credit command took in full and never named (N23).
+  if (notReceived && kind === 'agent' && billingClass !== 'imageGenerate' && !(finiteNonNeg(images) > 0)) {
+    return { credits: 0, reason: 'not_received', errored };
+  }
   // Images are bought per image and embedded after the engine's verdict, so an
   // image run is never judged by it.
   if (documentChanged === false && billingClass !== 'imageGenerate' && !(finiteNonNeg(images) > 0)) {

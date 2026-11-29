@@ -20,6 +20,7 @@ const { isFlagLive } = require('./flagService');
 const writingEngine = require('./writingEngine');
 const costLedger = require('./costLedgerService');
 const { commandRunReply, withoutEngineVocabulary, runSummaryLine, ENGINE_COMMAND_LINE_RE } = require('./commandRunReply');
+const { legacyInstruction } = require('./commandScope'); // QA R9 5
 
 const MAX_TEXT = 32768;
 const MAX_DISPLAY = 200;
@@ -220,6 +221,128 @@ async function markRunUnsaved(contentId, runId, { text, charged } = {}) {
 }
 
 /**
+ * QA R9 4: rebuild the stored last message of a command run (meta.runEnd)
+ * after the run's stream ended: the editor's outcome report, a held charge
+ * that settled on its timer or on recovery. `change(prevRunEnd, commandName)`
+ * returns {runEnd?, runState?, charged?, docWrites?, reverted?}. Only a row
+ * that carries a message is changed (a runEndAck editor's command run); the
+ * row's text becomes the new message, so a reload shows what the chat shows.
+ * Best effort, never throws. Returns the new runEnd, or null.
+ */
+async function updateRunEnd(contentId, runId, change) {
+  if (!contentId || !runId || typeof change !== 'function') return null;
+  try {
+    const threads = await AiThread.find({ contentId }).select('_id').lean();
+    if (!threads.length) return null;
+    const filter = { threadId: { $in: threads.map((t) => t._id) }, kind: 'assistant', 'meta.runId': String(runId), 'meta.runEnd.state': { $exists: true } };
+    const row = await AiThreadMessage.findOne(filter).lean();
+    if (!row) return null;
+    const meta = row.meta || {};
+    // QA R9 final review regB-clean-run-discarded: the row meta too, so a
+    // caller can tell a run that wrote nothing (runState 'not_applied').
+    const next = change(meta.runEnd, meta.commandName || '', meta) || {};
+    const set = {};
+    const { storedRunEnd, composeText } = require('./runEnd');
+    if (next.runEnd) {
+      const stored = storedRunEnd(next.runEnd);
+      if (stored) {
+        set['meta.runEnd'] = stored;
+        set.text = safeSlice(next.runEnd.text || composeText(stored), 32768);
+      }
+    }
+    // QA R9 4 (review): "applied" here comes from the server (the outcome
+    // report sent after the save, a hold timer). The writer can Undo before the
+    // save lands, and that Undo (POST /ai/run-state) is stored first: it is not
+    // put back to "applied".
+    const undone = meta.runState === 'undone' || meta.runState === 'partly_undone';
+    if (next.runState && !(next.runState === 'applied' && undone)) set['meta.runState'] = next.runState;
+    if (typeof next.charged === 'number' && Number.isFinite(next.charged)) set['meta.charged'] = next.charged;
+    if (typeof next.docWrites === 'number') set['meta.docWrites'] = next.docWrites;
+    if (next.reverted === true) set['meta.reverted'] = true;
+    // The row's message, changed or not: a caller then knows the row has one.
+    if (!Object.keys(set).length || (set.text !== undefined && !set.text.trim())) return meta.runEnd || null;
+    await AiThreadMessage.updateOne({ _id: row._id }, { $set: set }, { runValidators: true });
+    return set['meta.runEnd'] || meta.runEnd || null;
+  } catch (err) {
+    console.error('[threads] updateRunEnd failed:', err.message);
+    return null;
+  }
+}
+
+/**
+ * QA R9 4: what became of a run's edits in the article (meta.runState), from
+ * the editor (POST /ai/run-state): Undo of the whole change, of part of it,
+ * or applied again. Any assistant row of the run (typed runs too: the history
+ * then stops saying "edits applied" for an undone run). Only the run's own
+ * author may change it: the run's user row carries who started it.
+ * @returns {'ok'|'not_found'|'not_owner'|'error'}
+ */
+async function setRunState(contentId, runId, state, { userId } = {}) {
+  if (!contentId || !runId) return 'not_found';
+  try {
+    const threads = await AiThread.find({ contentId }).select('_id').lean();
+    if (!threads.length) return 'not_found';
+    const ids = threads.map((t) => t._id);
+    const user = await AiThreadMessage.findOne({ threadId: { $in: ids }, kind: 'user', 'meta.runId': String(runId) }).select('meta.userId').lean();
+    if (!user) return 'not_found';
+    if (!user.meta || !user.meta.userId || String(user.meta.userId) !== String(userId || '')) return 'not_owner';
+    const r = await AiThreadMessage.updateOne(
+      { threadId: { $in: ids }, kind: 'assistant', 'meta.runId': String(runId) },
+      { $set: { 'meta.runState': state } },
+      { runValidators: true },
+    );
+    return r && r.matchedCount === 0 ? 'not_found' : 'ok';
+  } catch (err) {
+    console.error('[threads] setRunState failed:', err.message);
+    return 'error';
+  }
+}
+
+/**
+ * QA R9 4: a version restore put the article back to how it was at `since`,
+ * so every AI run applied after that is undone. Marks the assistant rows of
+ * this article's threads written after `since` whose edits were applied (or
+ * were on their way) as undone. Best effort. Returns the run ids marked.
+ */
+async function markRunsUndoneSince(contentId, since) {
+  const at = since instanceof Date ? since : new Date(since);
+  if (!contentId || Number.isNaN(at.getTime())) return [];
+  try {
+    const threads = await AiThread.find({ contentId }).select('_id').lean();
+    if (!threads.length) return [];
+    const filter = {
+      threadId: { $in: threads.map((t) => t._id) }, kind: 'assistant', createdAt: { $gt: at },
+      'meta.docWrites': { $gt: 0 }, 'meta.reverted': { $ne: true },
+      'meta.runState': { $nin: ['undone', 'not_applied'] },
+    };
+    const rows = await AiThreadMessage.find(filter).select('meta.runId').limit(200).lean();
+    if (!rows.length) return [];
+    await AiThreadMessage.updateMany({ _id: { $in: rows.map((r) => r._id) } }, { $set: { 'meta.runState': 'undone' } });
+    return rows.map((r) => (r.meta && r.meta.runId) || '').filter(Boolean);
+  } catch (err) {
+    console.error('[threads] markRunsUndoneSince failed:', err.message);
+    return [];
+  }
+}
+
+/**
+ * QA R9 5: the scope the engine read from a command's instruction, stored on
+ * that run's user row ({scopeKind, scopeLabel}). Best effort, never throws.
+ */
+async function setUserRowScope(thread, runId, scope) {
+  if (!thread || !runId || !scope || !scope.scopeKind || !scope.scopeLabel) return;
+  try {
+    await AiThreadMessage.updateOne(
+      { threadId: thread._id, kind: 'user', 'meta.runId': String(runId) },
+      { $set: { 'meta.scopeKind': scope.scopeKind, 'meta.scopeLabel': safeSlice(scope.scopeLabel, 160) } },
+      { runValidators: true },
+    );
+  } catch (err) {
+    console.error('[threads] setUserRowScope failed:', err.message);
+  }
+}
+
+/**
  * QA Nov 2026 (B43, N3): the CLIENT shape of one thread message.
  *
  * Threads are shared per document by design (CONVERSATION-THREADS-PLAN D1:
@@ -241,7 +364,11 @@ async function markRunUnsaved(contentId, runId, { text, charged } = {}) {
  *                   reverted, documentChanged, charged, articleUsed, stopped
  *   mine            true when the viewer authored the row (no userId leaves)
  */
-const CLIENT_META_KEYS = ['channel', 'docWrites', 'stopReason', 'turns', 'runId', 'sessionId', 'applied', 'commandName', 'refusalRule', 'reverted', 'documentChanged', 'charged', 'articleUsed', 'stopped'];
+// QA R9 5 (N26): a command user row's instruction, scopeKind and scopeLabel
+// (scopeBlockId stays on the server).
+// QA R9 4: a command run's last message as parts (runEnd) and what became of
+// its edits (runState), so the history shows the live message and state.
+const CLIENT_META_KEYS = ['channel', 'docWrites', 'stopReason', 'turns', 'runId', 'sessionId', 'applied', 'commandName', 'refusalRule', 'reverted', 'documentChanged', 'charged', 'articleUsed', 'stopped', 'instruction', 'scopeKind', 'scopeLabel', 'runEnd', 'runState'];
 
 /**
  * QA B43 residue: where a USER row came from, stored on the row at append
@@ -319,6 +446,12 @@ function toClientThreadMessage(m, viewerUserId = null) {
     if (src[k] !== undefined && src[k] !== null) meta[k] = src[k];
   }
   if (m.kind === 'user' && USER_ORIGINS.includes(src.origin)) meta.origin = src.origin;
+  // QA R9 5: an older command row has no stored instruction; it is read from
+  // the goal it stored (no data migration). Its scope stays unknown.
+  if (m.kind === 'user' && meta.instruction === undefined && (src.origin === 'command' || src.commandName)) {
+    const derived = legacyInstruction(m.text);
+    if (derived) meta.instruction = derived;
+  }
   let text = '';
   if (m.kind === 'user') text = clientUserText(m, src);
   else if (m.kind === 'assistant') text = m.text || '';
@@ -1354,6 +1487,10 @@ module.exports = {
   appendMessage,
   markSteersApplied,
   markRunUnsaved,
+  updateRunEnd,
+  setRunState,
+  markRunsUndoneSince,
+  setUserRowScope,
   getThreadHistory,
   toClientThreadMessage,
   presentThreadRows,

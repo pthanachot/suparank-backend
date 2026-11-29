@@ -31,11 +31,20 @@
  * An old frontend never opts in (no outcomeAck), so nothing is held and every
  * run settles at stream end exactly as before.
  *
+ * QA R9 4 (SPEC-R9 G2): an editor that reads the run's last message from the
+ * server (runEndAck) is held with fee 0 and a cap fee (holdCapFee, the
+ * inlineAction price): edits it did not receive are free within the daily
+ * cap, and past it, or once their save landed, cost that small fee, never the
+ * full price. Its 2-credit commands are held too. A held run that settles
+ * later updates the run's stored message (noteHoldSettled).
+ *
  * Every function is best-effort for the caller: storage errors are reported in
  * the return value, never thrown into the run.
  */
 
 const mongoose = require('mongoose');
+// QA R9 4: the charge sentence of a run's last message (pure, no I/O).
+const { chargeLine } = require('./runEnd');
 
 const OUTCOMES = ['applied', 'discarded', 'stopped', 'save_failed'];
 // Outcomes where the writer did not receive the edits.
@@ -49,6 +58,11 @@ const OUTCOME_WINDOW_MS = 30 * 60 * 1000;
 // per unit from a provider (images are real spend, an article draft is applied
 // live and takes an article slot).
 const HOLDABLE_CLASSES = new Set(['fullDocPass']);
+// QA R9 4 (G2): for a run whose editor reads the run's last message from the
+// server (runEndAck), a 2-credit command is held too. Held with fee 0, so a
+// /grammar run whose edits were discarded or could not be saved is free
+// (N19, N23: it kept its 2 credits with nothing saved, and said nothing).
+const RUN_END_HOLDABLE_CLASSES = new Set(['fullDocPass', 'inlineAction']);
 // Review (abuse): the editor's word is the only evidence that edits were thrown
 // away, and a modified client can say 'discarded' for every run and keep the
 // streamed text. So the reduced price is a courtesy with a ceiling: at most
@@ -96,7 +110,7 @@ function memoryStore() {
     ready: () => true,
     create: async (doc) => {
       const row = {
-        status: 'running', outcome: '', holdState: '', holdTxId: '', holdFull: 0, holdFee: 0, holdUntil: null,
+        status: 'running', outcome: '', holdState: '', holdTxId: '', holdFull: 0, holdFee: 0, holdCapFee: null, holdUntil: null,
         settledCredits: null, settledBy: '', stopRequestedAt: null, stopDiscard: false, userStopped: false,
         aborted: false, endedAt: null, outcomeAt: null, reviewRun: false, createdAt: new Date(),
         reduced: false, reducedAt: null, ownerSavedAt: null, settleNote: '', ...doc,
@@ -149,9 +163,9 @@ function ready() { try { return !!store.ready(); } catch { return false; } }
  * times out. QA R5 E1 made the detach real; holding it as before keeps a writer
  * who left and then discards on return at the small fee, never worse.
  */
-function isHoldable({ reviewRun, billingClass, full, fee }) {
+function isHoldable({ reviewRun, billingClass, full, fee, runEnd = false }) {
   if (!reviewRun) return false;
-  if (!HOLDABLE_CLASSES.has(billingClass)) return false;
+  if (!(runEnd ? RUN_END_HOLDABLE_CLASSES : HOLDABLE_CLASSES).has(billingClass)) return false;
   return Number(full) > Number(fee) && Number(fee) >= 0;
 }
 
@@ -292,13 +306,15 @@ async function markUndelivered(runId, now = Date.now()) {
  * @returns {boolean} true when the hold is durable; false means the caller must
  *   settle now, as before.
  */
-async function holdReservation(runId, { txId, full, fee, holdMs = HOLD_MS }) {
+async function holdReservation(runId, { txId, full, fee, capFee = null, holdMs = HOLD_MS }) {
   if (!runId || !txId || !ready()) return false;
   try {
     // An outcome that arrived before the stream ended (a Stop that raced the
     // last event) is honoured at once: no hold, the caller settles to it.
     const r = await store.update({ runId, outcome: '' }, {
       holdState: 'held', holdTxId: String(txId), holdFull: full, holdFee: fee,
+      // QA R9 4: the most a not-delivered run of a runEndAck editor costs.
+      holdCapFee: typeof capFee === 'number' && Number.isFinite(capFee) ? capFee : null,
       holdUntil: new Date(Date.now() + holdMs),
     });
     if (!r || r.matchedCount === 0) return false;
@@ -319,7 +335,75 @@ async function expireHold(runId) {
   if (!before) return { settled: false };
   await creditSvc().settle(before.holdTxId, before.holdFull);
   await store.update({ runId }, { settledCredits: before.holdFull });
+  // QA R9 4: settled as delivered, so the stored message says what it cost.
+  // QA R9 final review bill-02: the edits are marked applied only once the
+  // server saw the owner's save. Before that they exist only in the engine's
+  // copy (a detached run the catch-up has not offered yet).
+  const fresh = await store.findOne({ runId }).catch(() => null);
+  const saved = !!((fresh && fresh.ownerSavedAt) || before.ownerSavedAt);
+  await noteHoldSettled(before, { charged: before.holdFull, ...(saved ? { runState: 'applied' } : {}) });
   return { settled: true, credits: before.holdFull };
+}
+
+/**
+ * QA R9 final review bill-02: a runEndAck hold its timer settled in full
+ * (expireHold), then reported as not received inside the outcome window (the
+ * writer came back and dismissed the catch-up, or a late Cancel). G2: that
+ * costs 0 within the daily cap, the small fee past it or once the save
+ * landed, never the full class price. Gives back the difference once (the
+ * caller holds the run's outcome claim; settledBy moves timeout -> outcome).
+ * Null when there is nothing to adjust.
+ */
+async function adjustTimedOutHold(before, outcome, now = Date.now()) {
+  if (!NOT_DELIVERED.has(outcome) || before.holdState !== 'closed' || before.settledBy !== 'timeout') return null;
+  if (before.holdCapFee === null || before.holdCapFee === undefined) return null; // an older editor's hold: B74, unchanged
+  const settled = Number(before.settledCredits);
+  const svc = creditSvc();
+  if (!Number.isFinite(settled) || settled <= 0 || typeof svc.refundSettledPart !== 'function') return null;
+  const claimed = await store.claim({ runId: before.runId, settledBy: 'timeout' }, { settledBy: 'outcome' });
+  if (!claimed) return null;
+  const fresh = await store.findOne({ runId: before.runId }).catch(() => null);
+  const s = await reducedOrFull({ ...before, ownerSavedAt: (fresh && fresh.ownerSavedAt) || before.ownerSavedAt },
+    { full: before.holdFull, fee: before.holdFee, capFee: before.holdCapFee }, now);
+  const give = Math.max(0, settled - s.charged);
+  let back = 0;
+  if (give > 0) {
+    try {
+      back = (await svc.refundSettledPart(before.holdTxId, { settled, amount: give })).refunded || 0;
+    } catch (e) {
+      console.warn(`[ai-run] outcome adjustment failed for run ${before.runId}:`, e.message);
+    }
+  }
+  const charged = settled - back;
+  // The fee note only when the money moved to match it.
+  const note = charged === s.charged ? s.note : (before.settleNote || '');
+  await store.update({ runId: before.runId }, { settledCredits: charged, settleNote: note });
+  if (back > 0) console.log(`[credit] run ${before.runId} outcome=${outcome} after the hold timer: gave back ${back}, charged ${charged}`);
+  return { charged, reduced: charged < settled, note };
+}
+
+/**
+ * QA R9 4: a held run settled after its stream ended (timeout, recovery): the
+ * run's stored message (meta.runEnd) gets the charge and, when known, its
+ * state in the article. Only rows written for a runEndAck editor carry a
+ * message. Best effort: skipped without a database (unit tests use the memory
+ * store), never throws.
+ */
+async function noteHoldSettled(row, { charged, why = '', runState = null, outcome = '' } = {}) {
+  if (!row || !row.contentId || !row.runId || mongoose.connection.readyState !== 1) return;
+  try {
+    const threadService = require('./threadService');
+    const runEnd = require('./runEnd');
+    await threadService.updateRunEnd(row.contentId, row.runId, (prev, commandName) => ({
+      runEnd: outcome && NOT_DELIVERED.has(outcome)
+        ? runEnd.notAppliedRunEnd(prev, outcome, { charged, why }, commandName)
+        : runEnd.withCharge(prev, { charged, why }, commandName),
+      charged,
+      ...(runState ? { runState } : outcome && NOT_DELIVERED.has(outcome) ? { runState: 'not_applied' } : {}),
+    }));
+  } catch (e) {
+    console.warn('[ai-run] stored run message update failed:', e.message);
+  }
 }
 
 /**
@@ -336,7 +420,7 @@ async function recordOutcome({ runId, userId, contentId, outcome, now = Date.now
     ok: true, status: 200, recorded: false, outcome: r.outcome,
     charged: r.settledCredits, fee: r.holdFee || null, full: r.holdFull || null,
     reduced: r.settledBy === 'outcome' && NOT_DELIVERED.has(r.outcome) && r.settledCredits !== null && r.settledCredits < r.holdFull,
-    ...noteFields(r.settleNote || ''),
+    ...noteFields(r.settleNote || '', r.settledCredits),
   });
   if (run.outcome) return already(run);
 
@@ -370,17 +454,25 @@ async function recordOutcome({ runId, userId, contentId, outcome, now = Date.now
       charged = again ? again.settledCredits : charged;
       note = again ? (again.settleNote || '') : note;
     }
+  } else {
+    // QA R9 final review bill-02: the hold timer already settled it in full.
+    const adj = await adjustTimedOutHold(before, outcome, now);
+    if (adj) { charged = adj.charged; reduced = adj.reduced; note = adj.note; }
   }
   return {
     ok: true, status: 200, recorded: true, outcome, charged,
     fee: before.holdFee || null, full: before.holdFull || null, reduced,
-    ...noteFields(note),
+    ...noteFields(note, charged),
   };
 }
 
-function noteFields(note) {
+function noteFields(note, charged) {
   if (note === 'daily_limit') return { limited: true, note, message: LIMIT_MESSAGE };
   if (note === 'save_landed') return { limited: false, note, message: SAVED_MESSAGE };
+  // QA R9 4 (G2): settled at the small fee instead of in full; the message
+  // names the fee and why.
+  if (note === 'daily_limit_fee') return { limited: true, note, message: chargeLine({ charged, why: note }) };
+  if (note === 'save_landed_fee') return { limited: false, note, message: chargeLine({ charged, why: note }) };
   return {};
 }
 
@@ -417,13 +509,20 @@ async function claimReducedSlot(runId, userId, now = Date.now()) {
  *   - the user still has a reduced settlement left today.
  * Never above `full`, which is what the run cost before any of this existed.
  */
-async function reducedOrFull(row, { full, fee }, now = Date.now()) {
+async function reducedOrFull(row, { full, fee, capFee = null }, now = Date.now()) {
   const f = Math.max(0, Number(full) || 0);
   const low = Math.min(f, Math.max(0, Number(fee) || 0));
   if (low >= f) return { charged: f, reduced: false, note: '' };
-  if (row.ownerSavedAt) return { charged: f, reduced: false, note: 'save_landed' };
+  // QA R9 4 (G2): a runEndAck run past the cap, or with its edits saved, costs
+  // the stated small fee, never the full class price.
+  const cap = typeof capFee === 'number' && Number.isFinite(capFee) && capFee >= 0 ? Math.min(f, capFee) : null;
+  if (row.ownerSavedAt) {
+    return cap !== null ? { charged: cap, reduced: cap < f, note: 'save_landed_fee' } : { charged: f, reduced: false, note: 'save_landed' };
+  }
   const slot = await claimReducedSlot(row.runId, row.userId, now);
-  if (!slot.ok) return { charged: f, reduced: false, note: 'daily_limit' };
+  if (!slot.ok) {
+    return cap !== null ? { charged: cap, reduced: cap < f, note: 'daily_limit_fee' } : { charged: f, reduced: false, note: 'daily_limit' };
+  }
   return { charged: low, reduced: true, note: '' };
 }
 
@@ -435,7 +534,7 @@ async function settleClaimedHold(held, outcome, now = Date.now()) {
     // landed a moment before, so read that one field fresh.
     const fresh = await store.findOne({ runId: held.runId }).catch(() => null);
     s = await reducedOrFull({ ...held, ownerSavedAt: (fresh && fresh.ownerSavedAt) || held.ownerSavedAt },
-      { full: held.holdFull, fee: held.holdFee }, now);
+      { full: held.holdFull, fee: held.holdFee, capFee: held.holdCapFee }, now);
   }
   await creditSvc().settle(held.holdTxId, s.charged);
   await store.update({ runId: held.runId }, { settledCredits: s.charged, settleNote: s.note });
@@ -449,11 +548,11 @@ async function settleClaimedHold(held, outcome, now = Date.now()) {
  * outcome that arrived before the hold could be placed: may this run settle at
  * `fee` instead of `full`? Same two conditions as an outcome report.
  */
-async function reducedForRun(runId, userId, { full, fee }, now = Date.now()) {
+async function reducedForRun(runId, userId, { full, fee, capFee = null }, now = Date.now()) {
   if (!ready()) return { charged: Math.max(0, Number(full) || 0), reduced: false, note: '' };
   let row = null;
   try { row = await store.findOne({ runId }); } catch { /* treated as unknown */ }
-  const s = await reducedOrFull({ runId, userId: userId ? String(userId) : '', ownerSavedAt: row && row.ownerSavedAt }, { full, fee }, now);
+  const s = await reducedOrFull({ runId, userId: userId ? String(userId) : '', ownerSavedAt: row && row.ownerSavedAt }, { full, fee, capFee }, now);
   if (s.note) { try { await store.update({ runId }, { settleNote: s.note }); } catch { /* best effort */ } }
   return s;
 }
@@ -497,17 +596,22 @@ async function recoverHolds({ now = Date.now(), marginMs = RECOVERY_MARGIN_MS } 
     try {
       const held = await store.claim({ runId: row.runId, holdState: 'held' }, { holdState: 'closed', settledBy: 'recovery' });
       if (!held) continue;
+      // QA R9 4: each branch also brings the run's stored message in line
+      // with what it was charged (noteHoldSettled).
       if (held.outcome) {
         const s = await settleClaimedHold(held, held.outcome, now);
         if (s.reduced) out.reduced++; else out.full++;
+        await noteHoldSettled(held, { charged: s.charged, why: s.note, outcome: held.outcome, ...(held.outcome === 'applied' ? { runState: 'applied' } : {}) });
       } else if (held.ownerSavedAt) {
         await creditSvc().settle(held.holdTxId, held.holdFull);
         await store.update({ runId: held.runId }, { settledCredits: held.holdFull, settleNote: 'save_landed' });
         out.full++;
+        await noteHoldSettled(held, { charged: held.holdFull, runState: 'applied' });
       } else {
         await creditSvc().refund(held.holdTxId);
         await store.update({ runId: held.runId }, { settledCredits: 0, settleNote: 'recovery_refund' });
         out.refunded++;
+        await noteHoldSettled(held, { charged: 0 });
       }
     } catch (e) {
       console.warn(`[ai-run] hold recovery failed for run ${row.runId}:`, e.message);
@@ -533,7 +637,7 @@ async function outcomeFor(runId) {
 }
 
 module.exports = {
-  OUTCOMES, NOT_DELIVERED, HOLD_MS, OUTCOME_WINDOW_MS, HOLDABLE_CLASSES,
+  OUTCOMES, NOT_DELIVERED, HOLD_MS, OUTCOME_WINDOW_MS, HOLDABLE_CLASSES, RUN_END_HOLDABLE_CLASSES,
   isHoldable, creditsForOutcome, checkOutcome, shouldOfferCatchUp,
   startRun, readStopRequest, requestStop, markUserStopped, endRun, markUndelivered,
   holdReservation, expireHold, recordOutcome, outcomeFor,

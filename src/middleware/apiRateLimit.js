@@ -125,7 +125,11 @@ function skip(req) {
     url.startsWith('/api/observe') ||
     // Ghost-text autocomplete fires on every typing pause; own limiter
     // (workspaceRoutes autocompleteLimiter).
-    /\/ai\/autocomplete(?:\?|$)/.test(url);
+    /\/ai\/autocomplete(?:\?|$)/.test(url) ||
+    // QA R9 item 6: the editor's 3 s sync poll, and the term count a tab runs
+    // after taking in another tab's save. Two tabs of one writer would fill
+    // the per-user bucket and 429 the autosaves. Own limiters (workspaceRoutes).
+    /^\/api\/workspace\/[^/?]+\/content\/\d+\/(?:sync|score-terms)(?:\?|$)/.test(url);
 }
 
 /**

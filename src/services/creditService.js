@@ -1076,6 +1076,63 @@ async function refund(transactionId) {
   return { refunded: totalRefunded };
 }
 
+/**
+ * QA R9 final review bill-02: give back part of a reservation group that
+ * settle() already settled at `settled` credits. Used once per run, by
+ * aiRunLedger, when a held AI run that its timer settled in full is then
+ * reported as not received inside the outcome window (SPEC-R9 G2: never the
+ * full class price for edits the writer did not get). The caller claims the
+ * adjustment, so this is never repeated for a run.
+ *
+ * Pools are walked in settle()'s refund order (user free, org purchased,
+ * subscription). What settle() already gave back is skipped first, so each pool
+ * gets back at most what it still paid. Usage counters are reversed by the
+ * amount given back, as settle() does for its own refund.
+ *
+ * @param {string} transactionId - the reservation's primary transaction
+ * @param {{settled: number, amount: number}} opts
+ * @returns {{ refunded: number }}
+ */
+async function refundSettledPart(transactionId, { settled, amount } = {}) {
+  const want = Math.max(0, Math.floor(Number(amount) || 0));
+  if (!transactionId || want <= 0) return { refunded: 0 };
+  const tx = await CreditTransaction.findById(transactionId);
+  if (!tx || tx.status !== 'settled') return { refunded: 0 };
+  const groupId = tx.metadata?.groupId;
+  const group = groupId ? await CreditTransaction.find({ 'metadata.groupId': groupId, status: 'settled' }) : [tx];
+  const order = { user_free: 0, general: 1, subscription: 2 };
+  const sorted = [...group].sort((a, b) => (order[a.pool] ?? 9) - (order[b.pool] ?? 9));
+  const totalDeducted = sorted.reduce((sum, t) => sum + Math.abs(t.amount), 0);
+  // settle() gave back (deducted - settled) in this same order.
+  let skip = Math.max(0, totalDeducted - Math.max(0, Number(settled) || 0));
+  let left = Math.min(want, Math.max(0, totalDeducted - skip));
+  let refunded = 0;
+  for (const rtx of sorted) {
+    if (left <= 0) break;
+    let room = Math.abs(rtx.amount);
+    const done = Math.min(room, skip);
+    skip -= done;
+    room -= done;
+    const amt = Math.min(room, left);
+    if (amt > 0) {
+      await _refundToPool(rtx, amt);
+      left -= amt;
+      refunded += amt;
+    }
+  }
+  if (refunded > 0 && tx.organizationId) {
+    const { config } = await tierService.getOrgTierConfig(tx.organizationId);
+    const period = tierService.getPeriod(config?.creditLimitType || 'monthly');
+    await UsageTracker.increment(tx.organizationId, 'creditsUsed', period, -refunded);
+    const wsId = tx.metadata?.workspaceId;
+    const wsPeriod = tx.metadata?.wsBilledPeriod;
+    if (wsId && wsPeriod) {
+      await WorkspaceUsageTracker.increment(wsId, 'creditsUsed', wsPeriod, -refunded);
+    }
+  }
+  return { refunded };
+}
+
 // ─── Subscription / org-level grants ────────────────────────
 
 /**
@@ -1613,6 +1670,7 @@ module.exports = {
   RESERVE_MAX_ATTEMPTS,
   settle,
   refund,
+  refundSettledPart, // QA R9 final review bill-02
   sweepOrphanedPendingCredits,
   grantFreeCredits,
   grantFreeCreditsIfNew,

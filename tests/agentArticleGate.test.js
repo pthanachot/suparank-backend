@@ -617,11 +617,11 @@ async function runAgent({ content, quota, events, creditContext, body, abortAfte
     return engineCaps || { imageStorage: 'b2' };
   });
   let closeCb = null;
-  stub(writingEngine, 'startAgent', async (sessionId, goal, targetScore, maxIterations, signal, allowedTools, mode, preset, imagePass, imageBudget) => {
+  stub(writingEngine, 'startAgent', async (sessionId, goal, targetScore, maxIterations, signal, allowedTools, mode, preset, imagePass, imageBudget, editPolicy, maxWordLoss, extra) => {
     // Phase 2/4: the enforced whitelist, canonical mode and image-pass opt-in
     // are what actually reach the engine. Capturing them is how the wiring
-    // (not just the pure gate) stays pinned.
-    captured.startAgent = { allowedTools, mode, imagePass, imageBudget };
+    // (not just the pure gate) stays pinned. QA R9 8: and the named extras.
+    captured.startAgent = { allowedTools, mode, imagePass, imageBudget, extra };
     // Stand in for a stop-&-revert POST landing mid-run: that handler flips
     // this flag on the live registry entry, and the controller re-reads it
     // after the stream ends. Set here because the entry is registered before
@@ -1183,6 +1183,102 @@ test('B44: a freeform message in plan mode still runs (it refines the plan)', as
   void captured;
 });
 
+// ─── QA R9 8: plans only for new articles ────────────────────────────────
+// On an article with content, an open plan is closed before any gate, so no
+// command is paused by it (B99), and the engine is given chat mode with the
+// planning tools off (articleHasBody).
+const R9_BODY = [{ id: 'h', type: 'h1', text: 'AI search optimization' }, { id: 'p', type: 'p', text: 'This article already has content.' }];
+
+async function withPlanClose(close, fn) {
+  const saved = [['findOne', Plan.findOne], ['closeOpenPlansForExistingArticle', Plan.closeOpenPlansForExistingArticle]];
+  Plan.findOne = () => ({ select: async () => ({ _id: 'draft-r9' }) });
+  Plan.closeOpenPlansForExistingArticle = close;
+  try {
+    return await fn();
+  } finally {
+    for (const [k, v] of saved) Plan[k] = v;
+  }
+}
+
+test('QA R9 8: a command on an article with content and an open plan closes the plan first and runs', async () => {
+  let closes = 0;
+  const content = baseContent({ mode: 'plan', activePlanId: null, articleGeneratedAt: null, articleGeneratedPlanId: null, blocks: R9_BODY });
+  const { res, captured } = await withPlanClose(
+    async () => { closes++; return { closed: true, closedPlans: [{ _id: 'draft-r9', version: 2 }], mode: 'chat', revivedParent: null }; },
+    () => runAgent({
+      content,
+      quota: FREE_2_OF_3,
+      body: { goal: 'fix grammar', mode: 'sequential', commandName: 'grammar' },
+      creditContext: { estimatedCredits: 2 },
+      events: [{ type: 'complete', completion: { stopReason: 'done', documentChanged: false } }],
+    }),
+  );
+  assert.equal(closes, 1);
+  assert.notEqual(res.jsonBody?.code, 'PLAN_MODE_ACTIVE');
+  assert.ok(captured.startAgent, 'the command ran');
+  assert.equal(captured.pushedMode, 'chat');
+  assert.equal(content.mode, 'chat', 'the run sees the article as it is now');
+  // QA R9 5: /grammar is a scoped command; with no pick the engine reads its scope.
+  assert.deepEqual(captured.startAgent.extra, { articleHasBody: true, scope: { kind: 'typed', command: 'grammar' } });
+  const closedEvents = res.chunks.filter((c) => c.includes('"type":"plan_closed"'));
+  assert.equal(closedEvents.length, 1, 'the editor is told, once');
+  assert.match(closedEvents[0], /Plans are only used for new articles\. Your article was not changed\./);
+});
+
+test('QA R9 8: when the close fails, the command still runs and the engine still gets chat mode', async () => {
+  const realError = console.error;
+  console.error = () => {};
+  let out;
+  try {
+    out = await withPlanClose(
+      async () => { throw new Error('legacy plan'); },
+      () => runAgent({
+        content: baseContent({ mode: 'plan', activePlanId: null, articleGeneratedAt: null, articleGeneratedPlanId: null, blocks: R9_BODY }),
+        quota: FREE_2_OF_3,
+        body: { goal: 'fix grammar', mode: 'sequential', commandName: 'grammar' },
+        creditContext: { estimatedCredits: 2 },
+        events: [{ type: 'complete', completion: { stopReason: 'done', documentChanged: false } }],
+      }),
+    );
+  } finally {
+    console.error = realError;
+  }
+  const { res, captured } = out;
+  assert.notEqual(res.jsonBody?.code, 'PLAN_MODE_ACTIVE', 'not paused: PLAN_MODE_ACTIVE is for a new article only');
+  assert.ok(captured.startAgent);
+  assert.equal(captured.pushedMode, 'chat', 'engineSessionMode never gives plan mode to an article with content');
+  assert.equal(res.chunks.some((c) => c.includes('"plan_closed"')), false);
+});
+
+test('QA R9 8: a typed message on an article with content tells the engine; Write the draft does not', async () => {
+  // No open plan: nothing to close.
+  const realFindOne = Plan.findOne;
+  Plan.findOne = () => ({ select: async () => null });
+  let typed;
+  let draft;
+  try {
+    typed = await runAgent({
+      content: baseContent({ mode: 'chat', activePlanId: null, articleGeneratedAt: null, articleGeneratedPlanId: null, blocks: R9_BODY }),
+      quota: FREE_2_OF_3,
+      body: { goal: 'Outline for this article: H1 plus 5 H2 sections, about 1,500 words.', mode: 'freeform' },
+      events: [{ type: 'complete', completion: { stopReason: 'done', documentChanged: false } }],
+    });
+    // The draft of a half-written new article keeps its planning (the new-article flow).
+    draft = await runAgent({
+      content: baseContent({ blocks: R9_BODY }),
+      quota: { tier: 'professional', limit: 50, limitType: 'monthly', used: 1 },
+      events: [{ type: 'complete', completion: { stopReason: 'done', documentChanged: false } }],
+    });
+  } finally {
+    Plan.findOne = realFindOne;
+  }
+  assert.deepEqual(typed.captured.startAgent.extra, { articleHasBody: true });
+  assert.equal(typed.res.chunks.some((c) => c.includes('"plan_closed"')), false, 'nothing was closed, so nothing is said');
+  assert.ok(draft.captured.startAgent, 'the draft run started');
+  assert.equal(draft.captured.startAgent.mode, 'execute');
+  assert.deepEqual(draft.captured.startAgent.extra, { articleHasBody: false });
+});
+
 // ─── Plan draft run: NEW shape (mode "execute") vs OLD shape (sequential) ──
 // The editor now sends "Write the draft" and Continue as mode "execute"; old
 // tabs still send sequential with no commandName. Money, quota and the engine
@@ -1370,4 +1466,112 @@ test('a non-draft run never changes the mode', async () => {
     events: cutShort('done'),
   });
   assert.equal(captured.modeSet, null);
+});
+
+// ─── QA R9 5: command scope on the agent route ──────────────────────────────
+
+const threadService = require('../src/services/threadService');
+const SCOPE_BODY = [
+  { id: 'h', type: 'h1', text: 'Guide' },
+  { id: 'gaps', type: 'h2', text: 'Competitor gaps' },
+  { id: 'gp', type: 'p', text: 'The biggest gap is one missing table.' },
+  { id: 'links', type: 'h2', text: 'Links and sources' },
+  { id: 'lp', type: 'p', text: 'Answer engines read guides.' },
+];
+const scopeContent = () => baseContent({ mode: 'chat', activePlanId: null, articleGeneratedAt: null, articleGeneratedPlanId: null, blocks: SCOPE_BODY });
+
+// The thread writes of a run, captured (the thread flag is off in tests).
+async function withThreadRows(fn) {
+  const rows = [];
+  const scopes = [];
+  const names = ['getOrCreateActiveThread', 'appendMessage', 'setUserRowScope', 'recordTurns', 'markSteersApplied', 'maybeCompactThread'];
+  const saved = names.map((n) => [n, threadService[n]]);
+  threadService.getOrCreateActiveThread = async () => ({ _id: 't1' });
+  threadService.appendMessage = async (_t, row) => { rows.push(row); return { seq: rows.length - 1, threadId: 't1' }; };
+  threadService.setUserRowScope = async (_t, runId, scope) => { scopes.push({ runId, scope }); };
+  threadService.recordTurns = async () => {};
+  threadService.markSteersApplied = () => {};
+  threadService.maybeCompactThread = async () => {};
+  try {
+    return { ...(await fn()), rows, scopes };
+  } finally {
+    for (const [n, f] of saved) threadService[n] = f;
+  }
+}
+
+test('QA R9 5: a picked section that is no longer there is refused before any hold, free, with no trace', async () => {
+  const realWarn = console.warn;
+  console.warn = () => {};
+  let out;
+  try {
+    out = await withThreadRows(() => runAgent({
+      content: scopeContent(), quota: FREE_2_OF_3, creditContext: { estimatedCredits: 25 },
+      body: { goal: 'rewrite', mode: 'sequential', commandName: 'humanize', scope: { kind: 'section', startBlockId: 'gone', endBlockId: 'gone' } },
+      events: [],
+    }));
+  } finally {
+    console.warn = realWarn;
+  }
+  assert.equal(out.res.statusCode, 409);
+  assert.equal(out.res.jsonBody.code, 'SCOPE_STALE');
+  assert.match(out.res.jsonBody.error, /The section you picked is no longer in the article/);
+  assert.equal(out.captured.preDeduct, null, 'nothing reserved');
+  assert.equal(out.captured.startAgent, null, 'the engine was never called');
+  assert.equal(out.rows.length, 0, 'no thread row');
+  assert.equal(aiController.activeAgentRuns.size, 0, 'the run slot is freed');
+});
+
+test('QA R9 5: a picked section reaches the engine as verifiable spans, and the bubble gets it at once and after a reload', async () => {
+  const { res, captured, rows } = await withThreadRows(() => runAgent({
+    content: scopeContent(), quota: FREE_2_OF_3, creditContext: { estimatedCredits: 25 },
+    body: {
+      goal: 'TASK\n\nUser instruction: Link one source.', mode: 'sequential', commandName: 'external-link', displayLabel: '/external-link',
+      instruction: 'Link   one source.', scope: { kind: 'section', startBlockId: 'links', endBlockId: 'lp' },
+    },
+    events: [{ type: 'complete', completion: { stopReason: 'done', documentChanged: false } }],
+  }));
+  assert.deepEqual(captured.startAgent.extra.scope, {
+    kind: 'section', how: 'picked', command: 'external-link', label: 'Links and sources', desc: 'the "Links and sources" section',
+    heading: '## Links and sources', spans: [{ fromLine: 6, toLine: 9, first: '## Links and sources' }],
+  });
+  const init = res.chunks.find((c) => c.includes('"type":"session_init"'));
+  assert.match(init, /"scope":\{"kind":"section","label":"Links and sources","how":"picked"\}/);
+  const user = rows.find((r) => r.kind === 'user');
+  assert.equal(user.meta.instruction, 'Link one source.');
+  assert.equal(user.meta.scopeKind, 'section');
+  assert.equal(user.meta.scopeLabel, 'Links and sources');
+  assert.equal(user.meta.scopeBlockId, 'links');
+});
+
+test('QA R9 5: with no pick the engine reads the scope, and the run\'s user row is given it', async () => {
+  const { captured, rows, scopes, res } = await withThreadRows(() => runAgent({
+    content: scopeContent(), quota: FREE_2_OF_3, creditContext: { estimatedCredits: 2 },
+    body: { goal: 'TASK\n\nUser instruction: Fix the grammar in the Competitor gaps section.', mode: 'sequential', commandName: 'grammar', instruction: 'Fix the grammar in the Competitor gaps section.' },
+    events: [
+      { type: 'run_scope', scope: { kind: 'section', label: 'Competitor gaps', how: 'typed' } },
+      { type: 'complete', completion: { stopReason: 'done', documentChanged: false } },
+    ],
+  }));
+  assert.deepEqual(captured.startAgent.extra.scope, { kind: 'typed', command: 'grammar' });
+  assert.ok(res.chunks.some((c) => c.includes('"type":"run_scope"')), 'the engine event reaches the editor');
+  const user = rows.find((r) => r.kind === 'user');
+  assert.equal(user.meta.scopeKind, undefined, 'unknown until the engine reads it');
+  assert.equal(scopes.length, 1);
+  assert.deepEqual(scopes[0].scope, { scopeKind: 'section', scopeLabel: 'Competitor gaps' });
+});
+
+test('QA R9 5: an unknown heading the engine stops on settles at 0', async () => {
+  const line = 'Nothing was changed and you were not charged. This article has no heading called “Pricing”. Its headings are “Competitor gaps” and “Links and sources”. Pick one in “Apply to”, then run /humanize again.';
+  const { captured, rows } = await withThreadRows(() => runAgent({
+    content: scopeContent(), quota: FREE_2_OF_3, creditContext: { estimatedCredits: 25 },
+    body: { goal: 'TASK\n\nUser instruction: Rewrite only the Pricing section', mode: 'sequential', commandName: 'humanize', instruction: 'Rewrite only the Pricing section' },
+    events: [{ type: 'complete', fullText: line, completion: { stopReason: 'scope_not_found', documentChanged: false, closingSummary: line, finalText: line, scopeChoice: { reason: 'scope_not_found', named: 'Pricing', of: 2, headings: [] } } }],
+  }));
+  assert.equal(captured.preDeduct, 25);
+  assert.equal(captured.settle, null, 'not settled to a charge');
+  assert.equal(captured.refunded, 1, 'the reservation is refunded in full');
+  const reply = rows.find((r) => r.kind === 'assistant');
+  assert.equal(reply.meta.stopReason, 'scope_not_found');
+  assert.equal(reply.meta.charged, 0);
+  assert.match(reply.text, /This article has no heading called “Pricing”\./);
 });

@@ -212,6 +212,56 @@ function freeRetryInputsMatch(content) {
 // still free under D1).
 const INPUTS_CHANGED_MESSAGE = 'The last analysis did not finish. The keyword or settings changed since then, so the next run is a new analysis.';
 
+// ─── QA R9 item 2 (G7): the free-retry cap ─────────────────────
+// At most 3 free analysis retries per article in any 24 hours, counted
+// across transient failures, degraded runs and legacy rows that lost their
+// AI phrases. A free retry is a full analysis (SERP, crawl, LLM brief, AI
+// engines), and while a provider is down D3 used to offer it without limit.
+// The start times live in analysisFreeRetryLog (the last FREE_RETRY_CAP
+// kept, oldest first). retryFreeAvailable applies the cap, so getBenchmark
+// never offers a free button that the route then refuses.
+const FREE_RETRY_CAP = 3;
+const FREE_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000;
+// The card and the failed-analysis banner say this once the cap is reached
+// (the frontend twin is FREE_RETRIES_USED_UP in aiSearchState.ts).
+const FREE_RETRIES_USED_UP_MESSAGE = 'Free retries are used up for today. Try again tomorrow, or re-analyze (uses credits).';
+
+/** G7: free retries started within the last 24 hours. */
+function freeRetriesUsed(content, now = Date.now()) {
+  const log = Array.isArray(content?.analysisFreeRetryLog) ? content.analysisFreeRetryLog : [];
+  const cutoff = now - FREE_RETRY_WINDOW_MS;
+  return log.filter((t) => {
+    const ms = new Date(t).getTime();
+    return Number.isFinite(ms) && ms > cutoff;
+  }).length;
+}
+
+function freeRetryCapReached(content, now = Date.now()) {
+  return freeRetriesUsed(content, now) >= FREE_RETRY_CAP;
+}
+
+/**
+ * G7: the claim-time form of the cap, for the free retry's atomic claim.
+ * The log holds at most FREE_RETRY_CAP entries in order, so "fewer than 3 in
+ * the window" is "fewer than 3 entries, or the oldest is out of the window".
+ */
+function freeRetryCapFilter(now = Date.now()) {
+  const cutoff = new Date(now - FREE_RETRY_WINDOW_MS);
+  return {
+    $and: [{
+      $or: [
+        { [`analysisFreeRetryLog.${FREE_RETRY_CAP - 1}`]: { $exists: false } },
+        { 'analysisFreeRetryLog.0': { $lte: cutoff } },
+      ],
+    }],
+  };
+}
+
+/** G7: the $push that records one free retry start (the last 3 are kept). */
+function freeRetryLogPush(now = Date.now()) {
+  return { analysisFreeRetryLog: { $each: [new Date(now)], $slice: -FREE_RETRY_CAP } };
+}
+
 /** The fields to $set on Content for a failure. Never includes the raw text. */
 function failureFields(raw, forcedCode) {
   const code = isCode(forcedCode) ? forcedCode : classifyAnalysisFailure(raw);
@@ -235,7 +285,7 @@ function failureFields(raw, forcedCode) {
  *   analysisErrorMessage  string  friendly copy without any prefix, '' when not failed
  *   analysisRetryFree     boolean true → POST /retry-analysis (free); false → /reanalyze (paid)
  */
-function presentAnalysisError(content) {
+function presentAnalysisError(content, { ignoreCap = false } = {}) {
   const status = content?.analysisStatus;
   const stored = String(content?.analysisError || '');
   if (status !== 'failed') {
@@ -260,6 +310,16 @@ function presentAnalysisError(content) {
       analysisRetryFree: false,
     };
   }
+  // QA R9 item 2 (G7): the free retries for today are used up. No 'transient: '
+  // prefix either, so an older client does not offer the free route.
+  if (spec.retryFree && !ignoreCap && freeRetryCapReached(content)) {
+    return {
+      analysisError: FREE_RETRIES_USED_UP_MESSAGE,
+      analysisErrorCode: code,
+      analysisErrorMessage: FREE_RETRIES_USED_UP_MESSAGE,
+      analysisRetryFree: false,
+    };
+  }
   return {
     analysisError: (spec.retryFree ? FREE_PREFIX : '') + spec.message,
     analysisErrorCode: code,
@@ -269,15 +329,31 @@ function presentAnalysisError(content) {
 }
 
 /**
- * AI Search audit D3/D4: is a FREE retry available right now? True after a
- * free-class failure or a degraded run, while the inputs are unchanged.
- * Never while a run is in progress.
+ * AI Search audit D3/D4: would a FREE retry be due, before the G7 cap? True
+ * after a free-class failure or a degraded run, while the inputs are
+ * unchanged. QA R9 item 2: also for a legacy row whose AI phrases are
+ * missing (services/aiSearchRescore). Never while a run is in progress.
  */
-function retryFreeAvailable(content) {
+function retryFreeDue(content) {
   if (!content || IN_PROGRESS.includes(content.analysisStatus)) return false;
-  if (content.analysisStatus === 'failed') return presentAnalysisError(content).analysisRetryFree === true;
+  if (content.analysisStatus === 'failed') return presentAnalysisError(content, { ignoreCap: true }).analysisRetryFree === true;
   const bound = content.analysisRetryFreeInputs;
-  return !!(content.analysisDegraded && bound && sameAnalysisInputs(analysisInputsOf(content), bound));
+  if (content.analysisDegraded && bound && sameAnalysisInputs(analysisInputsOf(content), bound)) return true;
+  // Lazy: aiSearchRescore reads termPhraseGate, which reads this module.
+  return content.analysisStatus === 'ready' && require('./aiSearchRescore').legacyAiSearchMissing(content);
+}
+
+/**
+ * Is a FREE retry available right now? A due retry (retryFreeDue) while the
+ * G7 cap of 3 per 24 hours is not reached.
+ */
+function retryFreeAvailable(content, now = Date.now()) {
+  return retryFreeDue(content) && !freeRetryCapReached(content, now);
+}
+
+/** QA R9 item 2 (G7): a free retry is due but today's free retries are used up. */
+function freeRetriesUsedUp(content, now = Date.now()) {
+  return retryFreeDue(content) && freeRetryCapReached(content, now);
 }
 
 module.exports = {
@@ -285,10 +361,17 @@ module.exports = {
   FREE_PREFIX,
   IN_PROGRESS,
   INPUTS_CHANGED_MESSAGE,
+  FREE_RETRY_CAP,
+  FREE_RETRY_WINDOW_MS,
+  FREE_RETRIES_USED_UP_MESSAGE,
   classifyAnalysisFailure,
   failureFields,
   presentAnalysisError,
   analysisInputsOf,
   sameAnalysisInputs,
   retryFreeAvailable,
+  freeRetriesUsed,
+  freeRetriesUsedUp,
+  freeRetryCapFilter,
+  freeRetryLogPush,
 };

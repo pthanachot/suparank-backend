@@ -74,6 +74,12 @@ function createCredentialProbe({
   ttlMs = DEFAULT_TTL_MS,
   enabled = () => !underTest(),
   log = console,
+  // QA R9 item 2: every verdict goes to the ops alert (invalid, limit_reached
+  // open backend.openrouter.probe, ok closes it). Never the real-call alert:
+  // the key check can pass while completions still fail.
+  onVerdict = (status) => {
+    try { void require('./opsAlert').noteBackendProbe(status); } catch { /* alerts are best effort */ }
+  },
 } = {}) {
   let state = { status: 'unchecked', checkedAt: null };
   let inflight = null;
@@ -98,6 +104,9 @@ function createCredentialProbe({
         else if (status === 'limit_reached') log.error(`[credentials] ERROR: ${name} is accepted, but ${reason}. Content Audit, Writing Quality and the AI Tracker analyzer will fail until the limit is raised or the key is replaced.`);
         else log.warn(`[credentials] could not validate ${name}: ${reason}. This says nothing about the key itself.`);
       }
+      // QA R9 item 2: after every check, not only on a change, so a key that
+      // stays refused is re-announced (the alert throttles repeats).
+      onVerdict(status);
     })().catch(() => { /* probeOpenRouterKey never throws; belt and braces */ })
       .finally(() => { inflight = null; });
     return inflight;
@@ -108,6 +117,8 @@ function createCredentialProbe({
    * caller is never made to wait for it.
    */
   function getStatus() {
+    // No refresh runs for a missing key, so the ops check (services/opsAlertChecks)
+    // raises that one itself.
     if (!hasKey()) return { status: 'missing', checkedAt: null };
     if (!enabled()) return { status: 'unchecked', checkedAt: null };
     const age = state.checkedAt ? now() - Date.parse(state.checkedAt) : Infinity;

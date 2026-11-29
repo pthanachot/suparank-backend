@@ -105,6 +105,16 @@ connectDB()
       console.error('[startup] analysis recovery sweep failed:', e.message);
     }
 
+    // QA R9 item 2: copy the done-time AI Search snapshot of done articles into
+    // citabilityAtDone before any editor sends live snapshots (idempotent: only
+    // rows that have never had the field).
+    try {
+      const n = await require('./services/citabilityAtDone').migrateCitabilityAtDone();
+      if (n > 0) console.log(`[startup] citabilityAtDone backfilled on ${n} done article(s)`);
+    } catch (e) {
+      console.error('[startup] citabilityAtDone backfill failed:', e.message);
+    }
+
     // F4-13: refund orphaned pending CreditTransactions. When a scan crashes
     // between preDeduct and settle (process kill, OOM, server restart), the
     // pre-deducted credits stay locked in `pending` state forever. The sweep
@@ -740,6 +750,11 @@ cron.schedule('20 * * * *', async () => {
     console.error('[cron] restore resume scheduler error:', err.message);
   }
 }, { timezone: 'Etc/UTC' });
+
+// QA R9 item 2: every 15 minutes, the backend and SEO engine AI key checks
+// feed the ops alerts (services/opsAlertChecks), so a broken key alerts the
+// team without anyone reading /health.
+require('./services/opsAlertChecks').scheduleOpsChecks(cron);
 
 // Health check. DB drives the status code (liveness). E8: the writing-engine is
 // probed too, but NON-FATALLY — its reachability is reported for observability

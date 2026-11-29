@@ -147,7 +147,7 @@ let current = null;
 async function go(kind, {
   script = [], body = {}, content: contentOver = {}, creditContext = {}, env = {},
   quota = { tier: 'professional', limit: null, limitType: 'monthly', used: 0 },
-  disabledCommands, revertIntent = false, ledgerOver = {},
+  disabledCommands, revertIntent = false, ledgerOver = {}, startThrows = null,
 } = {}) {
   const saved = [];
   const stub = (obj, key, fn) => { saved.push([obj, key, obj[key]]); obj[key] = fn; };
@@ -210,7 +210,10 @@ async function go(kind, {
     return { body: scriptedBody(script, signalRef) };
   };
   stub(writingEngine, 'sendChatMessageStream', async (_s, _p, signal, _preset, opts) => { captured.engineOpts = opts; return startStream(signal); });
-  stub(writingEngine, 'startAgent', async (_s, _g, _t, _m, signal) => startStream(signal));
+  stub(writingEngine, 'startAgent', async (_s, _g, _t, _m, signal) => {
+    if (startThrows) throw startThrows; // QA R9 4: the engine cannot be reached
+    return startStream(signal);
+  });
 
   const res = makeRes();
   const req = {
@@ -1115,25 +1118,29 @@ test('REVIEW B54: /external-link deliverable counts new link targets only (slash
 const STUCK = { type: 'error', code: 'repeated_tool_failure', error: 'The AI got stuck on actions that keep failing, so the run was stopped. old_string not found' };
 const STUCK_DONE = { type: 'complete', completion: { stopReason: 'repeated_tool_failure' } };
 
-test('R6 F2: a review command that wrote and then hit an engine error settles at the small fee 2, is never offered again, and says so', async () => {
+// QA R9 4 (SPEC-R9 G2): nothing reached the article, as the server saw it, so
+// the run is free and its lines say so. It was the small fee 2, which a
+// 2-credit command took in full and never named (N23).
+test('R6 F2 + R9 4: a review command that wrote and then hit an engine error is free, is never offered again, and says so', async () => {
   await withRunLedger(async (store, box) => {
     const { ledger, res, captured } = await go('agent', { ...REVIEW, script: [U(100), DIFF, STUCK, STUCK_DONE] });
     box.ledger = ledger;
     assertLedgerInvariants(ledger, 'undelivered');
-    assert.equal(charged(ledger), 2, 'not the full 25');
+    assert.equal(charged(ledger), 0, 'nothing reached the article: free (R9 G2), not the fee 2');
     const events = sseEvents(res);
     const err = events.find((e) => e.type === 'error');
     assert.match(err.error, /Nothing from this run was applied\./);
     assert.doesNotMatch(err.error, /Edits already made are kept/);
-    assert.deepEqual(events.find((e) => e.type === 'run_settled'), { type: 'run_settled', charged: 2, full: 25, reason: 'undelivered' });
+    assert.deepEqual(events.filter((e) => e.type === 'run_settled'), [{ type: 'run_settled', charged: 0, full: 25, reason: 'free' }]);
+    assert.equal(events.some((e) => e.type === 'run_end'), false, 'an older editor (no runEndAck) gets no run_end');
     const run = store.rows.find((r) => r.runId === runIdOf(res));
     assert.equal(run.outcome, 'discarded', 'recorded as not received: the catch-up banner never offers it');
     assert.equal(run.holdState, '', 'settled at stream end, not held');
     const late = await report(store, runIdOf(res), 'applied');
     assert.equal(late.recorded, false, 'a later report changes nothing');
-    assert.equal(charged(ledger), 2);
+    assert.equal(charged(ledger), 0);
     const row = captured.appended.find((m) => m.kind === 'assistant');
-    assert.equal(row.text, 'The command stopped on an error before its edits were applied. Nothing was changed.');
+    assert.equal(row.text, 'The command stopped on an error before its edits were applied. Nothing was changed and you were not charged.');
     assert.equal(row.meta.docWrites, 0);
     assert.equal(row.meta.reverted, true);
   });
@@ -1165,4 +1172,279 @@ test('R6 F2 unchanged: a truncation (the editor applies the edits) keeps the pri
 test('R6 F2 old editor (no outcomeAck): settled at stream end as before', async () => {
   const { ledger } = await go('agent', { ...REVIEW, body: { ...REVIEW.body, outcomeAck: undefined }, script: [U(100), DIFF, STUCK, STUCK_DONE] });
   assert.equal(charged(ledger), 25);
+});
+
+// ═══ QA R9 4 (N22, N23): an editor that reads the run's last message (runEndAck) ═══
+// One run_end event after settlement, stored as the row's text; the engine's
+// error is not forwarded, so the editor applies what landed; nothing received
+// is free within the daily cap, the small fee past it, never the full price.
+const RUN_END = { ...REVIEW, body: { ...REVIEW.body, runEndAck: true } };
+const runEndOf = (res) => sseEvents(res).find((e) => e.type === 'run_end');
+const discardStop = () => ({
+  fn: () => {
+    // What POST /ai/stop {discard: true} does to a review run in flight.
+    const entry = aiController.activeAgentRuns.get(current.content._id.toString());
+    if (entry) { entry.userStopped = true; entry.discardIntent = true; entry.abort(); }
+  },
+});
+
+test('R9 4: an engine error after a write is not forwarded; the run is held and ends partial with one message, stored as shown', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res, captured } = await go('agent', { ...RUN_END, script: [U(100), DIFF, STUCK, STUCK_DONE] });
+    box.ledger = ledger;
+    assert.equal(sseEvents(res).some((e) => e.type === 'error'), false, 'the engine error is absorbed: run_end says it');
+    const end = runEndOf(res);
+    assert.equal(end.state, 'partial');
+    assert.equal(end.text, "Rewrite to sound natural: the AI made 1 edit. Its edits kept failing the command's checks. You were charged 25 credits. Run the command again to finish.");
+    assert.deepEqual({ held: end.held, ifApplied: end.ifApplied, ifNotReceived: end.ifNotReceived, charged: end.charged }, { held: true, ifApplied: 25, ifNotReceived: 0, charged: null });
+    assert.equal(closesOf(ledger).length, 0, 'held until the editor says what happened');
+    const run = store.rows.find((r) => r.runId === runIdOf(res));
+    assert.equal(run.outcome, '', 'not marked undelivered: the editor applies it');
+    assert.deepEqual({ fee: run.holdFee, capFee: run.holdCapFee }, { fee: 0, capFee: 2 });
+    const row = captured.appended.find((m) => m.kind === 'assistant');
+    assert.equal(row.text, end.text, 'the stored row is the message the chat showed');
+    assert.equal(row.meta.runEnd.state, 'partial');
+    assert.equal(row.meta.runState, 'pending');
+    assert.equal(row.meta.docWrites, 1);
+    const r = await report(store, runIdOf(res), 'applied');
+    assert.equal(r.charged, 25, 'partial work, applied: the class price, stated');
+  });
+});
+
+test('R9 4: held edits the writer discarded are free within the daily cap', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res } = await go('agent', { ...RUN_END, script: [U(100), DIFF, DONE] });
+    box.ledger = ledger;
+    assert.equal(runEndOf(res).text, 'Command complete. The AI made 1 edit. You were charged 25 credits.');
+    const r = await report(store, runIdOf(res), 'discarded');
+    assert.equal(r.charged, 0);
+    assertLedgerInvariants(ledger, 'discarded');
+    assert.equal(charged(ledger), 0);
+  });
+});
+
+test('R9 4: a 2-credit command is held too, and a save that failed is free (N19, N23)', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res } = await go('agent', { ...GRAMMAR, body: { ...GRAMMAR.body, outcomeAck: true, runEndAck: true }, script: [U(100), DIFF, DONE] });
+    box.ledger = ledger;
+    assert.equal(closesOf(ledger).length, 0, '/grammar is held for a runEndAck editor');
+    assert.equal(runEndOf(res).ifApplied, 2);
+    const r = await report(store, runIdOf(res), 'save_failed');
+    assert.equal(r.charged, 0);
+    assert.equal(charged(ledger), 0);
+  });
+  // An older editor: settled at stream end, as before.
+  const old = await go('agent', { ...GRAMMAR, body: { ...GRAMMAR.body, outcomeAck: true }, script: [U(100), DIFF, DONE] });
+  assert.equal(charged(old.ledger), 2);
+});
+
+test('R9 4: a Stop of a run whose edits were held is free within the daily cap, and its message says so', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res, captured } = await go('agent', { ...RUN_END, script: [U(100), DIFF, discardStop(), DONE] });
+    box.ledger = ledger;
+    assertLedgerInvariants(ledger, 'stopped');
+    assert.equal(charged(ledger), 0);
+    const end = runEndOf(res);
+    assert.equal(end.state, 'stopped');
+    assert.equal(end.text, 'Stopped. Nothing was changed. You were not charged.');
+    assert.equal(captured.appended.find((m) => m.kind === 'assistant').text, end.text);
+  });
+});
+
+// QA R9 final review bill-01: G2 keeps base plus images for an /image run
+// that bought images, also when the writer stops it on a runEndAck editor.
+test('R9 final review: a Stop of an /image run that bought images keeps base plus images, stated', async () => {
+  await withRunLedger(async (store, box) => {
+    const IMAGE_RUN_END = { ...IMAGE, body: { ...IMAGE.body, outcomeAck: true, runEndAck: true } };
+    const { ledger, res } = await go('agent', { ...IMAGE_RUN_END, script: [U(100), imageUsage(2), DIFF, discardStop(), DONE] });
+    box.ledger = ledger;
+    assertLedgerInvariants(ledger, 'stopped');
+    assert.equal(charged(ledger), 2 + 2 * 10, 'base plus the 2 images bought');
+    assert.match(runEndOf(res).text, /You were charged 22 credits\./);
+  });
+});
+
+test('R9 4: a run whose edits all failed ends with the five-part message and is free', async () => {
+  await withRunLedger(async (store, box) => {
+    const FACTS = { body: { goal: 'facts', mode: 'sequential', commandName: 'facts', outcomeAck: true, runEndAck: true }, disabledCommands: [], creditContext: { estimatedCredits: 25 } };
+    const failed = { type: 'complete', completion: {
+      stopReason: 'edits_failed', documentChanged: false, refusedEdits: 3, refusalRule: 'fact_figure_not_on_page',
+      outcome: { kind: 'facts', requested: 2, done: 0, failedEdits: 3, reasonCode: 'fact_figure_not_on_page' },
+    } };
+    const { ledger, res, captured } = await go('agent', { ...FACTS, script: [U(100), failed] });
+    box.ledger = ledger;
+    assert.equal(charged(ledger), 0);
+    const end = runEndOf(res);
+    assert.equal(end.state, 'failed');
+    assert.equal(end.text, "Add 2 statistics: 0 of 2 added. The figure wasn't on the page the AI read. You were not charged. Try asking for 1 statistic.");
+    const row = captured.appended.find((m) => m.kind === 'assistant');
+    assert.equal(row.text, end.text);
+    assert.equal(row.meta.runState, 'not_applied');
+  });
+});
+
+test('R9 4: no run_end for a typed run or an older editor, and their errors still reach the editor', async () => {
+  const typed = await go('agent', { body: { runEndAck: true }, script: [U(100), DIFF, STUCK, STUCK_DONE] });
+  assert.equal(runEndOf(typed.res), undefined);
+  assert.ok(sseEvents(typed.res).some((e) => e.type === 'error'));
+  await withRunLedger(async (store, box) => {
+    const old = await go('agent', { ...REVIEW, script: [U(100), DIFF, STUCK, STUCK_DONE] });
+    box.ledger = old.ledger;
+    assert.equal(runEndOf(old.res), undefined);
+    assert.ok(sseEvents(old.res).some((e) => e.type === 'error'));
+  });
+});
+
+test('R9 4: a thrown stream stores a minimal failed row for a runEndAck command and tells the editor', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res, captured } = await go('agent', { ...RUN_END, script: [U(100), { throw: new Error('socket hang up') }] });
+    box.ledger = ledger;
+    assert.equal(charged(ledger), 0);
+    const row = captured.appended.find((m) => m.kind === 'assistant');
+    assert.equal(row.text, "Rewrite to sound natural: nothing was changed. The AI service stopped responding. You were not charged. Try again in a minute.");
+    assert.equal(row.meta.runState, 'not_applied');
+    assert.equal(runEndOf(res).text, row.text);
+  });
+});
+
+test('R9 4: a failure before the stream began answers with an error and stores no row, as before', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res, captured } = await go('agent', { ...RUN_END, startThrows: new Error('engine unreachable') });
+    box.ledger = ledger;
+    assert.equal(charged(ledger), 0);
+    assert.equal(res.headersSent, false);
+    assert.ok(res.statusCode >= 400);
+    assert.equal(captured.appended.filter((m) => m.kind === 'assistant').length, 0, 'no row the editor never saw');
+  });
+});
+
+test('R9 4: /ai/chat tells the editor its run id (Undo is stored against it)', async () => {
+  const { res } = await go('chat', { script: [U(100), DIFF, DONE] });
+  const info = sseEvents(res).find((e) => e.type === 'run_info');
+  assert.match(info.runId, /^[0-9a-f-]{36}$/);
+});
+
+// ═══ QA R9 4 review ═══
+
+test('R9 4 review: a run that bounced off the engine busy lock gets no run_end, so the editor keeps its busy notice', async () => {
+  await withRunLedger(async (store, box) => {
+    const BUSY = { type: 'error', code: 'busy', error: 'another agent run is already in flight for this session' };
+    const { ledger, res, captured } = await go('agent', { ...RUN_END, script: [BUSY] });
+    box.ledger = ledger;
+    assert.equal(charged(ledger), 0);
+    assert.equal(runEndOf(res), undefined, 'no run message: the run never started');
+    assert.ok(sseEvents(res).some((e) => e.type === 'error' && e.code === 'busy'), 'the busy error still reaches the editor');
+    const row = captured.appended.find((m) => m.kind === 'assistant');
+    assert.ok(!row || !row.meta.runEnd, 'no stored run message either');
+  });
+});
+
+test('R9 4 review: a run cut short on the server (no Stop, no complete) is worded unfinished, never "Command complete"', async () => {
+  await withRunLedger(async (store, box) => {
+    // A server-side abort with no Stop from the writer (the run-time limit).
+    const serverAbort = { fn: () => { aiController.activeAgentRuns.get(current.content._id.toString())?.abort(); } };
+    const { ledger, res, captured } = await go('agent', { ...RUN_END, script: [U(100), DIFF, serverAbort, DONE] });
+    box.ledger = ledger;
+    const end = runEndOf(res);
+    assert.equal(end.state, 'partial');
+    assert.doesNotMatch(end.text, /Command complete/);
+    assert.match(end.text, /It stopped before it finished\./);
+    assert.equal(captured.appended.find((m) => m.kind === 'assistant').text, end.text);
+  });
+  await withRunLedger(async (store, box) => {
+    // The engine's stream ended with no complete and no error.
+    const { ledger, res } = await go('agent', { ...RUN_END, script: [U(100), DIFF] });
+    box.ledger = ledger;
+    const end = runEndOf(res);
+    assert.equal(end.state, 'partial');
+    assert.doesNotMatch(end.text, /Command complete/);
+    assert.match(end.text, /It stopped before it finished\./);
+  });
+});
+
+test('R9 4 review: a throw after the run was settled sends no second run_end and stores no "not charged" row', async () => {
+  await withRunLedger(async (store, box) => {
+    const realEndRun = aiRunLedger.endRun;
+    aiRunLedger.endRun = async () => { throw new Error('ledger write failed'); };
+    let out;
+    try {
+      out = await go('agent', { ...RUN_END, script: [U(100), DIFF, DONE] });
+    } finally {
+      aiRunLedger.endRun = realEndRun;
+    }
+    box.ledger = out.ledger;
+    const ends = sseEvents(out.res).filter((e) => e.type === 'run_end');
+    assert.equal(ends.length, 1, 'only the run\'s own message');
+    assert.equal(ends[0].state, 'done');
+    assert.equal(out.captured.appended.filter((m) => m.kind === 'assistant' && m.meta.stopReason === 'internal_error').length, 0);
+  });
+});
+
+// ═══ QA R9 3 (N20): a command whose fix landed, then the provider failed ═══
+// The engine ends such a run like a truncation: complete first, then an error
+// with a kept-edits code (engine kept_edits.go). A runEndAck editor applies
+// the held fix; an older editor does not know the code, stops at it and drops
+// the fix, so the run is not received and free.
+const KEPT_COMPLETE = { type: 'complete', completion: {
+  stopReason: 'api_error_after_edits', documentChanged: true,
+  outcome: { kind: 'fixes', done: 1, failedEdits: 0, reasonCode: 'service_error' },
+} };
+const KEPT_ERROR = { type: 'error', code: 'api_error_after_edits', error: 'The AI service is temporarily unavailable. Please try again.' };
+const clientPresenter = require('../src/services/clientPresenter');
+const GRAMMAR_RUN_END = { ...GRAMMAR, body: { ...GRAMMAR.body, outcomeAck: true, runEndAck: true } };
+const GRAMMAR_OLD_EDITOR = { ...GRAMMAR, body: { ...GRAMMAR.body, outcomeAck: true } };
+
+test('R9 3: a /grammar fix that landed before the provider failed reaches the editor as a truncation, is held at its price and says what happened', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res, captured } = await go('agent', { ...GRAMMAR_RUN_END, script: [U(100), DIFF, KEPT_COMPLETE, KEPT_ERROR] });
+    box.ledger = ledger;
+    const err = sseEvents(res).find((e) => e.type === 'error');
+    assert.equal(err.code, 'api_error_after_edits', 'forwarded as a truncation: the editor applies the held fix');
+    assert.doesNotMatch(err.error, /Nothing from this run was applied/);
+    const end = runEndOf(res);
+    assert.equal(end.state, 'partial');
+    assert.equal(end.text, 'Fix grammar: the AI made 1 edit. The AI service stopped responding. You were charged 2 credits. Try again in a minute.');
+    assert.deepEqual({ held: end.held, ifApplied: end.ifApplied }, { held: true, ifApplied: 2 });
+    assert.equal(closesOf(ledger).length, 0, 'held until the editor reports');
+    assert.equal(store.rows.find((r) => r.runId === runIdOf(res)).outcome, '', 'not marked undelivered');
+    const row = captured.appended.find((m) => m.kind === 'assistant');
+    assert.equal(row.text, end.text, 'the stored row is the message the chat showed');
+    assert.equal(row.meta.docWrites, 1);
+    const r = await report(store, runIdOf(res), 'applied');
+    assert.equal(r.charged, 2);
+  });
+});
+
+test('R9 3: an older editor stops at the kept-edits code, so the run is not received, free, and its lines say so', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res, captured } = await go('agent', { ...GRAMMAR_OLD_EDITOR, script: [U(100), DIFF, KEPT_COMPLETE, KEPT_ERROR] });
+    box.ledger = ledger;
+    assertLedgerInvariants(ledger, 'older editor');
+    assert.equal(charged(ledger), 0);
+    const events = sseEvents(res);
+    // The engine's own service sentence, as for api_error today; never a claim
+    // that the edits were kept.
+    const line = events.find((e) => e.type === 'error').error;
+    assert.equal(line, 'The AI service is temporarily unavailable. Please try again.');
+    const held = clientPresenter.presentEngineEvent({ type: 'error', code: 'api_error_after_edits', error: 'raw engine text' }, { holdsEdits: true, log: () => {} });
+    assert.match(held.error, /Nothing from this run was applied\./, 'any other engine text gets the held line');
+    assert.deepEqual(events.filter((e) => e.type === 'run_settled'), [{ type: 'run_settled', charged: 0, full: 2, reason: 'free' }]);
+    assert.equal(store.rows.find((r) => r.runId === runIdOf(res)).outcome, 'discarded', 'never offered again');
+    const row = captured.appended.find((m) => m.kind === 'assistant');
+    assert.equal(row.text, 'The command stopped on an error before its edits were applied. Nothing was changed and you were not charged.');
+    assert.equal(row.meta.reverted, true);
+  });
+});
+
+// N23: the old fee for this case was inlineAction (2), equal to /grammar's
+// price, so no run_settled was sent and the line never named the charge.
+test('R9 3 (N23): an older editor\'s /grammar that wrote and then ended on api_error settles at 0, and the editor is told', async () => {
+  await withRunLedger(async (store, box) => {
+    const API_ERROR = { type: 'error', code: 'api_error', error: 'The AI service is temporarily unavailable. Please try again.' };
+    const { ledger, res } = await go('agent', { ...GRAMMAR_OLD_EDITOR, script: [U(100), DIFF, API_ERROR] });
+    box.ledger = ledger;
+    assertLedgerInvariants(ledger, 'grammar api_error');
+    assert.equal(charged(ledger), 0);
+    assert.deepEqual(sseEvents(res).filter((e) => e.type === 'run_settled'), [{ type: 'run_settled', charged: 0, full: 2, reason: 'free' }]);
+  });
 });

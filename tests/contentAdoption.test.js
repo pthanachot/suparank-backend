@@ -24,6 +24,8 @@ const add = (f = {}) => Content.collection.insertOne({
   contentNumber: n++, title: 't', workspaceNumber: 1, targetKeywords: f.keywords ?? ['k'],
   createdVia: 'keyword', status: f.status ?? 'draft', analysisStatus: f.analysisStatus ?? 'idle',
   outlineEdit: f.outlineEdit, citabilitySnapshot: f.citability,
+  // QA R9 item 2: the done-time copy the report reads (absent = a row from before the field).
+  ...(f.atDone !== undefined ? { citabilityAtDone: f.atDone } : {}),
   appliedGscQueries: f.gsc ?? [], trackedPrompts: f.tracked ?? [],
   benchmark: f.benchmark, aiAnswerAnalysis: f.aeo,
   createdAt: new Date(), updatedAt: new Date(),
@@ -43,10 +45,13 @@ test('outline edit depth is grouped, with approvals as the denominator', async (
 });
 
 test('AEO coverage reports bands, not just an average', async () => {
-  await add({ status: 'done', citability: { covered: 0, total: 10 } });   // ignored every phrase
-  await add({ status: 'done', citability: { covered: 9, total: 10 } });   // used most
-  await add({ status: 'done', citability: { covered: 3, total: 10 } });   // partial
-  await add({ status: 'done', citability: { covered: 0, total: 0 } });    // nothing offered — excluded
+  // QA R9 item 2: the report reads the done-time copy (citabilityAtDone). The
+  // live citabilitySnapshot of the same rows differs and must be ignored.
+  const live = { covered: 10, total: 10 };
+  await add({ status: 'done', atDone: { covered: 0, total: 10 }, citability: live });   // ignored every phrase
+  await add({ status: 'done', atDone: { covered: 9, total: 10 }, citability: live });   // used most
+  await add({ status: 'done', atDone: { covered: 3, total: 10 }, citability: live });   // partial
+  await add({ status: 'done', atDone: { covered: 0, total: 0 }, citability: live });    // nothing offered, excluded
   // AI Search audit B12 / C6: only articles currently marked done count. A
   // reopened draft or an optimizing article keeping an old snapshot does not.
   await add({ status: 'draft', citability: { covered: 10, total: 10 } });
@@ -58,6 +63,17 @@ test('AEO coverage reports bands, not just an average', async () => {
   assert.equal(aeoPhrases.phrasesUsed, 12);
   assert.equal(aeoPhrases.articlesUsingNone, 1);
   assert.equal(aeoPhrases.articlesUsingMost, 1);
+});
+
+test('QA R9 item 2: a done row from before citabilityAtDone falls back to its snapshot', async () => {
+  // No citabilityAtDone field: D8 wrote citabilitySnapshot at the done transition.
+  await add({ status: 'done', citability: { covered: 4, total: 8 } });
+  // An empty done copy (marked done with nothing countable) counts as nothing offered.
+  await add({ status: 'done', atDone: { score: null, covered: null, total: null, at: null }, citability: { covered: 8, total: 8 } });
+  const { aeoPhrases } = await getAdoption();
+  assert.equal(aeoPhrases.articlesWithPhrases, 1);
+  assert.equal(aeoPhrases.phrasesOffered, 8);
+  assert.equal(aeoPhrases.phrasesUsed, 4);
 });
 
 test('acceptance counts articles, and says it has no offer denominator', async () => {

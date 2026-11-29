@@ -16,7 +16,10 @@ const notificationService = require('../services/notificationService');
 const {
   ANALYSIS_ERROR_CODES, IN_PROGRESS, classifyAnalysisFailure, failureFields, presentAnalysisError,
   analysisInputsOf, sameAnalysisInputs, retryFreeAvailable,
+  freeRetriesUsedUp, freeRetryCapFilter, freeRetryLogPush,
 } = require('../services/analysisErrors');
+// QA R9 item 2: the free re-score of legacy rows' stored AI answers.
+const aiSearchRescore = require('../services/aiSearchRescore');
 const { claimArticleSlot } = require('../services/articleQuotaService');
 const {
   servedBenchmark, servedContentBrief, servedCompetitorPages, targetKeywordList,
@@ -760,12 +763,14 @@ const hasKeywords = (content) => Array.isArray(content.targetKeywords)
  * `pending` under a new run id. Returns the run id, or null when another run
  * got there first or the route conditions no longer hold.
  */
-async function claimAnalysisRun(content, { conditions = {}, creditTxId = '', auditQuota = null } = {}) {
+async function claimAnalysisRun(content, { conditions = {}, creditTxId = '', auditQuota = null, freeRetryAt = null } = {}) {
   const runId = crypto.randomUUID();
   const now = new Date();
   const claimed = await Content.findOneAndUpdate(
     { _id: content._id, analysisStatus: { $nin: [...IN_PROGRESS] }, ...runIdFilter(content.analysisRunId), ...conditions },
     {
+      // QA R9 item 2 (G7): a free retry records its start, in the same write.
+      ...(freeRetryAt ? { $push: freeRetryLogPush(freeRetryAt) } : {}),
       $set: {
         analysisStatus: 'pending',
         analysisRunId: runId,
@@ -1504,6 +1509,9 @@ async function runAnalysis(contentId, opts = {}) {
       return;
     }
     console.log(`[analysis] completed for content ${contentId}${degradedParts.length ? ` (degraded: ${degradedParts.join(', ')})` : ''}`);
+    // QA R9 item 2: AI Search failing on 3 analyses in a row alerts the team
+    // (services/opsAlert, seo-engine.ai-search); an ok one closes the alert.
+    try { void require('../services/opsAlert').noteAiSearchOutcome(updates.aiSearchState && updates.aiSearchState.status); } catch { /* alerts are best effort */ }
 
     // AI Search audit D1-D3: only a COMPLETE re-analysis is paid for. A first
     // analysis or a free retry carries no bill and no audit; a degraded run is
@@ -1718,7 +1726,18 @@ async function startFreeAnalysis(req, res, mode, preloaded = null) {
   // whatever its topic, D1). AI Search re-trace N-A5: a free retry claims
   // only the inputs it was judged on, so a keyword PUT between this read and
   // the claim cannot get a free run of a new topic (D4).
-  const runId = await claimAnalysisRun(content, { conditions: firstAnalysis ? { analyzedAt: null } : claimedInputsFilter(content) });
+  // QA R9 item 2: a free retry also claims only while the G7 cap (3 per
+  // 24 h) holds, and records itself. A legacy row's retry claims only a row
+  // that is still legacy (no aiSearchState).
+  const now = Date.now();
+  const conditions = firstAnalysis
+    ? { analyzedAt: null }
+    : {
+      ...claimedInputsFilter(content),
+      ...freeRetryCapFilter(now),
+      ...(aiSearchRescore.legacyAiSearchMissing(content) ? { aiSearchState: null } : {}),
+    };
+  const runId = await claimAnalysisRun(content, { conditions, freeRetryAt: firstAnalysis ? null : now });
   if (!runId) return res.status(409).json({ ...IN_PROGRESS_BODY });
 
   // Fire-and-forget. No bill and no quota: nothing is charged or counted.
@@ -1850,6 +1869,19 @@ const getBenchmark = async (req, res) => {
     // C4/B5: the AI Search state, and whether the stored AI answers belong to
     // the article's current keyword, country and language.
     const view = aiSearchView(content);
+    // QA R9 item 2: a legacy row's stored answers are re-scored for free on
+    // load (services/aiSearchRescore). While that runs the status reads
+    // 'running' and the editor polls. retryFree: the card may offer a free
+    // retry. analysisFreeRetriesUsedUp: G7, today's free retries are used up.
+    const rescore = await aiSearchRescore.maybeStartRescore(content, { workspace: req.workspace });
+    // QA R9 item 2 (review): a running re-score is the free path for this
+    // legacy row. `content` was read before the claim, so a re-score that
+    // failed over 24 h ago and was claimed again just now still reads failed
+    // there, which would offer the full free retry beside the re-score.
+    const retryFree = !rescore.running && retryFreeAvailable(content);
+    const aiStatus = rescore.running && view.status.status !== 'running'
+      ? { ...view.status, status: 'running', reason: aiSearchRescore.RESCORE_RUNNING_REASON }
+      : view.status;
 
     res.json({
       analysisStatus: content.analysisStatus || 'idle',
@@ -1859,7 +1891,8 @@ const getBenchmark = async (req, res) => {
       ...presentAnalysisError(content),
       // AI Search audit D3/D4: also true after a degraded run, and only while
       // the inputs are those of the failed or degraded run.
-      analysisRetryFree: retryFreeAvailable(content),
+      analysisRetryFree: retryFree,
+      analysisFreeRetriesUsedUp: !rescore.running && freeRetriesUsedUp(content),
       // D1: the next analysis of an article that never reached ready is free.
       firstAnalysisFree: !hasBeenAnalysed(content),
       analysisRunId: content.analysisRunId || '',
@@ -1900,7 +1933,10 @@ const getBenchmark = async (req, res) => {
       // for a changed keyword in progress).
       aiConversations: view.serveAiData ? (content.aiConversations || []) : [],
       aiAnswerAnalysis: view.serveAiData ? (content.aiAnswerAnalysis || null) : null,
-      aiSearchStatus: view.status,
+      aiSearchStatus: {
+        ...aiStatus,
+        retryFree: aiSearchRescore.aiSearchRetryFree(content, aiStatus.status, { retryFree, running: rescore.running }),
+      },
       driftDetected: content.driftDetected || null, // Rec 10
       ...(tracking ? { tracking } : {}), // Rec 11 / C5 (absent when not tracking)
       trackingEligibility,

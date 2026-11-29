@@ -10,6 +10,12 @@
 
 const present = (name) => typeof process.env[name] === 'string' && process.env[name].trim() !== '';
 
+// QA R9 item 2: the SMTP relay utils/emailService sends through (every
+// transactional mail and the ops alert email).
+function smtpConfigured() {
+  return present('EMAIL_HOST') && present('EMAIL_USER') && present('EMAIL_PASSWORD');
+}
+
 function configStatus() {
   const cfsBaseUrlConfigured = present('EXPRESS_INTERNAL_BASE_URL') || present('PUBLIC_BASE_URL');
   return {
@@ -29,10 +35,16 @@ function configStatus() {
     analysisEngineUrlConfigured: present('ENGINE_URL'),
     stripeConfigured: present('STRIPE_SECRET_KEY'),
     imageStorageConfigured: present('B2_BUCKET') && present('B2_KEY_ID') && present('B2_APP_KEY'),
+    // The Brevo sender-domain API key (white-label sender domains), NOT mail
+    // delivery: mail goes out over SMTP (smtpConfigured below).
     emailConfigured: present('BREVO_API_KEY'),
+    // QA R9 item 2: mail delivery, and whether an ops alert email has a
+    // recipient (OPS_ALERT_EMAILS, or the ADMIN_EMAILS fallback).
+    smtpConfigured: smtpConfigured(),
+    opsAlertRecipientsConfigured: require('../services/opsAlert').configuredRecipients().length > 0,
     chatgptSearchKeyConfigured: present('CHATGPT_API_KEY'),
     serperKeyConfigured: present('SERPER_API_KEY'),
   };
 }
 
-module.exports = { configStatus };
+module.exports = { configStatus, smtpConfigured };

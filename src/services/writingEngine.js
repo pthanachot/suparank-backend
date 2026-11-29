@@ -178,9 +178,13 @@ async function pushImageStyle(sessionId, style, signal) {
 // whose answer is the reply itself. Forwarded as `reply_only` so the engine
 // runs the turn without document-mutating tools. Omitted when false, so an
 // older engine sees a byte-identical body.
+// opts.articleHasBody (QA R9 8): the article already has content, so the
+// engine offers no planning tools (services/planClosure.engineArticleHasBody).
+// Omitted when false, like reply_only; an older engine ignores the key.
 async function sendChatMessageStream(sessionId, prompt, signal, preset, opts = {}) {
   const payload = { prompt };
   if (opts.replyOnly === true) payload.reply_only = true;
+  if (opts.articleHasBody === true) payload.articleHasBody = true;
   const res = await fetch(`${WRITING_ENGINE_URL}/api/session/${sessionId}/chat`, {
     method: 'POST',
     headers: engineHeaders(preset ? { 'X-Model-Preset': preset } : {}),
@@ -206,8 +210,19 @@ async function sendChatMessageStream(sessionId, prompt, signal, preset, opts = {
  * @param {string[]} [allowedTools] - restrict agent to only these tools (e.g. ["EditTool"])
  * @returns {Promise<Response>} The raw fetch response (SSE stream)
  */
-async function startAgent(sessionId, goal, targetScore = 75, maxIterations = 5, signal, allowedTools, mode, preset, imagePass = false, imageBudget = 0, editPolicy = undefined, maxWordLoss = undefined) {
+// extra (QA R9): named run fields, so later ones do not grow the positional
+// list. extra.articleHasBody (item 8): as on the chat call above.
+async function startAgent(sessionId, goal, targetScore = 75, maxIterations = 5, signal, allowedTools, mode, preset, imagePass = false, imageBudget = 0, editPolicy = undefined, maxWordLoss = undefined, extra = {}) {
   const payload = { goal, targetScore, maxIterations };
+  // QA R9 final review bill-04: the stop reasons this backend knows beyond
+  // those of before R9. Without it the engine sends its failed-edit stop as
+  // edits_refused, which a backend from before R9 holds. Older engines ignore it.
+  payload.stopReasons = ['edits_failed'];
+  if (extra && extra.articleHasBody === true) payload.articleHasBody = true;
+  // QA R9 5: the command's scope (services/commandScope.js): line spans of a
+  // picked part, "whole", or "typed" for the engine to read. An older engine
+  // ignores the key and keeps its own readers.
+  if (extra && extra.scope && typeof extra.scope === 'object') payload.scope = extra.scope;
   // QA B33: the engine's run-level word-loss budget. 1 = none, sent for runs
   // that write the whole article (Auto-write, Regenerate, a plan draft), where
   // a new draft may be shorter than the old one. Absent = the engine derives

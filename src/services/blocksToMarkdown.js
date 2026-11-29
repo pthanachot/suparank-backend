@@ -149,7 +149,27 @@ function blocksToMarkdown(blocks, opts) {
 
   const lines = [];
 
+  // QA R9 5: one block's lines come from blockLines, so the line map below
+  // (blocksToMarkdownWithMap) reads exactly what this emits.
   blocks.forEach((b) => {
+    lines.push(...blockLines(b, opts));
+    lines.push('');
+  });
+
+  return lines.join('\n').trim();
+}
+
+/**
+ * The entries one block adds to the serializer's line list, without the blank
+ * entry that follows every block. An entry may hold "\n" (an FAQ answer, a
+ * code block, a toggle's content).
+ * @param {object} b
+ * @param {{audience?: 'engine'|'export'}} [opts]
+ * @returns {string[]}
+ */
+function blockLines(b, opts) {
+  const lines = [];
+  {
     const text = htmlInlineToMd(b.text, opts);
 
     switch (b.type) {
@@ -307,11 +327,48 @@ function blocksToMarkdown(blocks, opts) {
         lines.push(escapeBulletStart(text));
         break;
     }
-
-    lines.push('');
-  });
-
-  return lines.join('\n').trim();
+  }
+  return lines;
 }
 
-module.exports = { blocksToMarkdown, htmlInlineToMd, stripHtml, taskMarker, escapeLiteralTaskMarker, escapeBulletStart, TASK_MARKER_RE };
+/**
+ * QA R9 5: the engine markdown of blocks (byte-identical to blocksToMarkdown)
+ * and where each block sits in it: 0-based, half-open line ranges of
+ * `markdown.split('\n')`. "\n" inside an entry is counted (an FAQ answer, a
+ * code block, a toggle), and the lines the final trim() removes are taken off.
+ * A block that emits nothing has fromLine === toLine.
+ * @param {Array<object>} blocks
+ * @returns {{markdown: string, lines: string[], map: Array<{id: string, index: number, type: string, fromLine: number, toLine: number}>}}
+ */
+function blocksToMarkdownWithMap(blocks) {
+  if (!blocks || !Array.isArray(blocks)) return { markdown: '', lines: [''], map: [] };
+  const entries = [];
+  const raw = [];
+  blocks.forEach((b, index) => {
+    const bl = blockLines(b);
+    raw.push({ id: b && b.id != null ? String(b.id) : '', index, type: b && b.type, start: entries.length, count: bl.length });
+    entries.push(...bl);
+    entries.push('');
+  });
+  // Line of each entry: one line per entry plus the "\n" it holds.
+  const lineOf = new Array(entries.length + 1);
+  lineOf[0] = 0;
+  for (let k = 0; k < entries.length; k++) {
+    lineOf[k + 1] = lineOf[k] + 1 + (String(entries[k]).match(/\n/g) || []).length;
+  }
+  const joined = entries.join('\n');
+  const markdown = joined.trim();
+  const lead = joined.length - joined.trimStart().length;
+  const dropped = (joined.slice(0, lead).match(/\n/g) || []).length;
+  const lines = markdown.split('\n');
+  const clamp = (n) => Math.max(0, Math.min(lines.length, n - dropped));
+  // A block ends where its trailing blank entry starts.
+  const map = raw.map((r) => ({
+    id: r.id, index: r.index, type: r.type,
+    fromLine: clamp(lineOf[r.start]),
+    toLine: clamp(lineOf[r.start + r.count]),
+  }));
+  return { markdown, lines, map };
+}
+
+module.exports = { blocksToMarkdown, blocksToMarkdownWithMap, blockLines, htmlInlineToMd, stripHtml, taskMarker, escapeLiteralTaskMarker, escapeBulletStart, TASK_MARKER_RE };

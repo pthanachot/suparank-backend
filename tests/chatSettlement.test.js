@@ -30,11 +30,12 @@ function sseBody(events) {
   };
 }
 
-async function runChat({ events, body = {}, mode = 'chat', env = {} }) {
+async function runChat({ events, body = {}, mode = 'chat', env = {}, blocks = [] }) {
   const saved = [];
   const stub = (obj, key, fn) => { saved.push([obj, key, obj[key]]); obj[key] = fn; };
   const captured = { settle: null, refunded: 0, engineOpts: null, appended: [] };
-  const content = { _id: `c-${Math.random()}`, workspaceId: 'w1', contentNumber: 1, blocks: [], mode, targetKeywords: [] };
+  const content = { _id: `c-${Math.random()}`, workspaceId: 'w1', contentNumber: 1, blocks, mode, targetKeywords: [] };
+  captured.content = content;
   const savedEnv = {};
   for (const [k, v] of Object.entries(env)) { savedEnv[k] = process.env[k]; if (v === undefined) delete process.env[k]; else process.env[k] = v; }
 
@@ -152,6 +153,34 @@ test('replyOnly: forwarded to the engine, and bills 0 even if a diff slips throu
 test('replyOnly is strict boolean: a truthy string is a normal turn', async () => {
   const { captured } = await runChat({ body: { replyOnly: 'yes' }, events: [] });
   assert.deepEqual(captured.engineOpts, { replyOnly: false });
+});
+
+// QA R9 8: a chat turn (a reply-only command such as /meta-description) on an
+// article with content closes an open plan first, says so on the stream, and
+// tells the engine the article has content.
+test('QA R9 8: chat on an article with content closes its open plan first and tells the engine', async () => {
+  const saved = [['findOne', Plan.findOne], ['closeOpenPlansForExistingArticle', Plan.closeOpenPlansForExistingArticle]];
+  let closes = 0;
+  Plan.findOne = () => ({ select: async () => ({ _id: 'draft-r9' }) });
+  Plan.closeOpenPlansForExistingArticle = async () => { closes++; return { closed: true, closedPlans: [{ _id: 'draft-r9', version: 3 }], mode: 'chat', revivedParent: null }; };
+  let out;
+  try {
+    out = await runChat({
+      mode: 'plan',
+      blocks: [{ type: 'h1', text: 'Title' }, { type: 'p', text: 'This article already has content.' }],
+      body: { replyOnly: true },
+      events: [{ type: 'text_delta', textDelta: 'Meta description: ...' }, { type: 'complete', completion: { stopReason: 'done' } }],
+    });
+  } finally {
+    for (const [k, v] of saved) Plan[k] = v;
+  }
+  const { res, captured } = out;
+  assert.equal(closes, 1);
+  assert.equal(captured.content.mode, 'chat');
+  assert.deepEqual(captured.engineOpts, { replyOnly: true, articleHasBody: true });
+  const first = JSON.parse(res.chunks.join('').split('\n').find((l) => l.startsWith('data: ')).slice(6));
+  assert.equal(first.type, 'plan_closed');
+  assert.equal(first.message, 'Plans are only used for new articles. Your article was not changed.');
 });
 
 test('writingEngine.sendChatMessageStream sends reply_only only when true', async () => {

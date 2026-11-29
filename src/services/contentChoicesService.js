@@ -265,20 +265,26 @@ async function getAdoption() {
     Content.aggregate([
       // AI Search audit B12 / C6: only articles currently marked done. A
       // reopened draft (or one that never reached done) is not "marked done".
-      { $match: { $and: [LIVE, { status: 'done' }], 'citabilitySnapshot.total': { $gt: 0 } } },
+      { $match: { $and: [LIVE, { status: 'done' }] } },
+      // QA R9 item 2: the done-time copy (citabilityAtDone). citabilitySnapshot
+      // is now the live score. A done row from before the field (the boot
+      // backfill not run yet) falls back to its snapshot, which D8 wrote at
+      // the done transition.
+      { $addFields: { atDone: { $ifNull: ['$citabilityAtDone', '$citabilitySnapshot'] } } },
+      { $match: { status: 'done', 'atDone.total': { $gt: 0 } } },
       {
         $group: {
           _id: null,
           articles: { $sum: 1 },
-          covered: { $sum: '$citabilitySnapshot.covered' },
-          total: { $sum: '$citabilitySnapshot.total' },
+          covered: { $sum: '$atDone.covered' },
+          total: { $sum: '$atDone.total' },
           // Bands rather than an average: one article using 12 of 14 phrases
           // and another using 0 is a different story from two using 6.
-          none: { $sum: { $cond: [{ $eq: ['$citabilitySnapshot.covered', 0] }, 1, 0] } },
+          none: { $sum: { $cond: [{ $eq: ['$atDone.covered', 0] }, 1, 0] } },
           most: {
             $sum: {
               $cond: [
-                { $gte: [{ $divide: ['$citabilitySnapshot.covered', '$citabilitySnapshot.total'] }, 0.5] },
+                { $gte: [{ $divide: ['$atDone.covered', '$atDone.total'] }, 0.5] },
                 1, 0,
               ],
             },

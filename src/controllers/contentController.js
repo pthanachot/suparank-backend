@@ -20,6 +20,8 @@ const {
 } = require('../services/contentRevision');
 const { presentAnalysisError } = require('../services/analysisErrors');
 const { doneLockBody, isReopen, touchesContent, changesContent, dropContent } = require('../services/doneLock');
+// QA R9 item 2: the live AI Search snapshot and its done-time copy.
+const { citabilityUpdates } = require('../services/citabilityAtDone');
 const aiRunLock = require('../services/aiRunLock');
 const { taskMarker } = require('../services/blocksToMarkdown');
 const clientPresenter = require('../services/clientPresenter');
@@ -53,8 +55,10 @@ function toClientContent(doc) {
   const obj = typeof doc.toObject === 'function' ? doc.toObject() : { ...doc };
   // analysisCreditTxId (AI Search audit C2): an internal credit reservation id.
   // analysisAuditQuota (AI Search re-trace A3): internal usage-counter keys.
+  // QA R9 item 6: lastBodyEdit names the user who saved last; only the sync
+  // endpoint reads it, and it answers "by you or not", never the id.
   // eslint-disable-next-line no-unused-vars
-  const { favoritedBy, articleQuotaCtx, lastWriter, analysisCreditTxId, analysisAuditQuota, ...rest } = obj;
+  const { favoritedBy, articleQuotaCtx, lastWriter, analysisCreditTxId, analysisAuditQuota, lastBodyEdit, ...rest } = obj;
   // AI Search re-trace B13: contentBrief.pipelineCost is internal COGS (D9).
   // New analyses no longer store it; rows analysed before still hold it, and
   // GET, PUT, POST and the 409 conflict body all return this shape. Copied
@@ -424,27 +428,23 @@ const updateContent = async (req, res) => {
         };
       }
     }
-    // AI Search audit B12/C6/D8: the snapshot belongs to the done transition.
-    // The PUT that marks the article done stores a valid one, and a null,
-    // missing (an older editor with no countable phrases) or invalid one
-    // clears it, so an earlier analysis's numbers never survive. Reopening
-    // (back to draft) clears it. On any other PUT the key is ignored.
-    // AI Search re-trace N-B4: only on a REAL transition, read from the stored
-    // status. A stale tab (or an API client) that sends status 'done' for an
-    // article already done, or 'draft' for one already a draft, leaves the
-    // snapshot alone instead of clearing or re-stamping another tab's.
-    if (updates.status === 'done' || updates.status === 'draft') {
-      const stored = await Content.findOne(
-        { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) },
-        { status: 1 },
-        { lean: true },
-      );
-      const storedStatus = stored ? stored.status : undefined;
-      if (updates.status === 'done' && storedStatus !== 'done') {
-        updates.citabilitySnapshot = citabilitySnapshotFrom(req.body.citabilitySnapshot);
-      } else if (updates.status === 'draft' && storedStatus === 'done') {
-        updates.citabilitySnapshot = { ...EMPTY_CITABILITY_SNAPSHOT };
-      }
+    // QA R9 item 2 (owner decision, reverses AI Search audit D8): the
+    // snapshot is the CURRENT AI Search score, stored from any PUT that sends
+    // it (null or invalid clears it), and the done-time copy is
+    // citabilityAtDone (services/citabilityAtDone). AI Search re-trace N-B4
+    // still holds for that copy: only a REAL transition, read from the stored
+    // status, sets or clears it, so a stale tab that re-sends 'done' or
+    // 'draft' never re-stamps or clears another tab's.
+    {
+      const sent = req.body.citabilitySnapshot !== undefined ? citabilitySnapshotFrom(req.body.citabilitySnapshot) : undefined;
+      const stored = updates.status === 'done' || updates.status === 'draft'
+        ? await Content.findOne(
+          { workspaceId: workspace._id, contentNumber: Number(req.params.contentNumber) },
+          { status: 1, citabilitySnapshot: 1 },
+          { lean: true },
+        )
+        : null;
+      Object.assign(updates, citabilityUpdates({ nextStatus: updates.status, stored, sent }));
     }
 
     // Phase 11 version retention, the snapshot sanitiser and the snapshot image
@@ -512,11 +512,13 @@ const updateContent = async (req, res) => {
     // starts between this read and the write cannot be overwritten either.
     const aiLockChanges = (current) => changesContent(Content, asClientSees(current), updates, { pendingRehost });
     let aiOwnerRunSaved = null; // runId when the owner's changed body lands after its run ended
+    let ownsAiLock = false; // QA R9 item 6: this writer holds the AI run lock (an AI edit)
     if (touchesContent(updates)) {
       const lk = await aiRunLock.checkSave(Content, docFilter, writer, aiLockChanges);
       if (lk.status === 'refused') return res.status(409).json(lk.body);
       if (lk.status === 'neutral') dropContent(updates);
       if (lk.status === 'owner' && lk.changed) aiOwnerRunSaved = lk.runId;
+      ownsAiLock = lk.ownLock === true;
     }
 
     // Copy any base64 / engine-hosted images to B2 before saving.
@@ -604,15 +606,21 @@ const updateContent = async (req, res) => {
     // sync, or a done article's autosave once its unchanged body is dropped)
     // is not an edit. The article list shows and sorts by updatedAt ("last
     // edited"), so it must not move it, exactly as setFavorite does.
+    // QA R9 item 2: the AI Search score sync (citabilitySnapshot) is one of
+    // these numbers too, so it moves neither updatedAt nor the revision.
     const metricsOnly = () => {
       const keys = Object.keys(updates);
-      return keys.length > 0 && keys.every((k) => k === 'score' || k === 'wordCount');
+      return keys.length > 0 && keys.every((k) => k === 'score' || k === 'wordCount' || k === 'citabilitySnapshot');
     };
     const writeOnce = (guardDone) => {
       const body = touchesContent(updates);
+      // QA R9 item 6: every body write says who made it, for the other tabs'
+      // sync notice. Built on a copy, never on `updates`: a later dropContent
+      // retry is a non-body write and must not stamp it (nor stop being metricsOnly).
+      const bodySet = body ? { ...updates, lastBodyEdit: { source: ownsAiLock ? 'ai' : 'person', userId: String(req.user?.userId || ''), at: new Date() } } : updates;
       return Content.findOneAndUpdate(
         { ...docFilter, ...(body ? revisionFilter(baseRevision, writer) : {}), ...(guardDone ? { status: { $ne: 'done' } } : {}), ...(body ? aiRunLock.writeFilter(writer) : {}) },
-        body ? revisionUpdate(updates, writer) : { $set: updates },
+        body ? revisionUpdate(bodySet, writer) : { $set: updates },
         { new: true, runValidators: true, ...(metricsOnly() ? { timestamps: false } : {}) }
       );
     };
@@ -1261,10 +1269,21 @@ function answerAuditFailure(res, code) {
   return res.status(503).json({ code, message: copy.message, error: copy.message, retryable: copy.retryable });
 }
 
+// QA R9 item 2: the audits' side of the backend key alert (services/opsAlert).
+// Fire and forget, never in the request's way.
+function noteAuditAlert(kind, cause, detail) {
+  try {
+    const opsAlert = require('../services/opsAlert');
+    void (kind === 'success' ? opsAlert.noteBackendCallSuccess() : opsAlert.noteBackendCallFailure(cause, detail));
+  } catch { /* alerts are best effort */ }
+}
+
 async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, errorPrefix, tierQuota, idleTimeoutMs = AUDIT_IDLE_TIMEOUT_MS }) {
   const apiKey = openRouterKey();
   if (!apiKey) {
     console.error(`[${dbField}] ${errorPrefix}: no usable OPENROUTER_API_KEY on the backend, the provider was not called code=llm_auth cause=${keyDefect()}`);
+    // QA R9 item 2: tell the team (services/opsAlert). The writer copy is unchanged.
+    noteAuditAlert('failure', keyDefect(), 'no usable OPENROUTER_API_KEY');
     return answerAuditFailure(res, 'llm_auth');
   }
   const models = auditModels();
@@ -1325,6 +1344,9 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
     // it now (free).
     if (failure.code === 'llm_auth') {
       try { require('../services/credentialProbe').openRouterProbe.markSuspect(); } catch { /* health is best effort */ }
+      // QA R9 item 2: a refused real call opens the call alert (a moderation
+      // refusal of one text, input_flagged, does not). The writer copy is unchanged.
+      noteAuditAlert('failure', failure.cause, failure.line);
     }
     return answerAuditFailure(res, failure.code);
   }
@@ -1483,6 +1505,10 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
     }
     return;
   }
+
+  // QA R9 item 2: a completed call is what closes the call alert (the key
+  // check alone can pass while completions still fail).
+  noteAuditAlert('success');
 
   const auditResult = {
     overallScore: Math.min(100, Math.max(0, Math.round(parsed.overallScore || 0))),

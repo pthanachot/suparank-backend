@@ -13,6 +13,8 @@ const NOTIFICATION_TYPES = [
   'analysis.ready',
   'analysis.failed',
   'content.locked',
+  // QA R9 item 2: an operational alert for platform admins (services/opsAlert).
+  'ops.alert',
 ];
 
 const notificationSchema = new mongoose.Schema(

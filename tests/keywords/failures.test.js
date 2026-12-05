@@ -37,7 +37,7 @@ async function assertCleanFailure(world, before, res, label) {
   }
   await ledger.assertConservation(before, world.orgId, { settled: 0, label });
   await ledger.assertNoPendingTx({ organizationId: world.orgId }, label);
-  assert.equal(await UsageTracker.countDocuments({ organizationId: world.orgId }), 0, `${label}: quota consumed`);
+  assert.equal(((await UsageTracker.findOne({ organizationId: world.orgId }).lean())?.keywordSearches ?? 0), 0, `${label}: quota consumed`);
   assert.equal(await KeywordSearch.countDocuments({}), 0, `${label}: cache written`);
 }
 
@@ -100,7 +100,7 @@ describe('DataForSEO failure modes', () => {
     assert.equal(res.body.totalCount, 0);
     await ledger.assertConservation(before, world.orgId, { settled: 0, label: 'empty (0 rows → 0 credits)' });
     // KR-09 (approved 2026-11-25): no data delivered → no lookup spent, nothing in history.
-    assert.equal(await UsageTracker.countDocuments({ organizationId: world.orgId }), 0, 'empty result consumed quota');
+    assert.equal(((await UsageTracker.findOne({ organizationId: world.orgId }).lean())?.keywordSearches ?? 0), 0, 'empty result consumed quota');
     assert.equal(await KeywordResearchHistory.countDocuments({ workspaceId: world.ws._id }), 0, 'empty result written to history');
     const cached = await KeywordSearch.findOne({}).lean();
     assert.ok(cached, 'written, so a hot empty keyword does not re-bill the vendor every time');
@@ -126,7 +126,7 @@ describe('DataForSEO failure modes', () => {
     assert.equal(res.body.totalCount, 1);
     const row = res.body.relatedKeywords[0];
     assert.equal(row.keyword, 'bare keyword');
-    assert.equal(row.searchVolume, 0, 'missing volume defaults, never NaN/undefined');
+    assert.equal(row.searchVolume, null, 'missing volume is null (unknown), never NaN/undefined');
     assert.ok(Array.isArray(row.monthlySearches));
   });
 });
@@ -145,7 +145,7 @@ describe('Serper failure modes (/detail)', () => {
     assert.equal(res.body.error, 'Failed to get keyword detail', 'generic message (K5)');
     assert.ok(!JSON.stringify(res.body).includes('serper'), 'no vendor text leaked');
     assert.equal(await KeywordDetail.countDocuments({}), 0);
-    assert.equal(await UsageTracker.countDocuments({ organizationId: world.orgId }), 0);
+    assert.equal(((await UsageTracker.findOne({ organizationId: world.orgId }).lean())?.keywordSearches ?? 0), 0);
   });
 
   it('missing peopleAlsoAsk degrades to an empty PAA list', { timeout: 60_000 }, async () => {

@@ -97,7 +97,12 @@ describe('S2 — the 50-row billing cap', () => {
 describe('S3 — cache hits bill identically (documented policy)', () => {
   it('second identical lookup costs the same, calls NO vendor, and still consumes quota', { timeout: 60_000 }, async () => {
     const world = await seedWorld();
-    vendorMock.script({ dataforseo: [vendorMock.jsonReply(fx.dfsOk(4))] });
+    // KR trust fix (I): the fresh search also stores the seed SERP, so the
+    // cache hit below needs no vendor at all (not even Serper).
+    vendorMock.script({
+      dataforseo: [vendorMock.jsonReply(fx.dfsOk(4))],
+      serper: [vendorMock.jsonReply(fx.serperOk)],
+    });
 
     await search(await buildReq(world, { body: { keyword: 'cache me' } }), makeRes());
     const afterFirst = await ledger.snapshot(world.orgId);
@@ -176,7 +181,7 @@ describe('S6 — vendor failure charges nothing and consumes no quota', () => {
     assert.equal(res.statusCode, 500);
     await ledger.assertConservation(before, world.orgId, { settled: 0, label: 'S6' });
     await ledger.assertNoPendingTx({ organizationId: world.orgId }, 'S6');
-    assert.equal(await UsageTracker.countDocuments({ organizationId: world.orgId }), 0, 'no quota consumed');
+    assert.equal(((await UsageTracker.findOne({ organizationId: world.orgId }).lean())?.keywordSearches ?? 0), 0, 'no quota consumed');
     assert.equal(await KeywordSearch.countDocuments({}), 0, 'nothing cached');
   });
 });

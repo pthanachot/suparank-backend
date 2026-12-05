@@ -4,7 +4,8 @@ const KeywordDetail = require('../models/KeywordDetail');
 const KeywordResearchHistory = require('../models/KeywordResearchHistory');
 const {
   resolveCountry, fetchRelatedKeywords, fetchSerpResults, SUPPORTED_COUNTRIES,
-  DATAFORSEO_UNSUPPORTED_COUNTRIES,
+  DATAFORSEO_UNSUPPORTED_COUNTRIES, canonicalKeyword, normalizeStoredItem,
+  isNavigationalSerp, topSerpDomain,
 } = require('../services/keywordService');
 const tierService = require('../services/tierService');
 const creditService = require('../services/creditService');
@@ -79,11 +80,104 @@ function singleFlightSearch(key, work) {
  * vendor request: trimmed, inner whitespace runs collapsed to one space,
  * lowercased. "seo     tools" was sent verbatim, came back empty, spent a
  * lookup, and showed up in history looking identical to "seo tools" (HTML
- * collapses the spaces on render).
+ * collapses the spaces on render). KR trust fix (D): delegates to the ONE
+ * canonical function (keywordService.canonicalKeyword, which also folds
+ * Unicode forms) so the controller, the vendor seed and the row dedupe agree.
  */
 function normalizeKeyword(input) {
+  return canonicalKeyword(input);
+}
+
+/**
+ * Review fix: the key form used before the canonical fold (trim, collapse,
+ * lowercase only). History and cache rows written before this release still
+ * carry it for up to 14 days, and for keywords NFKC changes (full-width Latin,
+ * half-width katakana, the decomposed Thai ำ) it differs from the new key.
+ */
+function legacyKeyword(input) {
   return String(input).trim().replace(/\s+/g, ' ').toLowerCase();
 }
+
+// Bound for the fallback scan of one workspace's history in one country.
+const LEGACY_HISTORY_SCAN_LIMIT = 500;
+
+/**
+ * This workspace's history entry for a seed, found under its canonical key,
+ * else under its pre-release key. The request may already carry the canonical
+ * form (a URL written after the release for a pre-release row), so a last,
+ * bounded scan matches stored seeds that only FOLD to the canonical key.
+ * Returns the entry (its seedKeyword is the key its cache row uses) or null.
+ */
+async function findOwnHistory(workspaceId, rawKeyword, countryCode, extra = {}) {
+  const canonical = normalizeKeyword(rawKeyword);
+  const base = { workspaceId, country: countryCode, ...extra };
+  const direct = await KeywordResearchHistory.findOne({ ...base, seedKeyword: canonical });
+  if (direct) return direct;
+  const legacy = legacyKeyword(rawKeyword);
+  if (legacy !== canonical) {
+    const old = await KeywordResearchHistory.findOne({ ...base, seedKeyword: legacy });
+    if (old) return old;
+  }
+  // The scan is a fallback: it never fails a lookup and is skipped when the
+  // database is not connected (isolated tests stub only findOne).
+  if (mongoose.connection.readyState !== 1) return null;
+  try {
+    const candidates = await KeywordResearchHistory.find(base)
+      .select('seedKeyword country locked')
+      .limit(LEGACY_HISTORY_SCAN_LIMIT);
+    return candidates.find((h) => h.seedKeyword !== canonical && normalizeKeyword(h.seedKeyword || '') === canonical) || null;
+  } catch (err) {
+    console.warn('[keywordController] legacy history scan failed:', err.message);
+    return null;
+  }
+}
+
+/**
+ * KR trust fix (E) — same-workspace in-flight dedupe. Two tabs (or a double
+ * click) running the same search at once each reserved a lookup and each
+ * paid for the rows. The first request now does all the work (vendor call,
+ * history, quota, credits); a concurrent duplicate from the same workspace,
+ * for the same seed, country and quota source, awaits it and answers the
+ * same status and body with no history write, no quota and no charge.
+ * In-process, like the cross-tenant vendor single-flight below it.
+ */
+const _inFlightWorkspaceSearches = new Map();
+
+/** The one key for E: workspace, canonical seed, country code, quota source. */
+function workspaceSearchKey(workspace, seedKeyword, countryCode, quotaSource) {
+  return `${workspace?._id}|${seedKeyword}|${countryCode}|${quotaSource === 'free' ? 'free' : 'paid'}`;
+}
+
+/**
+ * Review fix: route middleware that runs BEFORE requireQuota and the credit
+ * gate on POST /search. Without it, at 49/50 a duplicate of a search already
+ * running in this workspace read the count the first request had just
+ * reserved (50) and got a 429, while the first request delivered the data.
+ * A duplicate of an in-flight search now shares its outcome here and never
+ * reaches the gates. Anything else (including invalid input) goes on to the
+ * gates and the controller exactly as before.
+ */
+async function serveInFlightDuplicate(req, res, next) {
+  try {
+    const { keyword, country } = req.body || {};
+    if (!req.workspace || !keyword || typeof keyword !== 'string' || !keyword.trim()
+      || keyword.trim().length > MAX_KEYWORD_LENGTH) {
+      return next();
+    }
+    const countryConfig = resolveCountry(typeof country === 'string' && country.trim() ? country : 'United States');
+    const key = workspaceSearchKey(req.workspace, normalizeKeyword(keyword), normalizeCountryCode(countryConfig.gl), req.body.quotaSource);
+    const existing = _inFlightWorkspaceSearches.get(key);
+    if (!existing) return next();
+    const shared = await existing;
+    return res.status(shared.status).json(shared.body);
+  } catch (err) {
+    console.error('[keywordController] serveInFlightDuplicate error:', err.message);
+    return next();
+  }
+}
+
+// KR trust fix (I): seed SERP freshness and the cache-hit Serper bound.
+const SEED_SERP_TIMEOUT_MS = 4000;
 
 /**
  * KR-09 — a result with nothing in it: no seed metrics AND no related rows.
@@ -108,6 +202,172 @@ function normalizeCountryCode(input) {
   // ISO alpha-2 aliases for gl values that differ from ISO.
   const ISO_TO_GL = { GB: 'UK' };
   return ISO_TO_GL[upper] || upper;
+}
+
+// ─── Seed SERP helpers (KR trust fix I) ─────────────────────────────────────
+
+/**
+ * The seed SERP is optional: it must never hold a search up. While the DB
+ * connection is not ready Mongoose would buffer these calls for 10 s, so they
+ * are skipped instead (the search itself still waits on its own queries).
+ */
+function detailCacheReady() {
+  return mongoose.connection.readyState === 1;
+}
+
+/** A fresh (14-day) KeywordDetail row for the seed, or null. */
+async function readFreshDetail(keyword, countryCode) {
+  if (!detailCacheReady()) return null;
+  try {
+    const doc = await KeywordDetail.findOne({
+      keyword,
+      country: countryCode,
+      fetchedAt: { $gte: new Date(Date.now() - CACHE_TTL_MS) },
+    }).lean();
+    return doc || null;
+  } catch (err) {
+    console.warn('[keywordController] seed SERP cache read failed:', err.message);
+    return null;
+  }
+}
+
+/**
+ * Fetch the seed's SERP from Serper and store it in KeywordDetail, so opening
+ * the seed's details afterwards is a free cache hit. Rejects on a Serper
+ * failure; a failed cache write is logged and ignored.
+ */
+async function fetchAndStoreSeedSerp(keyword, countryConfig, countryCode) {
+  const { organic, peopleAlsoAsk } = await fetchSerpResults(keyword, countryConfig.gl, countryConfig.languageCode);
+  if (!detailCacheReady()) return { organic, peopleAlsoAsk };
+  try {
+    await KeywordDetail.findOneAndUpdate(
+      { keyword, country: countryCode },
+      { serpResults: organic, paaQuestions: peopleAlsoAsk, fetchedAt: new Date() },
+      { upsert: true, new: true },
+    );
+  } catch (err) {
+    console.warn('[keywordController] seed SERP cache write failed:', err.message);
+  }
+  return { organic, peopleAlsoAsk };
+}
+
+/** The response's seedSerp block, or null when there is no SERP. */
+function buildSeedSerp(seedKeyword, serp) {
+  if (!serp) return null;
+  const organic = Array.isArray(serp.organic) ? serp.organic : [];
+  const paa = Array.isArray(serp.peopleAlsoAsk) ? serp.peopleAlsoAsk : [];
+  return {
+    paaQuestions: paa
+      .filter((q) => q && typeof q.question === 'string' && q.question.trim())
+      .map((q) => ({ question: q.question, snippet: q.snippet || '', link: q.link || '' })),
+    topDomain: topSerpDomain(organic),
+    navigational: isNavigationalSerp(seedKeyword, organic),
+  };
+}
+
+function serpFromDetail(detail) {
+  return detail ? { organic: detail.serpResults || [], peopleAlsoAsk: detail.paaQuestions || [] } : null;
+}
+
+/**
+ * Seed SERP for a cache-hit search: the KeywordDetail cache when fresh,
+ * otherwise one Serper call bounded at 4 s (the write to KeywordDetail still
+ * lands if Serper answers later). Never throws: no SERP is null.
+ */
+async function seedSerpForCacheHit(seedKeyword, countryConfig, countryCode) {
+  const detail = await readFreshDetail(seedKeyword, countryCode);
+  if (detail) return serpFromDetail(detail);
+  let timer = null;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('seed SERP timeout')), SEED_SERP_TIMEOUT_MS);
+    });
+    return await Promise.race([fetchAndStoreSeedSerp(seedKeyword, countryConfig, countryCode), timeout]);
+  } catch (err) {
+    console.warn(`[keywordController] seed SERP unavailable for "${seedKeyword}" (${countryCode}):`, err.message);
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * When the SERP shows the searcher wants one site, the RESPONSE (never the
+ * cache) labels the seed navigational and keeps the vendor's label as a
+ * secondary intent.
+ */
+function applyNavigationalIntent(seedMetrics, seedSerp) {
+  if (!seedMetrics || !seedSerp?.navigational) return seedMetrics;
+  const main = seedMetrics.searchIntent;
+  const secondary = (Array.isArray(seedMetrics.secondaryIntents) ? seedMetrics.secondaryIntents : [])
+    .filter((i) => i !== 'navigational');
+  if (main && main !== 'navigational' && !secondary.includes(main)) secondary.unshift(main);
+  return { ...seedMetrics, searchIntent: 'navigational', secondaryIntents: secondary };
+}
+
+/** KR trust fix (K): coverage counts over the seed + related rows served. */
+function coverageCounts(seed, related) {
+  const rows = [seed, ...(Array.isArray(related) ? related : [])].filter(Boolean);
+  return {
+    kdMissing: rows.filter((r) => r.keywordDifficulty == null).length,
+    cpcMissing: rows.filter((r) => r.cpc == null).length,
+    // No positive volume: a real 0 or no figure at all.
+    zeroVolume: rows.filter((r) => !(typeof r.searchVolume === 'number' && r.searchVolume > 0)).length,
+  };
+}
+
+/** The 429 body requireQuota sends, for a reservation lost to a concurrent request. */
+async function quotaExceededBody(req) {
+  const tq = req.tierQuota || {};
+  const quotaSource = req.body?.quotaSource;
+  let tier = null;
+  let displayName = null;
+  try {
+    const orgId = tq.orgId || req.workspace?.organizationId;
+    if (orgId) {
+      const resolved = await tierService.getOrgTierConfig(orgId);
+      tier = resolved.tier;
+      displayName = resolved.config?.displayName || null;
+    }
+  } catch { /* the body is still useful without the tier name */ }
+  const activeTier = quotaSource === 'free' ? 'free' : tier;
+  const body = {
+    error: quotaSource === 'free'
+      ? 'No free lifetime slots remaining for this feature'
+      : `${displayName || activeTier || 'Your'} plan limit reached for this feature`,
+    code: 'QUOTA_EXCEEDED',
+    quota: {
+      limit: tq.limit ?? null,
+      used: tq.limit ?? null,
+      tier: activeTier,
+      limitKey: 'maxKeywordLookupsPerMonth',
+      limitType: tq.period === 'lifetime' ? 'lifetime' : 'monthly',
+      upgradeHint: tier ? tierService._upgradeHint(tier, 'maxKeywordLookupsPerMonth') : null,
+    },
+  };
+  // orgTier: the org's REAL tier, for telemetry (W5: never the free slot's).
+  return { body, orgTier: tier };
+}
+
+const NO_DATA_BODY = Object.freeze({ seedMetrics: null, relatedKeywords: [], totalCount: 0, seedSerp: null });
+
+/**
+ * The fresh path's vendor work, shared across tenants by the single-flight:
+ * DataForSEO and (when the seed has no fresh KeywordDetail) Serper run in
+ * parallel. A Serper failure only means no seed SERP; a DataForSEO failure
+ * fails the search.
+ */
+async function fetchFreshSearch(seedKeyword, countryConfig, countryCode) {
+  const detail = await readFreshDetail(seedKeyword, countryCode);
+  const [dfs, serp] = await Promise.allSettled([
+    fetchRelatedKeywords(seedKeyword, countryConfig.countryName),
+    detail ? Promise.resolve(serpFromDetail(detail)) : fetchAndStoreSeedSerp(seedKeyword, countryConfig, countryCode),
+  ]);
+  if (dfs.status === 'rejected') throw dfs.reason;
+  if (serp.status === 'rejected') {
+    console.warn(`[keywordController] seed SERP unavailable for "${seedKeyword}" (${countryCode}):`, serp.reason?.message);
+  }
+  return { ...dfs.value, serp: serp.status === 'fulfilled' ? serp.value : null };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -150,6 +410,49 @@ async function searchKeywords(req, res) {
     const countryConfig = resolveCountry(typeof country === 'string' && country.trim() ? country : 'United States');
     const countryCode = normalizeCountryCode(countryConfig.gl);
 
+    // KR trust fix (E): a concurrent duplicate from the same workspace shares
+    // the first request's outcome and is not charged again.
+    const dedupeKey = workspaceSearchKey(workspace, seedKeyword, countryCode, req.body.quotaSource);
+    const existing = _inFlightWorkspaceSearches.get(dedupeKey);
+    if (existing) {
+      const shared = await existing;
+      return res.status(shared.status).json(shared.body);
+    }
+    const run = runSearch(req, { workspace, seedKeyword, countryConfig, countryCode });
+    _inFlightWorkspaceSearches.set(dedupeKey, run);
+    let outcome;
+    try {
+      outcome = await run;
+    } finally {
+      _inFlightWorkspaceSearches.delete(dedupeKey);
+    }
+    return res.status(outcome.status).json(outcome.body);
+  } catch (err) {
+    // K5: log the vendor's message server-side, return a generic one. The
+    // raw text could carry up to 300 chars of the DataForSEO/Serper response
+    // body (endpoint shapes, quota/account details) straight to the client.
+    console.error('[keywordController] searchKeywords error:', err.message);
+    return res.status(500).json({ error: 'Failed to search keywords' });
+  }
+}
+
+/**
+ * The search itself. Resolves to { status, body } and never rejects, so
+ * same-workspace duplicates (E) receive exactly what the first caller got.
+ */
+async function runSearch(req, { workspace, seedKeyword, countryConfig, countryCode }) {
+  let reserved = false;
+  const release = async () => {
+    if (!reserved) return;
+    reserved = false;
+    try {
+      await tierService.decrementQuota(req.tierQuota);
+    } catch (err) {
+      console.error('[keywordController] quota release failed:', err.message);
+    }
+  };
+
+  try {
     // Determine createdOnPlan for history entry
     let createdOnPlan = 'free';
     if (req.body.quotaSource === 'free') {
@@ -166,12 +469,47 @@ async function searchKeywords(req, res) {
       fetchedAt: { $gte: new Date(Date.now() - CACHE_TTL_MS) },
     });
 
-    if (cached) {
-      // KR-09: a negatively-cached "no data" row is served free, exactly like
-      // the fresh fetch that produced it.
-      if (hasNoData(cached.seedMetrics, cached.relatedKeywords)) {
-        return res.json({ seedMetrics: null, relatedKeywords: [], totalCount: 0 });
+    // KR-09: a negatively-cached "no data" row is served free, exactly like
+    // the fresh fetch that produced it.
+    if (cached && hasNoData(cached.seedMetrics, cached.relatedKeywords)) {
+      return { status: 200, body: { ...NO_DATA_BODY } };
+    }
+
+    // KR trust fix (F): reserve the lookup BEFORE serving rows, atomically and
+    // only while below the limit, so concurrent searches cannot overshoot it.
+    // Released below when the search delivers nothing or fails.
+    if (req.tierQuota) {
+      let allowed = true;
+      try {
+        allowed = await tierService.reserveQuota(req.tierQuota);
+        reserved = allowed;
+      } catch (err) {
+        // Fail open, like requireQuota does on a quota-check error.
+        console.error('[keywordController] quota reservation failed:', err.message);
       }
+      if (!allowed) {
+        const { body, orgTier } = await quotaExceededBody(req);
+        // Same denial telemetry requireQuota records (Wave 1, quota_denied).
+        recordObservation('quota_denied', {
+          action: 'keywordSearches',
+          gate: '429_quota',
+          tier: orgTier || '',
+          ...(req.body.quotaSource === 'free' ? { quotaSource: 'free' } : {}),
+          limitKey: body.quota.limitKey,
+          limitType: body.quota.limitType,
+          scope: 'org',
+          workspaceNumber: workspace.workspaceNumber,
+          orgId: req.tierQuota.orgId || workspace.organizationId || null,
+        }, req.user?.userId, req.user?.impersonatedBy);
+        return { status: 429, body };
+      }
+    }
+
+    if (cached) {
+      const plain = typeof cached.toObject === 'function' ? cached.toObject() : cached;
+      // KR trust fix (C): rows cached before the fix hold 0 for unknowns.
+      const seedMetrics = plain.seedMetrics ? normalizeStoredItem(plain.seedMetrics) : null;
+      const relatedKeywords = (plain.relatedKeywords || []).map(normalizeStoredItem).filter(Boolean);
 
       // Record in workspace history (fire-and-forget)
       // Reset locked=false so re-searching an old locked keyword unlocks it
@@ -181,32 +519,35 @@ async function searchKeywords(req, res) {
         { upsert: true },
       ).catch(() => {});
 
-      // Track quota only after successful result
-      if (req.tierQuota) {
-        await tierService.incrementQuota(req.tierQuota);
-      }
+      await chargeKeywordRows(req, relatedKeywords.length);
 
-      await chargeKeywordRows(req, (cached.relatedKeywords || []).length);
+      const seedSerp = buildSeedSerp(seedKeyword, await seedSerpForCacheHit(seedKeyword, countryConfig, countryCode));
 
       recordObservation('keyword_search', {
         workspaceNumber: workspace.workspaceNumber,
         country: countryCode,
-        rows: (cached.relatedKeywords || []).length,
+        rows: relatedKeywords.length,
         cacheHit: true,
+        ...coverageCounts(seedMetrics, relatedKeywords),
       }, req.user?.userId, req.user?.impersonatedBy);
 
-      return res.json({
-        seedMetrics: cached.seedMetrics,
-        relatedKeywords: cached.relatedKeywords,
-        totalCount: cached.totalCount,
-      });
+      return {
+        status: 200,
+        body: {
+          seedMetrics: applyNavigationalIntent(seedMetrics, seedSerp),
+          relatedKeywords,
+          totalCount: plain.totalCount ?? relatedKeywords.length,
+          seedSerp,
+        },
+      };
     }
 
     // Fetch from DataForSEO — deduplicated across concurrent identical
-    // requests so one vendor call serves them all (K6).
-    const { seed, related } = await singleFlightSearch(
+    // requests so one vendor call serves them all (K6). The seed SERP rides
+    // along in parallel (KR trust fix I).
+    const { seed, related, serp } = await singleFlightSearch(
       `${seedKeyword}|${countryCode}`,
-      () => fetchRelatedKeywords(seedKeyword, countryConfig.countryName),
+      () => fetchFreshSearch(seedKeyword, countryConfig, countryCode),
     );
 
     const totalCount = related.length;
@@ -241,13 +582,15 @@ async function searchKeywords(req, res) {
 
     // KR-09: no data delivered → no history row, no quota, no charge.
     if (hasNoData(seed, related)) {
+      await release();
       recordObservation('keyword_search', {
         workspaceNumber: workspace.workspaceNumber,
         country: countryCode,
         rows: 0,
         cacheHit: false,
+        ...coverageCounts(null, []),
       }, req.user?.userId, req.user?.impersonatedBy);
-      return res.json({ seedMetrics: null, relatedKeywords: [], totalCount: 0 });
+      return { status: 200, body: { ...NO_DATA_BODY } };
     }
 
     // Record in workspace history (fire-and-forget)
@@ -258,31 +601,34 @@ async function searchKeywords(req, res) {
       { upsert: true },
     ).catch(() => {});
 
-    // Track quota only after successful result
-    if (req.tierQuota) {
-      await tierService.incrementQuota(req.tierQuota);
-    }
-
     await chargeKeywordRows(req, totalCount);
+
+    const seedSerp = buildSeedSerp(seedKeyword, serp);
 
     recordObservation('keyword_search', {
       workspaceNumber: workspace.workspaceNumber,
       country: countryCode,
       rows: totalCount,
       cacheHit: false,
+      ...coverageCounts(seed, related),
     }, req.user?.userId, req.user?.impersonatedBy);
 
-    return res.json({
-      seedMetrics: seed,
-      relatedKeywords: related,
-      totalCount,
-    });
+    return {
+      status: 200,
+      body: {
+        seedMetrics: applyNavigationalIntent(seed, seedSerp),
+        relatedKeywords: related,
+        totalCount,
+        seedSerp,
+      },
+    };
   } catch (err) {
+    await release();
     // K5: log the vendor's message server-side, return a generic one. The
     // raw text could carry up to 300 chars of the DataForSEO/Serper response
     // body (endpoint shapes, quota/account details) straight to the client.
     console.error('[keywordController] searchKeywords error:', err.message);
-    return res.status(500).json({ error: 'Failed to search keywords' });
+    return { status: 500, body: { error: 'Failed to search keywords' } };
   }
 }
 
@@ -343,12 +689,11 @@ async function respondFromDetailCache(req, res, keyword, countryCode) {
 async function workspaceOwnsKeyword(workspaceId, keyword, from, countryCode) {
   if (!workspaceId || typeof from !== 'string' || !from.trim() || from.length > MAX_KEYWORD_LENGTH) return false;
   const seed = normalizeKeyword(from);
-  const hist = await KeywordResearchHistory.findOne({
-    workspaceId, seedKeyword: seed, country: countryCode, locked: { $ne: true },
-  }).select('_id').lean();
+  // Review fix: rows saved before the canonical fold are found too.
+  const hist = await findOwnHistory(workspaceId, from, countryCode, { locked: { $ne: true } });
   if (!hist) return false;
   if (keyword === seed) return true;
-  const search = await KeywordSearch.findOne({ seedKeyword: seed, country: countryCode })
+  const search = await KeywordSearch.findOne({ seedKeyword: hist.seedKeyword, country: countryCode })
     .select('relatedKeywords.keyword').lean();
   return !!search?.relatedKeywords?.some((r) => normalizeKeyword(r?.keyword || '') === keyword);
 }
@@ -555,13 +900,12 @@ async function getCachedResults(req, res) {
     // own-workspace history entry — i.e. this workspace ran (and was quota-
     // charged for) this exact search. 404 (not 403) on a missing entry so the
     // response doesn't reveal whether a global cache row exists.
-    const historyEntry = await KeywordResearchHistory.findOne({
-      workspaceId: workspace._id,
-      seedKeyword,
-      country: countryCode,
-    });
+    // Review fix: an entry saved before the canonical fold is still this
+    // workspace's own search; its stored key is the key its cache row uses.
+    const historyEntry = await findOwnHistory(workspace._id, kw, countryCode);
     if (!historyEntry) {
-      return res.status(404).json({ error: 'No cached results found' });
+      // KR trust fix (G): the client tells "never ran it" from "expired".
+      return res.status(404).json({ error: 'No saved results for this search', code: 'NOT_IN_HISTORY' });
     }
     // Downgrade-locked entries are not replayable (the sidebar renders them
     // unclickable; this is the server-side enforcement). Re-searching via
@@ -572,24 +916,37 @@ async function getCachedResults(req, res) {
 
     // Same freshness window as /search — without it, replay served rows the
     // TTL monitor hadn't deleted yet, making staleness timing-dependent.
+    const storedKey = historyEntry.seedKeyword || seedKeyword;
     const cached = await KeywordSearch.findOne({
-      seedKeyword,
+      seedKeyword: storedKey,
       country: countryCode,
       fetchedAt: { $gte: new Date(Date.now() - CACHE_TTL_MS) },
     });
 
     if (!cached) {
-      return res.status(404).json({ error: 'No cached results found' });
+      return res.status(404).json({ error: 'The saved results have expired', code: 'EXPIRED' });
     }
 
     recordObservation('keyword_history_replayed', {
       workspaceNumber: workspace.workspaceNumber,
     }, req.user?.userId, req.user?.impersonatedBy);
 
+    const plain = typeof cached.toObject === 'function' ? cached.toObject() : cached;
+    // KR trust fix (C): rows cached before the fix hold 0 for unknowns.
+    const seedMetrics = plain.seedMetrics ? normalizeStoredItem(plain.seedMetrics) : null;
+    const relatedKeywords = (plain.relatedKeywords || []).map(normalizeStoredItem).filter(Boolean);
+    // KR trust fix (I): replay never calls Serper; the seed SERP comes only
+    // from the KeywordDetail cache.
+    const seedSerp = buildSeedSerp(seedKeyword, serpFromDetail(
+      await readFreshDetail(seedKeyword, countryCode)
+      || (storedKey !== seedKeyword ? await readFreshDetail(storedKey, countryCode) : null),
+    ));
+
     return res.json({
-      seedMetrics: cached.seedMetrics,
-      relatedKeywords: cached.relatedKeywords,
-      totalCount: cached.totalCount,
+      seedMetrics: applyNavigationalIntent(seedMetrics, seedSerp),
+      relatedKeywords,
+      totalCount: plain.totalCount ?? relatedKeywords.length,
+      seedSerp,
     });
   } catch (err) {
     console.error('[keywordController] getCachedResults error:', err.message); // K5: generic to client
@@ -599,6 +956,7 @@ async function getCachedResults(req, res) {
 
 module.exports = {
   searchKeywords,
+  serveInFlightDuplicate,
   serveCachedDetail,
   getKeywordDetail,
   getSearchHistory,
@@ -608,4 +966,8 @@ module.exports = {
 };
 
 // Exported for tests only (Phase A / plan Part II) — not part of the API.
-module.exports.__test = { normalizeCountryCode, normalizeKeyword, hasNoData, singleFlightSearch, CACHE_TTL_MS };
+module.exports.__test = {
+  normalizeCountryCode, normalizeKeyword, hasNoData, singleFlightSearch, CACHE_TTL_MS,
+  applyNavigationalIntent, buildSeedSerp, coverageCounts,
+  legacyKeyword, findOwnHistory, workspaceSearchKey,
+};

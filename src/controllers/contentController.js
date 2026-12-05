@@ -205,7 +205,7 @@ const createContent = async (req, res) => {
   try {
     const workspace = req.workspace;
 
-    const { title, slug, description, blocks, targetKeywords, targetPageUrl, strikingSnapshot, country, device, language, score, wordCount, status, folder, platform, versions, deferAnalysis, targetWordCount } = req.body;
+    const { title, slug, description, blocks, targetKeywords, targetPageUrl, strikingSnapshot, country, device, language, score, wordCount, status, folder, platform, versions, targetWordCount } = req.body;
     if (targetWordCount !== undefined && !isValidTargetWordCount(targetWordCount)) {
       return res.status(400).json(INVALID_WORD_COUNT);
     }
@@ -288,14 +288,17 @@ const createContent = async (req, res) => {
         : 'blank',
     });
 
-    // Auto-trigger analysis if keywords are provided — unless the caller defers
-    // it. The article wizard defers so its Content Type step can persist the
-    // declared page type BEFORE analysis starts (runAnalysis reads
-    // content.contentType when calling the engine); it then starts analysis via
-    // the updateContent startAnalysis directive, which mirrors this trigger's
-    // billing exactly. Every other creation path keeps the auto-trigger.
+    // KR trust fix (decision 3): analysis starts at create ONLY when the caller
+    // asks for it (startAnalysis: true) and keywords are provided. It used to
+    // auto-start unless the caller sent deferAnalysis, so any creation path that
+    // forgot the flag counted an article and started a run the user had not
+    // confirmed. The article wizard creates first, lets its Content Type step
+    // persist the page type (runAnalysis reads content.contentType), then
+    // starts analysis via the updateContent startAnalysis directive, which
+    // mirrors this trigger's billing exactly. deferAnalysis is still accepted
+    // (older clients send it) and is now simply the default.
     let analysisBlocked = null;
-    if (!deferAnalysis && content.targetKeywords && content.targetKeywords.length > 0) {
+    if (req.body.startAnalysis === true && content.targetKeywords && content.targetKeywords.length > 0) {
       // Starting the analysis is what counts the article (QA B24). The limit
       // was checked by requireQuota a moment ago; the claim re-checks it only
       // to close the window where concurrent creates all passed that check.

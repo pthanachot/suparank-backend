@@ -168,6 +168,96 @@ async function decrementQuota(tierQuota) {
   }
 }
 
+/**
+ * One conditional, atomic +1 on `Model` (matched by `filter`), applied only
+ * while the counter is below `limit`. Creates the counter document when it
+ * does not exist yet; a concurrent creator (E11000) falls back to the
+ * conditional increment.
+ */
+async function _conditionalIncrement(Model, filter, key, limit) {
+  if (!(limit > 0)) return false;
+  const bump = () => Model.findOneAndUpdate(
+    { ...filter, [key]: { $lt: limit } },
+    { $inc: { [key]: 1 } },
+    { new: true }
+  ).lean();
+
+  // A few rounds cover the races: a concurrent request may create the
+  // document or move the count between our conditional update and the read.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (await bump()) return true;
+
+    const doc = await Model.findOne(filter).select(key).lean();
+    if (!doc) {
+      try {
+        await Model.create({ ...filter, [key]: 1 });
+        return true;
+      } catch (err) {
+        if (err?.code !== 11000) throw err;
+        continue; // another request created it first: retry the conditional +1
+      }
+    }
+    if (doc[key] == null) {
+      // Legacy document without this counter: $lt never matches a missing field.
+      const set = await Model.findOneAndUpdate(
+        { ...filter, [key]: { $exists: false } },
+        { $set: { [key]: 1 } },
+        { new: true }
+      ).lean();
+      if (set) return true;
+      continue;
+    }
+    if (doc[key] >= limit) return false;
+    // Below the limit: the count moved under us, so try again.
+  }
+  return false;
+}
+
+/**
+ * KR trust fix (F): reserve one count BEFORE the work, atomically, only while
+ * the count is below the limit. requireQuota reads the count and the
+ * controller used to increment it after success, so concurrent requests at
+ * 49/50 all passed the read and all counted (51+/50). Returns true when a
+ * count was reserved (or nothing limits this request) and false at the limit.
+ * Give a reservation back with decrementQuota when the work delivers nothing.
+ *
+ * @param {object} tierQuota - from req.tierQuota (set by requireQuota)
+ * @returns {Promise<boolean>}
+ */
+async function reserveQuota(tierQuota) {
+  if (!tierQuota?.counterKey) return true;
+  const key = tierQuota.counterKey;
+  if (tierQuota.limit == null) {
+    await incrementQuota(tierQuota);
+    return true;
+  }
+  let Model = null;
+  let filter = null;
+  if (tierQuota.isUserLevel && tierQuota.userId) {
+    Model = UserUsageTracker;
+    filter = { userId: tierQuota.userId };
+  } else if (tierQuota.orgId && tierQuota.period) {
+    Model = UsageTracker;
+    filter = { organizationId: tierQuota.orgId, period: tierQuota.period };
+  }
+  if (!Model) {
+    await incrementQuota(tierQuota);
+    return true;
+  }
+  const reserved = await _conditionalIncrement(Model, filter, key, tierQuota.limit);
+  if (reserved && tierQuota.workspaceId && tierQuota.workspacePeriod) {
+    // Review fix: the org/user count is already reserved. If this secondary
+    // per-workspace counter fails, the reservation must still be reported, or
+    // the caller would treat it as "not reserved" and never release it.
+    try {
+      await WorkspaceUsageTracker.increment(tierQuota.workspaceId, key, tierQuota.workspacePeriod);
+    } catch (err) {
+      console.error('[tierService] workspace counter increment failed:', err.message);
+    }
+  }
+  return reserved;
+}
+
 module.exports = {
   getOrgTier,
   getTierConfig,
@@ -175,6 +265,7 @@ module.exports = {
   getPeriod,
   incrementQuota,
   decrementQuota,
+  reserveQuota,
   clearTierCache,
   _upgradeHint,
   TIER_ORDER,

@@ -116,7 +116,7 @@ describe('the mapper genuinely READS each contracted path (perturbation)', () =>
     vendorMock.script({ dataforseo: [vendorMock.jsonReply(payload)] });
 
     const row = (await fetchRelatedKeywords('rename probe', 'United States', 'en')).related[0];
-    assert.equal(row.searchVolume, 0, 'a renamed field maps to 0 — silently, with no error');
+    assert.equal(row.searchVolume, null, 'a renamed field maps to null (unknown) — silently, with no error');
     // The perturbation tests above are what would catch this in review; this
     // case documents WHY they exist rather than asserting the bug is fine.
   });

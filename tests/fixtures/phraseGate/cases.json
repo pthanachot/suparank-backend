@@ -1463,6 +1463,34 @@
    "keyword": "seo audit checklist",
    "keep": true,
    "topic": "seo"
+  },
+  {
+   "term": "create customized",
+   "lang": "en",
+   "keyword": "crm for small business",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "content optimised",
+   "lang": "en",
+   "keyword": "seo content brief",
+   "keep": false,
+   "topic": "seo"
+  },
+  {
+   "term": "customized reports",
+   "lang": "en",
+   "keyword": "crm for small business",
+   "keep": true,
+   "topic": "seo"
+  },
+  {
+   "term": "image sized",
+   "lang": "en",
+   "keyword": "image seo",
+   "keep": true,
+   "topic": "seo"
   }
  ]
 }

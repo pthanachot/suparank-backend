@@ -97,6 +97,41 @@ function freeformRefusedLine(run) {
   if (r.refusalRule === 'invented_link') return FREEFORM_INVENTED_LINK_LINE;
   return FREEFORM_REFUSED_LINE;
 }
+/**
+ * QA R10 M3: a typed or chat run kept an edit after the engine took off its
+ * links to addresses it could not confirm (completion.unlinked, the engine's
+ * link_guard.go checkOrUnlink). The reply names them, at most
+ * UNLINKED_MAX_NAMES, then "and N more". TWIN: the frontend's unlinkedLine /
+ * withUnlinkedLine (EditorChatBar.tsx); the parts are compared by
+ * tests/refusalReasonsTwin.test.js.
+ */
+const UNLINKED_LEAD = 'I left';
+const UNLINKED_TAIL_ONE = 'unlinked because I could not confirm its address.';
+const UNLINKED_TAIL_MANY = 'unlinked because I could not confirm their addresses.';
+const UNLINKED_MAX_NAMES = 3;
+
+/** "I left Nimbus CRM and Orbit unlinked because …", or '' for none. */
+function unlinkedLine(names) {
+  const list = (Array.isArray(names) ? names : [])
+    .filter((n) => typeof n === 'string' && n.trim())
+    .map((n) => n.trim());
+  if (list.length === 0) return '';
+  const shown = list.slice(0, UNLINKED_MAX_NAMES);
+  const more = list.length - shown.length;
+  let joined = shown[0];
+  if (more > 0) joined = `${shown.join(', ')} and ${more} more`;
+  else if (shown.length > 1) joined = `${shown.slice(0, -1).join(', ')} and ${shown[shown.length - 1]}`;
+  return `${UNLINKED_LEAD} ${joined} ${list.length === 1 ? UNLINKED_TAIL_ONE : UNLINKED_TAIL_MANY}`;
+}
+
+/** The reply with the unlinked line after it, unless it already says "unlinked". */
+function withUnlinkedLine(text, names) {
+  const s = typeof text === 'string' ? text : '';
+  const line = unlinkedLine(names);
+  if (!line || /\bunlinked\b/i.test(s)) return s;
+  return s.trim() ? `${s.trim()} ${line}` : line;
+}
+
 /** A command run ended without writing anything. */
 const NO_CHANGES_LINE = 'No changes were made.';
 /** A command run whose edits landed. */
@@ -678,7 +713,9 @@ function storedCommandReply(run, modelText) {
   const text = typeof modelText === 'string' ? modelText : '';
   const r = run || {};
   if (r.commandRun) return commandRunReply(r, text);
-  if ((Number(r.docWrites) || 0) > 0) return text;
+  // QA R10 M3: a typed run that kept edits with unconfirmed links taken off
+  // says which.
+  if ((Number(r.docWrites) || 0) > 0) return withUnlinkedLine(text, r.unlinked);
   // A chat (freeform) run whose edits were ALL refused and that wrote nothing:
   // never store the model's claim of an edit. Twin of the frontend's
   // freeformRefusedReply.
@@ -699,4 +736,5 @@ module.exports = {
   settledFeeNote, FEE_NOTE_NO_NEW_LINKS, FEE_NOTE_NOTHING_NEW, FEE_NOTE_CHARGED,
   stoppedRunSummary, articleUsedSentence, ARTICLE_USED_FREE, ARTICLE_USED_MONTHLY,
   SAVE_FAILED_LEAD, unsavedRunLine, EDITS_FAILED_STOP, isRefusalStop,
+  UNLINKED_LEAD, UNLINKED_TAIL_ONE, UNLINKED_TAIL_MANY, UNLINKED_MAX_NAMES, unlinkedLine, withUnlinkedLine,
 };

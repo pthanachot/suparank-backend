@@ -161,3 +161,35 @@ test('R9: the new stops are clean endings, never an engine error', () => {
   const { isErrorStop } = require('../src/services/billing/computeSettlement');
   for (const stop of ['edits_failed', 'scope_not_found', 'scope_ambiguous']) assert.strictEqual(isErrorStop(stop), false, stop);
 });
+
+// ─── QA R10 M3: links the engine kept unlinked ───────────────────────────────
+test('R10 M3: the unlinked line names up to three, then counts the rest', () => {
+  const { unlinkedLine } = require('../src/services/commandRunReply');
+  assert.strictEqual(unlinkedLine(['Nimbus CRM']), 'I left Nimbus CRM unlinked because I could not confirm its address.');
+  assert.strictEqual(unlinkedLine(['Nimbus CRM', 'Orbit']), 'I left Nimbus CRM and Orbit unlinked because I could not confirm their addresses.');
+  assert.strictEqual(unlinkedLine(['A', 'B', 'C']), 'I left A, B and C unlinked because I could not confirm their addresses.');
+  assert.strictEqual(unlinkedLine(['A', 'B', 'C', 'D', 'E']), 'I left A, B, C and 2 more unlinked because I could not confirm their addresses.');
+  assert.strictEqual(unlinkedLine([]), '');
+  assert.strictEqual(unlinkedLine(undefined), '');
+  assert.strictEqual(unlinkedLine(['  ', 7, null]), '');
+});
+
+test('R10 M3: a typed run that wrote stores its text with the unlinked line, once', () => {
+  const run = { commandRun: false, docWrites: 2, documentChanged: true, stopReason: 'done', unlinked: ['Nimbus CRM'] };
+  assert.strictEqual(storedCommandReply(run, 'Added the tools list.'), 'Added the tools list. I left Nimbus CRM unlinked because I could not confirm its address.');
+  assert.strictEqual(storedCommandReply(run, ''), 'I left Nimbus CRM unlinked because I could not confirm its address.');
+  // The model already said so: not repeated.
+  assert.strictEqual(storedCommandReply(run, 'Added the list. Nimbus CRM is unlinked for now.'), 'Added the list. Nimbus CRM is unlinked for now.');
+  // No names: the text is stored exactly as before.
+  assert.strictEqual(storedCommandReply({ ...run, unlinked: undefined }, ' Added the list. '), ' Added the list. ');
+});
+
+test('R10 M3: the stream tap reports unlinked names from the completion event', () => {
+  const tap = makeUsageTap();
+  const ev = { type: 'complete', completion: { stopReason: 'done', documentChanged: true, unlinked: ['Nimbus CRM', 42, ' Orbit ', 'x'.repeat(200)] } };
+  tap.addChunk(Buffer.from(`data: ${JSON.stringify(ev)}\n\n`));
+  assert.deepStrictEqual(tap.snapshot().unlinked, ['Nimbus CRM', 'Orbit']);
+  const empty = makeUsageTap();
+  empty.addChunk(Buffer.from(`data: ${JSON.stringify({ type: 'complete', completion: { stopReason: 'done' } })}\n\n`));
+  assert.deepStrictEqual(empty.snapshot().unlinked, []);
+});

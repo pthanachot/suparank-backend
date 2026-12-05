@@ -313,6 +313,8 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
   // QA B125: the rule of the last refused edit (completion.refusalRule), a
   // stable category the stored row words in plain language.
   let refusalRule = '';
+  // QA R10 M3: link words a typed run kept unlinked (completion.unlinked).
+  let unlinked = [];
   // "Review before publishing": the engine's review_list event (article runs
   // only), or the same object on complete.completion.reviewList. The event is
   // forwarded untouched like every other non-error event; this only keeps a
@@ -443,6 +445,13 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
             if (typeof ev.completion.refusalRule === 'string' && /^[a-z_]{1,40}$/.test(ev.completion.refusalRule)) {
               refusalRule = ev.completion.refusalRule;
             }
+            // QA R10 M3: plain names only, capped, for the stored reply line.
+            if (Array.isArray(ev.completion.unlinked)) {
+              unlinked = ev.completion.unlinked
+                .filter((n) => typeof n === 'string' && n.trim() && n.length <= 120)
+                .slice(0, 50)
+                .map((n) => n.trim());
+            }
             // UX-2: capture the closing message only from clean "done" stops —
             // mirrors the FE's display gate (on truncation/stale exits the
             // engine's finalText may be mid-work narration).
@@ -556,7 +565,7 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
       return shown === ev ? rest : Buffer.from(`data: ${JSON.stringify(shown)}`, 'utf8');
     },
     snapshot() {
-      return { inputTokens, outputTokens, maxTurnInputTokens, model, docWrites, stopReason, images, imageModel, documentChanged, refusedEdits, refusedReason, refusalRule, editorStopsAtError };
+      return { inputTokens, outputTokens, maxTurnInputTokens, model, docWrites, stopReason, images, imageModel, documentChanged, refusedEdits, refusedReason, refusalRule, unlinked, editorStopsAtError };
     },
     // QA B54: the last full document the engine streamed (null when it sent none).
     lastDocumentContent() {
@@ -3529,6 +3538,7 @@ const agent = async (req, res) => {
           refusedEdits: t.refusedEdits,
           refusedReason: t.refusedReason,
           refusalRule: t.refusalRule,
+          unlinked: t.unlinked, // QA R10 M3
           // The run record's rule (runAborted above): a cancelled read can
           // resolve as a clean end of stream (B74), and that run was stopped.
           interrupted: runAborted,

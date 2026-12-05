@@ -121,9 +121,18 @@ test('no copy claims a notification nobody gets; llm_auth says what is true', ()
     assert.doesNotMatch(c.message, /notified|been alerted|been informed/i, code);
   }
   const { message, retryable } = p.ERROR_COPY.llm_auth;
-  assert.equal(message, 'The review could not run because of a problem on our side. You were not charged. Try again later.');
-  assert.doesNotMatch(message, /few minutes|in a minute|right now/, 'no promise of a quick recovery');
+  assert.equal(message, 'This review is unavailable right now because of a problem on our side. You were not charged.');
+  assert.doesNotMatch(message, /few minutes|in a minute/, 'no promise of a quick recovery');
   assert.equal(retryable, false, 'an immediate retry cannot succeed');
+});
+
+// QA R10 C1: the copy said "Try again later" while retryable was false, so
+// writers retried a review that could not run. It no longer asks for a retry.
+test('a non-retryable llm_auth does not tell the writer to try again', () => {
+  const { message, retryable } = p.ERROR_COPY.llm_auth;
+  assert.equal(retryable, false);
+  assert.doesNotMatch(message, /try again|retry/i);
+  assert.match(message, /You were not charged\./);
 });
 
 test('aiController no longer answers a catch block with the raw err.message', () => {

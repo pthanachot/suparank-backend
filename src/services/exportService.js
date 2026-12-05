@@ -38,16 +38,23 @@ const { blocksToMarkdown } = require('./blocksToMarkdown');
 const brandService = require('./brandService');
 const { createTarGz } = require('../utils/tar');
 const { safeHref } = require('../utils/sanitizeBlockHtml');
+const { cellInlineHtml } = require('./tableCellInline');
 const { toClientThreadMessage, presentThreadRows } = require('./threadService');
+const { foldLatin, LATIN_EXTRA } = require('./contextFs/slug');
+const { canonicalUrlOf, contentJsonLd } = require('./exportJsonLd');
 
 // ─── helpers ────────────────────────────────────────────────────────
 
 /** File-name-safe slug: ascii, hyphen-separated, capped short so composed tar
  *  paths (org-export prefix + content/tracker segment) stay well within the
- *  ustar 255-byte name+prefix budget. */
+ *  ustar 255-byte name+prefix budget. QA R10: an apostrophe joins the word
+ *  ("CRM's" -> "crms") and accented Latin letters fold ("ü" -> "u"), with the
+ *  same fold as the context-file slugs. */
 function slugify(s, max = 40) {
-  return String(s || '')
+  return foldLatin(s)
     .toLowerCase()
+    .replace(/[ßæœøđðłþ]/g, (c) => LATIN_EXTRA[c])
+    .replace(/['’]/g, '')
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, max) || 'untitled';
@@ -69,7 +76,7 @@ function escapeHtml(s = '') {
 // so text-bearing blocks are wrapped, not escaped. Plain-text fields (code, table
 // cells) ARE escaped.
 
-function renderBlockHtml(b) {
+function renderBlockHtml(b, opts = {}) {
   const t = b.text || '';
   switch (b.type) {
     case 'h1': case 'h2': case 'h3': case 'h4': case 'h5': case 'h6':
@@ -80,10 +87,12 @@ function renderBlockHtml(b) {
     case 'img':
       // width/height let the browser reserve the box before the image loads
       // (no layout shift), matching the editor's own HTML export.
+      // QA R10: every image after the first loads lazily (the first is
+      // usually the hero, the largest paint), as in the editor's export.
       return b.src
         ? `<figure><img src="${escapeHtml(b.src)}" alt="${escapeHtml(b.alt || '')}"${
             b.intrinsicWidth && b.intrinsicHeight ? ` width="${b.intrinsicWidth}" height="${b.intrinsicHeight}"` : ''
-          }></figure>`
+          }${opts.lazy ? ' loading="lazy"' : ''} decoding="async"></figure>`
         : '';
     case 'code': {
       const code = escapeHtml(b.codeData?.code || t);
@@ -110,11 +119,14 @@ function renderBlockHtml(b) {
       const alignAttr = (i) =>
         aligns[i] && aligns[i] !== 'left' ? ` style="text-align:${escapeHtml(aligns[i])}"` : '';
       const cap = b.tableData?.caption ? `<caption>${escapeHtml(b.tableData.caption)}</caption>` : '';
+      // QA R10 C3: a cell is text read as a small markdown subset (bold,
+      // italic, code, links with a checked URL); everything else is escaped.
+      // Same renderer as the editor's HTML export (tableCellInline).
       const th = headers.length
-        ? `<thead><tr>${headers.map((c, i) => `<th${alignAttr(i)}>${escapeHtml(c)}</th>`).join('')}</tr></thead>`
+        ? `<thead><tr>${headers.map((c, i) => `<th${alignAttr(i)}>${cellInlineHtml(c)}</th>`).join('')}</tr></thead>`
         : '';
       const tb = rows
-        .map((r) => `<tr>${(Array.isArray(r) ? r : []).map((c, i) => `<td${alignAttr(i)}>${escapeHtml(c)}</td>`).join('')}</tr>`)
+        .map((r) => `<tr>${(Array.isArray(r) ? r : []).map((c, i) => `<td${alignAttr(i)}>${cellInlineHtml(c)}</td>`).join('')}</tr>`)
         .join('');
       return `<table>${cap}${th}<tbody>${tb}</tbody></table>`;
     }
@@ -131,6 +143,7 @@ function renderBlocksHtml(blocks = []) {
   blocks = (blocks || []).filter(Boolean); // tolerate null slots persisted in blocks[]
   const out = [];
   let i = 0;
+  let images = 0; // images written so far: only the first loads eagerly
   while (i < blocks.length) {
     const type = blocks[i].type;
     if (type === 'li' || type === 'ol') {
@@ -149,7 +162,9 @@ function renderBlocksHtml(blocks = []) {
       }
       out.push(task ? `<ul class="contains-task-list">\n${items.join('\n')}\n</ul>` : `<${tag}>\n${items.join('\n')}\n</${tag}>`);
     } else {
-      out.push(renderBlockHtml(blocks[i]));
+      const isImage = blocks[i].type === 'img' && !!blocks[i].src;
+      out.push(renderBlockHtml(blocks[i], { lazy: isImage && images > 0 }));
+      if (isImage) images++;
       i++;
     }
   }
@@ -158,13 +173,18 @@ function renderBlocksHtml(blocks = []) {
 
 function contentToHtmlDoc(content, blocks = content.blocks) {
   const title = escapeHtml(content.title || 'Untitled');
+  // QA R10: a canonical only when the article's real address is known, and
+  // schema.org Article (+ FAQPage) JSON-LD, like the editor's HTML export.
+  const canonicalUrl = canonicalUrlOf(content);
+  const canonicalTag = canonicalUrl ? `<link rel="canonical" href="${escapeHtml(canonicalUrl)}">\n` : '';
+  const jsonLd = contentJsonLd(content, (blocks || []).filter(Boolean), canonicalUrl);
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title}</title>
-</head>
+${canonicalTag}${jsonLd ? `${jsonLd}\n` : ''}</head>
 <body>
 <h1>${title}</h1>
 ${renderBlocksHtml(blocks || [])}

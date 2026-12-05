@@ -124,6 +124,12 @@ function isKeywordSubPhrase(term, keyword) {
   return false;
 }
 
+/** An "-ized"/"-ised" word of 7+ bytes: it modifies a noun, so a phrase cannot
+ *  end on it. Twin of engine phrase_gate.go danglingParticiple. */
+function danglingParticiple(w) {
+  return Buffer.byteLength(w, 'utf8') >= 7 && /(ized|ised)$/.test(w);
+}
+
 /**
  * Why a term is not a recommendable phrase, or '' when it passes.
  * English only: every other language (Thai, Korean, ...) always passes.
@@ -137,6 +143,8 @@ function phraseShapeReason(term, lang, keyword) {
   if (LEADING_JUNK.has(words[0]) || TRAILING_JUNK.has(words[last])) return 'junk_edge';
   if (DANGLING_TAIL.has(words[last]) && !QUESTION_WORDS.has(words[0])) return 'dangling_edge';
   if (ADVERBS.has(words[0]) || ADVERBS.has(words[last])) return 'adverb_edge';
+  // QA R10: "create customized", "store optimized": cut before the noun.
+  if (danglingParticiple(words[last])) return 'dangling_modifier';
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
     if (INFLECTED_STOP_VERBS.has(w)) return 'clipped_predicate';
@@ -258,6 +266,10 @@ const CHROME_HEADING_TEXTS = new Set([
   'subscribe', 'newsletter', 'subscribe to our newsletter',
   'sign up for our newsletter', 'join our newsletter', 'stay in the loop',
   'stay updated', 'follow us', 'connect with us',
+  // QA R10: more newsletter and footer boxes.
+  'stay up to date', 'stay up-to-date', 'stay informed', 'stay connected',
+  'sign up for updates', 'join our mailing list', 'join the newsletter',
+  'get the latest', 'post navigation', 'footer',
   'about the author', 'about the authors', 'about the writer',
   'author', 'authors', 'written by', 'author bio',
   'tags', 'categories', 'filed under',
@@ -278,6 +290,7 @@ const CHROME_HEADING_PREFIXES = [
   'most popular ', 'you may also like', 'you might also like', 'you may also be interested',
   'more from ', 'recommended for you', 'share this ', 'about the author',
   'subscribe to ', 'sign up for our ', 'join our newsletter',
+  'stay up to date with our ', 'stay up-to-date with our ',
   'start your free trial', 'start a free trial', 'start free trial', 'start your trial',
   'book a demo', 'request a demo', 'schedule a demo', 'get a demo', 'get a free demo',
   'talk to an expert', 'talk to sales', 'contact sales', 'try it free', 'try it for free', 'try for free',

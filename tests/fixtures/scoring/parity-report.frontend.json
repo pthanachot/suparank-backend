@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-21T17:24:46.547Z",
+  "generatedAt": "2026-12-05T08:06:13.605Z",
   "runner": "frontend/scoreContent.ts",
   "drafts": [
     {
@@ -10,7 +10,7 @@
     },
     {
       "name": "balanced-long",
-      "overallScore": 89,
+      "overallScore": 59,
       "earlyReturn": false,
       "signals": {
         "Word Count": {
@@ -74,9 +74,9 @@
           "status": "needs_work"
         },
         "Readability": {
-          "yourValue": 38,
-          "score": 50,
-          "status": "needs_work"
+          "yourValue": 42,
+          "score": 70,
+          "status": "good"
         },
         "NLP Term Coverage": {
           "yourValue": 97.5,
@@ -161,9 +161,9 @@
           "status": "poor"
         },
         "Readability": {
-          "yourValue": 37,
-          "score": 50,
-          "status": "needs_work"
+          "yourValue": 40,
+          "score": 70,
+          "status": "good"
         },
         "NLP Term Coverage": {
           "yourValue": 56.3,
@@ -248,7 +248,7 @@
           "status": "poor"
         },
         "Readability": {
-          "yourValue": 51,
+          "yourValue": 53,
           "score": 100,
           "status": "good"
         },
@@ -271,7 +271,7 @@
     },
     {
       "name": "unicode-headings",
-      "overallScore": 38,
+      "overallScore": 36,
       "earlyReturn": false,
       "signals": {
         "Word Count": {
@@ -335,8 +335,8 @@
           "status": "poor"
         },
         "Readability": {
-          "yourValue": 46,
-          "score": 70,
+          "yourValue": 50,
+          "score": 100,
           "status": "good"
         },
         "NLP Term Coverage": {
@@ -422,7 +422,7 @@
           "status": "poor"
         },
         "Readability": {
-          "yourValue": 45,
+          "yourValue": 47,
           "score": 70,
           "status": "good"
         },
@@ -509,7 +509,7 @@
           "status": "poor"
         },
         "Readability": {
-          "yourValue": 33,
+          "yourValue": 37,
           "score": 50,
           "status": "needs_work"
         },
@@ -596,7 +596,7 @@
           "status": "poor"
         },
         "Readability": {
-          "yourValue": 19,
+          "yourValue": 21,
           "score": 30,
           "status": "needs_work"
         },
@@ -683,7 +683,7 @@
           "status": "poor"
         },
         "Readability": {
-          "yourValue": 57,
+          "yourValue": 58,
           "score": 100,
           "status": "good"
         },
@@ -770,7 +770,7 @@
           "status": "poor"
         },
         "Readability": {
-          "yourValue": 50,
+          "yourValue": 55,
           "score": 100,
           "status": "good"
         },

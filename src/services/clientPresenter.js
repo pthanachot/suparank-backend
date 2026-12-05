@@ -59,11 +59,14 @@ const ERROR_COPY = Object.freeze({
     status: 503,
   },
   // The key, or the account behind it, needs the operator: refused, over its
-  // limit or out of credit. Nothing notifies anyone, so the copy does not say
-  // so, and it promises no quick recovery. Not retryable: an immediate retry
-  // cannot succeed; trying again later is the writer's only step.
+  // limit or out of credit. Since QA R9 an ops alert (opsAlert.js) emails and
+  // notifies the admins, but the writer cannot see or speed that up, so the
+  // copy claims no notification and promises no recovery time. Not
+  // retryable: no retry from the writer can succeed until the operator fixes
+  // the key, so the panels disable Run for the session (QA R10 C1) and the
+  // copy does not ask the writer to try again.
   llm_auth: {
-    message: 'The review could not run because of a problem on our side. You were not charged. Try again later.',
+    message: 'This review is unavailable right now because of a problem on our side. You were not charged.',
     retryable: false,
     status: 503,
   },

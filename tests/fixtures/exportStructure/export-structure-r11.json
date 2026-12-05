@@ -1,0 +1,570 @@
+{
+  "_comment": "QA R11: which exported image is the hero (loads at once, fetchpriority high; every other image is lazy) and the FAQ pairs behind the FAQPage JSON-LD. Duplicated byte for byte at backend/tests/fixtures/exportStructure/export-structure-r11.json and suparank/components/editor/__fixtures__/export-structure-r11.json (separate repos). Edit BOTH copies.",
+  "hero": [
+    {
+      "name": "image right after the title",
+      "blocks": [
+        {
+          "type": "h1",
+          "text": "Best CRMs"
+        },
+        {
+          "type": "img",
+          "text": "",
+          "src": "https://cdn.test/a.png",
+          "alt": "a"
+        }
+      ],
+      "hero": 1
+    },
+    {
+      "name": "image after a short intro",
+      "blocks": [
+        {
+          "type": "h1",
+          "text": "Best CRMs"
+        },
+        {
+          "type": "p",
+          "text": "A short intro."
+        },
+        {
+          "type": "img",
+          "text": "",
+          "src": "https://cdn.test/a.png",
+          "alt": "a"
+        }
+      ],
+      "hero": 2
+    },
+    {
+      "name": "image after the first section heading",
+      "blocks": [
+        {
+          "type": "h1",
+          "text": "Best CRMs"
+        },
+        {
+          "type": "p",
+          "text": "Intro."
+        },
+        {
+          "type": "h2",
+          "text": "Pricing"
+        },
+        {
+          "type": "img",
+          "text": "",
+          "src": "https://cdn.test/a.png",
+          "alt": "a"
+        }
+      ],
+      "hero": -1
+    },
+    {
+      "name": "exactly 100 intro words keeps the hero",
+      "blocks": [
+        {
+          "type": "p",
+          "text": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word"
+        },
+        {
+          "type": "img",
+          "text": "",
+          "src": "https://cdn.test/a.png",
+          "alt": "a"
+        }
+      ],
+      "hero": 1
+    },
+    {
+      "name": "101 intro words do not",
+      "blocks": [
+        {
+          "type": "p",
+          "text": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word"
+        },
+        {
+          "type": "img",
+          "text": "",
+          "src": "https://cdn.test/a.png",
+          "alt": "a"
+        }
+      ],
+      "hero": -1
+    },
+    {
+      "name": "the title adds no words",
+      "blocks": [
+        {
+          "type": "h1",
+          "text": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word"
+        },
+        {
+          "type": "img",
+          "text": "",
+          "src": "https://cdn.test/a.png",
+          "alt": "a"
+        }
+      ],
+      "hero": 1
+    },
+    {
+      "name": "markup is not words",
+      "blocks": [
+        {
+          "type": "p",
+          "text": "<strong>Bold</strong> <a href=\"https://x.test/\">intro</a>"
+        },
+        {
+          "type": "img",
+          "text": "",
+          "src": "https://cdn.test/a.png",
+          "alt": "a"
+        }
+      ],
+      "hero": 1
+    },
+    {
+      "name": "image after a table",
+      "blocks": [
+        {
+          "type": "p",
+          "text": "Intro."
+        },
+        {
+          "type": "table",
+          "text": "",
+          "tableData": {
+            "headers": [
+              "a"
+            ],
+            "rows": [
+              [
+                "b"
+              ]
+            ]
+          }
+        },
+        {
+          "type": "img",
+          "text": "",
+          "src": "https://cdn.test/a.png",
+          "alt": "a"
+        }
+      ],
+      "hero": -1
+    },
+    {
+      "name": "an image with no address is skipped",
+      "blocks": [
+        {
+          "type": "img",
+          "text": "",
+          "src": "",
+          "alt": "a"
+        },
+        {
+          "type": "p",
+          "text": "Intro."
+        },
+        {
+          "type": "img",
+          "text": "",
+          "src": "https://cdn.test/a.png",
+          "alt": "a"
+        }
+      ],
+      "hero": 2
+    },
+    {
+      "name": "only the first image can be the hero",
+      "blocks": [
+        {
+          "type": "p",
+          "text": "Intro."
+        },
+        {
+          "type": "img",
+          "text": "",
+          "src": "https://cdn.test/1.png",
+          "alt": "a"
+        },
+        {
+          "type": "img",
+          "text": "",
+          "src": "https://cdn.test/2.png",
+          "alt": "a"
+        }
+      ],
+      "hero": 1
+    },
+    {
+      "name": "no image",
+      "blocks": [
+        {
+          "type": "p",
+          "text": "Intro."
+        }
+      ],
+      "hero": -1
+    },
+    {
+      "name": "a null slot is skipped",
+      "blocks": [
+        null,
+        {
+          "type": "img",
+          "text": "",
+          "src": "https://cdn.test/a.png",
+          "alt": "a"
+        }
+      ],
+      "hero": 1
+    }
+  ],
+  "faq": [
+    {
+      "name": "an FAQ written as headings, as the AI writes one",
+      "blocks": [
+        {
+          "type": "h1",
+          "text": "Best CRMs"
+        },
+        {
+          "type": "p",
+          "text": "Intro."
+        },
+        {
+          "type": "h2",
+          "text": "Frequently Asked Questions"
+        },
+        {
+          "type": "h3",
+          "text": "Is HubSpot CRM free?"
+        },
+        {
+          "type": "p",
+          "text": "Yes, the core CRM is free."
+        },
+        {
+          "type": "h3",
+          "text": "Which CRM is best for small teams?"
+        },
+        {
+          "type": "p",
+          "text": "It depends on your budget."
+        },
+        {
+          "type": "p",
+          "text": "Try two before you buy."
+        },
+        {
+          "type": "h2",
+          "text": "Conclusion"
+        },
+        {
+          "type": "p",
+          "text": "Pick one."
+        }
+      ],
+      "pairs": [
+        {
+          "question": "Is HubSpot CRM free?",
+          "answer": "Yes, the core CRM is free."
+        },
+        {
+          "question": "Which CRM is best for small teams?",
+          "answer": "It depends on your budget.\nTry two before you buy."
+        }
+      ]
+    },
+    {
+      "name": "an FAQ block keeps only full items",
+      "blocks": [
+        {
+          "type": "faq",
+          "text": "",
+          "faqItems": [
+            {
+              "question": " What is a CRM? ",
+              "answer": "A tool.\nFor customers."
+            },
+            {
+              "question": "Half?",
+              "answer": ""
+            },
+            {
+              "question": "",
+              "answer": "Orphan."
+            },
+            null
+          ]
+        }
+      ],
+      "pairs": [
+        {
+          "question": "What is a CRM?",
+          "answer": "A tool.\nFor customers."
+        }
+      ]
+    },
+    {
+      "name": "a block and a heading section, in document order",
+      "blocks": [
+        {
+          "type": "faq",
+          "text": "",
+          "faqItems": [
+            {
+              "question": "Q1?",
+              "answer": "A1."
+            }
+          ]
+        },
+        {
+          "type": "h2",
+          "text": "FAQs"
+        },
+        {
+          "type": "h3",
+          "text": "Q2?"
+        },
+        {
+          "type": "p",
+          "text": "A2."
+        }
+      ],
+      "pairs": [
+        {
+          "question": "Q1?",
+          "answer": "A1."
+        },
+        {
+          "question": "Q2?",
+          "answer": "A2."
+        }
+      ]
+    },
+    {
+      "name": "the title is never the FAQ section",
+      "blocks": [
+        {
+          "type": "h1",
+          "text": "FAQ"
+        },
+        {
+          "type": "h2",
+          "text": "Is it free?"
+        },
+        {
+          "type": "p",
+          "text": "Yes."
+        }
+      ],
+      "pairs": []
+    },
+    {
+      "name": "a question with no answer is left out",
+      "blocks": [
+        {
+          "type": "h2",
+          "text": "FAQ"
+        },
+        {
+          "type": "h3",
+          "text": "Q1?"
+        },
+        {
+          "type": "h3",
+          "text": "Q2?"
+        },
+        {
+          "type": "p",
+          "text": "A2."
+        }
+      ],
+      "pairs": [
+        {
+          "question": "Q2?",
+          "answer": "A2."
+        }
+      ]
+    },
+    {
+      "name": "references and markup become text",
+      "blocks": [
+        {
+          "type": "h2",
+          "text": "FAQ"
+        },
+        {
+          "type": "h3",
+          "text": "Is R&amp;D <em>covered</em>?"
+        },
+        {
+          "type": "p",
+          "text": "Yes &lt;always&gt;.<br>Ask&#39;s fine."
+        }
+      ],
+      "pairs": [
+        {
+          "question": "Is R&D covered?",
+          "answer": "Yes <always>. Ask's fine."
+        }
+      ]
+    },
+    {
+      "name": "list items and quotes answer; a table does not",
+      "blocks": [
+        {
+          "type": "h2",
+          "text": "FAQ"
+        },
+        {
+          "type": "h3",
+          "text": "What is included?"
+        },
+        {
+          "type": "p",
+          "text": "Two things:"
+        },
+        {
+          "type": "li",
+          "text": "One seat"
+        },
+        {
+          "type": "ol",
+          "text": "Email support"
+        },
+        {
+          "type": "table",
+          "text": "",
+          "tableData": {
+            "headers": [
+              "x"
+            ],
+            "rows": [
+              [
+                "y"
+              ]
+            ]
+          }
+        },
+        {
+          "type": "quote",
+          "text": "Fine print."
+        }
+      ],
+      "pairs": [
+        {
+          "question": "What is included?",
+          "answer": "Two things:\nOne seat\nEmail support\nFine print."
+        }
+      ]
+    },
+    {
+      "name": "an H3 FAQ section ends at the next H3",
+      "blocks": [
+        {
+          "type": "h3",
+          "text": "Common questions"
+        },
+        {
+          "type": "h4",
+          "text": "Q?"
+        },
+        {
+          "type": "p",
+          "text": "A."
+        },
+        {
+          "type": "h3",
+          "text": "Next"
+        },
+        {
+          "type": "h4",
+          "text": "Other?"
+        },
+        {
+          "type": "p",
+          "text": "B."
+        }
+      ],
+      "pairs": [
+        {
+          "question": "Q?",
+          "answer": "A."
+        }
+      ]
+    },
+    {
+      "name": "text before the first question is not an answer",
+      "blocks": [
+        {
+          "type": "h2",
+          "text": "FAQ"
+        },
+        {
+          "type": "p",
+          "text": "Answers to common questions."
+        },
+        {
+          "type": "h3",
+          "text": "Q?"
+        },
+        {
+          "type": "p",
+          "text": "A."
+        }
+      ],
+      "pairs": [
+        {
+          "question": "Q?",
+          "answer": "A."
+        }
+      ]
+    },
+    {
+      "name": "a heading about FAQPage is not an FAQ",
+      "blocks": [
+        {
+          "type": "h2",
+          "text": "How to add FAQPage schema"
+        },
+        {
+          "type": "h3",
+          "text": "Step one"
+        },
+        {
+          "type": "p",
+          "text": "Do it."
+        }
+      ],
+      "pairs": []
+    },
+    {
+      "name": "a Thai FAQ heading",
+      "blocks": [
+        {
+          "type": "h2",
+          "text": "คำถามที่พบบ่อย"
+        },
+        {
+          "type": "h3",
+          "text": "ราคาเท่าไร?"
+        },
+        {
+          "type": "p",
+          "text": "ฟรี"
+        }
+      ],
+      "pairs": [
+        {
+          "question": "ราคาเท่าไร?",
+          "answer": "ฟรี"
+        }
+      ]
+    }
+  ]
+}

@@ -171,6 +171,9 @@ router.delete('/:workspaceNumber/content/:contentNumber/versions/:versionId', rw
 // Content audit
 router.post('/:workspaceNumber/content/:contentNumber/audit', rwr, rf('analysis'), requirePermission('ai.audit'), rq('auditsRun', 'maxAuditsPerMonth', 'auditLimitType'), rc('contentAudit', estAudit), contentController.runAudit);
 router.post('/:workspaceNumber/content/:contentNumber/writing-quality', rwr, rf('analysis'), requirePermission('ai.audit'), rq('auditsRun', 'maxAuditsPerMonth', 'auditLimitType'), rc('writingQualityAudit', estAudit), contentController.runWritingQualityAudit);
+// QA R11 C1: can both review tools run now? The panels turn Run off on load
+// while the backend key is refused. No model call, no credit, no quota.
+router.get('/:workspaceNumber/content/:contentNumber/review-status', rwr, rp('content', 'read'), require('../controllers/reviewStatusController').getReviewStatus);
 
 // Analysis under content: /api/workspace/:workspaceNumber/content/:contentNumber/...
 // AI Search audit A11/D1: POST /analyze is the FIRST analysis only (the

@@ -1397,21 +1397,27 @@ function answerAuditFailure(res, code) {
   return res.status(503).json({ code, message: copy.message, error: copy.message, retryable: copy.retryable });
 }
 
-// QA R9 item 2: the audits' side of the backend key alert (services/opsAlert).
-// Fire and forget, never in the request's way.
-function noteAuditAlert(kind, cause, detail) {
-  try {
-    const opsAlert = require('../services/opsAlert');
-    void (kind === 'success' ? opsAlert.noteBackendCallSuccess() : opsAlert.noteBackendCallFailure(cause, detail));
-  } catch { /* alerts are best effort */ }
-}
+// QA R11 C1: the memory of a refused backend key, and the one place a review
+// call reports its outcome (key re-check, ops alert, availability). Injectable
+// through streamAudit's `availability` option for tests.
+const reviewAvailability = require('../services/reviewAvailability');
 
-async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, errorPrefix, tierQuota, idleTimeoutMs = AUDIT_IDLE_TIMEOUT_MS }) {
+async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, errorPrefix, tierQuota, idleTimeoutMs = AUDIT_IDLE_TIMEOUT_MS, availability = reviewAvailability }) {
   const apiKey = openRouterKey();
   if (!apiKey) {
     console.error(`[${dbField}] ${errorPrefix}: no usable OPENROUTER_API_KEY on the backend, the provider was not called code=llm_auth cause=${keyDefect()}`);
     // QA R9 item 2: tell the team (services/opsAlert). The writer copy is unchanged.
-    noteAuditAlert('failure', keyDefect(), 'no usable OPENROUTER_API_KEY');
+    availability.noteKeyDefect(keyDefect(), 'no usable OPENROUTER_API_KEY');
+    return answerAuditFailure(res, 'llm_auth');
+  }
+  // QA R11 C1: a call with this key was refused moments ago, or the free key
+  // check rejects the key. Every click used to go to the provider and fail
+  // the same way. Same 503 at once, no model call, no charge (the deduction
+  // only follows a completed audit).
+  const down = availability.blocker();
+  if (down) {
+    const until = down.until ? new Date(down.until).toISOString() : 'the key check accepts the key';
+    console.warn(`[${dbField}] ${errorPrefix}: the backend key is refused, the provider was not called code=llm_auth cause=${down.cause} until=${until}`);
     return answerAuditFailure(res, 'llm_auth');
   }
   const models = auditModels();
@@ -1468,14 +1474,11 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
   if (!orRes.ok || !orRes.body) {
     const failure = await readUpstreamFailure(orRes, apiKey);
     console.error(`[${dbField}] ${errorPrefix}: upstream code=${failure.code} models=${models.join(',')} ${failure.line}`);
-    // A refused key or account is the health probe's business too: re-check
-    // it now (free).
-    if (failure.code === 'llm_auth') {
-      try { require('../services/credentialProbe').openRouterProbe.markSuspect(); } catch { /* health is best effort */ }
-      // QA R9 item 2: a refused real call opens the call alert (a moderation
-      // refusal of one text, input_flagged, does not). The writer copy is unchanged.
-      noteAuditAlert('failure', failure.cause, failure.line);
-    }
+    // llm_auth only: re-checks the key (free), opens the call alert and, QA
+    // R11 C1, remembers the refusal so the next clicks skip the provider (a
+    // moderation refusal of one text, input_flagged, does neither of the last
+    // two). The writer copy is unchanged.
+    availability.noteFailure(failure);
     return answerAuditFailure(res, failure.code);
   }
 
@@ -1614,7 +1617,11 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
   // response." with only a JSON parse error in the log.
   if (providerError) {
     Promise.resolve().then(() => reader.cancel()).catch(() => {});
-    return failStream(`provider error inside the stream code=llm_stream_failed model=${answeredModel} ${explainProviderError(200, providerError, apiKey).line}`);
+    const explained = explainProviderError(200, providerError, apiKey);
+    // QA R11 C1: a key or credit refusal inside the stream (a 402 once the
+    // account runs dry) is the same news as one before it.
+    availability.noteFailure(explained);
+    return failStream(`provider error inside the stream code=llm_stream_failed model=${answeredModel} ${explained.line}`);
   }
   // Placed BEFORE the parse so a billed-but-unparseable response still lands
   // in the ledger (the tokens were spent either way).
@@ -1635,8 +1642,9 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
   }
 
   // QA R9 item 2: a completed call is what closes the call alert (the key
-  // check alone can pass while completions still fail).
-  noteAuditAlert('success');
+  // check alone can pass while completions still fail). QA R11 C1: and what
+  // ends a remembered refusal.
+  availability.noteSuccess();
 
   const auditResult = {
     overallScore: Math.min(100, Math.max(0, Math.round(parsed.overallScore || 0))),

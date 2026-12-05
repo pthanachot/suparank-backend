@@ -399,10 +399,18 @@ function madeEditsLine(n) {
  * conversation memory for the model; the editor's history never shows it
  * (p9 follow-up, E2E E2: it shows the line the live chat showed).
  */
-function runSummaryLine(docWrites) {
+function runSummaryLine(docWrites, stopReason) {
   const n = Number(docWrites) || 0;
-  return n > 0
-    ? `(run summary: ${n} document edit${n === 1 ? ' was' : 's were'} applied)`
+  // QA R11 C2: a run cut off by a ceiling did not "complete": the next run
+  // (Continue) must know the work is unfinished, and the editor shows the
+  // partial line for it (FREEFORM_PARTIAL_LINE), never "Done!".
+  const cut = TRUNCATED_STOPS.has(stopReason);
+  if (n > 0) {
+    const edits = `${n} document edit${n === 1 ? ' was' : 's were'} applied`;
+    return cut ? `(run summary: ${edits}; the run stopped at a limit before it finished)` : `(run summary: ${edits})`;
+  }
+  return cut
+    ? '(run summary: the run stopped at a limit before it finished, with no document changes)'
     : '(run summary: the run completed with no document changes)';
 }
 const RUN_SUMMARY_RE = /^\(run summary:[^)]*\)$/;

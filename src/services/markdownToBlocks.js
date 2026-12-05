@@ -88,7 +88,10 @@ function pushParagraph(blocks, text, nextId) {
     found = true;
     const before = text.slice(last, m.index).trim();
     if (before) blocks.push({ id: nextId(), type: 'p', text: mdInlineToHtml(before) });
-    const img = { id: nextId(), type: 'img', text: '', alt: m[1], src: m[2] };
+    // QA R12: autoSize, as the editor's own parser stamps it (utils.ts
+    // markdownToBlocks): the editor measures the file on first load, so the
+    // export has its width and height.
+    const img = { id: nextId(), type: 'img', text: '', alt: m[1], src: m[2], autoSize: true };
     if (m[3]) img.caption = m[3].replace(/\\(.)/g, '$1');
     blocks.push(img);
     last = m.index + m[0].length;
@@ -258,6 +261,7 @@ function markdownToBlocks(markdown, opts) {
         text: '',
         alt: imgMatch[1],
         src: imgMatch[2],
+        autoSize: true,
       });
       i++;
       continue;
@@ -291,7 +295,7 @@ function markdownToBlocks(markdown, opts) {
     if (trimmed.startsWith('![')) {
       const imgMatch = trimmed.match(/^!\[([^\]]*)\]\((\S+?)(?:\s+"((?:[^"\\]|\\.)*)")?\)$/);
       if (imgMatch) {
-        blocks.push({ id: nextId(), type: 'img', text: '', alt: imgMatch[1], src: imgMatch[2] });
+        blocks.push({ id: nextId(), type: 'img', text: '', alt: imgMatch[1], src: imgMatch[2], autoSize: true });
       } else {
         // Not a WHOLE-line image — most often a real image with prose after it
         // (`![a](src) and here is why`). The strict regex above is anchored, so

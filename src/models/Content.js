@@ -199,6 +199,9 @@ const contentSchema = new mongoose.Schema(
 
     // Core content
     title: { type: String, default: 'Untitled' },
+    // QA R12: the SEO meta title (<title> in exports). Empty means "use the
+    // article title", so articles saved before this field behave as before.
+    metaTitle: { type: String, default: '' },
     slug: { type: String, default: '' },
     description: { type: String, default: '' },
     blocks: [blockSchema],

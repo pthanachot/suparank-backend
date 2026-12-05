@@ -484,6 +484,10 @@ const updateContent = async (req, res) => {
       'publishedAt', 'scheduledAt', 'publishedUrl',
       'contentType', 'contentContext', 'targetWordCount',
       'styleReferenceContentNumber',
+      // QA R12: the SEO meta title. Sent by its own field handler (like
+      // publishedUrl), never in the autosave body, so it is not a content
+      // field: it does not move the revision.
+      'metaTitle',
     ];
 
     const updates = {};
@@ -491,6 +495,11 @@ const updateContent = async (req, res) => {
       if (req.body[field] !== undefined) {
         updates[field] = req.body[field];
       }
+    }
+
+    // QA R12: plain one-line text, capped. Empty means "use the article title".
+    if (updates.metaTitle !== undefined) {
+      updates.metaTitle = String(updates.metaTitle == null ? '' : updates.metaTitle).replace(/\s+/g, ' ').trim().slice(0, 300);
     }
 
     // QA B101: refused, never clamped, so the wizard can say what is wrong.
@@ -1179,9 +1188,21 @@ const addReply = async (req, res) => {
 // ─── CONTENT AUDIT (via OpenRouter / Kimi K2) ────────────────
 
 const crypto = require('crypto');
+const { decodeCharRefs } = require('../services/exportJsonLd');
 
+// QA R12: block text is stored escaped ("Sales &amp; Marketing"). The tags
+// were removed but the character references were not, so both review models
+// read "&amp;" in a heading and reported it as a defect the writer could not
+// see. Tags go first, then the references are decoded, so an escaped "<" the
+// writer typed stays as text. A line break or the end of a block (toggle
+// content holds paragraphs) is a space, not a joined word.
 function stripTags(html) {
-  return (html || '').replace(/<[^>]*>/g, '').trim();
+  if (html == null) return '';
+  return decodeCharRefs(
+    String(html)
+      .replace(/<br\s*\/?>|<\/(?:p|div|li|h[1-6]|tr|td|th|blockquote)>/gi, ' ')
+      .replace(/<[^>]*>/g, ''),
+  ).trim();
 }
 
 function blocksToText(blocks) {
@@ -1199,14 +1220,17 @@ function blocksToText(blocks) {
     if (b.type === 'li') return '- ' + taskMarker(b) + text; // QA B26: keep checklist state
     if (b.type === 'ol') return '1. ' + text;
     if (b.type === 'quote') return '> ' + text;
-    if (b.type === 'faq' && b.faqItems) return b.faqItems.map((f) => `**Q: ${f.question}**\nA: ${f.answer}`).join('\n');
+    // QA R12: FAQ, table and toggle text is stored as inline HTML too. It
+    // went to the model with its tags and escaped characters.
+    if (b.type === 'faq' && b.faqItems) return b.faqItems.map((f) => `**Q: ${stripTags(f && f.question)}**\nA: ${stripTags(f && f.answer)}`).join('\n');
     if (b.type === 'code' && b.codeData) return '```' + (b.codeData.language || '') + '\n' + b.codeData.code + '\n```';
     if (b.type === 'table' && b.tableData) {
-      const h = (b.tableData.headers || []).join(' | ');
-      const rows = (b.tableData.rows || []).map((r) => r.join(' | ')).join('\n');
+      const cells = (r) => (Array.isArray(r) ? r : []).map(stripTags).join(' | ');
+      const h = cells(b.tableData.headers);
+      const rows = (b.tableData.rows || []).map(cells).join('\n');
       return h + '\n' + rows;
     }
-    if (b.type === 'toggle' && b.toggleData) return '**' + (b.toggleData.summary || '') + '**\n' + (b.toggleData.content || '');
+    if (b.type === 'toggle' && b.toggleData) return '**' + stripTags(b.toggleData.summary) + '**\n' + stripTags(b.toggleData.content);
     if (b.type === 'divider') return '---';
     return text;
   }).filter(Boolean).join('\n\n');
@@ -1229,6 +1253,13 @@ function computeContentHash(blocks) {
   return crypto.createHash('md5').update(text).digest('hex').slice(0, 12);
 }
 
+// QA R12: the panels render the summary and feedback as plain text, so the
+// model is told not to send markdown (reviewPlainText cleans what still
+// slips through). The escape hint keeps a quoted sentence valid inside JSON.
+// Single quotes on purpose: a double quote the model forgets to escape inside a
+// JSON string makes the whole result unparseable, and the writer gets nothing.
+const REVIEW_PLAIN_TEXT_RULE = "- Write the summary and all feedback as plain text. Put text you quote from the article in single quotes. Do not use double quotes inside a JSON string, and do not use markdown: no backticks, no asterisks, no # signs.";
+
 function buildAuditPrompt(markdown, keyword, wordCount) {
   return `You are a senior content editor with 15 years of experience in digital publishing and SEO.
 
@@ -1236,6 +1267,7 @@ Audit the following article against 8 editorial criteria. For each criterion, pr
 - A score from 1-10
 - A status: "good" (7-10), "warning" (4-6), or "fail" (1-3)
 - Specific, actionable feedback (2-3 sentences max). Reference exact sections, headings, or paragraphs from the article. Do NOT give generic advice.
+${REVIEW_PLAIN_TEXT_RULE}
 
 Target keyword: ${keyword || '(not specified)'}
 Word count: ${wordCount}
@@ -1307,12 +1339,35 @@ Return ONLY valid JSON (no markdown fences, no extra text) in this exact format:
  * criterion JSON objects, emits SSE events per criterion, then a final
  * "complete" event with the full sanitized result.
  */
+/**
+ * QA R12: the review panels show feedback as plain text, so the model's
+ * markdown showed up raw (32 backticks in one Writing Quality result). Code
+ * spans become quoted text, bold and heading marks go. Twin of the editor's
+ * reviewPlainText (suparank components/editor/sidebar/reviewText.ts), which
+ * cleans results stored before this fix.
+ */
+function reviewPlainText(value) {
+  if (typeof value !== 'string') return '';
+  return value
+    .replace(/```[a-z0-9]*[ \t]*\n?/gi, '')
+    .replace(/`([^`\n]+)`/g, (m, inner) => {
+      const t = inner.trim();
+      return /^["'“‘].*["'”’]$/.test(t) ? t : `"${t}"`;
+    })
+    .replace(/`/g, '')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/\*\*/g, '')
+    .replace(/__([^_\n]+)__/g, '$1')
+    .replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, '')
+    .trim();
+}
+
 function sanitizeCriterion(c) {
   return {
-    name: c.name || 'Unknown',
+    name: reviewPlainText(c.name) || 'Unknown',
     score: Math.min(10, Math.max(1, Math.round(c.score || 1))),
     status: ['good', 'warning', 'fail'].includes(c.status) ? c.status : (c.score >= 7 ? 'good' : c.score >= 4 ? 'warning' : 'fail'),
-    feedback: c.feedback || 'No feedback provided.',
+    feedback: reviewPlainText(c.feedback) || 'No feedback provided.',
   };
 }
 
@@ -1648,7 +1703,7 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
 
   const auditResult = {
     overallScore: Math.min(100, Math.max(0, Math.round(parsed.overallScore || 0))),
-    summary: parsed.summary || '',
+    summary: reviewPlainText(parsed.summary),
     criteria: (parsed.criteria || []).map(sanitizeCriterion),
     contentHash,
     createdAt: Date.now(),
@@ -1685,6 +1740,34 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
   }
 }
 
+// QA R12: one review per article at a time, for both tools. The Run buttons
+// stayed clickable while a check ran, and nothing here stopped a second POST
+// from starting a second provider call and a second count against the
+// lifetime reviews. In memory, per process (like reviewAvailability): it
+// covers the double click and the second tab on one instance. A claim older
+// than the cap is treated as lost, so a leaked one cannot block an article.
+const REVIEW_INFLIGHT_MAX_MS = 5 * 60 * 1000;
+const REVIEW_RUNNING_MESSAGE = 'A review is already running for this article. Wait for it to finish, then try again. You were not charged.';
+const reviewsInFlight = new Map(); // contentId -> { token, startedAt }
+
+/** Claim the article for one review. Returns the release function, or null while another review holds it. */
+function claimReview(contentId, now = Date.now()) {
+  const key = String(contentId);
+  const held = reviewsInFlight.get(key);
+  if (held && now - held.startedAt < REVIEW_INFLIGHT_MAX_MS) return null;
+  const token = {};
+  reviewsInFlight.set(key, { token, startedAt: now });
+  return () => {
+    const cur = reviewsInFlight.get(key);
+    if (cur && cur.token === token) reviewsInFlight.delete(key);
+  };
+}
+
+/** The 409 for a review refused because one is running. No model call, no count, no charge. */
+function answerReviewRunning(res) {
+  return res.status(409).json({ code: 'REVIEW_RUNNING', error: REVIEW_RUNNING_MESSAGE, message: REVIEW_RUNNING_MESSAGE, retryable: true });
+}
+
 const runAudit = async (req, res) => {
   try {
     const workspace = req.workspace;
@@ -1710,14 +1793,21 @@ const runAudit = async (req, res) => {
     const keyword = content.targetKeywords?.[0] || req.body.keyword || '';
     const wordCount = auditWordCount(content.blocks);
 
-    await streamAudit(req, res, {
-      prompt: buildAuditPrompt(markdown, keyword, wordCount),
-      contentHash,
-      contentId: content._id,
-      dbField: 'audits',
-      errorPrefix: 'AI audit failed',
-      tierQuota: req.tierQuota || null,
-    });
+    // QA R12: after the cache answer (a stored result costs nothing to show).
+    const release = claimReview(content._id);
+    if (!release) return answerReviewRunning(res);
+    try {
+      await streamAudit(req, res, {
+        prompt: buildAuditPrompt(markdown, keyword, wordCount),
+        contentHash,
+        contentId: content._id,
+        dbField: 'audits',
+        errorPrefix: 'AI audit failed',
+        tierQuota: req.tierQuota || null,
+      });
+    } finally {
+      release();
+    }
   } catch (err) {
     if (err.name === 'AbortError') return;
     console.error('runAudit error:', err.message);
@@ -1736,6 +1826,7 @@ Evaluate the following article on 3 writing quality dimensions. For each, provid
 - A score from 1-10
 - A status: "good" (7-10), "warning" (4-6), or "fail" (1-3)
 - Specific, actionable feedback (2-3 sentences max). Reference exact sentences or paragraphs from the article. Do NOT give generic advice.
+${REVIEW_PLAIN_TEXT_RULE}
 
 Word count: ${wordCount}
 
@@ -1803,14 +1894,21 @@ const runWritingQualityAudit = async (req, res) => {
     const markdown = blocksToText(content.blocks);
     const wordCount = auditWordCount(content.blocks);
 
-    await streamAudit(req, res, {
-      prompt: buildWritingQualityPrompt(markdown, wordCount),
-      contentHash,
-      contentId: content._id,
-      dbField: 'writingQualityAudits',
-      errorPrefix: 'AI writing quality check failed',
-      tierQuota: req.tierQuota || null,
-    });
+    // QA R12: one review per article at a time (see claimReview).
+    const release = claimReview(content._id);
+    if (!release) return answerReviewRunning(res);
+    try {
+      await streamAudit(req, res, {
+        prompt: buildWritingQualityPrompt(markdown, wordCount),
+        contentHash,
+        contentId: content._id,
+        dbField: 'writingQualityAudits',
+        errorPrefix: 'AI writing quality check failed',
+        tierQuota: req.tierQuota || null,
+      });
+    } finally {
+      release();
+    }
   } catch (err) {
     if (err.name === 'AbortError') return;
     console.error('runWritingQualityAudit error:', err.message);

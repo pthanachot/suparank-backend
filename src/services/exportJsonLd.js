@@ -130,4 +130,4 @@ function contentJsonLd(content, blocks, canonicalUrl) {
   return tags.join('\n');
 }
 
-module.exports = { jsonForScript, canonicalUrlOf, contentJsonLd, faqEntities, faqPairs };
+module.exports = { jsonForScript, canonicalUrlOf, contentJsonLd, faqEntities, faqPairs, decodeCharRefs };

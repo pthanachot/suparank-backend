@@ -217,6 +217,10 @@ app.use((req, res, next) => {
 // { error: 'rate_limited', message, retryAfter } + Retry-After. Internal
 // engine traffic, the notification bell, telemetry and autocomplete are
 // skipped (each has its own limiter or is server-to-server).
+// QA R12: one-minute window; saves and the session calls (auth verify,
+// organizations, tier info) count in their own per-user buckets, and the
+// credential routes keep their old per-IP ceiling. All inside this one
+// middleware (apiRateLimit.bucketFor).
 const { buildApiLimiter: buildApiLimiterFrom } = require('./middleware/apiRateLimit');
 const buildApiLimiter = () => buildApiLimiterFrom(() => systemSettingsService.getSettings());
 let apiLimiter = buildApiLimiter();

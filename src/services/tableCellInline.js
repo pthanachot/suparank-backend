@@ -22,6 +22,29 @@ const isSpace = (c) => c === undefined || /\s/.test(c);
 const isPunct = (c) => c !== undefined && /[\p{P}\p{S}]/u.test(c);
 const MAX_PARSE = 5000;
 
+// QA R11: "[Docs](example.com/page)" exported as a relative link, while the
+// editor's link dialog adds https:// to the same text. A cell link that starts
+// with a host now gets https:// the same way. A path ("/pricing",
+// "docs/intro", "index.html"), an anchor, mailto: and tel: stay as typed, and
+// safeHref still refuses javascript:, data: and the rest.
+
+/** A host at the start of a link: "example.com/page", "www.x.co",
+ *  "example.com:8080", "localhost:3000", an IPv4 address. */
+const BARE_HOST = /^(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?\.)+(?:\p{L}{2,}|xn--[a-z0-9-]+))(?::\d{1,5})?(?:[/?#]|$)/iu;
+/** A file name, not a host: "index.html", "guide.pdf". */
+const FILE_NAME = /^[^/.?#]+\.(?:html?|php|aspx?|jsp|pdf|txt|md|json|xml|css|js|png|jpe?g|gif|svg|webp)(?:[?#]|$)/i;
+
+/** The href for a cell link's url, or null when it is refused. Twin of the
+ *  frontend's cellHref; the shared fixture pins both. */
+function cellHref(raw) {
+  let url = String(raw || '').replace(/[\x00-\x1F\x7F]/g, '').trim();
+  // "https://https://x.com" (a pasted URL after a typed scheme) is one scheme.
+  url = url.replace(/^(?:https?:\/\/)+(https?:\/\/)/i, '$1');
+  if (/^\/\/[^/\\]/.test(url)) url = `https:${url}`;
+  else if (BARE_HOST.test(url) && !FILE_NAME.test(url)) url = `https://${url}`;
+  return safeHref(url);
+}
+
 function escapeText(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
@@ -151,7 +174,7 @@ function parseInline(src, allowLinks) {
       if (link && link.text.trim()) {
         flush();
         const children = parseInline(link.text, false);
-        const href = safeHref(link.url.replace(/[\x00-\x1F\x7F]/g, ''));
+        const href = cellHref(link.url);
         if (href) toks.push({ t: 'link', href, c: children });
         else toks.push(...children);
         i = link.end;
@@ -227,4 +250,4 @@ function cellLinks(cell) {
   return out;
 }
 
-module.exports = { parseCell, cellInlineHtml, cellPlainText, cellLinks };
+module.exports = { parseCell, cellInlineHtml, cellPlainText, cellLinks, cellHref };

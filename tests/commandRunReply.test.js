@@ -193,3 +193,30 @@ test('R10 M3: the stream tap reports unlinked names from the completion event', 
   empty.addChunk(Buffer.from(`data: ${JSON.stringify({ type: 'complete', completion: { stopReason: 'done' } })}\n\n`));
   assert.deepStrictEqual(empty.snapshot().unlinked, []);
 });
+
+// QA R11 C2: the row stored for a run that said nothing. A run cut off by a
+// ceiling says it stopped before it finished, so the next run (Continue)
+// does not read it as complete; any other run keeps the old wording.
+test('QA R11 C2: runSummaryLine says a cut-off run stopped before it finished', () => {
+  const { runSummaryLine, TRUNCATED_STOPS } = require('../src/services/commandRunReply');
+  assert.strictEqual(runSummaryLine(2), '(run summary: 2 document edits were applied)');
+  assert.strictEqual(runSummaryLine(1, 'done'), '(run summary: 1 document edit was applied)');
+  assert.strictEqual(runSummaryLine(0, 'done'), '(run summary: the run completed with no document changes)');
+  for (const stop of TRUNCATED_STOPS) {
+    assert.strictEqual(runSummaryLine(9, stop), '(run summary: 9 document edits were applied; the run stopped at a limit before it finished)');
+    assert.strictEqual(runSummaryLine(0, stop), '(run summary: the run stopped at a limit before it finished, with no document changes)');
+    assert.doesNotMatch(runSummaryLine(9, stop), /completed|Done/);
+  }
+  // Not ceilings: a model that stopped calling tools ended normally.
+  assert.strictEqual(runSummaryLine(3, 'nudges_exhausted'), '(run summary: 3 document edits were applied)');
+});
+
+// QA R11 C2 (review): a stored agent row with no text of its own is shown and
+// replayed (presentThreadRows) with the same summary the run would store
+// today, so a cut-off run is never remembered as complete.
+test('QA R11 C2: presentThreadRows words an empty cut-off row by its stop reason', () => {
+  const { presentThreadRows } = require('../src/services/threadService');
+  const row = (stopReason) => ({ seq: 2, kind: 'assistant', text: '', meta: { runId: 'r1', channel: 'agent', docWrites: 4, stopReason } });
+  assert.strictEqual(presentThreadRows([row('max_turns')])[0].text, '(run summary: 4 document edits were applied; the run stopped at a limit before it finished)');
+  assert.strictEqual(presentThreadRows([row('done')])[0].text, '(run summary: 4 document edits were applied)');
+});

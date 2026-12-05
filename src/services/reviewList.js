@@ -18,7 +18,9 @@
 const crypto = require('crypto');
 
 // V8 adds the finish passes' kinds: seo_gap, answer_first, unfinished_step.
-const KINDS = new Set(['unsourced_figure', 'dated_figure', 'repeated_section', 'long_section', 'link_mismatch', 'seo_gap', 'answer_first', 'unfinished_step']);
+// QA R11 M2 adds brief_check: a client fact or price the brief does not give,
+// a structure ask not met, old text kept on a from-scratch rewrite.
+const KINDS = new Set(['unsourced_figure', 'dated_figure', 'repeated_section', 'long_section', 'link_mismatch', 'seo_gap', 'answer_first', 'unfinished_step', 'brief_check']);
 const SEVERITIES = new Set(['high', 'medium', 'low']);
 
 // The engine quotes at most 220 characters; a little slack for its own

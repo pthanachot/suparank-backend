@@ -87,12 +87,12 @@ function renderBlockHtml(b, opts = {}) {
     case 'img':
       // width/height let the browser reserve the box before the image loads
       // (no layout shift), matching the editor's own HTML export.
-      // QA R10: every image after the first loads lazily (the first is
-      // usually the hero, the largest paint), as in the editor's export.
+      // QA R11: every image loads lazily except a hero in the intro
+      // (heroImageIndex), which loads at once with fetchpriority="high".
       return b.src
         ? `<figure><img src="${escapeHtml(b.src)}" alt="${escapeHtml(b.alt || '')}"${
             b.intrinsicWidth && b.intrinsicHeight ? ` width="${b.intrinsicWidth}" height="${b.intrinsicHeight}"` : ''
-          }${opts.lazy ? ' loading="lazy"' : ''} decoding="async"></figure>`
+          }${opts.hero ? ' fetchpriority="high"' : ' loading="lazy"'} decoding="async"></figure>`
         : '';
     case 'code': {
       const code = escapeHtml(b.codeData?.code || t);
@@ -139,11 +139,41 @@ function renderBlockHtml(b, opts = {}) {
   }
 }
 
+// QA R11: R10 loaded the first image at once and every other lazily, so a
+// one-image article had no loading="lazy" even when its image sat halfway
+// down. Only a hero loads at once now: the first image, when it sits in the
+// intro (before any section heading, with only the title and at most
+// HERO_MAX_WORDS words of intro text above it). Twin of the editor's
+// components/editor/exportImageLoading.ts; the shared fixture
+// tests/fixtures/exportStructure/export-structure-r11.json pins both.
+const HERO_MAX_WORDS = 100;
+const INTRO_TYPES = new Set(['h1', 'p', 'quote', 'li', 'ol']);
+const wordsIn = (html) => String(html || '').replace(/<[^>]*>/g, ' ').split(/\s+/).filter(Boolean).length;
+
+/** The index of the hero image in `blocks`, or -1. The title adds no words. */
+function heroImageIndex(blocks) {
+  let words = 0;
+  for (let i = 0; i < (blocks || []).length; i++) {
+    const b = blocks[i];
+    if (!b) continue;
+    if (b.type === 'img') {
+      if (String(b.src || '').trim()) return i;
+      continue; // an image with no address is not published
+    }
+    if (!INTRO_TYPES.has(b.type)) return -1;
+    if (b.type !== 'h1') {
+      words += wordsIn(b.text);
+      if (words > HERO_MAX_WORDS) return -1;
+    }
+  }
+  return -1;
+}
+
 function renderBlocksHtml(blocks = []) {
   blocks = (blocks || []).filter(Boolean); // tolerate null slots persisted in blocks[]
   const out = [];
   let i = 0;
-  let images = 0; // images written so far: only the first loads eagerly
+  const hero = heroImageIndex(blocks);
   while (i < blocks.length) {
     const type = blocks[i].type;
     if (type === 'li' || type === 'ol') {
@@ -162,9 +192,7 @@ function renderBlocksHtml(blocks = []) {
       }
       out.push(task ? `<ul class="contains-task-list">\n${items.join('\n')}\n</ul>` : `<${tag}>\n${items.join('\n')}\n</${tag}>`);
     } else {
-      const isImage = blocks[i].type === 'img' && !!blocks[i].src;
-      out.push(renderBlockHtml(blocks[i], { lazy: isImage && images > 0 }));
-      if (isImage) images++;
+      out.push(renderBlockHtml(blocks[i], { hero: i === hero }));
       i++;
     }
   }
@@ -172,12 +200,16 @@ function renderBlocksHtml(blocks = []) {
 }
 
 function contentToHtmlDoc(content, blocks = content.blocks) {
+  const list = (blocks || []).filter(Boolean);
   const title = escapeHtml(content.title || 'Untitled');
   // QA R10: a canonical only when the article's real address is known, and
   // schema.org Article (+ FAQPage) JSON-LD, like the editor's HTML export.
   const canonicalUrl = canonicalUrlOf(content);
   const canonicalTag = canonicalUrl ? `<link rel="canonical" href="${escapeHtml(canonicalUrl)}">\n` : '';
-  const jsonLd = contentJsonLd(content, (blocks || []).filter(Boolean), canonicalUrl);
+  const jsonLd = contentJsonLd(content, list, canonicalUrl);
+  // QA R11: the article's own H1 block is its title on the page; a second
+  // <h1> from content.title only when the article has none.
+  const titleH1 = list.some((b) => b.type === 'h1') ? '' : `<h1>${title}</h1>\n`;
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -186,8 +218,7 @@ function contentToHtmlDoc(content, blocks = content.blocks) {
 <title>${title}</title>
 ${canonicalTag}${jsonLd ? `${jsonLd}\n` : ''}</head>
 <body>
-<h1>${title}</h1>
-${renderBlocksHtml(blocks || [])}
+${titleH1}${renderBlocksHtml(list)}
 </body>
 </html>
 `;
@@ -384,6 +415,7 @@ async function exportOrgArchive(orgId, opts = {}) {
 
 module.exports = {
   slugify,
+  heroImageIndex,
   renderBlocksHtml,
   contentToHtmlDoc,
   serializeWorkspace,

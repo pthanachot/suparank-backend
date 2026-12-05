@@ -1153,19 +1153,19 @@ Return ONLY valid JSON, no other text. Example:
         // status, code and message, and what they mean (never the key).
         const failure = await readUpstreamFailure(res, apiKey);
         console.warn(`[ai-tracker] analyzeResponse failed: code=${failure.code} ${failure.line}`);
-        if (failure.code === 'llm_auth') {
-          try { require('./credentialProbe').openRouterProbe.markSuspect(); } catch { /* health is best effort */ }
-          // QA R9 item 2: the same key as Content Audit, so the same alert.
-          try { void require('./opsAlert').noteBackendCallFailure(failure.cause, failure.line); } catch { /* alerts are best effort */ }
-        }
+        // The same key as Content Audit, so the same hooks (llm_auth only): the
+        // key re-check, the ops alert (QA R9 item 2) and the refusal memory
+        // that turns the review Run buttons off (QA R11 C1).
+        try { require('./reviewAvailability').noteFailure(failure); } catch { /* best effort */ }
         clearTimeout(timeout);
         return _fallbackAnalysis(aiResponse, targetBrand, domain);
       }
 
       data = await res.json();
       clearTimeout(timeout);
-      // QA R9 item 2: a completed call closes the backend key call alert.
-      try { void require('./opsAlert').noteBackendCallSuccess(); } catch { /* alerts are best effort */ }
+      // QA R9 item 2: a completed call closes the backend key call alert, and
+      // ends a remembered refusal of the key (QA R11 C1).
+      try { require('./reviewAvailability').noteSuccess(); } catch { /* best effort */ }
       recordTrackerCost(ctx, {
         // The model that actually answered (a fallback bills at its own rate).
         model: (typeof data.model === 'string' && data.model) || models[0], engine: 'kimi', step: 'analyze',

@@ -581,7 +581,7 @@ function presentThreadRows(rows, { keepLegacyInline = false } = {}) {
     const ownCommand = typeof meta.commandName === 'string' && meta.commandName.trim();
     const text = !ownCommand && meta.runId && commandOfRun.has(meta.runId)
       ? legacyCommandReply(m, commandOfRun.get(meta.runId).replace(/^\//, ''))
-      : (withoutEngineVocabulary(m.text || '') || runSummaryLine(meta.docWrites));
+      : (withoutEngineVocabulary(m.text || '') || runSummaryLine(meta.docWrites, meta.stopReason));
     const reverted = !meta.reverted && REVERTED_MARK_RE.test(m.text || '');
     if (text === m.text && !reverted) { out.push(m); continue; }
     out.push({ ...m, text, ...(reverted ? { meta: { ...meta, reverted: true } } : {}) });

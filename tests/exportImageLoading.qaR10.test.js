@@ -34,6 +34,7 @@ describe('exported <img> loading attributes', () => {
 
   test('size attributes are kept beside the new ones', () => {
     const html = renderBlocksHtml([{ ...img('a', 'https://cdn.test/a.png'), intrinsicWidth: 1024, intrinsicHeight: 1024 }]);
-    assert.match(html, /<img src="https:\/\/cdn\.test\/a\.png" alt="a" width="1024" height="1024" decoding="async">/);
+    // QA R11: a hero image also gets fetchpriority="high".
+    assert.match(html, /<img src="https:\/\/cdn\.test\/a\.png" alt="a" width="1024" height="1024" fetchpriority="high" decoding="async">/);
   });
 });

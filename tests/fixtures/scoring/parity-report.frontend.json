@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-05T08:06:13.605Z",
+  "generatedAt": "2026-12-05T12:38:55.141Z",
   "runner": "frontend/scoreContent.ts",
   "drafts": [
     {
@@ -10,7 +10,7 @@
     },
     {
       "name": "balanced-long",
-      "overallScore": 59,
+      "overallScore": 50,
       "earlyReturn": false,
       "signals": {
         "Word Count": {
@@ -358,7 +358,7 @@
     },
     {
       "name": "tables-heavy",
-      "overallScore": 43,
+      "overallScore": 20,
       "earlyReturn": false,
       "signals": {
         "Word Count": {
@@ -532,7 +532,7 @@
     },
     {
       "name": "keyword-stuffed",
-      "overallScore": 25,
+      "overallScore": 20,
       "earlyReturn": false,
       "signals": {
         "Word Count": {
@@ -619,7 +619,7 @@
     },
     {
       "name": "overused-terms",
-      "overallScore": 28,
+      "overallScore": 20,
       "earlyReturn": false,
       "signals": {
         "Word Count": {
@@ -706,7 +706,7 @@
     },
     {
       "name": "links-images",
-      "overallScore": 39,
+      "overallScore": 20,
       "earlyReturn": false,
       "signals": {
         "Word Count": {

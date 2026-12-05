@@ -313,6 +313,19 @@ const ACCOUNT_NAME_HEADINGS = new Set(['401k', '403b', '457b']);
 const STAT_HEADING_RE = /^\d[\d.,]*\s*(%|[kmb]|bn|mm|x|×)?(\s*\/\s*\d[\d.,]*)?$/;
 const YEAR_HEADING_RE = /^(19|20)\d\d$/;
 const LEADING_NUMBER_RE = /^\d{1,2}[.)]\s+/;
+// QA R11: demo and trial offers ("Get Your Free Demo", "Start your 14-day
+// free trial today"); group 1 is the offer word, kept when a keyword names it.
+const CTA_OFFER_RE = /^(?:get|book|request|schedule|claim|start|try|watch|see|take) (?:a |an |your |my |our |the )?(?:(?:free|personalized|personalised|live|custom|quick|instant|no-obligation|\d+[- ]day) )*(demo|trial)s?(?:$| today| now| free| for free| with .*| of .*)/;
+// QA R11: social-proof banners ("Trusted by over 306,000 customers in 135+
+// countries", "Join thousands of marketers"). "Used by", "backed by" and
+// "join" need a count of people ("Join 2 tables in SQL" stays). Same rule as
+// the engine's socialProofRe; SOCIAL_PROOF_CROWD is its socialProofCrowd.
+const SOCIAL_PROOF_CROWD = String.raw`(?:customers|clients|users|companies|businesses|teams|brands|marketers|people|organizations|organisations|professionals|members|subscribers|readers|agencies|sellers|developers|creators|founders|students|learners|writers)\b`;
+const SOCIAL_PROOF_RE = new RegExp(
+  String.raw`^(?:(?:trusted|loved|chosen|relied on) by (?:over |more than |nearly |almost )?(?:\d|thousands|millions|the world|leading|top |industry|teams|companies|brands|businesses|customers|marketers)`
+  + String.raw`|(?:(?:used|backed) by|join) (?:over |more than |nearly |almost )?(?:the world(?:'|’)s |(?:thousands|millions|hundreds) of (?:[^ ]+ )?${SOCIAL_PROOF_CROWD}`
+  + String.raw`|\d[\d,.]*(?: ?(?:k|m|million|thousand))?\+? (?:[^ ]+ )?${SOCIAL_PROOF_CROWD}))`,
+);
 // RE2's \s is ASCII whitespace; [\t\n\f\r ] keeps this identical to the engine.
 const TITLE_SEPARATOR = '[\\t\\n\\f\\r ]+(?:[|·•]|::|-{1,2}|–|—)[\\t\\n\\f\\r ]+';
 const GENERIC_HOST_LABELS = new Set([
@@ -373,7 +386,9 @@ function isChromeHeading(heading, keywords) {
   for (const lead of ['get started', 'try ']) {
     if (s.startsWith(lead) && !allKeywordWords(lead, kw) && CTA_TAILS.some((t) => s.endsWith(t))) return true;
   }
-  return false;
+  const offer = CTA_OFFER_RE.exec(s);
+  if (offer && !kw.has(offer[1])) return true;
+  return SOCIAL_PROOF_RE.test(s);
 }
 
 function siteLabels(pageUrl) {

@@ -33,6 +33,17 @@
     { "in": "[unclosed](https://x.test", "html": "[unclosed](https://x.test", "plain": "[unclosed](https://x.test", "links": [], "md": "\\[unclosed\\](https://x.test" },
     { "in": "Price: $5 | $10", "html": "Price: $5 | $10", "plain": "Price: $5 | $10", "links": [], "md": "Price: $5 \\| $10" },
     { "in": "C:\\Users\\docs and a \\\\ b", "html": "C:\\Users\\docs and a \\ b", "plain": "C:\\Users\\docs and a \\ b", "links": [], "md": "C:\\\\Users\\\\docs and a \\\\ b" },
-    { "in": "Best for *small teams*, from **$15/mo**", "html": "Best for <em>small teams</em>, from <strong>$15/mo</strong>", "plain": "Best for small teams, from $15/mo", "links": [], "md": "Best for *small teams*, from **$15/mo**" }
+    { "in": "Best for *small teams*, from **$15/mo**", "html": "Best for <em>small teams</em>, from <strong>$15/mo</strong>", "plain": "Best for small teams, from $15/mo", "links": [], "md": "Best for *small teams*, from **$15/mo**" },
+    { "in": "[Docs](example.com/page)", "html": "<a href=\"https://example.com/page\" target=\"_blank\" rel=\"noopener noreferrer\">Docs</a>", "plain": "Docs", "links": ["https://example.com/page"], "md": "[Docs](https://example.com/page)" },
+    { "in": "**[Site](www.example.co.uk)**", "html": "<strong><a href=\"https://www.example.co.uk\" target=\"_blank\" rel=\"noopener noreferrer\">Site</a></strong>", "plain": "Site", "links": ["https://www.example.co.uk"], "md": "**[Site](https://www.example.co.uk)**" },
+    { "in": "[Port](example.com:8080/x?a=1#top)", "html": "<a href=\"https://example.com:8080/x?a=1#top\" target=\"_blank\" rel=\"noopener noreferrer\">Port</a>", "plain": "Port", "links": ["https://example.com:8080/x?a=1#top"], "md": "[Port](https://example.com:8080/x?a=1#top)" },
+    { "in": "[CDN](//cdn.example.com/a.png)", "html": "<a href=\"https://cdn.example.com/a.png\" target=\"_blank\" rel=\"noopener noreferrer\">CDN</a>", "plain": "CDN", "links": ["https://cdn.example.com/a.png"], "md": "[CDN](https://cdn.example.com/a.png)" },
+    { "in": "[Twice](https://https://example.com/)", "html": "<a href=\"https://example.com/\" target=\"_blank\" rel=\"noopener noreferrer\">Twice</a>", "plain": "Twice", "links": ["https://example.com/"], "md": "[Twice](https://example.com/)" },
+    { "in": "[Docs](docs/intro)", "html": "<a href=\"docs/intro\" target=\"_blank\" rel=\"noopener noreferrer\">Docs</a>", "plain": "Docs", "links": ["docs/intro"], "md": "[Docs](docs/intro)" },
+    { "in": "[Home](index.html)", "html": "<a href=\"index.html\" target=\"_blank\" rel=\"noopener noreferrer\">Home</a>", "plain": "Home", "links": ["index.html"], "md": "[Home](index.html)" },
+    { "in": "[FAQ](#faq)", "html": "<a href=\"#faq\">FAQ</a>", "plain": "FAQ", "links": ["#faq"], "md": "[FAQ](#faq)" },
+    { "in": "[x](javascript:alert(1)//example.com)", "html": "x", "plain": "x", "links": [], "md": "x" },
+    { "in": "[x](data:text/html,example.com)", "html": "x", "plain": "x", "links": [], "md": "x" },
+    { "in": "[x](example.com:alert(1))", "html": "x", "plain": "x", "links": [], "md": "x" }
   ]
 }

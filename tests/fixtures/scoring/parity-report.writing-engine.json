@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-05T07:42:14Z",
+  "generatedAt": "2026-12-05T12:34:12Z",
   "runner": "writing-engine/seo.Score",
   "drafts": [
     {
@@ -11,7 +11,7 @@
     },
     {
       "name": "balanced-long",
-      "overallScore": 59,
+      "overallScore": 51,
       "nlpScore": 98,
       "keywordScore": 100,
       "signals": {
@@ -35,7 +35,7 @@
     },
     {
       "name": "inflected-forms",
-      "overallScore": 32,
+      "overallScore": 20,
       "nlpScore": 40,
       "keywordScore": 0,
       "signals": {
@@ -107,7 +107,7 @@
     },
     {
       "name": "tables-heavy",
-      "overallScore": 42,
+      "overallScore": 36,
       "nlpScore": 71,
       "keywordScore": 100,
       "signals": {
@@ -155,7 +155,7 @@
     },
     {
       "name": "keyword-stuffed",
-      "overallScore": 32,
+      "overallScore": 20,
       "nlpScore": 22,
       "keywordScore": 100,
       "signals": {
@@ -179,7 +179,7 @@
     },
     {
       "name": "overused-terms",
-      "overallScore": 30,
+      "overallScore": 20,
       "nlpScore": 25,
       "keywordScore": 0,
       "signals": {
@@ -203,7 +203,7 @@
     },
     {
       "name": "links-images",
-      "overallScore": 43,
+      "overallScore": 20,
       "nlpScore": 53,
       "keywordScore": 100,
       "signals": {

@@ -211,3 +211,22 @@ test('QA R10 M3: the unlinked line is built from the same parts, live and stored
   assert.ok(src.includes('return `${UNLINKED_LEAD} ${joined} ${list.length === 1 ? UNLINKED_TAIL_ONE : UNLINKED_TAIL_MANY}`;'), 'the sentence is assembled differently');
   assert.ok(src.includes('if (!line || /\\bunlinked\\b/i.test(s)) return s;'), 'the repeat rule differs');
 });
+
+test('QA R11 C2: a cut-off run\'s stored summary is hidden like any run summary, and never reads "Done!"', (t) => {
+  if (!frontendOrSkip(t)) return;
+  const { runSummaryLine } = require('../src/services/commandRunReply');
+  const src = read('EditorChatBar.tsx');
+  // The editor hides a "(run summary: …)" row by this expression and shows
+  // silentRunLine for it: a cut-off run's summary must still match it.
+  const re = /const RUN_SUMMARY_RE = \/(.+)\/;/.exec(src);
+  assert.ok(re, 'RUN_SUMMARY_RE not found');
+  const feRe = new RegExp(re[1]);
+  for (const stop of TRUNCATED_STOPS) {
+    assert.match(runSummaryLine(9, stop), feRe, `${stop}: the editor would show the raw summary`);
+    assert.match(runSummaryLine(0, stop), feRe);
+  }
+  // The editor words a cut-off run by the same stop set (TRUNCATION_CODES,
+  // compared above), with its partial line, not FREEFORM_DONE_LINE.
+  assert.match(src, /export const FREEFORM_PARTIAL_LINE = "[^"!]+";/);
+  assert.ok(src.includes('return c && isTruncationCode(c.stopReason) ? FREEFORM_PARTIAL_LINE : FREEFORM_DONE_LINE;'), 'silentRunLine no longer checks the stop');
+});

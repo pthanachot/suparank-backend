@@ -1390,13 +1390,26 @@ async function setupSession(content, { avatarId, reuseSession, secondary, memory
   const runFanout = (only) => {
     // 2. Document push (FATAL on failure, as before).
     const taskDocument = async () => {
-      if (!markdown) return;
+      // QA R11 (stale AI plan): an emptied document is pushed too. Skipping
+      // it left a REUSED session holding the previous article, so a plan for
+      // "write the full article from scratch" was built from sections that no
+      // longer existed, and Retry Plan planned from the same copy. A fresh
+      // session starts empty, so it needs no push.
+      if (!markdown && !reused) return;
       const h = pushHash(markdown);
       if (shouldSkipDocumentPush({ lastPushedHash: hashes.document, hash: h, lastRunDocWrites: entry?.lastRunDocWrites })) {
         skipped.push('document');
         return;
       }
-      await timed(timings, 'pushDocument', () => writingEngine.pushDocument(sessionId, markdown));
+      try {
+        await timed(timings, 'pushDocument', () => writingEngine.pushDocument(sessionId, markdown));
+      } catch (err) {
+        // A writing engine older than R11 refuses "" with 400. Run as before
+        // rather than fail every run on an empty article during a deploy.
+        if (markdown || err.status !== 400) throw err;
+        console.warn(`[setup] engine refused the empty document for ${sessionId} (older engine); it keeps its copy`);
+        return;
+      }
       hashes.document = h;
     };
 
@@ -2362,7 +2375,7 @@ const chat = async (req, res) => {
       const appliedWrites = replyOnly ? 0 : t.docWrites;
       if (!finalText && !clientDisconnected && appliedWrites > 0) {
         // Parenthetical reported speech — see runSummaryLine.
-        finalText = runSummaryLine(appliedWrites);
+        finalText = runSummaryLine(appliedWrites, t.stopReason);
       }
       // Review CAVEAT-5: a client-aborted chat reply is partial — mark it.
       if (finalText && clientDisconnected) {
@@ -3566,7 +3579,7 @@ const agent = async (req, res) => {
       // dangling user message and the Phase-2 replay shaper brands a
       // successful run "interrupted". (A command run always has its line.)
       if (!finalText && streamCompleted && (t.docWrites > 0 || t.stopReason)) {
-        finalText = runSummaryLine(t.docWrites);
+        finalText = runSummaryLine(t.docWrites, t.stopReason); // QA R11 C2: a cut-off run says so
       }
       // Review CAVEAT-5: partial text from a stopped/TTL-aborted/errored
       // stream must not read as a complete reply (revert has its own marker).

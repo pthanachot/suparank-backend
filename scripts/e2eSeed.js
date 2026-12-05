@@ -402,6 +402,9 @@ async function main() {
       peopleAlsoAsk: [
         { question: 'What is an e2e keyword?', snippet: 'It is a test fixture.', link: 'https://example.com/paa' },
       ],
+      // Current row shape (KR retest): without this key a seed search treats
+      // the row as written before brand signals were kept and refetches it.
+      knowledgeGraph: null,
       fetchedAt: new Date(),
     });
 

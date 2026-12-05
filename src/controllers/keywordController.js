@@ -5,7 +5,7 @@ const KeywordResearchHistory = require('../models/KeywordResearchHistory');
 const {
   resolveCountry, fetchRelatedKeywords, fetchSerpResults, SUPPORTED_COUNTRIES,
   DATAFORSEO_UNSUPPORTED_COUNTRIES, canonicalKeyword, normalizeStoredItem,
-  isNavigationalSerp, topSerpDomain,
+  isNavigationalSerp, topSerpDomain, isPaaQuestion, alignPaaFeature,
 } = require('../services/keywordService');
 const tierService = require('../services/tierService');
 const creditService = require('../services/creditService');
@@ -26,9 +26,13 @@ async function chargeKeywordRows(req, rows) {
 
 // Workspace resolved by permissions middleware (req.workspace).
 
-// ─── Cache TTL (24 hours) ───────────────────────────────────────────────────
+// ─── Cache TTL (14 days) ────────────────────────────────────────────────────
 
 const CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+/** The oldest fetchedAt a KeywordSearch or KeywordDetail row may have and still be served. */
+function freshSince() {
+  return new Date(Date.now() - CACHE_TTL_MS);
+}
 // K3: how long an EMPTY result stays cached. Long enough to stop a hot
 // keyword re-billing DataForSEO on every request, short enough that a
 // transient vendor failure clears itself within the hour.
@@ -222,7 +226,7 @@ async function readFreshDetail(keyword, countryCode) {
     const doc = await KeywordDetail.findOne({
       keyword,
       country: countryCode,
-      fetchedAt: { $gte: new Date(Date.now() - CACHE_TTL_MS) },
+      fetchedAt: { $gte: freshSince() },
     }).lean();
     return doc || null;
   } catch (err) {
@@ -232,41 +236,78 @@ async function readFreshDetail(keyword, countryCode) {
 }
 
 /**
+ * The seed's fresh KeywordDetail row when it can show the brand signals, or
+ * null. Rows written before the knowledge panel and sitelinks were kept have
+ * no `knowledgeGraph` key at all (newer rows store null when there is no
+ * panel). For the seed's intent such a row counts as missing, so a search
+ * refreshes it once with one Serper call (about $0.001) and stores it in the
+ * new shape. /cached replays never call Serper and read it as it is.
+ */
+async function readSeedDetail(keyword, countryCode) {
+  const detail = await readFreshDetail(keyword, countryCode);
+  return detail && Object.prototype.hasOwnProperty.call(detail, 'knowledgeGraph') ? detail : null;
+}
+
+/**
+ * Store a Serper SERP (fetchSerpResults' shape) as the keyword's KeywordDetail
+ * row, the global 14-day cache /detail and the seed SERP both read.
+ */
+function storeDetail(keyword, countryCode, serp) {
+  return KeywordDetail.findOneAndUpdate(
+    { keyword, country: countryCode },
+    {
+      serpResults: serp.organic,
+      paaQuestions: serp.peopleAlsoAsk,
+      knowledgeGraph: serp.knowledgeGraph || null,
+      fetchedAt: new Date(),
+    },
+    { upsert: true, new: true },
+  );
+}
+
+/**
  * Fetch the seed's SERP from Serper and store it in KeywordDetail, so opening
  * the seed's details afterwards is a free cache hit. Rejects on a Serper
  * failure; a failed cache write is logged and ignored.
  */
 async function fetchAndStoreSeedSerp(keyword, countryConfig, countryCode) {
-  const { organic, peopleAlsoAsk } = await fetchSerpResults(keyword, countryConfig.gl, countryConfig.languageCode);
-  if (!detailCacheReady()) return { organic, peopleAlsoAsk };
+  const serp = await fetchSerpResults(keyword, countryConfig.gl, countryConfig.languageCode);
+  if (!detailCacheReady()) return serp;
   try {
-    await KeywordDetail.findOneAndUpdate(
-      { keyword, country: countryCode },
-      { serpResults: organic, paaQuestions: peopleAlsoAsk, fetchedAt: new Date() },
-      { upsert: true, new: true },
-    );
+    await storeDetail(keyword, countryCode, serp);
   } catch (err) {
     console.warn('[keywordController] seed SERP cache write failed:', err.message);
   }
-  return { organic, peopleAlsoAsk };
+  return serp;
 }
 
-/** The response's seedSerp block, or null when there is no SERP. */
+/**
+ * The response's seedSerp block, or null when there is no SERP. Its shape is
+ * the frontend contract ({ paaQuestions, topDomain, navigational }); the
+ * knowledge panel and sitelinks only feed `navigational`.
+ */
 function buildSeedSerp(seedKeyword, serp) {
   if (!serp) return null;
   const organic = Array.isArray(serp.organic) ? serp.organic : [];
   const paa = Array.isArray(serp.peopleAlsoAsk) ? serp.peopleAlsoAsk : [];
   return {
     paaQuestions: paa
-      .filter((q) => q && typeof q.question === 'string' && q.question.trim())
+      .filter(isPaaQuestion)
       .map((q) => ({ question: q.question, snippet: q.snippet || '', link: q.link || '' })),
     topDomain: topSerpDomain(organic),
-    navigational: isNavigationalSerp(seedKeyword, organic),
+    navigational: isNavigationalSerp(seedKeyword, organic, serp.knowledgeGraph),
   };
 }
 
+/** A KeywordDetail row as fetchSerpResults' shape, or null. */
 function serpFromDetail(detail) {
-  return detail ? { organic: detail.serpResults || [], peopleAlsoAsk: detail.paaQuestions || [] } : null;
+  return detail
+    ? {
+      organic: detail.serpResults || [],
+      peopleAlsoAsk: detail.paaQuestions || [],
+      knowledgeGraph: detail.knowledgeGraph || null,
+    }
+    : null;
 }
 
 /**
@@ -275,7 +316,7 @@ function serpFromDetail(detail) {
  * lands if Serper answers later). Never throws: no SERP is null.
  */
 async function seedSerpForCacheHit(seedKeyword, countryConfig, countryCode) {
-  const detail = await readFreshDetail(seedKeyword, countryCode);
+  const detail = await readSeedDetail(seedKeyword, countryCode);
   if (detail) return serpFromDetail(detail);
   let timer = null;
   try {
@@ -303,6 +344,78 @@ function applyNavigationalIntent(seedMetrics, seedSerp) {
     .filter((i) => i !== 'navigational');
   if (main && main !== 'navigational' && !secondary.includes(main)) secondary.unshift(main);
   return { ...seedMetrics, searchIntent: 'navigational', secondaryIntents: secondary };
+}
+
+/**
+ * A KeywordSearch cache row's seed and rows as served. KR trust fix (C): rows
+ * cached before that fix hold 0 for unknowns and lack the newer fields.
+ */
+function servedFromCache(cached) {
+  const plain = typeof cached.toObject === 'function' ? cached.toObject() : cached;
+  const relatedKeywords = (plain.relatedKeywords || []).map(normalizeStoredItem).filter(Boolean);
+  return {
+    seedMetrics: normalizeStoredItem(plain.seedMetrics),
+    relatedKeywords,
+    totalCount: plain.totalCount ?? relatedKeywords.length,
+  };
+}
+
+/**
+ * KR retest A3: the live SERP of each served row that has a fresh (14-day)
+ * KeywordDetail row, in ONE query on the { keyword, country } index. Rows are
+ * looked up by the key /detail stores (the canonical form) and by the
+ * pre-fold key older rows carry. Returns Map<stored key, serp>; empty when the
+ * DB is not connected or the read fails (rows then stay as they are).
+ */
+async function liveSerpsForRows(rows, countryCode) {
+  const found = new Map();
+  if (!detailCacheReady() || !Array.isArray(rows) || rows.length === 0) return found;
+  const keys = new Set();
+  for (const row of rows) {
+    const kw = typeof row?.keyword === 'string' ? row.keyword : '';
+    if (!kw.trim()) continue;
+    keys.add(normalizeKeyword(kw));
+    keys.add(legacyKeyword(kw));
+  }
+  if (keys.size === 0) return found;
+  try {
+    const docs = await KeywordDetail.find({
+      keyword: { $in: [...keys] },
+      country: countryCode,
+      fetchedAt: { $gte: freshSince() },
+    }).select('keyword paaQuestions.question serpResults.position').lean();
+    for (const doc of docs) found.set(doc.keyword, serpFromDetail(doc));
+  } catch (err) {
+    console.warn('[keywordController] row SERP lookup failed:', err.message);
+  }
+  return found;
+}
+
+/** Each row's PAA feature aligned with its live SERP (see alignPaaFeature). New array; rows are never edited. */
+async function alignRowsWithLiveSerp(rows, countryCode) {
+  const serps = await liveSerpsForRows(rows, countryCode);
+  if (serps.size === 0) return rows;
+  return rows.map((row) => {
+    const kw = typeof row?.keyword === 'string' ? row.keyword : '';
+    return alignPaaFeature(row, serps.get(normalizeKeyword(kw)) || serps.get(legacyKeyword(kw)));
+  });
+}
+
+/**
+ * The 200 body of every results response (fresh /search, /search cache hit,
+ * and /cached replay; an in-flight duplicate shares the first caller's). The
+ * seed SERP sets the seed's intent and PAA feature, each row's KeywordDetail
+ * SERP sets its PAA feature. Response only: the KeywordSearch cache keeps the
+ * vendor's values.
+ */
+async function resultsBody({ seedKeyword, countryCode, seedMetrics, relatedKeywords, totalCount, serp }) {
+  const seedSerp = buildSeedSerp(seedKeyword, serp);
+  return {
+    seedMetrics: alignPaaFeature(applyNavigationalIntent(seedMetrics, seedSerp), serp),
+    relatedKeywords: await alignRowsWithLiveSerp(relatedKeywords, countryCode),
+    totalCount,
+    seedSerp,
+  };
 }
 
 /** KR trust fix (K): coverage counts over the seed + related rows served. */
@@ -358,7 +471,7 @@ const NO_DATA_BODY = Object.freeze({ seedMetrics: null, relatedKeywords: [], tot
  * fails the search.
  */
 async function fetchFreshSearch(seedKeyword, countryConfig, countryCode) {
-  const detail = await readFreshDetail(seedKeyword, countryCode);
+  const detail = await readSeedDetail(seedKeyword, countryCode);
   const [dfs, serp] = await Promise.allSettled([
     fetchRelatedKeywords(seedKeyword, countryConfig.countryName),
     detail ? Promise.resolve(serpFromDetail(detail)) : fetchAndStoreSeedSerp(seedKeyword, countryConfig, countryCode),
@@ -466,7 +579,7 @@ async function runSearch(req, { workspace, seedKeyword, countryConfig, countryCo
     const cached = await KeywordSearch.findOne({
       seedKeyword,
       country: countryCode,
-      fetchedAt: { $gte: new Date(Date.now() - CACHE_TTL_MS) },
+      fetchedAt: { $gte: freshSince() },
     });
 
     // KR-09: a negatively-cached "no data" row is served free, exactly like
@@ -506,10 +619,7 @@ async function runSearch(req, { workspace, seedKeyword, countryConfig, countryCo
     }
 
     if (cached) {
-      const plain = typeof cached.toObject === 'function' ? cached.toObject() : cached;
-      // KR trust fix (C): rows cached before the fix hold 0 for unknowns.
-      const seedMetrics = plain.seedMetrics ? normalizeStoredItem(plain.seedMetrics) : null;
-      const relatedKeywords = (plain.relatedKeywords || []).map(normalizeStoredItem).filter(Boolean);
+      const { seedMetrics, relatedKeywords, totalCount } = servedFromCache(cached);
 
       // Record in workspace history (fire-and-forget)
       // Reset locked=false so re-searching an old locked keyword unlocks it
@@ -521,7 +631,14 @@ async function runSearch(req, { workspace, seedKeyword, countryConfig, countryCo
 
       await chargeKeywordRows(req, relatedKeywords.length);
 
-      const seedSerp = buildSeedSerp(seedKeyword, await seedSerpForCacheHit(seedKeyword, countryConfig, countryCode));
+      const body = await resultsBody({
+        seedKeyword,
+        countryCode,
+        seedMetrics,
+        relatedKeywords,
+        totalCount,
+        serp: await seedSerpForCacheHit(seedKeyword, countryConfig, countryCode),
+      });
 
       recordObservation('keyword_search', {
         workspaceNumber: workspace.workspaceNumber,
@@ -531,15 +648,7 @@ async function runSearch(req, { workspace, seedKeyword, countryConfig, countryCo
         ...coverageCounts(seedMetrics, relatedKeywords),
       }, req.user?.userId, req.user?.impersonatedBy);
 
-      return {
-        status: 200,
-        body: {
-          seedMetrics: applyNavigationalIntent(seedMetrics, seedSerp),
-          relatedKeywords,
-          totalCount: plain.totalCount ?? relatedKeywords.length,
-          seedSerp,
-        },
-      };
+      return { status: 200, body };
     }
 
     // Fetch from DataForSEO — deduplicated across concurrent identical
@@ -603,7 +712,11 @@ async function runSearch(req, { workspace, seedKeyword, countryConfig, countryCo
 
     await chargeKeywordRows(req, totalCount);
 
-    const seedSerp = buildSeedSerp(seedKeyword, serp);
+    // `seed` and `related` are shared with other tenants' callers of the
+    // single-flight; resultsBody builds new objects and never edits them.
+    const body = await resultsBody({
+      seedKeyword, countryCode, seedMetrics: seed, relatedKeywords: related, totalCount, serp,
+    });
 
     recordObservation('keyword_search', {
       workspaceNumber: workspace.workspaceNumber,
@@ -613,15 +726,7 @@ async function runSearch(req, { workspace, seedKeyword, countryConfig, countryCo
       ...coverageCounts(seed, related),
     }, req.user?.userId, req.user?.impersonatedBy);
 
-    return {
-      status: 200,
-      body: {
-        seedMetrics: applyNavigationalIntent(seed, seedSerp),
-        relatedKeywords: related,
-        totalCount,
-        seedSerp,
-      },
-    };
+    return { status: 200, body };
   } catch (err) {
     await release();
     // K5: log the vendor's message server-side, return a generic one. The
@@ -663,20 +768,31 @@ async function respondFromDetailCache(req, res, keyword, countryCode) {
   const cached = await KeywordDetail.findOne({
     keyword,
     country: countryCode,
-    fetchedAt: { $gte: new Date(Date.now() - CACHE_TTL_MS) },
-  });
+    fetchedAt: { $gte: freshSince() },
+  }).lean();
   if (!cached) return false;
   recordObservation('keyword_detail_opened', {
     workspaceNumber: req.workspace.workspaceNumber,
     cacheHit: true,
   }, req.user?.userId, req.user?.impersonatedBy);
-  res.json({
-    keyword: cached.keyword,
-    serpResults: cached.serpResults,
-    paaQuestions: cached.paaQuestions,
-    fromCache: true,
-  });
+  res.json(detailBody(cached.keyword, serpFromDetail(cached), true));
   return true;
+}
+
+/**
+ * The /detail response (the frontend's DetailResponse). Organic rows keep
+ * their five display fields: sitelinks and the knowledge panel are stored for
+ * isNavigationalSerp only.
+ */
+function detailBody(keyword, serp, fromCache) {
+  return {
+    keyword,
+    serpResults: (serp.organic || []).map(({ position, domain, title, link, snippet }) => ({ position, domain, title, link, snippet })),
+    paaQuestions: serp.peopleAlsoAsk || [],
+    // KR-05/KR-38: false tells the client this view used a lookup, so it can
+    // refresh the counter immediately instead of on the next search.
+    fromCache,
+  };
 }
 
 /**
@@ -751,18 +867,10 @@ async function getKeywordDetail(req, res) {
     }
 
     // Fetch from Serper
-    const { organic, peopleAlsoAsk } = await fetchSerpResults(keyword, countryConfig.gl, countryConfig.languageCode);
+    const serp = await fetchSerpResults(keyword, countryConfig.gl, countryConfig.languageCode);
 
     // Upsert into cache (global)
-    await KeywordDetail.findOneAndUpdate(
-      { keyword, country: countryCode },
-      {
-        serpResults: organic,
-        paaQuestions: peopleAlsoAsk,
-        fetchedAt: new Date(),
-      },
-      { upsert: true, new: true },
-    );
+    await storeDetail(keyword, countryCode, serp);
 
     // Track quota only after successful result
     if (req.tierQuota) {
@@ -774,14 +882,7 @@ async function getKeywordDetail(req, res) {
       cacheHit: false,
     }, req.user?.userId, req.user?.impersonatedBy);
 
-    return res.json({
-      keyword,
-      serpResults: organic,
-      paaQuestions: peopleAlsoAsk,
-      // KR-05/KR-38: tells the client this view used a lookup, so it can
-      // refresh the counter immediately instead of on the next search.
-      fromCache: false,
-    });
+    return res.json(detailBody(keyword, serp, false));
   } catch (err) {
     console.error('[keywordController] getKeywordDetail error:', err.message); // K5: generic to client
     return res.status(500).json({ error: 'Failed to get keyword detail' });
@@ -920,7 +1021,7 @@ async function getCachedResults(req, res) {
     const cached = await KeywordSearch.findOne({
       seedKeyword: storedKey,
       country: countryCode,
-      fetchedAt: { $gte: new Date(Date.now() - CACHE_TTL_MS) },
+      fetchedAt: { $gte: freshSince() },
     });
 
     if (!cached) {
@@ -931,23 +1032,14 @@ async function getCachedResults(req, res) {
       workspaceNumber: workspace.workspaceNumber,
     }, req.user?.userId, req.user?.impersonatedBy);
 
-    const plain = typeof cached.toObject === 'function' ? cached.toObject() : cached;
-    // KR trust fix (C): rows cached before the fix hold 0 for unknowns.
-    const seedMetrics = plain.seedMetrics ? normalizeStoredItem(plain.seedMetrics) : null;
-    const relatedKeywords = (plain.relatedKeywords || []).map(normalizeStoredItem).filter(Boolean);
     // KR trust fix (I): replay never calls Serper; the seed SERP comes only
     // from the KeywordDetail cache.
-    const seedSerp = buildSeedSerp(seedKeyword, serpFromDetail(
+    const serp = serpFromDetail(
       await readFreshDetail(seedKeyword, countryCode)
       || (storedKey !== seedKeyword ? await readFreshDetail(storedKey, countryCode) : null),
-    ));
+    );
 
-    return res.json({
-      seedMetrics: applyNavigationalIntent(seedMetrics, seedSerp),
-      relatedKeywords,
-      totalCount: plain.totalCount ?? relatedKeywords.length,
-      seedSerp,
-    });
+    return res.json(await resultsBody({ seedKeyword, countryCode, ...servedFromCache(cached), serp }));
   } catch (err) {
     console.error('[keywordController] getCachedResults error:', err.message); // K5: generic to client
     return res.status(500).json({ error: 'Failed to get cached results' });

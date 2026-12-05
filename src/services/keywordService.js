@@ -128,20 +128,33 @@ const TWO_PART_SUFFIXES = new Set([
   'com.eg', 'com.pk', 'com.ng', 'com.pe', 'com.ua', 'com.pl', 'co.ke',
 ]);
 
+/** An absolute URL's hostname, or ''. */
+function urlHost(url) {
+  if (typeof url !== 'string' || !url) return '';
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return '';
+  }
+}
+
 function serpItemHost(item) {
   if (!item || typeof item !== 'object') return '';
-  let host = typeof item.domain === 'string' ? item.domain : '';
-  if (!host && typeof item.link === 'string') {
-    try { host = new URL(item.link).hostname; } catch { host = ''; }
-  }
+  const host = (typeof item.domain === 'string' && item.domain) || urlHost(item.link);
   return host.trim().toLowerCase().replace(/^www\./, '');
+}
+
+/** The organic results ordered by position (a copy; missing positions last). */
+function organicByPosition(organic) {
+  if (!Array.isArray(organic)) return [];
+  return organic
+    .filter((item) => item && typeof item === 'object')
+    .sort((a, b) => (a.position ?? Infinity) - (b.position ?? Infinity));
 }
 
 /** The top organic result's hostname without "www.", or null. */
 function topSerpDomain(organic) {
-  if (!Array.isArray(organic) || organic.length === 0) return null;
-  const top = [...organic].sort((a, b) => (a?.position ?? Infinity) - (b?.position ?? Infinity))[0];
-  return serpItemHost(top) || null;
+  return serpItemHost(organicByPosition(organic)[0]) || null;
 }
 
 function registrableLabel(host) {
@@ -152,53 +165,101 @@ function registrableLabel(host) {
   return parts[parts.length - 2];
 }
 
+/** A host's registrable label with hyphens removed: www.coca-cola.com -> "cocacola". */
+function siteLabel(host) {
+  return registrableLabel(host).replace(/-/g, '');
+}
+
 function stripPunct(s) {
   return String(s).replace(/[\s\p{P}\p{S}]+/gu, '');
 }
 
+/** The words of a URL's path, lowercased: /en-us/microsoft-365/planner -> en, us, microsoft, 365, planner. */
+function urlPathTokens(link) {
+  try {
+    return decodeURIComponent(new URL(link).pathname).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/** How many of the top organic results the sitelinks rule looks at. */
+const SITELINKS_TOP_N = 3;
+
 /**
- * KR trust fix (I): does the seed's SERP say the searcher wants one site?
- * True when the top organic result's registrable label (hyphens removed)
- * equals the seed without spaces or punctuation ("spirit halloween" ->
- * spirithalloween.com), or when a seed of at most 3 words starts with the
- * label (its first words concatenated) and every remaining word appears in
- * the top result's URL path ("microsoft planner" ->
- * microsoft.com/en-us/microsoft-365/planner). Pure; no vendor call.
+ * How many leading seed words spell `label`, leaving at least one word over
+ * (["home", "depot", "paint"] + "homedepot" -> 2), or 0.
  */
-function isNavigationalSerp(seed, organic) {
-  const host = topSerpDomain(organic);
-  if (!host) return false;
-  const label = registrableLabel(host).replace(/-/g, '');
-  if (!label) return false;
+function labelWordCount(tokens, label) {
+  let joined = '';
+  for (let k = 1; k < tokens.length && joined.length < label.length; k++) {
+    joined += tokens[k - 1];
+    if (joined === label) return k;
+  }
+  return 0;
+}
+
+/**
+ * KR trust fix (I) + retest: does the seed's SERP say the searcher wants one
+ * site? `brand` is the seed without spaces or punctuation. One idea: a site
+ * is the query's brand when its label is the whole seed, or when Google marks
+ * it as the destination (sitelinks under it, or a knowledge panel linking it).
+ * True when:
+ *  1. the top organic result's registrable label (hyphens removed) is the
+ *     brand ("spirit halloween" -> spirithalloween.com);
+ *  2. the knowledge panel's website has the brand as its label ("asana" ->
+ *     a panel linking asana.com, even when another page ranks first);
+ *  3. one of the top 3 organic results has sitelinks and the brand as its
+ *     label;
+ *  4. brand + product: a seed of 2 or 3 words whose first word(s) spell the
+ *     top result's label has every other word in that result's URL path
+ *     ("home depot paint" -> homedepot.com/b/Paint/...), and the knowledge
+ *     panel links the same site, or (one-word label only) the top result has
+ *     sitelinks. Without that signal an exact-match generic domain is not a brand
+ *     ("project management software" -> projectmanagement.com/software,
+ *     "hotels paris" -> hotels.com/...-paris).
+ * `knowledgeGraph` and per-result `sitelinks` are optional. A SERP stored
+ * before sitelinks were kept (no result has a `sitelinks` number) cannot show
+ * the signal, so rule 4 falls back to a one-word label there
+ * ("microsoft planner" -> microsoft.com/en-us/microsoft-365/planner).
+ * Pure; no vendor call.
+ */
+function isNavigationalSerp(seed, organic, knowledgeGraph = null) {
   const canon = canonicalKeyword(seed == null ? '' : seed);
-  if (!canon) return false;
-  if (stripPunct(canon) === label) return true;
+  const brand = stripPunct(canon);
+  if (!brand) return false;
+  const ranked = organicByPosition(organic);
+  const top = ranked[0];
+  const topLabel = siteLabel(serpItemHost(top));
+  const panelLabel = siteLabel(urlHost(knowledgeGraph?.website));
+
+  if (topLabel === brand || panelLabel === brand) return true;
+  if (ranked.slice(0, SITELINKS_TOP_N).some((item) => item.sitelinks > 0 && siteLabel(serpItemHost(item)) === brand)) {
+    return true;
+  }
 
   const tokens = canon.split(' ').map(stripPunct).filter(Boolean);
-  if (tokens.length < 2 || tokens.length > 3) return false;
-
-  const top = [...organic].sort((a, b) => (a?.position ?? Infinity) - (b?.position ?? Infinity))[0];
-  let pathTokens = [];
-  try {
-    const path = decodeURIComponent(new URL(top.link).pathname).toLowerCase();
-    pathTokens = path.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
-  } catch {
-    pathTokens = [];
-  }
-  const pathSet = new Set(pathTokens);
-
-  for (let k = 1; k < tokens.length; k++) {
-    if (tokens.slice(0, k).join('') !== label) continue;
-    if (tokens.slice(k).every((t) => pathSet.has(t))) return true;
-  }
-  return false;
+  if (!topLabel || tokens.length < 2 || tokens.length > 3) return false;
+  const labelWords = labelWordCount(tokens, topLabel);
+  if (labelWords === 0) return false;
+  // A label of several seed words needs the knowledge panel: Google also puts
+  // sitelinks under an exact-match generic domain when the query spells it
+  // (projectmanagement.com for "project management software").
+  const signalled = panelLabel === topLabel || (labelWords === 1 && top.sitelinks > 0);
+  const sitelinksKnown = ranked.some((item) => typeof item.sitelinks === 'number');
+  if (!signalled && (sitelinksKnown || labelWords > 1)) return false;
+  const pathWords = new Set(urlPathTokens(top.link));
+  return tokens.slice(labelWords).every((t) => pathWords.has(t));
 }
 
 // ─── SERP Feature Filtering ─────────────────────────────────────────────────
 
+/** The People Also Ask feature key, as DataForSEO sends it in serp_item_types. */
+const PAA_SERP_FEATURE = 'people_also_ask';
+
 const KNOWN_SERP_FEATURES = new Set([
   'featured_snippet',
-  'people_also_ask',
+  PAA_SERP_FEATURE,
   'paid',
   'video',
   'reviews',
@@ -215,6 +276,32 @@ const KNOWN_SERP_FEATURES = new Set([
 function filterSerpFeatures(serpItemTypes) {
   if (!Array.isArray(serpItemTypes)) return [];
   return serpItemTypes.filter((t) => KNOWN_SERP_FEATURES.has(t));
+}
+
+/** A People Also Ask entry with question text (the ones the UI lists). */
+function isPaaQuestion(q) {
+  return !!q && typeof q.question === 'string' && q.question.trim() !== '';
+}
+
+/**
+ * KR retest A3: one PAA truth per keyword. DataForSEO's serpFeatures are its
+ * own snapshot of the SERP, while keyword details show the live Serper SERP
+ * (`serp`: { organic, peopleAlsoAsk }, from KeywordDetail or Serper). When a
+ * live SERP is known, a row's PAA feature follows it: added when the SERP has
+ * questions, removed when it has organic results but no questions. Without a
+ * live SERP the row is returned as is. Pure: returns a new row when it
+ * changes anything, never edits the one passed in (it may be shared with the
+ * cache write).
+ */
+function alignPaaFeature(item, serp) {
+  if (!item || !serp) return item;
+  const features = Array.isArray(item.serpFeatures) ? item.serpFeatures : [];
+  const listed = features.includes(PAA_SERP_FEATURE);
+  const live = Array.isArray(serp.peopleAlsoAsk) && serp.peopleAlsoAsk.some(isPaaQuestion);
+  if (live && !listed) return { ...item, serpFeatures: [...features, PAA_SERP_FEATURE] };
+  const known = Array.isArray(serp.organic) && serp.organic.length > 0;
+  if (!live && known && listed) return { ...item, serpFeatures: features.filter((f) => f !== PAA_SERP_FEATURE) };
+  return item;
 }
 
 // ─── DataForSEO: Related Keywords ────────────────────────────────────────────
@@ -487,12 +574,28 @@ function normalizeStoredItem(item) {
 // ─── Serper: SERP Results + PAA ──────────────────────────────────────────────
 
 /**
+ * KR retest A2: the knowledge panel's identity, a free brand signal in the
+ * Serper reply we already pay for. null when there is no panel.
+ */
+function mapKnowledgeGraph(kg) {
+  if (!kg || typeof kg !== 'object') return null;
+  const text = (v) => (typeof v === 'string' ? v.trim() : '');
+  const out = { title: text(kg.title), type: text(kg.type), website: text(kg.website) };
+  return out.title || out.type || out.website ? out : null;
+}
+
+/**
  * Fetch SERP results and People Also Ask from Serper API.
+ *
+ * Each organic row carries `sitelinks` (how many sitelinks Google showed
+ * under it) and the result carries `knowledgeGraph`, both for
+ * isNavigationalSerp. They are stored in KeywordDetail but are not part of
+ * the /detail response.
  *
  * @param {string} keyword
  * @param {string} gl - country code, e.g. "us"
  * @param {string} hl - language code, e.g. "en"
- * @returns {Promise<{ organic: Object[], peopleAlsoAsk: Object[] }>}
+ * @returns {Promise<{ organic: Object[], peopleAlsoAsk: Object[], knowledgeGraph: Object|null }>}
  */
 async function fetchSerpResults(keyword, gl = 'us', hl = 'en') {
   const apiKey = process.env.SERPER_API_KEY;
@@ -525,24 +628,14 @@ async function fetchSerpResults(keyword, gl = 'us', hl = 'en') {
     const data = await res.json();
 
     // Map organic results
-    const organic = (data.organic || []).map((item, index) => {
-      let domain = item.domain || '';
-      if (!domain && item.link) {
-        try {
-          domain = new URL(item.link).hostname;
-        } catch {
-          domain = '';
-        }
-      }
-
-      return {
-        position: item.position ?? (index + 1),
-        domain,
-        title: item.title || '',
-        link: item.link || '',
-        snippet: item.snippet || '',
-      };
-    });
+    const organic = (data.organic || []).map((item, index) => ({
+      position: item.position ?? (index + 1),
+      domain: item.domain || urlHost(item.link),
+      title: item.title || '',
+      link: item.link || '',
+      snippet: item.snippet || '',
+      sitelinks: Array.isArray(item.sitelinks) ? item.sitelinks.length : 0,
+    }));
 
     // Map People Also Ask
     const peopleAlsoAsk = (data.peopleAlsoAsk || []).map((item) => ({
@@ -551,7 +644,7 @@ async function fetchSerpResults(keyword, gl = 'us', hl = 'en') {
       link: item.link || '',
     }));
 
-    return { organic, peopleAlsoAsk };
+    return { organic, peopleAlsoAsk, knowledgeGraph: mapKnowledgeGraph(data.knowledgeGraph) };
   } finally {
     clearTimeout(timeout);
   }
@@ -586,6 +679,9 @@ module.exports = {
   isQuestionKeyword,
   isNavigationalSerp,
   topSerpDomain,
+  isPaaQuestion,
+  alignPaaFeature,
+  PAA_SERP_FEATURE,
   normalizeStoredItem,
   mapDataForSEOKeyword,
   labsLocale,

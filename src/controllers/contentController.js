@@ -25,6 +25,7 @@ const { citabilityUpdates } = require('../services/citabilityAtDone');
 const aiRunLock = require('../services/aiRunLock');
 const { taskMarker } = require('../services/blocksToMarkdown');
 const clientPresenter = require('../services/clientPresenter');
+const { canonicalKeyword } = require('../services/keywordService');
 
 /** A src the save path would rehost (data URI or temporary engine URL). */
 const pendingRehost = (src) => typeof src === 'string'
@@ -201,6 +202,81 @@ const getContent = async (req, res) => {
 
 // ─── CREATE CONTENT ────────────────────────────────────────────
 
+// KR retest N1: every Create Article / Write click in Keyword Research made
+// another empty draft. Keyword Research now sends reuseDraft: true, and the
+// create returns this user's newest draft that the create would have stored
+// the same way and that nobody has touched yet, instead of a new one.
+// One rule:
+//   - same draft: this workspace and user, and every field the create stores
+//     from the request: keywords (canonical form, so "Running Shoes" is
+//     "running shoes"), country, device, language, target page, entry path
+//     (createdVia: Keyword Research reuses only its own drafts, never a New
+//     article or Sites one) and how it is counted (plan and quota context).
+//     The title is not compared: it is the keyword as typed;
+//   - untouched: never analysed (no run ever claimed), not counted against
+//     the article quota, no body ever saved (revision 0, no blocks), no
+//     comments, no outline plan, still a draft and not locked. A delete
+//     removes the row, so every row found still exists.
+// Unset counts as the default for fields added over time. The scan is pinned
+// to the { workspaceId, status } index, so it only walks this workspace's
+// drafts (the planner could pick the global analysisStatus index instead).
+// It has no count limit: the keyword is compared in code, and a limit taken
+// before that would hide an older match behind newer drafts. It reads only
+// the ids and keywords of these empty drafts, then loads the newest match
+// with the same filter, so a draft touched in between is never returned.
+// It writes nothing, so it has no quota, credit or usage effect. Two clicks
+// at the same instant can still both create a draft.
+const QUOTA_CTX_KEYS = ['orgId', 'userId', 'isUserLevel', 'orgCounted', 'lifetime', 'quotaSource', 'workspaceId'];
+const CREATED_VIA = ['blank', 'url', 'keyword', 'template'];
+// Wave 1 (§4c-5): entry-path attribution, enum-guarded (client-supplied).
+const createdViaOf = (body) => (CREATED_VIA.includes(body.createdVia) ? body.createdVia : 'blank');
+const storedAs = (value, fallback) => (value === fallback ? { $in: [fallback, null] } : value);
+const canonicalList = (list) => (Array.isArray(list) ? list.map((k) => canonicalKeyword(k)) : []);
+
+async function findReusableDraft(req, { targetKeywords, targetPageUrl, country, device, language, createdVia, createdOnPlan, articleQuotaCtx }) {
+  const wanted = canonicalList(targetKeywords);
+  if (!wanted.length || wanted.some((k) => !k)) return null;
+  const reusable = {
+    workspaceId: req.workspace._id,
+    userId: req.user.userId,
+    targetKeywords: { $size: wanted.length },
+    country: storedAs(country || '', ''),
+    device: storedAs(device || '', ''),
+    language: storedAs(language || 'en', 'en'),
+    targetPageUrl: storedAs(targetPageUrl || '', ''),
+    createdVia: storedAs(createdVia, 'blank'),
+    createdOnPlan,
+    ...(articleQuotaCtx
+      ? { articleQuotaState: 'pending', ...Object.fromEntries(QUOTA_CTX_KEYS.map((k) => [`articleQuotaCtx.${k}`, articleQuotaCtx[k] ?? null])) }
+      : { articleQuotaState: 'exempt' }),
+    status: 'draft',
+    locked: { $ne: true },
+    analysisStatus: 'idle',
+    analyzedAt: null,
+    analysisRunId: storedAs('', ''),
+    revision: storedAs(0, 0),
+    'blocks.0': { $exists: false },
+    'comments.0': { $exists: false },
+    mode: storedAs('chat', 'chat'),
+    activePlanId: null,
+  };
+  try {
+    const scan = () => Content.find(reusable, { targetKeywords: 1 }).sort({ createdAt: -1 }).lean();
+    // A database without that index rejects the hint; the query planner's own
+    // choice is still correct there, just possibly slower.
+    const candidates = await scan().hint({ workspaceId: 1, status: 1 }).catch(() => scan());
+    const match = candidates.find((d) => {
+      const have = canonicalList(d.targetKeywords);
+      return have.length === wanted.length && have.every((k, i) => k === wanted[i]);
+    });
+    return match ? await Content.findOne({ ...reusable, _id: match._id }).lean() : null;
+  } catch (err) {
+    // Never fail the click over this: a new draft is the old behaviour.
+    console.error('findReusableDraft error (non-fatal):', err.message);
+    return null;
+  }
+}
+
 const createContent = async (req, res) => {
   try {
     const workspace = req.workspace;
@@ -209,7 +285,6 @@ const createContent = async (req, res) => {
     if (targetWordCount !== undefined && !isValidTargetWordCount(targetWordCount)) {
       return res.status(400).json(INVALID_WORD_COUNT);
     }
-    const contentNumber = await Content.getNextContentNumber();
 
     // Validate the content language before persisting (W3). A falsy value
     // (absent/empty/null) defaults to English in the model. A tier-3 language is
@@ -236,6 +311,19 @@ const createContent = async (req, res) => {
         createdOnPlan = tier === 'free' ? 'free' : 'paid';
       }
     }
+    const articleQuotaCtx = quotaCtxFromReq(req.tierQuota, req.body.quotaSource);
+    const createdVia = createdViaOf(req.body);
+
+    // KR retest N1: Keyword Research opens the same untouched draft again
+    // (findReusableDraft). Only a deferred create asks; every other create
+    // path sends no reuseDraft and always gets a new draft.
+    if (req.body.reuseDraft === true && req.body.deferAnalysis === true && req.body.startAnalysis !== true) {
+      const draft = await findReusableDraft(req, { targetKeywords, targetPageUrl, country, device, language, createdVia, createdOnPlan, articleQuotaCtx });
+      // 200, not 201: nothing was created. Same body as a create, plus reused.
+      if (draft) return res.status(200).json({ content: toClientContent(draft), reused: true });
+    }
+
+    const contentNumber = await Content.getNextContentNumber();
 
     // Phase 11: enforce the tier's version-retention window on save (org-scoped
     // only — personal workspaces keep the count-cap-only behaviour). QA R5
@@ -247,7 +335,6 @@ const createContent = async (req, res) => {
       retainedVersions = pruneVersions(retainedVersions, config?.contentVersionHistoryDays, undefined, { keep: (v) => kindOf(v) === 'manual' });
     }
 
-    const articleQuotaCtx = quotaCtxFromReq(req.tierQuota, req.body.quotaSource);
     // QA N1: never persist executable markup in block text (see
     // utils/sanitizeBlockHtml). Versions too — a restore puts them back.
     const cleanBlocks = sanitizeBlocks(blocks || []).blocks;
@@ -282,10 +369,7 @@ const createContent = async (req, res) => {
       ...(articleQuotaCtx
         ? { articleQuotaState: 'pending', articleQuotaCtx }
         : { articleQuotaState: 'exempt' }),
-      // Wave 1 (§4c-5): entry-path attribution, enum-guarded (client-supplied).
-      createdVia: ['blank', 'url', 'keyword', 'template'].includes(req.body.createdVia)
-        ? req.body.createdVia
-        : 'blank',
+      createdVia, // createdViaOf: enum-guarded (client-supplied)
     });
 
     // KR trust fix (decision 3): analysis starts at create ONLY when the caller

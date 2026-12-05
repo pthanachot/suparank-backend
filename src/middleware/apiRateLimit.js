@@ -15,9 +15,8 @@
  *    back to the IP bucket. (A revoked-but-unexpired token still keys to its
  *    own user, which only ever rate-limits that user: harmless.)
  *  - Two ceilings: a per-USER bucket sized for an editor that autosaves and
- *    scores (600 / 15 min in production), and the old strict per-IP ceiling for
- *    unauthenticated traffic (100 / 15 min), so login/signup brute force stays
- *    as constrained as before. Admin override: SystemSettings.rateLimit.max
+ *    scores, and a strict per-IP ceiling for unauthenticated traffic (the
+ *    numbers are in the QA R12 note below). Admin override: SystemSettings.rateLimit.max
  *    (per-user bucket, as before the only knob) and the new optional
  *    rateLimit.ipMax (per-IP bucket).
  *  - req.ip must be the CLIENT, not the Next hop: index.js trusts
@@ -26,15 +25,46 @@
  *  - A JSON 429 the frontend can act on:
  *      HTTP 429, header Retry-After: <seconds>
  *      { "error": "rate_limited", "message": "<friendly>", "retryAfter": <seconds> }
+ *
+ * QA R12 (Round 3 retest, "rate limit locks normal users out"). A tester was
+ * locked out of the editor for 9.5 minutes: every request, the autosave and
+ * the sign-in check of a new tab included, answered 429 until one 15 minute
+ * window ended. Four changes:
+ *  - The window is ONE MINUTE (was 15). A burst now costs a wait of at most a
+ *    minute. Per-minute ceilings: 200 per user, 60 per IP in production. The
+ *    admin override (rateLimit.max / ipMax / windowMs) still wins.
+ *  - Saving and the session calls have their OWN per-user buckets (fixed
+ *    numbers, not the admin override), so a burst of reads, or a low override,
+ *    can never block a save or a sign-in check:
+ *      save     PUT /api/workspace/:n/content/:n
+ *      session  GET /api/auth/verify, /api/auth/profile, /api/organizations,
+ *               /api/org/tier-info
+ *  - The credential routes (login, signup, codes, password reset) keep the
+ *    pre-R12 ceiling exactly: 100 per 15 minutes per IP, always keyed by IP
+ *    (a token must not buy a bigger bucket for guessing passwords).
+ *  - Every 429 writes one log line (bucket, key, route, count) so the next
+ *    lockout can be explained. Never the token, an email or a body.
  */
 
 const jwt = require('jsonwebtoken');
 const rateLimit = require('express-rate-limit');
 
 const PROD = process.env.NODE_ENV === 'production';
-const USER_DEFAULT_MAX = PROD ? 600 : 3000;
-const IP_DEFAULT_MAX = PROD ? 100 : 1000;
-const DEFAULT_WINDOW_MS = 15 * 60 * 1000;
+// THE NUMBERS, in one place (QA R12). Each is "requests per window".
+// General bucket: everything that is not listed below. Admin can override the
+// window and both ceilings (SystemSettings.rateLimit).
+const DEFAULT_WINDOW_MS = 60 * 1000;
+const USER_DEFAULT_MAX = PROD ? 200 : 3000;
+const IP_DEFAULT_MAX = PROD ? 60 : 1000;
+// Own per-user buckets for saving and for the session calls. Fixed on purpose:
+// an admin override of the general bucket must never be able to block these.
+const PROTECTED_WINDOW_MS = 60 * 1000;
+const SAVE_MAX = PROD ? 120 : 3000;
+const SESSION_MAX = PROD ? 120 : 3000;
+// Credential routes: the ceiling they had before R12 (the old anonymous
+// bucket), per IP. rateLimit.ipMax can lower it, never raise it.
+const CREDENTIAL_WINDOW_MS = 15 * 60 * 1000;
+const CREDENTIAL_DEFAULT_MAX = PROD ? 100 : 1000;
 
 const RATE_LIMITED_MESSAGE = 'You are sending requests faster than we can handle. Please wait a moment and try again.';
 
@@ -62,14 +92,81 @@ function rateLimitIdentity(req, secret = process.env.ACCESS_TOKEN_SECRET) {
 }
 
 function keyGenerator(req) {
-  return rateLimitIdentity(req).key;
+  const key = rateLimitIdentity(req).key;
+  req._rateLimitKey = key;
+  return key;
 }
 
-function maxFor(req, settings) {
+// Credential routes are ALWAYS keyed by IP, token or not.
+function credentialKeyGenerator(req) {
+  const key = `cred:${req.ip || req.socket?.remoteAddress || 'unknown'}`;
+  req._rateLimitKey = key;
+  return key;
+}
+
+// The admin's per-IP number can TIGHTEN this ceiling, never loosen it: that
+// number is now read as "per minute" for general traffic, and a value sized
+// for one minute must not become the password-guessing allowance.
+function credentialMaxFor(settings) {
+  const rl = (settings && settings.rateLimit) || {};
+  return rl.ipMax ? Math.min(rl.ipMax, CREDENTIAL_DEFAULT_MAX) : CREDENTIAL_DEFAULT_MAX;
+}
+
+/**
+ * The request PATH the bucket and skip decisions read (QA R12 review).
+ *  - Never the query string: "/api/auth/email-login?x=/ai/autocomplete" must
+ *    not match a rule written for another path.
+ *  - An absolute-form request target ("POST http://host/api/auth/email-login")
+ *    is routed by Express on its path, so the limiter reads that same path.
+ */
+function limiterPath(req) {
+  let url = String(req.originalUrl || req.url || '');
+  const abs = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*(.*)$/i.exec(url);
+  if (abs) url = abs[1] || '/';
+  const q = url.search(/[?#]/);
+  return q === -1 ? url : url.slice(0, q);
+}
+
+// Case-insensitive on purpose: Express routes "/api/auth/Email-Login" to the
+// login handler (case sensitive routing is off), so a case-variant path must
+// land in the same bucket and not in the larger general one.
+const SAVE_ROUTE_RE = /^\/api\/workspace\/[^/?]+\/content\/\d+\/?(?:\?|$)/i;
+const SESSION_ROUTE_RE = /^\/api\/(?:auth\/(?:verify|profile)|organizations|org\/tier-info)\/?(?:\?|$)/i;
+// Every route that checks a password, a code or a reset token. change-password
+// checks the CURRENT password, so it belongs here too: a stolen session must
+// not be able to guess it at the general per-user rate.
+const CREDENTIAL_ROUTE_RE = /^\/api\/(?:auth\/(?:email-signup|email-login|google-auth|verify-email|resend-verification|send-verification-code|forgot-password|verify-reset-code|reset-password|validate-reset-token)|users\/change-password)\/?(?:\?|$)/i;
+
+/**
+ * Which bucket a request counts against. A request with no valid token never
+ * gets a protected bucket: it will be refused anyway, and anonymous traffic
+ * must stay inside the one per-IP ceiling.
+ * @returns {'general'|'save'|'session'|'credential'}
+ */
+function bucketFor(req) {
+  const url = limiterPath(req);
+  if (CREDENTIAL_ROUTE_RE.test(url)) return 'credential';
+  if (rateLimitIdentity(req).kind !== 'user') return 'general';
+  if (req.method === 'PUT' && SAVE_ROUTE_RE.test(url)) return 'save';
+  if (req.method === 'GET' && SESSION_ROUTE_RE.test(url)) return 'session';
+  return 'general';
+}
+
+// The default ceilings are "per DEFAULT_WINDOW_MS". When an admin has stored a
+// longer window (the old settings form always saved 15 minutes) but no max,
+// the defaults scale with that window, so a stored window alone can never make
+// the limit stricter than the defaults intend. A stored max is used as it is.
+function defaultScaleFor(windowMs) {
+  const w = Number(windowMs);
+  if (!Number.isFinite(w) || w <= DEFAULT_WINDOW_MS) return 1;
+  return w / DEFAULT_WINDOW_MS;
+}
+
+function maxFor(req, settings, scale = 1) {
   const rl = (settings && settings.rateLimit) || {};
   return rateLimitIdentity(req).kind === 'user'
-    ? (rl.max || USER_DEFAULT_MAX)
-    : (rl.ipMax || IP_DEFAULT_MAX);
+    ? (rl.max || Math.round(USER_DEFAULT_MAX * scale))
+    : (rl.ipMax || Math.round(IP_DEFAULT_MAX * scale));
 }
 
 function retryAfterSeconds(req, windowMs) {
@@ -78,9 +175,31 @@ function retryAfterSeconds(req, windowMs) {
   return Math.max(1, Math.ceil(ms / 1000));
 }
 
-function makeHandler(windowMs) {
+// The path only, with long opaque segments (ids, invite or reset tokens)
+// masked. Never the query string: it can carry a token.
+function safeRoute(req) {
+  const path = String(req.originalUrl || req.url || '').split('?')[0].slice(0, 300);
+  return path.split('/').map((seg) => (seg.length >= 20 ? ':id' : seg)).join('/');
+}
+
+// One line per 429 (QA R12): who (user id or IP), which bucket, which route,
+// and the count, so a lockout can be explained afterwards.
+function logRateLimited(req, bucket, retryAfter) {
+  try {
+    const info = req.rateLimit || {};
+    // The per-route limiters (sync, score-terms) key by req.user themselves.
+    const key = req._rateLimitKey || req._rateLimitIdentity?.key
+      || (req.user?.userId ? `u:${req.user.userId}` : `ip:${req.ip || req.socket?.remoteAddress || 'unknown'}`);
+    const count = info.used ?? info.current ?? '?';
+    const limit = info.limit ?? '?';
+    console.warn(`[rate-limit] 429 bucket=${bucket} key=${key} route=${req.method || '-'} ${safeRoute(req)} count=${count} max=${limit} retryAfter=${retryAfter}s`);
+  } catch { /* logging must never break the response */ }
+}
+
+function makeHandler(windowMs, bucket = 'api') {
   return (req, res) => {
     const retryAfter = retryAfterSeconds(req, windowMs);
+    logRateLimited(req, bucket, retryAfter);
     res.setHeader('Retry-After', String(retryAfter));
     res.status(429).json({ error: 'rate_limited', message: RATE_LIMITED_MESSAGE, retryAfter });
   };
@@ -107,13 +226,15 @@ function buildImageLimiter() {
     keyGenerator: (req) => `img:${req.ip || req.socket?.remoteAddress || 'unknown'}`,
     standardHeaders: true,
     legacyHeaders: false,
-    handler: makeHandler(IMAGE_WINDOW_MS),
+    handler: makeHandler(IMAGE_WINDOW_MS, 'image'),
   });
 }
 
 // Server-to-server and separately-limited paths (see each limiter's comment).
 function skip(req) {
-  const url = req.originalUrl || '';
+  // The path only (QA R12 review): with the query string included, any route
+  // could skip the limiter by ending its query with "/ai/autocomplete".
+  const url = limiterPath(req);
   return url.startsWith('/api/internal/') ||
     // Images are loaded by <img> with no token, several per page, and by the
     // readers of exported articles. Own, much larger per-IP limiter below.
@@ -135,18 +256,49 @@ function skip(req) {
 /**
  * Build the limiter. `getSettings` is read per request for `max` so an admin
  * change applies without a rebuild; windowMs is fixed at construction.
+ *
+ * QA R12: one middleware, four buckets (see bucketFor). Each bucket is its
+ * own express-rate-limit instance with its own in-memory store, so a request
+ * is counted exactly once, in exactly one bucket.
  */
 function buildApiLimiter(getSettings) {
   const windowMs = getSettings().rateLimit?.windowMs || DEFAULT_WINDOW_MS;
-  return rateLimit({
-    windowMs,
-    max: (req) => maxFor(req, getSettings()),
-    keyGenerator,
-    standardHeaders: true,
-    legacyHeaders: false,
-    skip,
-    handler: makeHandler(windowMs),
-  });
+  const defaultScale = defaultScaleFor(windowMs);
+  const common = { standardHeaders: true, legacyHeaders: false };
+  const limiters = {
+    general: rateLimit({
+      ...common,
+      windowMs,
+      max: (req) => maxFor(req, getSettings(), defaultScale),
+      keyGenerator,
+      handler: makeHandler(windowMs, 'general'),
+    }),
+    save: rateLimit({
+      ...common,
+      windowMs: PROTECTED_WINDOW_MS,
+      max: SAVE_MAX,
+      keyGenerator,
+      handler: makeHandler(PROTECTED_WINDOW_MS, 'save'),
+    }),
+    session: rateLimit({
+      ...common,
+      windowMs: PROTECTED_WINDOW_MS,
+      max: SESSION_MAX,
+      keyGenerator,
+      handler: makeHandler(PROTECTED_WINDOW_MS, 'session'),
+    }),
+    credential: rateLimit({
+      ...common,
+      windowMs: CREDENTIAL_WINDOW_MS,
+      max: () => credentialMaxFor(getSettings()),
+      keyGenerator: credentialKeyGenerator,
+      handler: makeHandler(CREDENTIAL_WINDOW_MS, 'credential'),
+    }),
+  };
+  return (req, res, next) => {
+    if (skip(req)) return next();
+    return limiters[bucketFor(req)](req, res, next);
+  };
 }
 
 module.exports = {
@@ -160,7 +312,14 @@ module.exports = {
   maxFor,
   makeHandler,
   skip,
+  bucketFor,
+  safeRoute,
   USER_DEFAULT_MAX,
   IP_DEFAULT_MAX,
+  DEFAULT_WINDOW_MS,
+  SAVE_MAX,
+  SESSION_MAX,
+  CREDENTIAL_DEFAULT_MAX,
+  CREDENTIAL_WINDOW_MS,
   RATE_LIMITED_MESSAGE,
 };

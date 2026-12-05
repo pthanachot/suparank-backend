@@ -337,11 +337,18 @@ async function inlineEdit(sessionId, { selectedText, instruction, context, previ
  * so the engine keeps the ones no builder recomputes while they are still in
  * the document. Returns { reviewList }.
  */
-async function recheckReviewList(sessionId, { content, previous } = {}) {
+async function recheckReviewList(sessionId, { content, previous, brief, briefPushed } = {}) {
+  const payload = { content: content || '', previous: Array.isArray(previous) ? previous : [] };
+  // QA R12: the article's brief rides along. The engine gives it to a session
+  // that has none (a fresh one after a deploy), so SEO items are recomputed
+  // instead of kept as they were. briefPushed says the caller did send what
+  // the article has, so "still no brief" means the article has none.
+  if (brief && brief.targetKeyword) payload.brief = brief;
+  if (briefPushed) payload.briefPushed = true;
   const res = await fetch(`${WRITING_ENGINE_URL}/api/session/${sessionId}/review-list`, {
     method: 'POST',
     headers: engineHeaders(),
-    body: JSON.stringify({ content: content || '', previous: Array.isArray(previous) ? previous : [] }),
+    body: JSON.stringify(payload),
     signal: AbortSignal.timeout(20000),
   });
   if (!res.ok) {

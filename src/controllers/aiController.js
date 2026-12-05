@@ -39,7 +39,7 @@ const threadService = require('../services/threadService');
 const { storedCommandReply, withoutEngineVocabulary, runSummaryLine, stoppedRunSummary, unsavedRunLine, TRUNCATED_STOPS, KEPT_EDITS_STOPS } = require('../services/commandRunReply');
 const clientPresenter = require('../services/clientPresenter');
 const runEndService = require('../services/runEnd'); // QA R9 4: a command run's one last message
-const { sanitizeReviewList, storedReviewList, carryReviewChecks, reviewListStoreUpdate } = require('../services/reviewList');
+const { sanitizeReviewList, storedReviewList, carryReviewChecks, reviewListStoreUpdate, sanitizeDocHash } = require('../services/reviewList');
 const { tierToPreset } = require('../config/modelPreset');
 
 /**
@@ -666,18 +666,36 @@ async function persistReviewList(contentId, list, runId) {
 // the item ids the new list still has. One atomic write (the checks are read
 // inside it), so a check saved while the run ends is kept. Returns what was
 // stored, or null.
-async function storeReviewList(contentId, list, runId) {
+async function storeReviewList(contentId, list, runId, docHash = '') {
   if (!contentId || !list) return null;
   try {
     const doc = await Content.findOneAndUpdate(
       { _id: contentId },
-      reviewListStoreUpdate(list, { runId: runId || '', at: new Date() }),
+      reviewListStoreUpdate(list, { runId: runId || '', at: new Date(), docHash }),
       { returnDocument: 'after', projection: { reviewList: 1 }, lean: true },
     );
     return doc ? storedReviewList(doc.reviewList) : null;
   } catch (e) {
     console.warn('[review-list] store failed (non-fatal):', e.message);
     return null;
+  }
+}
+
+/**
+ * QA R12: the article's plan for a Check again on a session that has none
+ * (the same lookup as setupSession: proposed, then draft, then the approved
+ * one). Best effort: without it the length items fall back to the brief's
+ * target, as before.
+ */
+async function pushRecheckPlan(sessionId, content) {
+  try {
+    let plan = await Plan.findProposed(content._id);
+    if (!plan) plan = await Plan.findDraft(content._id);
+    if (!plan && content.activePlanId) plan = await Plan.findById(content.activePlanId);
+    if (!plan) return;
+    await writingEngine.pushPlan(sessionId, toGoPlan(plan, { articleTitle: content.title }));
+  } catch (err) {
+    console.warn('[review-list] plan push for check again failed (non-fatal):', err.message);
   }
 }
 
@@ -699,17 +717,44 @@ const recheckReviewList = async (req, res) => {
     const prev = storedReviewList(content.reviewList);
     const md = req.body && typeof req.body.markdown === 'string' && req.body.markdown.trim()
       ? req.body.markdown.slice(0, 400000) : '';
+    // QA R12: the editor's hash of the document this check is for, kept with
+    // the list so the editor can tell when the article has changed since.
+    const docHash = sanitizeDocHash(req.body && req.body.docHash);
     let raw;
     try {
-      const { sessionId } = await setupSessionLite(content);
-      raw = await writingEngine.recheckReviewList(sessionId, { content: md, previous: prev ? prev.items : [] });
+      // QA R12 review: an emptied article has nothing to review. The lite
+      // setup pushes no empty document, so a reused session would be checked
+      // against the text it held before (and the old items kept, stamped as
+      // checked against the empty article). No engine call is needed.
+      if (!md && !blocksToMarkdown(content.blocks || []).trim()) {
+        const emptied = await storeReviewList(content._id, { total: 0, items: [] }, prev ? prev.runId : '', docHash);
+        return res.json({ reviewList: emptied || { total: 0, items: [], checks: {} } });
+      }
+      const { sessionId, fresh } = await setupSessionLite(content);
+      // QA R12 (stale review list): the lite setup pushes only the document.
+      // A session made after a deploy had no brief and no plan, so the engine
+      // kept every SEO item as it was ("no FAQ section" never cleared). The
+      // brief now rides on the request (the engine uses it only when the
+      // session has none, so a session a run set up keeps its full brief),
+      // and a fresh session is given the article's plan, which the length
+      // items are measured against.
+      if (fresh) await pushRecheckPlan(sessionId, content);
+      let brief = null;
+      // briefPushed only when the brief was really built: a failure here must
+      // not read as "the article has no analysis" (the engine would drop the
+      // SEO items for good).
+      let briefBuilt = true;
+      try { brief = benchmarkToContentBrief(content); } catch (e) { briefBuilt = false; console.warn('[review-list] brief for check again failed:', e.message); }
+      raw = await writingEngine.recheckReviewList(sessionId, {
+        content: md, previous: prev ? prev.items : [], brief, briefPushed: briefBuilt,
+      });
     } catch (err) {
       console.error('[review-list] check again failed:', err.message);
       return res.status(503).json({ error: 'Could not check the article again. Try again.', code: 'upstream_unavailable' });
     }
     const list = sanitizeReviewList(raw && raw.reviewList);
     if (!list) return res.status(503).json({ error: 'Could not check the article again. Try again.', code: 'upstream_unavailable' });
-    const stored = await storeReviewList(content._id, list, prev ? prev.runId : '');
+    const stored = await storeReviewList(content._id, list, prev ? prev.runId : '', docHash);
     return res.json({ reviewList: stored || { ...list, checks: carryReviewChecks(prev, list) } });
   } catch (err) {
     console.error('[review-list] check again error:', err.message);
@@ -1772,9 +1817,12 @@ async function setupSessionLite(content, { ownSession = false } = {}) {
       sessionId = await writingEngine.createSession(AbortSignal.timeout(10000));
       rememberSession(contentId, sessionId);
       await writingEngine.pushDocument(sessionId, markdown, AbortSignal.timeout(15000));
+      reused = false;
     }
   }
-  return { sessionId, markdown };
+  // QA R12: fresh = this call made the session, so it holds nothing but the
+  // document (Check again gives such a session the plan it needs).
+  return { sessionId, markdown, fresh: !reused };
 }
 
 /**
@@ -3620,6 +3668,11 @@ const agent = async (req, res) => {
             // stopped typed run ended (the history words both).
             ...(articleUsed ? { articleUsed } : {}),
             ...(stoppedAs ? { stopped: stoppedAs } : {}),
+            // QA R12 (C2): the run ended with the engine's own closing line (an
+            // article run). The editor shows no command sentence under such a
+            // row ("The AI could not finish this change…"): live it reads the
+            // completion, after a reload this flag.
+            ...(!commandRun && usageTap.closingSummary() ? { closing: true } : {}),
             // B108/B58: the command on the reply row itself, so the history
             // knows this row is a command's factual line (and which command)
             // without joining it to its prompt row. B125: the refusing rule.

@@ -82,6 +82,10 @@ const aiThreadMessageSchema = new mongoose.Schema(
       // run. Its text is reported speech for the model; the history builds the
       // writer's line from this ('kept' | 'plan' | 'nothing') and the keys above.
       stopped: { type: String, enum: ['kept', 'plan', 'nothing'], default: undefined },
+      // Agent assistant rows of a typed run (QA R12, C2): the run ended with
+      // the engine's own closing line (an article run), which is the row's
+      // text. The history then shows no command sentence under it.
+      closing: { type: Boolean, default: undefined },
       // User rows (QA B43): where the row came from (threadService
       // USER_ORIGINS). Written since B43 but dropped by this strict schema
       // until it was declared, so stored rows always took the legacy rule.

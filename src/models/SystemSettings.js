@@ -11,7 +11,7 @@ const systemSettingsSchema = new mongoose.Schema(
     maintenanceMode: { type: Boolean, default: false },
     emailNotificationsEnabled: { type: Boolean, default: true },
     rateLimit: {
-      windowMs: { type: Number, default: null }, // null → built-in default (15 min)
+      windowMs: { type: Number, default: null }, // null → built-in default (1 min, QA R12)
       max: { type: Number, default: null }, // per-USER bucket; null → env-based default
       ipMax: { type: Number, default: null }, // per-IP (anonymous) bucket; null → env-based default
     },

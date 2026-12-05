@@ -20,7 +20,10 @@ const crypto = require('crypto');
 // V8 adds the finish passes' kinds: seo_gap, answer_first, unfinished_step.
 // QA R11 M2 adds brief_check: a client fact or price the brief does not give,
 // a structure ask not met, old text kept on a from-scratch rewrite.
-const KINDS = new Set(['unsourced_figure', 'dated_figure', 'repeated_section', 'long_section', 'link_mismatch', 'seo_gap', 'answer_first', 'unfinished_step', 'brief_check']);
+// QA R12 adds two checks computed from the document alone: placeholder_link (a
+// link to example.com and the like) and duplicate_text (a paragraph or a
+// sentence the article has twice).
+const KINDS = new Set(['unsourced_figure', 'dated_figure', 'repeated_section', 'long_section', 'link_mismatch', 'seo_gap', 'answer_first', 'unfinished_step', 'brief_check', 'placeholder_link', 'duplicate_text']);
 const SEVERITIES = new Set(['high', 'medium', 'low']);
 
 // The engine quotes at most 220 characters; a little slack for its own
@@ -124,8 +127,15 @@ function carryReviewChecks(prevStored, nextList) {
  * is data, never a field path). A stored checks value that is not an object
  * counts as no checks, so it cannot fail the store.
  */
-function reviewListStoreUpdate(list, { runId = '', at = new Date() } = {}) {
+function reviewListStoreUpdate(list, { runId = '', at = new Date(), docHash = '' } = {}) {
   const ids = list.items.map((i) => i.id);
+  // QA R12: the editor's hash of the document the list was checked against
+  // (Check again sends it). A run's list is stored without one: the backend
+  // cannot compute the editor's hash, so that list reads as "not checked
+  // against this text yet" and the editor checks it once.
+  const hash = sanitizeDocHash(docHash);
+  const head = { total: list.total, items: list.items, runId, at };
+  if (hash) head.docHash = hash;
   const prevChecks = {
     $cond: [{ $eq: [{ $type: '$reviewList.checks' }, 'object'] }, '$reviewList.checks', { $literal: {} }],
   };
@@ -140,7 +150,7 @@ function reviewListStoreUpdate(list, { runId = '', at = new Date() } = {}) {
   };
   return [{
     $set: {
-      reviewList: { $mergeObjects: [{ $literal: { total: list.total, items: list.items, runId, at } }, { checks: kept }] },
+      reviewList: { $mergeObjects: [{ $literal: head }, { checks: kept }] },
     },
   }];
 }
@@ -155,11 +165,20 @@ function storedReviewList(raw) {
   const out = { ...list, checks: sanitizeChecks(raw.checks, new Set(list.items.map((i) => i.id))) };
   if (typeof raw.runId === 'string') out.runId = raw.runId.slice(0, 100);
   if (raw.at) out.at = raw.at;
+  const docHash = sanitizeDocHash(raw.docHash);
+  if (docHash) out.docHash = docHash;
   return out;
 }
 
+// QA R12: the editor's document hash (components/editor/reviewList
+// reviewDocHash: lowercase base 36). Anything else is no hash.
+const DOC_HASH_RE = /^[0-9a-z]{4,40}$/;
+function sanitizeDocHash(v) {
+  return typeof v === 'string' && DOC_HASH_RE.test(v) ? v : '';
+}
+
 module.exports = {
-  sanitizeReviewList, storedReviewList, carryReviewChecks, sanitizeChecks, reviewItemId, reviewListStoreUpdate,
+  sanitizeReviewList, storedReviewList, carryReviewChecks, sanitizeChecks, reviewItemId, reviewListStoreUpdate, sanitizeDocHash,
   REVIEW_KINDS: KINDS, REVIEW_SEVERITIES: SEVERITIES, MAX_REVIEW_ITEMS: MAX_ITEMS,
   REVIEW_ID_RE: ID_RE, REVIEW_CHECK_STATES: CHECK_STATES,
 };

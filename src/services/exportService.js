@@ -202,6 +202,9 @@ function renderBlocksHtml(blocks = []) {
 function contentToHtmlDoc(content, blocks = content.blocks) {
   const list = (blocks || []).filter(Boolean);
   const title = escapeHtml(content.title || 'Untitled');
+  // QA R12: <title> is the SEO meta title when one is set, else the article
+  // title. The fallback <h1> and the JSON-LD headline stay on the article title.
+  const headTitle = String(content.metaTitle || '').trim() ? escapeHtml(String(content.metaTitle).trim()) : title;
   // QA R10: a canonical only when the article's real address is known, and
   // schema.org Article (+ FAQPage) JSON-LD, like the editor's HTML export.
   const canonicalUrl = canonicalUrlOf(content);
@@ -215,7 +218,7 @@ function contentToHtmlDoc(content, blocks = content.blocks) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${title}</title>
+<title>${headTitle}</title>
 ${canonicalTag}${jsonLd ? `${jsonLd}\n` : ''}</head>
 <body>
 ${titleH1}${renderBlocksHtml(list)}

@@ -167,6 +167,62 @@ function isPhraseShaped(term, lang, keyword) {
   return phraseShapeReason(term, lang, keyword) === '';
 }
 
+// QA R12: "store customer", "use crm". A generic verb followed by one bare
+// singular noun is a clause cut before its head noun ("store customer data",
+// "use crm software"). The verbs are noun homographs ("store brand", "use
+// case"), so the shape alone proves nothing: the term is a fragment only
+// when the same term list shows that noun leading into more words
+// ("customer data", "best crm for small business"). This is a rule over the
+// whole list, so it is not part of phraseShapeReason. The keyword, its
+// sub-phrases and the set compounds below always pass. English only.
+// Twin of engine/internal/nlp/phrase_gate.go ClippedVerbObject: keep the
+// two word lists in sync.
+const CLIPPED_OBJECT_VERBS = new Set(['use', 'store']);
+const CLIPPED_OBJECT_COMPOUNDS = new Set([
+  'use case', 'use tax', 'use value', 'use permit',
+  'store brand', 'store manager', 'store owner', 'store locator',
+  'store credit', 'store card', 'store front', 'store policy',
+  'store design', 'store layout', 'store page', 'store name', 'store app',
+  'store number', 'store location', 'store staff', 'store employee',
+  'store associate', 'store clerk', 'store level', 'store traffic',
+  'store pickup', 'store visit', 'store inventory', 'store window',
+  'store shelf', 'store display', 'store management', 'store experience',
+  'store revenue', 'store performance', 'store theme', 'store builder',
+  'store url', 'store link', 'store listing', 'store setup', 'store review',
+  'store rating',
+]);
+// Mass nouns are a complete object on their own ("store data", "use
+// software"), so a verb before one is a real phrase, not a clipped one.
+const CLIPPED_OBJECT_MASS_NOUNS = new Set([
+  'data', 'information', 'content', 'inventory', 'energy', 'food', 'water',
+  'money', 'media', 'software', 'equipment', 'merchandise', 'stock',
+  'feedback', 'knowledge', 'code', 'documentation', 'ai', 'technology',
+  'automation', 'email', 'video', 'audio', 'text',
+]);
+
+/**
+ * True when a two-word term is a verb plus a noun cut off before its head
+ * noun, judged against the other terms of the same list (strings; the target
+ * keywords belong in it too).
+ */
+function clippedVerbObject(term, lang, keyword, allTerms) {
+  if (!englishRulesApply(lang, term)) return false;
+  const words = gateWords(term);
+  if (words.length !== 2 || !CLIPPED_OBJECT_VERBS.has(words[0])) return false;
+  const noun = words[1];
+  if (pluralLooking(noun) || CLIPPED_OBJECT_MASS_NOUNS.has(noun) || CLIPPED_OBJECT_COMPOUNDS.has(`${words[0]} ${noun}`)) return false;
+  if (keyword && isKeywordSubPhrase(term, keyword)) return false;
+  for (const other of Array.isArray(allTerms) ? allTerms : []) {
+    const ow = gateWords(other);
+    // The noun followed by at least one more word. The term itself never
+    // counts: its noun is its last word.
+    for (let i = 0; i + 1 < ow.length; i++) {
+      if (ow[i] === noun) return true;
+    }
+  }
+  return false;
+}
+
 // QA R5 B41: twin of engine/internal/nlp/tfidf.go HasPageTextModifier, with
 // the same word lists (keep them in sync). A term mined from page text whose
 // last word is a query-only tail ("… thing", "… pdf", "… course", "… jobs")
@@ -607,11 +663,22 @@ function targetKeywordList(content) {
  * and their words never make a term a query (the engine protects them the
  * same way).
  */
-function hiddenTermReason(term, lang, keyword, targets) {
+function hiddenTermReason(term, lang, keyword, targets, allTerms) {
   if (targets.set.has(String(term).trim().toLowerCase())) return '';
   const shape = phraseShapeReason(term, lang, keyword);
   if (shape) return shape;
-  return hasPageTextModifier(term, lang, targets.list) ? 'search_modifier' : '';
+  if (hasPageTextModifier(term, lang, targets.list)) return 'search_modifier';
+  // QA R12: judged against the whole served list plus the target keywords.
+  return clippedVerbObject(term, lang, keyword, allTerms) ? 'clipped_verb_object' : '';
+}
+
+/** Every term string of one list plus the target keywords (QA R12). */
+function termStrings(terms, targets) {
+  const out = [];
+  for (const t of Array.isArray(terms) ? terms : []) {
+    if (t && typeof t.term === 'string' && t.term) out.push(t.term);
+  }
+  return out.concat(targets.list);
 }
 
 function targetSet(content) {
@@ -642,10 +709,11 @@ function servedBenchmark(content) {
   const targets = targetSet(content);
 
   if (Array.isArray(benchmark.topNlpTerms)) {
+    const allTerms = termStrings(benchmark.topNlpTerms, targets);
     benchmark.topNlpTerms = benchmark.topNlpTerms.map((raw) => {
       const t = raw && typeof raw.toObject === 'function' ? raw.toObject() : { ...raw };
       if (!t.term) return t;
-      if (hiddenTermReason(t.term, lang, keyword, targets) !== '') {
+      if (hiddenTermReason(t.term, lang, keyword, targets, allTerms) !== '') {
         t.hidden = true;
         return t;
       }
@@ -689,9 +757,10 @@ function servedContentBrief(content) {
   const lang = contentLanguage(content);
   const keyword = primaryKeyword(content);
   const targets = targetSet(content);
+  const allTerms = termStrings(brief.terms, targets);
   brief.terms = brief.terms.map((raw) => {
     const t = raw && typeof raw.toObject === 'function' ? raw.toObject() : { ...raw };
-    if (t.term && hiddenTermReason(t.term, lang, keyword, targets) !== '') t.hidden = true;
+    if (t.term && hiddenTermReason(t.term, lang, keyword, targets, allTerms) !== '') t.hidden = true;
     return t;
   });
   return brief;
@@ -858,6 +927,7 @@ module.exports = {
   cleanEngineStatuses,
   phraseShapeReason,
   isPhraseShaped,
+  clippedVerbObject,
   isKeywordSubPhrase,
   hasPageTextModifier,
   isChromeHeading,

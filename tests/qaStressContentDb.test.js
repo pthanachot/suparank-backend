@@ -325,13 +325,32 @@ test('POST with keywords over the limit: created, analysisBlocked, not counted',
   const res = mkRes();
   await contentController.createContent({
     workspace: { _id: WS, organizationId: ORG }, user: { userId: String(USER) },
-    body: { title: 'k', targetKeywords: ['kw'] },
+    // KR trust fix: the create-time start is opt-in (startAnalysis: true).
+    body: { title: 'k', targetKeywords: ['kw'], startAnalysis: true },
     tierQuota: { orgId: ORG, userId: USER, counterKey: 'articlesCreated', period: 'lifetime', isUserLevel: true },
   }, res);
   assert.equal(res.statusCode, 201);
   assert.equal(res.body.analysisBlocked.code, 'ARTICLE_LIMIT_REACHED');
   assert.equal(res.body.content.analysisStatus, 'idle');
   assert.equal(await userArticles(), 3);
+});
+
+test('POST with keywords and neither flag, under the limit: created, not counted, no analysis', async () => {
+  useFreeTier();
+  stub(Content, 'getNextContentNumber', async () => seq++);
+  const before = await userArticles();
+  const res = mkRes();
+  await contentController.createContent({
+    workspace: { _id: WS, organizationId: ORG }, user: { userId: String(USER) },
+    body: { title: 'k2', targetKeywords: ['kw'] },
+    tierQuota: { orgId: ORG, userId: USER, counterKey: 'articlesCreated', period: 'lifetime', isUserLevel: true },
+  }, res);
+  assert.equal(res.statusCode, 201, JSON.stringify(res.body));
+  assert.equal(res.body.analysisBlocked ?? null, null);
+  assert.equal(res.body.content.analysisStatus, 'idle');
+  const stored = await Content.findOne({ contentNumber: res.body.content.contentNumber }).lean();
+  assert.equal(stored.analysisStatus, 'idle', 'no run was started');
+  assert.equal(await userArticles(), before, 'the article is not counted until its analysis starts');
 });
 
 test('paid monthly tier: counted on the ORG monthly counter, not the user lifetime one', async () => {

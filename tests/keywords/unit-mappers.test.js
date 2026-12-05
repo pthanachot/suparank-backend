@@ -73,10 +73,14 @@ describe('mapDataForSEOKeyword (via fetchRelatedKeywords)', () => {
     vendorMock.script({ dataforseo: [vendorMock.jsonReply(fx.dfsSparse)] });
     const { related } = await fetchRelatedKeywords('seed', 'United States', 'en');
     const row = related[0];
-    assert.equal(row.searchVolume, 0);
+    // KR trust fix (A): missing volume and CPC are null (unknown), not 0.
+    assert.equal(row.searchVolume, null);
     // KR-07: a missing difficulty is null (unknown), never 0 — 0 rendered as "Easy".
     assert.equal(row.keywordDifficulty, null);
-    assert.equal(row.cpc, 0);
+    assert.equal(row.cpc, null);
+    assert.deepEqual(row.secondaryIntents, []);
+    assert.equal(row.coreKeyword, null);
+    assert.equal(row.avgBacklinks, null);
     assert.ok(Array.isArray(row.monthlySearches));
     assert.ok(Array.isArray(row.serpFeatures));
   });

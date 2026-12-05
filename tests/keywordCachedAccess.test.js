@@ -103,7 +103,9 @@ describe('getCachedResults — K1 tenant isolation', () => {
     );
 
     assert.equal(res.statusCode, 404);
-    assert.equal(res.body.error, 'No cached results found');
+    // KR trust fix (G): a search this workspace never ran says so in its own code.
+    assert.equal(res.body.error, 'No saved results for this search');
+    assert.equal(res.body.code, 'NOT_IN_HISTORY');
     assert.equal(cacheQueries.length, 0, 'KeywordSearch must not be queried without an ownership match');
   });
 

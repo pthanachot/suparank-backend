@@ -24,7 +24,13 @@ const rwrKw = [rwr, rf('keywords')];
 const estKeyword = (_req, { tier }) => resolveCredits('keywordLookup', { tier, rows: 50 });
 
 // Search keywords (DataForSEO)
-router.post('/:workspaceNumber/keywords/search', ...rwrKw, requirePermission('keywords.search'), rq('keywordSearches', 'maxKeywordLookupsPerMonth', 'keywordLimitType'), rc('keywordLookup', estKeyword), keywordController.searchKeywords);
+// serveInFlightDuplicate answers a duplicate of a search already running in
+// this workspace BEFORE the quota gate, so it shares that search's outcome
+// instead of reading the lookup the first request just reserved (KR trust fix).
+// Destructured like serveCachedDetail below, so the route→gate source parser
+// (tests/keywords/helpers/securityCoverage.js) still sees every gate.
+const { serveInFlightDuplicate } = keywordController;
+router.post('/:workspaceNumber/keywords/search', ...rwrKw, requirePermission('keywords.search'), serveInFlightDuplicate, rq('keywordSearches', 'maxKeywordLookupsPerMonth', 'keywordLimitType'), rc('keywordLookup', estKeyword), keywordController.searchKeywords);
 
 // Get SERP detail for a single keyword (Serper). NOT credit-billed: the SERP
 // fetch maps to serpDeepDive, which is INACTIVE in creditCosts (a distinct

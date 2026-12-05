@@ -72,10 +72,12 @@ describe('K6 — concurrent identical lookups share ONE vendor call', () => {
       vendorMock.calls.filter((c) => c.vendor === 'dataforseo').length, 1,
       'K6: exactly one billed vendor request for three concurrent callers',
     );
-    // Each REQUEST is still charged for the rows it received — that is the
-    // pricing contract; what dedup removes is duplicate vendor spend.
-    await ledger.assertConservation(before, world.orgId, { settled: 12, label: 'K6 (3 × 4 rows)' });
+    // KR trust fix (decision 2): concurrent identical searches from the SAME
+    // workspace are one search: charged once (4 rows) and counted once.
+    await ledger.assertConservation(before, world.orgId, { settled: 4, label: 'K6 (same workspace, charged once)' });
     await ledger.assertNoPendingTx({ organizationId: world.orgId }, 'K6');
+    const usage = await UsageTracker.findOne({ organizationId: world.orgId }).lean();
+    assert.equal(usage?.keywordSearches ?? 0, 1, 'quota +1 for the three concurrent duplicates');
   });
 
   it('different countries are NOT shared (country is part of the key)', { timeout: 60_000 }, async () => {

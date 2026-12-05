@@ -152,7 +152,7 @@ describe('KR-52 — related_keywords is asked for depth 2', () => {
 // ─── KR-07 / KR-50 / KR-36 ────────────────────────────────────────────────────
 
 describe('KR-07 / KR-50 / KR-36 — the mapper keeps "unknown" distinct from a real value', () => {
-  it('missing difficulty → null; a real 0 stays 0', async () => {
+  it('missing difficulty → null; a vendor 0 is null too (KR trust fix, decision 1)', async () => {
     vendorMock.script({
       dataforseo: [dfsReply([
         { keyword: 'no kd', keyword_info: { search_volume: 30400000 }, keyword_properties: {} },
@@ -164,7 +164,7 @@ describe('KR-07 / KR-50 / KR-36 — the mapper keeps "unknown" distinct from a r
     const by = Object.fromEntries(related.map((r) => [r.keyword, r]));
     assert.equal(by['no kd'].keywordDifficulty, null);
     assert.equal(by['kd null'].keywordDifficulty, null);
-    assert.equal(by['kd zero'].keywordDifficulty, 0);
+    assert.equal(by['kd zero'].keywordDifficulty, null, 'the vendor sends 0 when it has no estimate');
   });
 
   it('missing intent → null; a real intent is lowercased', async () => {

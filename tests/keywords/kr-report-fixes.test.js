@@ -159,11 +159,11 @@ describe('KR-09 — a search that delivers no data is free and leaves no history
       const res = makeRes();
       await keywordController.searchKeywords(await buildReq(world, { body: { keyword: 'c++ tutorial' } }), res);
       assert.equal(res.statusCode, 200);
-      assert.deepEqual(res.body, { seedMetrics: null, relatedKeywords: [], totalCount: 0 });
+      assert.deepEqual(res.body, { seedMetrics: null, relatedKeywords: [], totalCount: 0, seedSerp: null });
     }
     await settleWrites();
     assert.equal(vendorMock.calls.filter((c) => c.vendor === 'dataforseo').length, 1, 'second run served from the 1h negative cache');
-    assert.equal(await UsageTracker.countDocuments({ organizationId: world.orgId }), 0, 'no lookup spent');
+    assert.equal(((await UsageTracker.findOne({ organizationId: world.orgId }).lean())?.keywordSearches ?? 0), 0, 'no lookup spent');
     assert.equal(await KeywordResearchHistory.countDocuments({ workspaceId: world.ws._id }), 0, 'nothing in history');
     await ledger.assertConservation(before, world.orgId, { settled: 0, label: 'no-data search' });
   });

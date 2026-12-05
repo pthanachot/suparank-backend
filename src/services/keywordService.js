@@ -17,12 +17,181 @@ function resolveCountry(displayName) {
   return resolveCountryByName(displayName);
 }
 
+// ─── Canonical keyword ───────────────────────────────────────────────────────
+
+/**
+ * KR trust fix (D): THE canonical form of a keyword, used for cache keys,
+ * history rows, the vendor request seed and the related-row dedupe. The
+ * frontend's normalizeKeyword must match it byte for byte (see the KR2
+ * contract):
+ *   NFKC (half-width katakana and full-width Latin fold to their usual forms),
+ *   then Thai NIKHAHIT + SARA AA -> SARA AM and the Lao equivalent (NFKC
+ *   decomposes SARA AM, and users type both spellings, so "แนะนำ" and
+ *   "แนะนํา" must be one key), trim, collapse inner whitespace, lowercase.
+ */
+function canonicalKeyword(input) {
+  return String(input)
+    .normalize('NFKC')
+    .replace(/ํา/g, 'ำ')
+    .replace(/ໍາ/g, 'ຳ')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
 // ─── Question Detection ──────────────────────────────────────────────────────
 
-const QUESTION_REGEX = /^(how|what|why|when|where|which|who|is|can|does|do|are|will|should)\b/i;
+/**
+ * KR trust fix (J): question words that open a question in space-delimited
+ * languages. Matched at the start of the canonical keyword, as whole words
+ * (the next character must not be a letter or digit, so "como" never matches
+ * "comodo" while "what's" still counts as "what").
+ */
+const QUESTION_START_WORDS = [
+  // en
+  'how', 'what', 'why', 'when', 'where', 'which', 'who', 'is', 'can', 'does', 'do', 'are', 'will', 'should',
+  // es
+  'cómo', 'como', 'qué', 'que', 'cuál', 'cuáles', 'cuándo', 'dónde', 'por qué', 'quién', 'cuánto', 'cuánta',
+  // pt
+  'o que', 'qual', 'quais', 'quando', 'onde', 'por que', 'quem', 'quanto',
+  // fr
+  'comment', 'pourquoi', 'quand', 'où', 'quel', 'quelle', 'quels', 'quelles', 'qui', 'combien', 'est-ce',
+  // de
+  'wie', 'was', 'warum', 'wann', 'wo', 'welche', 'welcher', 'welches', 'wer', 'wieviel',
+  // it
+  'come', 'cosa', 'perché', 'dove', 'quale', 'chi',
+  // nl
+  'hoe', 'wat', 'waarom', 'wanneer', 'waar', 'welke',
+  // id / ms
+  'apa', 'bagaimana', 'cara', 'kenapa', 'mengapa', 'kapan', 'dimana', 'di mana', 'siapa', 'berapa',
+  // tr
+  'nasıl', 'neden', 'ne', 'nedir', 'nerede', 'kim', 'kaç',
+  // pl
+  'jak', 'co', 'dlaczego', 'kiedy', 'gdzie', 'który', 'ile',
+  // ru
+  'как', 'что', 'почему', 'когда', 'где', 'какой', 'сколько',
+  // uk
+  'як', 'що', 'чому', 'коли', 'де', 'який', 'скільки',
+  // ar
+  'كيف', 'ما', 'ماذا', 'لماذا', 'متى', 'أين', 'هل', 'من', 'كم',
+  // he
+  'איך', 'מה', 'למה', 'מתי', 'איפה', 'מי', 'כמה',
+  // vi
+  'cách', 'tại sao',
+];
+
+/**
+ * Markers that make a keyword a question wherever they appear: languages
+ * written without spaces (th, ja), Korean (question words attach to particles)
+ * and Vietnamese phrases that close a question.
+ */
+const QUESTION_SUBSTRINGS = [
+  // ko
+  '방법', '어떻게', '왜', '무엇', '언제', '어디', '얼마',
+  // th
+  'อะไร', 'ยังไง', 'อย่างไร', 'ทำไม', 'ที่ไหน', 'เมื่อไหร่', 'ไหม', 'หรือไม่', 'เท่าไหร่', 'กี่',
+  // ja
+  'とは', '方法', 'なぜ', 'どう', 'どこ', 'いつ', '何', 'どれ', 'やり方',
+  // vi
+  'là gì', 'như thế nào', 'ở đâu', 'khi nào', 'bao nhiêu',
+].map((s) => canonicalKeyword(s));
+
+function escapeRegex(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const QUESTION_START_REGEX = new RegExp(
+  `^(?:${[...new Set(QUESTION_START_WORDS.map((w) => canonicalKeyword(w)))]
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegex)
+    .join('|')})(?![\\p{L}\\p{M}\\p{N}])`,
+  'u',
+);
 
 function isQuestionKeyword(keyword) {
-  return QUESTION_REGEX.test(keyword);
+  const kw = canonicalKeyword(keyword == null ? '' : keyword);
+  if (!kw) return false;
+  if (kw.endsWith('?') || kw.endsWith('？')) return true;
+  // Spanish opens a question with ¿; quotes and brackets carry no meaning here.
+  const head = kw.replace(/^[¿¡"'“”‘’«»(\[]+/u, '');
+  if (QUESTION_START_REGEX.test(head)) return true;
+  return QUESTION_SUBSTRINGS.some((s) => kw.includes(s));
+}
+
+// ─── Navigational SERP detection ─────────────────────────────────────────────
+
+/** Two-part public suffixes whose registrable label sits third from the end. */
+const TWO_PART_SUFFIXES = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'com.au', 'net.au', 'org.au', 'co.th', 'in.th', 'or.th', 'ac.th',
+  'co.jp', 'ne.jp', 'or.jp', 'com.mx', 'com.sa', 'com.br', 'co.nz', 'co.za', 'co.in', 'co.id', 'co.kr',
+  'com.sg', 'com.my', 'com.ph', 'com.vn', 'com.tr', 'com.ar', 'com.co', 'com.tw', 'com.hk', 'co.il',
+  'com.eg', 'com.pk', 'com.ng', 'com.pe', 'com.ua', 'com.pl', 'co.ke',
+]);
+
+function serpItemHost(item) {
+  if (!item || typeof item !== 'object') return '';
+  let host = typeof item.domain === 'string' ? item.domain : '';
+  if (!host && typeof item.link === 'string') {
+    try { host = new URL(item.link).hostname; } catch { host = ''; }
+  }
+  return host.trim().toLowerCase().replace(/^www\./, '');
+}
+
+/** The top organic result's hostname without "www.", or null. */
+function topSerpDomain(organic) {
+  if (!Array.isArray(organic) || organic.length === 0) return null;
+  const top = [...organic].sort((a, b) => (a?.position ?? Infinity) - (b?.position ?? Infinity))[0];
+  return serpItemHost(top) || null;
+}
+
+function registrableLabel(host) {
+  const parts = String(host || '').split('.').filter(Boolean);
+  if (parts.length < 2) return parts[0] || '';
+  const lastTwo = parts.slice(-2).join('.');
+  if (TWO_PART_SUFFIXES.has(lastTwo) && parts.length >= 3) return parts[parts.length - 3];
+  return parts[parts.length - 2];
+}
+
+function stripPunct(s) {
+  return String(s).replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+/**
+ * KR trust fix (I): does the seed's SERP say the searcher wants one site?
+ * True when the top organic result's registrable label (hyphens removed)
+ * equals the seed without spaces or punctuation ("spirit halloween" ->
+ * spirithalloween.com), or when a seed of at most 3 words starts with the
+ * label (its first words concatenated) and every remaining word appears in
+ * the top result's URL path ("microsoft planner" ->
+ * microsoft.com/en-us/microsoft-365/planner). Pure; no vendor call.
+ */
+function isNavigationalSerp(seed, organic) {
+  const host = topSerpDomain(organic);
+  if (!host) return false;
+  const label = registrableLabel(host).replace(/-/g, '');
+  if (!label) return false;
+  const canon = canonicalKeyword(seed == null ? '' : seed);
+  if (!canon) return false;
+  if (stripPunct(canon) === label) return true;
+
+  const tokens = canon.split(' ').map(stripPunct).filter(Boolean);
+  if (tokens.length < 2 || tokens.length > 3) return false;
+
+  const top = [...organic].sort((a, b) => (a?.position ?? Infinity) - (b?.position ?? Infinity))[0];
+  let pathTokens = [];
+  try {
+    const path = decodeURIComponent(new URL(top.link).pathname).toLowerCase();
+    pathTokens = path.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  } catch {
+    pathTokens = [];
+  }
+  const pathSet = new Set(pathTokens);
+
+  for (let k = 1; k < tokens.length; k++) {
+    if (tokens.slice(0, k).join('') !== label) continue;
+    if (tokens.slice(k).every((t) => pathSet.has(t))) return true;
+  }
+  return false;
 }
 
 // ─── SERP Feature Filtering ─────────────────────────────────────────────────
@@ -109,7 +278,7 @@ async function fetchRelatedKeywords(seedKeyword, countryName = 'United States') 
         'Content-Type': 'application/json',
       },
       body: JSON.stringify([{
-        keyword: seedKeyword,
+        keyword: canonicalKeyword(seedKeyword),
         ...labsLocale(resolveCountry(countryName)),
         depth: RELATED_KEYWORDS_DEPTH,
         limit: 100,
@@ -151,22 +320,25 @@ async function fetchRelatedKeywords(seedKeyword, countryName = 'United States') 
     // Extract seed keyword data
     const seedData = taskResult.seed_keyword_data;
     if (seedData) {
-      seed = mapDataForSEOKeyword(seedData);
+      seed = mapDataForSEOKeyword(seedData, { depth: 0 });
     }
 
     // Extract related keywords
     // KR-52: at depth 2 the vendor walks several "related searches" branches,
     // and one keyword can be reached from more than one of them. Keep the
     // first occurrence only: a duplicate row would be billed (1 credit per
-    // row) and rendered twice.
+    // row) and rendered twice. KR trust fix (D): "duplicate" means the same
+    // CANONICAL keyword, so spelling variants that differ only by Unicode form
+    // (Thai SARA AM, half-width katakana) are one row too.
+    const seedKey = canonicalKeyword(seedKeyword);
     const seen = new Set();
     for (const item of items) {
-      const kd = item.keyword_data;
+      const kd = item?.keyword_data;
       if (!kd) continue;
-      const mapped = mapDataForSEOKeyword(kd);
-      const key = mapped.keyword.toLowerCase();
+      const mapped = mapDataForSEOKeyword(kd, { depth: Number.isInteger(item.depth) ? item.depth : null });
+      const key = canonicalKeyword(mapped.keyword);
       // Skip the seed keyword in related list
-      if (key === seedKeyword.toLowerCase()) {
+      if (key === seedKey) {
         if (!seed) seed = mapped;
         continue;
       }
@@ -181,10 +353,51 @@ async function fetchRelatedKeywords(seedKeyword, countryName = 'United States') 
   }
 }
 
+const VALID_INTENTS = new Set(['informational', 'commercial', 'navigational', 'transactional']);
+
+/** A finite number, else null (0 stays 0). */
+function finiteOrNull(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+/**
+ * KR trust fix (A): a finite number above 0, else null. DataForSEO sends 0
+ * for difficulty and CPC when it has no estimate (most non-English
+ * keywords), so 0 is "unknown", not "easy" or "free".
+ */
+function positiveOrNull(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
+}
+
+function mapSecondaryIntents(foreign, main) {
+  if (!Array.isArray(foreign)) return [];
+  const out = [];
+  for (const raw of foreign) {
+    if (typeof raw !== 'string') continue;
+    const intent = raw.trim().toLowerCase();
+    if (!VALID_INTENTS.has(intent) || intent === main || out.includes(intent)) continue;
+    out.push(intent);
+  }
+  return out;
+}
+
+function mapAvgBacklinks(info) {
+  if (!info || typeof info !== 'object') return null;
+  const out = {
+    backlinks: finiteOrNull(info.backlinks),
+    referringDomains: finiteOrNull(info.referring_domains),
+    rank: finiteOrNull(info.rank),
+  };
+  return out.backlinks == null && out.referringDomains == null && out.rank == null ? null : out;
+}
+
 /**
  * Map a DataForSEO keyword_data object to our internal format.
+ *
+ * @param {object} kd - keyword_data
+ * @param {{ depth?: number|null }} [opts] - the item's depth (seed 0)
  */
-function mapDataForSEOKeyword(kd) {
+function mapDataForSEOKeyword(kd, opts = {}) {
   const info = kd.keyword_info || {};
   const props = kd.keyword_properties || {};
   const serp = kd.serp_info || {};
@@ -201,7 +414,8 @@ function mapDataForSEOKeyword(kd) {
     const months = [...info.monthly_searches]
       .filter((m) => m != null && typeof m === 'object')
       .sort((a, b) => (a.year - b.year) || (a.month - b.month));
-    monthlySearches = months.map((m) => m.search_volume ?? 0);
+    // KR trust fix (A): a month the vendor has no figure for stays null.
+    monthlySearches = months.map((m) => finiteOrNull(m.search_volume));
     const datable = months.every((m) => Number.isInteger(m.year) && Number.isInteger(m.month) && m.month >= 1 && m.month <= 12);
     monthlyPeriods = datable ? months.map((m) => `${m.year}-${String(m.month).padStart(2, '0')}`) : [];
   }
@@ -213,16 +427,60 @@ function mapDataForSEOKeyword(kd) {
   // "informational", which the UI could not tell apart from a real label.
   const intent = typeof intentInfo.main_intent === 'string' ? intentInfo.main_intent.trim().toLowerCase() : '';
 
+  const coreKeyword = typeof props.core_keyword === 'string' && props.core_keyword.trim()
+    ? props.core_keyword.trim()
+    : null;
+
   return {
     keyword: kd.keyword || '',
-    searchVolume: info.search_volume ?? 0,
-    keywordDifficulty: Number.isFinite(difficulty) ? difficulty : null,
-    cpc: info.cpc ?? 0,
+    // KR trust fix (A): null = the vendor sent no volume; a real 0 stays 0.
+    searchVolume: finiteOrNull(info.search_volume),
+    keywordDifficulty: positiveOrNull(difficulty),
+    cpc: positiveOrNull(info.cpc),
     searchIntent: intent || null,
+    secondaryIntents: mapSecondaryIntents(intentInfo.foreign_intent, intent),
     monthlySearches,
     monthlyPeriods,
     serpFeatures: filterSerpFeatures(serp.serp_item_types),
     isQuestion: isQuestionKeyword(kd.keyword || ''),
+    coreKeyword,
+    depth: Number.isInteger(opts.depth) ? opts.depth : null,
+    avgBacklinks: mapAvgBacklinks(kd.avg_backlinks_info),
+  };
+}
+
+/**
+ * KR trust fix (C): bring a row served from the KeywordSearch cache up to the
+ * current contract. Rows cached before 26 Nov 2026 hold 0 for a missing
+ * difficulty or CPC and lack the newer fields; they live up to 14 days.
+ * Accepts a plain object or a Mongoose subdocument.
+ */
+function normalizeStoredItem(item) {
+  if (!item || typeof item !== 'object') return null;
+  const src = typeof item.toObject === 'function' ? item.toObject() : item;
+  const intent = typeof src.searchIntent === 'string' && src.searchIntent.trim()
+    ? src.searchIntent.trim().toLowerCase()
+    : null;
+  return {
+    keyword: typeof src.keyword === 'string' ? src.keyword : '',
+    searchVolume: finiteOrNull(src.searchVolume),
+    keywordDifficulty: positiveOrNull(src.keywordDifficulty),
+    cpc: positiveOrNull(src.cpc),
+    searchIntent: intent,
+    secondaryIntents: mapSecondaryIntents(src.secondaryIntents, intent),
+    monthlySearches: Array.isArray(src.monthlySearches) ? src.monthlySearches.map(finiteOrNull) : [],
+    monthlyPeriods: Array.isArray(src.monthlyPeriods) ? src.monthlyPeriods.filter((p) => typeof p === 'string') : [],
+    serpFeatures: Array.isArray(src.serpFeatures) ? src.serpFeatures.filter((f) => typeof f === 'string') : [],
+    isQuestion: src.isQuestion === true || isQuestionKeyword(src.keyword || ''),
+    coreKeyword: typeof src.coreKeyword === 'string' && src.coreKeyword.trim() ? src.coreKeyword : null,
+    depth: Number.isInteger(src.depth) ? src.depth : null,
+    avgBacklinks: src.avgBacklinks && typeof src.avgBacklinks === 'object'
+      ? {
+        backlinks: finiteOrNull(src.avgBacklinks.backlinks),
+        referringDomains: finiteOrNull(src.avgBacklinks.referringDomains),
+        rank: finiteOrNull(src.avgBacklinks.rank),
+      }
+      : null,
   };
 }
 
@@ -324,6 +582,12 @@ module.exports = {
   resolveCountry,
   fetchRelatedKeywords,
   fetchSerpResults,
+  canonicalKeyword,
+  isQuestionKeyword,
+  isNavigationalSerp,
+  topSerpDomain,
+  normalizeStoredItem,
+  mapDataForSEOKeyword,
   labsLocale,
   SUPPORTED_COUNTRIES,
   DATAFORSEO_UNSUPPORTED_COUNTRIES,

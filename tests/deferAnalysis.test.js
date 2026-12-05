@@ -78,12 +78,29 @@ test('createContent(deferAnalysis: true) does NOT auto-trigger analysis', async 
   assert.equal(triggeredPending(statusUpdates), false, 'deferred creation must not set analysisStatus pending');
 });
 
-test('createContent without deferAnalysis keeps the auto-trigger', async () => {
+test('createContent(startAnalysis: true) starts the analysis at create', async () => {
+  const { res, statusUpdates } = await runCreate({
+    title: 't', targetKeywords: ['best seo tool'], startAnalysis: true,
+  });
+  assert.equal(res.statusCode, 201);
+  assert.equal(triggeredPending(statusUpdates), true, 'an explicit startAnalysis must start the run');
+});
+
+// KR trust fix (decision 3): a create that asks for nothing starts nothing.
+test('createContent with neither flag does NOT start an analysis', async () => {
   const { res, statusUpdates } = await runCreate({
     title: 't', targetKeywords: ['best seo tool'],
   });
   assert.equal(res.statusCode, 201);
-  assert.equal(triggeredPending(statusUpdates), true, 'non-wizard creation paths must keep auto-analysis');
+  assert.equal(triggeredPending(statusUpdates), false, 'analysis starts at create only when asked');
+});
+
+test('startAnalysis must be the boolean true (a truthy string is not a request)', async () => {
+  const { res, statusUpdates } = await runCreate({
+    title: 't', targetKeywords: ['best seo tool'], startAnalysis: 'yes',
+  });
+  assert.equal(res.statusCode, 201);
+  assert.equal(triggeredPending(statusUpdates), false);
 });
 
 // The directive claims the run via an ATOMIC findOneAndUpdate CAS

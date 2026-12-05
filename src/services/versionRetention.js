@@ -12,7 +12,9 @@
  * createContent call it; the autosave PUT does not, since versions left the
  * document save). The caller's `keep` test exempts snapshots from the window:
  * QA R5 B124, only AUTOMATIC safety copies expire, because a version the writer
- * saved by hand is only ever deleted by the writer. The most-recent snapshot is
+ * saved by hand is only ever deleted by the writer. QA R10 N3: a KEPT automatic
+ * copy (`protected: true`) is exempt too (contentVersionController.isProtected
+ * is part of its `keep`). The most-recent snapshot is
  * NEVER dropped, so history is never fully lost even if every snapshot is past the
  * window. A hard MAX_VERSIONS ceiling (matching the Content schema's 10-snapshot
  * validator) is also applied so an all-fresh array on a long-retention tier can

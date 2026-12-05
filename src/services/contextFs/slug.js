@@ -7,9 +7,24 @@
  * dots for domains).
  */
 
+// Letters NFKD keeps whole, spelled the usual way in a URL.
+const LATIN_EXTRA = { 'ß': 'ss', 'æ': 'ae', 'œ': 'oe', 'ø': 'o', 'đ': 'd', 'ð': 'd', 'ł': 'l', 'þ': 'th' };
+
+/**
+ * QA R10: fold accented Latin letters to their base letters ("Ünïcode" ->
+ * "Unicode") instead of dropping them. Only Latin-script letters (and the
+ * marks on them) are decomposed, so other scripts are left exactly as they
+ * were. The Go port (writing-engine/internal/slug) uses a table generated
+ * from this same fold; tests/fixtures/slug/parity-cases.json pins both.
+ */
+function foldLatin(s) {
+  return String(s || '').replace(/\p{Script=Latin}\p{M}*/gu, (m) => m.normalize('NFKD').replace(/\p{M}+/gu, ''));
+}
+
 function slugify(s) {
-  return String(s || '')
+  return foldLatin(s)
     .toLowerCase()
+    .replace(/[ßæœøđðłþ]/g, (c) => LATIN_EXTRA[c])
     .replace(/[^a-z0-9._\s-]/g, '')
     .replace(/\s+/g, '-')
     .replace(/-+/g, '-')
@@ -75,6 +90,8 @@ function assignUniqueSlugs(items, slugFn) {
 
 module.exports = {
   slugify,
+  foldLatin,
+  LATIN_EXTRA,
   competitorSlug,
   subtopicSlug,
   keywordSlug,

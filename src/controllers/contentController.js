@@ -338,6 +338,40 @@ const createContent = async (req, res) => {
 
 // ─── UPDATE CONTENT ────────────────────────────────────────────
 
+// QA R10 M6: the server's own safety net for a save that would leave the
+// article with less than LARGE_DELETION_KEEP_RATIO of its stored words (and
+// the stored body has at least LARGE_DELETION_MIN_WORDS). The stored body is
+// kept as a protected "Before large deletion" version first (no AI, one read
+// and one snapshot write). It fires only while the STORED body is the big one:
+// once the short body is saved the next save compares against it. The id is
+// tied to the stored revision, so a retried or conflicting save stores it once.
+const LARGE_DELETION_MIN_WORDS = 200;
+const LARGE_DELETION_KEEP_RATIO = 0.2;
+const LARGE_DELETION_LABEL = 'Before large deletion';
+async function keepBeforeLargeDeletion(filter, workspace, contentNumber, incomingBlocks) {
+  try {
+    // The newest snapshot only ($slice), to see whether the editor already
+    // kept this body (its "Before bulk delete" copy, made 1.5 s earlier).
+    const stored = await Content.findOne(filter, { blocks: 1, revision: 1, versions: { $slice: 1 } }, { lean: true });
+    if (!stored || !Array.isArray(stored.blocks) || !stored.blocks.length) return false;
+    const before = auditWordCount(stored.blocks);
+    if (before < LARGE_DELETION_MIN_WORDS) return false;
+    if (auditWordCount(incomingBlocks) >= before * LARGE_DELETION_KEEP_RATIO) return false;
+    const { storeSnapshot, isProtected } = require('./contentVersionController');
+    const newest = Array.isArray(stored.versions) ? stored.versions[0] : null;
+    if (newest && isProtected(newest) && Array.isArray(newest.blocks)
+      && computeContentHash(newest.blocks) === computeContentHash(stored.blocks)) return false;
+    const rev = Number.isInteger(stored.revision) ? stored.revision : 0;
+    const r = await storeSnapshot(filter, workspace, contentNumber, {
+      id: `bigdel_r${rev}`, kind: 'auto', label: LARGE_DELETION_LABEL, blocks: stored.blocks, protected: true,
+    });
+    return r.statusCode === 201;
+  } catch (err) {
+    console.error('keepBeforeLargeDeletion error (non-fatal):', err.message);
+    return false;
+  }
+}
+
 const updateContent = async (req, res) => {
   try {
     const workspace = req.workspace;
@@ -519,6 +553,13 @@ const updateContent = async (req, res) => {
       if (lk.status === 'neutral') dropContent(updates);
       if (lk.status === 'owner' && lk.changed) aiOwnerRunSaved = lk.runId;
       ownsAiLock = lk.ownLock === true;
+    }
+
+    // QA R10 M6: a save that empties most of the article (⌘A + Backspace, a
+    // bad paste) keeps the stored body as a kept "Before large deletion"
+    // copy first. Never refuses the save, never fails it.
+    if (Array.isArray(updates.blocks)) {
+      await keepBeforeLargeDeletion(docFilter, workspace, req.params.contentNumber, updates.blocks);
     }
 
     // Copy any base64 / engine-hosted images to B2 before saving.
@@ -1783,6 +1824,7 @@ module.exports = { listContents, getContent, getAvailableLinks, getMovement, cre
 // Exported for test coverage (QA R5 B119: the audit's text and word count).
 module.exports.blocksToText = blocksToText;
 module.exports.auditWordCount = auditWordCount;
+module.exports.keepBeforeLargeDeletion = keepBeforeLargeDeletion;
 // The client shape of a document, for the 409 an AI run answers when its
 // editor is behind the stored copy (aiController.answerStaleRunBase).
 module.exports.toClientContent = toClientContent;

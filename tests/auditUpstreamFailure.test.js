@@ -124,7 +124,7 @@ test('a 402 (no credit) answers llm_auth: no promise of a quick recovery, no cla
   assert.equal(res._status, 503);
   assert.equal(res._body.code, 'llm_auth');
   assert.equal(res._body.retryable, false);
-  assert.match(res._body.message, /problem on our side\. You were not charged\. Try again later\./);
+  assert.match(res._body.message, /problem on our side\. You were not charged\.$/);
   assert.doesNotMatch(res._body.message, /few minutes|notified|insufficient|openrouter/i);
   const line = logs.find((l) => l.includes('status=402'));
   assert.ok(line && line.includes('code=llm_auth') && line.includes('cause=no_credit ('), logs.join(' || '));

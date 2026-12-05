@@ -101,6 +101,12 @@ const versionSnapshotSchema = new mongoose.Schema(
     // 'manual' = the writer clicked Save version. Absent on older snapshots
     // (contentVersionController.kindOf classifies those by label).
     kind: { type: String, enum: ['manual', 'auto'] },
+    // QA R10 N3: a KEPT automatic copy (the pre-AI original, the two conflict
+    // copies, "Before bulk delete", "Before large deletion"). Never removed to
+    // make room at the cap and never expired by the plan's window. At most 3
+    // per article (contentVersionController.MAX_PROTECTED); the oldest kept
+    // copy turns into an ordinary automatic one when a 4th arrives.
+    protected: Boolean,
     label: String,
     timestamp: { type: Number, required: true },
     blocks: [blockSchema],

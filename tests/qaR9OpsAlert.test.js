@@ -62,7 +62,7 @@ describe('raise and resolve', () => {
     assert.match(h.sent[0].text, /Content Audit, Writing Quality and AI Tracker analysis fail for every user\./);
     assert.match(h.sent[0].text, /\(cause: key_rejected\)/);
     assert.match(h.sent[0].text, /First seen 28 Nov 2026, 12:00 UTC\./);
-    assert.match(h.sent[0].text, /Writers see: "The review could not run because of a problem on our side\./);
+    assert.match(h.sent[0].text, /Writers see: "This review is unavailable right now because of a problem on our side\./);
   });
 
   test('repeats are throttled to the repeat window, and counted', async () => {

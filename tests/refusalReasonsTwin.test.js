@@ -187,3 +187,27 @@ test('the run_end states and stop sets are the editor\'s (QA R9 4)', (t) => {
   assert.deepStrictEqual(list('RUN_STATES'), [...runEnd.RUN_STATES].sort());
   assert.deepStrictEqual(list('RUN_STATES'), [...AiThreadMessage.schema.path('meta.runState').enumValues].sort());
 });
+
+test('QA R10 M3: the unlinked line is built from the same parts, live and stored', (t) => {
+  if (!frontendOrSkip(t)) return;
+  const {
+    UNLINKED_LEAD, UNLINKED_TAIL_ONE, UNLINKED_TAIL_MANY, UNLINKED_MAX_NAMES,
+  } = require('../src/services/commandRunReply');
+  const src = read('EditorChatBar.tsx');
+  const constant = (name) => {
+    const m = new RegExp(`export const ${name} = "((?:[^"\\\\]|\\\\.)*)";`).exec(src);
+    assert.ok(m, `${name} not found`);
+    return m[1];
+  };
+  assert.strictEqual(constant('UNLINKED_LEAD'), UNLINKED_LEAD);
+  assert.strictEqual(constant('UNLINKED_TAIL_ONE'), UNLINKED_TAIL_ONE);
+  assert.strictEqual(constant('UNLINKED_TAIL_MANY'), UNLINKED_TAIL_MANY);
+  const max = /export const UNLINKED_MAX_NAMES = (\d+);/.exec(src);
+  assert.ok(max, 'UNLINKED_MAX_NAMES not found');
+  assert.strictEqual(Number(max[1]), UNLINKED_MAX_NAMES);
+  // The same joins and the same "already says unlinked" rule.
+  assert.ok(src.includes('if (more > 0) joined = `${shown.join(", ")} and ${more} more`;'), 'the "and N more" join differs');
+  assert.ok(src.includes('else if (shown.length > 1) joined = `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`;'), 'the "A, B and C" join differs');
+  assert.ok(src.includes('return `${UNLINKED_LEAD} ${joined} ${list.length === 1 ? UNLINKED_TAIL_ONE : UNLINKED_TAIL_MANY}`;'), 'the sentence is assembled differently');
+  assert.ok(src.includes('if (!line || /\\bunlinked\\b/i.test(s)) return s;'), 'the repeat rule differs');
+});

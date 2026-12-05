@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-21T17:24:11Z",
+  "generatedAt": "2026-12-05T07:42:14Z",
   "runner": "writing-engine/seo.Score",
   "drafts": [
     {
@@ -11,8 +11,8 @@
     },
     {
       "name": "balanced-long",
-      "overallScore": 75,
-      "nlpScore": 97,
+      "overallScore": 59,
+      "nlpScore": 98,
       "keywordScore": 100,
       "signals": {
         "FAQ": 100,
@@ -24,13 +24,13 @@
         "Keyword in H1": 100,
         "Keyword in H2": 100,
         "Lists": 100,
-        "NLP Term Coverage": 97,
+        "NLP Term Coverage": 98,
         "Paragraphs": 100,
         "Readability": 100,
         "Subtopic Coverage": 0,
         "Tables": 50,
         "Topic Coverage": 0,
-        "Word Count": 63
+        "Word Count": 62
       }
     },
     {
@@ -83,7 +83,7 @@
     },
     {
       "name": "unicode-headings",
-      "overallScore": 44,
+      "overallScore": 40,
       "nlpScore": 63,
       "keywordScore": 100,
       "signals": {
@@ -222,7 +222,7 @@
         "Subtopic Coverage": 0,
         "Tables": 100,
         "Topic Coverage": 0,
-        "Word Count": 9
+        "Word Count": 8
       }
     }
   ]

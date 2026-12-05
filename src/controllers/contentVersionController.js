@@ -29,6 +29,9 @@
  *     `evicted` so the client can say so).
  *   - full of manual versions → 409 VERSION_LIMIT, nothing is removed. A
  *     manual version is only ever deleted by the writer.
+ *   - QA R10 N3: a KEPT automatic copy (`protected: true`, see
+ *     PROTECTED_LABELS) is never removed to make room or by the window, so
+ *     it counts like a manual version above. At most MAX_PROTECTED (3).
  *
  * Retention window (QA R5 B124, org workspaces): storing a snapshot also drops
  * the AUTOMATIC snapshots older than the plan's window and reports them as
@@ -53,13 +56,34 @@ const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const AUTO_LABELS = [
   'Before AI edit', 'Before restore', 'Before revert', 'Before regenerate',
   'My edits before loading the latest', 'Their version before you kept yours',
+  'Before bulk delete', 'Before large deletion',
 ];
+
+const labelMatches = (label, list) => list.some((a) => label === a || label.startsWith(`${a} `));
 
 function kindOf(v) {
   if (v && (v.kind === 'auto' || v.kind === 'manual')) return v.kind;
   const label = typeof v?.label === 'string' ? v.label : '';
-  return AUTO_LABELS.some((a) => label === a || label.startsWith(`${a} `)) ? 'auto' : 'manual';
+  return labelMatches(label, AUTO_LABELS) ? 'auto' : 'manual';
 }
+
+// QA R10 N3: automatic copies that are KEPT (`protected: true`): never
+// removed to make room at the cap, never expired by the plan's window. Each
+// AI run stores one "Before AI edit" copy, so before this the 11th run pushed
+// out the writer's own pre-AI text. Kept: the FIRST "Before AI edit" copy of
+// an article (no earlier one is stored), the two conflict copies, and the
+// bulk / large deletion copies. At most MAX_PROTECTED per article: when one
+// more arrives, the oldest kept copy becomes an ordinary automatic one.
+const PROTECTED_LABELS = [
+  'My edits before loading the latest', 'Their version before you kept yours',
+  'Before bulk delete', 'Before large deletion',
+];
+const BEFORE_AI_LABEL = 'Before AI edit';
+const MAX_PROTECTED = 3;
+
+/** A kept automatic copy (QA R10 N3). A manual version is never "protected":
+ *  it already is never removed by anything but the writer. */
+const isProtected = (v) => kindOf(v) === 'auto' && v?.protected === true;
 
 /** Where the counter starts for a document that has none: above every number
  *  an existing row could be showing (its seq, its "Version N" label, or its
@@ -138,7 +162,7 @@ const limitBody = () => ({
  * Store one snapshot: the single write path for POST /versions and for the
  * snapshots an old client still sends inside its document PUT
  * (mergeLegacyVersions). Answers through `res`-shaped { status, body }.
- *   input: { id?, kind?, label?, blocks, timestamp?, keepId? }
+ *   input: { id?, kind?, label?, blocks, timestamp?, keepId?, protected? }
  */
 async function storeSnapshot(filter, workspace, contentNumber, input) {
   const out = { statusCode: 200, body: null };
@@ -158,6 +182,14 @@ async function storeSnapshot(filter, workspace, contentNumber, input) {
     if (existing) return res.status(200).json({ version: existing, versions: versionsOf(current) });
 
     const kind = kindOf({ kind: body.kind, label: body.label });
+    // QA R10 N3: is this automatic copy one to keep? Asked for by the client,
+    // or a label that is always kept, or the article's first "Before AI edit"
+    // copy (its pre-AI original). Decided here, so older clients' copies are
+    // kept too.
+    const sentLabel = cleanLabel(body.label);
+    const firstBeforeAi = labelMatches(sentLabel, [BEFORE_AI_LABEL])
+      && !versionsOf(current).some((v) => kindOf(v) === 'auto' && labelMatches(typeof v.label === 'string' ? v.label : '', [BEFORE_AI_LABEL]));
+    const keepThis = kind === 'auto' && (body.protected === true || labelMatches(sentLabel, PROTECTED_LABELS) || firstBeforeAi);
 
     // Stored-XSS defence for snapshot HTML (a restore puts these blocks back).
     const cleaned = sanitizeBlocks(body.blocks.map((b) => (b && typeof b === 'object' ? { ...b } : b)));
@@ -166,8 +198,12 @@ async function storeSnapshot(filter, workspace, contentNumber, input) {
 
     // The version being restored (QA R5 B124): never removed by this copy.
     const keepId = typeof body.keepId === 'string' && body.keepId ? body.keepId : null;
+    // Kept copies this write turns back into ordinary automatic ones (the
+    // MAX_PROTECTED cap, filled in below once the window has run).
+    const demotedIds = new Set();
     // An automatic snapshot this write may remove to make room at the cap.
-    const evictable = (v) => kindOf(v) === 'auto' && !(keepId && v.id === keepId);
+    // A kept copy (QA R10 N3) never is, unless this write demoted it.
+    const evictable = (v) => kindOf(v) === 'auto' && (!isProtected(v) || demotedIds.has(v.id)) && !(keepId && v.id === keepId);
 
     // Tier retention window (org workspaces): drop the AUTOMATIC snapshots
     // past it. A manual version never expires (QA R5 B124: it is only ever
@@ -178,7 +214,8 @@ async function storeSnapshot(filter, workspace, contentNumber, input) {
     if (req.workspace.organizationId && versionsOf(current).length > 1) {
       const { config } = await tierService.getOrgTierConfig(req.workspace.organizationId);
       retentionDays = config?.contentVersionHistoryDays ?? null;
-      const keep = (v) => kindOf(v) === 'manual' || (!!keepId && v.id === keepId);
+      // QA R10 N3: a kept copy never expires either.
+      const keep = (v) => kindOf(v) === 'manual' || isProtected(v) || (!!keepId && v.id === keepId);
       const kept = new Set(pruneVersions(versionsOf(current), retentionDays, undefined, { keep }).map((v) => v.id));
       // Only rows with a real id: a $pull on a missing id would match far
       // more than the one row meant.
@@ -187,7 +224,18 @@ async function storeSnapshot(filter, workspace, contentNumber, input) {
     const expiredIds = expired.map((v) => v.id);
     const live = versionsOf(current).filter((v) => !expiredIds.includes(v.id));
 
-    // Decide on the cap BEFORE uploading anything or spending a number.
+    // QA R10 N3: at most MAX_PROTECTED kept copies. Storing one more turns the
+    // oldest kept ones into ordinary automatic copies (which may then make
+    // room below). Only rows with a real id can be addressed.
+    if (keepThis) {
+      const kept = live.filter((v) => isProtected(v) && typeof v.id === 'string' && v.id)
+        // Oldest first; the number breaks a tie (copies made in the same ms).
+        .sort((a, b) => ((Number(a.timestamp) || 0) - (Number(b.timestamp) || 0)) || ((Number(a.seq) || 0) - (Number(b.seq) || 0)));
+      for (const v of kept.slice(0, Math.max(0, kept.length - (MAX_PROTECTED - 1)))) demotedIds.add(v.id);
+    }
+
+    // Decide on the cap BEFORE uploading anything or spending a number. Kept
+    // copies count as not removable, like manual versions.
     if (live.length >= MAX_VERSIONS && !live.some(evictable)) {
       return res.status(409).json(limitBody());
     }
@@ -196,6 +244,9 @@ async function storeSnapshot(filter, workspace, contentNumber, input) {
 
     if (expiredIds.length) {
       await Content.updateOne(filter, { $pull: { versions: { id: { $in: expiredIds } } } });
+    }
+    for (const demoteId of demotedIds) {
+      await Content.updateOne({ ...filter, 'versions.id': demoteId }, { $set: { 'versions.$.protected': false } });
     }
 
     // Allocate the sequence number. The counter only grows, so a number is
@@ -218,7 +269,7 @@ async function storeSnapshot(filter, workspace, contentNumber, input) {
 
     const label = cleanLabel(body.label) || `Version ${seq}`;
     const timestamp = Number.isFinite(body.timestamp) && body.timestamp > 0 ? body.timestamp : Date.now();
-    const version = { id, seq, kind, label, timestamp, blocks };
+    const version = { id, seq, kind, label, timestamp, blocks, ...(keepThis ? { protected: true } : {}) };
 
     // Atomic push, only while there is room ("no element at index 9").
     const pushOnce = () => Content.findOneAndUpdate(
@@ -272,7 +323,7 @@ const createVersion = async (req, res) => {
     // would block the restore it belongs to.
     const keepId = typeof body.keepId === 'string' && body.keepId.length <= 200 ? body.keepId : undefined;
     const r = await storeSnapshot(docFilterOf(req), req.workspace, req.params.contentNumber, {
-      id: body.id, kind: body.kind, label: body.label, blocks: body.blocks, keepId,
+      id: body.id, kind: body.kind, label: body.label, blocks: body.blocks, keepId, protected: body.protected === true,
     });
     res.status(r.statusCode).json(r.body);
   } catch (err) {
@@ -374,4 +425,5 @@ const deleteVersion = async (req, res) => {
 module.exports = {
   listVersions, createVersion, renameVersion, deleteVersion, mergeLegacyVersions, storeSnapshot,
   MAX_VERSIONS, VERSION_LIMIT_CODE, AUTO_LABELS, kindOf, initialSeq,
+  PROTECTED_LABELS, MAX_PROTECTED, isProtected,
 };

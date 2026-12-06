@@ -2,7 +2,6 @@
 const express = require('express');
 const cors = require('cors');
 const dotenv = require('dotenv');
-const rateLimit = require('express-rate-limit');
 const helmet = require('helmet');
 const cookieParser = require('cookie-parser');
 
@@ -303,7 +302,7 @@ app.use('/api/internal/skills', require('./routes/internalSkillsRoutes'));
 
 // Dev-only routes (never in production, file may not exist)
 if (process.env.NODE_ENV !== 'production') {
-  try { app.use(require('./routes/devRoutes')); } catch {}
+  try { app.use(require('./routes/devRoutes')); } catch { /* dev routes are optional */ }
 }
 
 // Scheduled scan: check daily at 3:00 AM for trackers due for scan.
@@ -422,7 +421,10 @@ cron.schedule(cronSchedule, async () => {
     // file). Never mute these — operator needs to see them.
     console.error('[cron] unexpected handler error:', err.message, err.stack);
   }
-});
+// 03:00 UTC, pinned like the other daily jobs. Without a timezone node-cron
+// fires at 03:00 in the server's local zone, so the scan hour moved with
+// the host's TZ setting.
+}, { timezone: 'Etc/UTC' });
 
 // ─── Stranded analysis sweep (every minute) ────────────────────────────────
 // AI Search audit A5/A16: a live analysis run writes a heartbeat every 30 s.
@@ -790,7 +792,8 @@ app.use((req, res) => {
 });
 
 // Error handler
-app.use((err, req, res, next) => {
+// Express recognises an error handler by its four parameters, so _next stays.
+app.use((err, req, res, _next) => {
   // Mongoose error normalization — convert framework errors that escape
   // per-controller try/catch into clean 4xx responses with stable codes.
   // Eliminates the "leaky generic 500" pattern across all controllers.

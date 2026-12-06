@@ -204,7 +204,7 @@ describe('scheduling rows', () => {
     assert.equal(trackerAfter.scanError, null, 'bogus recovery error does not survive a success');
   });
 
-  it('zero-overlap prompt (models ⊄ engines) under refresh-all: scans nothing, keeps timer — but still bills 5 (pinned)', { timeout: 60_000 }, async () => {
+  it('zero-overlap prompt (models ⊄ engines) under refresh-all: scans nothing, keeps timer, bills 0', { timeout: 60_000 }, async () => {
     const { orgId, tracker, promptDocs } = await seedWorld({ promptModels: ['gemini'] }); // gemini has no key
     const beforeBal = await ledger.snapshot(orgId);
 
@@ -214,11 +214,11 @@ describe('scheduling rows', () => {
     assert.equal(scan.results[0].platforms.length, 0, 'no platform ran for the prompt');
     assert.equal((await AiTrackerPrompt.findById(promptDocs[0]._id).lean()).lastScannedAt ?? null, null, 'F4-19: timer preserved');
     assert.equal(vendorMock.calls.length, 0);
-    // PRODUCT PIN: refresh-all settles 5 × prompts SCANNED-OR-NOT (only the
-    // single-refresh path refunds no-work prompts). Flagged in the plan as a
-    // billing-fairness observation; this assertion is the tripwire if the
-    // policy is ever changed.
-    await ledger.assertConservation(beforeBal, orgId, { settled: 5, label: 'zero-overlap billing pin' });
+    // POLICY (AI Tracker audit 2026-12-05): refresh-all settles 5 × prompts
+    // that DELIVERED (an engine answered). This prompt ran on no engine, so
+    // the reservation is fully refunded. (Was: billed 5 scanned-or-not, the
+    // billing-fairness observation this test used to pin.)
+    await ledger.assertConservation(beforeBal, orgId, { settled: 0, label: 'zero-overlap billing' });
   });
 });
 

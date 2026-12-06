@@ -19,7 +19,7 @@ const creditService = require('../src/services/creditService');
 const { can } = require('../src/middleware/permissions.policy');
 const { resolveCredits } = require('../src/config/creditRules');
 
-const { clampEnginesToTier, scanProducedResults } = aiTrackerController.__test;
+const { clampEnginesToTier, deliveredPromptCount, promptDelivered } = aiTrackerController.__test;
 
 // ─── clampEnginesToTier (engine cap 2/4 enforced at scan time) ──────────────
 describe('clampEnginesToTier', () => {
@@ -40,20 +40,33 @@ describe('clampEnginesToTier', () => {
   });
 });
 
-// ─── scanProducedResults (single-refresh charge-on-no-work guard, review fix #1) ──
-describe('scanProducedResults — single refresh bills only real work', () => {
-  it('true when a prompt produced platform rows → billable 5', () => {
-    assert.equal(scanProducedResults([{ promptId: 'p1', platforms: [{ platformId: 'chatgpt' }] }]), true);
+// ─── deliveredPromptCount (bill only prompts that delivered, review fix #1) ──
+describe('deliveredPromptCount — refreshes bill only real work', () => {
+  it('a prompt with an answering engine delivered → billable', () => {
+    assert.equal(deliveredPromptCount([{ promptId: 'p1', platforms: [{ platformId: 'chatgpt' }] }]), 1);
+    assert.equal(promptDelivered({ platforms: [{ platformId: 'chatgpt', error: true }, { platformId: 'gemini', error: false }] }), true);
   });
-  it('false for empty results (locked mid-scan → prompts=[]) → refund 0', () => {
-    assert.equal(scanProducedResults([]), false);
+  it('0 for empty results (locked mid-scan → prompts=[]) → refund', () => {
+    assert.equal(deliveredPromptCount([]), 0);
   });
-  it('false when every prompt ran no platforms (no engine overlap) → refund 0', () => {
-    assert.equal(scanProducedResults([{ promptId: 'p1', platforms: [] }]), false);
+  it('0 when every prompt ran no platforms (no engine overlap) → refund', () => {
+    assert.equal(deliveredPromptCount([{ promptId: 'p1', platforms: [] }]), 0);
   });
-  it('false for non-array (defensive)', () => {
-    assert.equal(scanProducedResults(undefined), false);
-    assert.equal(scanProducedResults(null), false);
+  it('0 when every engine failed for the prompt (vendor outage) → refund', () => {
+    assert.equal(deliveredPromptCount([{ promptId: 'p1', platforms: [
+      { platformId: 'chatgpt', error: true }, { platformId: 'gemini', error: true },
+    ] }]), 0);
+  });
+  it('counts only delivering prompts in a mixed refresh-all', () => {
+    assert.equal(deliveredPromptCount([
+      { promptId: 'p1', platforms: [{ platformId: 'chatgpt', error: false }] },
+      { promptId: 'p2', platforms: [{ platformId: 'chatgpt', error: true }] },
+      { promptId: 'p3', platforms: [] },
+    ]), 1);
+  });
+  it('0 for non-array (defensive)', () => {
+    assert.equal(deliveredPromptCount(undefined), 0);
+    assert.equal(deliveredPromptCount(null), 0);
   });
 });
 

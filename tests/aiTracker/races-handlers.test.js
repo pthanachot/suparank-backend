@@ -96,9 +96,12 @@ describe('R7 — workspace concurrent-scan cap under 3-way trigger (F4-04)', () 
     });
     const trackers = [];
     for (let i = 0; i < 3; i++) {
+      // lastScanAt set: these monitors already finished a scan, so Scan Now is
+      // a billed Refresh all (a monitor that never finished one re-runs its
+      // free first scan instead, AI Tracker audit 2026-12-05).
       const t = await AiTracker.create({
         workspaceId: ws._id, domain: `cap${i}.com`, name: `Cap ${i} ${wsCounter}`,
-        defaultModels: ['chatgpt'], scanStatus: 'ready',
+        defaultModels: ['chatgpt'], scanStatus: 'ready', lastScanAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000),
       });
       await AiTrackerPrompt.create({
         trackerId: t._id, prompt: `cap prompt ${i} ${wsCounter}`, models: ['chatgpt'], frequency: 'Weekly', active: true,

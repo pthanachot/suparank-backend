@@ -153,8 +153,11 @@ describe('scenario 2 — single on-demand refresh', () => {
     await ledger.assertNoPendingTx({ organizationId: orgId }, 'S2b');
     assert.equal(vendorMock.calls.length, 0, 'no vendor was called');
 
+    // No engine applied (zero overlap): a skipped run, not a failure. Only a
+    // run where engines ran and all failed is recorded as failed.
     const trackerAfter = await AiTracker.findById(tracker._id).lean();
     assert.equal(trackerAfter.scanStatus, 'ready');
+    assert.equal(trackerAfter.scanError, null);
     const promptAfter = await AiTrackerPrompt.findById(promptDocs[0]._id).lean();
     assert.equal(promptAfter.lastScannedAt ?? null, null, 'F4-19: unscanned prompt keeps its schedule');
   });

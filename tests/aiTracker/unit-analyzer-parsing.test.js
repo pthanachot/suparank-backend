@@ -67,11 +67,12 @@ describe('analyzeResponse — F3-11 object-shaped brands coercion', () => {
     assert.equal(r.position, 1);
   });
 
-  it('non-coercible brands (string) degrade to empty ranking, not a crash', async () => {
+  it('non-coercible brands (string) are not an analysis: the next analyzer or the regex fallback answers, no crash', async () => {
     stubContent(JSON.stringify({ brands: 'Suparank', citationUrls: [], sentiment: null }));
     const r = await analyzeResponse(AI_RESPONSE, 'best seo tools', 'Suparank', 'suparank.com', null);
-    // String is typeof 'string', not object → not coerced → empty ranking.
-    assert.equal(r.mentioned, false);
+    // Gate A9: it used to be recorded as a measured "not mentioned" (empty
+    // ranking, not degraded). Now it is marked as the fallback's answer.
+    assert.equal(r.fallback, true);
     assert.deepEqual(r.brandRanking, []);
     assert.equal(r.position, null);
   });

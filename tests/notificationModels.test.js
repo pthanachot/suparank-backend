@@ -41,7 +41,8 @@ describe('Notification model', () => {
 
   it('exposes the type enum for the emit service to reuse', () => {
     // QA R9 item 2: 'ops.alert' is the platform-admin alert (services/opsAlert).
-    assert.deepEqual(Notification.NOTIFICATION_TYPES, ['analysis.ready', 'analysis.failed', 'content.locked', 'ops.alert']);
+    // QA AI Tracker M14 added the two tracker scan types.
+    assert.deepEqual(Notification.NOTIFICATION_TYPES, ['analysis.ready', 'analysis.failed', 'content.locked', 'ops.alert', 'tracker.scan_ready', 'tracker.scan_failed']);
   });
 
   it('declares the compound feed index AND a separate single-field TTL index', () => {

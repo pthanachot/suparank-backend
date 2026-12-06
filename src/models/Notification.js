@@ -15,6 +15,9 @@ const NOTIFICATION_TYPES = [
   'content.locked',
   // QA R9 item 2: an operational alert for platform admins (services/opsAlert).
   'ops.alert',
+  // QA (AI Tracker report, M14): a scan the user started finished or failed.
+  'tracker.scan_ready',
+  'tracker.scan_failed',
 ];
 
 const notificationSchema = new mongoose.Schema(

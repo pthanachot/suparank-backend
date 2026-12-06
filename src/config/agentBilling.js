@@ -222,7 +222,7 @@ function withoutRetiredCommands(names) {
  * commands, here and in the engine (policy.go) in the same release.
  */
 const ENGINE_EDIT_POLICIES = Object.freeze([
-  'proofread', 'rewrite', 'additive', 'link-only', 'cite', 'readable',
+  'proofread', 'rewrite', 'additive', 'link-only', 'cite', 'readable', 'tone',
 ]);
 const NO_EDIT_POLICY = 'none';
 const COMMAND_EDIT_POLICY = {
@@ -241,12 +241,16 @@ const COMMAND_EDIT_POLICY = {
   // "readable": numbers, links and headings frozen; punctuation-only edits
   // refused.
   readability: 'readable',
+  // "tone" (Brand Voice QA, Dec 2026): an edit must change words (a bolded
+  // sentence is refused, so a formatting-only run writes nothing and is
+  // free), and may not add or drop a link or a number. Not /humanize's block
+  // rewrite: the engine runs that for "rewrite" only.
+  'writer-tone': 'tone',
   // Not guarded yet.
   image: NO_EDIT_POLICY,
   title: NO_EDIT_POLICY,
   'auto-optimize': NO_EDIT_POLICY,
   'alt-text': NO_EDIT_POLICY,
-  'writer-tone': NO_EDIT_POLICY,
 };
 
 /**
@@ -535,6 +539,43 @@ function commandDeliverable(commandName, markdownBefore, markdownAfter) {
   return rule(markdownBefore, markdownAfter);
 }
 
+// ─── Word changes (Brand Voice QA, Dec 2026, decision D4) ────────
+// /writer-tone is for changing how the article reads. In the QA run it bolded
+// one sentence (its other edits were blocked) and charged its full 25 credits.
+// A run whose applied edits changed no word (bold, headings, list marks,
+// punctuation or letter case only) now settles at 0 (computeSettlement rule
+// 2d), and its last message says why. Measured like the deliverables above,
+// from the run-start markdown and the last full document the engine streamed.
+// null (another command, or either text missing) never changes a price. A run
+// whose edits were all blocked wrote nothing, and was already free (rule 2).
+// Undo keeps its charge, as for every run that delivered its edits.
+const COMMAND_CHARGED_FOR_WORDS = new Set(['writer-tone']);
+
+/** The words of a markdown text, lower case, in order: formatting, link targets and HTML tags left out. */
+function proseWords(markdown) {
+  if (typeof markdown !== 'string' || !markdown) return [];
+  const text = markdown
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/\]\([^)]*\)/g, '] ')
+    .replace(/[‘’]/g, "'")
+    .toLowerCase();
+  return text.match(/[\p{L}\p{N}]+(?:'[\p{L}\p{N}]+)*/gu) || [];
+}
+
+/**
+ * Did the run change any word of the article? true / false, or null when the
+ * command is not priced on words or a text is missing.
+ */
+function commandWordsChanged(commandName, markdownBefore, markdownAfter) {
+  if (typeof commandName !== 'string' || !COMMAND_CHARGED_FOR_WORDS.has(commandName)) return null;
+  if (typeof markdownBefore !== 'string' || typeof markdownAfter !== 'string' || !markdownAfter) return null;
+  const a = proseWords(markdownBefore);
+  const b = proseWords(markdownAfter);
+  if (a.length !== b.length) return true;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return true;
+  return false;
+}
+
 // ─── Draft runs (QA B64, R6 N1) ──────────────────────────────────
 // An explicit draft action (requestsDraft: Write the draft, Continue writing,
 // Auto-write) on an article that is in execute mode under a plan, with no
@@ -590,7 +631,7 @@ function engineAgentParams(runGate, content, safeIterations, body) {
 
 module.exports = {
   isDraftRun, engineAgentParams, engineSessionMode, requestsDraft, DRAFT_ENGINE_MODE,
-  commandDeliverable, externalLinkUrls,
+  commandDeliverable, externalLinkUrls, commandWordsChanged, COMMAND_CHARGED_FOR_WORDS,
   COMMAND_BILLING, COMMAND_TOOLS, COMMAND_IMAGE_PASS, COMMAND_IMAGE_BUDGET, COMMAND_EDIT_POLICY,
   ENGINE_EDIT_POLICIES, NO_EDIT_POLICY, COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION, COMMAND_SCOPE,
   IMAGE_BUDGET_PER_RUN, DEFAULT_DISABLED_AGENT_COMMANDS,

@@ -1,7 +1,6 @@
 const crypto = require('crypto');
 const Content = require('../models/Content');
 const Workspace = require('../models/Workspace');
-const BrandVoice = require('../models/BrandVoice');
 const Avatar = require('../models/Avatar');
 const CreditTransaction = require('../models/CreditTransaction');
 const Plan = require('../models/Plan');
@@ -18,7 +17,13 @@ const imageStorage = require('../services/imageStorage');
 const creditService = require('../services/creditService');
 const { resolveCredits, INLINE_EDIT_PRICE_KEY, inlineEditCredits } = require('../config/creditRules');
 const { inlineReplyProblem, repeatsOnlySurroundings, REPEAT_ONLY_ERROR } = require('../services/inlineEditValidation');
-const { classifyAgentRun, isPlanArticleWrite, resolveAgentRun, commandDeliverable, engineAgentParams, isDraftRun, engineSessionMode } = require('../config/agentBilling');
+const { classifyAgentRun, isPlanArticleWrite, resolveAgentRun, commandDeliverable, commandWordsChanged, engineAgentParams, isDraftRun, engineSessionMode } = require('../config/agentBilling');
+// Brand Voice QA (Dec 2026): the voice every editor AI path is given (C1/C2)
+// and the brief-vs-voice conflict check (C7).
+const sessionVoice = require('../services/sessionVoice');
+// The workspace's voice in use: a voice steers the editor's AI only once
+// someone chose it (an untouched, auto-created "Default" reads as off).
+const activeBrandVoice = require('../services/activeBrandVoice');
 // QA R9 8: plans only for new articles (services/planClosure.js).
 const planClosure = require('../services/planClosure');
 const { hasArticleBody } = require('../services/articleBody');
@@ -730,7 +735,15 @@ const recheckReviewList = async (req, res) => {
         const emptied = await storeReviewList(content._id, { total: 0, items: [] }, prev ? prev.runId : '', docHash);
         return res.json({ reviewList: emptied || { total: 0, items: [], checks: {} } });
       }
-      const { sessionId, fresh } = await setupSessionLite(content);
+      // Brand Voice QA (Dec 2026): the review list checks the voice's words
+      // too, so the session gets the voice: the writer the editor names
+      // (avatarId, null for none), else the one the last run on this
+      // session used.
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const avatarId = Object.prototype.hasOwnProperty.call(body, 'avatarId')
+        ? body.avatarId
+        : contentSessionMap.get(content._id.toString())?.voiceAvatarId;
+      const { sessionId, fresh } = await setupSessionLite(content, { voice: { avatarId } });
       // QA R12 (stale review list): the lite setup pushes only the document.
       // A session made after a deploy had no brief and no plan, so the engine
       // kept every SEO item as it was ("no FAQ section" never cleared). The
@@ -783,9 +796,7 @@ async function persistUsage(req, content, tap, source, runMeta = {}) {
   // stream end (same voice pushed at setup seconds earlier). Best-effort.
   let voiceId = null;
   try {
-    const v = await BrandVoice.findOne({ workspace: content.workspaceId, active: true })
-      .select('_id')
-      .lean();
+    const v = await activeBrandVoice.findActiveVoice(content.workspaceId);
     voiceId = v ? String(v._id) : null;
   } catch { /* attribution must never block the usage write */ }
 
@@ -1202,6 +1213,74 @@ function pushHash(s) {
 }
 
 /**
+ * Brand Voice QA (Dec 2026): the workspace's active brand voice and the
+ * selected writer avatar, as every editor AI path reads them. The voice is the
+ * one in use (activeBrandVoice.findActiveVoice): an untouched, auto-created
+ * "Default" nobody chose is not, and is switched off. The avatar must
+ * be active and in the content's workspace; an id that names none is ignored,
+ * as before. An id that is not an ObjectId is ignored too: it used to throw a
+ * CastError that dropped the whole brand voice push. Throws on a database
+ * failure, and the caller then pushes nothing: it cannot tell "no voice" from
+ * "lookup failed", and a clear would wipe a voice that exists.
+ */
+async function loadSessionVoice(content, avatarId, timings = {}) {
+  const workspaceId = content.workspaceId || content.workspace;
+  const avatarKey = sessionVoice.validAvatarId(avatarId);
+  if (avatarId && !avatarKey) console.warn(`[voice] avatar id ignored (not an id) content=${content.contentNumber}`);
+  const [brandVoice, avatar] = await Promise.all([
+    timed(timings, 'brandVoiceLookup', () => activeBrandVoice.findActiveVoice(workspaceId)),
+    avatarKey
+      ? timed(timings, 'avatarLookup', () => Avatar.findOne({ _id: avatarKey, workspace: workspaceId, active: true }).lean())
+      : Promise.resolve(null),
+  ]);
+  return { brandVoice: brandVoice || null, avatar: avatar || null };
+}
+
+/**
+ * Brand Voice QA (Dec 2026): push the session's voice (contract C1), the guide
+ * and the rules (services/sessionVoice). Hash-skipped per session like the
+ * other safe pushes (W2-b); the hash covers the guide AND the rules. No voice
+ * and no avatar pushes the empty voice, which clears the old voice of a reused
+ * session, once. A session this request created holds no voice, so it needs no
+ * push. An engine from before C1 refuses the empty voice with 400: logged and
+ * non-fatal (that session keeps its old voice, as before), retried next run.
+ * Returns the payload now on the session.
+ */
+async function pushSessionVoice({ sessionId, sources, hashes, reused, skipped = [], timings = {}, signal, tag = '[setup]' }) {
+  const payload = sessionVoice.sessionVoicePayload(sources.brandVoice, sources.avatar);
+  const h = pushHash(JSON.stringify(payload));
+  if (hashes.brandVoice === h) {
+    skipped.push('brandVoice');
+    return payload;
+  }
+  if (!payload.content && !reused) {
+    hashes.brandVoice = h;
+    return payload;
+  }
+  try {
+    await timed(timings, 'pushBrandVoice', () => writingEngine.pushBrandVoice(sessionId, payload.content, payload.rules, signal));
+  } catch (err) {
+    if (!payload.content && err.status === 400) {
+      console.warn(`${tag} engine refused the empty brand voice for ${sessionId} (older engine); the session keeps its last voice`);
+      return payload;
+    }
+    throw err;
+  }
+  hashes.brandVoice = h;
+  return payload;
+}
+
+/**
+ * The avatar last pushed to this content's PRIMARY session, so Check again
+ * (which is sent no avatar) checks the article with the voice the last run
+ * on that session had. A chat turn's one-shot session never sets it.
+ */
+function rememberVoiceAvatar(contentId, sessionId, avatar) {
+  const entry = contentSessionMap.get(contentId);
+  if (entry && entry.sessionId === sessionId) entry.voiceAvatarId = avatar && avatar._id ? String(avatar._id) : '';
+}
+
+/**
  * W2-b: record how many engine-side document writes the last run made for
  * this content. The document push may be skipped ONLY when the FE markdown
  * is unchanged AND this is 0 — after any engine write the engine's copy is
@@ -1413,6 +1492,9 @@ async function setupSession(content, { avatarId, reuseSession, secondary, memory
   const entry = contentSessionMap.get(contentId);
   let hashes = entry && entry.sessionId === sessionId ? (entry.pushHashes ||= {}) : {};
   const skipped = [];
+  // Brand Voice QA (C7): the brief-vs-voice setup warning of this run, set by
+  // taskBrandVoice (a retried fan-out sets it again, so it is sent once).
+  let voiceConflict = null;
 
   const markdown = blocksToMarkdown(content.blocks || []);
 
@@ -1538,35 +1620,40 @@ async function setupSession(content, { avatarId, reuseSession, secondary, memory
     };
 
     // 5. Brand voice + image style (non-fatal; both W2-b skippable).
+    // Brand Voice QA (Dec 2026): the voice is the active brand voice merged
+    // with the selected avatar, sent as a guide regenerated from their current
+    // settings plus the checkable rules (C1/C2). No voice clears the old voice
+    // of a reused session (it used to keep it). The brief's author
+    // instructions are checked against the voice here too (C7).
     const taskBrandVoice = async () => {
+      // A fan-out retried on a recreated session decides the warning again:
+      // one computed against the dead session must not outlive a failed push
+      // to the new one.
+      voiceConflict = null;
+      let sources;
       try {
-        const workspaceId = content.workspaceId || content.workspace;
-        const [brandVoice, avatar] = await Promise.all([
-          timed(timings, 'brandVoiceLookup', () => BrandVoice.findOne({ workspace: workspaceId, active: true }).lean()),
-          avatarId
-            ? Avatar.findOne({ _id: avatarId, workspace: workspaceId, active: true }).lean()
-            : Promise.resolve(null),
-        ]);
-        let combinedMarkdown = '';
-        if (brandVoice && brandVoice.content) combinedMarkdown += brandVoice.content;
-        if (avatar && avatar.content) {
-          combinedMarkdown += (combinedMarkdown ? '\n\n---\n\n' : '') + avatar.content;
-        }
+        sources = await loadSessionVoice(content, avatarId, timings);
+      } catch (err) {
+        console.error('Brand voice lookup failed (non-fatal):', err.message);
+        return;
+      }
+      try {
+        const payload = await pushSessionVoice({ sessionId, sources, hashes, reused, skipped, timings });
+        rememberVoiceAvatar(contentId, sessionId, sources.avatar);
+        // Only once the session holds the voice: the warning says the AI
+        // follows it.
+        voiceConflict = sessionVoice.briefVoiceConflict(content.contentContext, payload.rules, {
+          formalityFromAvatar: sessionVoice.avatarSetsFormality(sources.avatar),
+        });
+      } catch (err) {
+        console.error('Brand voice push failed (non-fatal):', err.message);
+      }
 
-        if (combinedMarkdown.trim()) {
-          const h = pushHash(combinedMarkdown);
-          if (hashes.brandVoice === h) {
-            skipped.push('brandVoice');
-          } else {
-            await timed(timings, 'pushBrandVoice', () => writingEngine.pushBrandVoice(sessionId, combinedMarkdown));
-            hashes.brandVoice = h;
-          }
-        }
-
-        // Image style: pushed (even empty) so a reused session is CLEARED when
-        // the user removes the style — skipped only when unchanged for this
-        // exact session.
-        const style = brandVoice?.imageStyle || '';
+      // Image style: pushed (even empty) so a reused session is CLEARED when
+      // the user removes the style — skipped only when unchanged for this
+      // exact session.
+      try {
+        const style = sources.brandVoice?.imageStyle || '';
         const sh = pushHash(style);
         if (hashes.imageStyle === sh) {
           skipped.push('imageStyle');
@@ -1575,7 +1662,7 @@ async function setupSession(content, { avatarId, reuseSession, secondary, memory
           hashes.imageStyle = sh;
         }
       } catch (err) {
-        console.error('Brand voice push failed (non-fatal):', err.message);
+        console.error('Image style push failed (non-fatal):', err.message);
       }
     };
 
@@ -1728,6 +1815,9 @@ async function setupSession(content, { avatarId, reuseSession, secondary, memory
   if (results[4].status === 'fulfilled' && results[4].value?.cfsUnavailable) {
     warnings.push(CONTEXT_UNAVAILABLE_WARNING);
   }
+  // Brand Voice QA (C7): the brief asks for another perspective or the other
+  // end of formality than the voice. {type:'warning', code:'voice_conflict'}.
+  if (voiceConflict) warnings.push(voiceConflict);
   return { sessionId, markdown, warnings };
 }
 
@@ -1777,8 +1867,13 @@ function answerSetupFailureAsSse(err, res) {
  * chat/agent: a prior full setup's brief/brand-voice persist in the session, and
  * a fresh session simply doesn't need them for an inline edit. A later chat call
  * reuses this session and runs the full setup itself.
+ *
+ * Brand Voice QA (Dec 2026): `voice` ({ avatarId }) also pushes the session's
+ * voice (pushLiteVoice). The inline edit's prompt reads it now, so it may no
+ * longer rely on what a prior full setup left behind (a fresh session had no
+ * voice at all, and an inline Rewrite kept the voice's never-use "you").
  */
-async function setupSessionLite(content, { ownSession = false } = {}) {
+async function setupSessionLite(content, { ownSession = false, voice = null } = {}) {
   const contentId = content._id.toString();
   let sessionId;
 
@@ -1820,9 +1915,30 @@ async function setupSessionLite(content, { ownSession = false } = {}) {
       reused = false;
     }
   }
+  if (voice) await pushLiteVoice(content, sessionId, voice.avatarId, reused);
   // QA R12: fresh = this call made the session, so it holds nothing but the
   // document (Check again gives such a session the plan it needs).
   return { sessionId, markdown, fresh: !reused };
+}
+
+/**
+ * Brand Voice QA (Dec 2026): the lite setup's voice push. The same voice as a
+ * chat or agent run (the active brand voice, the selected avatar, the rules),
+ * hash-skipped on the shared session, so a repeat edit costs the two lookups
+ * and no engine call. Bounded like every hop of this path. Non-fatal: on a
+ * failure the session keeps the voice it had, and the edit still runs.
+ */
+async function pushLiteVoice(content, sessionId, avatarId, reused) {
+  const contentId = content._id.toString();
+  try {
+    const sources = await loadSessionVoice(content, avatarId);
+    const entry = contentSessionMap.get(contentId);
+    const hashes = entry && entry.sessionId === sessionId ? (entry.pushHashes ||= {}) : {};
+    await pushSessionVoice({ sessionId, sources, hashes, reused, signal: AbortSignal.timeout(15000), tag: '[inline-edit]' });
+    rememberVoiceAvatar(contentId, sessionId, sources.avatar);
+  } catch (err) {
+    console.warn(`[inline-edit] brand voice push failed (non-fatal): ${err.message}`);
+  }
 }
 
 /**
@@ -1855,7 +1971,7 @@ async function setupSessionImage(content) {
 
   try {
     const workspaceId = content.workspaceId || content.workspace;
-    const brandVoice = await BrandVoice.findOne({ workspace: workspaceId, active: true }).lean();
+    const brandVoice = await activeBrandVoice.findActiveVoice(workspaceId);
     // 11d: bound the style push too. Still best-effort (see the catch) — a
     // transient/timed-out push leaves the engine's previously persisted style.
     await writingEngine.pushImageStyle(sessionId, brandVoice?.imageStyle || '', AbortSignal.timeout(15000));
@@ -3232,9 +3348,15 @@ const agent = async (req, res) => {
         deliverable: commandDeliverable(commandName, myRunEntry.markdownBefore, usageTap.lastDocumentContent()),
         // QA R9 4 (G2): the server saw that nothing reached the article: free.
         notReceived: undeliveredFinal,
+        // Brand Voice QA D4: a /writer-tone run that changed no word (only
+        // formatting) is free.
+        wordsChanged: commandWordsChanged(commandName, myRunEntry.markdownBefore, usageTap.lastDocumentContent()),
       });
       let { credits, reason } = settleWith(revertFinal || undeliveredFinal);
       if (myRunEntry.revertIntent && credits > 0 && reason.startsWith('reverted')) chargeWhy = 'reverted'; // QA R9 4: today's fee, stated
+      // Brand Voice QA D4: its last message says why it was free. Not for a run
+      // the writer did not receive (its line already says nothing changed).
+      if (credits === 0 && !notReceived && String(reason).startsWith('no_word_change')) chargeWhy = 'no_word_change';
       // Review (abuse): a Stop on a review run settles like a revert only while
       // the user has reduced settlements left today and the server has not seen
       // the edits saved (aiRunLedger.reducedForRun). Past that it settles what
@@ -4123,7 +4245,13 @@ const inlineEdit = async (req, res) => {
     // second tab), its session is the primary one, and pushing the stored
     // document into it would take the run's own edits away mid-run. The
     // inline edit gets a session of its own then.
-    const { sessionId } = await setupSessionLite(content, { ownSession: activeAgentRuns.has(content._id.toString()) });
+    // Brand Voice QA (Dec 2026): the session also gets the voice: the active
+    // brand voice and the writer the editor has selected (avatarId, checked
+    // like an agent run's: active and in this workspace, else ignored).
+    const { sessionId } = await setupSessionLite(content, {
+      ownSession: activeAgentRuns.has(content._id.toString()),
+      voice: { avatarId: rb.avatarId },
+    });
 
     let result;
     try {

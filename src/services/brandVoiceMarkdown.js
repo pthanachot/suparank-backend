@@ -1,214 +1,349 @@
 /**
- * Generate structured markdown system prompts from Brand Voice settings
- * and Avatar data. These markdown files are pushed to the Writing Engine
- * as context when testing brand voice or avatar writing.
+ * Brand Voice and Writer Avatar guides (markdown), generated from saved
+ * settings.
+ *
+ * The guides are what the model reads. The backend pushes them to the Writing
+ * Engine with every editor session, and the brand voice test, the avatar test
+ * and the automatic avatar samples use them as their system prompt. Every rule
+ * is phrased so a reader, or a program, can check it: a never-use word either
+ * appears or it does not, a short sentence has a word count.
+ *
+ * Shared with the editor UI and the engine push (Brand Voice QA, Dec 2026):
+ *  - SLIDER_BANDS / sliderLabel: the one source for slider labels. The voice
+ *    editor, the list card and these guides show the same words for a value.
+ *  - normalizeWordList: how a vocabulary list is split and de-duplicated.
+ *  - OPENING_STYLES: the avatar opening style keys and the editor's labels.
  */
 
-/* ── Helpers ──────────────────────────────────────────────────────────────── */
+/* ── Slider bands (one source for the editor, list card and guide) ───────── */
 
-function describeSlider(value, leftStrong, leftMild, balanced, rightMild, rightStrong) {
-  if (value <= 25) return leftStrong;
-  if (value <= 45) return leftMild;
-  if (value <= 55) return balanced;
-  if (value <= 75) return rightMild;
-  return rightStrong;
+// A value is in the first band whose upper limit it does not exceed, and in
+// the fifth band above the last limit: <= 25, <= 45, <= 55, <= 75, else.
+const SLIDER_BAND_LIMITS = [25, 45, 55, 75];
+
+const SLIDER_BANDS = {
+  formality: ['Very casual', 'Leaning casual', 'Balanced', 'Leaning formal', 'Very formal'],
+  warmth: ['Neutral', 'Slightly warm', 'Balanced', 'Warm', 'Very warm'],
+  humor: ['Serious', 'Mostly serious', 'Balanced', 'Witty', 'Very witty'],
+  technicality: ['Very accessible', 'Mostly accessible', 'Balanced', 'Leaning technical', 'Very technical'],
+};
+
+const SLIDER_NAMES = {
+  formality: 'Formality',
+  warmth: 'Warmth',
+  humor: 'Humor',
+  technicality: 'Technicality',
+};
+
+// What each band asks of the writer, in the same order as SLIDER_BANDS.
+const SLIDER_GUIDANCE = {
+  formality: [
+    "Write like you're texting a smart friend.",
+    'Conversational, but still clear and structured.',
+    'Professional but approachable.',
+    'Structured, polished language.',
+    'Academic or corporate tone with precise language.',
+  ],
+  warmth: [
+    'Stick to facts. Avoid emotional language.',
+    'Friendly but measured.',
+    'Professional and personable.',
+    'Connect with the reader emotionally. Use empathetic language.',
+    'Deeply empathetic, encouraging and supportive.',
+  ],
+  humor: [
+    'No humor. Focus on clarity and authority.',
+    'Mostly serious, with occasional dry wit.',
+    'Light touches of humor where they fit.',
+    'Use clever observations and light humor regularly.',
+    'Humor is a core part of the voice.',
+  ],
+  technicality: [
+    'Explain everything simply. No jargon.',
+    'Use simple language. Define any technical term.',
+    'Assume some familiarity, but still explain key concepts.',
+    'Comfortable using industry terminology.',
+    'Expert-level language for specialist audiences.',
+  ],
+};
+
+function isSliderValue(value) {
+  return typeof value === 'number' && Number.isFinite(value);
 }
 
-const PERSPECTIVE_MAP = {
-  you: 'Address the reader directly using "you" and "your". Make it personal.',
-  we: 'Speak as a team using "we" and "our". Create shared ownership with the reader.',
-  they: 'Use third-person perspective. Refer to users, teams, or organizations as "they".',
+function sliderBandIndex(value) {
+  for (let i = 0; i < SLIDER_BAND_LIMITS.length; i += 1) {
+    if (value <= SLIDER_BAND_LIMITS[i]) return i;
+  }
+  return SLIDER_BAND_LIMITS.length;
+}
+
+/**
+ * The editor's label for a slider value: sliderLabel('formality', 35) is
+ * 'Leaning casual'. Returns '' for an unknown slider or a missing value.
+ */
+function sliderLabel(key, value) {
+  const bands = SLIDER_BANDS[key];
+  if (!bands || !isSliderValue(value)) return '';
+  return bands[sliderBandIndex(value)];
+}
+
+// "- **Formality: Leaning casual** (35/100). Conversational, but still ..."
+function sliderLine(key, value) {
+  const label = sliderLabel(key, value);
+  const guidance = SLIDER_GUIDANCE[key][sliderBandIndex(value)];
+  return `- **${SLIDER_NAMES[key]}: ${label}** (${Math.round(value)}/100). ${guidance}`;
+}
+
+/* ── Vocabulary lists ─────────────────────────────────────────────────────── */
+
+/**
+ * Split a vocabulary list the way it is stored (D7): entries split on commas
+ * and new lines, trimmed (inner runs of spaces become one), empties removed,
+ * and repeats removed without regard to case, keeping the first spelling.
+ * "crucial, seamless" becomes two words. Accepts an array of strings or a
+ * single string. The voice editor applies the same rules (voiceRules.ts).
+ */
+function normalizeWordList(list) {
+  if (list == null) return [];
+  const items = Array.isArray(list) ? list : [list];
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    if (typeof item !== 'string') continue;
+    for (const part of item.split(/[,\r\n]+/)) {
+      const word = part.replace(/\s+/g, ' ').trim();
+      if (!word) continue;
+      const key = word.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(word);
+    }
+  }
+  return out;
+}
+
+const NEVER_USE_RULE = 'Never write these words or phrases in any form. That includes plurals, other verb forms and different capital letters.';
+const ALWAYS_USE_RULE = 'Use each of these where it fits naturally. Never invent a fact, feature, price or claim to fit one in.';
+
+// A perspective's own words. Saves refuse them as never-use words (D7); a
+// voice saved before that keeps them out of its guide, so the guide never
+// asks for "you" and bans it in the same breath.
+const PERSPECTIVE_OWN_WORDS = {
+  you: ['you', 'your', 'yours', 'yourself'],
+  we: ['we', 'our', 'ours', 'us'],
+  they: ['they', 'their', 'them'],
 };
 
-const SENTENCE_STYLE_MAP = {
-  short: 'Keep sentences short and punchy. Max 15 words per sentence. Every word earns its place.',
-  mixed: 'Mix short punchy sentences with longer contextual ones. Vary rhythm to keep the reader engaged.',
-  detailed: 'Use longer, more detailed sentences. Provide thorough context and nuance in each point.',
-};
-
-const FORMATTING_LABELS = {
-  'questions-as-headings': 'Use questions as headings to engage readers',
-  'short-paragraphs': 'Keep paragraphs to 2-3 lines max',
-  'numbered-lists': 'Prefer numbered lists over bullet points',
-  'bold-openers': 'Bold the first sentence of each section',
-  'no-intro-filler': 'Skip filler intros — get to the point immediately',
-};
+// Never-use first: it is the hard rule. A word in both lists stays only in
+// never-use (never-use wins, as in the engine's rules).
+function pushVocabulary(lines, { heading, avoidHeading, useHeading, avoidWords, useWords, perspective }) {
+  const own = new Set(PERSPECTIVE_OWN_WORDS[perspective] || []);
+  const avoid = normalizeWordList(avoidWords).filter((w) => !own.has(w.toLowerCase()));
+  const avoidKeys = new Set(avoid.map((w) => w.toLowerCase()));
+  const use = normalizeWordList(useWords).filter((w) => !avoidKeys.has(w.toLowerCase()));
+  if (avoid.length === 0 && use.length === 0) return;
+  lines.push(heading);
+  if (avoid.length > 0) {
+    lines.push(avoidHeading);
+    lines.push(NEVER_USE_RULE);
+    for (const w of avoid) lines.push(`- "${w}"`);
+    lines.push('');
+  }
+  if (use.length > 0) {
+    lines.push(useHeading);
+    lines.push(ALWAYS_USE_RULE);
+    for (const w of use) lines.push(`- "${w}"`);
+    lines.push('');
+  }
+}
 
 /* ── Brand Voice Markdown ─────────────────────────────────────────────────── */
 
+// The voice ranks above the brief for style; the brief keeps the substance
+// (D1). Scoped to the brief on purpose: the engine's own precedence line, which
+// follows this guide in the prompt, lets a style the user asks for in their own
+// message win, and the two must not disagree.
+const VOICE_PRECEDENCE = 'Follow these style rules in everything you write: tone, perspective, word choice, sentence style and formatting. '
+  + 'If a brief or its writer instructions ask for a different style, these rules win. '
+  + 'The brief still sets the topic, keywords, structure and length.';
+
+const PERSPECTIVE_RULES = {
+  you: 'Second person: speak to the reader directly as "you" and "your". Make it personal.',
+  we: 'First person plural: write as the brand team, using "we", "our" and "us". Make "we" the main voice of the text.',
+  they: 'Third person: write about users, teams and organizations as "they", "their" and "them". '
+    + 'Do not speak to the reader as "you", and do not write as "we".',
+};
+
+const SENTENCE_STYLE_RULES = {
+  short: 'Short & punchy: keep the average sentence to 12 words or fewer, and never write a sentence over 20 words. One idea per sentence.',
+  mixed: 'Mixed: vary the rhythm. Follow a longer sentence that gives context with a short one that lands the point.',
+  detailed: 'Long & detailed: use fuller sentences that give context and nuance. Keep each one clear and easy to follow.',
+};
+
+// Labels match the editor's options (FORMATTING_OPTIONS in the voice editor).
+const FORMATTING_RULES = {
+  'questions-as-headings': 'Questions as headings: write every H2 and H3 heading as a question, such as "Why does this matter?".',
+  'short-paragraphs': 'Short paragraphs: keep every paragraph to 3 sentences or fewer (2 to 3 lines).',
+  'numbered-lists': 'Numbered lists over bullets: when you write a list, number it. Do not use bullet points.',
+  'bold-openers': 'Bold first sentence: bold the first sentence of every section, right after its heading.',
+  'no-intro-filler': 'No filler intro: open with the point. Never start with a warm-up line such as "In today\'s fast-paced world" or "In this article, we will".',
+};
+
 /**
- * Generate brand_voice.md from settings object.
+ * Generate brand_voice.md from settings.
  * @param {Object} s - settings { formality, warmth, humor, technicality, perspective, sentenceStyle, formattingHabits, useWords, avoidWords }
  * @returns {string} Markdown content
  */
 function generateBrandVoiceMarkdown(s) {
-  const lines = [];
-  lines.push('# Brand Voice Guide');
-  lines.push('');
+  const settings = s || {};
+  const lines = ['# Brand Voice Guide', '', VOICE_PRECEDENCE, ''];
 
-  // Tone
-  lines.push('## Tone');
-  lines.push(`- **Formality** (${s.formality}/100): ${describeSlider(
-    s.formality,
-    'Very casual. Write like you\'re texting a smart friend.',
-    'Leaning casual. Conversational but still clear and structured.',
-    'Balanced. Professional but approachable.',
-    'Leaning formal. Structured, polished language.',
-    'Very formal. Academic or corporate tone with precise language.',
-  )}`);
-  lines.push(`- **Warmth** (${s.warmth}/100): ${describeSlider(
-    s.warmth,
-    'Neutral and objective. Stick to facts, avoid emotional language.',
-    'Slightly warm. Friendly but measured.',
-    'Balanced warmth. Professional and personable.',
-    'Warm. Connect with the reader emotionally. Use empathetic language.',
-    'Very warm. Deeply empathetic, encouraging, and supportive.',
-  )}`);
-  lines.push(`- **Humor** (${s.humor}/100): ${describeSlider(
-    s.humor,
-    'Serious. No humor. Focus on clarity and authority.',
-    'Mostly serious with occasional dry wit.',
-    'Balanced. Light touches of humor where appropriate.',
-    'Witty. Use clever observations and light humor regularly.',
-    'Very witty. Humor is a core part of the voice.',
-  )}`);
-  lines.push(`- **Technicality** (${s.technicality}/100): ${describeSlider(
-    s.technicality,
-    'Very accessible. Explain everything simply. No jargon.',
-    'Mostly accessible. Use simple language, define any technical terms.',
-    'Balanced. Assume some familiarity but still explain key concepts.',
-    'Leaning technical. Comfortable using industry terminology.',
-    'Very technical. Expert-level language for specialist audiences.',
-  )}`);
-  lines.push('');
-
-  // Perspective
-  lines.push('## Perspective');
-  lines.push(PERSPECTIVE_MAP[s.perspective] || PERSPECTIVE_MAP.you);
-  lines.push('');
-
-  // Sentence Style
-  lines.push('## Sentence Style');
-  lines.push(SENTENCE_STYLE_MAP[s.sentenceStyle] || SENTENCE_STYLE_MAP.mixed);
-  lines.push('');
-
-  // Formatting Habits
-  if (s.formattingHabits && s.formattingHabits.length > 0) {
-    lines.push('## Formatting Habits');
-    for (const habit of s.formattingHabits) {
-      const label = FORMATTING_LABELS[habit] || habit;
-      lines.push(`- ${label}`);
-    }
+  const toneKeys = Object.keys(SLIDER_BANDS).filter((key) => isSliderValue(settings[key]));
+  if (toneKeys.length > 0) {
+    lines.push('## Tone');
+    for (const key of toneKeys) lines.push(sliderLine(key, settings[key]));
     lines.push('');
   }
 
-  // Vocabulary Rules
-  if ((s.useWords && s.useWords.length > 0) || (s.avoidWords && s.avoidWords.length > 0)) {
-    lines.push('## Vocabulary Rules');
-    if (s.useWords && s.useWords.length > 0) {
-      lines.push('### Always Use');
-      lines.push(s.useWords.map(w => `- "${w}"`).join('\n'));
-      lines.push('');
-    }
-    if (s.avoidWords && s.avoidWords.length > 0) {
-      lines.push('### Never Use');
-      lines.push(s.avoidWords.map(w => `- "${w}"`).join('\n'));
-      lines.push('');
-    }
+  const perspective = PERSPECTIVE_RULES[settings.perspective] ? settings.perspective : 'you';
+  lines.push('## Perspective');
+  lines.push(PERSPECTIVE_RULES[perspective]);
+  lines.push('');
+
+  lines.push('## Sentence Style');
+  lines.push(SENTENCE_STYLE_RULES[settings.sentenceStyle] || SENTENCE_STYLE_RULES.mixed);
+  lines.push('');
+
+  const habits = [...new Set(Array.isArray(settings.formattingHabits) ? settings.formattingHabits : [])]
+    .filter((habit) => FORMATTING_RULES[habit]);
+  if (habits.length > 0) {
+    lines.push('## Formatting Habits');
+    for (const habit of habits) lines.push(`- ${FORMATTING_RULES[habit]}`);
+    lines.push('');
   }
+
+  pushVocabulary(lines, {
+    heading: '## Vocabulary Rules',
+    avoidHeading: '### Never Use',
+    useHeading: '### Always Use',
+    avoidWords: settings.avoidWords,
+    useWords: settings.useWords,
+    perspective,
+  });
 
   return lines.join('\n');
 }
 
 /* ── Avatar Markdown ──────────────────────────────────────────────────────── */
 
+// Keys and labels match the avatar editor's Opening Style options.
+const OPENING_STYLES = {
+  contrarian: {
+    label: 'Bold contrarian take',
+    rule: 'open with a claim that challenges common wisdom, such as "Here\'s what nobody talks about...".',
+  },
+  question: {
+    label: 'Provocative question',
+    rule: 'open with a question that makes the reader stop and think, such as "Why does every SaaS company...?".',
+  },
+  problem: {
+    label: 'Pain point first',
+    rule: "open with the reader's problem or frustration, stated plainly.",
+  },
+  stat: {
+    label: 'Surprising stat',
+    rule: 'open with a striking number. Only use a statistic from the brief or the user, and never invent one. '
+      + 'If you have none, open with a concrete fact instead.',
+  },
+};
+
+function text(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 /**
- * Generate avatar.md from avatar document (avatar-only, no brand voice embedded).
- * Brand voice content is combined at test time, not baked into the avatar markdown.
+ * Generate avatar.md from an avatar document (the avatar only; the brand voice
+ * guide is joined to it where it is used).
  * @param {Object} avatar - Full avatar document (lean object)
  * @returns {string} Markdown content
  */
 function generateAvatarMarkdown(avatar) {
-  const lines = [];
-  lines.push(`# Writer Avatar: ${avatar.name}`);
+  const a = avatar || {};
+  const name = text(a.name) || 'Writer';
+  const lines = [`# Writer Avatar: ${name}`, ''];
+  lines.push(`Write as ${name}. Keep the brand voice rules, except where this profile overrides them.`);
   lines.push('');
 
   // Identity
-  lines.push('## Identity');
-  if (avatar.role) lines.push(`- **Role**: ${avatar.role}`);
-  if (avatar.experience) lines.push(`- **Experience**: ${avatar.experience}`);
-  if (avatar.tagline) lines.push(`- **Tagline**: ${avatar.tagline}`);
-  lines.push('');
+  const identity = [];
+  if (text(a.role)) identity.push(`- **Role**: ${text(a.role)}`);
+  if (text(a.experience)) identity.push(`- **Experience**: ${text(a.experience)}`);
+  if (text(a.tagline)) identity.push(`- **Tagline**: ${text(a.tagline)}`);
+  if (identity.length > 0) {
+    lines.push('## Identity', ...identity, '');
+  }
+
+  // Background & expertise
+  if (text(a.background)) {
+    lines.push('## Background');
+    lines.push(text(a.background));
+    lines.push('');
+  }
 
   // Personality Traits
-  if (avatar.traits && avatar.traits.length > 0) {
+  const traits = (Array.isArray(a.traits) ? a.traits : []).map(text).filter(Boolean);
+  if (traits.length > 0) {
     lines.push('## Personality Traits');
-    lines.push(avatar.traits.join(', '));
+    lines.push(traits.join(', '));
     lines.push('');
   }
 
   // Writing Quirks
-  if (avatar.writingQuirks) {
+  if (text(a.writingQuirks)) {
     lines.push('## Writing Quirks');
-    lines.push(avatar.writingQuirks);
+    lines.push(text(a.writingQuirks));
     lines.push('');
   }
 
-  // Tone Overrides
-  const overrides = avatar.toneOverrides || {};
-  const hasOverrides = overrides.formality != null || overrides.warmth != null || overrides.humor != null;
-  if (hasOverrides) {
+  // Tone Overrides (same labels as the voice's tone lines)
+  const overrides = a.toneOverrides || {};
+  const overrideKeys = ['formality', 'warmth', 'humor'].filter((key) => isSliderValue(overrides[key]));
+  if (overrideKeys.length > 0) {
     lines.push('## Tone Overrides');
-    if (overrides.formality != null) {
-      lines.push(`- **Formality**: ${describeSlider(overrides.formality,
-        'Very casual', 'Leaning casual', 'Balanced', 'Leaning formal', 'Very formal'
-      )} (${overrides.formality}/100)`);
-    }
-    if (overrides.warmth != null) {
-      lines.push(`- **Warmth**: ${describeSlider(overrides.warmth,
-        'Neutral', 'Slightly warm', 'Balanced', 'Warm', 'Very warm'
-      )} (${overrides.warmth}/100)`);
-    }
-    if (overrides.humor != null) {
-      lines.push(`- **Humor**: ${describeSlider(overrides.humor,
-        'Serious', 'Mostly serious', 'Balanced', 'Witty', 'Very witty'
-      )} (${overrides.humor}/100)`);
-    }
+    lines.push("These replace the brand voice's tone settings for this writer:");
+    for (const key of overrideKeys) lines.push(sliderLine(key, overrides[key]));
     lines.push('');
   }
 
   // Vocabulary
-  const vocab = avatar.vocabulary || {};
-  if ((vocab.uses && vocab.uses.length > 0) || (vocab.avoids && vocab.avoids.length > 0)) {
-    lines.push('## Vocabulary');
-    if (vocab.uses && vocab.uses.length > 0) {
-      lines.push(`### ${avatar.name} Always Uses`);
-      lines.push(vocab.uses.map(w => `- "${w}"`).join('\n'));
-      lines.push('');
-    }
-    if (vocab.avoids && vocab.avoids.length > 0) {
-      lines.push(`### ${avatar.name} Never Uses`);
-      lines.push(vocab.avoids.map(w => `- "${w}"`).join('\n'));
-      lines.push('');
-    }
-  }
+  const vocab = a.vocabulary || {};
+  pushVocabulary(lines, {
+    heading: '## Vocabulary',
+    avoidHeading: `### ${name} Never Uses`,
+    useHeading: `### ${name} Always Uses`,
+    avoidWords: vocab.avoids,
+    useWords: vocab.uses,
+  });
 
-  // Opening Style
-  if (avatar.openingStyle) {
+  // Opening Style (the editor stores a key; write its label and what it means)
+  const opening = text(a.openingStyle);
+  if (opening) {
+    const style = OPENING_STYLES[opening];
     lines.push('## Opening Style');
-    lines.push(avatar.openingStyle);
+    lines.push(style ? `${style.label}: ${style.rule}` : opening);
     lines.push('');
   }
 
   // Signature Sample
-  if (avatar.sample) {
+  if (text(a.sample)) {
     lines.push('## Signature Writing Sample');
-    lines.push(`> ${avatar.sample}`);
+    for (const line of text(a.sample).split(/\r?\n/)) lines.push(`> ${line}`);
     lines.push('');
   }
 
   // Learned Writing Insights from uploads
-  const learnedUploads = (avatar.uploads || []).filter(u => u.status === 'learned' && u.summary);
+  const learnedUploads = (a.uploads || []).filter((u) => u.status === 'learned' && u.summary);
   if (learnedUploads.length > 0) {
     lines.push('## Learned Writing Insights');
     for (const upload of learnedUploads) {
@@ -224,4 +359,9 @@ function generateAvatarMarkdown(avatar) {
 module.exports = {
   generateBrandVoiceMarkdown,
   generateAvatarMarkdown,
+  SLIDER_BANDS,
+  SLIDER_BAND_LIMITS,
+  sliderLabel,
+  normalizeWordList,
+  OPENING_STYLES,
 };

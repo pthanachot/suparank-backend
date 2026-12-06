@@ -28,7 +28,20 @@ const avatarSchema = new mongoose.Schema(
     filename: { type: String, default: 'avatar.md' },
     b2Key: { type: String, default: '' },
     content: { type: String, default: '' },
-    name: { type: String, required: true, trim: true, maxlength: 50 },
+    // 1 to 60 characters, trimmed (Brand Voice QA D7; the controller checks
+    // first and answers with a readable message). Counted in characters (code
+    // points) as the controller and the editor count them: maxlength counts
+    // UTF-16 units, so a name with emoji that both accept failed here with a
+    // raw database message.
+    name: {
+      type: String,
+      required: true,
+      trim: true,
+      validate: {
+        validator: (v) => typeof v !== 'string' || [...v].length <= 60,
+        message: 'Name must be 60 characters or fewer.',
+      },
+    },
     emoji: { type: String, default: '✍️' },
     // Design v3.1 SVG icon id (av1–av9). When set, the frontend renders it in
     // preference to emoji + avatarImage (useAvatars.ts AvatarAPI). Persisted so
@@ -58,6 +71,10 @@ const avatarSchema = new mongoose.Schema(
     previewsGenerating: { type: Boolean, default: false },
     previewRegenCount: { type: Number, default: 0 },
     previewRegenWindowStart: { type: Date, default: null },
+    // Hash of the voice + avatar guide the current samples were written from.
+    // A save that leaves it unchanged skips regeneration (nothing that shapes
+    // the samples changed). Empty = unknown, so the next save regenerates.
+    previewSourceHash: { type: String, default: '' },
     active: { type: Boolean, default: true },
     uploads: {
       type: [uploadSchema],

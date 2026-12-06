@@ -3,7 +3,9 @@
  *
  * These are the shared post-success charge primitives the newly-metered actions
  * (image, import, re-score, brief/outline, internal-links, keyword, prompt-
- * research, brand-voice test previews, avatar preview regen) route through.
+ * research, brand-voice test previews) route through. The chargeAction /
+ * canAffordAction cases use reScore as a flat 10-credit platform_ai action; they
+ * used avatarCreate until the automatic avatar samples became free (Dec 2026).
  *
  * The money-critical property: a finalized charge does preDeduct THEN settle —
  * a bare preDeduct leaves a 'pending' tx the 30-min orphan-sweep refunds,
@@ -179,21 +181,21 @@ describe('creditService.deductForRequest', () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
-// chargeAction (post-hoc, affordability-aware — used by avatar preview regen)
+// chargeAction (post-hoc, affordability-aware — for background AI charged after success)
 // ═══════════════════════════════════════════════════════════════════════
 describe('creditService.chargeAction', () => {
   beforeEach(armWorkingPipeline);
 
   it('no org → charged:true (never blocks work for legacy/no-org)', async () => {
     landmine();
-    const r = await creditService.chargeAction('avatarCreate', { orgId: null, userId: 'u1' });
+    const r = await creditService.chargeAction('reScore', {orgId: null, userId: 'u1' });
     assert.equal(r.charged, true);
     assert.equal(r.reason, 'no_org');
   });
 
   it('deduction flag disabled → charged:true, deducts nothing', async () => {
-    tierService.getOrgTierConfig = async () => ({ tier: 'professional', config: { custom: { creditDeductionFlags: { avatarCreate: false } } } });
-    const r = await creditService.chargeAction('avatarCreate', { orgId: 'org1', userId: 'u1' });
+    tierService.getOrgTierConfig = async () => ({ tier: 'professional', config: { custom: { creditDeductionFlags: { reScore: false } } } });
+    const r = await creditService.chargeAction('reScore', {orgId: 'org1', userId: 'u1' });
     assert.equal(r.charged, true);
     assert.equal(r.reason, 'disabled');
     assert.equal(r.deducted, 0);
@@ -214,17 +216,17 @@ describe('creditService.chargeAction', () => {
 
   it('insufficient balance → charged:FALSE (caller skips the AI work — no free run)', async () => {
     balanceDoc = { subscriptionCredits: 0, generalCredits: 3, subscriptionCreditsExpireAt: null, save: async () => {} };
-    // avatarCreate costs 10; only 3 available.
+    // reScore costs 10; only 3 available.
     let preDeductAttempted = false;
     CreditTransaction.logTransaction = async () => { preDeductAttempted = true; return { _id: 'x' }; };
-    const r = await creditService.chargeAction('avatarCreate', { orgId: 'org1', userId: 'u1' });
+    const r = await creditService.chargeAction('reScore', {orgId: 'org1', userId: 'u1' });
     assert.equal(r.charged, false);
     assert.equal(r.reason, 'insufficient');
     assert.equal(preDeductAttempted, false, 'never even attempts to deduct when unaffordable');
   });
 
   it('sufficient balance → charged:true, deducts 10 and FINALIZES (settle ran)', async () => {
-    const r = await creditService.chargeAction('avatarCreate', { orgId: 'org1', userId: 'u1', workspaceId: 'ws1' });
+    const r = await creditService.chargeAction('reScore', {orgId: 'org1', userId: 'u1', workspaceId: 'ws1' });
     assert.equal(r.charged, true);
     assert.equal(r.reason, 'ok');
     assert.equal(r.deducted, 10);
@@ -233,21 +235,21 @@ describe('creditService.chargeAction', () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
-// canAffordAction (pre-check WITHOUT deducting — gates avatar preview regen
-// so paid AI never runs free, while the charge itself waits for success)
+// canAffordAction (pre-check WITHOUT deducting — gates background AI so paid
+// AI never runs free, while the charge itself waits for success)
 // ═══════════════════════════════════════════════════════════════════════
 describe('creditService.canAffordAction', () => {
   beforeEach(armWorkingPipeline);
 
   it('no org → ok:true (never blocks work), touches no ledger', async () => {
     landmine();
-    const r = await creditService.canAffordAction('avatarCreate', { orgId: null, userId: 'u1' });
+    const r = await creditService.canAffordAction('reScore', {orgId: null, userId: 'u1' });
     assert.deepEqual(r, { ok: true, reason: 'no_org' });
   });
 
   it('deduction flag disabled → ok:true (proceed; charge will be a no-op)', async () => {
-    tierService.getOrgTierConfig = async () => ({ tier: 'professional', config: { custom: { creditDeductionFlags: { avatarCreate: false } } } });
-    const r = await creditService.canAffordAction('avatarCreate', { orgId: 'org1', userId: 'u1' });
+    tierService.getOrgTierConfig = async () => ({ tier: 'professional', config: { custom: { creditDeductionFlags: { reScore: false } } } });
+    const r = await creditService.canAffordAction('reScore', {orgId: 'org1', userId: 'u1' });
     assert.equal(r.ok, true);
     assert.equal(r.reason, 'disabled');
   });
@@ -262,7 +264,7 @@ describe('creditService.canAffordAction', () => {
   it('affordable → ok:true, and does NOT deduct (no preDeduct)', async () => {
     let touched = false;
     CreditTransaction.logTransaction = async () => { touched = true; return { _id: 'x' }; };
-    const r = await creditService.canAffordAction('avatarCreate', { orgId: 'org1', userId: 'u1' });
+    const r = await creditService.canAffordAction('reScore', {orgId: 'org1', userId: 'u1' });
     assert.equal(r.ok, true);
     assert.equal(r.reason, 'affordable');
     assert.equal(touched, false, 'pre-check must NOT spend — only chargeAction deducts');
@@ -270,7 +272,7 @@ describe('creditService.canAffordAction', () => {
 
   it('insufficient balance → ok:false (caller skips the AI work)', async () => {
     balanceDoc = { subscriptionCredits: 0, generalCredits: 3, subscriptionCreditsExpireAt: null, save: async () => {} };
-    const r = await creditService.canAffordAction('avatarCreate', { orgId: 'org1', userId: 'u1' });
+    const r = await creditService.canAffordAction('reScore', {orgId: 'org1', userId: 'u1' });
     assert.equal(r.ok, false);
     assert.equal(r.reason, 'insufficient');
   });

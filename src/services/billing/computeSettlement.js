@@ -42,6 +42,11 @@
  *                                         such as a held command that ended on
  *                                         an error the editor stops at. Images
  *                                         bought keep rule 4.)
+ *   2d. agent, no word changed          → 0  (Brand Voice QA D4: a /writer-tone
+ *                                         run whose applied edits changed only
+ *                                         formatting, agentBilling
+ *                                         .commandWordsChanged; only when it
+ *                                         says so, `wordsChanged === false`)
  *   5. agent, explicitly reverted       → inlineAction (anti-abuse: the streamed
  *                                         article could otherwise be kept free)
  *   5b. agent, deliverable reported 0   → inlineAction (QA B54: the command
@@ -122,11 +127,12 @@ function isErrorStop(stopReason) {
  * @param {string} [p.tier]          org tier (Free Option B pricing)
  * @param {boolean|null} [p.documentChanged]  engine net verdict; only `false` matters
  * @param {number|null} [p.deliverable]  units of the command's deliverable; only `0` matters
+ * @param {boolean|null} [p.wordsChanged]  agent: a words-priced command changed a word; only `false` matters
  * @returns {{credits: number, reason: string, errored: boolean}}
  */
 function computeSettlement({
   kind, billingClass, reserved, stopReason = '', wrote, tokens = 0, images = 0, reverted = false, tier,
-  documentChanged = null, deliverable = null, notReceived = false,
+  documentChanged = null, deliverable = null, notReceived = false, wordsChanged = null,
 } = {}) {
   const cap = finiteNonNeg(reserved);
   const errored = isErrorStop(stopReason);
@@ -142,6 +148,10 @@ function computeSettlement({
   // image run is never judged by it.
   if (documentChanged === false && billingClass !== 'imageGenerate' && !(finiteNonNeg(images) > 0)) {
     return { credits: 0, reason: 'no_net_change', errored };
+  }
+  // Brand Voice QA D4: the command changed formatting only (rule 2d).
+  if (wordsChanged === false && kind === 'agent' && billingClass !== 'imageGenerate' && !(finiteNonNeg(images) > 0)) {
+    return { credits: 0, reason: 'no_word_change', errored };
   }
 
   let credits;

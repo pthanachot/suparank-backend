@@ -1,0 +1,139 @@
+'use strict';
+
+/**
+ * Brand Voice QA (Dec 2026): which brand voice the editor's AI uses.
+ *
+ * Decision: a voice steers the editor's AI only once someone has chosen it. A
+ * user chooses a voice by saving it or by turning it on (BrandVoice.chosenAt).
+ * Opening the Brand Voice page creates a "Default" voice so the page has one
+ * to show. It is created off, and its first save turns it on when no voice is
+ * in use (brandVoiceController).
+ *
+ * Before this decision that Default was created ON, so many workspaces hold an
+ * active Default nobody ever touched. Such a voice is dormant (isDormantDefault)
+ * and is treated as off everywhere: every lookup of the voice in use goes
+ * through findActiveVoice, and the voice list reports it off. Either one
+ * switches it off once, lazily. A voice a user turns on again has chosenAt
+ * set, so it is never switched off again, and a customized voice is never
+ * touched by this rule.
+ */
+
+const BrandVoice = require('../models/BrandVoice');
+
+/* ── Default settings (matches frontend BRAND_VOICE_DEFAULT) ─────────── */
+
+// What a new voice starts with: the page's auto-created Default and every New
+// Voice. These values have not changed since voices were first auto-created,
+// so an untouched Default from any date matches them.
+const DEFAULT_SETTINGS = {
+  formality: 35,
+  warmth: 70,
+  humor: 25,
+  technicality: 40,
+  perspective: 'you',
+  sentenceStyle: 'mixed',
+  formattingHabits: ['questions-as-headings', 'short-paragraphs', 'no-intro-filler'],
+  useWords: [],
+  avoidWords: [],
+};
+
+/** The name the page gives the voice it creates. */
+const DEFAULT_VOICE_NAME = 'Default';
+
+const SLIDER_KEYS = ['formality', 'warmth', 'humor', 'technicality'];
+
+function isEmptyList(list) {
+  return list === undefined || list === null || (Array.isArray(list) && list.length === 0);
+}
+
+/** The settings are exactly the defaults: the four sliders, perspective, sentence style, the same set of habits, no words. */
+function hasDefaultSettings(settings) {
+  if (!settings || typeof settings !== 'object') return false;
+  if (SLIDER_KEYS.some((key) => settings[key] !== DEFAULT_SETTINGS[key])) return false;
+  if (settings.perspective !== DEFAULT_SETTINGS.perspective) return false;
+  if (settings.sentenceStyle !== DEFAULT_SETTINGS.sentenceStyle) return false;
+  if (!Array.isArray(settings.formattingHabits)) return false;
+  const habits = new Set(settings.formattingHabits);
+  const defaults = new Set(DEFAULT_SETTINGS.formattingHabits);
+  if (habits.size !== defaults.size || [...defaults].some((h) => !habits.has(h))) return false;
+  return isEmptyList(settings.useWords) && isEmptyList(settings.avoidWords);
+}
+
+/** Nobody has shaped this voice: default settings and no image style, whatever its name. */
+function isUntouched(voice) {
+  const style = typeof voice.imageStyle === 'string' ? voice.imageStyle.trim() : '';
+  return !style && hasDefaultSettings(voice.settings);
+}
+
+/**
+ * Dormant: an ACTIVE voice nobody chose (chosenAt unset), named exactly
+ * "Default", with no image style and the default settings. The page created
+ * it on before the decision. It reads as off. Lean or hydrated voices.
+ */
+function isDormantDefault(voice) {
+  return !!voice && typeof voice === 'object'
+    && voice.active === true
+    && !voice.chosenAt
+    && voice.name === DEFAULT_VOICE_NAME
+    && isUntouched(voice);
+}
+
+/**
+ * Someone chose this voice (saved it or turned it on), or customized it
+ * before chosenAt existed. Only such a voice is put in use without a user
+ * action (deleting the voice in use passes the role on).
+ */
+function wasChosen(voice) {
+  return !!voice && typeof voice === 'object' && (!!voice.chosenAt || !isUntouched(voice));
+}
+
+/**
+ * Switch a dormant voice off, once. The filter keeps the state of a voice that
+ * was saved or turned on since it was read (both set chosenAt and move
+ * updatedAt). updatedAt is not touched: this is not an edit. Best effort: a
+ * failure is logged, and the voice is still treated as off.
+ * @returns {Promise<boolean>} the voice was switched off by this call
+ */
+async function switchOffDormantVoice(voice) {
+  if (!voice || !voice._id) return false;
+  const filter = { _id: voice._id, active: true, chosenAt: null };
+  if (voice.updatedAt) filter.updatedAt = voice.updatedAt;
+  try {
+    const res = await BrandVoice.updateOne(filter, { $set: { active: false } }, { timestamps: false });
+    const switched = !!(res && res.modifiedCount);
+    if (switched) console.log(`[brand-voice] untouched Default voice ${voice._id} switched off (workspace ${voice.workspace})`);
+    return switched;
+  } catch (err) {
+    console.warn(`[brand-voice] could not switch off the untouched Default voice ${voice._id}: ${err.message}`);
+    return false;
+  }
+}
+
+/**
+ * The workspace's voice in use (lean), or null. A dormant Default is not in
+ * use: it is switched off, and another active voice (older data can hold two)
+ * is returned instead, if there is one. A failed read throws, so a caller can
+ * tell "no voice" from "lookup failed".
+ * @param {*} workspaceId  the workspace _id
+ * @param {object} [opts]
+ * @param {boolean} [opts.switchOff=true]  false only reads: a dormant Default still reads as off
+ */
+async function findActiveVoice(workspaceId, { switchOff = true } = {}) {
+  if (!workspaceId) return null;
+  const voice = await BrandVoice.findOne({ workspace: workspaceId, active: true }).lean();
+  if (!voice) return null;
+  if (!isDormantDefault(voice)) return voice;
+  if (switchOff) await switchOffDormantVoice(voice);
+  const other = await BrandVoice.findOne({ workspace: workspaceId, active: true, _id: { $ne: voice._id } }).lean();
+  return other && !isDormantDefault(other) ? other : null;
+}
+
+module.exports = {
+  DEFAULT_SETTINGS,
+  DEFAULT_VOICE_NAME,
+  hasDefaultSettings,
+  isDormantDefault,
+  wasChosen,
+  switchOffDormantVoice,
+  findActiveVoice,
+};

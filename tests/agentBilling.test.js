@@ -518,7 +518,9 @@ test('resolveAgentRun: /research is offered ResearchTool and keeps its additive 
 test('resolveAgentRun: /faq and /research run under "additive"; "none" is never sent', () => {
   const run = (commandName) => resolveAgentRun({ mode: 'sequential', commandName }, null, []);
   for (const name of ['faq', 'research']) assert.equal(run(name).editPolicy, 'additive', name);
-  for (const name of ['writer-tone', 'title']) assert.equal(run(name).editPolicy, undefined, name);
+  assert.equal(run('title').editPolicy, undefined, 'title');
+  // Brand Voice QA (Dec 2026): /writer-tone runs under "tone" (its edits must change words).
+  assert.equal(run('writer-tone').editPolicy, 'tone', 'writer-tone');
 });
 
 // QA B54, B47, /readability: each command runs under its own engine policy.

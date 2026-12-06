@@ -1510,10 +1510,11 @@ async function deductForRequest(req, { credits, metadata = {} } = {}) {
 
 /**
  * Post-hoc finalized charge for an action that runs OUTSIDE a requireCredits
- * gate — e.g. fire-and-forget background AI (avatar preview regen) that must not
- * block the foreground request (the avatar's field edits already saved). Resolves
- * the org tier + deduction flag itself, checks affordability, then preDeduct +
- * settle (orphan-sweep safe).
+ * gate — e.g. fire-and-forget background AI that must not block the foreground
+ * request. (Its first caller, the avatar preview regen, stopped charging in Dec
+ * 2026: the automatic avatar samples are free and avatarCreate is inactive.)
+ * Resolves the org tier + deduction flag itself, checks affordability, then
+ * preDeduct + settle (orphan-sweep safe).
  *
  * Returns { deducted, charged, reason }:
  *  - charged:true  → caller SHOULD proceed with the AI work. Either credits were
@@ -1574,7 +1575,7 @@ async function chargeAction(action, { orgId, userId, workspaceId, ctx = {}, meta
 
 /**
  * Affordability check for an action WITHOUT deducting — the pre-gate for
- * background AI that is charged POST-success (avatar preview regen). We must not
+ * background AI that is charged POST-success (see chargeAction). We must not
  * run the paid AI for an org that can't afford the charge, but we also can't
  * finalize the charge until the work succeeds; this splits the two so the caller
  * can: pre-check → generate → chargeAction only on success. Mirrors chargeAction's

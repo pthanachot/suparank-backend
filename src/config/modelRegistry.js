@@ -61,7 +61,8 @@ const MODELS = {
 
   // ─── Direct provider APIs — AI Tracker (Node) ────────────────────────
   'gpt-4o-mini':                    { provider: 'openai',     in: 0.15,  out: 0.60 },
-  'gpt-4o-mini-search-preview':     { provider: 'openai',     in: 0.15,  out: 0.60 }, // + per-search fee, not modeled
+  'gpt-4o-mini-search-preview':     { provider: 'openai',     in: 0.15,  out: 0.60 }, // retired by OpenAI; historical rows only
+  'gpt-4.1-mini':                   { provider: 'openai',     in: 0.40,  out: 1.60 }, // ChatGPT engine fallback (Responses + web_search)
   'gemini-2.5-flash-lite':          { provider: 'google',     in: 0.10,  out: 0.40 },
   'sonar':                          { provider: 'perplexity', in: 1.00,  out: 1.00 }, // + request fee, not modeled
   'claude-haiku-4-5-20251001':      { provider: 'anthropic',  in: 1.00,  out: 5.00 },

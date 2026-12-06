@@ -37,19 +37,7 @@ const AiTrackerScan = require('../../src/models/AiTrackerScan');
 const creditService = require('../../src/services/creditService');
 const aiTrackerController = require('../../src/controllers/aiTrackerController');
 
-// ChatGPT Chat Completions success (the ladder's second rung).
-const completionsFixture = {
-  choices: [{
-    message: {
-      content: 'SupaRank leads AI-era SEO [suparank.com](https://suparank.com/features).',
-      annotations: [{ type: 'url_citation', url_citation: { url: 'https://suparank.com/features' } }],
-    },
-  }],
-  usage: { prompt_tokens: 100, completion_tokens: 40 },
-};
-
 const emptyResponses = { output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '', annotations: [] }] }], usage: {} };
-const emptyCompletions = { choices: [{ message: { content: '' } }], usage: {} };
 
 let wsCounter = 992000;
 
@@ -107,10 +95,13 @@ after(async () => {
 beforeEach(() => vendorMock.script({}));
 
 describe('ChatGPT two-API ladder', () => {
-  it('Responses API 500 → Chat Completions fallback succeeds in the SAME attempt (no error flag)', { timeout: 60_000 }, async () => {
+  // QA M13: the fallback rung is now a second Responses API call on the
+  // fallback model (Chat Completions with gpt-4o-mini-search-preview is
+  // retired: OpenAI answers 404).
+  it('Responses API 500 → the fallback model succeeds in the SAME attempt (no error flag)', { timeout: 60_000 }, async () => {
     const { orgId, tracker } = await seedWorld();
     vendorMock.script({
-      chatgpt: [{ status: 500, text: 'responses down' }, vendorMock.jsonReply(completionsFixture)],
+      chatgpt: [{ status: 500, text: 'responses down' }, vendorMock.jsonReply(chatgptFixture)],
       kimi: [vendorMock.jsonReply(kimiFixture)],
     });
     const beforeBal = await ledger.snapshot(orgId);
@@ -121,7 +112,11 @@ describe('ChatGPT two-API ladder', () => {
     const p = scan.results[0].platforms.find((x) => x.platformId === 'chatgpt');
     assert.equal(p.error, false, 'fallback rung rescued the pair');
     assert.equal(p.mentioned, true);
-    assert.equal(vendorMock.calls.filter((c) => c.vendor === 'chatgpt').length, 2, 'responses + completions');
+    const chatgptCalls = vendorMock.calls.filter((c) => c.vendor === 'chatgpt');
+    assert.equal(chatgptCalls.length, 2, 'primary + fallback model');
+    assert.deepEqual(chatgptCalls.map((c) => JSON.parse(c.body).model), ['gpt-4o-mini', 'gpt-4.1-mini']);
+    assert.ok(chatgptCalls.every((c) => c.url.includes('/v1/responses')), 'both rungs use the Responses API');
+    assert.equal(p.modelVariant, 'gpt-4.1-mini-responses-fallback');
     await ledger.assertConservation(beforeBal, orgId, { settled: 5, label: 'ladder' });
   });
 
@@ -155,20 +150,18 @@ describe('ChatGPT two-API ladder', () => {
     assert.equal(p1.aiResponse, '', 'no answer to preserve — search itself failed');
     assert.equal(p2.error, false, 'second prompt unaffected');
     assert.equal(p2.mentioned, true);
-    // Billing pin (product observation): refresh-all settles 5 × prompts
-    // scanned, INCLUDING the errored prompt. The user pays for a failed pair.
-    await ledger.assertConservation(beforeBal, orgId, { settled: 10, label: 'isolation' });
+    // Billing (AI Tracker audit 2026-12-05): refresh-all settles 5 × prompts
+    // that DELIVERED. The prompt whose every engine failed is refunded; only
+    // the answered one is billed. (Was: 10, the user paid for a failed pair.)
+    await ledger.assertConservation(beforeBal, orgId, { settled: 5, label: 'isolation' });
     await ledger.assertNoPendingTx({ organizationId: orgId }, 'isolation');
   });
 
-  it('empty answers from both APIs exhaust retries → error:true (empty is a failure, not a result)', { timeout: 60_000 }, async () => {
+  it('empty answers from both models exhaust retries → error:true (empty is a failure, not a result)', { timeout: 60_000 }, async () => {
     const { tracker } = await seedWorld();
+    // 3 withRetry attempts × (primary + fallback model), all empty.
     vendorMock.script({
-      chatgpt: [
-        vendorMock.jsonReply(emptyResponses), vendorMock.jsonReply(emptyCompletions),
-        vendorMock.jsonReply(emptyResponses), vendorMock.jsonReply(emptyCompletions),
-        vendorMock.jsonReply(emptyResponses), vendorMock.jsonReply(emptyCompletions),
-      ],
+      chatgpt: Array.from({ length: 6 }, () => vendorMock.jsonReply(emptyResponses)),
     });
 
     await runForceScan(tracker);

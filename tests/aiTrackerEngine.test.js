@@ -698,9 +698,11 @@ describe('computeChanges error guard (F17-01, F17-02)', () => {
 // ────────────────────────────────────────────────────────────────
 describe('computeChanges own-brand skip (F17-03)', () => {
   it('does NOT emit competitor event for the own-brand entry even if mentions gained', () => {
+    // Both scans covered the same prompt, so their totals are comparable.
+    const covered = [{ promptId: 'p1', prompt: 'q', platforms: [] }];
     const latest = {
       completedAt: new Date('2026-05-02'),
-      results: [],
+      results: covered,
       competitorResults: [
         { name: 'MyBrand', isOwn: true, mentions: 10, citations: 5 },
         { name: 'CompA', isOwn: false, mentions: 3, citations: 1 },
@@ -708,7 +710,7 @@ describe('computeChanges own-brand skip (F17-03)', () => {
     };
     const prev = {
       completedAt: new Date('2026-05-01'),
-      results: [],
+      results: covered,
       competitorResults: [
         { name: 'MyBrand', isOwn: true, mentions: 4, citations: 2 },
         { name: 'CompA', isOwn: false, mentions: 2, citations: 1 },
@@ -721,6 +723,23 @@ describe('computeChanges own-brand skip (F17-03)', () => {
     // CompA's mention gain should still fire (1 mention delta).
     const compChanges = ch.filter(c => c.type === 'competitor' && c.detail.includes('CompA'));
     assert.equal(compChanges.length, 1);
+  });
+
+  it('compares competitor totals only when both scans covered the same prompts', () => {
+    // A one-prompt refresh after a full scan: scan-wide totals are not
+    // comparable (it reported "CompA gained N" when CompA merely appeared in
+    // more prompts). No competitor change is emitted.
+    const latest = {
+      completedAt: new Date('2026-05-02'),
+      results: [{ promptId: 'p1', prompt: 'q1', platforms: [] }],
+      competitorResults: [{ name: 'CompA', isOwn: false, mentions: 9, citations: 4 }],
+    };
+    const prev = {
+      completedAt: new Date('2026-05-01'),
+      results: [{ promptId: 'p1', prompt: 'q1', platforms: [] }, { promptId: 'p2', prompt: 'q2', platforms: [] }],
+      competitorResults: [{ name: 'CompA', isOwn: false, mentions: 2, citations: 1 }],
+    };
+    assert.equal(computeChanges(latest, prev).filter(c => c.type === 'competitor').length, 0);
   });
 });
 

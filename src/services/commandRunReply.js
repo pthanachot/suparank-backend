@@ -311,6 +311,10 @@ const REFUSAL_REASONS = {
   // QA R9 5: a change outside the part of the article the writer chose
   // ("Apply to", or the part the instruction names).
   scope_outside: 'Each change had to stay inside the part of the article you chose, and the AI tried to change text outside it.',
+  // Brand Voice QA (Dec 2026, D4): /writer-tone (engine policy "tone") refuses
+  // an edit that changes only formatting or punctuation, such as a bolded
+  // sentence. Such a run writes nothing and is free; this says why.
+  not_a_tone_edit: 'Each edit must change the wording, not only the formatting.',
 };
 
 /** The plain sentence for a refusal rule, or '' for none or an unknown rule. */

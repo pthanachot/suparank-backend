@@ -118,20 +118,32 @@ async function pushBrief(sessionId, brief) {
 }
 
 /**
- * Push brand voice markdown to a Writing Engine session.
+ * Push the session's brand voice (Brand Voice QA, Dec 2026, contract C1): the
+ * readable guide and the checkable rules (writing-engine internal/voice Rules,
+ * built by services/sessionVoice). Empty content with null rules CLEARS the
+ * session's voice and rules, so a reused session never keeps the last voice.
+ *
+ * An engine from before this change ignores `rules` and refuses "" with 400;
+ * err.status lets the caller treat that refusal as non-fatal.
+ *
  * @param {string} sessionId
- * @param {string} markdownContent - Combined brand voice + avatar markdown
+ * @param {string} markdownContent - Combined brand voice + avatar markdown ('' clears)
+ * @param {object|null} [rules] - the voice rules, or null
+ * @param {AbortSignal} [signal] - bounds the push (the inline-edit path passes a shorter one)
  */
-async function pushBrandVoice(sessionId, markdownContent) {
-  if (!markdownContent) return;
+async function pushBrandVoice(sessionId, markdownContent, rules = null, signal) {
+  const content = typeof markdownContent === 'string' ? markdownContent : '';
   const res = await fetch(`${WRITING_ENGINE_URL}/api/session/${sessionId}/brand-voice`, {
     method: 'POST',
     headers: engineHeaders(),
-    body: JSON.stringify({ content: markdownContent }),
-    signal: AbortSignal.timeout(ENGINE_PUSH_TIMEOUT_MS),
+    body: JSON.stringify({ content, rules: rules && typeof rules === 'object' ? rules : null }),
+    signal: signal ?? AbortSignal.timeout(ENGINE_PUSH_TIMEOUT_MS),
   });
   if (!res.ok) {
-    throw new Error(`Writing Engine: push brand voice failed (${res.status})`);
+    const err = new Error(`Writing Engine: push brand voice failed (${res.status})`);
+    err.engineBody = await readEngineErrorBody(res, 'push brand voice', sessionId);
+    err.status = res.status;
+    throw err;
   }
 }
 

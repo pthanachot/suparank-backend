@@ -92,7 +92,8 @@ function askedLine(commandName, n) {
     case 'grammar': return 'Fix grammar';
     case 'humanize': return 'Rewrite to sound natural';
     case 'readability': return 'Make sentences easier to read';
-    case 'writer-tone': return 'Match your writing tone';
+    // Brand Voice QA (Dec 2026): the command's label is "Match brand voice" now.
+    case 'writer-tone': return 'Match your brand voice';
     case 'auto-optimize': return 'Optimize the article';
     case 'title': return 'Rewrite the title';
     case 'alt-text': return 'Write alt text';
@@ -152,15 +153,24 @@ function nextLine({ code, kind, requested, partial, interrupted = false }) {
 }
 
 /**
+ * Brand Voice QA (D4): why a /writer-tone run that changed formatting only was
+ * free (computeSettlement rule 2d). Two short sentences; with an article used,
+ * the second names credits only (Y1: never "not charged" over a used article).
+ */
+const NO_WORD_CHANGE_LINE = 'It changed only formatting, not words. You were not charged.';
+const NO_WORD_CHANGE_USED_LINE = 'It changed only formatting, not words. No credits were charged.';
+
+/**
  * The charge, in one sentence. charge = {charged, full, why, articleUsed}
  *   charged  credits the run costs (null: not known, nothing is said)
  *   why      'below_deliverable' | 'daily_limit_fee' | 'save_landed_fee' |
- *            'reverted' | '' (the price, or 0)
+ *            'reverted' | 'no_word_change' | '' (the price, or 0)
  */
 function chargeLine({ charged, full, why, articleUsed } = {}, commandName) {
   const used = articleUsedSentence(articleUsed);
   const n = typeof charged === 'number' && Number.isFinite(charged) && charged >= 0 ? Math.floor(charged) : null;
   if (n === null) return used;
+  if (n === 0 && why === 'no_word_change') return used ? `${NO_WORD_CHANGE_USED_LINE} ${used}` : NO_WORD_CHANGE_LINE;
   if (n === 0) return used || 'You were not charged.';
   const credits = `${n} ${plural(n, 'credit')}`;
   let line;

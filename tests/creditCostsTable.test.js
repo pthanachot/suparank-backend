@@ -37,7 +37,9 @@ const EXPECTED_PAID = {
   internalLinks: 10,
   // voiceExtraction is INACTIVE (Phase 6): no distinct endpoint — voice use during
   // a rewrite is already billed via the agent/chat path. See creditCosts note.
-  avatarCreate: 10,   // billed on the avatar preview regen (real AI path)
+  // avatarCreate (10) is INACTIVE (Brand Voice QA decision, Dec 2026): the avatar
+  // image is user-uploaded and the automatic samples are free previews. See the
+  // "roadmap / not-built" test below.
   brandVoiceTest: 2,  // ~150-word test preview (re-costed from 3)
   avatarTest: 2,
 };
@@ -54,6 +56,7 @@ test('roadmap / not-built actions are inactive and never wired', () => {
   for (const a of ['serpDeepDive', 'clusteringRun', 'relatedIdeasReport',
     'scheduledReAudit', 'extraPromptSlotDaily', 'extraPromptSlotWeekly',
     'voiceExtraction', // Phase 6: no distinct endpoint → inactive (already billed via rewrite)
+    'avatarCreate', // Brand Voice QA, Dec 2026: image is user-uploaded, samples are free previews
     'fullDocRewrite']) { // Phase 14: DEFERRED — /rewrite full-regenerate unwired; bills fullDocPass/articleGenerate
     assert.equal(isActive(a), false, `${a} must be inactive`);
     assert.equal(CREDIT_COSTS[a].active, false);

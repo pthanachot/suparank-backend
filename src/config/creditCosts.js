@@ -176,8 +176,13 @@ const BRAND = {
       + 'sample-based extraction pipeline is built.',
   },
   avatarCreate: {
-    credits: 10, active: true, markupClass: 'platform_ai',
-    note: 'Avatar creation (persona). NB: avatar image is USER-UPLOADED, not AI-generated (inventory #23).',
+    credits: 10, active: false, markupClass: 'platform_ai',
+    note: 'INACTIVE (Brand Voice QA decision, Dec 2026): the avatar image is USER-UPLOADED, not '
+      + 'AI-generated (inventory #23), and the automatic samples written on save (comparison + '
+      + 'opening sample) are free previews: two short, rate-limited rewrites. The paid AI on the '
+      + 'Brand Voice page is the explicit tests (brandVoiceTest, avatarTest), priced before they run. '
+      + 'Kept inactive so a future accidental gate fails open (never charges); 10 is kept as the '
+      + 'Table 2 history. Re-activate only if avatar creation gains a paid AI step of its own.',
   },
   // Test previews are ~150-word single /api/rewrite calls (compact role) — the
   // same size/shape as an inline edit, priced identically (2). Re-costed from a

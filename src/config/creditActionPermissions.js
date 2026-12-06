@@ -51,7 +51,9 @@ const CREDIT_ACTION_TO_PERMISSION = {
   trackerRefreshAll: 'tracker.refreshAll', // POST …/ai-tracker/scan (5×n)
 
   // ── Brand voice / avatar (Table 3: "Create/edit voice & avatar (spends credits)") ──
-  avatarCreate: 'brandVoice.manage', // charged in updateAvatar (PUT …/brand-voice/avatars/:id), same gate
+  // (avatarCreate is INACTIVE since the Brand Voice QA decision, Dec 2026: the
+  //  automatic avatar samples are free previews and no route charges it. Not in
+  //  this map because inv1 covers only ACTIVE_ACTIONS. See creditCosts.js.)
   brandVoiceTest: 'brandVoice.manage', // POST …/brand-voice/test
   avatarTest: 'brandVoice.manage', // POST …/brand-voice/avatars/:id/test
 };

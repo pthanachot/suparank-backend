@@ -144,7 +144,7 @@ describe('R2 — manual trigger vs cron pick', () => {
 });
 
 describe('R3 — delete monitor mid-scan', () => {
-  it('scan survives the deletion without crashing; blast radius: no orphan docs, but the settled charge stands (pinned)', { timeout: 60_000 }, async () => {
+  it('scan survives the deletion without crashing; no orphan docs, and the reservation is refunded', { timeout: 60_000 }, async () => {
     const { orgId, ws, tracker } = await seedWorld();
     happyVendors({ chatgptDelayMs: 1200 });
     const beforeBal = await ledger.snapshot(orgId);
@@ -164,9 +164,10 @@ describe('R3 — delete monitor mid-scan', () => {
     assert.equal(await AiTracker.countDocuments({ _id: tracker._id }), 0, 'tracker gone');
     assert.equal(await AiTrackerScan.countDocuments({ trackerId: tracker._id }), 0, 'no orphan scan doc (B10 update on a deleted doc is a no-op)');
     assert.equal(await AiTrackerPrompt.countDocuments({ trackerId: tracker._id }), 0, 'no orphan prompts');
-    // PINNED: the in-flight scan still settles 5 — the vendor work happened.
-    // Documented blast radius: a user deleting mid-scan pays for that scan.
-    await ledger.assertConservation(beforeBal, orgId, { settled: 5, label: 'R3 (charge stands)' });
+    // AI Tracker audit 2026-12-05: a scan whose monitor was deleted delivers
+    // nothing, so it refunds instead of settling (it used to settle 5, then
+    // write its results to nothing and still email the summary).
+    await ledger.assertConservation(beforeBal, orgId, { settled: 0, label: 'R3 (refunded)' });
     await ledger.assertNoPendingTx({ organizationId: orgId }, 'R3');
   });
 });

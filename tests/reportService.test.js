@@ -269,7 +269,7 @@ beforeEach(() => {
       data: update.$set.data,
     };
   };
-  ReportSnapshot.findById = (id) => {
+  ReportSnapshot.findById = () => {
     const doc = state.snapshotById;
     return {
       select: () => ({ lean: async () => doc }),
@@ -1245,7 +1245,10 @@ describe('reportService trend + deltas + recommendations (Phase 4)', () => {
     assert.equal(trend[0].date, '2026-05-20T00:00:00.000Z');
     assert.equal(trend[0].visibility, 0);
     assert.equal(trend[1].date, '2026-06-08T00:00:00.000Z');
-    assert.equal(trend[1].visibility, 55); // mentioned, uncited, null position
+    // mentioned, uncited, null position. QA H7: the unmeasured rank is left
+    // out and its weight shared ((100·0.4 + 0·0.3) / 0.7 = 57); it used to
+    // count as 50 (55), the same as the dashboard now does.
+    assert.equal(trend[1].visibility, 57);
     assert.equal(trend[1].sentiment, null);
     assert.equal(trend[1].baseline, undefined);
     assert.equal(trend[2].date, '2026-06-15T00:00:00.000Z');

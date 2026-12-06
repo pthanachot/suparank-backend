@@ -1,7 +1,6 @@
 const express = require('express');
 const router = express.Router();
 require('../middleware/validateIdParams')(router);
-const mongoose = require('mongoose');
 const AiTrackerPrompt = require('../models/AiTrackerPrompt');
 const AiTracker = require('../models/AiTracker');
 const aiTrackerController = require('../controllers/aiTrackerController');
@@ -31,16 +30,19 @@ async function estimateScanCredits(req) {
     // Resolve tracker: legacy single-monitor by workspace, multi-monitor by id
     let tracker;
     if (req.params.monitorId && /^[0-9a-fA-F]{24}$/.test(req.params.monitorId)) {
-      tracker = await AiTracker.findById(req.params.monitorId).select('_id workspaceId defaultModels').lean();
+      tracker = await AiTracker.findById(req.params.monitorId).select('_id workspaceId defaultModels lastScanAt').lean();
     } else {
       // Without monitorId, find the tracker via workspace. We don't have
       // req.workspace here (middleware chain order — actually we DO since
       // rwr ran before us, but lean and minimal).
       const ws = req.workspace;
       if (!ws) return 5;
-      tracker = await AiTracker.findOne({ workspaceId: ws._id }).select('_id workspaceId defaultModels').lean();
+      tracker = await AiTracker.findOne({ workspaceId: ws._id }).select('_id workspaceId defaultModels lastScanAt').lean();
     }
     if (!tracker) return 5;
+    // A monitor whose first scan never finished re-runs that free first scan
+    // (the controller bills it 0), so the gate must not ask for credits.
+    if (!tracker.lastScanAt) return 0;
     const promptCount = await AiTrackerPrompt.countDocuments({
       trackerId: tracker._id,
       active: { $ne: false },
@@ -103,11 +105,15 @@ router.post('/:workspaceNumber/content/:contentNumber/track-keyword', ...rwrAiTr
 // Tracker page). Same gates as POST, no quota.
 router.delete('/:workspaceNumber/content/:contentNumber/track-keyword', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.untrackContentKeyword);
 router.post('/:workspaceNumber/ai-tracker/prompts/bulk-delete', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.bulkDeletePrompts);
+// Bulk pause / resume ({ ids, active }) in one write.
+router.post('/:workspaceNumber/ai-tracker/prompts/bulk-update', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.bulkUpdatePrompts);
 router.put('/:workspaceNumber/ai-tracker/prompts/:promptId', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.updatePrompt);
 router.delete('/:workspaceNumber/ai-tracker/prompts/:promptId', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.removePrompt);
 
 // Competitor CRUD → Editor+ (tracker.managePrompts covers prompts/competitors)
 router.post('/:workspaceNumber/ai-tracker/competitors/dismiss', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.dismissSuggestedCompetitor);
+// Show a hidden (dismissed) competitor again.
+router.post('/:workspaceNumber/ai-tracker/competitors/undismiss', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.restoreSuggestedCompetitor);
 router.post('/:workspaceNumber/ai-tracker/competitors', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.addCompetitor);
 router.delete('/:workspaceNumber/ai-tracker/competitors/:competitorId', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.removeCompetitor);
 
@@ -126,6 +132,8 @@ router.delete('/:workspaceNumber/ai-tracker/monitors/:monitorId', ...rwrAiTracke
 
 // Monitor-scoped historical scan details
 router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/scan-details', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getScanDetails);
+// QA S6: a prompt's earlier answers, one entry per scan, newest first.
+router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptId/history', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getPromptHistory);
 
 // Monitor-scoped scan → refresh-all (Admin+)
 router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/scan', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getMonitorScanStatus);
@@ -137,11 +145,13 @@ router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptId/
 // Monitor-scoped prompts → Editor+ (tracker.managePrompts)
 router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts', ...rwrAiTracker, requirePermission('tracker.managePrompts'), rq('aiTrackerPromptsCreated', 'maxAiTrackerPromptsPerMonth', 'aiTrackerPromptLimitType'), aiTrackerController.addMonitorPrompt);
 router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/bulk-delete', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.bulkDeleteMonitorPrompts);
+router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/bulk-update', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.bulkUpdatePrompts);
 router.put('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptId', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.updateMonitorPrompt);
 router.delete('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptId', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.removeMonitorPrompt);
 
 // Monitor-scoped competitors → Editor+ (tracker.managePrompts)
 router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/competitors/dismiss', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.dismissMonitorSuggestedCompetitor);
+router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/competitors/undismiss', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.restoreSuggestedCompetitor);
 router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/competitors', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.addMonitorCompetitor);
 router.delete('/:workspaceNumber/ai-tracker/monitors/:monitorId/competitors/:competitorId', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.removeMonitorCompetitor);
 

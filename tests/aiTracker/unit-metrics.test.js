@@ -99,9 +99,35 @@ describe('computeWeightedVisibility (0.4·mention + 0.3·position + 0.3·citatio
     assert.equal(computeWeightedVisibility([pr(), pr()]), 0);
   });
 
-  it('null position (fallback-analyzed scans) defaults the position score to 50', () => {
-    // mentionRate 100·0.4 + positionScore 50·0.3 + citationRate 0·0.3 = 55
-    assert.equal(computeWeightedVisibility([pr({ mentioned: true })]), 55);
+  it('QA H7: no measured rank → the position weight is spread over mention and citation', () => {
+    // Was: an unknown rank counted as 50 (55 here), 15 points never measured.
+    // Now: (mentionRate 100·0.4 + citationRate 0·0.3) / 0.7 = 57
+    assert.equal(computeWeightedVisibility([pr({ mentioned: true })]), 57);
+    // mentioned + cited, no rank: (40 + 30) / 0.7 = 100
+    assert.equal(computeWeightedVisibility([pr({ mentioned: true, cited: true })]), 100);
+  });
+
+  it('QA H7: unranked mentions are left out of the position average, and the position weight follows the ranked share', () => {
+    // One ranked #1 answer (position score 100) and one unranked mention:
+    // position score 100 (not (100 + 50) / 2), weight 0.3 × 1/2 = 0.15:
+    // (100·0.4 + 100·0.15 + 0·0.3) / 0.85 = 65
+    assert.equal(
+      computeWeightedVisibility([pr({ mentioned: true, position: 1 }), pr({ mentioned: true })]),
+      65,
+    );
+    // Everything ranked: the classic weights (100·0.4 + 0·0.3 + 0·0.3 = 40).
+    assert.equal(computeWeightedVisibility([pr({ mentioned: true, position: 10 })]), 40);
+  });
+
+  it('gate A2: a citation without a mention cannot push the score past 100', () => {
+    // 1 mentioned + cited, 2 cited without a mention, 1 neither. The rate is of
+    // the answers that mention you: 1 of 1 = 100 (it read 3 of 1 = 300).
+    // (25·0.4 + 100·0.3) / 0.7 = 57
+    const score = computeWeightedVisibility([
+      pr({ mentioned: true, cited: true }), pr({ cited: true }), pr({ cited: true }), pr(),
+    ]);
+    assert.equal(score, 57);
+    assert.ok(score <= 100);
   });
 
   it('S71: an errored platform is excluded — rates computed over valid platforms only', () => {

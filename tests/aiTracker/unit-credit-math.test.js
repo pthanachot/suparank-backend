@@ -82,8 +82,9 @@ let countFilter;
 
 beforeEach(() => {
   countFilter = null;
-  AiTracker.findById = () => chainable({ _id: VALID_MONITOR_ID, workspaceId: 'ws1', defaultModels: ['chatgpt'] });
-  AiTracker.findOne = () => chainable({ _id: 'tracker1', workspaceId: 'ws1', defaultModels: ['chatgpt'] });
+  // Monitors with a finished scan (lastScanAt set): Refresh all is billed.
+  AiTracker.findById = () => chainable({ _id: VALID_MONITOR_ID, workspaceId: 'ws1', defaultModels: ['chatgpt'], lastScanAt: new Date() });
+  AiTracker.findOne = () => chainable({ _id: 'tracker1', workspaceId: 'ws1', defaultModels: ['chatgpt'], lastScanAt: new Date() });
   AiTrackerPrompt.countDocuments = async (filter) => {
     countFilter = filter;
     return 3;
@@ -114,6 +115,13 @@ describe('estimateScanCredits', () => {
     AiTrackerPrompt.countDocuments = async () => 0;
     const req = { params: { workspaceNumber: '123456' }, workspace: { _id: 'ws1' } };
     assert.equal(await estimateScanCredits(req), 1);
+  });
+
+  it('0 when the monitor never finished a scan (the free first scan re-runs)', async () => {
+    AiTracker.findById = () => chainable({ _id: VALID_MONITOR_ID, workspaceId: 'ws1', defaultModels: ['chatgpt'], lastScanAt: null });
+    AiTracker.findOne = () => chainable({ _id: 'tracker1', workspaceId: 'ws1', defaultModels: ['chatgpt'] });
+    assert.equal(await estimateScanCredits({ params: { workspaceNumber: '123456', monitorId: VALID_MONITOR_ID } }), 0);
+    assert.equal(await estimateScanCredits({ params: { workspaceNumber: '123456' }, workspace: { _id: 'ws1' } }), 0);
   });
 
   it('falls back to 5 on: invalid workspaceNumber', async () => {

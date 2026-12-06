@@ -103,8 +103,10 @@ describe('harness demo — executeScan end-to-end, offline', () => {
     assert.equal(trackerAfter.scanProgress, 100);
     assert.equal(trackerAfter.currentScanId, null);
     assert.ok(trackerAfter.lastScanAt instanceof Date);
-    assert.ok(trackerAfter.nextScanAt instanceof Date);
-    assert.ok(trackerAfter.nextScanAt > trackerAfter.lastScanAt, 'nextScanAt scheduled in the future');
+    // This org has no subscription (Free): Free monitors get no scheduled
+    // scans, so no next date is shown (AI Tracker audit 2026-12-05; the cron
+    // used to unschedule it only at the next tick).
+    assert.equal(trackerAfter.nextScanAt, null, 'Free: no scheduled next scan');
     assert.deepEqual(
       trackerAfter.platformStatuses.map((p) => ({ platformId: p.platformId, status: p.status })),
       [{ platformId: 'chatgpt', status: 'completed' }],

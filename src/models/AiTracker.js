@@ -51,6 +51,9 @@ aiTrackerSchema.methods.toTrackerState = function () {
     nextScanAt: this.nextScanAt ? this.nextScanAt.toISOString() : null,
     scanStatus: this.scanStatus,
     scanProgress: this.scanProgress,
+    // Why the last scan did not deliver (failed, or skipped: no credits, no
+    // engines). The dashboard shows it next to the data it still has.
+    scanError: this.scanError || null,
     defaultModels: this.defaultModels,
   };
 };

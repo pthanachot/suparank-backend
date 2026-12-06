@@ -137,6 +137,12 @@ describe('monitor-scoped probes: tenant B context × tenant A monitorId', () => 
     assertNoLeak(res, leakFingerprints);
   });
 
+  probe('getPromptHistory: foreign monitorId', async () => {
+    const res = await run('getPromptHistory', { params: { promptId: String(A.prompt._id) } });
+    assert.equal(res.statusCode, 404);
+    assertNoLeak(res, leakFingerprints);
+  });
+
   probe('addMonitorPrompt: foreign monitorId', async () => {
     const res = await run('addMonitorPrompt', { body: { prompt: 'injected prompt' } });
     assert.equal(res.statusCode, 404);
@@ -152,6 +158,15 @@ describe('monitor-scoped probes: tenant B context × tenant A monitorId', () => 
   probe('dismissMonitorSuggestedCompetitor: foreign monitorId', async () => {
     const res = await run('dismissMonitorSuggestedCompetitor', { body: { name: 'TenantARival' } });
     assert.equal(res.statusCode, 404);
+  });
+
+  probe('restoreSuggestedCompetitor: foreign monitorId', async () => {
+    await AiTracker.updateOne({ _id: A.tracker._id }, { $addToSet: { dismissedCompetitors: 'TenantAHidden' } });
+    const res = await run('restoreSuggestedCompetitor', { body: { name: 'TenantAHidden' } });
+    assert.equal(res.statusCode, 404);
+    const a = await AiTracker.findById(A.tracker._id).lean();
+    assert.ok(a.dismissedCompetitors.includes('TenantAHidden'), "A's hidden list untouched");
+    await AiTracker.updateOne({ _id: A.tracker._id }, { $pull: { dismissedCompetitors: 'TenantAHidden' } });
   });
 });
 
@@ -184,6 +199,13 @@ describe('child-id probes: own monitor context × foreign child ids', () => {
     const res = await runOwn('bulkDeleteMonitorPrompts', { body: { ids: [A.prompt._id.toString()] } });
     assert.ok(res.statusCode === 200 || res.statusCode === 404, `got ${res.statusCode}`);
     assert.equal(await AiTrackerPrompt.countDocuments({ _id: A.prompt._id }), 1, 'A prompt survives scoped bulk delete');
+  });
+
+  probe('bulkUpdatePrompts: foreign promptIds unchanged under own monitor', async () => {
+    const res = await runOwn('bulkUpdatePrompts', { body: { ids: [A.prompt._id.toString()], active: false } });
+    assert.equal(res.statusCode, 200, `got ${res.statusCode}`);
+    assert.equal(res.body.updated, 0, 'nothing outside the own monitor is updated');
+    assert.notEqual((await AiTrackerPrompt.findById(A.prompt._id).lean()).active, false, 'A prompt still active');
   });
 
   probe('removeMonitorCompetitor: foreign competitorId survives', async () => {
@@ -233,6 +255,12 @@ describe('legacy-route probes: tenant B workspace × foreign child ids', () => {
     const res = await runLegacy('bulkDeletePrompts', { body: { ids: [A.prompt._id.toString()] } });
     assert.ok(res.statusCode === 200 || res.statusCode === 404, `got ${res.statusCode}`);
     assert.equal(await AiTrackerPrompt.countDocuments({ _id: A.prompt._id }), 1);
+  });
+
+  probe('legacy bulk-update: foreign promptIds unchanged', async () => {
+    const res = await runLegacy('bulkUpdatePrompts', { body: { ids: [A.prompt._id.toString()], active: false } });
+    assert.ok(res.statusCode === 200 || res.statusCode === 404, `got ${res.statusCode}`);
+    assert.notEqual((await AiTrackerPrompt.findById(A.prompt._id).lean()).active, false, 'A prompt still active');
   });
 
   probe('legacy removeCompetitor: foreign competitorId', async () => {

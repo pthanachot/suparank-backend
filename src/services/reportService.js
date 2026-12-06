@@ -34,6 +34,7 @@ const brandService = require('./brandService');
 // Brand/URL matching reused from the scan engine so report numbers dedup
 // and attribute exactly like the AI-tracker dashboard.
 const { isSameBrand, extractBrand, urlMatchesDomain } = require('./aiTrackerScanEngine');
+const { computeWeightedVisibility } = require('./aiTrackerVisibility');
 // Per-prompt suggestion strings — same generator the dashboard shows, so the
 // report's "What's next" never contradicts the in-app advice. Pure function;
 // the controller never requires reportService (no cycle).
@@ -133,9 +134,8 @@ async function _aggregateContent(workspaceId, { start, end }) {
 }
 
 /**
- * Weighted visibility from stored platform results — same formula and
- * weights as aiTrackerController.computeWeightedVisibility (0.4 mention,
- * 0.3 position, 0.3 citation) so report numbers match the dashboard.
+ * Weighted visibility from stored platform results — the dashboard's own
+ * formula (services/aiTrackerVisibility) so report numbers match it.
  */
 function _computeScanMetrics(scan) {
   const platforms = (scan.results || []).flatMap((r) => r.platforms || []);
@@ -143,26 +143,8 @@ function _computeScanMetrics(scan) {
   if (valid.length === 0) return { visibility: 0, mentionRate: 0, shareOfVoice: 0 };
 
   const mentioned = valid.filter((p) => p.mentioned);
-  const cited = valid.filter((p) => p.cited);
   const mentionRate = (mentioned.length / valid.length) * 100;
-  const citationRate = mentioned.length > 0 ? (cited.length / mentioned.length) * 100 : 0;
-
-  let positionScore = 0;
-  if (mentioned.length > 0) {
-    const values = mentioned.map((p) => {
-      if (p.position != null) return ((10 - p.position) / 9) * 100; // 1=best → 100
-      if (p.brandRanking && p.brandRanking.length > 0) {
-        const idx = p.brandRanking.findIndex((b) => b.isTargetBrand);
-        if (idx >= 0) {
-          return p.brandRanking.length > 1 ? (1 - idx / (p.brandRanking.length - 1)) * 100 : 100;
-        }
-      }
-      return 50;
-    });
-    positionScore = values.reduce((s, v) => s + v, 0) / mentioned.length;
-  }
-
-  const visibility = Math.round(mentionRate * 0.4 + positionScore * 0.3 + citationRate * 0.3);
+  const visibility = computeWeightedVisibility(valid);
 
   // Share of voice: own mentions vs all brand mentions in competitorResults.
   // Denominator construction keeps the ratio bounded in [0,1] even when the

@@ -26,6 +26,11 @@ const aiTrackerSchema = new mongoose.Schema({
   lastScanAt: { type: Date, default: null },
   nextScanAt: { type: Date, default: null },
   currentScanId: { type: mongoose.Schema.Types.ObjectId, ref: 'AiTrackerScan', default: null },
+  // What the pending/running scan covers (QA retest 2, N22): 'single' = a
+  // one-prompt refresh (scanPromptId), so the UI keeps the dashboard instead
+  // of switching the whole monitor to "Scanning". Reset to 'all' when a run ends.
+  scanScope: { type: String, enum: ['all', 'single'], default: 'all' },
+  scanPromptId: { type: mongoose.Schema.Types.ObjectId, default: null },
   dismissedCompetitors: { type: [String], default: [] },
 }, { timestamps: true });
 
@@ -51,6 +56,8 @@ aiTrackerSchema.methods.toTrackerState = function () {
     nextScanAt: this.nextScanAt ? this.nextScanAt.toISOString() : null,
     scanStatus: this.scanStatus,
     scanProgress: this.scanProgress,
+    scanScope: this.scanScope || 'all',
+    scanPromptId: this.scanPromptId ? this.scanPromptId.toString() : null,
     // Why the last scan did not deliver (failed, or skipped: no credits, no
     // engines). The dashboard shows it next to the data it still has.
     scanError: this.scanError || null,

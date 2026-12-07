@@ -2,10 +2,10 @@
 
 /**
  * The AI Tracker visibility score formula, shared by the dashboard
- * (aiTrackerController) and the client report (reportService). Note the two
- * still feed it different answers: the dashboard each active prompt's latest
- * delivered answer, the report the latest scan document (open item). The
- * frontend mirrors the formula in utils.ts weightedVisibility.
+ * (aiTrackerController) and the client report (reportService). Both feed it
+ * the same answers: each active prompt's latest delivered answer
+ * (services/aiTrackerView buildEffectiveScan). The frontend mirrors the
+ * formula in utils.ts weightedVisibility.
  *
  * Formula: mentionRate × 0.4 + positionScore × 0.3 + citationRate × 0.3
  *

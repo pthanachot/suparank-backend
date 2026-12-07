@@ -819,7 +819,9 @@ describe('deduplicateBrands (F9-03)', () => {
     ];
     const result = deduplicateBrands(input);
     assert.equal(result.length, 1);
-    assert.equal(result[0].name, 'Anthropic Claude'); // longer wins
+    // QA retest 2 (N4): the most-mentioned spelling wins (5 vs 3), not the
+    // longest, so the name stays stable when a longer variant comes and goes.
+    assert.equal(result[0].name, 'Claude');
     assert.equal(result[0].citationCount, 8); // pre-fix kept only one
     assert.equal(result[0].mentionCount, 8);
     assert.equal(result[0].appearances, 6);

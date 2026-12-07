@@ -1060,8 +1060,9 @@ ${safeAiResponse.slice(0, 8000)}
 """
 
 Return a JSON object with:
-1. "brands": An ordered array of the brand/company/product names mentioned in the response, ranked by prominence (most prominent first). Include ONLY brands relevant to the topic. List each brand ONCE, as {"name": "<brand>", "mentions": <how many times the response mentions it>}. Use canonical product names (e.g. "Ahrefs" not "ahrefs.com"). Merge parent company + product into one entry (e.g. "Google" + "Gemini" → "Gemini"). Include the target brand "${targetBrand}" if mentioned.
+1. "brands": An array of the brand/company/product names the response recommends, compares or discusses, in the order they first appear in the text. Include ONLY brands relevant to the topic. List each brand ONCE, as {"name": "<brand>", "mentions": <how many times the response text names it>}. Use the name as the response writes it. Merge parent company + product into one entry (e.g. "Google" + "Gemini" → "Gemini"). Include the target brand "${targetBrand}" if the response text names it.
    IMPORTANT: do NOT extract generic words as brands. The following are NOT brands and must be excluded: AI, search, engine, tool, tools, platform, assistant, chat, studio, labs, suite, cloud, service, app, machine, learning, intelligence, data, analytics, pro, plus, free, premium, enterprise, beta.
+   IMPORTANT: do NOT list publishers, review sites, media outlets, blogs, directories or marketplaces that only appear as a source or citation (e.g. TechRadar, Forbes, G2, Capterra, Reddit, Wikipedia, YouTube), and do NOT count a brand that only appears inside a link or URL.
 2. "citationUrls": An array of every distinct URL found in the text (from markdown links like [text](url) or bare URLs). List each URL once.
 3. "sentiment": If the target brand "${targetBrand}" is mentioned, return {"label":"positive"|"neutral"|"negative","score":0-100} where 100=most positive. If not mentioned, return null.
 
@@ -1280,7 +1281,7 @@ async function callGeminiAnalyzer(userPrompt, ctx) {
  * Turn the analyzer's JSON text into a platform analysis. Throws when the text
  * is not the JSON object the prompt asks for.
  */
-function parseAnalyzerOutput(rawText, targetBrand, domain) {
+function parseAnalyzerOutput(rawText, targetBrand, domain, answerText = null) {
   // Strip markdown code fences if present. Single regex with optional
   // close-fence handles both "fully fenced" and "leading-only fence" cases.
   // (F3-10 — replaces the prior dual-regex which had unbalanced semantics.)
@@ -1324,9 +1325,12 @@ function parseAnalyzerOutput(rawText, targetBrand, domain) {
   const isTargetMatch = (name) => isSameBrand(name, targetBrand);
 
   // Build deduplicated brand ranking with mention counts (order of first occurrence)
-  const brandRanking = [];
+  // QA retest 2 (N4): names are canonicalised first ("NetHunt CRM" and
+  // "NetHunt" are one brand, shown as "NetHunt"), so a brand keeps one name
+  // from scan to scan.
+  let brandRanking = [];
   for (const { name, mentions } of rawBrands) {
-    const trimmed = name.trim();
+    const trimmed = canonicalBrandName(name);
     if (!trimmed) continue;
     const existing = brandRanking.find(b => isSameBrand(b.brandName, trimmed));
     if (existing) {
@@ -1345,6 +1349,18 @@ function parseAnalyzerOutput(rawText, targetBrand, domain) {
         mentionCount: mentions,
       });
     }
+  }
+
+  // QA retest 2 (N1/N2/N3): the analyzer's list is not trusted for order or
+  // for the own brand. With the answer text at hand, the ranking is rebuilt
+  // from the text itself (rankByAnswerText): order of first appearance in the
+  // prose, the own brand counted only where the prose names it (not inside a
+  // link, a URL, or "alternatives to X"), and brands that appear only in
+  // links or URLs (a cited review site) dropped.
+  let rankMethod = null;
+  if (typeof answerText === 'string' && answerText.trim()) {
+    brandRanking = rankByAnswerText(brandRanking, answerText, targetBrand);
+    rankMethod = 'text-order';
   }
 
   // Determine if target brand mentioned
@@ -1399,7 +1415,200 @@ function parseAnalyzerOutput(rawText, targetBrand, domain) {
     }
   }
 
-  return { mentioned, position, cited, citedUrls, citationCount, brandRanking, sentiment, sentimentScore };
+  // A brand the text does not name has no measured sentiment.
+  if (!mentioned) {
+    sentiment = null;
+    sentimentScore = null;
+  }
+
+  return { mentioned, position, cited, citedUrls, citationCount, brandRanking, sentiment, sentimentScore, rankMethod };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// TEXT-ORDER RANKING (QA retest 2: N1, N2, N3, N4)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Trailing words that describe a product line rather than name the brand:
+// "NetHunt CRM", "HubSpot Sales Hub", "Salesforce Sales Cloud", "Zoho CRM
+// Plus". Stripping them gives one stable name per brand across scans (the
+// display name used to be the longest spelling the current answers happened
+// to use, so it flipped between scans). At least one word is always kept.
+const BRAND_DESCRIPTOR_WORDS = new Set([
+  'crm', 'software', 'app', 'apps', 'platform', 'suite', 'cloud', 'sales',
+  'hub', 'marketing', 'online', 'plus', 'pro', 'premium', 'enterprise',
+  'essentials', 'edition', 'inc', 'inc.', 'ltd', 'ltd.', 'llc', 'corp',
+  'corp.', 'corporation',
+]);
+
+/** "HubSpot Sales Hub" → "HubSpot"; "Less Annoying CRM" → "Less Annoying". */
+function canonicalBrandName(name) {
+  if (typeof name !== 'string') return '';
+  const words = name.trim().replace(/\s+/g, ' ').split(' ').filter(Boolean);
+  const bare = (w) => w.toLowerCase().replace(/[(),:]/g, '');
+  while (words.length > 1 && BRAND_DESCRIPTOR_WORDS.has(bare(words[words.length - 1]))) {
+    // Never leave a generic word or a descriptor on its own ("Service CRM"
+    // stays "Service CRM", not "Service").
+    if (words.length === 2 && (GENERIC_BRAND_WORDS.has(bare(words[0])) || BRAND_DESCRIPTOR_WORDS.has(bare(words[0])))) break;
+    words.pop();
+  }
+  return words.join(' ').replace(/[\s,:;-]+$/, '');
+}
+
+/**
+ * The answer's prose: markdown links whose label is a domain, a URL or a
+ * number ("[techradar.com](https://...)", "[1](https://...)") are removed,
+ * other links keep their label ("[HubSpot](https://...)" → "HubSpot"), and
+ * bare URLs are removed. Lengths are preserved (removed text becomes spaces)
+ * so positions stay comparable. The ChatGPT engine is told to cite every claim
+ * as [domain.com](url), so without this every cited site read as a mention.
+ */
+function answerProse(text) {
+  if (typeof text !== 'string') return '';
+  const blank = (s) => ' '.repeat(s.length);
+  const looksLikeSource = (label) => {
+    const l = label.trim();
+    return !l || /^\d+$/.test(l) || /^https?:\/\//i.test(l) || /^(www\.)?[\w-]+(\.[\w-]+)+(\/\S*)?$/i.test(l);
+  };
+  let out = text.replace(/\[([^\]\n]*)\]\(([^)\s]*)\)/g, (m, label) => (
+    looksLikeSource(label) ? blank(m) : ` ${label}${' '.repeat(m.length - label.length - 1)}`
+  ));
+  // A URL ends at whitespace, a bracket, a quote or a tag ("<a
+  // href="https://x.com">X</a>" keeps the link text X).
+  out = out.replace(/https?:\/\/[^\s)\]"'<>]+/gi, blank);
+  return out;
+}
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Every start offset of `term` in `text` as a whole word (case-insensitive).
+ * `firstLetterCase`: a capitalised brand name must also be capitalised in the
+ * text, so the brand "Close" is not found in "close the deal" (QA R4).
+ */
+function termOffsets(text, term, { firstLetterCase = false } = {}) {
+  if (!term) return [];
+  const capital = firstLetterCase && /^[A-Z]/.test(term) ? term[0] : null;
+  // ASCII names get ASCII word boundaries only, so "Pipedriveเป็น" (a Latin
+  // name followed by Thai with no space) still matches; other scripts match
+  // as a substring.
+  const ascii = /^[\x20-\x7E]+$/.test(term);
+  const body = escapeRe(term).replace(/\\?\s+/g, '[\\s-]+');
+  const re = ascii
+    ? new RegExp(`(?<![A-Za-z0-9])${body}(?![A-Za-z0-9])`, 'gi')
+    : new RegExp(body, 'giu');
+  const out = [];
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (!capital || m[0][0] === capital) out.push(m.index);
+    if (m[0].length === 0) re.lastIndex++;
+  }
+  return out;
+}
+
+/**
+ * Spellings to look for in the text for one brand: the name itself, its
+ * no-space form, and each distinctive word in it (not generic, not a product
+ * descriptor, 3+ characters): "Microsoft Dynamics 365" is found as
+ * "Dynamics", "Salesforce" as written.
+ */
+function brandSearchTerms(name) {
+  const terms = new Set();
+  const n = (name || '').trim();
+  if (!n) return [];
+  terms.add(n);
+  const noSpace = n.replace(/\s+/g, '');
+  if (noSpace !== n) terms.add(noSpace);
+  const words = n.split(/\s+/);
+  if (words.length > 1) {
+    for (const w of words) {
+      const lw = w.toLowerCase();
+      if (lw.length >= 3 && !GENERIC_BRAND_WORDS.has(lw) && !BRAND_DESCRIPTOR_WORDS.has(lw)) terms.add(w);
+    }
+  }
+  return [...terms];
+}
+
+/** Earliest offset of any of the brand's spellings in the prose, or null. */
+function firstOffset(prose, name) {
+  let best = null;
+  for (const term of brandSearchTerms(name)) {
+    const offs = termOffsets(prose, term, { firstLetterCase: true });
+    if (offs.length > 0 && (best === null || offs[0] < best)) best = offs[0];
+  }
+  return best;
+}
+
+// Phrases that name the own brand only as the thing being compared against:
+// "alternatives to Pipedrive", "Pipedrive alternatives", "instead of
+// Pipedrive", "competitors of Pipedrive", "tools like Pipedrive". The answer
+// to "best Pipedrive alternatives" is about other brands (N2).
+// Only unambiguous reference phrases: "CRMs like Pipedrive and HubSpot" or
+// "compared to Pipedrive, HubSpot..." do name the brand as an option, so
+// "like" and "compared to" are not in the list.
+const REFERENCE_BEFORE = /(alternatives?\s+(to|for)|competitors?\s+(to|of|for)|rivals?\s+(to|of)|instead\s+of|replacements?\s+(to|for)|substitutes?\s+(to|for)|similar\s+to|switch(ing)?\s+(away\s+)?from|migrat(e|ing)\s+(away\s+)?from|moving\s+(away\s+)?from)\s*["'“‘(*_]*\s*$/i;
+const REFERENCE_AFTER = /^\s*["'”’)*_]*\s*(['’]s\s+)?(alternatives?|competitors?|rivals?|replacements?|substitutes?)\b/i;
+
+/**
+ * Offsets where the prose names the own brand as itself (not as a reference
+ * point: see REFERENCE_BEFORE/AFTER). Spellings: the brand label (domain),
+ * and any analyzer spelling marked as the target.
+ */
+function ownMentionOffsets(prose, spellings) {
+  const offsets = new Set();
+  for (const s of spellings) {
+    for (const term of [s, s.replace(/\s+/g, '')]) {
+      if (!term || term.length < 3) continue;
+      for (const at of termOffsets(prose, term)) {
+        const before = prose.slice(Math.max(0, at - 40), at);
+        const after = prose.slice(at + term.length, at + term.length + 30);
+        if (REFERENCE_BEFORE.test(before) || REFERENCE_AFTER.test(after)) continue;
+        offsets.add(at);
+      }
+    }
+  }
+  return [...offsets].sort((a, b) => a - b);
+}
+
+/**
+ * Rebuild an answer's brand ranking from its text:
+ *  - the own brand is in the ranking only when the prose names it as itself;
+ *    its mention count is the number of such places, its place the first;
+ *  - another brand keeps the analyzer's mention count and is placed at its
+ *    first appearance in the prose; a brand the prose never names (only a
+ *    cited link or URL, e.g. a review site) is dropped;
+ *  - order = order of first appearance (the analyzer listed by "prominence",
+ *    which put the target first in answers that named it third or fifth).
+ */
+function rankByAnswerText(brandRanking, answerText, targetBrand) {
+  const prose = answerProse(answerText);
+  const targetSpellings = new Set([targetBrand].filter(Boolean));
+  for (const b of brandRanking) if (b.isTargetBrand) targetSpellings.add(b.brandName);
+  const ownOffsets = ownMentionOffsets(prose, [...targetSpellings]);
+
+  const placed = [];
+  const targetEntry = brandRanking.find((b) => b.isTargetBrand);
+  if (ownOffsets.length > 0) {
+    // The analyzer may leave the own brand out; then name it as the text
+    // writes it ("Pipedrive"), not by the lower-case domain label.
+    const written = prose.substr(ownOffsets[0], (targetBrand || '').length);
+    const textName = written.toLowerCase() === (targetBrand || '').toLowerCase() ? written : targetBrand;
+    placed.push({
+      at: ownOffsets[0],
+      entry: {
+        brandName: targetEntry ? targetEntry.brandName : textName,
+        isTargetBrand: true,
+        mentionCount: ownOffsets.length,
+      },
+    });
+  }
+  for (const b of brandRanking) {
+    if (b.isTargetBrand) continue;
+    const at = firstOffset(prose, b.brandName);
+    if (at === null) continue;
+    placed.push({ at, entry: b });
+  }
+  placed.sort((a, b) => a.at - b.at);
+  return placed.map((p) => p.entry);
 }
 
 async function analyzeResponse(aiResponse, query, targetBrand, domain, ctx) {
@@ -1423,7 +1632,7 @@ async function analyzeResponse(aiResponse, query, targetBrand, domain, ctx) {
     }
     if (!rawText) continue;
     try {
-      const analysis = parseAnalyzerOutput(rawText, targetBrand, domain);
+      const analysis = parseAnalyzerOutput(rawText, targetBrand, domain, aiResponse);
       console.log(`[ai-tracker] analyzeResponse (${name}): brands=${analysis.brandRanking.length} position=${analysis.position} cited=${analysis.cited} citations=${analysis.citationCount} sentiment=${analysis.sentiment}`);
       return analysis;
     } catch (err) {
@@ -1459,24 +1668,19 @@ function _fallbackAnalysis(aiResponse, targetBrand, domain) {
     return { mentioned: false, position: null, cited: false, citedUrls: [], citationCount: 0, brandRanking: [], sentiment: null, sentimentScore: null, fallback: true };
   }
 
-  const domainClean = cleanDomain(domain);
-
-  // F3-03: skip the brand-regex for very short target names. `\b<2-3 chars>\b`
-  // matches almost any English sentence ("go" matches "let's go", "AI" matches
-  // every AI-related response). Without enough chars to be distinctive, treat
-  // as not-mentioned and rely on the domain regex.
+  // F3-03: skip the brand match for very short target names (2-3 characters
+  // match almost any English sentence: "go", "AI").
+  // QA retest 2 (N2): the same rule as the analyzer path: only the prose
+  // counts. A cited link or URL to the domain, or "alternatives to X", is not
+  // a mention (the domain regex that also matched URLs is gone).
   const safeTarget = typeof targetBrand === 'string' ? targetBrand : '';
   const brandIsDistinctive = safeTarget.length >= 4;
-  const brandRegex = brandIsDistinctive
-    ? new RegExp(`\\b${safeTarget.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i')
-    : null;
-  const domainRegex = domainClean
-    ? new RegExp(`\\b${domainClean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i')
-    : null;
-  const mentioned = !!(
-    (brandRegex && brandRegex.test(aiResponse)) ||
-    (domainRegex && domainRegex.test(aiResponse))
-  );
+  const prose = answerProse(aiResponse);
+  const domainClean = cleanDomain(domain || '');
+  // The domain written as text in the prose ("visit go.com") still names the
+  // brand; inside a link or URL it does not (answerProse removed those).
+  const domainInProse = !!domainClean && termOffsets(prose, domainClean).length > 0;
+  const mentioned = (brandIsDistinctive && ownMentionOffsets(prose, [safeTarget]).length > 0) || domainInProse;
 
   // Extract URLs from markdown links
   const citedUrls = [];
@@ -1511,6 +1715,10 @@ function _fallbackAnalysis(aiResponse, targetBrand, domain) {
     brandRanking: [],
     sentiment: null,
     sentimentScore: null,
+    // Mention measured by the same prose rule as the analyzer path, so a
+    // "Lost mention" across an analyzer outage is still real; there is no
+    // ranking (brandRanking is empty), so no rank is ever compared.
+    rankMethod: 'text-order',
     fallback: true, // observability marker (see the early-return note above)
   };
 }
@@ -1592,9 +1800,14 @@ function isSameBrand(nameA, nameB) {
  * instead of the combined 8. Now the merge sums them directly.
  */
 function deduplicateBrands(brands) {
+  // QA retest 2 (N4): a merged brand is shown by its most-mentioned spelling
+  // (ties: the shorter), not the longest. "Zoho" (5 mentions) merged with
+  // "Bigin by Zoho" (1) showed as "Bigin by Zoho", and the name flipped
+  // whenever a longer variant came or went. Matching still uses every
+  // spelling seen in the group.
   const groups = [];
   for (const brand of brands) {
-    const match = groups.find((g) => isSameBrand(g.name, brand.name));
+    const match = groups.find((g) => g._names.some((n) => isSameBrand(n, brand.name)));
     if (match) {
       match.mentionCount += brand.mentionCount;
       if (brand.citationCount != null) {
@@ -1603,14 +1816,17 @@ function deduplicateBrands(brands) {
       if (brand.appearances != null) {
         match.appearances = (match.appearances || 0) + brand.appearances;
       }
-      if (brand.name.length > match.name.length) {
+      match._names.push(brand.name);
+      const count = Number(brand.mentionCount) || 0;
+      if (count > match._bestCount || (count === match._bestCount && brand.name.length < match.name.length)) {
         match.name = brand.name;
+        match._bestCount = count;
       }
     } else {
-      groups.push({ ...brand });
+      groups.push({ ...brand, _names: [brand.name], _bestCount: Number(brand.mentionCount) || 0 });
     }
   }
-  return groups;
+  return groups.map(({ _names, _bestCount, ...g }) => g);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1734,21 +1950,24 @@ function aggregateCompetitors(results, ownBrand, { isExcluded = null } = {}) {
       for (const brand of ranking) {
         if (brand.isTargetBrand) continue;
         if (typeof brand.brandName !== 'string' || !brand.brandName.trim()) continue;
-        if (isSameBrand(brand.brandName, ownBrand)) continue;
+        // Canonical name (QA retest 2, N4), also for answers stored before
+        // names were canonicalised at analysis time.
+        const brandName = canonicalBrandName(brand.brandName);
+        if (!brandName || isSameBrand(brandName, ownBrand)) continue;
         const mentionCount = Number.isFinite(brand.mentionCount) ? brand.mentionCount : 1;
 
-        const key = normalizeBrandKey(brand.brandName);
+        const key = normalizeBrandKey(brandName);
         const existing = competitorMap.get(key);
         if (existing) {
           existing.mentions += mentionCount;
           existing.appearances++;
           // Prefer the longer (more specific) name
-          if (brand.brandName.length > existing.name.length) {
-            existing.name = brand.brandName;
+          if (brandName.length > existing.name.length) {
+            existing.name = brandName;
           }
         } else {
           competitorMap.set(key, {
-            name: brand.brandName,
+            name: brandName,
             mentions: mentionCount,
             appearances: 1,
             citations: 0,
@@ -1984,6 +2203,10 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
       // ranking and sentiment are absent. The scan is still charged as before,
       // so the result says so and the UI can show it.
       platformResult.analysisDegraded = analysis?.fallback === true;
+      // How the brand order was measured ('text-order' = order of first
+      // appearance in the answer text). Ranks are compared only between
+      // answers measured the same way (QA retest 2, N1).
+      platformResult.rankMethod = analysis?.rankMethod || null;
       platformResult.error = false;
     } catch (err) {
       console.error(`[ai-tracker] ${platform.id} failed for "${prompt.prompt.slice(0, 40)}": ${err.message}`);
@@ -2056,6 +2279,7 @@ module.exports = {
   searchClaude,
   normalizeBrandKey,
   isSameBrand,
+  canonicalBrandName,
   getAvailablePlatformIdsSilent,
   // Exported for test coverage (F4-17). Not part of the runtime API surface.
   extractBrand,
@@ -2072,5 +2296,5 @@ module.exports = {
   // full executeScan, so it had zero direct coverage — which is how G1 (every
   // citation silently dropped when inline positioning failed) survived.
   normalizeCitationUrl,
-  __test: { embedGeminiCitations, appendGeminiSources, resolveRedirectURL, parseAnalyzerOutput, buildAnalyzerPrompt, currentDateLine },
+  __test: { embedGeminiCitations, appendGeminiSources, resolveRedirectURL, parseAnalyzerOutput, buildAnalyzerPrompt, currentDateLine, answerProse, rankByAnswerText, ownMentionOffsets },
 };

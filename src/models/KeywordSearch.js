@@ -36,6 +36,11 @@ const keywordSearchSchema = new mongoose.Schema({
   seedMetrics: { type: keywordItemSchema, default: null },
   relatedKeywords: { type: [keywordItemSchema], default: [] },
   totalCount: { type: Number, default: 0 },
+  // KR agency H4: the row format this cache entry was written in. Entries
+  // without it predate 6 Dec 2026 (a missing volume stored as 0, no secondary
+  // intents, no phrase-match rows); a paid search refetches them instead of
+  // serving them. No default, so old documents read as missing.
+  rowsVersion: { type: Number },
   fetchedAt: { type: Date, default: Date.now },
 }, { timestamps: true });
 

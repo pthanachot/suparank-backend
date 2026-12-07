@@ -266,6 +266,9 @@ const KNOWN_SERP_FEATURES = new Set([
   'local_pack',
   'images',
   'shopping',
+  // KR agency M3: Google's product grid ("Popular products"), the main
+  // shopping signal on organic results pages. It was dropped by this filter.
+  'popular_products',
   'knowledge_graph',
   'site_links',
   'top_stories',
@@ -301,6 +304,146 @@ function alignPaaFeature(item, serp) {
   if (live && !listed) return { ...item, serpFeatures: [...features, PAA_SERP_FEATURE] };
   const known = Array.isArray(serp.organic) && serp.organic.length > 0;
   if (!live && known && listed) return { ...item, serpFeatures: features.filter((f) => f !== PAA_SERP_FEATURE) };
+  return item;
+}
+
+// ─── Competitor brands and intent (KR agency H3 / M3) ────────────────────────
+
+/** How many top organic results name the competitor sites. */
+const RANKING_SITES_TOP_N = 10;
+
+/** The words of a keyword as matching tokens: canonical, punctuation removed. */
+function keywordTokens(keyword) {
+  return canonicalKeyword(keyword == null ? '' : keyword).split(' ').map(stripPunct).filter(Boolean);
+}
+
+/** "plumbers" -> "plumber", "boxes" -> "box": enough folding to compare words. */
+function foldPlural(word) {
+  if (word.length > 4 && word.endsWith('es')) return word.slice(0, -2);
+  if (word.length > 3 && word.endsWith('s')) return word.slice(0, -1);
+  return word;
+}
+
+/**
+ * True when `token` is one of the seed's words in another form: the same word,
+ * its plural, or a shared stem of 5+ letters ("plumbing" for "plumber").
+ */
+function isSeedLike(token, seedTokens) {
+  const t = foldPlural(token);
+  return seedTokens.some((s) => {
+    const f = foldPlural(s);
+    if (t === f || token === s) return true;
+    if (t.length < 5 || f.length < 5) return false;
+    let i = 0;
+    while (i < t.length && i < f.length && t[i] === f[i]) i++;
+    return i >= 5;
+  });
+}
+
+/**
+ * The sites ranking for the seed, as brand labels: each top-10 organic
+ * result's registrable label without hyphens (coalitiontechnologies.com ->
+ * "coalitiontechnologies"). The seed's own brand is left out (rows about the
+ * searched brand are on topic), and so is any label spelled only by the
+ * seed's own words (seoagency.com for "seo agency" is a generic domain).
+ */
+function rankingSiteLabels(seed, organic) {
+  const seedTokens = keywordTokens(seed);
+  const seedBrand = seedTokens.join('');
+  const out = [];
+  for (const item of organicByPosition(organic).slice(0, RANKING_SITES_TOP_N)) {
+    const label = siteLabel(serpItemHost(item));
+    if (label.length < 3 || label === seedBrand || out.includes(label)) continue;
+    if (seedTokens.length > 0 && labelIsSeedWords(label, seedTokens)) continue;
+    out.push(label);
+  }
+  return out;
+}
+
+/** True when `label` is spelled entirely by seed words, in order ("seoagency"). */
+function labelIsSeedWords(label, seedTokens) {
+  let rest = label;
+  for (const s of seedTokens) {
+    if (rest.startsWith(s)) rest = rest.slice(s.length);
+    else if (rest.startsWith(foldPlural(s))) rest = rest.slice(foldPlural(s).length);
+  }
+  return rest === '';
+}
+
+/**
+ * KR agency H3: the competitor brand a keyword names, or null. A keyword
+ * names a ranking site when
+ *  1. one to three of its words, joined, spell the site's label ("pimlico
+ *     plumbers" -> pimlicoplumbers.co.uk, "costco" -> costco.com), at least
+ *     one of them not a seed word; or
+ *  2. one of its words of 6+ letters, not a seed word, starts the label, and
+ *     the label holds no seed word ("coalition" -> coalitiontechnologies.com).
+ *     The second check keeps generic compound domains out
+ *     (plumbingforce.co.uk must not claim "plumbing london").
+ * Pure; `labels` come from rankingSiteLabels.
+ */
+function brandInKeyword(keyword, labels, seed) {
+  if (!Array.isArray(labels) || labels.length === 0) return null;
+  const tokens = keywordTokens(keyword);
+  const seedTokens = keywordTokens(seed);
+  if (tokens.length === 0) return null;
+  for (const label of labels) {
+    for (let i = 0; i < tokens.length; i++) {
+      let joined = '';
+      for (let n = 1; n <= 3 && i + n <= tokens.length; n++) {
+        joined += tokens[i + n - 1];
+        if (joined.length > label.length) break;
+        if (joined === label && tokens.slice(i, i + n).some((t) => !isSeedLike(t, seedTokens))) return label;
+      }
+    }
+    const labelHasSeedWord = seedTokens.some((s) => s.length >= 4 && label.includes(foldPlural(s)));
+    if (labelHasSeedWord) continue;
+    if (tokens.some((t) => t.length >= 6 && t !== label && label.startsWith(t) && !isSeedLike(t, seedTokens))) return label;
+  }
+  return null;
+}
+
+/** SERP features that show people shopping or hiring locally. */
+const COMMERCIAL_SERP_FEATURES = new Set(['shopping', 'popular_products', 'local_pack']);
+
+/** The row with `intent` as its main intent and its old main one kept as secondary. New object. */
+function withMainIntent(item, intent) {
+  const main = item.searchIntent;
+  const secondary = (Array.isArray(item.secondaryIntents) ? item.secondaryIntents : []).filter((i) => i !== intent);
+  if (main && main !== intent && !secondary.includes(main)) secondary.unshift(main);
+  return { ...item, searchIntent: intent, secondaryIntents: secondary };
+}
+
+/**
+ * KR agency M3: response-side intent corrections from evidence we already
+ * have (never written to the cache). In order:
+ *  - a keyword that IS a ranking competitor's name ("semrush", "costco") is
+ *    Navigational;
+ *  - a keyword whose own live SERP (a KeywordDetail row) says the searcher
+ *    wants one site is Navigational (the seed's rule, isNavigationalSerp);
+ *  - a non-question keyword the provider calls Informational, Navigational or
+ *    nothing, whose results page shows a product grid, shopping ads or a
+ *    local pack, is Commercial ("standing desk with drawers", "steuerberater
+ *    münchen hauptbahnhof"). Not when it names a competitor: "ikea standing
+ *    desk" stays Navigational.
+ * The provider's own label is kept as a secondary intent.
+ */
+function alignIntent(item, { brand = null, serp = null } = {}) {
+  if (!item) return item;
+  const kwBrand = stripPunct(canonicalKeyword(item.keyword || ''));
+  if (brand && kwBrand === brand) {
+    return item.searchIntent === 'navigational' ? item : withMainIntent(item, 'navigational');
+  }
+  if (serp && Array.isArray(serp.organic) && serp.organic.length > 0
+    && isNavigationalSerp(item.keyword, serp.organic, serp.knowledgeGraph)) {
+    return item.searchIntent === 'navigational' ? item : withMainIntent(item, 'navigational');
+  }
+  const features = Array.isArray(item.serpFeatures) ? item.serpFeatures : [];
+  const shopping = features.some((f) => COMMERCIAL_SERP_FEATURES.has(f));
+  const main = item.searchIntent;
+  if (shopping && !brand && !item.isQuestion && (main == null || main === 'informational' || main === 'navigational')) {
+    return withMainIntent(item, 'commercial');
+  }
   return item;
 }
 
@@ -438,6 +581,95 @@ async function fetchRelatedKeywords(seedKeyword, countryName = 'United States') 
   } finally {
     clearTimeout(timeout);
   }
+}
+
+/**
+ * KR agency H3 / M4: how many phrase-match keywords a search adds, highest
+ * volume first. related_keywords walks Google's "related searches", which
+ * drifts and can miss the core commercial terms ("best standing desk"); the
+ * suggestions endpoint returns keywords that CONTAIN the seed. Vendor cost is
+ * one more Labs task per fresh search (no extra customer charge: paid credits
+ * stay capped at 50 rows, Free is count-gated).
+ */
+const KEYWORD_SUGGESTIONS_LIMIT = 50;
+
+/**
+ * Fetch phrase-match keywords (the seed inside a longer keyword) from
+ * DataForSEO Labs keyword_suggestions, highest volume first. Each item is a
+ * keyword_data object (no `keyword_data` wrapper, unlike related_keywords);
+ * both shapes are accepted. Returns mapped rows (depth 1: a phrase match is a
+ * direct relation), seed excluded, deduped by canonical keyword.
+ *
+ * @param {string} seedKeyword
+ * @param {string} countryName
+ * @returns {Promise<Object[]>}
+ */
+async function fetchKeywordSuggestions(seedKeyword, countryName = 'United States') {
+  const login = process.env.DATAFORSEO_LOGIN;
+  const password = process.env.DATAFORSEO_PASSWORD;
+  if (!login || !password) throw new Error('DataForSEO credentials not configured');
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
+  try {
+    const res = await fetch('https://api.dataforseo.com/v3/dataforseo_labs/google/keyword_suggestions/live', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Basic ${Buffer.from(`${login}:${password}`).toString('base64')}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify([{
+        keyword: canonicalKeyword(seedKeyword),
+        ...labsLocale(resolveCountry(countryName)),
+        limit: KEYWORD_SUGGESTIONS_LIMIT,
+        include_serp_info: true,
+        order_by: ['keyword_info.search_volume,desc'],
+      }]),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`DataForSEO suggestions returned status ${res.status}: ${text.slice(0, 300)}`);
+    }
+    const data = await res.json();
+    if (data.status_code !== 20000) throw new Error(`DataForSEO error: ${data.status_message || 'Unknown error'}`);
+    const task = data.tasks?.[0];
+    if (!task) return [];
+    if (task.status_code !== 20000) throw new Error(`DataForSEO task error: ${task.status_message || 'Unknown error'}`);
+    const items = task.result?.[0]?.items || [];
+    const seedKey = canonicalKeyword(seedKeyword);
+    const seen = new Set();
+    const out = [];
+    for (const item of items) {
+      const kd = item?.keyword_data || item;
+      if (!kd || typeof kd.keyword !== 'string' || !kd.keyword.trim()) continue;
+      const mapped = mapDataForSEOKeyword(kd, { depth: 1 });
+      const key = canonicalKeyword(mapped.keyword);
+      if (key === seedKey || seen.has(key)) continue;
+      seen.add(key);
+      out.push(mapped);
+    }
+    return out;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/**
+ * The related rows followed by the suggestion rows not already among them
+ * (canonical keyword; the seed is never a row). New array.
+ */
+function mergeKeywordRows(related, suggestions, seedKeyword) {
+  const seedKey = canonicalKeyword(seedKeyword);
+  const seen = new Set([seedKey]);
+  const out = [];
+  for (const row of [...(related || []), ...(suggestions || [])]) {
+    const key = canonicalKeyword(row?.keyword || '');
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(row);
+  }
+  return out;
 }
 
 const VALID_INTENTS = new Set(['informational', 'commercial', 'navigational', 'transactional']);
@@ -674,6 +906,12 @@ const SUPPORTED_COUNTRIES = Object.keys(COUNTRY_LOCALES_BY_NAME)
 module.exports = {
   resolveCountry,
   fetchRelatedKeywords,
+  fetchKeywordSuggestions,
+  mergeKeywordRows,
+  KEYWORD_SUGGESTIONS_LIMIT,
+  rankingSiteLabels,
+  brandInKeyword,
+  alignIntent,
   fetchSerpResults,
   canonicalKeyword,
   isQuestionKeyword,

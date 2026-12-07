@@ -187,7 +187,7 @@ describe('C — rows served from the cache are brought up to the contract', () =
     assert.equal(normalizeStoredItem(null), null);
   });
 
-  it('a pre-fix cache row (0 for unknowns, no new fields) is served normalized on /search and /cached', async () => {
+  it('a pre-fix cache row (0 for unknowns, no new fields) is replayed normalized on /cached and refetched by /search (KR agency H4)', async () => {
     const world = await seedWorld();
     await KeywordSearch.collection.insertOne({
       seedKeyword: 'legacy row',
@@ -198,26 +198,30 @@ describe('C — rows served from the cache are brought up to the contract', () =
       fetchedAt: new Date(),
     });
     await KeywordDetail.create({ keyword: 'legacy row', country: 'US', serpResults: fx.serperOk.organic, paaQuestions: fx.serperOk.peopleAlsoAsk });
+    await KeywordResearchHistory.create({ workspaceId: world.ws._id, seedKeyword: 'legacy row', country: 'US', searchedAt: new Date() });
 
-    const res = makeRes();
-    await keywordController.searchKeywords(await buildReq(world, { body: { keyword: 'legacy row' } }), res);
-    assert.equal(res.statusCode, 200);
-    assert.equal(res.body.seedMetrics.keywordDifficulty, null);
-    assert.equal(res.body.seedMetrics.cpc, null);
-    assert.deepEqual(res.body.seedMetrics.secondaryIntents, []);
-    assert.equal(res.body.relatedKeywords[0].cpc, null);
-    assert.equal(res.body.relatedKeywords[0].depth, null);
-    assert.equal(res.body.relatedKeywords[0].avgBacklinks, null);
-    assert.equal(serperCalls(), 0, 'a fresh KeywordDetail serves the seed SERP');
-    assert.equal(res.body.seedSerp.paaQuestions.length, 1);
-
-    await settleWrites();
+    // Free replay serves the old row, brought up to the contract.
     const replay = makeRes();
     await keywordController.getCachedResults(await buildReq(world, { query: { kw: 'legacy row', country: 'US' } }), replay);
     assert.equal(replay.statusCode, 200);
     assert.equal(replay.body.relatedKeywords[0].keywordDifficulty, null);
+    assert.equal(replay.body.relatedKeywords[0].depth, null);
+    assert.equal(replay.body.relatedKeywords[0].avgBacklinks, null);
     assert.equal(replay.body.seedMetrics.cpc, null);
+    assert.deepEqual(replay.body.seedMetrics.secondaryIntents, []);
     assert.equal(replay.body.seedSerp.topDomain, 'example.com');
+
+    // A paid search does not re-serve it: the vendor is asked again and the
+    // cache row is rewritten in the current format.
+    vendorMock.script({ dataforseo: [vendorMock.jsonReply(fx.dfsOk(2))] });
+    const res = makeRes();
+    await keywordController.searchKeywords(await buildReq(world, { body: { keyword: 'legacy row' } }), res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(dfsCalls(), 1, 'an old-format row is refetched');
+    assert.equal(res.body.totalCount, 2);
+    assert.equal(serperCalls(), 0, 'a fresh KeywordDetail still serves the seed SERP');
+    const row = await KeywordSearch.findOne({ seedKeyword: 'legacy row', country: 'US' }).lean();
+    assert.equal(row.rowsVersion, keywordController.__test.KEYWORD_ROWS_VERSION);
   });
 });
 
@@ -379,6 +383,7 @@ describe('I — seed SERP', () => {
       paaQuestions: [{ question: 'What is the best SEO tool?', snippet: 'It depends.', link: 'https://example.com/faq' }],
       topDomain: 'example.com',
       navigational: false,
+      topDomains: ['example.com', 'other.com'],
     });
     assert.equal(serperCalls(), 1);
     const detail = await KeywordDetail.findOne({ keyword: 'seo tools', country: 'US' }).lean();

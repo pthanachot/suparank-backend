@@ -329,7 +329,7 @@ test('S20: a manual crawl keeps the scheduled next crawl; a manual-only schedule
   await crawlSite(sm._id, { maxPages: 5, trigger: 'manual' });
   assert.equal(new Date((await Sitemap.findById(sm._id).lean()).nextCrawlAt).getTime(), scheduled.getTime());
   await crawlSite(sm._id, { maxPages: 5, trigger: 'schedule' });
-  assert.equal(new Date((await Sitemap.findById(sm._id).lean()).nextCrawlAt).getTime(), now + 7 * 24 * 3600 * 1000);
+  assert.equal(new Date((await Sitemap.findById(sm._id).lean()).nextCrawlAt).getTime(), crawler.scheduledAfter(now, 7 * 24 * 3600 * 1000).getTime());
   await Sitemap.updateOne({ _id: sm._id }, { $set: { schedule: 'manual' } });
   await crawlSite(sm._id, { maxPages: 5, trigger: 'schedule' });
   assert.equal((await Sitemap.findById(sm._id).lean()).nextCrawlAt, null);
@@ -407,7 +407,7 @@ test('trace T4 D2: a schedule changed while the crawl runs is kept', async () =>
   await crawlSite(sm._id, { maxPages: 5, trigger: 'initial' });
   const s = await Sitemap.findById(sm._id).lean();
   assert.equal(s.schedule, 'daily');
-  assert.equal(new Date(s.nextCrawlAt).getTime(), now + 24 * 3600 * 1000, 'the next crawl follows the new daily schedule');
+  assert.equal(new Date(s.nextCrawlAt).getTime(), crawler.scheduledAfter(now, 24 * 3600 * 1000).getTime(), 'the next crawl follows the new daily schedule');
 });
 
 test('trace T6 D1 / T1 D3: sort=url&dir=desc sorts descending; legacy rows show no invented metadata', async () => {
@@ -574,7 +574,150 @@ test('S34: sitemap files are requested with no-cache headers', async () => {
   }
 });
 
+// ─── Independent review fixes ───────────────────────────────────────────────
+
+test('review: "daily" runs every day at the 03:00 scheduler run, not every other day', () => {
+  const day = 24 * 3600 * 1000;
+  const at3 = new Date(2026, 11, 8, 3, 0, 0, 0).getTime();
+  // A cron-started crawl at 03:00:12 (or late in a long cron loop, 05:40)
+  // is next due at 03:00 tomorrow, which the next tick picks up.
+  for (const start of [at3 + 12 * 1000, at3 + 160 * 60 * 1000]) {
+    const next = crawler.scheduledAfter(start, day).getTime();
+    assert.equal(next, at3 + day);
+    assert.ok(next <= at3 + day, 'the next 03:00 tick is not missed');
+  }
+  // Weekly: 7 days later at 03:00.
+  assert.equal(crawler.scheduledAfter(at3 + 5000, 7 * day).getTime(), at3 + 7 * day);
+  // A first crawl at 14:00 runs at the 03:00 nearest to 14:00 tomorrow.
+  assert.equal(crawler.scheduledAfter(at3 + 11 * 3600 * 1000, day).getTime(), at3 + day);
+  // The time shown to the user is the run time.
+  assert.equal(new Date(crawler.scheduledAfter(at3, day)).getHours(), 3);
+});
+
+test('review: a crawl that stopped beating is recovered and its org queue advances', async (t) => {
+  t.mock.method(tierService, 'getOrgTierConfig', async () => ({ config: { maxSitemaps: 5, maxCrawlPages: 5 } }));
+  const org = oid();
+  __setTestDeps({ fetchImpl: async () => html('<title>x</title><a href="/a">a</a>') });
+  const dead = await Sitemap.create({ organizationId: org, workspaceId: oid(), url: 'https://dead2.test', crawlStatus: 'crawling', crawlRunId: 'r-dead', crawlHeartbeatAt: new Date(Date.now() - 6 * 60 * 1000) });
+  const waiting = await Sitemap.create({ organizationId: org, workspaceId: oid(), url: 'https://wait.test', crawlStatus: 'queued', queuedAt: new Date(), queuedTrigger: 'manual' });
+  const live = await Sitemap.create({ organizationId: oid(), workspaceId: oid(), url: 'https://live.test', crawlStatus: 'crawling', crawlRunId: 'r-live', crawlHeartbeatAt: new Date() });
+  const n = await crawler.sweepStaleCrawls();
+  assert.equal(n, 1);
+  const d = await Sitemap.findById(dead._id).lean();
+  assert.equal(d.crawlStatus, 'error');
+  assert.equal(d.crawlRunId, null);
+  assert.match(d.crawlError, /stopped before it finished/);
+  assert.equal((await Sitemap.findById(live._id).lean()).crawlStatus, 'crawling', 'a live crawl is left alone');
+  await waitFor(async () => ['crawling', 'completed'].includes((await Sitemap.findById(waiting._id).lean()).crawlStatus));
+});
+
+test('review: startup recovers crawls claimed by the old code but not live ones', async () => {
+  const legacy = await Sitemap.create({ organizationId: oid(), workspaceId: oid(), url: 'https://legacy.test', crawlStatus: 'crawling' });
+  const live = await Sitemap.create({ organizationId: oid(), workspaceId: oid(), url: 'https://live2.test', crawlStatus: 'crawling', crawlRunId: 'r1', crawlHeartbeatAt: new Date() });
+  await crawler.sweepStaleCrawls({ legacyDead: true });
+  assert.equal((await Sitemap.findById(legacy._id).lean()).crawlStatus, 'error');
+  assert.equal((await Sitemap.findById(live._id).lean()).crawlStatus, 'crawling');
+});
+
+test('review: a run that lost its claim cannot overwrite the newer run', async () => {
+  const sm = await Sitemap.create({ organizationId: oid(), workspaceId: oid(), url: 'https://fence.test' });
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  __setTestDeps({
+    fetchImpl: async (url) => {
+      if (url.endsWith('/robots.txt')) return html('User-agent: *\nAllow: /');
+      if (url.endsWith('.xml')) return notFound();
+      if (url === 'https://fence.test/') { await gate; return html('<title>home</title><a href="/a">a</a>'); }
+      return html('<title>x</title>');
+    },
+  });
+  const runA = crawlSite(sm._id, { maxPages: 5, trigger: 'manual' });
+  await waitFor(async () => (await Sitemap.findById(sm._id).lean()).crawlStatus === 'crawling');
+  // The sweep declared run A dead and a new run took the sitemap.
+  await Sitemap.updateOne({ _id: sm._id }, { $set: { crawlRunId: 'run-b', crawlStatus: 'crawling', crawlHeartbeatAt: new Date() } });
+  release();
+  assert.equal(await runA, null);
+  const s = await Sitemap.findById(sm._id).lean();
+  assert.equal(s.crawlStatus, 'crawling', 'run B still owns it');
+  assert.equal(s.crawlRunId, 'run-b');
+  assert.equal(await CrawlPage.countDocuments({ sitemapId: sm._id }), 0, 'run A wrote no rows');
+});
+
+test('review: the cron skips a sitemap switched to manual or crawled by hand after it read the due list', async () => {
+  const past = new Date(Date.now() - 60 * 1000);
+  const manual = await Sitemap.create({ organizationId: oid(), workspaceId: oid(), url: 'https://m.test', schedule: 'manual', nextCrawlAt: null });
+  const recrawled = await Sitemap.create({ organizationId: oid(), workspaceId: oid(), url: 'https://r.test', schedule: 'weekly', nextCrawlAt: new Date(Date.now() + 86400000) });
+  const due = await Sitemap.create({ organizationId: oid(), workspaceId: oid(), url: 'https://d.test', schedule: 'weekly', nextCrawlAt: past });
+  __setTestDeps({ fetchImpl: async (url) => (url.endsWith('.xml') || url.endsWith('.txt') ? notFound() : html('<title>x</title><a href="/a">a</a>')) });
+  assert.equal(await crawlSite(manual._id, { maxPages: 5, trigger: 'schedule', dueOnly: true }), null);
+  assert.equal(await crawlSite(recrawled._id, { maxPages: 5, trigger: 'schedule', dueOnly: true }), null);
+  assert.notEqual(await crawlSite(due._id, { maxPages: 5, trigger: 'schedule', dueOnly: true }), null);
+});
+
+test('review: a failed hand-started crawl keeps the scheduled time; a deleted sitemap gets no failure notice', async () => {
+  const future = new Date(Date.now() + 3 * 86400000);
+  const sm = await Sitemap.create({ organizationId: oid(), workspaceId: oid(), url: 'https://keep.test', schedule: 'weekly', nextCrawlAt: future });
+  __setTestDeps({ fetchImpl: async (url) => (url.endsWith('/robots.txt') ? html('User-agent: *\nDisallow: /') : html('<title>x</title>')) });
+  await crawlSite(sm._id, { maxPages: 5, trigger: 'manual' });
+  const s = await Sitemap.findById(sm._id).lean();
+  assert.equal(s.crawlStatus, 'error');
+  assert.equal(new Date(s.nextCrawlAt).getTime(), future.getTime());
+
+  const gone = await Sitemap.create({ organizationId: oid(), workspaceId: oid(), url: 'https://gone.test' });
+  const notes = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  __setTestDeps({
+    notify: async (n) => { notes.push(n.kind); },
+    fetchImpl: async (url) => { if (url.endsWith('/robots.txt')) { await gate; return html('User-agent: *\nDisallow: /'); } return html('<title>x</title>'); },
+  });
+  const run = crawlSite(gone._id, { maxPages: 5, trigger: 'schedule' });
+  await waitFor(async () => (await Sitemap.findById(gone._id).lean())?.crawlStatus === 'crawling');
+  await Sitemap.deleteOne({ _id: gone._id });
+  release();
+  await run;
+  assert.deepEqual(notes, []);
+});
+
+test('review: create keeps the redirect target, so adding the site it redirects to is a duplicate at once', async (t) => {
+  t.mock.method(tierService, 'getOrgTierConfig', async () => ({ config: { maxSitemaps: 5, maxCrawlPages: 5 } }));
+  __setTestDeps({
+    autoDrain: false,
+    fetchImpl: async (url, opts = {}) => {
+      if (url.startsWith('https://old.test')) return { ok: false, status: 301, headers: headers({ location: 'https://new.test/' }), text: async () => '' };
+      return html('<title>x</title>');
+    },
+  });
+  const ws = { _id: oid(), organizationId: oid() };
+  const res1 = mockRes();
+  await controller.createSitemap({ params: {}, body: { url: 'old.test' }, query: {}, workspace: ws, user: { userId: oid() } }, res1);
+  assert.equal(res1.statusCode, 201);
+  assert.equal(res1.body.sitemap.resolvedUrl, 'https://new.test/');
+  const res2 = mockRes();
+  await controller.createSitemap({ params: {}, body: { url: 'new.test' }, query: {}, workspace: ws, user: { userId: oid() } }, res2);
+  assert.equal(res2.statusCode, 409);
+  assert.equal(res2.body.code, 'DUPLICATE');
+});
+
+test('review: ?search= sent as an array or object is ignored, not a 500', async () => {
+  const sm = await Sitemap.create({ organizationId: oid(), workspaceId: oid(), url: 'https://s.test' });
+  for (const search of [['a', 'b'], { $ne: 'x' }]) {
+    const res = mockRes();
+    await controller.getSitemapPages({ ...reqFor(sm), query: { search } }, res);
+    assert.equal(res.statusCode, 200);
+  }
+});
+
 // ─── helpers ────────────────────────────────────────────────────────────────
+
+async function waitFor(pred, ms = 5000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (await pred()) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error('waitFor: condition not met');
+}
 
 function reqFor(sm, query = {}) {
   return { params: { sitemapId: String(sm._id) }, query, workspace: { _id: sm.workspaceId, organizationId: sm.organizationId }, body: {} };

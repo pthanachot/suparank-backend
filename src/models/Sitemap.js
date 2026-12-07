@@ -110,8 +110,11 @@ const sitemapSchema = new mongoose.Schema({
   siteKey: { type: String, default: null },
   // S17: start of the last crawl attempt, success or not.
   lastAttemptAt: { type: Date, default: null },
-  // S6: a running crawl's "still alive" signal (claim, start, progress).
+  // S6: a running crawl's "still alive" signal (stamped every minute).
   crawlHeartbeatAt: { type: Date, default: null },
+  // Stamped on every claim; every write a crawl run makes is fenced on it, so
+  // a run declared dead or taken over can't overwrite the newer run.
+  crawlRunId: { type: String, default: null },
   // Consecutive-failure counter driving crawl backoff; reset to 0 on success.
   crawlFailCount: { type: Number, default: 0 },
   crawlProgress: { type: Number, default: 0, min: 0, max: 100 },

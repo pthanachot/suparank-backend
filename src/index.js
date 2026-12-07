@@ -76,18 +76,14 @@ connectDB()
       console.log(`[startup] recovered ${recovered.modifiedCount} interrupted scan(s)`);
     }
 
-    // Recover stuck sitemap crawls on startup
-    const SitemapStartup = require('./models/Sitemap');
-    const recoveredCrawls = await SitemapStartup.updateMany(
-      { crawlStatus: 'crawling' },
-      { $set: { crawlStatus: 'error', crawlError: 'The crawl was interrupted by a server update. Crawl again to finish it.' } }
-    );
-    if (recoveredCrawls.modifiedCount > 0) {
-      console.log(`[startup] recovered ${recoveredCrawls.modifiedCount} interrupted sitemap crawl(s)`);
-    }
-    // S6: crawls waiting in an org's queue start again after a restart.
-    require('./services/sitemapCrawlerService').resumeQueuedCrawls().then((n) => {
-      if (n > 0) console.log(`[startup] resumed queued sitemap crawls for ${n} org(s)`);
+    // Recover sitemap crawls that stopped. Only crawls whose run stopped
+    // beating are recovered: during a deploy overlap the old instance may
+    // still be finishing a crawl, which must not be marked failed. Crawls
+    // claimed by the previous code (no heartbeat) are dead now. The per-minute
+    // sweep below recovers the rest once they go quiet, and every sweep
+    // advances stalled per-org queues (S6).
+    require('./services/sitemapCrawlerService').sweepStaleCrawls({ legacyDead: true }).then((n) => {
+      if (n > 0) console.log(`[startup] recovered ${n} interrupted sitemap crawl(s)`);
     });
 
     // Recover analyses stranded mid-run by a restart. A content doc sits at
@@ -319,7 +315,7 @@ const AiTracker = require('./models/AiTracker');
 const SitemapModel = require('./models/Sitemap');
 const Workspace = require('./models/Workspace');
 const { executeScan } = require('./controllers/aiTrackerController');
-const { crawlSite: crawlSitemapSite, resumeQueuedCrawls: resumeQueuedSitemapCrawls } = require('./services/sitemapCrawlerService');
+const { crawlSite: crawlSitemapSite, resumeQueuedCrawls: resumeQueuedSitemapCrawls, sweepStaleCrawls: sweepStaleSitemapCrawls } = require('./services/sitemapCrawlerService');
 const tierServiceForCron = require('./services/tierService');
 
 const cronSchedule = '0 3 * * *'; // Daily at 3 AM
@@ -452,27 +448,26 @@ cron.schedule('* * * * *', async () => {
   }
 });
 
-// ─── Sitemap crawl scheduler (weekly, checked every cron tick) ──────────────
+// ─── Sitemap crawls: stopped-crawl sweep + queue safety net (every minute) ──
+// A crawl that stops beating for 5 minutes (crashed or redeployed instance,
+// or past its 2 h run limit) becomes 'error' with backoff, and an org queue
+// stalled behind it starts its next crawl.
+let sitemapSweepRunning = false;
+cron.schedule('* * * * *', async () => {
+  if (sitemapSweepRunning || require('mongoose').connection.readyState !== 1) return;
+  sitemapSweepRunning = true;
+  try {
+    await sweepStaleSitemapCrawls();
+  } catch (e) {
+    console.error('[cron] sitemap crawl sweep failed:', e.message);
+  } finally {
+    sitemapSweepRunning = false;
+  }
+});
+
+// ─── Sitemap crawl scheduler (daily at 03:00; nextCrawlAt snaps to it) ──────
 cron.schedule(cronSchedule, async () => {
   try {
-    // Recover stuck crawls (30+ min)
-    const thirtyMinAgo = new Date(Date.now() - 30 * 60 * 1000);
-    await SitemapModel.updateMany(
-      { crawlStatus: 'crawling', updatedAt: { $lt: thirtyMinAgo } },
-      {
-        // Apply backoff on recovery too — otherwise a crawl that chronically hangs
-        // is recovered to 'error' with its old (past) nextCrawlAt and re-fires
-        // every tick forever (the finding-J bug, for the hang path). Flat 6h here;
-        // the next attempt routes through crawlSite's exponential backoff/give-up.
-        $set: {
-          crawlStatus: 'error',
-          crawlError: 'The crawl took too long and was stopped. Crawl again to retry.',
-          nextCrawlAt: new Date(Date.now() + 6 * 60 * 60 * 1000),
-        },
-        $inc: { crawlFailCount: 1 },
-      }
-    );
-
     const dueSitemaps = await SitemapModel.find({
       crawlStatus: { $in: ['idle', 'completed', 'error', 'blocked'] },
       schedule: { $ne: 'manual' }, // S20: manual-only sitemaps never auto-crawl
@@ -501,7 +496,9 @@ cron.schedule(cronSchedule, async () => {
         try {
           const { config } = await tierServiceForCron.getOrgTierConfig(s.organizationId);
           const maxPages = config.maxCrawlPages ?? 500;
-          await crawlSitemapSite(s._id, { maxPages, trigger: 'schedule' });
+          // dueOnly: re-checked at claim time (it may have been switched to
+          // manual or crawled by hand since the list above was read).
+          await crawlSitemapSite(s._id, { maxPages, trigger: 'schedule', dueOnly: true });
         } catch (err) {
           console.error(`[cron] sitemap crawl failed for ${s._id}:`, err.message);
         }

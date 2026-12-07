@@ -1020,14 +1020,32 @@ function backoffNextCrawl(failCount) {
 // S20: the next scheduled crawl after a run. 'manual' schedules nothing. A
 // crawl the user started by hand keeps a future scheduled time (it used to push
 // the weekly crawl 7 days out on every click).
-function nextScheduledCrawl(sitemap, trigger) {
+function nextScheduledCrawl(sitemap, trigger, runStartMs = nowMs()) {
   const interval = SCHEDULE_MS[(sitemap && sitemap.schedule) || 'weekly'];
   if (!interval) return null;
   const existing = sitemap && sitemap.nextCrawlAt ? new Date(sitemap.nextCrawlAt).getTime() : null;
   // A failure-retry time is not the schedule: a good crawl replaces it.
   const retrying = sitemap && sitemap.crawlFailCount > 0;
   if (trigger === 'manual' && !retrying && existing && existing > nowMs()) return new Date(existing);
-  return new Date(nowMs() + interval);
+  return scheduledAfter(runStartMs, interval);
+}
+
+// The scheduler runs once a day at 03:00 server time (src/index.js). A next
+// crawl time of "run start + 24 h" always lands a little after the next 03:00
+// tick, so "daily" used to run every other day. Snap to the 03:00 tick nearest
+// to start + interval (up to 12 h early), which is also the time the UI shows.
+const SCHEDULE_CRON_HOUR = 3;
+const SCHEDULE_EARLY_MS = 12 * 60 * 60 * 1000;
+/** The first scheduler run (03:00 server time) at or after atMs. */
+function nextSchedulerRun(atMs) {
+  const tick = new Date(atMs);
+  tick.setHours(SCHEDULE_CRON_HOUR, 0, 0, 0);
+  if (tick.getTime() < atMs) tick.setDate(tick.getDate() + 1);
+  return tick;
+}
+
+function scheduledAfter(baseMs, interval) {
+  return nextSchedulerRun(baseMs + interval - SCHEDULE_EARLY_MS);
 }
 
 function nextCrawlAfterFailure(sitemap, failCount) {
@@ -1038,12 +1056,46 @@ function nextCrawlAfterFailure(sitemap, failCount) {
 // ─── Per-organization crawl queue (S6) ──────────────────────────────────────
 
 /** Live crawls in the org other than `exceptId` (a crawl untouched for 30 min is dead). */
-// A crawl proves it is alive through crawlHeartbeatAt (claim, start,
-// progress saves). updatedAt is a fallback for docs claimed before that field
-// existed; a rename must not make a dead crawl look alive.
+// A running crawl stamps crawlHeartbeatAt every minute (crawlSite). With no
+// beat for 5 minutes it is dead (crashed or redeployed instance). Docs claimed
+// before heartbeats existed fall back to updatedAt and 30 minutes; a rename
+// must not make a dead crawl look alive. Every claim stamps a new crawlRunId,
+// and every write a run makes is fenced on it, so a run that was declared
+// dead or taken over can never overwrite the newer run's state.
+const DEAD_CRAWL_MS = 5 * 60 * 1000;
+const HEARTBEAT_MS = 60 * 1000;
+const MAX_RUN_MS = 2 * 60 * 60 * 1000; // a run still going after 2 h stops beating and is reclaimed
+const STOPPED_MESSAGE = 'The crawl stopped before it finished, for example during a server update. Crawl again to retry.';
+
+function newRunId() {
+  return require('crypto').randomUUID();
+}
+
+/** Filter that matches only while this run still owns the sitemap. */
+function ownFilter(sitemap) {
+  return { _id: sitemap._id, crawlRunId: sitemap.crawlRunId == null ? null : sitemap.crawlRunId };
+}
+
+class LostRunError extends Error {
+  constructor() { super('crawl run no longer owns the sitemap'); this.lostRun = true; }
+}
+
+function liveOr(nowAt = Date.now()) {
+  return [
+    { crawlHeartbeatAt: { $gte: new Date(nowAt - DEAD_CRAWL_MS) } },
+    { crawlHeartbeatAt: null, updatedAt: { $gte: new Date(nowAt - STALE_CRAWL_MS) } },
+  ];
+}
+
+function deadOr(nowAt = Date.now(), { legacyDead = false } = {}) {
+  return [
+    { crawlHeartbeatAt: { $lt: new Date(nowAt - DEAD_CRAWL_MS) } },
+    { crawlHeartbeatAt: null, updatedAt: { $lt: new Date(legacyDead ? nowAt + 1000 : nowAt - STALE_CRAWL_MS) } },
+  ];
+}
+
 function aliveSince() {
-  const cutoff = new Date(Date.now() - STALE_CRAWL_MS);
-  return { $or: [{ crawlHeartbeatAt: { $gte: cutoff } }, { crawlHeartbeatAt: null, updatedAt: { $gte: cutoff } }] };
+  return { $or: liveOr() };
 }
 
 async function countActiveCrawls(organizationId, exceptId = null) {
@@ -1074,14 +1126,15 @@ async function drainOrgQueue(organizationId) {
   try {
     if (!organizationId) return null;
     if ((await countActiveCrawls(organizationId)) > 0) return null;
+    const runId = newRunId();
     const next = await Sitemap.findOneAndUpdate(
       { organizationId, crawlStatus: 'queued' },
-      { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null, crawlHeartbeatAt: new Date() } },
+      { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null, crawlHeartbeatAt: new Date(), crawlRunId: runId } },
       { sort: { queuedAt: 1, _id: 1 }, new: false },
     );
     if (!next) return null;
     const maxPages = await maxPagesForOrg(organizationId);
-    crawlSite(next._id, { maxPages, trigger: next.queuedTrigger || 'manual', preClaimed: true }).catch((err) => {
+    crawlSite(next._id, { maxPages, trigger: next.queuedTrigger || 'manual', preClaimed: true, runId }).catch((err) => {
       console.error('[sitemap-crawler] queued crawl failed:', err.message);
     });
     return next._id;
@@ -1094,6 +1147,44 @@ async function drainOrgQueue(organizationId) {
 function scheduleQueueDrain(organizationId) {
   if (!deps.autoDrain || !organizationId) return;
   setImmediate(() => { drainOrgQueue(organizationId); });
+}
+
+/**
+ * Every minute (src/index.js) and at startup: crawls whose run stopped
+ * beating become 'error' with a plain message, then stalled queues advance.
+ * legacyDead (startup only): crawls claimed by the old code, which never
+ * beats, are dead as soon as a new instance boots.
+ */
+async function sweepStaleCrawls({ legacyDead = false } = {}) {
+  let recovered = 0;
+  try {
+    const nowAt = Date.now();
+    const stale = await Sitemap.find({ crawlStatus: 'crawling', $or: deadOr(nowAt, { legacyDead }) })
+      .select('_id organizationId schedule nextCrawlAt crawlFailCount crawlRunId')
+      .lean();
+    for (const s of stale) {
+      const failCount = (s.crawlFailCount || 0) + 1;
+      const r = await Sitemap.updateOne(
+        { _id: s._id, crawlStatus: 'crawling', crawlRunId: s.crawlRunId == null ? null : s.crawlRunId, $or: deadOr(nowAt, { legacyDead }) },
+        {
+          $set: {
+            crawlStatus: 'error',
+            crawlProgress: 0,
+            crawlRunId: null,
+            crawlError: STOPPED_MESSAGE,
+            crawlFailCount: failCount,
+            nextCrawlAt: nextCrawlAfterFailure(s, failCount),
+          },
+        },
+      );
+      if (r.modifiedCount) recovered++;
+    }
+    if (recovered) console.log(`[sitemap-crawler] recovered ${recovered} stopped crawl(s)`);
+  } catch (err) {
+    console.error('[sitemap-crawler] stale crawl sweep failed:', err.message);
+  }
+  await resumeQueuedCrawls();
+  return recovered;
 }
 
 /** Startup / cron safety net: advance every org that has queued crawls. */
@@ -1117,27 +1208,27 @@ async function resumeQueuedCrawls() {
  * claimable (already crawling or queued).
  */
 async function startOrQueueCrawl(filter, { maxPages = DEFAULT_MAX_PAGES, trigger = 'manual' } = {}) {
-  // A 'crawling' doc with no heartbeat for 30 minutes is a dead crawl
-  // (crashed instance): Crawl Now may take it over instead of a 409.
-  const staleCutoff = new Date(Date.now() - STALE_CRAWL_MS);
+  // A 'crawling' doc whose run stopped beating is a dead crawl (crashed
+  // instance): Crawl Now may take it over instead of a 409. The new run id
+  // fences off any late write from the dead run.
+  const runId = newRunId();
   const claimed = await Sitemap.findOneAndUpdate(
     {
       ...filter,
       $or: [
         { crawlStatus: { $in: MANUAL_CLAIMABLE_STATUSES } },
-        { crawlStatus: 'crawling', crawlHeartbeatAt: { $lt: staleCutoff } },
-        { crawlStatus: 'crawling', crawlHeartbeatAt: null, updatedAt: { $lt: staleCutoff } },
+        ...deadOr().map((c) => ({ crawlStatus: 'crawling', ...c })),
       ],
     },
-    { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null, crawlHeartbeatAt: new Date() } },
+    { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null, crawlHeartbeatAt: new Date(), crawlRunId: runId } },
     { new: true },
   );
   if (!claimed) return { status: null, sitemap: null };
 
   if ((await countActiveCrawls(claimed.organizationId, claimed._id)) > 0) {
     await Sitemap.updateOne(
-      { _id: claimed._id, crawlStatus: 'crawling' },
-      { $set: { crawlStatus: 'queued', queuedAt: new Date(nowMs()), queuedTrigger: trigger, crawlProgress: 0 } },
+      { _id: claimed._id, crawlStatus: 'crawling', crawlRunId: runId },
+      { $set: { crawlStatus: 'queued', queuedAt: new Date(nowMs()), queuedTrigger: trigger, crawlProgress: 0, crawlRunId: null } },
     );
     // Two requests can claim at once and each queue behind the other: when
     // nothing is running any more, start the oldest queued one now.
@@ -1146,7 +1237,7 @@ async function startOrQueueCrawl(filter, { maxPages = DEFAULT_MAX_PAGES, trigger
     return { status: fresh ? fresh.crawlStatus : 'queued', sitemap: fresh };
   }
 
-  crawlSite(claimed._id, { maxPages, trigger, preClaimed: true }).catch((err) => {
+  crawlSite(claimed._id, { maxPages, trigger, preClaimed: true, runId }).catch((err) => {
     console.error('[sitemap-crawler] crawl failed:', err.message);
   });
   return { status: 'crawling', sitemap: claimed.toObject ? claimed.toObject() : claimed };
@@ -1163,13 +1254,21 @@ async function startOrQueueCrawl(filter, { maxPages = DEFAULT_MAX_PAGES, trigger
  * @param {'manual'|'schedule'|'initial'} [options.trigger] - what started it (S20 schedule rule, S14 notifications)
  * @returns {object|null} stats, or null when skipped / queued / failed
  */
-async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES, trigger = 'schedule', preClaimed = false } = {}) {
+async function crawlSite(sitemapId, {
+  maxPages = DEFAULT_MAX_PAGES, trigger = 'schedule', preClaimed = false, runId = null, dueOnly = false,
+} = {}) {
   const startedAtMs = Date.now(); // real-clock latency for the crawl-duration metric
+  const runStartMs = nowMs(); // schedule base (test clock)
 
   // ── 1. Atomic guard: claim the crawl ──────────────────────────────────
+  // dueOnly (the cron): the list of due sitemaps was read earlier, so check
+  // again that it is still scheduled and due (switched to manual, or crawled
+  // by hand since, means skip).
+  const claimFilter = { _id: sitemapId, crawlStatus: { $in: CLAIMABLE_STATUSES } };
+  if (dueOnly) Object.assign(claimFilter, { schedule: { $ne: 'manual' }, nextCrawlAt: { $ne: null, $lte: new Date(nowMs()) } });
   let sitemap = await Sitemap.findOneAndUpdate(
-    { _id: sitemapId, crawlStatus: { $in: CLAIMABLE_STATUSES } },
-    { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null, crawlHeartbeatAt: new Date() } },
+    claimFilter,
+    { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null, crawlHeartbeatAt: new Date(), crawlRunId: newRunId() } },
     { new: true },
   );
 
@@ -1177,7 +1276,9 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES, trigger = 's
     // startOrQueueCrawl / the queue drain claim before calling (preClaimed).
     // Anyone else (the cron, with ids it read earlier) finding it 'crawling'
     // must skip: that crawl is already running.
-    sitemap = preClaimed ? await Sitemap.findOne({ _id: sitemapId, crawlStatus: 'crawling' }) : null;
+    sitemap = preClaimed
+      ? await Sitemap.findOne({ _id: sitemapId, crawlStatus: 'crawling', ...(runId ? { crawlRunId: runId } : {}) })
+      : null;
     if (!sitemap) {
       console.log(`[sitemap-crawler] skipping ${sitemapId}: not found or invalid state`);
       emitCrawlMetric(null, startedAtMs, { status: "skipped", reason: "not_claimable", sitemapId: String(sitemapId) });
@@ -1190,11 +1291,12 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES, trigger = 's
   // cron, so a second crawl looked dropped. Now it waits as 'queued' and the
   // running crawl starts it when it ends.
   if ((await countActiveCrawls(sitemap.organizationId, sitemap._id)) > 0) {
-    await Sitemap.updateOne({ _id: sitemap._id, crawlStatus: 'crawling' }, {
+    await Sitemap.updateOne({ ...ownFilter(sitemap), crawlStatus: 'crawling' }, {
       $set: {
         crawlStatus: 'queued',
         crawlProgress: 0,
         crawlError: null,
+        crawlRunId: null,
         queuedAt: sitemap.queuedAt || new Date(nowMs()),
         queuedTrigger: trigger,
       },
@@ -1205,13 +1307,23 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES, trigger = 's
     return null;
   }
 
-  await Sitemap.updateOne({ _id: sitemap._id }, {
+  await Sitemap.updateOne(ownFilter(sitemap), {
     $set: { lastAttemptAt: new Date(nowMs()), queuedAt: null, queuedTrigger: null, blockedBy: null, crawlHeartbeatAt: new Date() },
   });
 
+  // Prove the run is alive while it works (sweepStaleCrawls reclaims a run
+  // that stops beating). A run past MAX_RUN_MS stops beating on purpose.
+  const beganAt = Date.now();
+  const beat = setInterval(() => {
+    if (Date.now() - beganAt > MAX_RUN_MS) { clearInterval(beat); return; }
+    Sitemap.updateOne(ownFilter(sitemap), { $set: { crawlHeartbeatAt: new Date() } }).catch(() => {});
+  }, HEARTBEAT_MS);
+  if (beat.unref) beat.unref();
+
   try {
-    return await runCrawl(sitemap, { maxPages, trigger, startedAtMs });
+    return await runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs });
   } finally {
+    clearInterval(beat);
     // Whatever the outcome, the org's next queued crawl may start now.
     scheduleQueueDrain(sitemap.organizationId);
   }
@@ -1228,20 +1340,33 @@ async function withFreshSchedule(sitemap) {
   }
 }
 
+// A crawl the user started by hand that fails does not move a future
+// scheduled crawl (S20); a scheduled crawl that fails backs off.
+function nextCrawlAfterFailedRun(fresh, failCount, trigger) {
+  const existing = fresh && fresh.nextCrawlAt ? new Date(fresh.nextCrawlAt).getTime() : null;
+  if (trigger !== 'schedule' && fresh && fresh.schedule !== 'manual' && existing && existing > nowMs()) return new Date(existing);
+  return nextCrawlAfterFailure(fresh, failCount);
+}
+
 async function failCrawl(sitemap, { reason, metricReason, startedAtMs, clearPages = false, trigger, mode = null }) {
   const failCount = (sitemap.crawlFailCount || 0) + 1;
   const fresh = await withFreshSchedule(sitemap);
-  await Sitemap.updateOne({ _id: sitemap._id }, {
+  const res = await Sitemap.updateOne(ownFilter(sitemap), {
     $set: {
       crawlStatus: 'error',
       crawlProgress: 0,
       crawlError: reason,
       crawlFailCount: failCount,
-      nextCrawlAt: nextCrawlAfterFailure(fresh, failCount),
+      nextCrawlAt: nextCrawlAfterFailedRun(fresh, failCount, trigger),
       crawlStats: { totalFound: 0, newUrls: 0, removedUrls: 0, unchanged: 0, errors: 1, ...(mode ? { mode } : {}) },
       ...(mode ? { sourceType: mode } : {}),
     },
   });
+  if (!res.matchedCount) {
+    // Deleted, or this run was declared dead and replaced: say nothing.
+    console.log(`[sitemap-crawler] ${sitemap._id}: failure not saved, the run no longer owns the sitemap`);
+    return null;
+  }
   if (clearPages) await CrawlPage.deleteMany({ sitemapId: sitemap._id });
   console.log(`[sitemap-crawler] crawl failed for ${sitemap.label || sitemap.url}: ${reason}`);
   emitCrawlMetric(sitemap, startedAtMs, { status: "error", reason: metricReason, pagesFound: 0, errors: 1 });
@@ -1251,7 +1376,7 @@ async function failCrawl(sitemap, { reason, metricReason, startedAtMs, clearPage
   return null;
 }
 
-async function runCrawl(sitemap, { maxPages, trigger, startedAtMs }) {
+async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = nowMs() }) {
   const sitemapId = sitemap._id;
   // Canonicalize the entered URL with the same normalizer discovered links use,
   // so 'https://example.com' and 'https://example.com/' are one page.
@@ -1690,7 +1815,8 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs }) {
         const totalEstimate = Math.min(pagesProcessed + remaining, maxPages);
         const rawProgress = Math.min(95, Math.round((pagesProcessed / Math.max(1, totalEstimate)) * 100));
         maxProgress = Math.max(rawProgress, maxProgress); // never go backwards
-        await Sitemap.updateOne({ _id: sitemapId }, { $set: { crawlProgress: maxProgress, crawlHeartbeatAt: new Date() } });
+        const beatRes = await Sitemap.updateOne(ownFilter(sitemap), { $set: { crawlProgress: maxProgress, crawlHeartbeatAt: new Date() } });
+        if (!beatRes.matchedCount) throw new LostRunError();
       }
     }
 
@@ -1798,9 +1924,10 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs }) {
     };
 
     // ── 9. Save ─────────────────────────────────────────────────────────────
-    // Deleted while crawling: write nothing (no orphan rows, no alert).
-    if (!(await Sitemap.exists({ _id: sitemapId }))) {
-      console.log(`[sitemap-crawler] ${sitemapId} was deleted during its crawl; results dropped`);
+    // Deleted while crawling, or this run was declared dead and replaced:
+    // write nothing (no orphan rows, no alert, no overwrite of the new run).
+    if (!(await Sitemap.exists(ownFilter(sitemap)))) {
+      console.log(`[sitemap-crawler] ${sitemapId} was deleted or re-claimed during its crawl; results dropped`);
       return null;
     }
     const now = new Date(nowMs());
@@ -1832,7 +1959,7 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs }) {
       : null;
 
     const freshSchedule = await withFreshSchedule(sitemap);
-    await Sitemap.updateOne({ _id: sitemapId }, {
+    const saved = await Sitemap.updateOne(ownFilter(sitemap), {
       $set: {
         crawlStatus: crawlBlocked ? 'blocked' : 'completed',
         crawlProgress: 100,
@@ -1842,13 +1969,17 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs }) {
         sourceType: mode,
         resolvedUrl,
         lastCrawlAt: now,
-        nextCrawlAt: nextScheduledCrawl(freshSchedule, trigger),
+        nextCrawlAt: nextScheduledCrawl(freshSchedule, trigger, runStartMs),
         crawlStats: stats,
         crawlCompletedAt: now,
         approvedAt: now,
         crawlHistory: newHistory,
       },
     });
+    if (!saved.matchedCount) {
+      console.log(`[sitemap-crawler] ${sitemapId}: results not saved, the run no longer owns the sitemap`);
+      return null;
+    }
 
     console.log(`[sitemap-crawler] ${crawlBlocked ? 'blocked' : 'completed'} ${sitemap.label || entered}: ${checked} checked, ${stats.totalFound} pages (${stats.newUrls} new, ${stats.removedUrls} removed, ${stats.errors} errors, ${stats.redirects} redirects)`);
 
@@ -1881,20 +2012,27 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs }) {
     }
     return stats;
   } catch (err) {
+    if (err && err.lostRun) {
+      // Declared dead (no heartbeat) or taken over by a newer run: stop
+      // quietly, the newer state is not ours to overwrite.
+      console.log(`[sitemap-crawler] ${sitemapId}: run stopped, it no longer owns the sitemap`);
+      return null;
+    }
     console.error(`[sitemap-crawler] error crawling ${sitemapId}:`, err.message);
     const failCount = (sitemap.crawlFailCount || 0) + 1;
     const freshAfterError = await withFreshSchedule(sitemap);
-    await Sitemap.updateOne({ _id: sitemapId }, {
+    const failedRes = await Sitemap.updateOne(ownFilter(sitemap), {
       $set: {
         crawlStatus: 'error',
         crawlProgress: 0,
         // S11: plain language only; the raw message stays in the log above.
         crawlError: 'The crawl stopped because of an unexpected problem on our side. Try again in a few minutes.',
         crawlFailCount: failCount,
-        nextCrawlAt: nextCrawlAfterFailure(freshAfterError, failCount),
+        nextCrawlAt: nextCrawlAfterFailedRun(freshAfterError, failCount, trigger),
       },
-    });
+    }).catch((e) => { console.error('[sitemap-crawler] could not save the failure:', e.message); return { matchedCount: 0 }; });
     emitCrawlMetric(sitemap, startedAtMs, { status: "error", reason: "exception", errors: 0 });
+    if (!failedRes.matchedCount) return null;
     if (!(sitemap.crawlFailCount > 0)) {
       await notifyCrawlOutcome(sitemap, { kind: 'failed', trigger, reason: 'The crawl stopped because of an unexpected problem on our side.' });
     }
@@ -1943,29 +2081,56 @@ async function notifyCrawlOutcome(sitemap, { kind, trigger, stats = null, rows =
     await notificationService.emit({ userId: ws.userId, type: 'sitemap.changes', title: `Sitemap changes: ${name}`, body: `${summary}. Open it to see the URLs.`, link });
 
     if (trigger !== 'schedule') return;
-    const { getSettings } = require('./systemSettingsService');
-    if (getSettings().emailNotificationsEnabled === false) return;
-    const User = require('../models/User');
-    const owner = await User.findById(ws.userId).select('email profile preferences').lean();
-    if (!owner || !owner.email || (owner.preferences && owner.preferences.emailNotifications === false)) return;
-
-    const pick = (pred) => rows.filter(pred).slice(0, 10);
-    const section = (title, list, fmt) => (list.length
-      ? `<h3 style="font:600 14px sans-serif;margin:18px 0 6px">${htmlEscape(title)}</h3><ul style="font:13px sans-serif;padding-left:18px;margin:0">${list.map((r) => `<li>${fmt(r)}</li>`).join('')}</ul>`
-      : '');
-    const appUrl = await require('./domainService').resolveBaseUrl(ws.organizationId || sitemap.organizationId);
-    const html = `<div style="max-width:600px">
-<p style="font:14px sans-serif">The ${htmlEscape(['daily', 'weekly', 'monthly'].includes(sitemap.schedule) ? sitemap.schedule : 'scheduled')} crawl of <strong>${htmlEscape(name)}</strong> found ${htmlEscape(summary)}.</p>
-${section('New URLs', pick((r) => r.diffStatus === 'new'), (r) => htmlEscape(r.url))}
-${section('Removed URLs', pick((r) => r.diffStatus === 'removed'), (r) => htmlEscape(r.url))}
-${section('Broken URLs', pick((r) => r.fetchStatus === 'error' || r.fetchStatus === 'blocked'), (r) => `${htmlEscape(r.url)} (${htmlEscape(r.errorReason || '')})`)}
-<p style="font:14px sans-serif;margin-top:20px"><a href="${htmlEscape(appUrl + link)}">Open the crawl in SupaRank</a></p>
-</div>`;
-    const { sendEmail } = require('../utils/emailService');
-    await sendEmail({ to: owner.email, subject: `Sitemap changes on ${name}: ${summary}`, html, orgId: ws.organizationId || null });
+    // The email goes out on its own: a slow mail server must not hold the
+    // crawl's finish (and the org's next queued crawl) back.
+    sendChangeEmail(sitemap, ws, { name, summary, rows, link }).catch((err) => {
+      console.error('[sitemap-crawler] change email failed (non-fatal):', err.message);
+    });
   } catch (err) {
     console.error('[sitemap-crawler] notification failed (non-fatal):', err.message);
   }
+}
+
+/**
+ * The scheduled-crawl change email, through the email template system
+ * (trigger 'sitemap_changes'): tenant brand, editable in the email portal.
+ */
+async function sendChangeEmail(sitemap, ws, { name, summary, rows, link }) {
+  const { getSettings } = require('./systemSettingsService');
+  if (getSettings().emailNotificationsEnabled === false) return;
+  const User = require('../models/User');
+  const owner = await User.findById(ws.userId).select('email profile preferences').lean();
+  if (!owner || !owner.email || (owner.preferences && owner.preferences.emailNotifications === false)) return;
+
+  const orgId = ws.organizationId || sitemap.organizationId || null;
+  const appUrl = await require('./domainService').resolveBaseUrl(orgId);
+  const list = (pred, fmt) => {
+    const items = rows.filter(pred).slice(0, 10);
+    return items.length
+      ? `<ul style="font-size:14px;line-height:1.6;padding-left:18px;margin:0 0 16px 0;">${items.map((r) => `<li style="word-break:break-all;">${fmt(r)}</li>`).join('')}</ul>`
+      : '<p style="color:#9CA3AF;font-size:14px;margin:0 0 16px 0;">None</p>';
+  };
+  const emailOptions = {
+    to: owner.email,
+    orgId,
+    data: {
+      userName: htmlEscape(owner.profile?.name || owner.email.split('@')[0]),
+      siteName: htmlEscape(name),
+      scheduleName: htmlEscape(['daily', 'weekly', 'monthly'].includes(sitemap.schedule) ? sitemap.schedule : 'scheduled'),
+      summary: htmlEscape(summary),
+      newList: list((r) => r.diffStatus === 'new', (r) => htmlEscape(r.url)),
+      removedList: list((r) => r.diffStatus === 'removed', (r) => htmlEscape(r.url)),
+      brokenList: list((r) => r.diffStatus !== 'removed' && (r.fetchStatus === 'error' || r.fetchStatus === 'blocked'), (r) => `${htmlEscape(r.url)} (${htmlEscape(r.errorReason || '')})`),
+      crawlUrl: htmlEscape(appUrl + link),
+    },
+  };
+  const { applyCustomTemplate } = require('../controllers/emailPortalController');
+  await applyCustomTemplate('sitemap_changes', emailOptions, orgId);
+  if (!emailOptions.subject) return; // template resolution failed: never send a shell
+  const { subjectSafe } = require('../utils/htmlEscape');
+  emailOptions.subject = subjectSafe(emailOptions.subject);
+  const { sendEmail } = require('../utils/emailService');
+  await sendEmail(emailOptions);
 }
 
 // ─── Export (S2, S3, S12, S13) ───────────────────────────────────────────────
@@ -2094,6 +2259,9 @@ module.exports = {
   startOrQueueCrawl,
   drainOrgQueue,
   resumeQueuedCrawls,
+  sweepStaleCrawls,
+  scheduledAfter,
+  nextSchedulerRun,
   generateSitemapXml,
   generateCsv,
   isExportablePage,

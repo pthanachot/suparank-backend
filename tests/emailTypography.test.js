@@ -92,6 +92,7 @@ describe('one CTA spec', () => {
     'analysis_ready',
     'monthly_report',
     'scan_completed',
+    'sitemap_changes',
   ];
 
   it('the helper matches .btn--lg from homepage.css', () => {

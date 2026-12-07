@@ -16,6 +16,8 @@ const {
   isSitemapFilePath,
   stripWww,
   SCHEDULE_MS,
+  scheduledAfter,
+  nextSchedulerRun,
 } = require('../services/sitemapCrawlerService');
 
 // ─── Shared helpers ──────────────────────────────────────────────────────────
@@ -173,11 +175,14 @@ async function findDuplicate(workspaceId, keys, exceptId = null) {
   return null;
 }
 
+// The scheduler runs daily at 03:00 (src/index.js): the next crawl is the
+// 03:00 run nearest to "last crawl + interval", never in the past.
 function nextCrawlFor(schedule, lastCrawlAt = null) {
   const interval = SCHEDULE_MS[schedule || 'weekly'];
   if (!interval) return null;
-  const base = lastCrawlAt ? new Date(lastCrawlAt).getTime() + interval : Date.now() + interval;
-  return new Date(Math.max(base, Date.now()));
+  const base = lastCrawlAt ? new Date(lastCrawlAt).getTime() : Date.now();
+  const at = scheduledAfter(base, interval);
+  return at.getTime() >= Date.now() ? at : nextSchedulerRun(Date.now());
 }
 
 // ─── Rows and messages stored before this release ───────────────────────────
@@ -278,6 +283,9 @@ const createSitemap = async (req, res) => {
         label,
         schedule,
         siteKey: keys[0],
+        // S10: keep the redirect target now, so a later add of the site it
+        // redirects to is caught even before (or if never) a crawl succeeds.
+        resolvedUrl: finalUrl && keys[1] && keys[1] !== keys[0] ? finalUrl : null,
         sourceType: isSitemapFilePath(url) ? 'sitemap' : 'site',
         nextCrawlAt: nextCrawlFor(schedule),
       });
@@ -332,7 +340,7 @@ const updateSitemap = async (req, res) => {
           url: parsed.url,
           siteKey: keys[0],
           sourceType: isSitemapFilePath(parsed.url) ? 'sitemap' : 'site',
-          resolvedUrl: null,
+          resolvedUrl: finalUrl && keys[1] && keys[1] !== keys[0] ? finalUrl : null,
           crawlStats: {},
           crawlHistory: [],
           crawlError: null,
@@ -509,7 +517,8 @@ const getSitemapPages = async (req, res) => {
     const limit = Math.min(500, Math.max(1, parseInt(req.query.limit) || 100));
     const filter = PAGE_FILTERS[req.query.filter] ? req.query.filter : 'all';
     const source = SOURCE_FILTERS[req.query.source] ? req.query.source : 'all';
-    const search = (req.query.search || '').trim();
+    // A repeated or bracketed ?search= arrives as an array or object: ignore it.
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
     const mode = req.query.mode || 'paginated'; // 'paginated' or 'all' (for tree view)
     const sortField = SORT_FIELDS.has(req.query.sort) ? req.query.sort : null;
     const dir = req.query.dir === 'desc' ? -1 : 1;

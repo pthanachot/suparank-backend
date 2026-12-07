@@ -40,6 +40,8 @@ const REQUEST_TIMEOUT_MS = 20000;
 const PROGRESS_SAVE_INTERVAL = 10;
 const MAX_CRAWL_HISTORY = 10; // keep last N crawl runs
 const HISTORY_SAMPLE = 20; // URLs kept per list (new / removed / errors) in each history entry
+const MAX_FINDINGS = 12;       // plain-language notes per crawl
+const MAX_FINDING_CHARS = 400; // per note (URLs inside are shortened first)
 // Sitemap reading budget, per crawl (was per seed). Bounds a hostile or huge
 // sitemapindex: at most this many sitemap documents are fetched per crawl.
 const MAX_SITEMAP_DOCS = 50;
@@ -48,11 +50,13 @@ const MAX_SITEMAP_SEEDS = 10; // cap seed sitemaps per crawl (robots may list ma
 // S3: to say "100 of N" and to sample across child sitemaps, child sitemaps are
 // read past the page cap, up to this many listed URLs (then the count is a
 // lower bound and the UI says "at least").
-const MAX_SITEMAP_URLS_PARSED = 200000;
-// Scaled to the plan: a 100-page crawl reads up to 50,000 listed URLs (enough
-// to say "100 of 50,000+"), a 1,000-page crawl up to 200,000.
+const MAX_SITEMAP_URLS_PARSED = 100000;
+// Scaled to the plan: a 100-page crawl reads up to 20,000 listed URLs (enough
+// to say "100 of 20,000+"), a 1,000-page crawl up to 50,000, 2,000+ pages up
+// to 100,000. Every listed URL read is held in memory for the whole crawl,
+// and the 3 AM cron runs many organizations' crawls at once.
 function sitemapUrlBudget(maxPages) {
-  return Math.min(MAX_SITEMAP_URLS_PARSED, Math.max(50000, (maxPages || 0) * 200));
+  return Math.min(MAX_SITEMAP_URLS_PARSED, Math.max(20000, (maxPages || 0) * 50));
 }
 const MAX_SITEMAP_BYTES = 50 * 1024 * 1024; // sitemaps protocol limit (uncompressed)
 const SITEMAP_FETCH_CONCURRENCY = 4;
@@ -110,6 +114,9 @@ let deps = { ...defaultDeps };
 // can intercept every request via deps.fetchImpl, and the dispatcher-injection lives
 // in exactly one place instead of being copy-pasted across the three fetchers.
 const MAX_REDIRECTS = 5;
+// URLs longer than this are not followed or stored (sitemaps cap <loc> at
+// 2,048 characters; browsers struggle well before 8 KB).
+const MAX_URL_CHARS = 4096;
 
 /**
  * GET with manual, re-validated redirects. Returns the final response plus the
@@ -141,6 +148,8 @@ async function httpGetTracked(url, opts = {}) {
 
     chain.push({ url: currentUrl, status });
     if (chain.length > MAX_REDIRECTS) throw new Error(`SSRF: too many redirects starting at ${url}`);
+    // A giant Location would end up stored as a row URL and in history.
+    if (location.length > MAX_URL_CHARS) throw new Error('Redirect address too long');
     // Free the socket of the redirect hop before following it.
     try { if (res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch { /* ignore */ }
     currentUrl = new URL(location, currentUrl).href; // resolve relative Location
@@ -192,23 +201,28 @@ async function fetchRobotsTxt(origin, { fresh = false } = {}) {
 
   let rules = [];
   let sitemapUrls = [];
+  const controller = new AbortController();
+  // The timeout also covers reading the body: a server that trickles
+  // robots.txt must not hold the crawl.
+  const timeout = setTimeout(() => controller.abort(), 10000);
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10000);
     const res = await httpGet(`${origin}/robots.txt`, {
       signal: controller.signal,
       headers: { 'User-Agent': BOT_UA },
     });
-    clearTimeout(timeout);
 
     if (res.ok) {
-      const text = await res.text();
+      const text = await readTextLimited(res, MAX_ROBOTS_BYTES);
       const parsed = parseRobotsTxt(text);
       rules = parsed.rules;
       sitemapUrls = parsed.sitemapUrls;
+    } else {
+      discardBody(res);
     }
   } catch {
     // robots.txt unreachable → allow everything
+  } finally {
+    clearTimeout(timeout);
   }
 
   const entry = { rules, sitemapUrls, fetchedAt: nowMs() };
@@ -359,79 +373,316 @@ function decodeXmlText(raw) {
   });
 }
 
-// The text of the first <name> element in `block`. Unprefixed first, so an
-// <image:loc> inside a <url> never wins over the page's own <loc>.
-function tagValue(block, name) {
-  const plain = new RegExp(`<${name}\\b[^>]*>([\\s\\S]*?)</${name}\\s*>`, 'i').exec(block);
-  if (plain) return decodeXmlText(plain[1]);
-  const prefixed = new RegExp(`<[\\w-]+:${name}\\b[^>]*>([\\s\\S]*?)</[\\w-]+:${name}\\s*>`, 'i').exec(block);
-  return prefixed ? decodeXmlText(prefixed[1]) : null;
+// Longest value kept from a sitemap field. The protocol caps <loc> at 2,048
+// characters; anything far longer is garbage (or hostile) and is skipped, so
+// a crafted file can't bloat rows, stats or history.
+const MAX_LOC_CHARS = 4096;
+const MAX_FIELD_CHARS = 200;
+
+// Copy a substring into its own string. V8 keeps slices of a large string
+// pointing at the whole parent, so a lastmod sliced out of a 9 MB sitemap
+// would keep all 9 MB alive for the rest of the crawl.
+function detachString(s) {
+  return s == null ? s : Buffer.from(s, 'utf8').toString('utf8');
 }
 
-// Split `text` into the blocks that start at each <name ...> opening tag. Each
-// block ends at its closing tag, the next opening tag, or the end of the text,
-// so an unclosed final element still yields its <loc>.
-function elementBlocks(text, name) {
-  const open = new RegExp(`<(?:[\\w-]+:)?${name}\\b[^>]*>`, 'gi');
-  const close = new RegExp(`</(?:[\\w-]+:)?${name}\\s*>`, 'i');
-  const starts = [];
-  let m;
-  while ((m = open.exec(text)) !== null) starts.push(m.index);
-  return starts.map((start, i) => {
-    const chunk = text.slice(start, i + 1 < starts.length ? starts[i + 1] : text.length);
-    const end = chunk.search(close);
-    return end === -1 ? chunk : chunk.slice(0, end);
-  });
+/**
+ * Linear-time scan of a sitemap document (test report review: the regex
+ * parser was quadratic on malformed input, e.g. thousands of unclosed <loc>
+ * or "<url " with no ">", and froze the event loop for minutes).
+ *
+ * Every step moves forward with indexOf, so the work is O(length of text).
+ * The first <urlset> or <sitemapindex> element decides the kind. Records are
+ * the <url> (or <sitemap>) elements: each ends at its closing tag, at the next
+ * opening tag of the same name, or at the end of the text (a truncated file
+ * still yields its last complete <loc>). Inside a record, an unprefixed field
+ * (<loc>) wins over a prefixed one (<image:loc>, <ns:loc>), as before.
+ * Comments, processing instructions and declarations are skipped; CDATA is
+ * text. Each record is handed to onRecord({ loc, lastmod, changefreq,
+ * priority }) (raw, undecoded field text) as soon as it ends; onRecord may
+ * return false to stop the scan. Returns { kind, stopped }.
+ */
+const SITEMAP_FIELDS = new Set(['loc', 'lastmod', 'changefreq', 'priority']);
+function scanSitemap(body, onRecord, onKind = () => {}) {
+  const len = body.length;
+  let kind = null;      // 'urlset' | 'index'
+  let recordName = null; // 'url' | 'sitemap'
+  let rec = null;        // { plain: {}, prefixed: {} }
+  let field = null;      // { name, prefixed, start }
+  let stopped = false;
+
+  const closeRecord = () => {
+    if (rec && !stopped) {
+      const pick = (name) => (name in rec.plain ? rec.plain[name] : (name in rec.prefixed ? rec.prefixed[name] : undefined));
+      if (onRecord({ loc: pick('loc'), lastmod: pick('lastmod'), changefreq: pick('changefreq'), priority: pick('priority') }) === false) stopped = true;
+    }
+    rec = null;
+    field = null;
+  };
+
+  let i = body.indexOf('<');
+  while (!stopped && i !== -1 && i < len) {
+    // Comments, CDATA, processing instructions, declarations.
+    if (body.startsWith('<!--', i)) {
+      const e = body.indexOf('-->', i + 4);
+      if (e === -1) break;
+      i = body.indexOf('<', e + 3);
+      continue;
+    }
+    if (body.startsWith('<![CDATA[', i)) {
+      const e = body.indexOf(']]>', i + 9);
+      if (e === -1) break;
+      i = body.indexOf('<', e + 3); // CDATA is field text: the field slice covers it
+      continue;
+    }
+    if (body.startsWith('<?', i)) {
+      const e = body.indexOf('?>', i + 2);
+      if (e === -1) break;
+      i = body.indexOf('<', e + 2);
+      continue;
+    }
+    if (body.startsWith('<!', i)) {
+      const e = body.indexOf('>', i + 2);
+      if (e === -1) break;
+      i = body.indexOf('<', e + 1);
+      continue;
+    }
+    const gt = body.indexOf('>', i + 1);
+    if (gt === -1) break; // no tag can complete after this point
+    let j = i + 1;
+    const closing = body.charCodeAt(j) === 47; // '/'
+    if (closing) j++;
+    let k = j;
+    while (k < gt) {
+      const c = body.charCodeAt(k);
+      // name characters: letters, digits, '_', '-', '.', ':'
+      if ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 45 || c === 46 || c === 58) k++;
+      else break;
+    }
+    const qname = body.slice(j, k).toLowerCase();
+    const colon = qname.lastIndexOf(':');
+    const local = colon === -1 ? qname : qname.slice(colon + 1);
+    const prefixed = colon !== -1;
+    const selfClosing = body.charCodeAt(gt - 1) === 47;
+
+    if (!kind) {
+      if (!closing && local === 'urlset') { kind = 'urlset'; recordName = 'url'; onKind(kind); }
+      else if (!closing && local === 'sitemapindex') { kind = 'index'; recordName = 'sitemap'; onKind(kind); }
+    } else if (local === recordName) {
+      if (closing) closeRecord();
+      else { closeRecord(); if (!selfClosing) rec = { plain: {}, prefixed: {} }; }
+    } else if (rec && SITEMAP_FIELDS.has(local)) {
+      const slot = prefixed ? rec.prefixed : rec.plain;
+      if (!closing) {
+        // Keep the first opening of a field until it closes.
+        if (!(field && field.name === local && field.prefixed === prefixed) && !(local in slot) && !selfClosing) {
+          field = { name: local, prefixed, start: gt + 1 };
+        }
+      } else if (field && field.name === local && field.prefixed === prefixed) {
+        if (!(local in slot)) {
+          const max = local === 'loc' ? MAX_LOC_CHARS : MAX_FIELD_CHARS;
+          slot[local] = i - field.start > max * 2 + 64 ? null : body.slice(field.start, i);
+        }
+        field = null;
+      }
+    }
+    i = body.indexOf('<', gt + 1);
+  }
+  closeRecord();
+  return { kind, stopped };
+}
+
+// Decode one raw field value; null when absent, empty or too long.
+function fieldValue(raw, max) {
+  if (raw == null) return null;
+  const v = decodeXmlText(raw);
+  if (!v || v.length > max) return null;
+  return v;
 }
 
 const CHANGEFREQS = new Set(['always', 'hourly', 'daily', 'weekly', 'monthly', 'yearly', 'never']);
+const CHANGEFREQ_CANON = new Map([...CHANGEFREQS].map((c) => [c, c]));
 
 /**
  * Parse a sitemap document. Returns { kind: 'index', children } for a
  * <sitemapindex>, { kind: 'urlset', entries } for a <urlset> (each entry keeps
  * the sitemap's own lastmod / changefreq / priority, null when absent: S2), or
  * { kind: 'invalid' } for anything else (HTML, JSON, an empty body).
- * Regex-based so a 50,000-URL file parses fast without building a DOM.
+ * A linear scan (no DOM, no backtracking regex), so a 50,000-URL file parses
+ * fast and a malformed one can't stall the server.
+ *
+ * `onEntry(entry)`: stream the <url> entries instead of building the array
+ * (return false to stop; `stopped` is then true). Index children are capped
+ * at MAX_INDEX_CHILDREN (`childrenCut`): only MAX_SITEMAP_DOCS files are
+ * read per crawl anyway.
  */
-function parseSitemapXml(text) {
+const MAX_INDEX_CHILDREN = 5000;
+function parseSitemapXml(text, { onEntry = null } = {}) {
   const body = String(text || '');
-  if (/<(?:[\w-]+:)?sitemapindex\b/i.test(body)) {
-    const children = elementBlocks(body, 'sitemap').map((b) => tagValue(b, 'loc')).filter(Boolean);
-    return { kind: 'index', children, entries: [] };
-  }
-  if (/<(?:[\w-]+:)?urlset\b/i.test(body)) {
-    const entries = [];
-    for (const b of elementBlocks(body, 'url')) {
-      const loc = tagValue(b, 'loc');
-      if (!loc) continue;
-      const lastmodRaw = tagValue(b, 'lastmod');
-      const changefreqRaw = (tagValue(b, 'changefreq') || '').toLowerCase();
-      const priorityRaw = tagValue(b, 'priority');
-      const priorityNum = priorityRaw == null || priorityRaw === '' ? NaN : Number(priorityRaw);
-      entries.push({
-        loc,
-        lastmod: lastmodRaw ? lastmodRaw.slice(0, 40) : null,
-        changefreq: CHANGEFREQS.has(changefreqRaw) ? changefreqRaw : null,
-        priority: Number.isFinite(priorityNum) && priorityNum >= 0 && priorityNum <= 1 ? priorityNum : null,
-      });
+  const children = [];
+  const entries = [];
+  let childrenCut = false;
+  let isIndex = false;
+  // The root comes first, so by the first record the kind is known.
+  const { kind, stopped } = scanSitemap(body, (r) => {
+    if (isIndex) {
+      if (children.length >= MAX_INDEX_CHILDREN) { childrenCut = true; return false; }
+      const loc = fieldValue(r.loc, MAX_LOC_CHARS);
+      if (loc) children.push(detachString(loc));
+      return true;
     }
-    return { kind: 'urlset', children: [], entries };
-  }
+    const loc = fieldValue(r.loc, MAX_LOC_CHARS);
+    if (!loc) return true;
+    const lastmodRaw = fieldValue(r.lastmod, MAX_FIELD_CHARS);
+    const changefreqRaw = (fieldValue(r.changefreq, MAX_FIELD_CHARS) || '').toLowerCase();
+    const priorityRaw = fieldValue(r.priority, MAX_FIELD_CHARS);
+    const priorityNum = priorityRaw == null || priorityRaw === '' ? NaN : Number(priorityRaw);
+    const entry = {
+      loc,
+      lastmod: lastmodRaw ? detachString(lastmodRaw.slice(0, 40)) : null,
+      changefreq: CHANGEFREQ_CANON.get(changefreqRaw) || null,
+      priority: Number.isFinite(priorityNum) && priorityNum >= 0 && priorityNum <= 1 ? priorityNum : null,
+    };
+    if (onEntry) return onEntry(entry);
+    entries.push(entry);
+    return true;
+  }, (k) => { isIndex = k === 'index'; });
+  if (kind === 'index') return { kind: 'index', children, entries: [], childrenCut };
+  if (kind === 'urlset') return { kind: 'urlset', children: [], entries, stopped };
   return { kind: 'invalid', children: [], entries: [] };
 }
 
-// Read a response body as text, transparently un-gzipping a raw .xml.gz file
-// (a server that sends Content-Encoding: gzip is already decoded by fetch).
-async function readBodyText(res, maxBytes = MAX_SITEMAP_BYTES) {
-  if (res && typeof res.arrayBuffer === 'function') {
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
-      return zlib.gunzipSync(buf, { maxOutputLength: maxBytes }).toString('utf8');
+// ─── Bounded body reads ──────────────────────────────────────────────────────
+// Every response body is read through a byte counter that stops (and cancels
+// the download) at a limit. The limit applies to the bytes fetch hands us,
+// which are already DECODED when the server used Content-Encoding: gzip, so a
+// small compressed answer can't inflate past the limit either. (Content-Length
+// is not used to decide: with Content-Encoding it is the compressed size.)
+const MAX_HTML_BYTES = 5 * 1024 * 1024;      // a page; the rest of a bigger page is ignored
+const MAX_ROBOTS_BYTES = 512 * 1024;         // Google reads the first 500 KiB of robots.txt
+const MAX_ERROR_BODY_BYTES = 64 * 1024;      // enough to recognise a bot-protection page
+
+function toBuffer(chunk) {
+  if (Buffer.isBuffer(chunk)) return chunk;
+  if (typeof chunk === 'string') return Buffer.from(chunk, 'utf8');
+  if (chunk instanceof ArrayBuffer) return Buffer.from(chunk);
+  if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  return Buffer.from(String(chunk));
+}
+
+/**
+ * Read at most `maxBytes` of a response body. Returns { buf, truncated }.
+ * Works with a web ReadableStream (undici fetch), a Node stream / async
+ * iterable, or a plain object with arrayBuffer() / text() (test fakes).
+ */
+async function readBodyLimited(res, maxBytes) {
+  if (!res) return { buf: Buffer.alloc(0), truncated: false };
+  const body = res.body;
+  const chunks = [];
+  let total = 0;
+  let truncated = false;
+  const take = (chunk) => {
+    const b = toBuffer(chunk);
+    if (total + b.length > maxBytes) {
+      chunks.push(b.subarray(0, maxBytes - total));
+      total = maxBytes;
+      truncated = true;
+      return false;
     }
-    return buf.subarray(0, maxBytes).toString('utf8');
+    chunks.push(b);
+    total += b.length;
+    return true;
+  };
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && !take(value)) break;
+      }
+    } finally {
+      if (truncated) { try { await reader.cancel(); } catch { /* ignore */ } }
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+    return { buf: Buffer.concat(chunks, total), truncated };
   }
-  const t = await res.text();
-  return typeof t === 'string' ? t.slice(0, maxBytes) : '';
+  if (body && typeof body !== 'string' && typeof body[Symbol.asyncIterator] === 'function') {
+    for await (const chunk of body) {
+      if (!take(chunk)) break; // leaving the loop destroys / cancels the stream
+    }
+    return { buf: Buffer.concat(chunks, total), truncated };
+  }
+  if (typeof res.arrayBuffer === 'function') {
+    const b = toBuffer(await res.arrayBuffer());
+    return { buf: b.length > maxBytes ? b.subarray(0, maxBytes) : b, truncated: b.length > maxBytes };
+  }
+  if (typeof res.text === 'function') {
+    const t = await res.text();
+    const b = Buffer.from(typeof t === 'string' ? t : '', 'utf8');
+    return { buf: b.length > maxBytes ? b.subarray(0, maxBytes) : b, truncated: b.length > maxBytes };
+  }
+  return { buf: Buffer.alloc(0), truncated: false };
+}
+
+async function readTextLimited(res, maxBytes) {
+  const { buf } = await readBodyLimited(res, maxBytes);
+  return buf.toString('utf8');
+}
+
+// Free the connection of a response whose body we won't read.
+function discardBody(res) {
+  try { if (res && res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => {}); } catch { /* ignore */ }
+}
+
+/**
+ * Gunzip at most `maxBytes` of output. A gzip bomb stops at the limit (the
+ * inflater is destroyed), and a file cut short still yields what it holds.
+ */
+function gunzipLimited(buf, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const gz = zlib.createGunzip({ finishFlush: zlib.constants.Z_SYNC_FLUSH });
+    const chunks = [];
+    let total = 0;
+    let done = false;
+    const finish = () => { if (!done) { done = true; resolve(Buffer.concat(chunks, total)); } };
+    gz.on('data', (c) => {
+      if (done) return;
+      if (total + c.length >= maxBytes) {
+        chunks.push(c.subarray(0, maxBytes - total));
+        total = maxBytes;
+        finish();
+        gz.destroy();
+        return;
+      }
+      chunks.push(c);
+      total += c.length;
+    });
+    gz.on('end', finish);
+    gz.on('error', (err) => {
+      if (done) return;
+      if (total > 0) finish();
+      else { done = true; reject(err); }
+    });
+    gz.end(buf);
+  });
+}
+
+// Read a sitemap body as text, transparently un-gzipping a raw .xml.gz file
+// (a server that sends Content-Encoding: gzip is already decoded by fetch).
+// Both the download and the un-gzipped text stop at `maxBytes`.
+async function readBodyText(res, maxBytes = MAX_SITEMAP_BYTES) {
+  const { buf } = await readBodyLimited(res, maxBytes);
+  if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+    return (await gunzipLimited(buf, maxBytes)).toString('utf8');
+  }
+  return buf.toString('utf8');
+}
+
+// A URL shortened for a plain-language note (the full URL is in the rows).
+function shortUrl(u, max = 200) {
+  const v = String(u == null ? '' : u);
+  return v.length > max ? `${v.slice(0, max - 1)}…` : v;
 }
 
 function looksLikeSitemapUrl(url) {
@@ -448,10 +699,17 @@ function isSitemapFilePath(url) {
   try { return /\.xml(\.gz)?$/i.test(new URL(url).pathname); } catch { return false; }
 }
 
-// Could not tell this time (network, timeout, 5xx, bot block). A 404 or an
-// invalid file is a real answer.
+// Could not tell this time (network, timeout, 5xx, bot block, 429, or a
+// 401/403 from a WAF or CDN with no vendor signature). Only a 404 / 410, an
+// invalid file or a file read whole says what a sitemap lists. A 401/403 on a
+// location we only GUESSED (/sitemap.xml with no robots.txt line) is the
+// usual "no such file" answer of some hosts, so it is not an outage there.
+const SITEMAP_TRANSIENT_STATUSES = new Set([401, 403, 408, 425, 429]);
 function isTransientSitemapFailure(f) {
-  return !!f && f.kind === 'failed' && (!f.status || f.status >= 500 || !!f.blockedBy);
+  if (!f || f.kind !== 'failed') return false;
+  if (!f.status || f.status >= 500 || f.blockedBy) return true;
+  if (f.status === 429) return true;
+  return SITEMAP_TRANSIENT_STATUSES.has(f.status) && !f.guess;
 }
 
 /** Fetch and parse one sitemap document. Never throws. */
@@ -468,12 +726,18 @@ async function fetchSitemapDoc(url) {
     const ok = typeof res.ok === 'boolean' ? res.ok : (status >= 200 && status < 300);
     if (!ok) {
       let sample = '';
-      try { sample = (await res.text()).slice(0, 30000); } catch { /* ignore */ }
+      try { sample = await readTextLimited(res, MAX_ERROR_BODY_BYTES); } catch { /* ignore */ }
       return { kind: 'failed', children: [], entries: [], status, finalUrl, blockedBy: detectBotProtection(status, res.headers, sample) };
     }
+    // A challenge answered with 2xx (AWS WAF uses 202) is not a sitemap.
+    const challenge = detectChallengeHeaders(res.headers);
+    if (challenge) {
+      discardBody(res);
+      return { kind: 'failed', children: [], entries: [], status, finalUrl, blockedBy: challenge };
+    }
+    // Parsed by readSitemaps, which knows how many entries this file may add.
     const text = await readBodyText(res);
-    const parsed = parseSitemapXml(text);
-    return { ...parsed, status, finalUrl, blockedBy: null };
+    return { kind: 'text', text, children: [], entries: [], status, finalUrl, blockedBy: null };
   } catch (err) {
     return { kind: 'failed', children: [], entries: [], status: 0, finalUrl: url, blockedBy: null, error: friendlyFetchError(err, hostOf(url)) };
   } finally {
@@ -490,9 +754,20 @@ async function fetchSitemapDoc(url) {
  *   docsRead, skippedDocs, failed: [{ url, status, blockedBy, kind, error }]
  * `sameSite(url)` decides which child sitemaps and which <loc>s count.
  * `prefetched` maps a URL to an already-parsed document (the start URL in
- * sitemap mode), so it is not fetched twice.
+ * sitemap mode), so it is not fetched twice. `guess`: the seeds are guessed
+ * locations (/sitemap.xml with no robots.txt line), see
+ * isTransientSitemapFailure.
+ *
+ * The URL budget is shared fairly (S3): each file of a level may take its
+ * share of what is left (left / files still to read), so a 50,000-URL
+ * products file can't starve the small pages file read after it. What a
+ * file leaves unused passes to the files after it and to the next level.
+ * A file cut by its share counts as not read whole (skippedUrls), so the
+ * URLs it may still list are never called removed.
+ * Entries are compact { url, raw, lastmod, changefreq, priority, sitemapUrl }
+ * objects that hold no reference to the downloaded text.
  */
-async function readSitemaps(seedUrls, { sameSite, maxDocs = MAX_SITEMAP_DOCS, maxUrls = MAX_SITEMAP_URLS_PARSED, prefetched = null } = {}) {
+async function readSitemaps(seedUrls, { sameSite, maxDocs = MAX_SITEMAP_DOCS, maxUrls = MAX_SITEMAP_URLS_PARSED, prefetched = null, guess = false } = {}) {
   const lists = [];
   const failed = [];
   const visited = new Set();
@@ -517,29 +792,46 @@ async function readSitemaps(seedUrls, { sameSite, maxDocs = MAX_SITEMAP_DOCS, ma
     docsRead += todo.length;
 
     const results = new Array(todo.length).fill(null);
-    const processDoc = (u, i, doc) => {
+    const processDoc = (u, i, fetched) => {
+      // This file's share of the budget still left in this level.
+      const docsLeft = todo.length - i;
+      const share = Math.max(1, Math.floor((maxUrls - urlCount) / docsLeft));
+      const kept = [];
+      let cut = false;
+      const take = (e) => {
+        if (kept.length >= share || urlCount + kept.length >= maxUrls) { cut = true; return false; }
+        let abs;
+        try { const a = new URL(e.loc, fetched.finalUrl || u); a.hash = ''; abs = a.href; } catch { return true; }
+        if (abs.length > MAX_URL_CHARS) return true;
+        // `url` is the identity key (trailing slash stripped) used for
+        // de-duplication and diffs; `raw` is the URL as the sitemap wrote
+        // it, which is what gets fetched and stored (a site that serves
+        // /about/ 301s /about to it).
+        const norm = normalizeUrl(abs, abs);
+        if (!norm || seen.has(norm) || !sameSite(norm)) return true;
+        seen.add(norm);
+        kept.push({ url: norm, raw: abs === norm ? norm : abs, lastmod: e.lastmod, changefreq: e.changefreq, priority: e.priority, sitemapUrl: u });
+        return true;
+      };
+      // Downloaded text is parsed here, streaming, and stops at the share;
+      // an already-parsed document (the start URL in sitemap mode) is walked.
+      let doc = fetched;
+      if (fetched.kind === 'text') {
+        doc = { ...parseSitemapXml(fetched.text, { onEntry: take }), status: fetched.status, finalUrl: fetched.finalUrl, blockedBy: null };
+      } else if (fetched.kind === 'urlset') {
+        for (const e of fetched.entries) if (take(e) === false) break;
+      }
       if (doc.kind === 'urlset') {
-        const kept = [];
-        let cut = false;
-        for (const e of doc.entries) {
-          if (urlCount + kept.length >= maxUrls) { exact = false; cut = true; break; }
-          let abs;
-          try { const a = new URL(e.loc, doc.finalUrl || u); a.hash = ''; abs = a.href; } catch { continue; }
-          // `url` is the identity key (trailing slash stripped) used for
-          // de-duplication and diffs; `raw` is the URL as the sitemap wrote
-          // it, which is what gets fetched and stored (a site that serves
-          // /about/ 301s /about to it).
-          const norm = normalizeUrl(abs, abs);
-          if (!norm || seen.has(norm) || !sameSite(norm)) continue;
-          seen.add(norm);
-          kept.push({ ...e, url: norm, raw: abs });
-        }
+        if (cut) exact = false;
         urlCount += kept.length;
         // A file cut short by the budget was not read whole: what it no
         // longer shows us is not a removal.
-        results[i] = { ...doc, entries: kept, sitemapUrl: u, cut };
+        results[i] = { kind: 'urlset', entries: kept, sitemapUrl: u, cut };
+      } else if (doc.kind === 'index') {
+        if (doc.childrenCut) exact = false;
+        results[i] = { kind: 'index', children: doc.children, finalUrl: doc.finalUrl, sitemapUrl: u };
       } else {
-        results[i] = { ...doc, sitemapUrl: u };
+        results[i] = { kind: doc.kind, status: doc.status, blockedBy: doc.blockedBy, error: doc.error || null, entries: [], children: [], sitemapUrl: u };
       }
     };
 
@@ -577,7 +869,7 @@ async function readSitemaps(seedUrls, { sameSite, maxDocs = MAX_SITEMAP_DOCS, ma
         }
         childGroups.push(kids);
       } else {
-        failed.push({ url: r.sitemapUrl, status: r.status, blockedBy: r.blockedBy, kind: r.kind, error: r.error || null });
+        failed.push({ url: r.sitemapUrl, status: r.status, blockedBy: r.blockedBy, kind: r.kind, error: r.error || null, guess: guess && depth === 0 });
       }
     }
     level = interleave(childGroups);
@@ -735,6 +1027,7 @@ function friendlyFetchError(err, host) {
   if (/^SSRF: scheme not allowed/.test(msg)) return 'Only http and https addresses can be crawled.';
   if (/^SSRF: credentials/.test(msg)) return 'Addresses with a user name or password cannot be crawled.';
   if (/^SSRF: too many redirects/.test(msg)) return 'Too many redirects.';
+  if (msg === 'Redirect address too long') return 'The redirect address is too long.';
   if (/^SSRF: invalid URL/.test(msg)) return 'This is not a valid web address.';
   if (code === 'ECONNREFUSED') return 'The server refused the connection.';
   if (code === 'ECONNRESET' || code === 'UND_ERR_SOCKET') return 'The server closed the connection.';
@@ -762,7 +1055,35 @@ function httpReason(status) {
  * the vendors' specific values, so an ordinary 200 page on a Cloudflare site
  * (which also loads /cdn-cgi/challenge-platform scripts) is never "blocked".
  */
+function headerOf(headers, name) {
+  try {
+    const v = headers && typeof headers.get === 'function' ? headers.get(name) : null;
+    return v ? String(v).toLowerCase().trim() : '';
+  } catch { return ''; }
+}
+
+/**
+ * A challenge that vendors mark with an explicit header, whatever the status:
+ * AWS WAF answers a Challenge or CAPTCHA action with 202 / 405 and
+ * "x-amzn-waf-action: challenge|captcha"; Cloudflare marks its challenge
+ * pages "cf-mitigated: challenge". Ordinary pages never carry these.
+ */
+function detectChallengeHeaders(headers) {
+  const waf = headerOf(headers, 'x-amzn-waf-action');
+  if (waf === 'challenge' || waf === 'captcha') return 'AWS WAF';
+  if (headerOf(headers, 'cf-mitigated') === 'challenge') return 'Cloudflare';
+  return null;
+}
+
 function detectBotProtection(status, headers, body) {
+  const marked = detectChallengeHeaders(headers);
+  if (marked) return marked;
+  // Imperva's challenge / block page, which it may serve with a 200.
+  if (status >= 200 && status < 300) {
+    const head = String(body || '').slice(0, 30000).toLowerCase();
+    if (head.includes('request unsuccessful. incapsula incident id')) return 'Imperva';
+    return null;
+  }
   if (!(status === 403 || status === 429 || status === 503)) return null;
   const h = (name) => {
     try {
@@ -822,11 +1143,14 @@ async function fetchPage(url, { readXml = false } = {}) {
       const xmlish = /xml|text\/plain|gzip|octet-stream/i.test(contentType) || looksLikeSitemapUrl(finalUrl);
       if (readXml && xmlish) {
         try { body = await readBodyText(res); } catch { body = null; }
+      } else {
+        discardBody(res);
       }
       return { ...base, html: null, contentType, body };
     }
 
-    const html = await res.text();
+    // At most 5 MB of a page: links, title and tags are near the top.
+    const html = await readTextLimited(res, MAX_HTML_BYTES);
     // QA B102: the header form of "noindex" (see robotsSaysNoindex).
     const robotsTag = ((res.headers && res.headers.get && res.headers.get('x-robots-tag')) || '').toString();
     return { ...base, html, contentType, robotsTag };
@@ -889,7 +1213,7 @@ function extractLinksAndTitle(html, pageUrl, baseDomain, originScheme = null) {
     if (canonicalUrl) return;
     const rel = ($(el).attr('rel') || '').toLowerCase().split(/\s+/);
     const href = $(el).attr('href');
-    if (rel.includes('canonical') && href) {
+    if (rel.includes('canonical') && href && href.length <= MAX_URL_CHARS) {
       try { canonicalUrl = new URL(href.trim(), pageUrl).href; } catch { /* ignore a broken canonical */ }
     }
   });
@@ -901,7 +1225,7 @@ function extractLinksAndTitle(html, pageUrl, baseDomain, originScheme = null) {
   // to <a href> — same href/rel/target attribute handling applies.
   $('a[href], area[href]').each((_, el) => {
     const href = $(el).attr('href');
-    if (!href) return;
+    if (!href || href.length > MAX_URL_CHARS) return;
 
     // Honor rel="nofollow" — covers Cloudflare email-protection wrappers,
     // sponsored/ad links, and any link the site explicitly marks as not
@@ -1383,7 +1707,12 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
   const entered = normalizeUrl(sitemap.url, sitemap.url) || sitemap.url;
   const enteredHost = hostOf(entered);
   const findings = [];
-  const note = (s) => { if (findings.length < 12 && !findings.includes(s)) findings.push(s); };
+  // Notes are stored in the stats and in every history entry: keep them few
+  // and short, whatever a hostile site puts in its URLs.
+  const note = (s) => {
+    const t = String(s).length > MAX_FINDING_CHARS ? `${String(s).slice(0, MAX_FINDING_CHARS - 1)}…` : String(s);
+    if (findings.length < MAX_FINDINGS && !findings.includes(t)) findings.push(t);
+  };
 
   try {
     // robots.txt first: a site that disallows its start page is not crawled
@@ -1400,33 +1729,41 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
     }
 
     // ── 2. Fetch the entered URL (S1 sitemap detection, S8 final host) ─────
-    let start = await fetchPage(entered, { readXml: true });
+    // Fetched as entered (a site may serve /docs/ and 404 /docs); `entered`
+    // (trailing slash stripped) stays the identity key.
+    const enteredFetch = (() => {
+      try { const u = new URL(sitemap.url); u.hash = ''; return u.href; } catch { return entered; }
+    })();
+    let start = await fetchPage(enteredFetch, { readXml: true });
     if (start.error) {
       console.log(`[sitemap-crawler] start URL fetch failed (${start.error}), retrying in 3s...`);
       await new Promise((r) => setTimeout(r, 3000));
-      start = await fetchPage(entered, { readXml: true });
+      start = await fetchPage(enteredFetch, { readXml: true });
     }
 
     const startFinal = (!start.error && start.finalUrl) ? (normalizeUrl(start.finalUrl, start.finalUrl) || entered) : entered;
     // A sitemap is usually served as XML, but some servers label it text/html.
-    const startBody = start.body
+    let startBody = start.body
       || (start.html && /^\s*(<\?xml|<urlset|<sitemapindex)/i.test(start.html) ? start.html : null);
-    const startParsed = startBody ? parseSitemapXml(startBody) : null;
+    // Only the kind is needed here: readSitemaps parses the entries itself,
+    // streaming, within the URL budget.
+    const startParsed = startBody ? parseSitemapXml(startBody, { onEntry: () => false }) : null;
     const okStart = !start.error && start.statusCode >= 200 && start.statusCode < 300;
     const isSitemapFile = okStart && !!startParsed && startParsed.kind !== 'invalid';
-    const mode = isSitemapFile ? 'sitemap' : 'site';
+    // S5 in sitemap mode: a sitemap file behind bot protection is a BLOCKED
+    // crawl (previous results kept, "blocked by X"), like a blocked home page.
+    const startVendor = !start.error ? detectBotProtection(start.statusCode, start.headers, start.html || start.body || '') : null;
+    const sitemapFileBlocked = !isSitemapFile && isSitemapFilePath(entered) && !!startVendor;
+    const mode = isSitemapFile || sitemapFileBlocked ? 'sitemap' : 'site';
 
     // S1: an address that names a sitemap file is read as that file or the
     // crawl fails and says why. It never quietly becomes a whole-site crawl.
-    if (!isSitemapFile && isSitemapFilePath(entered)) {
-      const vendor = !start.error ? detectBotProtection(start.statusCode, start.headers, start.html || '') : null;
+    if (!isSitemapFile && !sitemapFileBlocked && isSitemapFilePath(entered)) {
       const why = start.error
         ? `${(start.errorReason || 'Could not connect to the server.').replace(/\.?$/, '.')}`
-        : vendor
-          ? `${vendor} blocked our crawler.`
-          : !okStart
-            ? `${httpReason(start.statusCode)}.`
-            : 'It is not a sitemap file. Enter the site address instead to crawl the whole site.';
+        : !okStart
+          ? `${httpReason(start.statusCode)}.`
+          : 'It is not a sitemap file. Enter the site address instead to crawl the whole site.';
       return await failCrawl(sitemap, {
         reason: `We could not read the sitemap file ${entered}. ${why}`,
         metricReason: 'sitemap_unreadable', startedAtMs, trigger, mode: 'sitemap',
@@ -1435,8 +1772,8 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
     const resolvedUrl = sameUrl(startFinal, entered) ? null : startFinal;
     if (resolvedUrl) {
       note(mode === 'sitemap'
-        ? `${entered} redirects to ${startFinal}. We read the sitemap from there.`
-        : `${entered} redirects to ${startFinal}, so we crawled ${hostOf(startFinal)}.`);
+        ? `${shortUrl(entered)} redirects to ${shortUrl(startFinal)}. We read the sitemap from there.`
+        : `${shortUrl(entered)} redirects to ${shortUrl(startFinal)}, so we crawled ${hostOf(startFinal)}.`);
     }
 
     const finalHost = hostOf(startFinal);
@@ -1463,9 +1800,16 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
     // ── 3. Read the sitemap(s) and robots.txt ──────────────────────────────
     let read;
     let robotsRules = [];
-    if (mode === 'sitemap') {
-      const prefetched = new Map([[startFinal, { ...startParsed, status: start.statusCode, finalUrl: startFinal }]]);
+    if (sitemapFileBlocked) {
+      read = { lists: [], urlCount: 0, exact: true, docsRead: 0, skippedDocs: 0, failed: [], readUrls: [], skippedUrls: [] };
+    } else if (mode === 'sitemap') {
+      const prefetched = new Map([[startFinal, { kind: 'text', text: startBody, status: start.statusCode, finalUrl: startFinal }]]);
       read = await readSitemaps([startFinal], { sameSite, prefetched, maxUrls: sitemapUrlBudget(maxPages) });
+      // The file's text (up to 50 MB) is not needed for the rest of the crawl.
+      prefetched.clear();
+      startBody = null;
+      start.body = null;
+      start.html = null;
       const firstUrl = read.lists.find((l) => l.entries.length)?.entries[0]?.url;
       const robotsOrigin = firstUrl ? new URL(firstUrl).origin : origin;
       ({ rules: robotsRules } = await fetchRobotsTxt(robotsOrigin));
@@ -1490,10 +1834,14 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
         // Try the usual locations one by one and name the one that worked.
         const fallbackTransient = [];
         for (const fbUrl of [`${origin}/sitemap.xml`, `${origin}/sitemap_index.xml`].filter((u) => !seeds.includes(u))) {
-          const fb = await readSitemaps([fbUrl], { sameSite, maxUrls: sitemapUrlBudget(maxPages) });
+          const fb = await readSitemaps([fbUrl], { sameSite, maxUrls: sitemapUrlBudget(maxPages), guess: true });
           if (fb.urlCount > 0) {
             if (seeds.length || invalid.length) note(`robots.txt did not point to a working sitemap, so we used ${fbUrl}.`);
-            read = fb;
+            // The sitemaps robots.txt names could not be read THIS time: the
+            // URLs only they listed are kept, not called removed, and this
+            // run is no baseline for change alerts.
+            const seedOutages = robotsRead ? robotsRead.failed.filter(isTransientSitemapFailure) : [];
+            read = seedOutages.length ? { ...fb, failed: [...fb.failed, ...seedOutages] } : fb;
             break;
           }
           // A 404 means "no sitemap here"; a 5xx, timeout or block means we
@@ -1504,18 +1852,19 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
         if (read.urlCount === 0 && fallbackTransient.length) {
           read = { ...read, failed: [...read.failed, ...fallbackTransient] };
           for (const f of fallbackTransient.slice(0, 2)) {
-            note(`Could not read the sitemap ${f.url} this time (${f.blockedBy ? `blocked by ${f.blockedBy}` : f.status ? httpReason(f.status) : f.error || 'no answer'}). URLs it listed before are kept.`);
+            note(`Could not read the sitemap ${shortUrl(f.url)} this time (${f.blockedBy ? `blocked by ${f.blockedBy}` : f.status ? httpReason(f.status) : f.error || 'no answer'}). URLs it listed before are kept.`);
           }
         }
       }
       // Problems with the sitemaps robots.txt names, even when a fallback worked.
       for (const f of (robotsRead ? robotsRead.failed : []).slice(0, 3)) {
         if (f.kind === 'failed' && seeds.includes(f.url)) {
+          const kept = isTransientSitemapFailure(f) ? ' URLs it listed before are kept.' : '';
           note(f.blockedBy
-            ? `${f.blockedBy} blocked our crawler from reading ${f.url}.`
-            : `Could not read the sitemap ${f.url} (${f.status ? httpReason(f.status) : f.error || 'no answer'}).`);
+            ? `${f.blockedBy} blocked our crawler from reading ${shortUrl(f.url)}.${kept}`
+            : `Could not read the sitemap ${shortUrl(f.url)} (${f.status ? httpReason(f.status) : f.error || 'no answer'}).${kept}`);
         } else if (f.kind === 'invalid' && seeds.includes(f.url)) {
-          note(`${f.url} is not a valid sitemap file.`);
+          note(`${shortUrl(f.url)} is not a valid sitemap file.`);
         }
       }
     }
@@ -1523,10 +1872,9 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
 
     // Sitemap entries in round-robin order across child sitemaps (S3).
     const sitemapOrder = [];
-    const sitemapMeta = new Map(); // url → { lastmod, changefreq, priority, sitemapUrl }
+    const sitemapMeta = new Map(); // url → { url, raw, lastmod, changefreq, priority, sitemapUrl }
     {
-      const perList = read.lists.map((l) => l.entries.map((e) => ({ ...e, sitemapUrl: l.sitemapUrl })));
-      for (const e of interleave(perList)) {
+      for (const e of interleave(read.lists.map((l) => l.entries))) {
         if (sitemapMeta.has(e.url)) continue;
         sitemapMeta.set(e.url, e);
         sitemapOrder.push(e);
@@ -1542,7 +1890,10 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
         }
       }
     }
-    const sitemapsUsed = read.lists.map((l) => l.sitemapUrl).slice(0, 10);
+    const sitemapsUsed = read.lists.map((l) => l.sitemapUrl).slice(0, 10).map((u) => shortUrl(u, 500));
+    // The per-file lists are no longer needed (sitemapMeta holds the same
+    // entries): let them go before the long page-checking phase.
+    read.lists = null;
 
     // ── 4. Queue: sitemap URLs first (depth 0), then links (site mode) ────
     const visited = new Set();
@@ -1550,13 +1901,23 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
     const queue = []; // { url, depth, inSitemap, from }
     let qi = 0;
     let robotsBlockedInSitemap = 0;
+    // A crawl checks at most maxPages URLs, and each queue item it takes
+    // either becomes a row or was already checked as another URL's redirect
+    // target (at most maxPages of those). Entries past that reach get no
+    // queue item (memory on huge sitemaps); they stay in sitemapMeta and
+    // count as listed but not checked.
+    const seedReach = 2 * maxPages + 2;
+    const unreached = []; // references into sitemapMeta, for the "skipped" count
     for (const e of sitemapOrder) {
       if (queued.has(e.url)) continue;
       if (shouldSkipUrl(e.url)) continue;
       if (!isAllowedByRobots(new URL(e.raw || e.url).pathname, robotsRules)) { robotsBlockedInSitemap++; continue; }
+      if (queue.length >= seedReach) { unreached.push(e); continue; }
       queue.push({ url: e.url, fetchUrl: e.raw || e.url, depth: 0, inSitemap: true, from: e.sitemapUrl });
       queued.add(e.url);
     }
+    // Only sitemapMeta lookups are needed from here on.
+    sitemapOrder.length = 0;
     if (robotsBlockedInSitemap > 0) {
       note(`${robotsBlockedInSitemap.toLocaleString('en-US')} URL${robotsBlockedInSitemap === 1 ? '' : 's'} in the sitemap ${robotsBlockedInSitemap === 1 ? 'is' : 'are'} blocked by robots.txt, so we did not check ${robotsBlockedInSitemap === 1 ? 'it' : 'them'}.`);
     }
@@ -1567,6 +1928,13 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
     let blockedVendor = null;
     let startBlocked = false;
     let crawlDiag;
+    if (sitemapFileBlocked) {
+      // Nothing was read: a blocked crawl that keeps the previous results.
+      startBlocked = true;
+      counters.blocked++;
+      if (startVendor === 'rate limiting') counters.rateLimited++;
+      else blockedVendor = startVendor;
+    }
 
     // item.url is the identity key; item.fetchUrl the URL as listed / linked /
     // served, which is what a row stores. item.metaKey: the sitemap entry
@@ -1772,7 +2140,7 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
       // (unreachable: sitemap mode requires an OK start)
     }
 
-    if (mode === 'sitemap' && sitemapOrder.length === 0) {
+    if (mode === 'sitemap' && !sitemapFileBlocked && sitemapMeta.size === 0) {
       return await failCrawl(sitemap, {
         reason: `The sitemap file lists no URLs on ${stripWww(enteredHost)}. A sitemap can only list pages of its own site.`,
         metricReason: 'empty_sitemap', startedAtMs, trigger, mode: 'sitemap',
@@ -1842,7 +2210,7 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
     const checkedUrls = new Set(rows.map((r) => keyOf(r.url)));
     // Still listed or linked but not checked this time (page cap): neither
     // checked nor removed. Only a URL found nowhere this crawl is "removed".
-    const knownUrls = new Set([...queued, ...sitemapMeta.keys()]);
+    const isKnown = (k) => queued.has(k) || sitemapMeta.has(k);
     // A sitemap file that could not be read this time (timeout, 5xx, block)
     // or was left unread by the size budget says nothing about the URLs it
     // listed before: keep those rows (up to the page cap), never call them
@@ -1868,7 +2236,7 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
     } else {
       for (const prev of previousPages) {
         const k = keyOf(prev.url);
-        if (checkedUrls.has(k) || knownUrls.has(k)) continue;
+        if (checkedUrls.has(k) || isKnown(k)) continue;
         if (unreadOk && prev.inSitemap && prev.discoveredFrom && !readDocs.has(prev.discoveredFrom)) {
           if (carryBudget > 0) { carryBudget--; carryForward(prev); }
           continue;
@@ -1884,6 +2252,7 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
 
     let skipped = 0;
     for (let i = qi; i < queue.length; i++) if (!visited.has(queue[i].url)) skipped++;
+    for (const e of unreached) if (!visited.has(e.url) && !queued.has(e.url)) skipped++;
     const truncated = !crawlBlocked && visited.size >= maxPages && skipped > 0;
     const totalDiscovered = checked + skipped;
     // The last crawl that produced results (a failed crawl overwrites
@@ -2281,6 +2650,8 @@ module.exports = {
     classifyRobotsSitemapLines, detectBotProtection, collapseIndexFile, nextScheduledCrawl,
     fetchRobotsTxt, fetchSitemapXml, fetchPage, httpGet, httpGetTracked, resolveHost, nowMs,
     backoffNextCrawl, countActiveCrawls, MAX_SITEMAP_DOCS, MAX_SITEMAP_DEPTH, MAX_SITEMAP_SEEDS,
+    readBodyLimited, readBodyText, gunzipLimited, isTransientSitemapFailure, detectChallengeHeaders,
+    sitemapUrlBudget, MAX_SITEMAP_BYTES, MAX_HTML_BYTES, MAX_ROBOTS_BYTES, MAX_INDEX_CHILDREN, MAX_URL_CHARS,
   },
   __setTestDeps,
   __resetTestDeps,

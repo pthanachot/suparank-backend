@@ -206,8 +206,15 @@ function presentCrawlError(msg) {
   return msg;
 }
 
+// S33: labels saved before this release by the old code are the punycode
+// host (xn--r8jz45g.jp); show the Unicode name the user typed.
+function presentLabel(label) {
+  if (typeof label !== 'string' || !/(^|\.)xn--/i.test(label) || /\s/.test(label)) return label;
+  try { return domainToUnicode(label) || label; } catch { return label; }
+}
+
 function presentSitemap(doc) {
-  return doc ? { ...doc, crawlError: presentCrawlError(doc.crawlError) } : doc;
+  return doc ? { ...doc, label: presentLabel(doc.label), crawlError: presentCrawlError(doc.crawlError) } : doc;
 }
 
 // Rows saved by the old crawler carry invented metadata (the crawl date,
@@ -665,5 +672,5 @@ module.exports = {
   triggerCrawl,
   exportXml,
   // Exposed for unit tests.
-  _internals: { parseSitemapInput, siteKeyOf, findDuplicate, cleanLabel, nextCrawlFor, InputError, presentCrawlError, presentPage },
+  _internals: { parseSitemapInput, siteKeyOf, findDuplicate, cleanLabel, nextCrawlFor, InputError, presentCrawlError, presentPage, presentSitemap, presentLabel },
 };

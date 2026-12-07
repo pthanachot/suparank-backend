@@ -505,6 +505,75 @@ test('R2-B D1: a PATCH answer shows old error text in plain words', async (t) =>
   assert.equal(res.body.sitemap.crawlError, 'We could not find ftp. Check the address.');
 });
 
+// ─── Low items ──────────────────────────────────────────────────────────────
+
+test('S32: a one-page site completes with its one page and a plain note', async () => {
+  const sm = await Sitemap.create({ organizationId: oid(), workspaceId: oid(), url: 'https://one.test' });
+  __setTestDeps({
+    fetchImpl: async (url) => {
+      if (url.endsWith('/robots.txt')) return notFound();
+      if (url.endsWith('.xml')) return notFound();
+      return html('<title>Example Domain</title><p>Only page.</p><a href="https://www.iana.org/domains/example">More</a>');
+    },
+  });
+  await crawlSite(sm._id, { maxPages: 20 });
+  const s = await Sitemap.findById(sm._id).lean();
+  assert.equal(s.crawlStatus, 'completed');
+  assert.equal(s.crawlError, null);
+  assert.equal(s.crawlStats.totalFound, 1);
+  assert.ok(s.crawlStats.findings.some((f) => f.startsWith('We found only the home page.')));
+  const r = await rows(sm._id);
+  assert.deepEqual(r.map((p) => p.fetchStatus), ['ok']);
+});
+
+test('S29: each history entry keeps samples of what that run found', async () => {
+  const sm = await Sitemap.create({ organizationId: oid(), workspaceId: oid(), url: 'https://hist.test' });
+  let list = ['a', 'b', 'c'];
+  __setTestDeps({
+    fetchImpl: async (url) => {
+      if (url.endsWith('/robots.txt')) return html('User-agent: *\nAllow: /');
+      if (url === 'https://hist.test/sitemap.xml') return xml(urlset(list.map((x) => ({ loc: `https://hist.test/${x}` }))));
+      if (url.endsWith('.xml')) return notFound();
+      if (url === 'https://hist.test/broken') return notFound();
+      return html('<title>x</title>');
+    },
+  });
+  await crawlSite(sm._id, { maxPages: 20 });
+  list = ['a', 'b', 'd', 'broken'];
+  await crawlSite(sm._id, { maxPages: 20 });
+  const h = (await Sitemap.findById(sm._id).lean()).crawlHistory[0];
+  assert.deepEqual(h.newSample.sort(), ['https://hist.test/broken', 'https://hist.test/d']);
+  assert.deepEqual(h.removedSample, ['https://hist.test/c']);
+  assert.deepEqual(h.errorSample, ['https://hist.test/broken']);
+});
+
+test('S33: a punycode label saved by the old code shows in Unicode', () => {
+  const { presentSitemap, presentLabel } = controller._internals;
+  assert.equal(presentSitemap({ label: 'xn--r8jz45g.jp' }).label, '例え.jp');
+  assert.equal(presentLabel('My xn-- notes'), 'My xn-- notes');
+  assert.equal(presentLabel('The Verge (news)'), 'The Verge (news)');
+});
+
+test('S34: sitemap files are requested with no-cache headers', async () => {
+  const sm = await Sitemap.create({ organizationId: oid(), workspaceId: oid(), url: 'https://news.test' });
+  const seen = [];
+  __setTestDeps({
+    fetchImpl: async (url, opts = {}) => {
+      if (url.endsWith('.xml')) seen.push(opts.headers || {});
+      if (url.endsWith('/robots.txt')) return html('User-agent: *\nAllow: /');
+      if (url === 'https://news.test/sitemap.xml') return xml(urlset([{ loc: 'https://news.test/a' }]));
+      if (url.endsWith('.xml')) return notFound();
+      return html('<title>x</title>');
+    },
+  });
+  await crawlSite(sm._id, { maxPages: 5 });
+  assert.ok(seen.length > 0);
+  for (const h of seen) {
+    assert.equal(h['Cache-Control'], 'no-cache');
+    assert.equal(h.Pragma, 'no-cache');
+  }
+});
+
 // ─── helpers ────────────────────────────────────────────────────────────────
 
 function reqFor(sm, query = {}) {

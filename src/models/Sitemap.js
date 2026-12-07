@@ -54,6 +54,10 @@ const crawlHistoryEntrySchema = new mongoose.Schema({
   pageCount: { type: Number, default: 0 },
   // 'completed' | 'blocked': a blocked run is never the baseline for change alerts.
   status: { type: String, default: null },
+  // S29: up to 20 URLs of each kind this run found (absent on older entries).
+  newSample: { type: [String], default: undefined },
+  removedSample: { type: [String], default: undefined },
+  errorSample: { type: [String], default: undefined },
 }, { _id: false });
 
 // ─── Main schema ──────────────────────────────────────────────────────────────

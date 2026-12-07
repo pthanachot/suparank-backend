@@ -137,9 +137,16 @@ test('a failed crawl emits an error metric tagged with the reason', async () => 
     },
   });
 
+  // S32: a one-page site is a valid result on its first crawl...
   await crawlSite(sm._id, { maxPages: 10 });
-
   assert.equal(metrics.length, 1);
-  assert.equal(metrics[0].status, 'error');
-  assert.equal(metrics[0].reason, 'no_internal_links');
+  assert.equal(metrics[0].status, 'completed');
+
+  // ...but a link-less home page after a crawl that found more pages is a
+  // failure that keeps the earlier rows.
+  await CrawlPage.insertMany(['https://mf.test/a', 'https://mf.test/b'].map((url) => ({ sitemapId: sm._id, url, statusCode: 200, fetchStatus: 'ok', diffStatus: 'unchanged' })));
+  await crawlSite(sm._id, { maxPages: 10 });
+  assert.equal(metrics.length, 2);
+  assert.equal(metrics[1].status, 'error');
+  assert.equal(metrics[1].reason, 'no_internal_links');
 });

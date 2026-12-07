@@ -173,11 +173,12 @@ test('a robots.txt listing many Sitemap directives is bounded to MAX_SITEMAP_SEE
 
 // ─── finding J: failed crawls back off, give up, and reset on success ────────────
 
-// A homepage that returns link-less HTML with no sitemap seeds hits the
-// "no internal links" error exit WITHOUT the 3s homepage-retry sleep.
+// A robots.txt that disallows the whole site fails the crawl at the start
+// check, WITHOUT the 3s homepage-retry sleep. (A link-less home page used to
+// be the trigger; since S32 a one-page site is a valid result.)
 function failingSite(host) {
   return async (url) => {
-    if (url.endsWith('/robots.txt')) return htmlResp('User-agent: *\nAllow: /');
+    if (url.endsWith('/robots.txt')) return htmlResp('User-agent: *\nDisallow: /');
     if (url.endsWith('/sitemap.xml')) return notFound();
     if (url === `https://${host}/`) return htmlResp('<title>Empty</title>');
     return notFound();

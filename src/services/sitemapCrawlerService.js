@@ -39,6 +39,7 @@ const REQUEST_DELAY_MS = 100;
 const REQUEST_TIMEOUT_MS = 20000;
 const PROGRESS_SAVE_INTERVAL = 10;
 const MAX_CRAWL_HISTORY = 10; // keep last N crawl runs
+const HISTORY_SAMPLE = 20; // URLs kept per list (new / removed / errors) in each history entry
 // Sitemap reading budget, per crawl (was per seed). Bounds a hostile or huge
 // sitemapindex: at most this many sitemap documents are fetched per crawl.
 const MAX_SITEMAP_DOCS = 50;
@@ -461,7 +462,7 @@ async function fetchSitemapDoc(url) {
     const { res, finalUrl } = await httpGetTracked(url, {
       signal: controller.signal,
       // S34: always ask for a fresh copy of the sitemap.
-      headers: { 'User-Agent': BOT_UA, 'Accept': 'application/xml, text/xml;q=0.9, */*;q=0.5', 'Cache-Control': 'no-cache' },
+      headers: { 'User-Agent': BOT_UA, 'Accept': 'application/xml, text/xml;q=0.9, */*;q=0.5', 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' },
     });
     const status = res.status || 0;
     const ok = typeof res.ok === 'boolean' ? res.ok : (status >= 200 && status < 300);
@@ -806,7 +807,7 @@ async function fetchPage(url, { readXml = false } = {}) {
         'Accept': readXml
           ? 'text/html,application/xhtml+xml,application/xml;q=0.9,text/xml;q=0.9,*/*;q=0.8'
           : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        ...(readXml ? { 'Cache-Control': 'no-cache' } : {}),
+        ...(readXml ? { 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' } : {}),
       },
     });
     const responseTimeMs = Date.now() - startTime;
@@ -1614,12 +1615,22 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs }) {
               metricReason: 'sitemap_unavailable', startedAtMs, trigger,
             });
           }
-          // Frameset sites, SPAs / JS-rendered apps: fail loudly rather than
-          // completing with a misleading 1-URL "successful" sitemap.
-          return await failCrawl(sitemap, {
-            reason: 'No internal links discovered. The site may be JavaScript-rendered or use non-standard navigation.',
-            metricReason: 'no_internal_links', startedAtMs, clearPages: true, trigger,
+          // S32: a real one-page site is a valid result (1 page), not an
+          // error. If an earlier crawl found more pages, a link-less home page
+          // is more likely a broken or JavaScript-only render this time: keep
+          // the earlier results instead of reporting every page removed.
+          const earlierLive = await CrawlPage.countDocuments({
+            sitemapId: sitemap._id,
+            diffStatus: { $ne: 'removed' },
+            fetchStatus: { $nin: ['redirect', 'error', 'blocked'] },
           });
+          if (earlierLive > 1) {
+            return await failCrawl(sitemap, {
+              reason: 'The home page had no links to other pages this time, and we found no sitemap. Your previous results are kept. If the site now builds its links with JavaScript, add a sitemap.xml.',
+              metricReason: 'no_internal_links', startedAtMs, trigger,
+            });
+          }
+          note('We found only the home page. It has no links to other pages on this site and we found no sitemap. If the site builds its links with JavaScript, add a sitemap.xml so we can list its pages.');
         }
         if (!outcome || outcome.kind !== 'ok') {
           const row = rows[rows.length - 1];
@@ -1799,7 +1810,17 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs }) {
       await CrawlPage.insertMany(crawlPageDocs, { ordered: false });
     }
 
-    const historyEntry = { crawledAt: now, stats: { ...stats }, pageCount: counters.ok, status: crawlBlocked ? 'blocked' : 'completed' };
+    // S29: a short sample of what this run found, so a past run can be opened.
+    const sampleOf = (pred) => crawlPages.filter(pred).slice(0, HISTORY_SAMPLE).map((p) => p.url);
+    const historyEntry = {
+      crawledAt: now,
+      stats: { ...stats },
+      pageCount: counters.ok,
+      status: crawlBlocked ? 'blocked' : 'completed',
+      newSample: sampleOf((p) => p.diffStatus === 'new'),
+      removedSample: sampleOf((p) => p.diffStatus === 'removed'),
+      errorSample: sampleOf((p) => p.diffStatus !== 'removed' && (p.fetchStatus === 'error' || p.fetchStatus === 'blocked')),
+    };
     const newHistory = [historyEntry, ...(sitemap.crawlHistory || [])].slice(0, MAX_CRAWL_HISTORY);
 
     const blockedMessage = crawlBlocked

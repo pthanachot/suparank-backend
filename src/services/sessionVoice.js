@@ -169,6 +169,36 @@ function cleanedWordLists(settings, vocab) {
   };
 }
 
+/**
+ * A stored voice's settings as the editor's AI reads them: complete and in
+ * range (voiceSettings), with the word lists cleaned the way
+ * sessionVoicePayload cleans them (the perspective's own words leave Never
+ * use; a word in both lists leaves Always use). `leftOut` names the words
+ * that cleaning dropped. Added for the voice Duplicate (round 3 trace, D7):
+ * a copy of an older voice whose lists clash keeps everything but the
+ * clashing words. sessionVoicePayload does not use it.
+ * @returns {{ settings: object, leftOut: string[] }}
+ */
+function cleanVoiceSettings(raw) {
+  const settings = voiceSettings(raw);
+  const lists = cleanedWordLists(settings, {});
+  const keptUse = new Set(lists.voiceUse.map(lower));
+  const keptAvoid = new Set(lists.voiceAvoid.map(lower));
+  const leftOut = new Map();
+  for (const w of settings.useWords) if (!keptUse.has(lower(w))) leftOut.set(lower(w), w);
+  for (const w of settings.avoidWords) if (!keptAvoid.has(lower(w))) leftOut.set(lower(w), w);
+  return {
+    settings: { ...settings, useWords: lists.voiceUse, avoidWords: lists.voiceAvoid },
+    leftOut: [...leftOut.values()],
+  };
+}
+
+/** A word list that bans the reader's pronoun ("you", "your", ...). */
+const READER_WORDS = new Set(['you', 'your', 'yours', 'yourself', 'yourselves']);
+function bansReaderWords(words) {
+  return Array.isArray(words) && words.some((w) => typeof w === 'string' && READER_WORDS.has(w.trim().toLowerCase()));
+}
+
 function guideFrom(generate, input, stored, what) {
   try {
     const md = generate(input);
@@ -199,8 +229,11 @@ function sessionVoicePayload(brandVoice, avatar) {
   const parts = [];
   if (voice) {
     const stored = typeof voice.content === 'string' ? voice.content : '';
+    // Round 3 trace (N3): a writer avatar that bans "you" makes the session's
+    // rules third person for the reader; the voice guide must say the same.
+    const readerBanned = bansReaderWords(lists.avatarAvoid);
     const md = hasSettings
-      ? guideFrom(generateBrandVoiceMarkdown, { ...settings, useWords: lists.voiceUse, avoidWords: lists.voiceAvoid }, stored, 'brand voice')
+      ? guideFrom((input) => generateBrandVoiceMarkdown(input, { readerBanned }), { ...settings, useWords: lists.voiceUse, avoidWords: lists.voiceAvoid }, stored, 'brand voice')
       : stored;
     if (md.trim()) parts.push(md);
   }
@@ -401,6 +434,10 @@ function briefVoiceConflict(briefText, rules, { formalityFromAvatar = false } = 
   const p = rules.perspective;
   if (PERSPECTIVES.includes(p)) {
     const asked = askedPerspectives(text);
+    // Round 3 trace (N2): a "we" voice speaks to the reader as "you" unless
+    // it bans "you", so a brief that asks for second person is no clash
+    // (the engine's voice/conflict.go says the same).
+    if (p === 'we' && !bansReaderWords(rules.avoidWords)) asked.delete('you');
     if (asked.size > 0 && !asked.has(p)) {
       const ask = PERSPECTIVES.find((a) => asked.has(a));
       lines.push(`Your brief asks for ${ASK_LABEL[ask]}. Your brand voice uses "${p}".`);
@@ -443,6 +480,7 @@ module.exports = {
   avatarSetsFormality,
   validAvatarId,
   voiceSettings,
+  cleanVoiceSettings,
   wordList,
   VOICE_CONFLICT_CODE,
   PERSPECTIVE_WORDS,

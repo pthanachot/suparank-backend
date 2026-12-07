@@ -148,9 +148,21 @@ function nextLine({ code, kind, requested, partial, interrupted = false }) {
   if (kind === 'facts' && FACT_CODES.test(code || '')) return requested > 1 ? 'Try asking for 1 statistic.' : 'Try naming a section.';
   if (kind === 'links' && LINK_CODES.test(code || '')) return 'Try naming the words to link.';
   if (code === 'scope_outside') return 'Try again, or pick the part in “Apply to”.';
-  if (partial) return 'Run the command again to finish.';
+  // Brand Voice round 3: "/writer-tone: 'the AI made 1 edit… Run the command
+  // again to finish', when it had finished." A partial run whose reason is a
+  // rule the command keeps to (one of its edits was refused by design) is not
+  // finished by running it again: the rule says why, and nothing more is
+  // suggested. Short counts, failing edits and cut-off runs still are.
+  // Round 3 trace (Writer-tone-D2): an edit that missed its text (not found,
+  // found twice, sent unreadably) is a failure, not a rule: running it again
+  // can finish it.
+  // Round 2 trace: a code with no reason sentence of its own (no_change,
+  // truncated_rewrite, ...) is not a rule either.
+  if (partial) return !code || RETRYABLE_PARTIAL_CODES.has(code) || !refusalReasonText(code) ? 'Run the command again to finish.' : '';
   return 'Try naming a section.';
 }
+
+const RETRYABLE_PARTIAL_CODES = new Set(['edit_failures', 'unfinished', 'not_found', 'ambiguous', 'block_not_found', 'invalid_input']);
 
 /**
  * Brand Voice QA (D4): why a /writer-tone run that changed formatting only was

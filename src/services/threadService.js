@@ -747,9 +747,36 @@ function commandInstruction(text) {
  * as what the writer did: the label the history shows (clientUserText) and the
  * words they typed with it, never the prompt.
  */
+// Brand Voice round 3 (C1): an assistant row whose change the writer undid
+// (meta.runState, POST /ai/run-state or a version restore) is replayed as a
+// note, never as its text: a fresh session that read the undone rewrite or
+// section copied it back word for word ("Reused") or planned around it
+// ("Blocked"). A partly undone change keeps its text after the note: some of
+// it is still in the article. Parenthetical reported speech (CAVEAT-1).
+const UNDONE_REPLY_NOTE = '(the writer undid this change: it is not in the article now. Its text is left out on purpose. '
+  + 'Do not make this change again, and do not reuse its wording, unless the writer asks for it again.)';
+const PARTLY_UNDONE_REPLY_NOTE = '(the writer undid part of this change: the article as it is now shows what was kept. '
+  + 'Do not redo the undone part unless the writer asks for it again.)';
+const NOT_APPLIED_REPLY_NOTE = '(this change never reached the article: the edits were not applied.)';
+// A run the writer stopped and reverted, or whose edits never reached the
+// editor (meta.reverted): not in the article, so not replayed as written.
+const REVERTED_REPLY_NOTE = '(this run was stopped and its changes were reverted, or never reached the article: they are not in the article now. '
+  + 'Its text is left out on purpose. Do not make these changes again unless the writer asks for them again.)';
+
 function replayText(m) {
   const meta = m.meta || {};
   const channel = meta.channel || '';
+  if (m.kind === 'assistant') {
+    if (meta.runState === 'undone') return UNDONE_REPLY_NOTE;
+    if (meta.runState === 'partly_undone') return `${PARTLY_UNDONE_REPLY_NOTE}\n\n${m.text}`;
+    if (meta.reverted === true && meta.runState !== 'applied') return REVERTED_REPLY_NOTE;
+    // Round 2 trace: a stopped-and-reverted run whose change came back (the
+    // editor reported it applied) replays without its "reverted" marker.
+    if (meta.reverted === true && meta.runState === 'applied') return (m.text || '').replace(REVERTED_MARK_RE, '');
+    // A run that wrote edits the article never received (a save that
+    // failed) must not read as a change that landed.
+    if (meta.runState === 'not_applied' && Number(meta.docWrites) > 0) return `${NOT_APPLIED_REPLY_NOTE}\n\n${m.text}`;
+  }
   if (channel === 'steer') {
     // Review fidelity CAVEAT-2: a steer the engine provably DROPPED must not
     // replay as if it was followed — the model would claim compliance with an
@@ -1484,6 +1511,8 @@ async function pruneArchivedThreads() {
 }
 
 module.exports = {
+  // For tests: how one stored row is replayed to the AI.
+  _replayText: replayText,
   getOrCreateActiveThread,
   appendMessage,
   markSteersApplied,

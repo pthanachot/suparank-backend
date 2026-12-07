@@ -170,10 +170,45 @@ const VOICE_PRECEDENCE = 'Follow these style rules in everything you write: tone
 
 const PERSPECTIVE_RULES = {
   you: 'Second person: speak to the reader directly as "you" and "your". Make it personal.',
-  we: 'First person plural: write as the brand team, using "we", "our" and "us". Make "we" the main voice of the text.',
+  we: 'First person plural: write as the brand, using "we", "our" and "us". Make "we" the main voice of the text.',
   they: 'Third person: write about users, teams and organizations as "they", "their" and "them". '
     + 'Do not speak to the reader as "you", and do not write as "we".',
 };
+
+// Round 3 (M5): who each pronoun means. A "we" voice turned the reader into
+// the brand ("It lets our team update deals anywhere", "pick the best CRM for
+// us") and added claims ("We can help close deals faster"). `brand` is the
+// brand's name when known, else a description of it.
+// "yourselves" too, as sessionVoice's bansReaderWords and the engine count it.
+const READER_WORDS_BANNED = ['you', 'your', 'yours', 'yourself', 'yourselves'];
+
+function perspectiveDetails(perspective, { brand, avoidsYou }) {
+  if (perspective === 'we') {
+    const lines = [
+      `"We", "our" and "us" always mean ${brand}. They never mean the reader.`,
+      avoidsYou
+        // Examples stay topic-free: this guide shapes every article of the
+        // voice, and a CRM example leaked into others would read as off-topic.
+        ? 'This voice never uses "you" or "your". Name the reader in the third person instead, such as "readers", "teams" or "their team".'
+        : 'The reader\'s own actions, needs and choices stay the reader\'s. Write "your team" or "your business", never "our team".',
+      'Never write "for us", "helps us", "our team" or "our customers" about the reader\'s business.',
+      'Never add a claim about what the brand offers or can do. Say only what the brief or the user gives you.',
+    ];
+    return lines;
+  }
+  if (perspective === 'they') {
+    return [
+      '"They", "their" and "them" mean the people the text is about, such as customers, teams or users.',
+      'The reader is never "you". The brand is never "we". Name the brand when the text must mention it.',
+      'Never add a claim about what the brand offers or can do.',
+    ];
+  }
+  return [
+    '"You" and "your" always mean the reader.',
+    `If the text speaks for the brand, "we", "our" and "us" mean ${brand}. They never mean the reader.`,
+    'Never add a claim about what the brand offers or can do.',
+  ];
+}
 
 const SENTENCE_STYLE_RULES = {
   short: 'Short & punchy: keep the average sentence to 12 words or fewer, and never write a sentence over 20 words. One idea per sentence.',
@@ -193,9 +228,13 @@ const FORMATTING_RULES = {
 /**
  * Generate brand_voice.md from settings.
  * @param {Object} s - settings { formality, warmth, humor, technicality, perspective, sentenceStyle, formattingHabits, useWords, avoidWords }
+ * @param {Object} [opts]
+ * @param {string} [opts.brandName] - the brand's name, when known: the
+ *   perspective lines then say who "we" is by name (round 3, M5). Without it
+ *   they say "the brand (the company this content is published for)".
  * @returns {string} Markdown content
  */
-function generateBrandVoiceMarkdown(s) {
+function generateBrandVoiceMarkdown(s, { brandName, readerBanned = false } = {}) {
   const settings = s || {};
   const lines = ['# Brand Voice Guide', '', VOICE_PRECEDENCE, ''];
 
@@ -207,8 +246,18 @@ function generateBrandVoiceMarkdown(s) {
   }
 
   const perspective = PERSPECTIVE_RULES[settings.perspective] ? settings.perspective : 'you';
+  const name = typeof brandName === 'string' ? brandName.replace(/\s+/g, ' ').trim().slice(0, 60) : '';
+  const avoidKeys = new Set(normalizeWordList(settings.avoidWords).map((w) => w.toLowerCase()));
   lines.push('## Perspective');
   lines.push(PERSPECTIVE_RULES[perspective]);
+  for (const line of perspectiveDetails(perspective, {
+    brand: name ? `${name}, the brand` : 'the brand (the company this content is published for)',
+    // readerBanned: the session's writer avatar bans "you" (round 3 trace N3),
+    // so the reader is written in the third person, as the engine's rules say.
+    avoidsYou: readerBanned === true || READER_WORDS_BANNED.some((w) => avoidKeys.has(w)),
+  })) {
+    lines.push(`- ${line}`);
+  }
   lines.push('');
 
   lines.push('## Sentence Style');

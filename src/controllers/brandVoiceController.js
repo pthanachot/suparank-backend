@@ -16,11 +16,20 @@ const costLedger = require('../services/costLedgerService');
 const { resolveCredits } = require('../config/creditRules');
 const { resolveOrgId } = require('../middleware/creditGate');
 const { onClientGone } = require('../utils/clientGone');
-const { sessionVoicePayload } = require('../services/sessionVoice');
+const { sessionVoicePayload, cleanVoiceSettings } = require('../services/sessionVoice');
 // The voice in use: a voice steers the editor's AI only once someone chose it.
 const activeBrandVoice = require('../services/activeBrandVoice');
 
 const { findActiveVoice, isDormantDefault, switchOffDormantVoice, wasChosen } = activeBrandVoice;
+// Round 3 (M8, test box): previews are checked against the voice's word
+// lists, perspective and sentence style, and repaired once when a banned word
+// survives. The samples and the test box use the workspace's own topic.
+const {
+  checkVoiceOutput, buildRepairPrompt, pronounBan, ownWordsKeptLine,
+} = require('../services/voiceOutputCheck');
+const { workspaceTopic, genericTextFor, sampleRequestFor } = require('../services/workspaceTopic');
+// Round 3 (7.3a): draft a voice from a URL (SSRF guarded) or pasted text.
+const draftSource = require('../services/voiceDraftSource');
 
 // /api/rewrite runs on the writing-engine's `compact` role (models.json).
 // The usage SSE event carries the actual serving model; this is the fallback.
@@ -352,7 +361,13 @@ function ensureValidObjectId(res, id, label) {
 }
 
 // If err is a Mongoose ValidationError/CastError, sends 400 and returns true.
+// Round 3 trace (D5): a VersionError (another write to the same avatar landed
+// first) is a conflict: 409 AVATAR_CHANGED, never a 500.
 function handleMongooseError(res, err) {
+  if (err instanceof mongoose.Error.VersionError) {
+    res.status(409).json({ error: AVATAR_CHANGED_MESSAGE, code: 'AVATAR_CHANGED' });
+    return true;
+  }
   if (err instanceof mongoose.Error.ValidationError) {
     res.status(400).json({ error: err.message });
     return true;
@@ -407,43 +422,127 @@ function validateAvatarInput(body) {
 
 /* ── Voice guides for tests and samples ───────────────────────────────── */
 
-// The guide an editor AI run gets for this saved voice and avatar (either may
-// be null): the engine push's own builder (sessionVoice, contract C1). It is
-// regenerated from their current settings and cleans the word lists across
-// voice and avatar (an avatar's always-use word the voice bans is dropped, and
-// so is a never-use word the voice's perspective needs). So the test box and
-// the samples read exactly what the editor reads. Plain objects only (lean or
-// toObject()).
-function sessionGuide(brandVoice, avatar) {
-  return sessionVoicePayload(brandVoice || null, avatar || null).content;
+// The guide an editor AI run gets for a saved voice and avatar (either may be
+// null) is the engine push's own builder: sessionVoicePayload (sessionVoice,
+// contract C1). It is regenerated from their current settings and cleans the
+// word lists across voice and avatar (an avatar's always-use word the voice
+// bans is dropped, and so is a never-use word the voice's perspective needs).
+// The tests and the samples call it directly, for its guide (content) and its
+// rules (round 3: the output check), so they read exactly what the editor reads.
+
+// Model-facing rules shared by the tests and the automatic samples. The
+// samples (D3) use always-use words only where they fit and never invent a
+// fact to fit one in. A test must show every always-use word (round 3 trace,
+// N5): its prompt asks for each one at least once and never says "leave it
+// out" (the two lines used to contradict each other).
+function sharedVoiceRules({ mustUse }) {
+  return [
+    'Never write a word or phrase from a never-use list, in any form. No exceptions.',
+    mustUse
+      ? 'Use each always-use word or phrase at least once, in a sentence where it fits. Never add a fact to make room for one.'
+      : 'Use each always-use word or phrase only where it fits naturally. If one does not fit, leave it out.',
+  ];
 }
 
-// Model-facing rules shared by the tests and the automatic samples (D3: use
-// always-use words only where they fit, never invent a fact to fit one in).
-const SHARED_VOICE_RULES = [
-  'Never write a word or phrase from a never-use list, in any form. No exceptions.',
-  'Use each always-use word or phrase only where it fits naturally. If one does not fit, leave it out.',
-];
+/**
+ * The rules a preview is checked against (voiceOutputCheck), from the
+ * settings of a draft voice: the same fields sessionVoicePayload's rules carry.
+ */
+function rulesFromSettings(settings) {
+  const s = settings || {};
+  return {
+    perspective: s.perspective,
+    sentenceStyle: s.sentenceStyle,
+    humor: s.humor,
+    useWords: normalizeWordList(s.useWords),
+    avoidWords: normalizeWordList(s.avoidWords),
+  };
+}
+
+// Round 3 test box: the humor slider as something a model can act on ("humor
+// 75 gave no wit"). Bands match the guide's (<= 25, <= 45, <= 55, <= 75).
+function humorRule(humor) {
+  if (typeof humor !== 'number') return '';
+  if (humor <= 25) return 'Humor: none. No jokes or playful asides.';
+  if (humor <= 55) return 'Humor: at most one light touch, only where it fits.';
+  if (humor <= 75) return 'Humor: include at least one light, witty line (a wry aside or a playful comparison). It must not add a fact or a claim.';
+  return 'Humor: make it clearly witty, with two or more playful lines. None of them may add a fact or a claim.';
+}
+
+// Round 3 test box: "Long & detailed" shortened a 75-word text to 57 words.
+function lengthRule(sentenceStyle, mode) {
+  if (mode !== 'rewrite') return '';
+  if (sentenceStyle === 'detailed') {
+    return 'Length: at least as long as the user\'s text, in fuller sentences (about 18 to 28 words each on average). Add detail by explaining what the text already says, never by adding facts.';
+  }
+  if (sentenceStyle === 'short') return 'Length: about as long as the user\'s text or shorter, in sentences of 12 words or fewer on average.';
+  return 'Length: about as long as the user\'s text.';
+}
+
+/**
+ * The always-use and never-use lines a preview prompt repeats at its end.
+ * D1: only a base pronoun of another person bans every form of it; a banned
+ * contraction of the voice's own person ("let's" in a "we" voice) bans only
+ * itself, and the prompt says the voice keeps its own pronouns.
+ */
+function wordListRules(rules, { mustUse }) {
+  const lines = [];
+  const avoid = Array.isArray(rules?.avoidWords) ? rules.avoidWords : [];
+  const use = Array.isArray(rules?.useWords) ? rules.useWords : [];
+  const perspective = rules?.perspective;
+  if (avoid.length) {
+    const pronounNote = avoid.some((w) => pronounBan(w, perspective) === 'family')
+      ? ', and every form of a banned pronoun, such as "your" for "you"'
+      : '';
+    lines.push(`Never use these, in any form (plurals, verb forms and capitals${pronounNote}): ${avoid.map((w) => `"${w}"`).join(', ')}.`);
+    const kept = ownWordsKeptLine(avoid, perspective);
+    if (kept) lines.push(kept);
+  }
+  if (use.length && mustUse) {
+    lines.push(`Work each of these in at least once, in a sentence where it fits: ${use.map((w) => `"${w}"`).join(', ')}. Never add a fact to make room for one.`);
+  }
+  return lines;
+}
+
+// Round 3 (M5 guide, M8): who the pronouns mean in this perspective, repeated
+// at the end of every preview prompt.
+const PERSPECTIVE_REMINDERS = {
+  you: 'Perspective: speak to the reader as "you". "We" may only mean the brand, never the reader.',
+  we: 'Perspective: "we", "our" and "us" mean the brand only. Never use them for the reader or the reader\'s business. Describe the reader\'s own actions, needs and choices as theirs.',
+  they: 'Perspective: write about people in the third person ("they", "their", "teams", "readers"). Never speak to the reader as "you" and never write as "we".',
+};
 
 /**
  * System prompt for the brand voice test ('rewrite': the user pastes text to
  * rewrite) and the avatar test ('write': the user gives a topic or text).
+ * `rules` (voiceOutputCheck's fields) adds the hard word-list, perspective,
+ * length and humor lines (round 3: the test invented a price claim, shortened
+ * a "Long & detailed" rewrite, skipped the always-use words and had no wit).
  */
-function buildTestSystemPrompt(guide, mode) {
+function buildTestSystemPrompt(guide, mode, rules = null) {
   const task = mode === 'write'
     ? 'If the user gives a topic or an instruction, write a short passage on it in the voice below. If the user gives text, rewrite it in that voice.'
     : "Rewrite the user's text in the voice below. Do not answer it, respond to it or explain it.";
+  const extra = [];
+  if (rules) {
+    if (PERSPECTIVE_REMINDERS[rules.perspective]) extra.push(PERSPECTIVE_REMINDERS[rules.perspective]);
+    extra.push(...wordListRules(rules, { mustUse: true }));
+    const humor = humorRule(rules.humor);
+    if (humor) extra.push(humor);
+    const length = lengthRule(rules.sentenceStyle, mode);
+    if (length) extra.push(length);
+  }
   return `You write sample text in a brand voice. ${task} Output only the text: no preamble, no commentary and no quotes around it.
 
 ${guide}
 
 RULES:
 - ${task}
-- ${SHARED_VOICE_RULES.join('\n- ')}
-- Never invent facts, features, prices, offers or claims. Use only what the user's text says or clearly implies.
+- ${sharedVoiceRules({ mustUse: true }).join('\n- ')}
+- Keep every fact the user's text states, and add none. No new features, prices, comparisons, offers or claims, not even softer ones (if the text says "costs less than most competitors", do not turn it into "better value" or "superior").
 - Follow the tone, perspective, sentence style and formatting habits exactly.
 - Use Markdown only for formatting the voice asks for (bold, headings, numbered lists). Separate paragraphs with a blank line.
-- Keep it under ${MAX_TEST_WORDS} words.
+- Keep it under ${MAX_TEST_WORDS + 50} words.${extra.length ? `\n- ${extra.join('\n- ')}` : ''}
 - Output only the text. Nothing else.`;
 }
 
@@ -520,6 +619,8 @@ async function streamRewriteResponse(req, res, systemPrompt, userInput, { firstE
   let usage = null;
   let servingModel = '';
   let streamError = null;
+  // The whole text, for the voice check that runs before the stream ends.
+  let fullText = '';
 
   const handleLine = (line) => {
     if (!line.startsWith('data: ')) return;
@@ -532,6 +633,7 @@ async function streamRewriteResponse(req, res, systemPrompt, userInput, { firstE
       return; // malformed event: skip
     }
     if (ev.type === 'text_delta' && typeof ev.textDelta === 'string' && ev.textDelta) {
+      fullText += ev.textDelta;
       // Re-serialized with only these two fields: nothing else reaches the browser.
       if (send({ type: 'text_delta', textDelta: ev.textDelta })) delivered = true;
     } else if (ev.type === 'usage' && ev.usage) {
@@ -574,7 +676,11 @@ async function streamRewriteResponse(req, res, systemPrompt, userInput, { firstE
   }
   if (beforeEnd) {
     try {
-      const lastEvent = await beforeEnd({ delivered });
+      // `send` lets the caller add events (the voice check, a repaired text)
+      // before the stream ends; `signal` stops its own AI call if the client left.
+      const lastEvent = await beforeEnd({
+        delivered, text: fullText, send, signal: abortCtrl.signal, clientGone: () => clientGone,
+      });
       if (lastEvent) send(lastEvent);
     } catch (err) {
       console.error('[brand-voice] could not settle the test run:', err.message);
@@ -590,19 +696,27 @@ async function streamRewriteResponse(req, res, systemPrompt, userInput, { firstE
 const PREVIEW_REGEN_LIMIT = 10;
 const PREVIEW_REGEN_WINDOW_MS = 60 * 60 * 1000; // 1 hour
 
-const GENERIC_TEXT = 'Project management tools help teams organize their work and improve productivity across the organization. These solutions enable better collaboration and workflow optimization for modern teams.';
-
-function buildPreviewSystemPrompt(markdownContent) {
+/**
+ * `rules` (round 3, M8): the session rules (voice + avatar word lists and the
+ * voice's perspective), repeated as hard lines at the end. The samples used to
+ * hold "you" and "your" from a voice that bans them.
+ */
+function buildPreviewSystemPrompt(markdownContent, rules = null) {
+  const extra = [];
+  if (rules) {
+    if (PERSPECTIVE_REMINDERS[rules.perspective]) extra.push(PERSPECTIVE_REMINDERS[rules.perspective]);
+    extra.push(...wordListRules(rules, { mustUse: false }));
+  }
   return `You write sample text in a brand voice and writer persona. Output only the text: no preamble, no commentary and no quotes around it.
 
 ${markdownContent}
 
 RULES:
 - Write in the voice and persona above. Do not explain or comment on the task.
-- ${SHARED_VOICE_RULES.join('\n- ')}
+- ${sharedVoiceRules({ mustUse: false }).join('\n- ')}
 - Never invent facts, statistics, features, prices or claims.
 - Follow the tone, perspective and sentence style exactly.
-- Write plain text with no Markdown. Keep it under 150 words.
+- Write plain text with no Markdown. Keep it under 150 words.${extra.length ? `\n- ${extra.join('\n- ')}` : ''}
 - Output only the text. Nothing else.`;
 }
 
@@ -667,10 +781,11 @@ async function collectStreamText(response, costCtx = null) {
 }
 
 /**
- * Run a single generation via Writing Engine /api/rewrite (no session, no tools).
- * Returns the generated text or '' on failure.
+ * Run a single generation via Writing Engine /api/rewrite (no session, no
+ * tools) with a ready system prompt. Returns the collected text ('' when the
+ * stream had none); throws when the engine refuses.
  */
-async function generateOnePreview(markdownContent, userMessage, signal, costCtx = null) {
+async function rewriteOnce(systemPrompt, userMessage, signal, costCtx = null) {
   const t0 = Date.now();
   const response = await fetch(`${writingEngine.WRITING_ENGINE_URL}/api/rewrite`, {
     method: 'POST',
@@ -678,11 +793,7 @@ async function generateOnePreview(markdownContent, userMessage, signal, costCtx 
       ...writingEngine.engineHeaders(),
       ...(process.env.REWRITE_SECRET && { 'X-Rewrite-Secret': process.env.REWRITE_SECRET }),
     },
-    body: JSON.stringify({
-      systemPrompt: buildPreviewSystemPrompt(markdownContent),
-      userMessage,
-      maxTokens: 1000,
-    }),
+    body: JSON.stringify({ systemPrompt, userMessage, maxTokens: 1000 }),
     signal,
   });
   if (!response.ok) {
@@ -695,6 +806,42 @@ async function generateOnePreview(markdownContent, userMessage, signal, costCtx 
   return text;
 }
 
+/** One sample generation in the voice + avatar guide. */
+async function generateOnePreview(markdownContent, userMessage, signal, costCtx = null, rules = null) {
+  return rewriteOnce(buildPreviewSystemPrompt(markdownContent, rules), userMessage, signal, costCtx);
+}
+
+const bannedHits = (check) => check.bannedFound.reduce((n, b) => n + b.count, 0);
+
+/**
+ * Round 3 (M8): check a preview against the rules and, when a never-use word
+ * survived, repair it ONCE. The repair is our cost (cost ledger), never the
+ * user's: no credit is charged for it. A repair that is not better (as many
+ * banned words or more, or much shorter) is dropped and the first text kept.
+ * @returns {Promise<{ text: string, check: object, repaired: boolean, repairFailed: boolean }>}
+ *   repairFailed: a banned word is still in the returned text.
+ */
+async function checkAndRepair({ text, guide, rules, inputWords, signal, costCtx, onRepairStart }) {
+  const check = checkVoiceOutput(text, rules, { inputWords });
+  if (check.bannedFound.length === 0) return { text, check, repaired: false, repairFailed: false };
+  if (onRepairStart) onRepairStart(check.bannedFound);
+  let fixed = '';
+  try {
+    // D1: the voice's own person is never banned by a contraction of it.
+    fixed = await rewriteOnce(buildRepairPrompt(guide, check.bannedFound, { perspective: rules?.perspective }), text, signal,
+      costCtx ? { ...costCtx, metadata: { ...(costCtx.metadata || {}), repair: true } } : null);
+  } catch (err) {
+    console.error('[brand-voice] repair pass failed:', err.message);
+  }
+  if (!fixed) return { text, check, repaired: false, repairFailed: true };
+  const fixedCheck = checkVoiceOutput(fixed, rules, { inputWords });
+  const tooShort = fixedCheck.sentences.words < Math.floor(check.sentences.words * 0.6);
+  if (tooShort || bannedHits(fixedCheck) >= bannedHits(check)) {
+    return { text, check, repaired: false, repairFailed: true };
+  }
+  return { text: fixed, check: fixedCheck, repaired: true, repairFailed: fixedCheck.bannedFound.length > 0 };
+}
+
 /**
  * Generate comparison + sample preview texts for an avatar.
  * Mutates the avatar document in-place. Call avatar.save() after.
@@ -703,11 +850,22 @@ async function generateOnePreview(markdownContent, userMessage, signal, costCtx 
  * If one section fails, retries it once before giving up.
  * On total failure, keeps old texts and marks previewsStale = true.
  *
+ * Round 3: the samples are about the workspace's own topic (`topic`, from
+ * workspaceTopic), and each one is checked against `rules` (the session rules:
+ * voice + avatar word lists, perspective) and repaired once when a never-use
+ * word survived (M8). Words still there after that are stored in
+ * previewBannedWords, so the page says so.
+ *
+ * N2 (round 3 trace): `topicSource` is workspaceTopic's source; 'none' means
+ * the topic is the general fallback, which the page must not call "from this
+ * workspace". It is stored with the samples (previewTopicSource).
+ *
  * @param {object} avatar - avatar document (mutated)
  * @param {string} markdownContent - voice guide + avatar guide (sessionGuide)
+ * @param {{ rules?: object|null, topic?: string, topicSource?: string }} [opts]
  * @returns {'success'|'failed'|'rate_limited'} generation status
  */
-async function generateAvatarPreviews(avatar, markdownContent) {
+async function generateAvatarPreviews(avatar, markdownContent, { rules = null, topic = '', topicSource = '' } = {}) {
   // ── Rate limit check ──
   const now = new Date();
   const windowStart = avatar.previewRegenWindowStart;
@@ -727,8 +885,10 @@ async function generateAvatarPreviews(avatar, markdownContent) {
 
   console.log(`[brand-voice] Generating previews for avatar ${avatar._id} (context: ${markdownContent.length} chars)`);
 
-  const compMessage = `Rewrite the following generic text in your voice and style. Keep the same core message.\n\n"${GENERIC_TEXT}"`;
-  const sampMessage = 'Write a short opening paragraph (2-3 sentences) for an article about why most teams fail at project management. Use your voice, style, and opening approach.';
+  // The workspace's own topic (round 3), not project management.
+  const genericText = genericTextFor(topic);
+  const compMessage = `Rewrite the following generic text in the voice and style above. Keep the same core message. Add no facts or claims.\n\n"${genericText}"`;
+  const sampMessage = sampleRequestFor(topic);
 
   // Cost-ledger context shared by all preview generations in this run.
   const costCtx = {
@@ -750,13 +910,13 @@ async function generateAvatarPreviews(avatar, markdownContent) {
     let sampText = '';
 
     try {
-      compText = await generateOnePreview(markdownContent, compMessage, abortCtrl.signal, costCtx);
+      compText = await generateOnePreview(markdownContent, compMessage, abortCtrl.signal, costCtx, rules);
     } catch (err) {
       console.error('[brand-voice] Comparison generation failed:', err.message);
     }
 
     try {
-      sampText = await generateOnePreview(markdownContent, sampMessage, abortCtrl.signal, costCtx);
+      sampText = await generateOnePreview(markdownContent, sampMessage, abortCtrl.signal, costCtx, rules);
     } catch (err) {
       console.error('[brand-voice] Sample generation failed:', err.message);
     }
@@ -767,23 +927,37 @@ async function generateAvatarPreviews(avatar, markdownContent) {
     if (compText && !sampText) {
       console.log('[brand-voice] Retrying sample generation...');
       try {
-        sampText = await generateOnePreview(markdownContent, sampMessage, abortCtrl.signal, costCtx);
+        sampText = await generateOnePreview(markdownContent, sampMessage, abortCtrl.signal, costCtx, rules);
       } catch (err) {
         console.error('[brand-voice] Sample retry failed:', err.message);
       }
     } else if (sampText && !compText) {
       console.log('[brand-voice] Retrying comparison generation...');
       try {
-        compText = await generateOnePreview(markdownContent, compMessage, abortCtrl.signal, costCtx);
+        compText = await generateOnePreview(markdownContent, compMessage, abortCtrl.signal, costCtx, rules);
       } catch (err) {
         console.error('[brand-voice] Comparison retry failed:', err.message);
       }
+    }
+
+    // ── Round 3 (M8): never-use words checked, one free repair each ──
+    let stillBanned = [];
+    if (rules && compText && sampText) {
+      const comp = await checkAndRepair({ text: compText, guide: markdownContent, rules, signal: abortCtrl.signal, costCtx });
+      const samp = await checkAndRepair({ text: sampText, guide: markdownContent, rules, signal: abortCtrl.signal, costCtx });
+      compText = comp.text;
+      sampText = samp.text;
+      stillBanned = [...new Set([...comp.check.bannedFound, ...samp.check.bannedFound].map((b) => b.word))];
     }
 
     // ── Only count and update when BOTH succeed ──
     if (compText && sampText) {
       avatar.generatedComparison = compText;
       avatar.generatedSample = sampText;
+      avatar.previewTopic = topic || '';
+      avatar.previewTopicSource = topicSource || '';
+      avatar.previewGenericText = genericText;
+      avatar.previewBannedWords = stillBanned;
       avatar.previewRegenCount += 1;
       avatar.previewsStale = false;
       avatar.previewsGenerating = false;
@@ -804,6 +978,60 @@ async function generateAvatarPreviews(avatar, markdownContent) {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+// What a sample run writes on the avatar (generateAvatarPreviews, and the
+// guide hash a successful run was written from).
+const SAMPLE_FIELDS = [
+  'generatedComparison', 'generatedSample', 'previewTopic', 'previewTopicSource', 'previewGenericText',
+  'previewBannedWords', 'previewRegenCount', 'previewRegenWindowStart', 'previewsStale', 'previewSourceHash',
+];
+
+/**
+ * Store what a background sample run produced (round 3 retrace). One plain
+ * $set on the record by id and workspace, never doc.save(): save() adds a
+ * __v filter when previewBannedWords changes (and on every avatar saved
+ * before round 3, whose missing array default it writes), so an upload, a
+ * Google Doc import or an upload delete during the 10 to 180 s run made it
+ * throw a VersionError after the answer had gone. The samples were lost and
+ * previewsGenerating stayed true, so the editor polled forever. Only the
+ * fields the run changed are written (as save() did), previewsGenerating is
+ * always cleared, and a failed write still clears it (the samples are then
+ * marked out of date). Never throws.
+ */
+async function storeSampleRun(avatar, workspaceId) {
+  const changed = typeof avatar.isModified === 'function'
+    ? SAMPLE_FIELDS.filter((key) => avatar.isModified(key))
+    : SAMPLE_FIELDS.filter((key) => avatar[key] !== undefined);
+  const set = { previewsGenerating: false };
+  for (const key of changed) set[key] = avatar[key];
+  try {
+    await Avatar.updateOne({ _id: avatar._id, workspace: workspaceId }, { $set: set });
+  } catch (err) {
+    console.error(`[brand-voice] could not store the samples of avatar ${avatar._id}:`, err.message);
+    try {
+      await Avatar.updateOne({ _id: avatar._id, workspace: workspaceId }, { $set: { previewsGenerating: false, previewsStale: true } });
+    } catch (err2) {
+      console.error(`[brand-voice] could not clear previewsGenerating of avatar ${avatar._id}:`, err2.message);
+    }
+  }
+}
+
+/**
+ * The background half of an avatar save or create: write the samples, then
+ * store them (storeSampleRun). Runs after the answer went out; never throws.
+ */
+async function writeSamplesInBackground(avatar, plan, workspaceId) {
+  try {
+    const { topic, source: topicSource } = await workspaceTopic(workspaceId);
+    const result = await generateAvatarPreviews(avatar, plan.context, { rules: plan.rules, topic, topicSource });
+    if (result === 'success') avatar.previewSourceHash = plan.contextHash;
+  } catch (err) {
+    console.error(`[brand-voice] sample generation failed for avatar ${avatar._id}:`, err.message);
+    avatar.previewsGenerating = false;
+    avatar.previewsStale = true;
+  }
+  await storeSampleRun(avatar, workspaceId);
 }
 
 /* ── Default settings (matches frontend BRAND_VOICE_DEFAULT) ─────────── */
@@ -830,6 +1058,25 @@ async function workspaceAllowance(workspace, Model, limitKey) {
 }
 
 /**
+ * Round 3 trace (D13): the plan-limit check counts, then creates, so two
+ * creates at limit - 1 both passed and the workspace went over its limit.
+ * After a create, the records past the limit (by id: the newest last) are
+ * this request's to undo: `doc` is removed when it is one of them, and the
+ * caller answers 403 as if the check had refused it. Two racing requests
+ * order the records the same way, so exactly the extra ones go.
+ * @returns {Promise<boolean>} true when `doc` is within the limit (kept)
+ */
+async function keptWithinLimit(Model, workspaceId, doc, limit) {
+  if (limit == null || !doc) return true;
+  const rows = await Model.find({ workspace: workspaceId, locked: { $ne: true } }).select('_id').lean();
+  const ids = (rows || []).map((r) => String(r._id)).sort();
+  const rank = ids.indexOf(String(doc._id));
+  if (rank === -1 || rank < limit) return true;
+  await Model.deleteOne({ _id: doc._id, workspace: workspaceId });
+  return false;
+}
+
+/**
  * Creating past the plan limit: 403, not 429 (429 means "slow down"; this is
  * a plan limit). `error` is the key the page reads today and `message` the
  * shared contract's key; both hold the same sentence.
@@ -842,6 +1089,44 @@ function sendQuotaExceeded(res, { limit, used, tier, config }, limitKey, noun) {
     message,
     code: 'QUOTA_EXCEEDED',
     quota: { limit, used, tier, limitKey, upgradeHint: tierService._upgradeHint(tier, limitKey) },
+  });
+}
+
+/* ── Two open copies (round 3): optimistic concurrency ────────────────── */
+
+/**
+ * Compare the revision a page loaded (`base`) with the stored one. The
+ * revision counts saves of the form's fields only (updatedAt also moves on a
+ * toggle, a sample write or an upload, which would raise false alarms).
+ * 'none' = not sent (older client: not checked), 'invalid' = not a whole
+ * number, 'changed' = someone saved since, 'same'.
+ */
+function revisionConflict(base, storedRevision) {
+  if (base === undefined || base === null) return 'none';
+  if (typeof base !== 'number' || !Number.isInteger(base) || base < 0) return 'invalid';
+  return (storedRevision || 0) === base ? 'same' : 'changed';
+}
+
+/** A filter that matches the stored revision `rev` (a record from before revisions has none). */
+function revisionFilter(rev) {
+  return rev ? { revision: rev } : { revision: { $in: [null, 0] } };
+}
+
+function sendVoiceChanged(res, current) {
+  return res.status(409).json({
+    error: 'This voice was changed in another tab or by someone else since you opened it.',
+    code: 'VOICE_CHANGED',
+    brandVoice: current,
+  });
+}
+
+const AVATAR_CHANGED_MESSAGE = 'This avatar was changed in another tab or by someone else since you opened it.';
+
+function sendAvatarChanged(res, current) {
+  return res.status(409).json({
+    error: AVATAR_CHANGED_MESSAGE,
+    code: 'AVATAR_CHANGED',
+    avatar: current,
   });
 }
 
@@ -965,6 +1250,20 @@ const saveBrandVoice = async (req, res) => {
       });
     }
 
+    // Round 3: two open copies overwrote each other with no warning (a stale
+    // tab reverted a rename). The page sends the revision of the copy it
+    // edited; when someone saved the voice since, the save is refused with
+    // 409 VOICE_CHANGED and the stored copy, so the page can offer Reload or
+    // Overwrite (Overwrite resends with the stored copy's revision). A save
+    // without baseRevision (older clients) is not checked.
+    const conflict = revisionConflict(req.body.baseRevision, brandVoice.revision);
+    if (conflict === 'invalid') {
+      return res.status(400).json({ error: 'baseRevision must be a whole number.' });
+    }
+    if (conflict === 'changed') {
+      return sendVoiceChanged(res, brandVoice.toObject());
+    }
+
     // D7: word lists split, trimmed and de-duplicated; conflicts rejected.
     // Merged over the saved settings, so a partial update keeps the rest.
     const normalized = normalizeVoiceSettings(settings, brandVoice.toObject().settings);
@@ -995,19 +1294,51 @@ const saveBrandVoice = async (req, res) => {
     // It goes into use when no voice in the workspace is (a dormant Default
     // does not count, and the lookup switches it off), so the first save of a
     // new workspace's Default turns it on. A voice that is on stays on.
+    // Round 3 (M7): a voice someone switched OFF stays off when saved. Only
+    // its switch turns it back on.
     updateFields.chosenAt = new Date();
-    if (!brandVoice.active && !(await findActiveVoice(workspace._id))) {
+    if (!brandVoice.active && !brandVoice.switchedOffAt && !(await findActiveVoice(workspace._id))) {
       updateFields.active = true;
     }
 
-    Object.assign(brandVoice, updateFields);
-    await brandVoice.save();
+    // Written only if the stored copy is still the one checked above: a save
+    // from another tab that landed in between gets the same 409. Every save
+    // moves the revision on.
+    const loadedRevision = brandVoice.revision || 0;
+    updateFields.revision = loadedRevision + 1;
+    let saved = await BrandVoice.findOneAndUpdate(
+      { _id: brandVoice._id, workspace: workspace._id, ...revisionFilter(loadedRevision) },
+      { $set: updateFields },
+      { new: true, runValidators: true },
+    );
+    if (!saved) {
+      const current = await BrandVoice.findOne({ _id: brandVoice._id, workspace: workspace._id }).lean();
+      if (!current) return res.status(404).json({ error: 'Brand voice not found' });
+      return sendVoiceChanged(res, current);
+    }
+    // Round 3 trace (D13): a first save turns its voice on only when no voice
+    // is on, but a switch can turn another voice on between that check and
+    // this write. A voice a save turned on gives way to any other voice that
+    // is on now (the toggle sweeps the other way), so two are never on.
+    if (updateFields.active) {
+      const others = await BrandVoice.find({ workspace: workspace._id, active: true, _id: { $ne: saved._id } })
+        .select('_id name active chosenAt settings imageStyle')
+        .lean();
+      if ((others || []).some((v) => !isDormantDefault(v))) {
+        const off = await BrandVoice.findOneAndUpdate(
+          { _id: saved._id, workspace: workspace._id },
+          { $set: { active: false } },
+          { new: true },
+        );
+        if (off) saved = off;
+      }
+    }
 
     console.log(`[saveBrandVoice] DB save took ${Date.now() - t0}ms`);
     // The full saved voice (name, settings as stored after D7 tidying,
     // imageStyle, active, guide content, updatedAt): the form loads THIS after
     // a save, so a second Save can't resend the old values.
-    res.json({ brandVoice: brandVoice.toObject() });
+    res.json({ brandVoice: saved.toObject() });
   } catch (err) {
     if (err instanceof mongoose.Error.ValidationError) {
       return res.status(400).json({ error: err.message });
@@ -1037,7 +1368,15 @@ const saveBrandVoice = async (req, res) => {
  * charge or its returned slot. A run that delivered nothing also sends a last
  * quota event with the slot given back.
  */
-async function runVoiceTest(req, res, { systemPrompt, input, metadata }) {
+/*
+ * Round 3 (M8, test box): after the text, the run checks it against `rules`
+ * (voiceOutputCheck) and sends { type: 'voice_check', check, repaired,
+ * repairFailed } so the page can show what the text does. When a never-use
+ * word survived, it first sends { type: 'repairing', words }, repairs the text
+ * once and sends { type: 'replace', text } with the fixed text. The repair is
+ * free: the run is charged once, as before, and only when text was delivered.
+ */
+async function runVoiceTest(req, res, { systemPrompt, input, metadata, rules = null, guide = '', lengthFromInput = true }) {
   const reservation = await reserveTestSlot(req.user.userId);
   if (!reservation.ok) return sendTestLimitReached(res, reservation.usage);
 
@@ -1047,7 +1386,7 @@ async function runVoiceTest(req, res, { systemPrompt, input, metadata }) {
     type: 'quota', remaining: u.remaining, limit: u.limit, used: u.used, resetAt: u.resetAt, cost,
   });
   let settled = false;
-  const settle = async ({ delivered }) => {
+  const settle = async ({ delivered, text, send, signal, clientGone }) => {
     settled = true;
     if (!delivered) {
       await releaseTestSlot(reservation.logId);
@@ -1060,6 +1399,30 @@ async function runVoiceTest(req, res, { systemPrompt, input, metadata }) {
     // deductForRequest finalizes (preDeduct + settle) so the 30-min orphan sweep
     // can't refund it; the gate already ran the pre-flight 402.
     await creditService.deductForRequest(req, metadata ? { metadata } : undefined);
+    if (rules && !clientGone()) {
+      try {
+        const outcome = await checkAndRepair({
+          text,
+          guide,
+          rules,
+          // A rewrite keeps the input's length; a topic ("write about…") has none to keep.
+          inputWords: lengthFromInput ? countWords(input) : undefined,
+          signal,
+          costCtx: {
+            action: 'voice_test',
+            workspaceId: req.workspace?._id,
+            organizationId: req.creditContext?.orgId,
+            userId: req.user?.userId,
+            metadata: { ...(metadata || {}) },
+          },
+          onRepairStart: (banned) => send({ type: 'repairing', words: banned.map((b) => b.word) }),
+        });
+        if (outcome.repaired) send({ type: 'replace', text: outcome.text });
+        send({ type: 'voice_check', check: outcome.check, repaired: outcome.repaired, repairFailed: outcome.repairFailed });
+      } catch (err) {
+        console.error('[brand-voice] voice check failed:', err.message);
+      }
+    }
     return null;
   };
   try {
@@ -1089,6 +1452,7 @@ const testBrandVoice = async (req, res) => {
     // C5: draft settings preview the unsaved form, checked like a save. With
     // no draft, the saved active voice is tested ({ input } alone).
     let guide;
+    let rules;
     const draft = req.body.settings;
     if (draft !== undefined && draft !== null) {
       const draftName = req.body.name !== undefined ? req.body.name : draft?.name;
@@ -1099,20 +1463,165 @@ const testBrandVoice = async (req, res) => {
       const normalized = normalizeVoiceSettings(draft, DEFAULT_SETTINGS);
       if (normalized.error) return res.status(400).json({ error: normalized.error });
       guide = generateBrandVoiceMarkdown(normalized.settings);
+      rules = rulesFromSettings(normalized.settings);
     } else {
       const brandVoice = await findActiveVoice(workspace._id);
       if (!brandVoice) {
         return res.status(400).json({ error: 'Save your brand voice settings first' });
       }
-      guide = sessionGuide(brandVoice, null);
+      const payload = sessionVoicePayload(brandVoice, null);
+      guide = payload.content;
+      rules = payload.rules;
     }
 
-    await runVoiceTest(req, res, { systemPrompt: buildTestSystemPrompt(guide, 'rewrite'), input });
+    await runVoiceTest(req, res, { systemPrompt: buildTestSystemPrompt(guide, 'rewrite', rules), input, rules, guide });
   } catch (err) {
     if (!res.headersSent) {
       console.error('testBrandVoice error:', err.message);
       res.status(500).json({ error: 'Test failed. Please try again.' });
     }
+  }
+};
+
+/* ── 3b. POST Draft voice settings from the client's content (7.3a) ───── */
+
+/**
+ * POST …/brand-voice/draft { url } or { text }. Reads a public page (SSRF
+ * guarded) or pasted text, asks the model the voice test uses for voice
+ * settings as JSON, checks and clamps every field, and returns them. Nothing
+ * is saved: the page fills the form as unsaved changes for review.
+ *
+ * Price (decision, round 3): one draft is one small /rewrite call, the same
+ * size as a voice test, so it is priced as one (the brandVoiceTest action,
+ * 2 credits today) and counts as one test in the shared 10 per 4 hours. It is
+ * charged only when usable settings come back.
+ *
+ * Round 3 trace (D9): the slot is taken BEFORE the page is fetched (only the
+ * checks that need no network come first), and a draft from a web page keeps
+ * its slot from the moment the fetch starts, even when it fails, so failed
+ * fetches can't be repeated for free. A pasted-text draft keeps its slot once
+ * the model ran (retrace), even when its answer is unusable; it gives the
+ * slot back only when the engine failed or the client left before the model
+ * call. A draft whose browser left (the page's request was aborted, which the
+ * proxy passes on) stops its model call and is never charged. The count is
+ * read before the charge, so a failed read can't follow a charge.
+ * Answers { settings, summary, source: { kind, host, title, words }, quota }.
+ * A refusal after the slot was taken also carries remaining, limit, used and
+ * resetAt, so the page's count stays right.
+ */
+const draftVoiceFromSource = async (req, res) => {
+  let reservation = null;
+  let keepSlot = false;
+  let charged = false;
+  const gone = new AbortController();
+  onClientGone(req, res, () => gone.abort());
+  const quotaOf = (u) => ({ remaining: u.remaining, limit: u.limit, used: u.used, resetAt: u.resetAt });
+  const currentQuota = async () => {
+    try {
+      return quotaOf(await getTestUsage(req.user.userId));
+    } catch {
+      return reservation?.usage ? quotaOf(reservation.usage) : {};
+    }
+  };
+  try {
+    const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const pasted = typeof req.body?.text === 'string' ? req.body.text : '';
+    if (!url && !pasted.trim()) {
+      return res.status(400).json({ error: 'Paste a web address or some of the client\'s text.' });
+    }
+
+    // Checks that need no network take no slot.
+    let pastedText = '';
+    try {
+      if (url) draftSource.checkUrl(url);
+      else pastedText = draftSource.readPastedText(pasted);
+    } catch (err) {
+      if (err instanceof draftSource.DraftSourceError) return res.status(400).json({ error: err.message });
+      throw err;
+    }
+
+    reservation = await reserveTestSlot(req.user.userId);
+    if (!reservation.ok) return sendTestLimitReached(res, reservation.usage);
+
+    let source;
+    if (url) {
+      // From here the attempt counts against the window, whatever happens.
+      keepSlot = true;
+      try {
+        const page = await draftSource.fetchReadableText(url, { signal: gone.signal });
+        source = { kind: 'url', host: page.host, title: page.title, text: page.text };
+      } catch (err) {
+        if (!(err instanceof draftSource.DraftSourceError)) throw err;
+        if (gone.signal.aborted) return;
+        return res.status(400).json({ error: err.message, ...(await currentQuota()) });
+      }
+    } else {
+      source = { kind: 'text', host: '', title: '', text: pastedText };
+    }
+
+    let answer = '';
+    if (!gone.signal.aborted) {
+      let engineFailed = false;
+      try {
+        answer = await rewriteOnce(draftSource.buildDraftPrompt(), source.text, AbortSignal.any([AbortSignal.timeout(60_000), gone.signal]), {
+          action: 'voice_extraction',
+          workspaceId: req.workspace?._id,
+          organizationId: req.creditContext?.orgId,
+          userId: req.user?.userId,
+          metadata: { source: source.kind },
+        });
+      } catch (err) {
+        if (!gone.signal.aborted) {
+          engineFailed = true;
+          console.error('[brand-voice] draft from source failed:', err.message);
+        }
+      }
+      // Round 3 retrace (D9): once the model ran, the attempt counts against
+      // the window for pasted text too, as it does for a page. An answer that
+      // gives no usable settings gave the slot back, so text that tells the
+      // model to answer in prose made unlimited free model calls. The slot
+      // goes back only when the engine failed (it threw or answered non-OK)
+      // or the client left before the call. A client that leaves while the
+      // model runs keeps the slot: the call was made. Nothing is charged
+      // unless usable settings come back.
+      if (!engineFailed) keepSlot = true;
+    }
+    if (gone.signal.aborted) {
+      if (!keepSlot) await releaseTestSlot(reservation.logId);
+      console.log('[brand-voice] draft: the client left, nothing charged');
+      return;
+    }
+    const parsed = draftSource.parseDraftSettings(answer, source.text, { ...DEFAULT_SETTINGS, avoidWords: [] });
+    // The same D7 rules as a save (word lists, perspective words).
+    const normalized = parsed ? normalizeVoiceSettings(parsed.settings, DEFAULT_SETTINGS) : null;
+    if (!parsed || !normalized || normalized.error) {
+      if (!keepSlot) await releaseTestSlot(reservation.logId);
+      // 503, not 502/504: those are the edge's (noEdgeReservedStatus).
+      const what = source.kind === 'url' ? 'this page' : 'this text';
+      const message = keepSlot
+        ? `Could not draft a voice from ${what}. Nothing was charged. It still counts as one test.`
+        : `Could not draft a voice from ${what}. Nothing was charged. Please try again.`;
+      return res.status(503).json({ error: message, message, code: 'DRAFT_FAILED', ...(await currentQuota()) });
+    }
+
+    // D9a: read the count first. A failed read throws here, before any charge.
+    const usage = await getTestUsage(req.user.userId);
+    if (gone.signal.aborted) {
+      if (!keepSlot) await releaseTestSlot(reservation.logId);
+      return;
+    }
+    await creditService.deductForRequest(req, { metadata: { source: source.kind, draft: true } });
+    charged = true;
+    res.json({
+      settings: normalized.settings,
+      summary: parsed.summary,
+      source: { kind: source.kind, host: source.host, title: source.title, words: countWords(source.text) },
+      quota: quotaOf(usage),
+    });
+  } catch (err) {
+    if (reservation?.ok && !charged && !keepSlot && !res.headersSent) await releaseTestSlot(reservation.logId);
+    console.error('draftVoiceFromSource error:', err.message);
+    if (!res.headersSent && !gone.signal.aborted) res.status(500).json({ error: 'Could not draft a voice. Please try again.' });
   }
 };
 
@@ -1155,9 +1664,8 @@ const createAvatar = async (req, res) => {
     }
 
     // D7 (name, vocabulary). The avatar inherits the active voice's perspective.
-    const activeVoice = req.body.vocabulary !== undefined
-      ? await findActiveVoice(workspace._id)
-      : null;
+    // Round 3: the voice also shapes the samples a create now writes.
+    const activeVoice = await findActiveVoice(workspace._id);
     const fields = normalizeAvatarFields(req.body, { perspective: activeVoice?.settings?.perspective });
     if (fields.error) {
       return res.status(400).json({ error: fields.error });
@@ -1177,6 +1685,10 @@ const createAvatar = async (req, res) => {
     avatarData.content = generateAvatarMarkdown(avatarData);
 
     const avatar = await Avatar.create(avatarData);
+    // D13: two creates at limit - 1 can't both stay.
+    if (!(await keptWithinLimit(Avatar, workspace._id, avatar, allowance.limit))) {
+      return sendQuotaExceeded(res, { ...allowance, used: allowance.limit }, 'maxAvatars', 'writer avatar');
+    }
 
     // Upload avatar.md to B2 — best-effort. The avatar's markdown already lives
     // in Mongo (avatar.content), which is what the writing engine reads at run
@@ -1191,8 +1703,23 @@ const createAvatar = async (req, res) => {
       console.warn('createAvatar: B2 markdown upload failed (avatar still created):', uploadErr.message);
     }
 
-    res.status(201).json({ avatar });
+    // Round 3: "New Avatar" is a draft on the page until its first Save,
+    // which creates the avatar with the whole persona. That save writes the
+    // samples, as a later save does (free, in the background).
+    const plan = planAvatarPreviews(avatar, activeVoice);
+    if (plan.status === 'generating') {
+      avatar.previewsGenerating = true;
+      await avatar.save();
+    }
+    res.status(201).json({ avatar, previewStatus: plan.status, previewCost: 0 });
+
+    if (plan.status !== 'generating') return;
+    await writeSamplesInBackground(avatar, plan, workspace._id);
   } catch (err) {
+    if (res.headersSent) {
+      console.error('createAvatar error after the answer:', err.message);
+      return;
+    }
     if (handleMongooseError(res, err)) return;
     console.error('createAvatar error:', err.message);
     res.status(500).json({ error: 'Failed to create avatar' });
@@ -1251,18 +1778,27 @@ function hasPersonaContent(avatar) {
     || tone.formality != null || tone.warmth != null || tone.humor != null
     || (avatar.uploads || []).some(u => u && u.status === 'learned' && text(u.summary));
 }
-function planAvatarPreviews(avatar, brandVoice) {
+/**
+ * `force` (round 3 trace, N1): the page's "Rewrite samples" asks for new
+ * samples although nothing that shapes them changed (they still hold a
+ * never-use word, or are out of date). It skips only the 'unchanged'
+ * shortcut: an empty persona and the hourly limit still apply.
+ */
+function planAvatarPreviews(avatar, brandVoice, { force = false } = {}) {
   // Nothing to write samples from yet (a fresh "New Avatar" saved with only a
   // name or icon): no AI run on an empty persona. The samples follow once a
   // persona field is filled in.
   if (!hasPersonaContent(avatar)) return { status: 'empty' };
 
-  const context = sessionGuide(brandVoice, avatar.toObject());
+  const payload = sessionVoicePayload(brandVoice || null, avatar.toObject());
+  const context = payload.content;
   const contextHash = crypto.createHash('sha256').update(context).digest('hex');
   const hasPreviews = !!(avatar.generatedSample || avatar.generatedComparison);
 
-  if (hasPreviews && !avatar.previewsStale && !avatar.previewsGenerating
-    && avatar.previewSourceHash === contextHash) {
+  // Round 3: samples from before the topic rule (no previewTopic) are about
+  // project management, so the next save writes them again.
+  if (!force && hasPreviews && !avatar.previewsStale && !avatar.previewsGenerating
+    && avatar.previewSourceHash === contextHash && avatar.previewTopic) {
     return { status: 'unchanged' };
   }
 
@@ -1272,7 +1808,7 @@ function planAvatarPreviews(avatar, brandVoice) {
   const currentCount = windowExpired ? 0 : avatar.previewRegenCount;
   if (currentCount >= PREVIEW_REGEN_LIMIT) return { status: 'rate_limited' };
 
-  return { status: 'generating', context, contextHash };
+  return { status: 'generating', context, contextHash, rules: payload.rules };
 }
 
 const updateAvatar = async (req, res) => {
@@ -1295,6 +1831,17 @@ const updateAvatar = async (req, res) => {
       return res.status(404).json({ error: 'Avatar not found' });
     }
 
+    // Round 3: the two-tabs check (as for voices). A save that names the
+    // revision it was edited from gets 409 AVATAR_CHANGED when someone saved
+    // the avatar since. Without baseRevision (older clients) it is not checked.
+    const conflict = revisionConflict(req.body.baseRevision, avatar.revision);
+    if (conflict === 'invalid') {
+      return res.status(400).json({ error: 'baseRevision must be a whole number.' });
+    }
+    if (conflict === 'changed') {
+      return sendAvatarChanged(res, avatar.toObject());
+    }
+
     // D7: name and vocabulary checked and tidied. The avatar inherits the
     // active voice's perspective, so its never-use list can't hold its words.
     const fields = normalizeAvatarFields(req.body, {
@@ -1304,9 +1851,11 @@ const updateAvatar = async (req, res) => {
     if (fields.error) {
       return res.status(400).json({ error: fields.error });
     }
+    const loadedRevision = avatar.revision || 0;
     for (const [key, value] of Object.entries(fields.values)) {
       avatar[key] = value;
     }
+    avatar.revision = loadedRevision + 1;
 
     // Regenerate avatar-only markdown
     avatar.content = generateAvatarMarkdown(avatar.toObject());
@@ -1316,16 +1865,19 @@ const updateAvatar = async (req, res) => {
     // unconfigured B2 must not fail the save (createAvatar does the same).
     const b2Key = `brand-voice/${workspace._id}/avatars/${avatar._id}/avatar.md`;
     const t0 = Date.now();
+    let uploadedKey = '';
     try {
       await uploadBuffer(Buffer.from(avatar.content, 'utf-8'), 'text/markdown', b2Key);
       console.log(`[updateAvatar] B2 upload took ${Date.now() - t0}ms`);
-      avatar.b2Key = b2Key;
+      uploadedKey = b2Key;
     } catch (uploadErr) {
       console.warn('[updateAvatar] B2 markdown upload failed (saving anyway):', uploadErr.message);
     }
 
     // Decide about the samples before saving, so the answer can say it.
-    const plan = planAvatarPreviews(avatar, brandVoice);
+    // N1: { rewriteSamples: true } (the page's "Rewrite samples") writes them
+    // again even when nothing that shapes them changed.
+    const plan = planAvatarPreviews(avatar, brandVoice, { force: req.body.rewriteSamples === true });
     if (plan.status === 'generating') {
       avatar.previewsGenerating = true;
     } else if (plan.status === 'empty') {
@@ -1338,19 +1890,43 @@ const updateAvatar = async (req, res) => {
       avatar.previewsStale = true;
     }
 
-    // Save field changes first so user edits are never lost
-    await avatar.save();
+    // Round 3 trace (D5): the two-tabs check is part of the write, as in
+    // saveBrandVoice. The fields are written only if the stored avatar still
+    // has the revision read above, so of two saves from the same revision
+    // the second gets 409 AVATAR_CHANGED (the check above alone let both
+    // through while the upload ran).
+    const update = {
+      ...fields.values,
+      revision: avatar.revision,
+      content: avatar.content,
+      previewsGenerating: !!avatar.previewsGenerating,
+      previewsStale: !!avatar.previewsStale,
+    };
+    if (uploadedKey) update.b2Key = uploadedKey;
+    const saved = await Avatar.findOneAndUpdate(
+      { _id: avatar._id, workspace: workspace._id, ...revisionFilter(loadedRevision) },
+      { $set: update },
+      { new: true, runValidators: true },
+    );
+    if (!saved) {
+      const current = await Avatar.findOne({ _id: avatar._id, workspace: workspace._id }).lean();
+      if (!current) return res.status(404).json({ error: 'Avatar not found' });
+      return sendAvatarChanged(res, current);
+    }
 
     // Respond immediately; the samples are written in the background, free.
     // previewCost is always 0 (the samples are never charged); the key stays
     // for older clients that still read it.
-    res.json({ avatar, previewStatus: plan.status, previewCost: 0 });
+    res.json({ avatar: saved, previewStatus: plan.status, previewCost: 0 });
 
     if (plan.status !== 'generating') return;
-    const result = await generateAvatarPreviews(avatar, plan.context);
-    if (result === 'success') avatar.previewSourceHash = plan.contextHash;
-    await avatar.save();
+    await writeSamplesInBackground(saved, plan, workspace._id);
   } catch (err) {
+    // D5: a save that lost a race to another write is a conflict, never a 500.
+    if (!res.headersSent && err instanceof mongoose.Error.VersionError) {
+      const current = await Avatar.findOne({ _id: req.params.avatarId, workspace: req.workspace?._id }).lean().catch(() => null);
+      return current ? sendAvatarChanged(res, current) : res.status(409).json({ error: AVATAR_CHANGED_MESSAGE, code: 'AVATAR_CHANGED' });
+    }
     if (!res.headersSent && handleMongooseError(res, err)) return;
     console.error('updateAvatar error:', err.message);
     if (!res.headersSent) res.status(500).json({ error: 'Failed to update avatar' });
@@ -1456,12 +2032,17 @@ const testAvatar = async (req, res) => {
       subject = { ...avatar, ...fields.values };
     }
 
-    // The active voice's guide, then this avatar's, as the editor gets them.
-    const guide = sessionGuide(brandVoice, subject);
+    // The active voice's guide, then this avatar's, as the editor gets them,
+    // and their merged rules (round 3, M8: the avatar test ignored the voice's
+    // never-use list; the output is now checked and repaired once).
+    const payload = sessionVoicePayload(brandVoice || null, subject);
     await runVoiceTest(req, res, {
-      systemPrompt: buildTestSystemPrompt(guide, 'write'),
+      systemPrompt: buildTestSystemPrompt(payload.content, 'write', payload.rules),
       input,
       metadata: { avatarId },
+      rules: payload.rules,
+      guide: payload.content,
+      lengthFromInput: false,
     });
   } catch (err) {
     if (!res.headersSent && handleMongooseError(res, err)) return;
@@ -1662,11 +2243,15 @@ const deleteAvatarUpload = async (req, res) => {
  */
 const getTestRateLimit = async (req, res) => {
   try {
-    const [usage, costs] = await Promise.all([
+    const [usage, costs, topic] = await Promise.all([
       getTestUsage(req.user.userId),
       resolveBrandVoiceCosts(req.workspace),
+      workspaceTopic(req.workspace?._id),
     ]);
-    res.json({ ...usage, costs });
+    // Round 3 (7.3b): the test box's default text is about the workspace's
+    // own topic (source 'none' = the workspace has no articles or site yet).
+    const sample = { topic: topic.topic, source: topic.source, text: genericTextFor(topic.topic) };
+    res.json({ ...usage, costs, sample });
   } catch (err) {
     console.error('getTestRateLimit error:', err.message);
     res.status(500).json({ error: 'Failed to check rate limit' });
@@ -2005,6 +2590,10 @@ const createBrandVoice = async (req, res) => {
       filename: 'brand_voice.md',
       createdOnPlan,
     });
+    // D13: two creates at limit - 1 can't both stay.
+    if (!(await keptWithinLimit(BrandVoice, workspace._id, brandVoice, allowance.limit))) {
+      return sendQuotaExceeded(res, { ...allowance, used: allowance.limit }, 'maxBrandVoices', 'brand voice');
+    }
 
     // Upload to B2, best effort: the voice already exists in Mongo, so a failed
     // upload must not answer 500 for a voice that was created (the retry would
@@ -2026,6 +2615,99 @@ const createBrandVoice = async (req, res) => {
   } catch (err) {
     console.error('createBrandVoice error:', err.message);
     res.status(500).json({ error: 'Failed to create brand voice' });
+  }
+};
+
+/** "Sales (copy)", or "Sales (copy 2)" when that name is taken; within 60 characters. */
+function copyName(name, taken) {
+  const base = String(name || 'Brand voice').replace(/\s+/g, ' ').trim();
+  const keys = new Set(taken.map((n) => String(n).toLowerCase()));
+  for (let i = 1; i < 100; i += 1) {
+    const suffix = i === 1 ? ' (copy)' : ` (copy ${i})`;
+    const room = NAME_MAX_CHARS - [...suffix].length;
+    const head = [...base].slice(0, room).join('').trim();
+    const candidate = `${head}${suffix}`;
+    if (!keys.has(candidate.toLowerCase())) return candidate;
+  }
+  return `${[...base].slice(0, NAME_MAX_CHARS - 7).join('')} (copy)`;
+}
+
+/**
+ * POST …/voices/:id/duplicate (round 3, M7). A new voice with the same
+ * settings and image style, named "<name> (copy)". It starts off and unchosen,
+ * like a New Voice: it never takes over when the voice in use is deleted
+ * until someone saves it or turns it on (D6). Over the plan limit it answers
+ * 403 QUOTA_EXCEEDED with the limit, the same as a create.
+ *
+ * Round 3 trace (D7): an older voice can hold lists a save would refuse (a
+ * word in both lists, or a never-use word its own perspective needs). The
+ * copy got the default settings while the page said it was copied. It now
+ * takes the settings the editor's AI uses for the source (sessionVoice's
+ * cleaning, which leaves out only the clashing words) and the answer names
+ * them: { brandVoice, leftOut }.
+ */
+const duplicateBrandVoice = async (req, res) => {
+  try {
+    const workspace = req.workspace;
+    const { brandVoiceId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(brandVoiceId)) {
+      return res.status(400).json({ error: 'Invalid brand voice id' });
+    }
+    const source = await BrandVoice.findOne({ _id: brandVoiceId, workspace: workspace._id }).lean();
+    if (!source) {
+      return res.status(404).json({ error: 'Brand voice not found' });
+    }
+
+    const allowance = await workspaceAllowance(workspace, BrandVoice, 'maxBrandVoices');
+    if (allowance.limit != null && allowance.used >= allowance.limit) {
+      return sendQuotaExceeded(res, allowance, 'maxBrandVoices', 'brand voice');
+    }
+
+    // The source's settings as the editor's AI reads them, then tidied the
+    // way a save stores them (an old record may lack a field: the defaults
+    // fill it).
+    const { settings: cleaned, leftOut } = cleanVoiceSettings(source.settings || {});
+    const normalized = normalizeVoiceSettings({}, cleaned);
+    if (normalized.error) {
+      return res.status(400).json({
+        error: 'This voice can\'t be copied as it is. Open it, fix its word lists and save it. Then copy it.',
+      });
+    }
+    const { settings } = normalized;
+    const names = (await BrandVoice.find({ workspace: workspace._id }).select('name').lean()).map((v) => v.name);
+    const content = generateBrandVoiceMarkdown(settings);
+
+    const copy = await BrandVoice.create({
+      workspace: workspace._id,
+      createdBy: req.user.userId,
+      name: copyName(source.name, names),
+      active: false,
+      settings,
+      imageStyle: typeof source.imageStyle === 'string' ? source.imageStyle : '',
+      content,
+      filename: 'brand_voice.md',
+      createdOnPlan: (allowance.tier || 'free') === 'free' ? 'free' : 'paid',
+    });
+    // D13: a second copy made at the same moment can't take the workspace past its limit.
+    if (!(await keptWithinLimit(BrandVoice, workspace._id, copy, allowance.limit))) {
+      return sendQuotaExceeded(res, { ...allowance, used: allowance.limit }, 'maxBrandVoices', 'brand voice');
+    }
+
+    // B2 archival copy, best effort (as createBrandVoice).
+    const b2Key = `brand-voice/${workspace._id}/bv-${copy._id}.md`;
+    try {
+      await uploadBuffer(Buffer.from(content, 'utf-8'), 'text/markdown', b2Key);
+      copy.b2Key = b2Key;
+      await copy.save();
+    } catch (uploadErr) {
+      console.warn('[duplicateBrandVoice] B2 upload failed (voice still created):', uploadErr.message);
+    }
+
+    res.status(201).json({ brandVoice: copy.toObject(), leftOut });
+  } catch (err) {
+    if (handleMongooseError(res, err)) return;
+    console.error('duplicateBrandVoice error:', err.message);
+    res.status(500).json({ error: 'Failed to duplicate brand voice' });
   }
 };
 
@@ -2051,7 +2733,17 @@ const deleteBrandVoice = async (req, res) => {
 
     // A dormant Default (an untouched "Default" created on) was not in use.
     const wasActive = bv.active && !isDormantDefault(bv.toObject());
+    const stored = bv.toObject();
     await bv.deleteOne();
+
+    // Round 3 trace (D13): two tabs deleting the last two voices both passed
+    // the count above. A delete that leaves the workspace with no voice is
+    // undone (the same record, same id, so articles that picked it keep it),
+    // and refused as the last voice.
+    if ((await BrandVoice.countDocuments({ workspace: workspace._id })) === 0) {
+      await BrandVoice.collection.insertOne(stored);
+      return res.status(400).json({ error: 'Cannot delete the last brand voice' });
+    }
 
     // Clean up B2
     if (bv.b2Key) {
@@ -2061,18 +2753,34 @@ const deleteBrandVoice = async (req, res) => {
     // If the deleted voice was in use, the oldest remaining voice that someone
     // chose (saved or turned on, or customized before that was recorded) takes
     // over. An untouched voice is never put in use without a user action: with
-    // none left, no voice is in use until someone turns one on.
+    // none left, no voice is in use until someone turns one on. Round 3: nor
+    // is a voice someone switched off.
+    let takesOver = null;
     if (wasActive) {
       const remaining = await BrandVoice.find({ workspace: workspace._id, locked: { $ne: true } })
         .sort({ createdAt: 1 })
         .lean();
-      const next = remaining.find((v) => wasChosen(v));
+      const next = remaining.find((v) => wasChosen(v) && !v.switchedOffAt);
       if (next) {
         await BrandVoice.updateOne({ _id: next._id, workspace: workspace._id }, { $set: { active: true } });
+        takesOver = { _id: String(next._id), name: next.name };
+        // Round 3 trace (D13): a switch elsewhere may have turned another
+        // voice on meanwhile. That choice wins: the take-over steps back and
+        // the answer names the voice that is on.
+        const others = await BrandVoice.find({ workspace: workspace._id, active: true, _id: { $ne: next._id } })
+          .select('_id name active chosenAt settings imageStyle')
+          .lean();
+        const inUse = (others || []).find((v) => !isDormantDefault(v));
+        if (inUse) {
+          await BrandVoice.updateOne({ _id: next._id, workspace: workspace._id }, { $set: { active: false } });
+          takesOver = { _id: String(inUse._id), name: inUse.name };
+        }
       }
     }
 
-    res.json({ success: true });
+    // wasActive and activeVoice let the page say what happened: which voice
+    // the editor's AI uses now (activeVoice), or none.
+    res.json({ success: true, wasActive, activeVoice: takesOver });
   } catch (err) {
     if (err instanceof mongoose.Error.CastError) {
       return res.status(400).json({ error: `Invalid ${err.path || 'id'} format` });
@@ -2082,6 +2790,14 @@ const deleteBrandVoice = async (req, res) => {
   }
 };
 
+/**
+ * PATCH …/voices/:id/toggle with { active: true | false } (round 3, M7: a
+ * voice could only be turned on). No body, or no boolean, means on (older
+ * callers). On: this voice goes into use and every other one goes off. Off:
+ * only this voice goes off, so the editor's AI uses no voice until one is
+ * turned on, and switchedOffAt keeps a later save from turning it on again.
+ * Answers { brandVoice, activeVoiceId } (null when no voice is in use).
+ */
 const toggleBrandVoice = async (req, res) => {
   try {
     const workspace = req.workspace;
@@ -2090,10 +2806,23 @@ const toggleBrandVoice = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(brandVoiceId)) {
       return res.status(400).json({ error: 'Invalid brand voice id' });
     }
+    const wanted = req.body && req.body.active !== undefined ? req.body.active : true;
+    if (typeof wanted !== 'boolean') {
+      return res.status(400).json({ error: 'active must be true or false.' });
+    }
 
     const bv = await BrandVoice.findOne({ _id: brandVoiceId, workspace: workspace._id });
     if (!bv) {
       return res.status(404).json({ error: 'Brand voice not found' });
+    }
+
+    if (!wanted) {
+      bv.active = false;
+      bv.markModified('active');
+      bv.switchedOffAt = new Date();
+      await bv.save();
+      const inUse = await findActiveVoice(workspace._id);
+      return res.json({ brandVoice: bv.toObject(), activeVoiceId: inUse ? String(inUse._id) : null });
     }
 
     // Deactivate all others in the workspace, activate this one
@@ -2106,10 +2835,26 @@ const toggleBrandVoice = async (req, res) => {
     // switched off since it was loaded.
     bv.markModified('active');
     // Turning a voice on is a choice: it is never switched off as dormant.
-    bv.chosenAt = new Date();
+    const chosenAt = new Date();
+    bv.chosenAt = chosenAt;
+    bv.switchedOffAt = null;
     await bv.save();
+    // Round 3 trace (D13): a first save of another voice (which turns itself
+    // on when none is) can land between the sweep above and this write.
+    // Sweep again: every other voice that is on and was not chosen after
+    // this one goes off. A later switch of another voice wins, so two
+    // switches at once still leave one voice on.
+    await BrandVoice.updateMany(
+      {
+        workspace: workspace._id,
+        _id: { $ne: bv._id },
+        active: true,
+        $or: [{ chosenAt: null }, { chosenAt: { $lte: chosenAt } }],
+      },
+      { $set: { active: false } },
+    );
 
-    res.json({ brandVoice: bv });
+    res.json({ brandVoice: bv.toObject(), activeVoiceId: String(bv._id) });
   } catch (err) {
     if (err instanceof mongoose.Error.CastError) {
       return res.status(400).json({ error: `Invalid ${err.path || 'id'} format` });
@@ -2123,8 +2868,10 @@ module.exports = {
   getBrandVoice,
   saveBrandVoice,
   testBrandVoice,
+  draftVoiceFromSource,
   listBrandVoices,
   createBrandVoice,
+  duplicateBrandVoice,
   deleteBrandVoice,
   toggleBrandVoice,
   listAvatars,
@@ -2142,4 +2889,11 @@ module.exports = {
   importGoogleDoc,
   // Exported for test coverage (cost-ledger usage tap). Not part of the runtime API surface.
   collectStreamText,
+  // Round 3: pure helpers, exported for tests only.
+  _test: {
+    revisionConflict, revisionFilter, copyName, buildTestSystemPrompt, buildPreviewSystemPrompt,
+    humorRule, lengthRule, rulesFromSettings, checkAndRepair,
+    // Round 3 trace.
+    wordListRules, sharedVoiceRules, keptWithinLimit, planAvatarPreviews, generateAvatarPreviews,
+  },
 };

@@ -79,12 +79,35 @@ function isDormantDefault(voice) {
 }
 
 /**
+ * chosenAt shipped with the Brand Voice QA fixes, merged to main on
+ * 2026-12-06 05:11 UTC. A voice created before then may have been saved
+ * without it. Since then a save or a switch always records it, and no path
+ * created a customized voice without a choice until the round 3 Duplicate
+ * (not live before 2026-12-08). The cutoff leaves room for the deploy.
+ */
+const CHOSEN_AT_SINCE = new Date('2026-12-07T00:00:00Z');
+
+/** Created before chosenAt was recorded (a record without createdAt is old). */
+function predatesChosenAt(voice) {
+  const created = voice && voice.createdAt ? new Date(voice.createdAt).getTime() : NaN;
+  return !Number.isFinite(created) || created < CHOSEN_AT_SINCE.getTime();
+}
+
+/**
  * Someone chose this voice (saved it or turned it on), or customized it
  * before chosenAt existed. Only such a voice is put in use without a user
- * action (deleting the voice in use passes the role on).
+ * action (deleting the voice in use passes the role on; its only caller).
+ *
+ * Round 3 trace (D6): customized settings count only for a voice created
+ * before chosenAt existed. A Duplicate copies customized settings, and a
+ * copy nobody saved or turned on took over when the voice in use was
+ * deleted. Newer voices need chosenAt. findActiveVoice and isDormantDefault
+ * do not use this.
  */
 function wasChosen(voice) {
-  return !!voice && typeof voice === 'object' && (!!voice.chosenAt || !isUntouched(voice));
+  if (!voice || typeof voice !== 'object') return false;
+  if (voice.chosenAt) return true;
+  return predatesChosenAt(voice) && !isUntouched(voice);
 }
 
 /**
@@ -131,6 +154,7 @@ async function findActiveVoice(workspaceId, { switchOff = true } = {}) {
 module.exports = {
   DEFAULT_SETTINGS,
   DEFAULT_VOICE_NAME,
+  CHOSEN_AT_SINCE,
   hasDefaultSettings,
   isDormantDefault,
   wasChosen,

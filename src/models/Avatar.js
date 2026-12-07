@@ -75,7 +75,26 @@ const avatarSchema = new mongoose.Schema(
     // A save that leaves it unchanged skips regeneration (nothing that shapes
     // the samples changed). Empty = unknown, so the next save regenerates.
     previewSourceHash: { type: String, default: '' },
+    // Brand Voice QA round 3: what the current samples were written about.
+    // previewTopic is the workspace's own topic (its articles' keywords or
+    // titles, or its site); previewGenericText is the plain "without the
+    // avatar" text the comparison rewrote, so the page shows the same text.
+    // Empty = an older sample (the page shows its old generic text).
+    previewTopic: { type: String, default: '' },
+    // Where previewTopic came from (workspaceTopic's source: 'keywords',
+    // 'titles', 'site', or 'none' for the general fallback topic), so the page
+    // only says "from this workspace" when it is (round 3 trace, N2).
+    previewTopicSource: { type: String, default: '' },
+    previewGenericText: { type: String, default: '' },
+    // Never-use words (voice and avatar) the samples still hold after their
+    // one repair pass (M8). Empty = the samples follow the word lists.
+    previewBannedWords: { type: [String], default: [] },
     active: { type: Boolean, default: true },
+    // Counts saves of the editor's persona fields (round 3, two-tabs check):
+    // a save names the revision it was edited from and gets 409
+    // AVATAR_CHANGED when someone saved since. Uploads, samples and the active
+    // switch do not move it. Older records have none (read as 0).
+    revision: { type: Number, default: 0 },
     uploads: {
       type: [uploadSchema],
       default: [],

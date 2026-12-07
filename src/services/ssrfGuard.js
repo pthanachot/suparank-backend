@@ -117,4 +117,107 @@ async function assertUrlAllowed(urlStr, { resolver } = {}) {
   }
 }
 
-module.exports = { isPrivateIp, isBlockedHostname, assertUrlAllowed };
+/* ── Pinned connections (Brand Voice round 3 trace, D2) ────────────────────
+ * assertUrlAllowed checks the DNS answer, but a plain fetch resolves the name
+ * again when it connects: a name that answers a public address first and a
+ * private one next (DNS rebinding) passes the check and reaches the private
+ * address. resolveAllowedAddresses resolves ONCE and checks every address;
+ * pinnedLookup hands exactly those addresses to the socket (net/http/https
+ * `lookup` option), so the connection can only go to an address that was
+ * checked. Callers run both on every redirect hop. Added for the brand voice
+ * draft (voiceDraftSource); assertUrlAllowed is unchanged for its callers.
+ */
+
+const DNS_TIMEOUT_MS = 5000;
+
+function guardError(code, message) {
+  const err = new Error(`SSRF: ${message}`);
+  err.code = code;
+  return err;
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(guardError('SSRF_DNS', 'DNS resolution timed out')), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Resolve the URL's host once and check every address. Fails closed.
+ * @param {string} urlStr
+ * @param {object} [opts]
+ * @param {(host: string) => Promise<{ address: string }[]>} [opts.resolver] the DNS seam (as assertUrlAllowed's)
+ * @param {number} [opts.timeoutMs] how long DNS may take (default 5 s)
+ * @returns {Promise<{ host: string, addresses: { address: string, family: number }[] }>}
+ * @throws {Error} err.code 'SSRF_BLOCKED' (scheme, credentials, blocked name,
+ *   a private address) or 'SSRF_DNS' (no answer, or not in time)
+ */
+async function resolveAllowedAddresses(urlStr, { resolver, timeoutMs = DNS_TIMEOUT_MS } = {}) {
+  const lookup = resolver || ((h) => dnsp.lookup(h, { all: true }));
+
+  let u;
+  try { u = new URL(urlStr); } catch { throw guardError('SSRF_BLOCKED', 'invalid URL'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw guardError('SSRF_BLOCKED', `scheme not allowed: ${u.protocol}`);
+  if (u.username || u.password) throw guardError('SSRF_BLOCKED', 'credentials in URL not allowed');
+  const host = u.hostname;
+  if (!host) throw guardError('SSRF_BLOCKED', 'missing host');
+  if (isBlockedHostname(host)) throw guardError('SSRF_BLOCKED', `host not allowed: ${host}`);
+
+  const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (net.isIP(bare)) {
+    if (isPrivateIp(bare)) throw guardError('SSRF_BLOCKED', `private IP not allowed: ${host}`);
+    return { host: bare, addresses: [{ address: bare, family: net.isIP(bare) }] };
+  }
+
+  let records;
+  try {
+    records = await withTimeout(Promise.resolve().then(() => lookup(bare)), timeoutMs);
+  } catch (err) {
+    if (err && err.code === 'SSRF_DNS') throw err;
+    throw guardError('SSRF_DNS', `DNS resolution failed: ${host}`);
+  }
+  const addresses = (Array.isArray(records) ? records : [])
+    .map((r) => (r && typeof r.address === 'string' ? r.address : ''))
+    .filter((a) => net.isIP(a));
+  if (!addresses.length) throw guardError('SSRF_DNS', `no DNS records: ${host}`);
+  if (addresses.some((a) => isPrivateIp(a))) throw guardError('SSRF_BLOCKED', `host resolves to private IP: ${host}`);
+  return { host: bare, addresses: [...new Set(addresses)].map((a) => ({ address: a, family: net.isIP(a) })) };
+}
+
+/**
+ * A `lookup` for net.connect / http(s).request that answers only with the
+ * given checked addresses (resolveAllowedAddresses), never a new DNS answer.
+ * It supports both callback shapes (`all` and single address).
+ */
+function pinnedLookup(addresses) {
+  const pinned = (Array.isArray(addresses) ? addresses : [])
+    .filter((a) => a && net.isIP(a.address) && !isPrivateIp(a.address))
+    .map((a) => ({ address: a.address, family: net.isIP(a.address) }));
+  return function lookup(hostname, options, callback) {
+    let opts = options;
+    let cb = callback;
+    if (typeof opts === 'function') {
+      cb = opts;
+      opts = {};
+    } else if (typeof opts === 'number') {
+      opts = { family: opts };
+    }
+    const family = opts && (opts.family === 4 || opts.family === 6) ? opts.family : 0;
+    const usable = family ? pinned.filter((a) => a.family === family) : pinned;
+    process.nextTick(() => {
+      if (!usable.length) {
+        const err = guardError('ENOTFOUND', `no checked address for ${hostname}`);
+        cb(err);
+        return;
+      }
+      if (opts && opts.all) cb(null, usable.map((a) => ({ ...a })));
+      else cb(null, usable[0].address, usable[0].family);
+    });
+  };
+}
+
+module.exports = {
+  isPrivateIp, isBlockedHostname, assertUrlAllowed, resolveAllowedAddresses, pinnedLookup, DNS_TIMEOUT_MS,
+};

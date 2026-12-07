@@ -22,6 +22,16 @@ const brandVoiceSchema = new mongoose.Schema(
     // voice with no chosenAt that is still the untouched Default is dormant and
     // reads as off (activeBrandVoice.isDormantDefault).
     chosenAt: { type: Date, default: null },
+    // When a user last turned this voice OFF with its switch (Brand Voice QA
+    // round 3, M7). A save never turns such a voice back on, and it is never
+    // put in use for the user when the voice in use is deleted. Turning it on
+    // clears it. null = nobody switched it off.
+    switchedOffAt: { type: Date, default: null },
+    // Counts saves of the editor's fields (name, settings, image style), for
+    // the two-tabs check (round 3): a save names the revision it was edited
+    // from and gets 409 VOICE_CHANGED when someone saved since. A toggle does
+    // not move it. Older records have none (read as 0).
+    revision: { type: Number, default: 0 },
     locked: { type: Boolean, default: false },
     createdOnPlan: { type: String, enum: ['free', 'paid'], default: 'free' },
     filename: { type: String, default: 'brand_voice.md' },

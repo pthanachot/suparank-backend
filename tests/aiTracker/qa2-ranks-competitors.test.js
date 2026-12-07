@@ -45,11 +45,14 @@ describe('S1: rank and competitor moves in the changes feed', () => {
     })]);
     const changes = computeChanges(after, null, [after, before]);
     const details = changes.map((c) => `${c.type}: ${c.detail}`);
+    // Retest 3 (R1/T1): real places as "2nd → 3rd of 6"; own items first.
     assert.deepEqual(details, [
-      'declined: Rank dropped on ChatGPT (#2 → #3), now behind Salesforce',
+      'declined: Rank dropped on ChatGPT: 2nd → 3rd of 6, now behind Salesforce',
       'competitor: New in the ChatGPT answer: Salesmate and NetHunt',
       'competitor: No longer in the ChatGPT answer: Close, Attio and Copper',
     ]);
+    assert.equal(changes[0].own, true);
+    assert.deepEqual([changes[0].fromRank, changes[0].toRank, changes[0].toRankTotal], [2, 3, 6]);
     // Sent as the existing "competitor" type with a kind, so an older frontend
     // renders it instead of crashing (gate B H1).
     assert.deepEqual(changes.slice(1).map((c) => c.kind), ['entered', 'left']);
@@ -61,7 +64,7 @@ describe('S1: rank and competitor moves in the changes feed', () => {
     const after = scan('2026-12-05T15:00:00Z', [plat({ brandRanking: brands('A', 'Me*', 'B', 'C') })]);
     const [rank] = computeChanges(after, null, [after, before]);
     assert.equal(rank.type, 'improved');
-    assert.equal(rank.detail, 'Rank improved on ChatGPT (#4 → #2), now ahead of B and C');
+    assert.equal(rank.detail, 'Rank improved on ChatGPT: 4th → 2nd of 4, now ahead of B and C');
   });
 
   it('an unranked answer (regex fallback) on either side produces no rank or competitor items', () => {
@@ -79,7 +82,7 @@ describe('S1: rank and competitor moves in the changes feed', () => {
     const before = scan('2026-12-05T14:00:00Z', [plat({ brandRanking: brands('Me*', 'HubSpot') })]);
     const after = scan('2026-12-05T15:00:00Z', [plat({ brandRanking: brands('Google', 'Me*', 'HubSpot') })]);
     const changes = computeChanges(after, null, [after, before], { hiddenNames: ['Google'] });
-    assert.deepEqual(changes.map((c) => c.detail), ['Rank dropped on ChatGPT (#1 → #2)']);
+    assert.deepEqual(changes.map((c) => c.detail), ['Rank dropped on ChatGPT: 1st → 2nd of 3']);
   });
 
   it('long lists are shortened to three names and a count', () => {

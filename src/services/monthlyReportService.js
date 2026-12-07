@@ -81,7 +81,9 @@ async function runMonthlyReports({ period = reportService.previousPeriod() } = {
             workspaceId: ws._id,
             period,
           })
-            .select('_id reportEmailedAt')
+            // The title fields too (QA retest 3, T11): the email names the
+            // report as its cover does, not by the default workspace name.
+            .select('_id reportEmailedAt data.reportTitle data.workspaceName data.tracker')
             .lean();
           // Skip only when generated AND emailed — a manually generated
           // snapshot (reportEmailedAt null) still gets its monthly email.
@@ -129,11 +131,20 @@ async function runMonthlyReports({ period = reportService.previousPeriod() } = {
               // email goes to their CLIENTS. Same rationale as
               // inviteService.createInvite — see utils/htmlEscape.
               const { htmlEscape, subjectSafe } = require('../utils/htmlEscape');
+              // QA retest 3 (T11): the report's own title (the monitored
+              // brand, e.g. "Pipedrive"), as its cover shows it; the
+              // workspace name only when the report has no better one. It
+              // said "Your December 2026 report for My Workspace".
+              let reportName = '';
+              try {
+                const presented = reportService.presentReportData(snapshot.data || {});
+                reportName = typeof presented?.reportTitle === 'string' ? presented.reportTitle.trim() : '';
+              } catch { /* fall back to the workspace name */ }
               const emailOptions = {
                 to,
                 orgId, // Phase 11 tenant sender identity
                 data: {
-                  workspaceName: htmlEscape(ws.name || 'Workspace'),
+                  workspaceName: htmlEscape(reportName || ws.name || 'Workspace'),
                   // Human-readable for the client-facing email ('June 2026').
                   // The raw 'YYYY-MM' period is used for all DB/query work.
                   period: reportService.formatPeriodLabel(period),

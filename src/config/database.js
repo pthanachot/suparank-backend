@@ -54,6 +54,9 @@ const connectDB = async () => {
     const ContentOutcome = require('../models/ContentOutcome');
     await ContentOutcome.syncIndexes();
     console.log('[db] ContentOutcome indexes synced');
+    // Sitemap report S7: the plan-limit mutex IS its unique key index.
+    const { OrgLock } = require('../services/orgLock');
+    await OrgLock.syncIndexes();
 
     return conn;
   } catch (error) {

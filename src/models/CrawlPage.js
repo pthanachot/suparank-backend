@@ -21,10 +21,27 @@ const crawlPageSchema = new mongoose.Schema({
     enum: ['new', 'unchanged', 'removed'],
     default: 'new',
   },
-  // XML export fields (replaces approvedPages on Sitemap)
+  // Sitemap test report (2026-12-07) S4/S5/S8: every checked URL is a row.
+  // 'ok' = 2xx HTML page; 'redirect' = answered 3xx (statusCode is the URL's
+  // OWN status, redirectTo the end of the chain); 'error' = 4xx/5xx, network
+  // error, timeout or non-HTML; 'blocked' = stopped by bot protection.
+  // null on 'removed' rows and on rows stored before this field existed.
+  fetchStatus: { type: String, enum: ['ok', 'redirect', 'error', 'blocked', null], default: null },
+  errorReason: { type: String, default: null },  // plain language
+  redirectTo: { type: String, default: null },
+  // S13/S19: listed in a sitemap file, or found by following links.
+  inSitemap: { type: Boolean, default: false },
+  // S12/S23: the page's rel=canonical, and whether it points elsewhere.
+  canonicalUrl: { type: String, default: null },
+  canonicalized: { type: Boolean, default: false },
+  h1: { type: String, default: '' },
+  metaDescription: { type: String, default: '' },
+  // S2: copied from the source sitemap; null when the sitemap has no value
+  // or the URL was found by links. Never invented (Google ignores a lastmod
+  // it can't trust).
   lastmod: { type: String, default: null },
-  changefreq: { type: String, default: 'weekly' },
-  priority: { type: Number, default: 0.5 },
+  changefreq: { type: String, default: null },
+  priority: { type: Number, default: null },
 }, { timestamps: true });
 
 // Fast filtered queries (e.g. "show me all new pages for this sitemap")

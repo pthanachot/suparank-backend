@@ -20,15 +20,29 @@ const { z } = require('zod');
 // we accept loose input here — just confirm it's a string with at least a
 // hostname. The crawler-level `new URL()` validation in createSitemap will
 // catch the remaining bad cases (BUG #9 fix).
+const SCHEDULES = ['daily', 'weekly', 'monthly', 'manual'];
+
 const createSitemapSchema = z.object({
   url: z
-    .string({ required_error: 'url is required' })
-    .min(1, 'url is required')
-    .max(2048, 'url too long (max 2048 chars)'),
-  label: z.string().max(255).optional(),
-  // Match the Sitemap model's enum (currently ['weekly'] only). If more
-  // schedules are added, update this and the schema at the same time.
-  schedule: z.enum(['weekly']).optional(),
+    .string({ required_error: 'Enter a website or sitemap URL.', invalid_type_error: 'Enter a website or sitemap URL.' })
+    .min(1, 'Enter a website or sitemap URL.')
+    .max(2048, 'The URL must be 2,048 characters or fewer.'),
+  // Same limit as the Sitemap model (S11: the model's raw message leaked).
+  label: z.string({ invalid_type_error: 'Label must be text.' }).max(100, 'Label must be 100 characters or fewer.').optional(),
+  // Match the Sitemap model's enum. If more schedules are added, update both.
+  schedule: z.enum(SCHEDULES, { errorMap: () => ({ message: 'Choose daily, weekly, monthly or manual crawls.' }) }).optional(),
 });
 
-module.exports = { createSitemapSchema };
+// PATCH /api/workspace/:wn/sitemaps/:id (S20): rename, change the URL,
+// change the crawl frequency.
+const updateSitemapSchema = z.object({
+  url: z
+    .string({ invalid_type_error: 'Enter a website or sitemap URL.' })
+    .min(1, 'Enter a website or sitemap URL.')
+    .max(2048, 'The URL must be 2,048 characters or fewer.')
+    .optional(),
+  label: z.string({ invalid_type_error: 'Label must be text.' }).max(100, 'Label must be 100 characters or fewer.').optional(),
+  schedule: z.enum(SCHEDULES, { errorMap: () => ({ message: 'Choose daily, weekly, monthly or manual crawls.' }) }).optional(),
+});
+
+module.exports = { createSitemapSchema, updateSitemapSchema };

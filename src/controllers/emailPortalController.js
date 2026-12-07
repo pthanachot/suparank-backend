@@ -171,6 +171,16 @@ const SYSTEM_TRIGGERS = [
     variables: ['userName', 'trackerName', 'domain', 'scanDate', 'promptsScanned', 'visibility', 'mentionRate', 'shareOfVoice', 'citationRate', 'avgSentiment', 'platformRows', 'promptRows', 'competitorRows', 'actionRows', 'dashboardUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
     triggerCount: 0,
   },
+  // Sitemap Crawler
+  {
+    id: 'sitemap_changes',
+    preheader: 'The {{scheduleName}} crawl of {{siteName}} found {{summary}}.',
+    name: 'Sitemap Changes',
+    description: 'Sent to the workspace owner when a scheduled sitemap crawl finds new, removed or broken URLs',
+    category: 'sitemaps',
+    variables: ['userName', 'siteName', 'scheduleName', 'summary', 'newList', 'removedList', 'brokenList', 'crawlUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
+    triggerCount: 0,
+  },
 ];
 
 /**
@@ -686,6 +696,23 @@ const ORIGINAL_DEFAULT_TEMPLATES = {
   <p style="color:#9CA3AF;font-size:11px;text-align:center;margin:0;">You&rsquo;re receiving this because email notifications are enabled on your {{brandName}} account.</p>
 `),
     variables: ['userName', 'trackerName', 'domain', 'scanDate', 'promptsScanned', 'visibility', 'mentionRate', 'shareOfVoice', 'citationRate', 'avgSentiment', 'platformRows', 'promptRows', 'competitorRows', 'actionRows', 'dashboardUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
+  },
+  sitemap_changes: {
+    subject: 'Sitemap changes on {{siteName}}: {{summary}}',
+    html: wrapTemplate(`
+  ${BRAND_HEADER}
+  <h1 style="font-size:20px;font-weight:700;margin:0 0 6px 0;">Sitemap changes</h1>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;margin:0 0 20px 0;">Hi {{userName}}, the {{scheduleName}} crawl of <strong>{{siteName}}</strong> found {{summary}}.</p>
+  <h2 style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.07em;color:#374151;margin:0 0 8px 0;">New URLs</h2>
+  {{newList}}
+  <h2 style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.07em;color:#374151;margin:0 0 8px 0;">Removed URLs</h2>
+  {{removedList}}
+  <h2 style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.07em;color:#374151;margin:0 0 8px 0;">Broken URLs</h2>
+  {{brokenList}}
+  ${ctaButton('{{crawlUrl}}', 'Open the crawl')}
+  <p style="color:#9CA3AF;font-size:11px;text-align:center;margin:0;">You&rsquo;re receiving this because email notifications are enabled on your {{brandName}} account.</p>
+`),
+    variables: ['userName', 'siteName', 'scheduleName', 'summary', 'newList', 'removedList', 'brokenList', 'crawlUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
   },
 };
 

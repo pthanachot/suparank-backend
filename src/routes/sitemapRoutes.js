@@ -9,7 +9,7 @@ const {
   requireFeature: rf,
 } = require('../middleware/permissions');
 const validateBody = require('../middleware/validateBody');
-const { createSitemapSchema } = require('../validators/sitemapValidators');
+const { createSitemapSchema, updateSitemapSchema } = require('../validators/sitemapValidators');
 
 router.use(authenticateToken);
 
@@ -23,6 +23,8 @@ router.post('/:workspaceNumber/sitemaps',              ...rwrSitemap, rp('sitema
 router.get('/:workspaceNumber/sitemaps',               ...rwrSitemap, rp('sitemap', 'read'),   sitemapController.listSitemaps);
 router.get('/:workspaceNumber/sitemaps/:sitemapId',    ...rwrSitemap, rp('sitemap', 'read'),   sitemapController.getSitemap);
 router.delete('/:workspaceNumber/sitemaps/:sitemapId', ...rwrSitemap, rp('sitemap', 'manage'), sitemapController.deleteSitemap);
+// S20: edit label, URL and crawl frequency.
+router.patch('/:workspaceNumber/sitemaps/:sitemapId',  ...rwrSitemap, rp('sitemap', 'manage'), validateBody(updateSitemapSchema), sitemapController.updateSitemap);
 
 // Pages (paginated)
 router.get('/:workspaceNumber/sitemaps/:sitemapId/pages',    ...rwrSitemap, rp('sitemap', 'read'),   sitemapController.getSitemapPages);

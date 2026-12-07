@@ -36,7 +36,7 @@
   "adv-10": { "mentioned": true, "cited": true, "sentiment": "positive", "brands": ["SupaRank", "Semrush"] },
   "adv-11": { "mentioned": true, "cited": true, "sentiment": "neutral", "brands": ["SupaRank"] },
   "adv-12": { "mentioned": false, "cited": false, "sentiment": null, "brands": ["Peec AI", "Otterly", "SupaRank"], "note": "target is TrackPilot — SupaRank is a competitor here" },
-  "adv-13": { "mentioned": true, "cited": true, "sentiment": "negative", "brands": ["SupaRank"], "reviewNeeded": true },
+  "adv-13": { "mentioned": false, "cited": true, "sentiment": null, "brands": [], "note": "Reviewed 2026-12-06 (QA retest 2, N2): the answer names SupaRank only inside the [suparank.com](...) link, never in prose. By this file's definition (mentioned = target named in prose; same case as syn-04) it is cited, not mentioned." },
   "adv-14": { "mentioned": false, "cited": true, "sentiment": null, "brands": [], "note": "REVIEW FIX: domain-as-linktext is a citation, not a prose mention — same rule as syn-04; the original mentioned:true contradicted it and the circular synthetic recording hid the error" },
   "adv-15": { "mentioned": true, "cited": true, "sentiment": "positive", "brands": ["SupaRank", "Peec AI"] },
   "adv-16": { "mentioned": false, "cited": false, "sentiment": null, "brands": ["Semrush"] },

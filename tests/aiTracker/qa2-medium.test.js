@@ -288,7 +288,11 @@ describe('H1: the backup analyzers (gate A test gap)', () => {
       vendorMock.script({ chatgpt: [vendorMock.jsonReply(openAiReply(JSON.stringify(analysis)))] });
       const out = await engine.analyzeResponse(answer, 'best crm', 'pipedrive', 'pipedrive.com');
       assert.equal(out.fallback, undefined, 'not the regex fallback');
-      assert.deepEqual(out.brandRanking.map((b) => [b.brandName, b.mentionCount]), [['Salesforce', 2], ['Pipedrive', 3], ['HubSpot', 1]]);
+      // QA retest 2 (N2): the own brand's count is the places the prose names
+      // it (once here; the [pipedrive.com] link is not a mention), not the
+      // analyzer's 3. Order = first appearance in the text.
+      assert.deepEqual(out.brandRanking.map((b) => [b.brandName, b.mentionCount]), [['Salesforce', 2], ['Pipedrive', 1], ['HubSpot', 1]]);
+      assert.equal(out.rankMethod, 'text-order');
       assert.equal(out.position, 6, 'rank 2 of 3 on the 1-10 scale');
       assert.deepEqual(out.citedUrls, ['https://www.pipedrive.com/en/pricing']);
       const call = vendorMock.calls.find((c) => c.vendor === 'chatgpt');

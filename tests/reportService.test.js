@@ -8,6 +8,7 @@ const Workspace = require('../src/models/Workspace');
 const Content = require('../src/models/Content');
 const AiTracker = require('../src/models/AiTracker');
 const AiTrackerScan = require('../src/models/AiTrackerScan');
+const AiTrackerPrompt = require('../src/models/AiTrackerPrompt');
 const Site = require('../src/models/Site');
 const GscPeriodStat = require('../src/models/GscPeriodStat');
 const Opportunity = require('../src/models/Opportunity');
@@ -77,6 +78,7 @@ const originals = {
   scanCount: AiTrackerScan.countDocuments,
   scanFindOne: AiTrackerScan.findOne,
   scanFind: AiTrackerScan.find,
+  promptFind: AiTrackerPrompt.find,
   siteFind: Site.find,
   gscPeriodFind: GscPeriodStat.find,
   oppFind: Opportunity.find,
@@ -131,6 +133,9 @@ beforeEach(() => {
     scanTrendLimits: [],
     scanTrendProjections: [],
     opportunityQueries: [],
+    promptQueries: [],
+    promptsByTracker: null,
+    scanViewQueries: [],
   };
 
   Workspace.findById = () => ({ select: () => ({ lean: async () => state.workspace }) });
@@ -198,9 +203,54 @@ beforeEach(() => {
     const chain = { sort: () => chain, select: () => chain, lean: resolve };
     return chain;
   };
+  // QA retest 2 (N7): the report reads the monitor's VIEW (each active
+  // prompt's latest delivered result), like the dashboard. Fixture scans of a
+  // tracker (latest + trend + baseline) form its scan history; the active
+  // prompts default to every promptId those fixtures carry.
+  const fixtureScans = (key) => {
+    const all = [
+      state.latestScanByTracker && key in state.latestScanByTracker
+        ? state.latestScanByTracker[key]
+        : state.latestScan,
+      ...((state.trendScansByTracker && state.trendScansByTracker[key]) || []),
+      (state.baselineScanByTracker && state.baselineScanByTracker[key]) || null,
+    ].filter(Boolean);
+    return [...new Set(all)];
+  };
+  AiTrackerPrompt.find = (query) => {
+    state.promptQueries.push(query);
+    const key = String(query?.trackerId);
+    const resolve = async () => {
+      if (state.promptsByTracker && key in state.promptsByTracker) return state.promptsByTracker[key];
+      const ids = new Set();
+      for (const s of fixtureScans(key)) for (const r of s.results || []) if (r.promptId) ids.add(String(r.promptId));
+      return [...ids].map((id) => ({ _id: id, lastScannedAt: null }));
+    };
+    const chain = { select: () => chain, limit: () => chain, lean: resolve };
+    return chain;
+  };
   // Phase 4 trend list: newest-first, slim projection. Fixtures store
-  // newest-first arrays (the code reverses to ascending).
+  // newest-first arrays (the code reverses to ascending). Only the trend
+  // query filters on trigger; the view reads (window, recent, answers) are
+  // served from the fixture history.
   AiTrackerScan.find = (query) => {
+    if (query && !('trigger' in query)) {
+      state.scanViewQueries.push(query);
+      const chain = {
+        sort: () => chain,
+        limit: () => chain,
+        select: () => chain,
+        lean: async () => {
+          if (query._id) return []; // answers: fixtures already carry aiResponse
+          const lt = query.completedAt?.$lt;
+          const gte = query.completedAt?.$gte;
+          return fixtureScans(String(query.trackerId))
+            .filter((s) => !s.completedAt || ((!lt || s.completedAt < lt) && (!gte || s.completedAt >= gte)))
+            .sort((a, b) => new Date(b.completedAt || 0) - new Date(a.completedAt || 0));
+        },
+      };
+      return chain;
+    }
     state.scanTrendQueries.push(query);
     const chain = {
       sort: () => chain,
@@ -330,6 +380,7 @@ afterEach(() => {
   AiTrackerScan.countDocuments = originals.scanCount;
   AiTrackerScan.findOne = originals.scanFindOne;
   AiTrackerScan.find = originals.scanFind;
+  AiTrackerPrompt.find = originals.promptFind;
   Site.find = originals.siteFind;
   GscPeriodStat.find = originals.gscPeriodFind;
   Opportunity.find = originals.oppFind;
@@ -903,7 +954,10 @@ describe('reportService per-monitor tracker aggregation', () => {
     assert.ok(data.tracker);
     const json = JSON.stringify(data.tracker);
     assert.ok(!json.includes(String(t1)), 'tracker ObjectId must not reach snapshot data');
+    // QA retest 2 (N7): brandName is the display name ("Acme", not the
+    // lower-cased domain label), used for the cover title.
     assert.deepEqual(Object.keys(data.tracker.monitorsDetail[0]).sort(), [
+      'brandName',
       'domain',
       'latest',
       'name',
@@ -995,8 +1049,13 @@ describe('reportService tracker enrichment (Phase 3)', () => {
     assert.equal(tracker.competitors[0].isOwn, true);
     assert.equal(tracker.competitors[0].name, 'Acme');
     assert.equal(tracker.competitors[0].mentions, 2);
+    // QA retest 2 (N7): rival rows are rebuilt from the delivered answers
+    // (the dashboard's view), not copied from the scan's stored totals:
+    // RivalCo appears in 2 of 4 engine answers (50) and one answer links
+    // rivalco.com (1 citation). Before, the stored {citations 0, visibility
+    // 66} were reported, which ignored hidden competitors and refreshes.
     assert.deepEqual(tracker.competitors[1], {
-      name: 'RivalCo', mentions: 6, citations: 0, visibility: 66, isOwn: false,
+      name: 'RivalCo', mentions: 6, citations: 1, visibility: 50, isOwn: false,
     });
 
     // Citations won: ONLY own-domain URLs
@@ -1106,7 +1165,9 @@ describe('reportService tracker enrichment (Phase 3)', () => {
     const own = data.tracker.competitors[0];
 
     assert.equal(own.isOwn, true);
-    assert.equal(own.name, 'acme'); // extractBrand fallback
+    // QA retest 2 (N7): brandDisplayName, the domain label capitalised when
+    // no answer spells the brand (was the lower-cased 'acme').
+    assert.equal(own.name, 'Acme');
     assert.equal(own.mentions, 1); // mentioned platform-results
     assert.equal(own.citations, 1);
     assert.equal(own.visibility, 100); // 1 of 1 prompts mentioned somewhere
@@ -1208,12 +1269,18 @@ describe('reportService tracker enrichment (Phase 3)', () => {
 // ─── Phase 4: trend, deltas, recommendations ─────────────────────
 
 describe('reportService trend + deltas + recommendations (Phase 4)', () => {
+  // Every fixture scan answers the same tracked prompt (the report now reads
+  // only the monitor's active prompts, QA retest 2 N7).
+  const TREND_PID = new ObjectId();
   /** Single-prompt scan with one chatgpt result. */
-  function trendScan(dateIso, { mentioned, cited, position = null, sentimentScore = null }) {
+  function trendScan(dateIso, { mentioned, cited, position = null, sentimentScore = null, trigger = 'cron' }) {
     return {
       completedAt: new Date(dateIso),
+      trigger,
       results: [
         {
+          promptId: TREND_PID,
+          prompt: 'tracked prompt',
           platforms: [
             { platformId: 'chatgpt', mentioned, cited, position, sentimentScore, brandRanking: [], error: false },
           ],
@@ -1405,24 +1472,40 @@ describe('reportService trend + deltas + recommendations (Phase 4)', () => {
     assert.equal(data.opportunities[1].source, 'gsc_striking');
   });
 
-  it('promptSuggestions come from the weakest prompt (dashboard parity)', async () => {
+  // QA retest 2 (N7): "What's Next" used to list the dashboard's on-page SEO
+  // tips ("Create comprehensive content targeting this exact query") for the
+  // weakest prompt without naming it (the old test pinned that). The actions
+  // now name the prompt and the rival named first in that answer.
+  it('promptSuggestions name the prompt and the rival named first (AI-visibility actions)', async () => {
     const t1 = new ObjectId();
-    state.trackers = [{ _id: t1, name: 'Main', domain: 'acme.com' }];
+    state.trackers = [{ _id: t1, name: 'Main', domain: 'acme.com', dismissedCompetitors: ['HiddenCo'] }];
     state.scansByTracker = { [String(t1)]: 1 };
+    const pl = (platformId, extra = {}) => ({
+      platformId, mentioned: false, cited: false, position: null, brandRanking: [], citedUrls: [], aiResponse: '', error: false, ...extra,
+    });
     state.latestScanByTracker = {
       [String(t1)]: {
         completedAt: new Date('2026-06-15T00:00:00Z'),
         results: [
           {
+            promptId: new ObjectId(),
             prompt: 'strong prompt',
-            platforms: [{ platformId: 'chatgpt', mentioned: true, cited: true, position: 1, brandRanking: [], citedUrls: [], aiResponse: '', error: false }],
+            platforms: [pl('chatgpt', { mentioned: true, cited: true, position: 1, brandRanking: [{ brandName: 'Acme', isTargetBrand: true }] })],
           },
           {
-            prompt: 'weak prompt',
+            promptId: new ObjectId(),
+            prompt: 'best crm for sales teams',
             platforms: [
-              { platformId: 'chatgpt', mentioned: false, cited: false, position: null, brandRanking: [], citedUrls: [], aiResponse: '', error: false },
-              { platformId: 'gemini', mentioned: false, cited: false, position: null, brandRanking: [], citedUrls: [], aiResponse: '', error: false },
+              // The hidden competitor is named first: the action skips it.
+              pl('chatgpt', { brandRanking: [{ brandName: 'HiddenCo' }, { brandName: 'HubSpot' }] }),
+              pl('gemini'),
             ],
+          },
+          {
+            // Branded prompt: a mention is expected, so no action.
+            promptId: new ObjectId(),
+            prompt: 'is acme good',
+            platforms: [pl('chatgpt')],
           },
         ],
         competitorResults: [{ name: 'Acme', mentions: 1, isOwn: true }],
@@ -1432,10 +1515,78 @@ describe('reportService trend + deltas + recommendations (Phase 4)', () => {
     const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
     const suggestions = data.tracker.promptSuggestions;
 
-    // The zero-mention branch fires only if the WEAKEST prompt was picked
-    assert.ok(suggestions.includes('Create comprehensive content targeting this exact query'));
-    assert.ok(suggestions.length <= 6);
-    assert.ok(suggestions.every((s) => typeof s === 'string'));
+    assert.equal(suggestions.length, 1);
+    assert.equal(
+      suggestions[0],
+      'Acme is not mentioned by ChatGPT or Gemini for “best crm for sales teams”; HubSpot is named first there. ' +
+        'Next step: a page that answers this question directly and compares Acme with HubSpot.'
+    );
+    assert.ok(suggestions.every((s) => !s.includes('—')), 'no em dashes in client copy');
+    // The hidden competitor never reaches the competitor table either.
+    assert.ok(!data.tracker.competitors.some((c) => c.name === 'HiddenCo'));
+  });
+
+  // QA retest 2 (N7): a single-prompt refresh after the full scan made the
+  // report describe that ONE prompt. The report now reads each active
+  // prompt's latest delivered answer, and a refresh is never a trend point.
+  it('a later single-prompt refresh does not shrink the report to one prompt', async () => {
+    const t1 = new ObjectId();
+    const pA = new ObjectId();
+    const pB = new ObjectId();
+    state.trackers = [{ _id: t1, name: 'Main', domain: 'acme.com' }];
+    state.scansByTracker = { [String(t1)]: 2 };
+    const res = (promptId, prompt, mentioned) => ({
+      promptId, prompt,
+      platforms: [{ platformId: 'chatgpt', mentioned, cited: false, position: null, brandRanking: [], citedUrls: [], aiResponse: '', error: false }],
+    });
+    const full = {
+      _id: new ObjectId(), completedAt: new Date('2026-06-10T00:00:00Z'), trigger: 'manual',
+      results: [res(pA, 'prompt a', true), res(pB, 'prompt b', false)], competitorResults: [],
+    };
+    const refresh = {
+      _id: new ObjectId(), completedAt: new Date('2026-06-12T00:00:00Z'), trigger: 'single',
+      results: [res(pB, 'prompt b', true)], competitorResults: [],
+    };
+    state.latestScanByTracker = { [String(t1)]: refresh };
+    // The trend query filters trigger 'single' out in the DB.
+    state.trendScansByTracker = { [String(t1)]: [full] };
+    state.baselineScanByTracker = { [String(t1)]: null };
+
+    const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+
+    assert.equal(data.tracker.promptsDetail.totalTracked, 2);
+    // Both prompts now mentioned: A from the full scan, B from the refresh.
+    assert.equal(data.tracker.latest.mentionRate, 100);
+    assert.equal(data.tracker.funnel.mentioned, 2);
+    const trendQuery = state.scanTrendQueries[0];
+    assert.deepEqual(trendQuery.trigger, { $ne: 'single' });
+    assert.equal(data.tracker.trend.length, 1);
+  });
+
+  it('paused or deleted prompts drop out of the report', async () => {
+    const t1 = new ObjectId();
+    const pA = new ObjectId();
+    state.trackers = [{ _id: t1, name: 'Main', domain: 'acme.com' }];
+    state.scansByTracker = { [String(t1)]: 1 };
+    state.latestScanByTracker = {
+      [String(t1)]: {
+        completedAt: new Date('2026-06-10T00:00:00Z'), trigger: 'manual',
+        results: [
+          { promptId: pA, prompt: 'kept', platforms: [{ platformId: 'chatgpt', mentioned: true, cited: true, position: 1, brandRanking: [], citedUrls: [], error: false }] },
+          { promptId: new ObjectId(), prompt: 'paused one', platforms: [{ platformId: 'chatgpt', mentioned: false, cited: false, position: null, brandRanking: [], citedUrls: [], error: false }] },
+        ],
+        competitorResults: [],
+      },
+    };
+    state.promptsByTracker = { [String(t1)]: [{ _id: String(pA), lastScannedAt: null }] };
+
+    const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+
+    assert.equal(data.tracker.promptsDetail.totalTracked, 1);
+    assert.equal(data.tracker.promptsDetail.rows[0].prompt, 'kept');
+    assert.equal(data.tracker.latest.mentionRate, 100);
+    assert.deepEqual(state.promptQueries[0].active, { $ne: false });
+    assert.deepEqual(state.promptQueries[0].locked, { $ne: true });
   });
 });
 
@@ -1643,10 +1794,10 @@ describe('reportService worst case (Phase 9 hardening)', () => {
     state.baselineScanByTracker = {};
     state.trendScansByTracker = {};
 
-    const slimScan = (dateIso, mentioned) => ({
+    const slimScan = (dateIso, mentioned, promptId) => ({
       completedAt: new Date(dateIso),
       results: [
-        { platforms: [{ platformId: 'chatgpt', mentioned, cited: mentioned, position: mentioned ? 2 : null, brandRanking: [], error: false }] },
+        { promptId, prompt: 'monitor question 0', platforms: [{ platformId: 'chatgpt', mentioned, cited: mentioned, position: mentioned ? 2 : null, brandRanking: [], error: false }] },
       ],
       competitorResults: [],
     });
@@ -1654,10 +1805,11 @@ describe('reportService worst case (Phase 9 hardening)', () => {
     for (let i = 0; i < MONITORS; i++) {
       const key = String(trackerIds[i]);
       state.scansByTracker[key] = TREND_SCANS;
+      const pids = Array.from({ length: PROMPTS }, () => new ObjectId());
       state.latestScanByTracker[key] = {
         completedAt: new Date('2026-06-28T00:00:00Z'),
         results: Array.from({ length: PROMPTS }, (_, p) => ({
-          promptId: new ObjectId(),
+          promptId: pids[p],
           prompt: `monitor ${i} question ${p} about ai visibility and rankings`,
           platforms: [
             {
@@ -1680,13 +1832,13 @@ describe('reportService worst case (Phase 9 hardening)', () => {
           { name: 'RivalCo', mentions: 55, citations: 5, visibility: 80 },
         ],
       };
-      state.baselineScanByTracker[key] = slimScan('2026-05-20T00:00:00Z', false);
+      state.baselineScanByTracker[key] = slimScan('2026-05-20T00:00:00Z', false, pids[0]);
       // Newest-first, ALL dates valid June days (June has 30 — day 31 would
       // roll over to July 1 under Node's lenient parse and silently place a
       // point outside the period). Two scans share June 1: legal, real
       // trackers can scan twice a day under dev time-scale.
       state.trendScansByTracker[key] = Array.from({ length: TREND_SCANS }, (_, s) =>
-        slimScan(`2026-06-${String(Math.max(1, 30 - s)).padStart(2, '0')}T03:00:00Z`, s % 2 === 0)
+        slimScan(`2026-06-${String(Math.max(1, 30 - s)).padStart(2, '0')}T03:00:00Z`, s % 2 === 0, pids[0])
       );
     }
     state.gscPeriodRowsByPeriod = {
@@ -1718,6 +1870,10 @@ describe('reportService worst case (Phase 9 hardening)', () => {
     assert.equal(state.scanCountQueries.length, MONITORS);
     assert.equal(state.scanFindOneQueries.length, MONITORS * 2); // latest + baseline
     assert.equal(state.scanTrendQueries.length, MONITORS);
+    // The view (QA retest 2, N7): one prompt list + window + recent + at most
+    // one answers read per monitor.
+    assert.equal(state.promptQueries.length, MONITORS);
+    assert.ok(state.scanViewQueries.length <= MONITORS * 3);
     // Slim projection on every trend/baseline read — answers never fetched
     for (const proj of state.scanTrendProjections) {
       assert.ok(!proj.includes('aiResponse'));
@@ -1890,5 +2046,58 @@ describe('ReportSnapshot.reportEmailedAt', () => {
     // generateSnapshot must never touch the marker — only the cron sets it
     assert.equal(update.$set.reportEmailedAt, undefined);
     assert.equal(update.$setOnInsert.reportEmailedAt, undefined);
+  });
+});
+
+// ─── QA retest 2 (N7): cover title + AI-visibility actions (pure) ──
+
+describe('reportService.reportTitleFor', () => {
+  const tracker = { monitorsDetail: [{ name: 'Main', brandName: 'Pipedrive' }] };
+  it('uses the monitored brand while the workspace keeps its default name', () => {
+    assert.equal(reportService.reportTitleFor('My Workspace', tracker), 'Pipedrive');
+    assert.equal(reportService.reportTitleFor('my workspace ', tracker), 'Pipedrive');
+    assert.equal(reportService.reportTitleFor('', tracker), 'Pipedrive');
+  });
+  it('keeps a name the user chose, and the default when several brands are monitored', () => {
+    assert.equal(reportService.reportTitleFor('Acme SEO', tracker), 'Acme SEO');
+    const two = { monitorsDetail: [{ brandName: 'A' }, { brandName: 'B' }] };
+    assert.equal(reportService.reportTitleFor('My Workspace', two), 'My Workspace');
+    assert.equal(reportService.reportTitleFor('My Workspace', null), 'My Workspace');
+  });
+});
+
+describe('reportService AI-visibility actions', () => {
+  const entry = (prompt, platforms) => ({
+    e: { prompt, platforms, ownBrand: 'Pipedrive', domain: 'pipedrive.com', isHidden: null },
+    vis: 0,
+  });
+  const p = (platformId, extra = {}) => ({ platformId, mentioned: false, cited: false, brandRanking: [], ...extra });
+
+  it('orders by urgency, one action per prompt, capped at 3, no em dashes', () => {
+    const out = reportService._aiVisibilityActions([
+      entry('crm with email sync', [p('chatgpt', { mentioned: true, brandRanking: [{ brandName: 'Pipedrive', isTargetBrand: true }] })]),
+      entry('best crm for startups', [
+        p('chatgpt', { mentioned: true, brandRanking: [{ brandName: 'Pipedrive', isTargetBrand: true }] }),
+        p('gemini', { brandRanking: [{ brandName: 'HubSpot' }] }),
+      ]),
+      entry('best crm for sales teams', [p('chatgpt', { brandRanking: [{ brandName: 'HubSpot' }, { brandName: 'Salesforce' }] })]),
+      entry('simple crm', [p('chatgpt', { mentioned: true, cited: true, brandRanking: [{ brandName: 'Zoho' }, { brandName: 'Pipedrive', isTargetBrand: true }] })]),
+      entry('pipedrive alternatives', [p('chatgpt', { brandRanking: [{ brandName: 'HubSpot' }] })]),
+    ]);
+    assert.equal(out.length, 3);
+    assert.ok(out[0].startsWith('Pipedrive is not mentioned by ChatGPT for “best crm for sales teams”; HubSpot is named first there.'));
+    assert.ok(out[1].startsWith('Pipedrive is named by ChatGPT but not by Gemini for “best crm for startups”; Gemini names HubSpot first.'));
+    assert.ok(out[2].startsWith('Pipedrive is named after Zoho by ChatGPT for “simple crm”.'));
+    assert.ok(!out.join(' ').includes('pipedrive alternatives'), 'branded prompts are left out');
+    assert.ok(out.every((s) => !s.includes('—')));
+  });
+
+  it('says "named but not linked" when every engine names the brand and none links it', () => {
+    const out = reportService._aiVisibilityActions([
+      entry('crm with email sync', [p('chatgpt', { mentioned: true, brandRanking: [{ brandName: 'Pipedrive', isTargetBrand: true }] })]),
+    ]);
+    assert.deepEqual(out, [
+      'Pipedrive is named but not linked for “crm with email sync”. Next step: a page on pipedrive.com that answers this question, so AI answers can cite it.',
+    ]);
   });
 });

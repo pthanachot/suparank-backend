@@ -174,10 +174,16 @@ describe('analyzeResponse — F3-06 dedup name upgrade', () => {
       sentiment: null,
     }));
     const r = await analyzeResponse(AI_RESPONSE, 'q', 'Suparank', 'suparank.com', null);
-    assert.equal(r.brandRanking.length, 1, 'variants merged via isSameBrand');
-    assert.equal(r.brandRanking[0].brandName, 'Ahrefs Webmaster Tools', 'longer canonical name kept');
-    assert.equal(r.brandRanking[0].mentionCount, 3);
-    assert.equal(r.brandRanking[0].isTargetBrand, false, 're-evaluated against the upgraded name');
-    assert.equal(r.mentioned, false);
+    // QA retest 2: the own brand comes from the text, not the analyzer's list.
+    // AI_RESPONSE names Suparank first in prose, so it is ranked #1 even
+    // though this analyzer output left it out; the Ahrefs variants still
+    // merge into one entry with the summed count.
+    const ahrefs = r.brandRanking.filter((b) => !b.isTargetBrand);
+    assert.equal(ahrefs.length, 1, 'variants merged via isSameBrand');
+    assert.equal(ahrefs[0].brandName, 'Ahrefs Webmaster Tools', 'longer canonical name kept');
+    assert.equal(ahrefs[0].mentionCount, 3);
+    assert.equal(ahrefs[0].isTargetBrand, false, 're-evaluated against the upgraded name');
+    assert.equal(r.mentioned, true);
+    assert.equal(r.brandRanking[0].isTargetBrand, true);
   });
 });

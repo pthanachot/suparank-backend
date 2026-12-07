@@ -21,9 +21,10 @@ const { computePosition } = require('../../src/services/aiTrackerScanEngine');
 const { __test, generatePromptSuggestions } = require('../../src/controllers/aiTrackerController');
 const { computeWeightedVisibility, computeMetrics } = __test;
 
-// ─── generatePromptSuggestions runtime export (report layer seam) ──────────
-// reportService (client report "What's next") consumes this at snapshot
-// generation time — it must stay a runtime export, not just a __test seam.
+// ─── generatePromptSuggestions runtime export ──────────────────────────────
+// The dashboard's per-prompt suggestions. (The client report's "What's next"
+// no longer uses it: QA retest 2, N7 gave the report its own AI-visibility
+// actions, reportService._aiVisibilityActions.) Kept a runtime export.
 describe('generatePromptSuggestions export', () => {
   it('is a runtime export returning the 6 generic suggestions for a never-scanned prompt', () => {
     assert.equal(typeof generatePromptSuggestions, 'function');

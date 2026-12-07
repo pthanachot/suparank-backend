@@ -34,6 +34,11 @@ const platformResultSchema = new mongoose.Schema({
   // mention and citation are detected, position, ranking and sentiment are
   // not. Default false so older scans show no warning.
   analysisDegraded: { type: Boolean, default: false },
+  // How brandRanking's order was measured: 'text-order' = order of first
+  // appearance in the answer's prose (QA retest 2, N1); null = the analyzer's
+  // own "prominence" order (older scans). Ranks are compared only between
+  // answers measured the same way.
+  rankMethod: { type: String, default: null },
 }, { _id: false });
 
 const promptResultSchema = new mongoose.Schema({

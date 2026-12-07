@@ -3,12 +3,13 @@
  *
  * generateSnapshot aggregates ONLY data that already lives in Mongo:
  *   - Content:        score / wordCount / status / title / contentNumber
- *   - AiTracker(+Scan): per-monitor scans-in-period + latest-scan metrics
- *                       (visibility / mentionRate / shareOfVoice, computed
- *                       from the stored per-platform results — mirrors
- *                       aiTrackerController.computeWeightedVisibility),
+ *   - AiTracker(+Scan): per-monitor scans-in-period + current-view metrics
+ *                       (visibility / mentionRate / shareOfVoice over each
+ *                       active prompt's latest delivered answer, hidden
+ *                       competitors left out: the dashboard's view, via
+ *                       services/aiTrackerView + aiTrackerVisibility),
  *                       plus a workspace roll-up merged across every
- *                       monitor's latest scan
+ *                       monitor's view
  *   - GSC:            GscPeriodStat rows (per-site per-calendar-month, written
  *                       by the GSC sync + daily cron sweep) — the named month's
  *                       real numbers. Falls back to Site.snapshotStats
@@ -26,6 +27,7 @@ const ReportShare = require('../models/ReportShare');
 const Workspace = require('../models/Workspace');
 const Content = require('../models/Content');
 const AiTracker = require('../models/AiTracker');
+const AiTrackerPrompt = require('../models/AiTrackerPrompt');
 const AiTrackerScan = require('../models/AiTrackerScan');
 const Site = require('../models/Site');
 const GscPeriodStat = require('../models/GscPeriodStat');
@@ -35,10 +37,11 @@ const brandService = require('./brandService');
 // and attribute exactly like the AI-tracker dashboard.
 const { isSameBrand, extractBrand, urlMatchesDomain } = require('./aiTrackerScanEngine');
 const { computeWeightedVisibility } = require('./aiTrackerVisibility');
-// Per-prompt suggestion strings — same generator the dashboard shows, so the
-// report's "What's next" never contradicts the in-app advice. Pure function;
-// the controller never requires reportService (no cycle).
-const { generatePromptSuggestions } = require('../controllers/aiTrackerController');
+// The dashboard's read-side view (QA retest 2, N7): the report describes the
+// same answers the AI Tracker page shows, each active prompt's latest
+// delivered result minus hidden competitors, never the latest scan document
+// alone (a one-prompt refresh made the report describe one prompt).
+const { promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt } = require('./aiTrackerView');
 
 const PERIOD_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const DEFAULT_SHARE_TTL_DAYS = 90;
@@ -137,7 +140,7 @@ async function _aggregateContent(workspaceId, { start, end }) {
  * Weighted visibility from stored platform results — the dashboard's own
  * formula (services/aiTrackerVisibility) so report numbers match it.
  */
-function _computeScanMetrics(scan) {
+function _computeScanMetrics(scan, isHidden = null) {
   const platforms = (scan.results || []).flatMap((r) => r.platforms || []);
   const valid = platforms.filter((p) => !p.error);
   if (valid.length === 0) return { visibility: 0, mentionRate: 0, shareOfVoice: 0 };
@@ -149,7 +152,10 @@ function _computeScanMetrics(scan) {
   // Share of voice: own mentions vs all brand mentions in competitorResults.
   // Denominator construction keeps the ratio bounded in [0,1] even when the
   // scan predates own-brand competitor rows (see aiTrackerController F6-01).
-  const competitorResults = scan.competitorResults || [];
+  // Hidden competitors (the monitor's dismissedCompetitors) never count.
+  const competitorResults = (scan.competitorResults || []).filter(
+    (cr) => cr.isOwn || !isHidden || !isHidden(cr.name)
+  );
   const ownRow = competitorResults.find((cr) => cr.isOwn);
   const ownMentions = ownRow ? ownRow.mentions || 0 : mentioned.length;
   const allCompMentions = competitorResults.reduce((s, cr) => s + (cr.mentions || 0), 0);
@@ -179,9 +185,17 @@ const TREND_POINTS_CAP = 31;
  * no scan simply has no point (the date axis carries the gap). "No scan"
  * must never be synthesized as visibility 0.
  */
-function _scanTrendPoint(scan) {
-  const metrics = _computeScanMetrics(scan);
-  const valid = (scan.results || []).flatMap((r) => r.platforms || []).filter((p) => !p.error);
+function _scanTrendPoint(scan, { activeIds = null, isHidden = null } = {}) {
+  // Only the monitor's active prompts count (paused, deleted and locked
+  // prompts drop out, like the headline), when the active set is known.
+  const results = activeIds
+    ? (scan.results || []).filter((r) => activeIds.has(String(r.promptId)))
+    : scan.results || [];
+  // A scan that answered none of the active prompts says nothing about them:
+  // no point (never a synthesized 0).
+  if (activeIds && results.length === 0) return null;
+  const metrics = _computeScanMetrics({ results, competitorResults: scan.competitorResults }, isHidden);
+  const valid = results.flatMap((r) => r.platforms || []).filter((p) => !p.error);
   const mentioned = valid.filter((p) => p.mentioned);
   const cited = valid.filter((p) => p.cited);
   const citationRate = mentioned.length > 0 ? Math.round((cited.length / mentioned.length) * 100) : 0;
@@ -280,12 +294,145 @@ function _promptVisibility(platforms) {
   return _computeScanMetrics({ results: [{ platforms }], competitorResults: [] }).visibility;
 }
 
+// ─── What's next: AI-visibility actions (QA retest 2, N7) ────────
+//
+// The report used to reuse the dashboard's per-prompt on-page SEO tips
+// ("Use clear H2/H3 headings", "Add FAQ schema") for the weakest prompt,
+// without naming it. A client needs to know WHICH question the brand is
+// missing from and WHO is named instead. Deterministic: built from the
+// stored answers only, no LLM call.
+
+const ACTIONS_CAP = 3;
+const PLATFORM_LABELS = { chatgpt: 'ChatGPT', gemini: 'Gemini', claude: 'Claude', perplexity: 'Perplexity' };
+
+function _platformLabel(id) {
+  return PLATFORM_LABELS[id] || String(id || 'an AI engine');
+}
+
+/** "ChatGPT", "ChatGPT or Gemini", "ChatGPT, Gemini or Claude". */
+function _joinEngines(ids, word = 'or') {
+  const labels = ids.map(_platformLabel);
+  if (labels.length <= 1) return labels[0] || '';
+  return `${labels.slice(0, -1).join(', ')} ${word} ${labels[labels.length - 1]}`;
+}
+
+function _engineSort(a, b) {
+  const ra = ENGINE_ORDER.indexOf(a.platformId);
+  const rb = ENGINE_ORDER.indexOf(b.platformId);
+  return (ra === -1 ? ENGINE_ORDER.length : ra) - (rb === -1 ? ENGINE_ORDER.length : rb);
+}
+
 /**
- * Build the enriched tracker sections from each monitor's latest scan.
- * Returns null when no monitor has a scan (keys stay absent — legacy-safe).
+ * The first brand named in one answer that is neither the own brand nor a
+ * hidden competitor (brandRanking is stored in answer order).
+ */
+function _firstRival(p, e) {
+  return (p.brandRanking || []).find((b) =>
+    b && !b.isTargetBrand && typeof b.brandName === 'string' && b.brandName.trim() &&
+    !(e.ownBrand && isSameBrand(b.brandName, e.ownBrand)) &&
+    !(e.isHidden && e.isHidden(b.brandName))
+  ) || null;
+}
+
+/**
+ * Up to ACTIONS_CAP client-facing actions, one per prompt, most urgent
+ * first: absent everywhere while a rival is named, absent everywhere, named
+ * by some engines only, named after a rival, named but never linked.
+ * Branded prompts (the question names the brand) are left out: a mention
+ * there is expected, so it says nothing about visibility.
+ */
+function _aiVisibilityActions(scored) {
+  const cands = [];
+  for (const { e, vis } of scored) {
+    if (!e.prompt || !e.ownBrand) continue;
+    if (isBrandedPrompt(e.prompt, e.domain)) continue;
+    const brand = e.ownBrand;
+    const q = `“${_truncate(e.prompt, 120)}”`;
+    const platforms = [...e.platforms].sort(_engineSort);
+    const named = platforms.filter((p) => p.mentioned);
+    const missing = platforms.filter((p) => !p.mentioned);
+
+    if (named.length === 0) {
+      const withRival = missing.map((p) => ({ p, r: _firstRival(p, e) })).find((x) => x.r);
+      const engines = missing.length > 2 ? `any of the ${missing.length} AI engines checked` : _joinEngines(missing.map((p) => p.platformId));
+      if (withRival) {
+        const rival = withRival.r.brandName.trim();
+        cands.push({
+          tier: 0, vis, prompt: e.prompt,
+          text: `${brand} is not mentioned by ${engines} for ${q}; ${rival} is named first there. ` +
+            `Next step: a page that answers this question directly and compares ${brand} with ${rival}.`,
+        });
+      } else {
+        cands.push({
+          tier: 1, vis, prompt: e.prompt,
+          text: `${brand} is not mentioned by ${engines} for ${q}. ` +
+            `Next step: a page that answers this question directly, so AI answers have a source that names ${brand}.`,
+        });
+      }
+      continue;
+    }
+
+    if (missing.length > 0) {
+      const withRival = missing.map((p) => ({ p, r: _firstRival(p, e) })).find((x) => x.r);
+      const rivalPart = withRival
+        ? `; ${_platformLabel(withRival.p.platformId)} names ${withRival.r.brandName.trim()} first`
+        : '';
+      cands.push({
+        tier: 2, vis, prompt: e.prompt,
+        text: `${brand} is named by ${_joinEngines(named.map((p) => p.platformId), 'and')} but not by ` +
+          `${_joinEngines(missing.map((p) => p.platformId))} for ${q}${rivalPart}. ` +
+          `Next step: make the page that answers this question easy to quote, with a direct answer and current facts about ${brand}.`,
+      });
+      continue;
+    }
+
+    // Named everywhere: is a rival named before the brand on every engine?
+    const behind = named.map((p) => {
+      const ranking = p.brandRanking || [];
+      const ownIdx = ranking.findIndex((b) => b && b.isTargetBrand);
+      if (ownIdx <= 0) return null;
+      const r = _firstRival({ brandRanking: ranking.slice(0, ownIdx) }, e);
+      return r ? { p, r } : null;
+    });
+    if (behind.every(Boolean)) {
+      const first = behind[0];
+      cands.push({
+        tier: 3, vis, prompt: e.prompt,
+        text: `${brand} is named after ${first.r.brandName.trim()} by ${_joinEngines(named.map((p) => p.platformId), 'and')} for ${q}. ` +
+          `Next step: open the page that answers this question with what sets ${brand} apart from ${first.r.brandName.trim()}.`,
+      });
+      continue;
+    }
+
+    if (!named.some((p) => p.cited)) {
+      cands.push({
+        tier: 4, vis, prompt: e.prompt,
+        text: `${brand} is named but not linked for ${q}. ` +
+          `Next step: a page on ${e.domain || 'your site'} that answers this question, so AI answers can cite it.`,
+      });
+    }
+  }
+  cands.sort((a, b) => a.tier - b.tier || a.vis - b.vis || a.prompt.localeCompare(b.prompt));
+  const seen = new Set();
+  const out = [];
+  for (const c of cands) {
+    const key = c.prompt.trim().toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(c.text);
+    if (out.length >= ACTIONS_CAP) break;
+  }
+  return out;
+}
+
+/**
+ * Build the enriched tracker sections from each monitor's current view
+ * (each active prompt's latest delivered answer, hidden competitors left
+ * out). Returns null when no monitor has an answer (keys stay absent,
+ * legacy-safe).
  */
 function _trackerEnrichment(perMonitor) {
-  const withScans = perMonitor.filter((m) => m.latestScan);
+  const withScans = perMonitor.filter((m) => m.view && m.view.results.length > 0);
   if (withScans.length === 0) return null;
   const multi = perMonitor.length > 1;
 
@@ -296,14 +443,14 @@ function _trackerEnrichment(perMonitor) {
   // mentioned" (data absence masquerading as brand absence).
   const entries = [];
   for (const m of withScans) {
-    const ownBrand = m.tracker.domain ? extractBrand(m.tracker.domain) : null;
-    for (const r of m.latestScan.results || []) {
+    for (const r of m.view.results) {
       const platforms = (r.platforms || []).filter((p) => !p.error);
       if (platforms.length === 0) continue;
       entries.push({
         monitorName: m.tracker.name || m.tracker.domain,
         domain: m.tracker.domain,
-        ownBrand,
+        ownBrand: m.brandName || null,
+        isHidden: m.isHidden,
         prompt: r.prompt || '',
         platforms,
       });
@@ -348,11 +495,15 @@ function _trackerEnrichment(perMonitor) {
   const rivals = [];
   for (const m of withScans) {
     const ownBrand = m.tracker.domain ? extractBrand(m.tracker.domain) : null;
-    for (const cr of m.latestScan.competitorResults || []) {
+    // The view's rows are rebuilt from the delivered answers with hidden
+    // competitors already left out (buildEffectiveScan).
+    for (const cr of m.view.competitorResults || []) {
       const name = cr.name || '';
       if (cr.isOwn === true || (ownBrand && isSameBrand(name, ownBrand))) {
         ownFound = true;
-        if (!own.name) own.name = name || ownBrand;
+        // The answers' own spelling ("Pipedrive"), not the lower-cased
+        // domain label the scan engine stores on the own row.
+        if (!own.name) own.name = m.brandName || name || ownBrand;
         own.mentions += cr.mentions || 0;
         own.citations += cr.citations || 0;
         own.visibility = Math.max(own.visibility, cr.visibility || 0);
@@ -424,7 +575,7 @@ function _trackerEnrichment(perMonitor) {
     .filter(({ e }) => !e.platforms.some((p) => p.mentioned))
     .map(({ e }) => {
       for (const p of e.platforms) {
-        const top = (p.brandRanking || []).find((b) => !b.isTargetBrand && b.brandName);
+        const top = _firstRival(p, e);
         if (top && p.aiResponse) {
           const excerpt = _excerptAround(p.aiResponse, top.brandName);
           if (excerpt) return { e, p, top, excerpt };
@@ -484,12 +635,10 @@ function _trackerEnrichment(perMonitor) {
       })),
     }));
 
-  // ── What's next: dashboard-parity suggestions for the WEAKEST prompt ──
-  // (lowest visibility — where next month's work moves the needle most).
-  const weakest = [...scored].sort((a, b) => a.vis - b.vis || a.e.prompt.localeCompare(b.e.prompt))[0];
-  const promptSuggestions = weakest
-    ? generatePromptSuggestions({ platforms: weakest.e.platforms }, null)
-    : [];
+  // ── What's next: AI-visibility actions that name the prompt (and the
+  // rival named first in that answer). Deterministic, no LLM call. The key
+  // keeps its old name so old snapshots and clients render unchanged.
+  const promptSuggestions = _aiVisibilityActions(scored);
 
   return {
     engines,
@@ -502,10 +651,128 @@ function _trackerEnrichment(perMonitor) {
   };
 }
 
+// ─── The monitor's current view (QA retest 2, N7) ───────────────
+//
+// Same read the dashboard makes (aiTrackerController.buildDashboardResponse
+// + loadDashboardScans): the active, unlocked prompts; ready scans since the
+// oldest active prompt's lastScannedAt (clamped to 90 days) plus the 12 most
+// recent; each prompt's latest DELIVERED result picked by buildEffectiveScan;
+// answer text loaded only for the scans that hold those results. Everything
+// is bounded by the period end, so a June report never absorbs July scans.
+
+const VIEW_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
+const VIEW_RECENT_SCANS = 12;
+const VIEW_SCANS_CAP = 500; // defensive: dev time-scale can flood a window
+const VIEW_PROMPTS_CAP = 500;
+const VIEW_SCAN_PROJECTION = { 'results.platforms.aiResponse': 0, 'results.platforms.fanoutQueries': 0 };
+const VIEW_ANSWERS_PROJECTION = 'results.promptId results.platforms.platformId results.platforms.aiResponse';
+
+/**
+ * Ids of the scans holding each active prompt's latest delivered result
+ * (the same pick buildEffectiveScan makes), newest-first input.
+ */
+function _viewScanIds(scansDesc, activeIds) {
+  const seen = new Set();
+  const ids = new Set();
+  for (const scan of scansDesc) {
+    for (const r of scan.results || []) {
+      const pid = r.promptId?.toString();
+      if (!pid || seen.has(pid) || !activeIds.has(pid) || !promptDelivered(r)) continue;
+      seen.add(pid);
+      if (scan._id) ids.add(scan._id.toString());
+    }
+  }
+  return ids;
+}
+
+/**
+ * The monitor's view as of the period end: { results, competitorResults }
+ * from buildEffectiveScan, plus the active prompt ids (null when the
+ * monitor has no ready scan at all, so no extra reads are made).
+ */
+async function _loadMonitorView(tracker, latestScan, hidden, { end }) {
+  if (!latestScan) return { view: null, activeIds: null };
+  const prompts = await AiTrackerPrompt.find({
+    trackerId: tracker._id,
+    active: { $ne: false },
+    locked: { $ne: true },
+  })
+    .select('_id lastScannedAt')
+    .limit(VIEW_PROMPTS_CAP)
+    .lean();
+  const activeIds = new Set((prompts || []).map((p) => String(p._id)));
+
+  // Window anchor: the oldest active prompt's lastScannedAt, so a slow
+  // (monthly) prompt's last answer is always found. lastScannedAt is the
+  // prompt's CURRENT schedule anchor: for a past period it can lie after
+  // the period end, then the 90-day floor is used.
+  const floor = new Date(end.getTime() - VIEW_WINDOW_MS);
+  let oldest = null;
+  for (const p of prompts || []) {
+    const at = p.lastScannedAt ? new Date(p.lastScannedAt) : null;
+    if (at && !Number.isNaN(at.getTime()) && (!oldest || at < oldest)) oldest = at;
+  }
+  let windowStart = oldest && oldest < end ? oldest : floor;
+  if (windowStart < floor) windowStart = floor;
+
+  const base = { trackerId: tracker._id, status: 'ready' };
+  const [windowScans, recentScans] = await Promise.all([
+    AiTrackerScan.find({ ...base, completedAt: { $gte: windowStart, $lt: end } })
+      .sort({ completedAt: -1 })
+      .limit(VIEW_SCANS_CAP)
+      .select(VIEW_SCAN_PROJECTION)
+      .lean(),
+    AiTrackerScan.find({ ...base, completedAt: { $lt: end } })
+      .sort({ completedAt: -1 })
+      .limit(VIEW_RECENT_SCANS)
+      .select(VIEW_SCAN_PROJECTION)
+      .lean(),
+  ]);
+  const byId = new Map();
+  for (const s of [...(windowScans || []), ...(recentScans || [])]) {
+    const key = s._id ? s._id.toString() : s;
+    if (!byId.has(key)) byId.set(key, s);
+  }
+  const carryScans = [...byId.values()].sort(
+    (a, b) => new Date(b.completedAt || 0) - new Date(a.completedAt || 0)
+  );
+
+  // Answer text only for the scans that hold the view's results (the
+  // highlights quote them); the window read above skips it.
+  const needAnswers = _viewScanIds(carryScans, activeIds);
+  if (needAnswers.size > 0) {
+    const withAnswers = await AiTrackerScan.find({ _id: { $in: [...needAnswers] } })
+      .select(VIEW_ANSWERS_PROJECTION)
+      .lean();
+    const full = new Map((withAnswers || []).map((s) => [s._id.toString(), s]));
+    for (const scan of carryScans) {
+      const f = scan._id ? full.get(scan._id.toString()) : null;
+      if (!f) continue;
+      (scan.results || []).forEach((r, i) => {
+        const fr = f.results?.[i];
+        if (!fr || String(fr.promptId) !== String(r.promptId)) return;
+        (r.platforms || []).forEach((pl, j) => {
+          const fp = fr.platforms?.[j];
+          if (fp && fp.platformId === pl.platformId && typeof fp.aiResponse === 'string') pl.aiResponse = fp.aiResponse;
+        });
+      });
+    }
+  }
+
+  const ownBrand = tracker.domain ? extractBrand(tracker.domain) : null;
+  const view = buildEffectiveScan(carryScans, activeIds, ownBrand, hidden, {
+    legacyCompetitors: latestScan.competitorResults || null,
+  });
+  return { view, activeIds };
+}
+
 async function _aggregateTracker(workspaceId, { start, end }) {
   // Sorted by name so monitorsDetail ordering is deterministic across
   // regenerations (stable PDF/page ordering; find() natural order is not).
-  const trackers = await AiTracker.find({ workspaceId }).select('_id name domain').sort({ name: 1 }).lean();
+  const trackers = await AiTracker.find({ workspaceId })
+    .select('_id name domain dismissedCompetitors')
+    .sort({ name: 1 })
+    .lean();
   if (!trackers || trackers.length === 0) return null;
 
   // Per-monitor aggregation. Pre-fix this was one findOne across every
@@ -527,22 +794,30 @@ async function _aggregateTracker(workspaceId, { start, end }) {
           completedAt: { $lt: end },
         })
           .sort({ completedAt: -1 })
+          // Only the scan time and the stored competitor totals (the
+          // legacy fallback): the answers come from the view below.
+          .select('completedAt trigger competitorResults')
           .lean(),
-        // Phase 4 baseline: the last scan BEFORE the period — the anchor
-        // point trend charts and deltas compare against.
+        // Phase 4 baseline: the last FULL scan before the period, the anchor
+        // point trend charts and deltas compare against. A single-prompt
+        // refresh (trigger 'single') describes one prompt, so it is never a
+        // trend point or a baseline (QA retest 2, N7/N22).
         AiTrackerScan.findOne({
           trackerId: t._id,
           status: 'ready',
+          trigger: { $ne: 'single' },
           completedAt: { $lt: start },
         })
           .sort({ completedAt: -1 })
           .select(SCAN_METRICS_PROJECTION)
           .lean(),
-        // Phase 4 trend: every in-period scan, slim projection (metrics
-        // only — no answers). Newest-first + cap, reversed to ascending.
+        // Phase 4 trend: every in-period FULL scan, slim projection
+        // (metrics only, no answers). Newest-first + cap, reversed to
+        // ascending.
         AiTrackerScan.find({
           trackerId: t._id,
           status: 'ready',
+          trigger: { $ne: 'single' },
           completedAt: { $gte: start, $lt: end },
         })
           .sort({ completedAt: -1 })
@@ -550,31 +825,40 @@ async function _aggregateTracker(workspaceId, { start, end }) {
           .select(SCAN_METRICS_PROJECTION)
           .lean(),
       ]);
-      return { tracker: t, scansInPeriod, latestScan, baselineScan, trendScans };
+      const hidden = (Array.isArray(t.dismissedCompetitors) ? t.dismissedCompetitors : [])
+        .filter((h) => typeof h === 'string' && h.trim());
+      const isHidden = hidden.length > 0 ? (name) => hidden.some((h) => isSameBrand(h, name || '')) : null;
+      const { view, activeIds } = await _loadMonitorView(t, latestScan, hidden, { start, end });
+      const brandName = brandDisplayName(view ? view.results : [], t.domain);
+      return { tracker: t, scansInPeriod, latestScan, baselineScan, trendScans, view, activeIds, hidden, isHidden, brandName };
     })
   );
 
   // Display-safe rows — no ObjectIds. Everything in `data` ships verbatim
   // to the logged-out public report page via resolvePublicReport.
+  // `latest` describes the monitor's current view (each active prompt's
+  // latest delivered answer, hidden competitors left out), the same answers
+  // the AI Tracker dashboard shows.
   const monitorsDetail = perMonitor.map((m) => ({
     name: m.tracker.name || m.tracker.domain,
     domain: m.tracker.domain,
+    ...(m.brandName ? { brandName: m.brandName } : {}),
     scansInPeriod: m.scansInPeriod,
-    latest: m.latestScan
+    latest: m.latestScan && m.view && m.view.results.length > 0
       ? {
-          ..._computeScanMetrics(m.latestScan),
+          ..._computeScanMetrics(m.view),
           scannedAt: m.latestScan.completedAt || null,
         }
       : null,
   }));
 
-  // Workspace roll-up across every monitor's latest scan (not just the
-  // most recently scanned monitor). scannedAt keeps its old semantic:
-  // the newest completedAt as of period end.
-  const withScans = perMonitor.filter((m) => m.latestScan);
+  // Workspace roll-up across every monitor's view (not just the most
+  // recently scanned monitor). scannedAt keeps its old semantic: the newest
+  // completedAt as of period end.
+  const withScans = perMonitor.filter((m) => m.latestScan && m.view && m.view.results.length > 0);
   let latest = null;
   if (withScans.length > 0) {
-    const merged = _mergeLatestScans(withScans.map((m) => m.latestScan));
+    const merged = _mergeLatestScans(withScans.map((m) => m.view));
     const scannedAt = withScans.reduce((max, m) => {
       const c = m.latestScan.completedAt;
       return c && (!max || c > max) ? c : max;
@@ -594,8 +878,13 @@ async function _aggregateTracker(workspaceId, { start, end }) {
   for (const m of perMonitor) {
     const monitorName = m.tracker.name || m.tracker.domain;
     const pts = [];
-    if (m.baselineScan) pts.push({ ..._scanTrendPoint(m.baselineScan), baseline: true });
-    for (const s of [...(m.trendScans || [])].reverse()) pts.push(_scanTrendPoint(s));
+    const opts = { activeIds: m.activeIds, isHidden: m.isHidden };
+    const basePoint = m.baselineScan ? _scanTrendPoint(m.baselineScan, opts) : null;
+    if (basePoint) pts.push({ ...basePoint, baseline: true });
+    for (const s of [...(m.trendScans || [])].reverse()) {
+      const pt = _scanTrendPoint(s, opts);
+      if (pt) pts.push(pt);
+    }
     for (const p of pts) trendPoints.push(multi ? { monitor: monitorName, ...p } : p);
   }
   trendPoints.sort(
@@ -605,7 +894,21 @@ async function _aggregateTracker(workspaceId, { start, end }) {
 
   // Phase 4 baseline roll-up: merged across monitors exactly like `latest`,
   // so deltas compare like with like.
-  const withBaselines = perMonitor.filter((m) => m.baselineScan);
+  // Same prompt set and hidden-competitor rule as the trend points, so the
+  // delta compares like with like.
+  const withBaselines = perMonitor
+    .map((m) => {
+      if (!m.baselineScan) return null;
+      const results = m.activeIds
+        ? (m.baselineScan.results || []).filter((r) => m.activeIds.has(String(r.promptId)))
+        : m.baselineScan.results || [];
+      if (m.activeIds && results.length === 0) return null;
+      const competitorResults = (m.baselineScan.competitorResults || []).filter(
+        (cr) => cr.isOwn || !m.isHidden || !m.isHidden(cr.name)
+      );
+      return { ...m, baselineScan: { ...m.baselineScan, results, competitorResults } };
+    })
+    .filter(Boolean);
   let baseline = null;
   if (withBaselines.length > 0) {
     const merged = _mergeLatestScans(withBaselines.map((m) => m.baselineScan));
@@ -819,6 +1122,7 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
   } catch (err) {
     sourceErrors.push({ source: 'tracker', error: err.message });
   }
+  data.reportTitle = reportTitleFor(data.workspaceName, data.tracker);
   try {
     data.gsc = await _aggregateGsc(workspaceId, period);
   } catch (err) {
@@ -879,6 +1183,28 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
     },
     { new: true, upsert: true }
   );
+}
+
+// Names a workspace gets when nobody chose one (models/Workspace.js default,
+// organizationController / orgBootstrapService), plus generateSnapshot's
+// own fallback.
+const DEFAULT_WORKSPACE_NAMES = new Set(['my workspace', 'workspace']);
+
+/**
+ * The report cover title (QA retest 2, N7). A client report titled "My
+ * Workspace" tells the client nothing: while the workspace still has its
+ * default name and monitors exactly one brand, the cover names that brand
+ * ("Pipedrive"). A name the user chose always wins.
+ */
+function reportTitleFor(workspaceName, tracker) {
+  const name = typeof workspaceName === 'string' ? workspaceName.trim() : '';
+  if (name && !DEFAULT_WORKSPACE_NAMES.has(name.toLowerCase())) return name;
+  const monitors = Array.isArray(tracker?.monitorsDetail) ? tracker.monitorsDetail : [];
+  if (monitors.length === 1) {
+    const brand = monitors[0].brandName || monitors[0].name || '';
+    if (typeof brand === 'string' && brand.trim()) return brand.trim();
+  }
+  return name || 'Workspace';
 }
 
 /**
@@ -1012,6 +1338,8 @@ async function resolvePublicReport(rawToken) {
   const data = snapshot.data || {};
   const report = {
     workspaceName: data.workspaceName || 'Workspace',
+    // Older snapshots have no reportTitle; the page falls back to the name.
+    ...(typeof data.reportTitle === 'string' && data.reportTitle.trim() ? { reportTitle: data.reportTitle } : {}),
     period: snapshot.period,
     generatedAt: snapshot.generatedAt,
   };
@@ -1079,4 +1407,7 @@ module.exports = {
   revokeShares,
   findSharedReportIds,
   DEFAULT_SHARE_TTL_DAYS,
+  reportTitleFor,
+  // Exposed for unit tests (pure functions).
+  _aiVisibilityActions,
 };

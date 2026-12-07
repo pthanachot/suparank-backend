@@ -76,46 +76,80 @@ test('a crawl never stores more than maxPages pages (bounded) and flags truncati
   assert.equal(fresh.crawlStats.truncated, true, 'truncated flag set when the page cap is hit');
 });
 
-// ─── finding I: a concurrent org crawl defers to idle, not error ─────────────────
+// ─── finding I / test report S6: a concurrent org crawl waits in the queue ──────
 
-test('a second concurrent org crawl defers to idle, not error (finding I)', async () => {
+test('a second concurrent org crawl is queued, not dropped to idle or error (S6)', async () => {
   const orgId = oid();
   const now = 1_700_000_000_000;
   await Sitemap.create({ organizationId: orgId, workspaceId: oid(), url: 'https://running.test', crawlStatus: 'crawling' });
   const second = await Sitemap.create({ organizationId: orgId, workspaceId: oid(), url: 'https://second.test' });
-  __setTestDeps({ now: () => now, fetchImpl: async () => htmlResp('<title>x</title>') });
+  __setTestDeps({ now: () => now, autoDrain: false, fetchImpl: async () => htmlResp('<title>x</title>') });
 
-  await crawlSite(second._id, { maxPages: 10 });
+  await crawlSite(second._id, { maxPages: 10, trigger: 'manual' });
 
   const fresh = await Sitemap.findById(second._id).lean();
   assert.notEqual(fresh.crawlStatus, 'error', 'a queue condition must not surface as an error');
-  assert.equal(fresh.crawlStatus, 'idle', 'released back to idle');
-  assert.equal(new Date(fresh.nextCrawlAt).getTime(), now, 'made due so the next pass retries it');
+  assert.equal(fresh.crawlStatus, 'queued', 'waits in the org queue (it used to fall back to idle until the 3 AM cron)');
+  assert.equal(new Date(fresh.queuedAt).getTime(), now, 'queuedAt orders the queue');
+  assert.equal(fresh.queuedTrigger, 'manual', 'the drained run keeps the manual-crawl schedule rule');
 });
 
-test('the lower-_id crawl proceeds even while a higher-_id org sibling is crawling (finding H1 tiebreaker)', async () => {
-  // Deterministic tiebreaker: the lowest _id among the org's crawling sitemaps
-  // wins. This is what prevents two concurrently-claimed crawls from BOTH
-  // deferring (the starvation livelock). A higher-id sibling crawling must NOT
-  // block the lower-id one.
+test('any running org crawl queues the next one, whatever the _id order (S6)', async () => {
+  // The old lower-_id tiebreak let a lower-id crawl run beside a higher-id one.
+  // The queue now serializes them; the both-queued race is broken by
+  // drainOrgQueue (see the next test), so there is no livelock.
   const orgId = oid();
   const lowId = new mongoose.Types.ObjectId('000000000000000000000001');
   const highId = new mongoose.Types.ObjectId('0000000000000000000000ff');
   await Sitemap.create({ _id: highId, organizationId: orgId, workspaceId: oid(), url: 'https://high.test', crawlStatus: 'crawling' });
   const low = await Sitemap.create({ _id: lowId, organizationId: orgId, workspaceId: oid(), url: 'https://low.test' });
-  __setTestDeps({
-    fetchImpl: async (url) => {
-      if (url.endsWith('/robots.txt')) return htmlResp('User-agent: *\nAllow: /');
-      if (url.endsWith('/sitemap.xml')) return notFound();
-      if (url === 'https://low.test/') return htmlResp('<title>Home</title><a href="/a">A</a>');
-      return htmlResp('<title>A</title>');
-    },
-  });
+  __setTestDeps({ autoDrain: false, fetchImpl: async () => htmlResp('<title>A</title>') });
 
   await crawlSite(low._id, { maxPages: 10 });
 
   const fresh = await Sitemap.findById(low._id).lean();
-  assert.equal(fresh.crawlStatus, 'completed', 'the lower-_id crawl wins the tiebreak and proceeds');
+  assert.equal(fresh.crawlStatus, 'queued');
+});
+
+test('when the running crawl ends, the oldest queued crawl of the org starts by itself (S6)', async () => {
+  const orgId = oid();
+  const first = await Sitemap.create({ organizationId: orgId, workspaceId: oid(), url: 'https://first.test' });
+  const waiting = await Sitemap.create({
+    organizationId: orgId, workspaceId: oid(), url: 'https://waiting.test',
+    crawlStatus: 'queued', queuedAt: new Date(), queuedTrigger: 'manual',
+  });
+  __setTestDeps({
+    fetchImpl: async (url) => {
+      if (url.endsWith('/robots.txt')) return htmlResp('User-agent: *\nAllow: /');
+      if (url.endsWith('.xml')) return notFound();
+      return htmlResp('<title>Home</title><a href="/a">A</a>');
+    },
+  });
+
+  await crawlSite(first._id, { maxPages: 5 });
+  // The drain is scheduled with setImmediate and runs the queued crawl in the
+  // background: wait for it to finish.
+  let w;
+  for (let i = 0; i < 100; i++) {
+    await new Promise((r) => setTimeout(r, 20));
+    w = await Sitemap.findById(waiting._id).lean();
+    if (w.crawlStatus === 'completed') break;
+  }
+  assert.equal(w.crawlStatus, 'completed', 'the queued crawl ran after the first one ended');
+  assert.equal(w.queuedAt, null, 'queue fields are cleared when it starts');
+  assert.ok(w.lastAttemptAt, 'lastAttemptAt is stamped when it starts');
+});
+
+test('two claims that queue behind each other are broken by the drain (no livelock, S6)', async () => {
+  const orgId = oid();
+  const a = await Sitemap.create({ organizationId: orgId, workspaceId: oid(), url: 'https://qa.test', crawlStatus: 'queued', queuedAt: new Date(1000) });
+  await Sitemap.create({ organizationId: orgId, workspaceId: oid(), url: 'https://qb.test', crawlStatus: 'queued', queuedAt: new Date(2000) });
+  __setTestDeps({ autoDrain: false, fetchImpl: async () => htmlResp('<title>x</title><a href="/a">a</a>') });
+
+  const started = await crawler.drainOrgQueue(orgId);
+  assert.equal(String(started), String(a._id), 'the oldest queued crawl is the one started');
+  const again = await crawler.drainOrgQueue(orgId);
+  assert.equal(again, null, 'a second drain does nothing while that crawl runs');
 });
 
 test('a robots.txt listing many Sitemap directives is bounded to MAX_SITEMAP_SEEDS (finding M1)', async () => {

@@ -331,6 +331,10 @@ async function fetchCrawledPages(workspaceId) {
     sitemapId: { $in: sitemaps.map((s) => s._id) },
     diffStatus: { $ne: 'removed' },
     $or: [{ statusCode: 200 }, { statusCode: null }, { statusCode: { $exists: false } }],
+    // Sitemap test report S4/S8: redirects, broken and blocked URLs are now
+    // stored as rows too. Only real pages are link targets (legacy rows have
+    // no fetchStatus and still count).
+    fetchStatus: { $nin: ['redirect', 'error', 'blocked'] },
   })
     .select('url title depth priority updatedAt noindex')
     .lean();

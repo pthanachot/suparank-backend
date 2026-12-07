@@ -18,6 +18,10 @@ const NOTIFICATION_TYPES = [
   // QA (AI Tracker report, M14): a scan the user started finished or failed.
   'tracker.scan_ready',
   'tracker.scan_failed',
+  // Sitemap test report (2026-12-07) S14: a re-crawl found new, removed or
+  // broken URLs; a scheduled crawl failed or was blocked.
+  'sitemap.changes',
+  'sitemap.crawl_failed',
 ];
 
 const notificationSchema = new mongoose.Schema(

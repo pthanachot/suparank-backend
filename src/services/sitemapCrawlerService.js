@@ -1,20 +1,31 @@
 /**
  * Sitemap Crawler Service
  *
- * BFS crawl from a homepage URL, discover all internal pages,
- * compare with approved baseline, and generate sitemap XML.
+ * Crawls a site (or one sitemap file), checks every URL it lists or links to,
+ * compares with the previous crawl, and generates sitemap XML / CSV.
  *
  * Features:
  * - robots.txt compliance (fetch, cache, obey Disallow/Allow)
- * - Crawl depth tracking (BFS level per page)
- * - Response time tracking (TTFB per fetch)
- * - Sitemap.xml seeding (parse existing sitemap to discover pages)
- * - Crawl history (keep past N crawl runs)
- * - Concurrent crawl limit (max 1 per org)
+ * - Sitemap-file mode: a URL that serves a sitemap is checked as that sitemap
+ *   only (test report 2026-12-07 S1)
+ * - Sitemap metadata (lastmod / changefreq / priority) kept from the source,
+ *   never invented (S2)
+ * - The page cap is spread across child sitemaps, and what was skipped is
+ *   counted (S3)
+ * - Every checked URL is stored, including redirects, errors and blocked
+ *   fetches, each with a plain-language reason (S4, S5, S8)
+ * - Bot-protection detection (Cloudflare, DataDome, ...) marks a crawl
+ *   'blocked' instead of 'completed' (S5)
+ * - Redirects are followed and recorded; the entered URL's final host is the
+ *   crawl's host (S8)
+ * - A per-organization crawl queue: a second crawl waits and starts by itself
+ *   (S6)
+ * - Crawl depth, response time, crawl history (last N runs)
  */
 
 const cheerio = require('cheerio');
-const { URL } = require('url');
+const zlib = require('zlib');
+const { URL, domainToUnicode } = require('url');
 const dns = require('dns');
 const { assertUrlAllowed } = require('./ssrfGuard');
 const Sitemap = require('../models/Sitemap');
@@ -28,9 +39,39 @@ const REQUEST_DELAY_MS = 100;
 const REQUEST_TIMEOUT_MS = 20000;
 const PROGRESS_SAVE_INTERVAL = 10;
 const MAX_CRAWL_HISTORY = 10; // keep last N crawl runs
-const MAX_SITEMAP_DOCS = 50;  // cap total sitemap/index docs fetched per seed (bounds a hostile sitemapindex)
+// Sitemap reading budget, per crawl (was per seed). Bounds a hostile or huge
+// sitemapindex: at most this many sitemap documents are fetched per crawl.
+const MAX_SITEMAP_DOCS = 50;
 const MAX_SITEMAP_DEPTH = 5;  // cap nested sitemapindex recursion depth
-const MAX_SITEMAP_SEEDS = 10; // cap seed sitemaps per crawl (robots may list many Sitemap: lines) → ≤ SEEDS×DOCS fetches
+const MAX_SITEMAP_SEEDS = 10; // cap seed sitemaps per crawl (robots may list many Sitemap: lines)
+// S3: to say "100 of N" and to sample across child sitemaps, child sitemaps are
+// read past the page cap, up to this many listed URLs (then the count is a
+// lower bound and the UI says "at least").
+const MAX_SITEMAP_URLS_PARSED = 200000;
+// Scaled to the plan: a 100-page crawl reads up to 50,000 listed URLs (enough
+// to say "100 of 50,000+"), a 1,000-page crawl up to 200,000.
+function sitemapUrlBudget(maxPages) {
+  return Math.min(MAX_SITEMAP_URLS_PARSED, Math.max(50000, (maxPages || 0) * 200));
+}
+const MAX_SITEMAP_BYTES = 50 * 1024 * 1024; // sitemaps protocol limit (uncompressed)
+const SITEMAP_FETCH_CONCURRENCY = 4;
+// A crawl claimed 'crawling' whose doc has not been touched for this long is
+// treated as dead when deciding whether the org's queue may advance.
+const STALE_CRAWL_MS = 30 * 60 * 1000;
+// S20: crawl frequencies. 'manual' has no automatic crawls.
+const SCHEDULE_MS = {
+  daily: 24 * 60 * 60 * 1000,
+  weekly: 7 * 24 * 60 * 60 * 1000,
+  monthly: 30 * 24 * 60 * 60 * 1000,
+};
+// Statuses a crawl may start from. 'queued' is claimable by the queue drain
+// and the cron; a manual trigger on a queued sitemap is a 409 instead.
+const CLAIMABLE_STATUSES = ['idle', 'completed', 'error', 'blocked', 'queued'];
+const MANUAL_CLAIMABLE_STATUSES = ['idle', 'completed', 'error', 'blocked'];
+
+// One user agent for every request (robots.txt, sitemaps, pages), documented
+// at /bot so site owners can allow it (S5).
+const BOT_UA = 'Mozilla/5.0 (compatible; SupaRankBot/1.0; +https://suparank.ai/bot)';
 
 // Increase undici's connect timeout (default 10s is too short for slow sites)
 let fetchDispatcher;
@@ -56,6 +97,11 @@ const defaultDeps = {
   // an SLO pipeline can scrape: crawl success rate, duration p50/p99, pages/crawl,
   // errors-by-reason. Overridable so tests assert the shape / prod ships to a real sink.
   onMetric: (m) => console.log("[sitemap-crawler][metric]", JSON.stringify(m)),
+  // S6: start the next queued crawl of the org when one ends. Tests that don't
+  // exercise the queue may turn it off so no DB work outlives the test.
+  autoDrain: true,
+  // S14: change / failure notifications. Overridable so tests can observe them.
+  notify: null,
 };
 let deps = { ...defaultDeps };
 
@@ -64,7 +110,13 @@ let deps = { ...defaultDeps };
 // in exactly one place instead of being copy-pasted across the three fetchers.
 const MAX_REDIRECTS = 5;
 
-async function httpGet(url, opts = {}) {
+/**
+ * GET with manual, re-validated redirects. Returns the final response plus the
+ * redirect chain ([{ url, status }], one entry per 3xx hop) and the final URL,
+ * so callers can record a redirect as a redirect (S8) instead of as the page
+ * it lands on.
+ */
+async function httpGetTracked(url, opts = {}) {
   // SSRF guard: validate BEFORE every egress — including each redirect hop.
   // Redirects are followed MANUALLY (redirect:'manual') and re-validated, so a
   // public host that 302s to a private/internal target is refused instead of
@@ -73,7 +125,7 @@ async function httpGet(url, opts = {}) {
   // pinned, so a DNS-rebinding window remains between this check and fetch's own
   // resolution — an accepted residual risk covered by monitoring (plan §4).
   let currentUrl = url;
-  let redirects = 0;
+  const chain = [];
   for (;;) {
     await assertUrlAllowed(currentUrl, { resolver: deps.resolver });
     const finalOpts = { ...opts, redirect: 'manual' };
@@ -84,11 +136,18 @@ async function httpGet(url, opts = {}) {
     const location = (status >= 300 && status < 400 && res.headers && res.headers.get)
       ? res.headers.get('location')
       : null;
-    if (!location) return res; // not a redirect (or no Location) — hand back as-is
+    if (!location) return { res, finalUrl: currentUrl, chain }; // not a redirect — hand back as-is
 
-    if (++redirects > MAX_REDIRECTS) throw new Error(`SSRF: too many redirects starting at ${url}`);
+    chain.push({ url: currentUrl, status });
+    if (chain.length > MAX_REDIRECTS) throw new Error(`SSRF: too many redirects starting at ${url}`);
+    // Free the socket of the redirect hop before following it.
+    try { if (res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch { /* ignore */ }
     currentUrl = new URL(location, currentUrl).href; // resolve relative Location
   }
+}
+
+async function httpGet(url, opts = {}) {
+  return (await httpGetTracked(url, opts)).res;
 }
 
 // Logical clock. Governs cache TTLs, nextCrawlAt scheduling, and lastmod stamps —
@@ -124,9 +183,9 @@ const ROBOTS_TTL_MS = 24 * 60 * 60 * 1000; // 24h
  * Fetch and parse robots.txt for a domain. Returns an array of
  * { allow: boolean, path: string } rules for our user-agent.
  */
-async function fetchRobotsTxt(origin) {
+async function fetchRobotsTxt(origin, { fresh = false } = {}) {
   const cached = robotsCache.get(origin);
-  if (cached && nowMs() - cached.fetchedAt < ROBOTS_TTL_MS) {
+  if (!fresh && cached && nowMs() - cached.fetchedAt < ROBOTS_TTL_MS) {
     return cached;
   }
 
@@ -137,7 +196,7 @@ async function fetchRobotsTxt(origin) {
     const timeout = setTimeout(() => controller.abort(), 10000);
     const res = await httpGet(`${origin}/robots.txt`, {
       signal: controller.signal,
-      headers: { 'User-Agent': 'SupaRankBot/1.0' },
+      headers: { 'User-Agent': BOT_UA },
     });
     clearTimeout(timeout);
 
@@ -206,6 +265,10 @@ function parseRobotsTxt(text) {
 
     if (disallowMatch || allowMatch) {
       sawRuleInGroup = true;
+      // Any rule line, even an empty "Disallow:", means the site wrote a
+      // group for SupaRankBot: that group wins over "*" (the usual way to
+      // allow one bot while blocking the rest).
+      if (currentAgents.includes('suparankbot')) foundBot = true;
       const isAllow = !!allowMatch;
       const path = (isAllow ? allowMatch[1] : disallowMatch[1]).trim();
       if (!path && !isAllow) continue; // empty Disallow = allow all
@@ -252,70 +315,296 @@ function isAllowedByRobots(urlPath, rules) {
   return bestMatch.allow;
 }
 
+// ─── Domains ──────────────────────────────────────────────────────────────────
+
+function stripWww(host) {
+  return String(host || '').toLowerCase().replace(/^www\./, '');
+}
+
+// Second-level public suffixes common among SupaRank's customers. Used only to
+// decide which hosts a SITEMAP FILE may list (a sitemap on image.example.co.th
+// listing www.example.co.th pages is normal), never to widen a site crawl.
+const TWO_LEVEL_SUFFIXES = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'co.th', 'ac.th', 'go.th', 'or.th', 'in.th', 'net.th',
+  'com.au', 'net.au', 'org.au', 'co.nz', 'co.jp', 'ne.jp', 'or.jp', 'co.kr', 'co.in', 'co.za',
+  'com.br', 'com.mx', 'com.ar', 'com.sg', 'com.my', 'com.ph', 'com.vn', 'com.tr', 'com.cn',
+  'com.hk', 'com.tw', 'co.id', 'co.il', 'com.sa', 'com.eg', 'com.pk', 'com.ng',
+  // Hosting platforms: every subdomain is a different owner's site.
+  'github.io', 'gitlab.io', 'wordpress.com', 'blogspot.com', 'netlify.app', 'vercel.app',
+  'pages.dev', 'web.app', 'firebaseapp.com', 'herokuapp.com', 'wixsite.com', 'squarespace.com',
+]);
+
+function registrableDomain(host) {
+  const parts = stripWww(host).split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  const lastTwo = parts.slice(-2).join('.');
+  if (TWO_LEVEL_SUFFIXES.has(lastTwo)) return parts.slice(-3).join('.');
+  return lastTwo;
+}
+
 // ─── Sitemap.xml parser ──────────────────────────────────────────────────────
 
-/**
- * Fetch and parse sitemap.xml (and sitemap index files) to discover URLs.
- * Returns an array of URL strings.
- */
-async function fetchSitemapXml(sitemapUrl, baseDomain, maxUrls = 5000) {
-  const urls = new Set();
-  const visited = new Set();
-
-  async function parseSitemap(url, depth) {
-    if (visited.has(url) || urls.size >= maxUrls) return;
-    // Bound a hostile sitemapindex: cap total docs fetched and recursion depth so
-    // an index listing thousands of (in-domain-URL-less) children can't fan out
-    // into thousands of outbound requests.
-    if (visited.size >= MAX_SITEMAP_DOCS || depth > MAX_SITEMAP_DEPTH) return;
-    visited.add(url);
-
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 15000);
-      const res = await httpGet(url, {
-        signal: controller.signal,
-        headers: { 'User-Agent': 'SupaRankBot/1.0', 'Accept': 'application/xml, text/xml' },
-      });
-      clearTimeout(timeout);
-
-      if (!res.ok) return;
-      const text = await res.text();
-      const $ = cheerio.load(text, { xmlMode: true });
-
-      // Check if sitemap index
-      const sitemapLocs = $('sitemapindex sitemap loc');
-      if (sitemapLocs.length > 0) {
-        const childUrls = [];
-        sitemapLocs.each((_, el) => childUrls.push($(el).text().trim()));
-        for (const childUrl of childUrls) {
-          if (urls.size >= maxUrls || visited.size >= MAX_SITEMAP_DOCS) break;
-          // Only recurse into same-domain child sitemaps — a hostile index must
-          // not steer our crawler at arbitrary third-party hosts (SSRF reflection).
-          if (!isSameDomain(childUrl, baseDomain)) continue;
-          await parseSitemap(childUrl, depth + 1);
-        }
-        return;
-      }
-
-      // Regular sitemap — extract <url><loc>
-      $('urlset url loc').each((_, el) => {
-        if (urls.size >= maxUrls) return false;
-        const loc = $(el).text().trim();
-        try {
-          const parsed = new URL(loc);
-          if (parsed.hostname === baseDomain || parsed.hostname.endsWith('.' + baseDomain)) {
-            urls.add(loc);
-          }
-        } catch { /* invalid URL */ }
-      });
-    } catch {
-      // Sitemap fetch/parse failed — silently skip
+const XML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+function decodeXmlText(raw) {
+  let s = String(raw == null ? '' : raw).trim();
+  const cdata = s.match(/^<!\[CDATA\[([\s\S]*?)\]\]>$/);
+  if (cdata) s = cdata[1].trim();
+  return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+    if (e[0] === '#') {
+      const code = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      try { return Number.isFinite(code) ? String.fromCodePoint(code) : m; } catch { return m; }
     }
+    return XML_ENTITIES[e.toLowerCase()] ?? m;
+  });
+}
+
+// The text of the first <name> element in `block`. Unprefixed first, so an
+// <image:loc> inside a <url> never wins over the page's own <loc>.
+function tagValue(block, name) {
+  const plain = new RegExp(`<${name}\\b[^>]*>([\\s\\S]*?)</${name}\\s*>`, 'i').exec(block);
+  if (plain) return decodeXmlText(plain[1]);
+  const prefixed = new RegExp(`<[\\w-]+:${name}\\b[^>]*>([\\s\\S]*?)</[\\w-]+:${name}\\s*>`, 'i').exec(block);
+  return prefixed ? decodeXmlText(prefixed[1]) : null;
+}
+
+// Split `text` into the blocks that start at each <name ...> opening tag. Each
+// block ends at its closing tag, the next opening tag, or the end of the text,
+// so an unclosed final element still yields its <loc>.
+function elementBlocks(text, name) {
+  const open = new RegExp(`<(?:[\\w-]+:)?${name}\\b[^>]*>`, 'gi');
+  const close = new RegExp(`</(?:[\\w-]+:)?${name}\\s*>`, 'i');
+  const starts = [];
+  let m;
+  while ((m = open.exec(text)) !== null) starts.push(m.index);
+  return starts.map((start, i) => {
+    const chunk = text.slice(start, i + 1 < starts.length ? starts[i + 1] : text.length);
+    const end = chunk.search(close);
+    return end === -1 ? chunk : chunk.slice(0, end);
+  });
+}
+
+const CHANGEFREQS = new Set(['always', 'hourly', 'daily', 'weekly', 'monthly', 'yearly', 'never']);
+
+/**
+ * Parse a sitemap document. Returns { kind: 'index', children } for a
+ * <sitemapindex>, { kind: 'urlset', entries } for a <urlset> (each entry keeps
+ * the sitemap's own lastmod / changefreq / priority, null when absent: S2), or
+ * { kind: 'invalid' } for anything else (HTML, JSON, an empty body).
+ * Regex-based so a 50,000-URL file parses fast without building a DOM.
+ */
+function parseSitemapXml(text) {
+  const body = String(text || '');
+  if (/<(?:[\w-]+:)?sitemapindex\b/i.test(body)) {
+    const children = elementBlocks(body, 'sitemap').map((b) => tagValue(b, 'loc')).filter(Boolean);
+    return { kind: 'index', children, entries: [] };
+  }
+  if (/<(?:[\w-]+:)?urlset\b/i.test(body)) {
+    const entries = [];
+    for (const b of elementBlocks(body, 'url')) {
+      const loc = tagValue(b, 'loc');
+      if (!loc) continue;
+      const lastmodRaw = tagValue(b, 'lastmod');
+      const changefreqRaw = (tagValue(b, 'changefreq') || '').toLowerCase();
+      const priorityRaw = tagValue(b, 'priority');
+      const priorityNum = priorityRaw == null || priorityRaw === '' ? NaN : Number(priorityRaw);
+      entries.push({
+        loc,
+        lastmod: lastmodRaw ? lastmodRaw.slice(0, 40) : null,
+        changefreq: CHANGEFREQS.has(changefreqRaw) ? changefreqRaw : null,
+        priority: Number.isFinite(priorityNum) && priorityNum >= 0 && priorityNum <= 1 ? priorityNum : null,
+      });
+    }
+    return { kind: 'urlset', children: [], entries };
+  }
+  return { kind: 'invalid', children: [], entries: [] };
+}
+
+// Read a response body as text, transparently un-gzipping a raw .xml.gz file
+// (a server that sends Content-Encoding: gzip is already decoded by fetch).
+async function readBodyText(res, maxBytes = MAX_SITEMAP_BYTES) {
+  if (res && typeof res.arrayBuffer === 'function') {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+      return zlib.gunzipSync(buf, { maxOutputLength: maxBytes }).toString('utf8');
+    }
+    return buf.subarray(0, maxBytes).toString('utf8');
+  }
+  const t = await res.text();
+  return typeof t === 'string' ? t.slice(0, maxBytes) : '';
+}
+
+function looksLikeSitemapUrl(url) {
+  try {
+    return /\.xml(\.gz)?$/i.test(new URL(url).pathname) || /sitemap/i.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
+
+// The URL names a sitemap FILE (S1): it must then be read as one, and an
+// unreadable file is an error, never a silent whole-site crawl.
+function isSitemapFilePath(url) {
+  try { return /\.xml(\.gz)?$/i.test(new URL(url).pathname); } catch { return false; }
+}
+
+// Could not tell this time (network, timeout, 5xx, bot block). A 404 or an
+// invalid file is a real answer.
+function isTransientSitemapFailure(f) {
+  return !!f && f.kind === 'failed' && (!f.status || f.status >= 500 || !!f.blockedBy);
+}
+
+/** Fetch and parse one sitemap document. Never throws. */
+async function fetchSitemapDoc(url) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const { res, finalUrl } = await httpGetTracked(url, {
+      signal: controller.signal,
+      // S34: always ask for a fresh copy of the sitemap.
+      headers: { 'User-Agent': BOT_UA, 'Accept': 'application/xml, text/xml;q=0.9, */*;q=0.5', 'Cache-Control': 'no-cache' },
+    });
+    const status = res.status || 0;
+    const ok = typeof res.ok === 'boolean' ? res.ok : (status >= 200 && status < 300);
+    if (!ok) {
+      let sample = '';
+      try { sample = (await res.text()).slice(0, 30000); } catch { /* ignore */ }
+      return { kind: 'failed', children: [], entries: [], status, finalUrl, blockedBy: detectBotProtection(status, res.headers, sample) };
+    }
+    const text = await readBodyText(res);
+    const parsed = parseSitemapXml(text);
+    return { ...parsed, status, finalUrl, blockedBy: null };
+  } catch (err) {
+    return { kind: 'failed', children: [], entries: [], status: 0, finalUrl: url, blockedBy: null, error: friendlyFetchError(err, hostOf(url)) };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/**
+ * Read sitemap files level by level (seeds, then their children interleaved
+ * across parents). Returns:
+ *   lists:    [{ sitemapUrl, entries }] one per <urlset> read, in a stable order
+ *   urlCount: unique same-site URLs listed in what was read
+ *   exact:    false when some sitemap files were skipped (budget or depth)
+ *   docsRead, skippedDocs, failed: [{ url, status, blockedBy, kind, error }]
+ * `sameSite(url)` decides which child sitemaps and which <loc>s count.
+ * `prefetched` maps a URL to an already-parsed document (the start URL in
+ * sitemap mode), so it is not fetched twice.
+ */
+async function readSitemaps(seedUrls, { sameSite, maxDocs = MAX_SITEMAP_DOCS, maxUrls = MAX_SITEMAP_URLS_PARSED, prefetched = null } = {}) {
+  const lists = [];
+  const failed = [];
+  const visited = new Set();
+  const seen = new Set();
+  let docsRead = 0;
+  let skippedDocs = 0;
+  const readUrls = [];    // sitemap files parsed this time (urlset or index)
+  const skippedUrls = []; // sitemap files left unread (budget / depth)
+  let urlCount = 0;
+  let exact = true;
+
+  let level = [...new Set(seedUrls.filter(Boolean))];
+  for (let depth = 0; level.length > 0; depth++) {
+    if (depth > MAX_SITEMAP_DEPTH) { exact = false; skippedDocs += level.length; skippedUrls.push(...level); break; }
+    const todo = [];
+    for (const u of level) {
+      if (visited.has(u)) continue;
+      if (docsRead + todo.length >= maxDocs) { exact = false; skippedDocs++; skippedUrls.push(u); continue; }
+      visited.add(u);
+      todo.push(u);
+    }
+    docsRead += todo.length;
+
+    const results = new Array(todo.length).fill(null);
+    const processDoc = (u, i, doc) => {
+      if (doc.kind === 'urlset') {
+        const kept = [];
+        let cut = false;
+        for (const e of doc.entries) {
+          if (urlCount + kept.length >= maxUrls) { exact = false; cut = true; break; }
+          let abs;
+          try { const a = new URL(e.loc, doc.finalUrl || u); a.hash = ''; abs = a.href; } catch { continue; }
+          // `url` is the identity key (trailing slash stripped) used for
+          // de-duplication and diffs; `raw` is the URL as the sitemap wrote
+          // it, which is what gets fetched and stored (a site that serves
+          // /about/ 301s /about to it).
+          const norm = normalizeUrl(abs, abs);
+          if (!norm || seen.has(norm) || !sameSite(norm)) continue;
+          seen.add(norm);
+          kept.push({ ...e, url: norm, raw: abs });
+        }
+        urlCount += kept.length;
+        // A file cut short by the budget was not read whole: what it no
+        // longer shows us is not a removal.
+        results[i] = { ...doc, entries: kept, sitemapUrl: u, cut };
+      } else {
+        results[i] = { ...doc, sitemapUrl: u };
+      }
+    };
+
+    // Fetch in order, a few at a time, and apply the URL budget in that same
+    // order, so an unchanged site reads the same files every crawl (a budget
+    // filled in finishing order made random "removed"/"new" URLs).
+    for (let c = 0; c < todo.length; c += SITEMAP_FETCH_CONCURRENCY) {
+      const chunk = todo.slice(c, c + SITEMAP_FETCH_CONCURRENCY).map((u, j) => ({ u, i: c + j }));
+      if (urlCount >= maxUrls) {
+        exact = false;
+        skippedDocs += chunk.length;
+        docsRead -= chunk.length;
+        skippedUrls.push(...chunk.map((c2) => c2.u));
+        continue;
+      }
+      const docs = await Promise.all(chunk.map(({ u }) => (prefetched && prefetched.has(u) ? prefetched.get(u) : fetchSitemapDoc(u))));
+      chunk.forEach(({ u, i }, j) => processDoc(u, i, docs[j]));
+    }
+
+    const childGroups = [];
+    for (const r of results) {
+      if (!r) continue;
+      if ((r.kind === 'urlset' && !r.cut) || r.kind === 'index') readUrls.push(r.sitemapUrl);
+      else if (r.kind === 'urlset' && r.cut) skippedUrls.push(r.sitemapUrl);
+      if (r.kind === 'urlset') {
+        lists.push({ sitemapUrl: r.sitemapUrl, entries: r.entries });
+      } else if (r.kind === 'index') {
+        const kids = [];
+        for (const c of r.children) {
+          let abs;
+          try { abs = new URL(c, r.finalUrl || r.sitemapUrl).href; } catch { continue; }
+          // Only same-site child sitemaps: a hostile index must not steer the
+          // crawler at arbitrary third-party hosts (SSRF reflection).
+          if (sameSite(abs)) kids.push(abs);
+        }
+        childGroups.push(kids);
+      } else {
+        failed.push({ url: r.sitemapUrl, status: r.status, blockedBy: r.blockedBy, kind: r.kind, error: r.error || null });
+      }
+    }
+    level = interleave(childGroups);
   }
 
-  await parseSitemap(sitemapUrl, 0);
-  return [...urls];
+  return { lists, urlCount, exact, docsRead, skippedDocs, failed, readUrls, skippedUrls };
+}
+
+// Round-robin merge: [a1,a2],[b1] → [a1,b1,a2]. Spreads the page cap across
+// child sitemaps instead of taking the first N of the first file (S3).
+function interleave(groups) {
+  const out = [];
+  const max = groups.reduce((m, g) => Math.max(m, g.length), 0);
+  for (let i = 0; i < max; i++) {
+    for (const g of groups) if (i < g.length) out.push(g[i]);
+  }
+  return out;
+}
+
+/**
+ * Back-compat wrapper (tests and older callers): the URLs a sitemap (or index)
+ * lists on `baseDomain`, in round-robin order across child sitemaps, capped at
+ * `maxUrls`.
+ */
+async function fetchSitemapXml(sitemapUrl, baseDomain, maxUrls = 5000) {
+  const read = await readSitemaps([sitemapUrl], { sameSite: (u) => isSameDomain(u, baseDomain) });
+  const ordered = interleave(read.lists.map((l) => l.entries));
+  return ordered.slice(0, maxUrls).map((e) => e.url);
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -356,6 +645,21 @@ function normalizeUrl(href, baseUrl, baseDomain = null, originScheme = null) {
   }
 }
 
+// S23: "/index.html" and "/" are the same page on almost every site. Applied to
+// links found while crawling (never to URLs a sitemap lists, which are checked
+// exactly as written).
+const INDEX_FILE_RE = /\/(index|default)\.(html?|php|aspx?|jsp)$/i;
+function collapseIndexFile(url) {
+  try {
+    const u = new URL(url);
+    if (!INDEX_FILE_RE.test(u.pathname)) return url;
+    u.pathname = u.pathname.replace(INDEX_FILE_RE, '/');
+    return normalizeUrl(u.href, u.href);
+  } catch {
+    return url;
+  }
+}
+
 function isSameDomain(url, baseDomain) {
   try {
     const parsed = new URL(url);
@@ -363,6 +667,17 @@ function isSameDomain(url, baseDomain) {
   } catch {
     return false;
   }
+}
+
+function hostOf(url) {
+  try { return new URL(url).hostname; } catch { return String(url || ''); }
+}
+
+// Same page, ignoring a trailing slash and the letter case of the host.
+function sameUrl(a, b) {
+  const na = normalizeUrl(a, a);
+  const nb = normalizeUrl(b, b);
+  return !!na && na === nb;
 }
 
 // Known-infrastructure path prefixes that should never appear in a sitemap
@@ -397,41 +712,130 @@ function shouldSkipUrl(url) {
   }
 }
 
+// ─── Plain-language reasons (S4, S11) ───────────────────────────────────────
+
 /**
- * Fetch a URL with timeout, return { html, statusCode, contentType, responseTimeMs } or error.
+ * Map any fetch/SSRF/network failure to a sentence a customer can act on.
+ * Raw text such as "SSRF: DNS resolution failed: ftp" never reaches the UI.
  */
-async function fetchPage(url) {
+function friendlyFetchError(err, host) {
+  const msg = String((err && err.message) || err || '');
+  const code = String((err && err.cause && err.cause.code) || (err && err.code) || '');
+  const where = host ? ` ${host}` : ' the site';
+  if ((err && err.name === 'AbortError') || msg === 'timeout' || /aborted/i.test(msg)) {
+    return `Timed out after ${REQUEST_TIMEOUT_MS / 1000}s`;
+  }
+  if (/^SSRF: (DNS resolution failed|no DNS records)/.test(msg) || code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+    return `Could not find${where}. Check the address.`;
+  }
+  if (/^SSRF: (private IP|host resolves to private IP|host not allowed)/.test(msg)) {
+    return 'This address points to a private network, so it cannot be crawled.';
+  }
+  if (/^SSRF: scheme not allowed/.test(msg)) return 'Only http and https addresses can be crawled.';
+  if (/^SSRF: credentials/.test(msg)) return 'Addresses with a user name or password cannot be crawled.';
+  if (/^SSRF: too many redirects/.test(msg)) return 'Too many redirects.';
+  if (/^SSRF: invalid URL/.test(msg)) return 'This is not a valid web address.';
+  if (code === 'ECONNREFUSED') return 'The server refused the connection.';
+  if (code === 'ECONNRESET' || code === 'UND_ERR_SOCKET') return 'The server closed the connection.';
+  if (code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'ETIMEDOUT') return 'Timed out connecting to the server.';
+  if (/CERT|SSL|TLS|self.signed/i.test(code + ' ' + msg)) return "The site's security certificate is not valid.";
+  return 'Could not connect to the server.';
+}
+
+function httpReason(status) {
+  if (status === 404) return 'Not found (404)';
+  if (status === 410) return 'Gone (410)';
+  if (status === 401) return 'Needs a login (401)';
+  if (status === 403) return 'Forbidden (403)';
+  if (status === 429) return 'Too many requests (429)';
+  if (status >= 500) return `Server error (${status})`;
+  if (status >= 400) return `Client error (${status})`;
+  return `Unexpected response (${status})`;
+}
+
+// ─── Bot protection (S5) ─────────────────────────────────────────────────────
+
+/**
+ * Name the bot-protection service behind a blocked response, or null. Only
+ * 403 / 429 / 503 answers qualify (a challenge page), and header checks use
+ * the vendors' specific values, so an ordinary 200 page on a Cloudflare site
+ * (which also loads /cdn-cgi/challenge-platform scripts) is never "blocked".
+ */
+function detectBotProtection(status, headers, body) {
+  if (!(status === 403 || status === 429 || status === 503)) return null;
+  const h = (name) => {
+    try {
+      const v = headers && typeof headers.get === 'function' ? headers.get(name) : null;
+      return v ? String(v).toLowerCase() : '';
+    } catch { return ''; }
+  };
+  const text = String(body || '').slice(0, 30000).toLowerCase();
+  const title = ((text.match(/<title[^>]*>([\s\S]*?)<\/title>/) || [])[1] || '').trim();
+  if (h('cf-mitigated') === 'challenge' || title.startsWith('just a moment') || title.includes('attention required')
+    || text.includes('/cdn-cgi/challenge-platform/') || text.includes('cf-browser-verification') || text.includes('cf_chl_')) {
+    return 'Cloudflare';
+  }
+  if (h('x-datadome') === 'protected' || text.includes('captcha-delivery.com') || text.includes('datadome')) return 'DataDome';
+  if (h('server').includes('akamaighost') || (title === 'access denied' && text.includes('edgesuite'))) return 'Akamai';
+  if (text.includes('px-captcha') || text.includes('perimeterx') || text.includes('_pxappid')) return 'PerimeterX';
+  if (/^\d+-\d+/.test(h('x-iinfo')) || text.includes('incapsula') || text.includes('imperva')) return 'Imperva';
+  if (/^\d+$/.test(h('x-sucuri-id')) || text.includes('sucuri website firewall')) return 'Sucuri';
+  if (status === 429) return 'rate limiting';
+  return null;
+}
+
+// ─── Page fetching ───────────────────────────────────────────────────────────
+
+/**
+ * Fetch a URL with timeout. Returns { html, statusCode, contentType,
+ * responseTimeMs, robotsTag, error } as before, plus:
+ *   finalUrl, redirected, firstStatus (the URL's OWN status: 301 for a
+ *   redirect), headers, body (text of a non-HTML XML/text answer, when
+ *   `readXml` is set: used to detect a sitemap at the start URL, S1).
+ */
+async function fetchPage(url, { readXml = false } = {}) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   const startTime = Date.now();
 
   try {
-    const res = await httpGet(url, {
+    const { res, finalUrl, chain } = await httpGetTracked(url, {
       signal: controller.signal,
       headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; SupaRankBot/1.0; +https://suparank.ai/bot)',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'User-Agent': BOT_UA,
+        'Accept': readXml
+          ? 'text/html,application/xhtml+xml,application/xml;q=0.9,text/xml;q=0.9,*/*;q=0.8'
+          : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        ...(readXml ? { 'Cache-Control': 'no-cache' } : {}),
       },
-      redirect: 'follow',
     });
     const responseTimeMs = Date.now() - startTime;
+    const redirected = chain.length > 0;
+    const firstStatus = redirected ? chain[0].status : res.status;
+    const base = { statusCode: res.status, finalUrl, redirected, firstStatus, chain, headers: res.headers, responseTimeMs };
 
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
-      return { html: null, statusCode: res.status, contentType, responseTimeMs };
+    const contentType = (res.headers && res.headers.get && res.headers.get('content-type')) || '';
+    const isHtml = contentType.includes('text/html') || contentType.includes('application/xhtml');
+    if (!isHtml) {
+      let body = null;
+      const xmlish = /xml|text\/plain|gzip|octet-stream/i.test(contentType) || looksLikeSitemapUrl(finalUrl);
+      if (readXml && xmlish) {
+        try { body = await readBodyText(res); } catch { body = null; }
+      }
+      return { ...base, html: null, contentType, body };
     }
 
     const html = await res.text();
     // QA B102: the header form of "noindex" (see robotsSaysNoindex).
-    const robotsTag = (res.headers.get('x-robots-tag') || '').toString();
-    return { html, statusCode: res.status, contentType, responseTimeMs, robotsTag };
+    const robotsTag = ((res.headers && res.headers.get && res.headers.get('x-robots-tag')) || '').toString();
+    return { ...base, html, contentType, robotsTag };
   } catch (err) {
     const responseTimeMs = Date.now() - startTime;
     if (err.name === 'AbortError') {
-      return { html: null, statusCode: 0, contentType: '', responseTimeMs, error: 'timeout' };
+      return { html: null, statusCode: 0, contentType: '', responseTimeMs, error: 'timeout', errorReason: friendlyFetchError(err, hostOf(url)), redirected: false, firstStatus: 0, finalUrl: url, chain: [] };
     }
     const cause = err.cause?.message || err.cause?.code || err.message;
-    return { html: null, statusCode: 0, contentType: '', responseTimeMs, error: cause };
+    return { html: null, statusCode: 0, contentType: '', responseTimeMs, error: cause, errorReason: friendlyFetchError(err, hostOf(url)), redirected: false, firstStatus: 0, finalUrl: url, chain: [] };
   } finally {
     clearTimeout(timeout);
   }
@@ -460,19 +864,37 @@ function robotsSaysNoindex(value) {
   });
 }
 
+function cleanText(s, max) {
+  return String(s || '').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
 /**
- * Extract internal links and page title from HTML using Cheerio.
+ * Extract internal links, title, noindex and the SEO fields the table shows
+ * (S19: H1, meta description; S12/S23: rel=canonical) from HTML.
  */
 function extractLinksAndTitle(html, pageUrl, baseDomain, originScheme = null) {
   const $ = cheerio.load(html);
-  const title = $('title').first().text().trim() || '';
+  const title = cleanText($('title').first().text(), 500);
   let noindex = false;
+  let metaDescription = '';
   $('meta[name]').each((_, el) => {
     const name = ($(el).attr('name') || '').trim().toLowerCase();
     if ((name === 'robots' || name === 'googlebot') && robotsSaysNoindex($(el).attr('content'))) noindex = true;
+    if (name === 'description' && !metaDescription) metaDescription = cleanText($(el).attr('content'), 500);
+  });
+  const h1 = cleanText($('h1').first().text(), 300);
+  let canonicalUrl = null;
+  $('link[rel]').each((_, el) => {
+    if (canonicalUrl) return;
+    const rel = ($(el).attr('rel') || '').toLowerCase().split(/\s+/);
+    const href = $(el).attr('href');
+    if (rel.includes('canonical') && href) {
+      try { canonicalUrl = new URL(href.trim(), pageUrl).href; } catch { /* ignore a broken canonical */ }
+    }
   });
 
   const links = new Set();
+  const linkPairs = [];
   // Include <area href> for HTML image maps (e.g. paulgraham.com uses
   // <map><area href="..."> for its main navigation). Semantically identical
   // to <a href> — same href/rel/target attribute handling applies.
@@ -488,13 +910,27 @@ function extractLinksAndTitle(html, pageUrl, baseDomain, originScheme = null) {
 
     const normalized = normalizeUrl(href, pageUrl, baseDomain, originScheme);
     if (!normalized) return;
+    if (!/^https?:$/.test(new URL(normalized).protocol)) return;
     if (!isSameDomain(normalized, baseDomain)) return;
     if (shouldSkipUrl(normalized)) return;
 
-    links.add(normalized);
+    const key = collapseIndexFile(normalized);
+    if (links.has(key)) return;
+    links.add(key);
+    // The URL as linked (trailing slash kept), with the same https upgrade
+    // and index-file collapse as the key: this is what gets fetched.
+    let raw = key;
+    try {
+      const u = new URL(href.trim(), pageUrl);
+      u.hash = '';
+      if (originScheme === 'https:' && u.protocol === 'http:' && isSameDomain(u.href, baseDomain)) u.protocol = 'https:';
+      if (INDEX_FILE_RE.test(u.pathname)) u.pathname = u.pathname.replace(INDEX_FILE_RE, '/');
+      raw = u.href;
+    } catch { /* keep the key */ }
+    linkPairs.push({ key, raw });
   });
 
-  return { title, links: [...links], noindex };
+  return { title, links: [...links], linkPairs, noindex, h1, metaDescription, canonicalUrl };
 }
 
 /**
@@ -520,16 +956,32 @@ async function asyncPool(concurrency, items, fn) {
   return Promise.all(results);
 }
 
-// ─── Main crawl function ──────────────────────────────────────────────────────
+// ─── robots.txt Sitemap lines (S15) ─────────────────────────────────────────
 
 /**
- * Crawl a site by BFS from its homepage URL.
- *
- * @param {string} sitemapId - Sitemap document ID
- * @param {object} [options]
- * @param {number} [options.maxPages] - Max pages to crawl (from tier config)
- * @returns {object} { pagesFound, errors }
+ * Split robots.txt Sitemap: values into usable URLs and broken lines. A line
+ * with template markup ("{{ site.url }}/sitemap.xml"), spaces or no usable
+ * address is broken: it is reported, and the default locations are tried.
  */
+function classifyRobotsSitemapLines(lines, origin) {
+  const valid = [];
+  const invalid = [];
+  for (const raw of lines || []) {
+    const v = String(raw || '').trim();
+    if (!v || /\{\{|\}\}|\{%|%\}|<%|%>|\$\{|\s/.test(v)) { invalid.push(v); continue; }
+    try {
+      const u = new URL(v, origin);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') { invalid.push(v); continue; }
+      if (!valid.includes(u.href)) valid.push(u.href);
+    } catch {
+      invalid.push(v);
+    }
+  }
+  return { valid, invalid };
+}
+
+// ─── Main crawl function ──────────────────────────────────────────────────────
+
 // Emit one structured crawl metric (never throws — observability must not break a
 // crawl). Every terminal produces the SAME shape via the defaults below, so an SLO
 // query for pagesFound/truncated never hits a missing key on an error/deferred row.
@@ -564,19 +1016,167 @@ function backoffNextCrawl(failCount) {
   return new Date(nowMs() + hours * 60 * 60 * 1000);
 }
 
-async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES } = {}) {
+// S20: the next scheduled crawl after a run. 'manual' schedules nothing. A
+// crawl the user started by hand keeps a future scheduled time (it used to push
+// the weekly crawl 7 days out on every click).
+function nextScheduledCrawl(sitemap, trigger) {
+  const interval = SCHEDULE_MS[(sitemap && sitemap.schedule) || 'weekly'];
+  if (!interval) return null;
+  const existing = sitemap && sitemap.nextCrawlAt ? new Date(sitemap.nextCrawlAt).getTime() : null;
+  // A failure-retry time is not the schedule: a good crawl replaces it.
+  const retrying = sitemap && sitemap.crawlFailCount > 0;
+  if (trigger === 'manual' && !retrying && existing && existing > nowMs()) return new Date(existing);
+  return new Date(nowMs() + interval);
+}
+
+function nextCrawlAfterFailure(sitemap, failCount) {
+  if ((sitemap && sitemap.schedule) === 'manual') return null;
+  return backoffNextCrawl(failCount);
+}
+
+// ─── Per-organization crawl queue (S6) ──────────────────────────────────────
+
+/** Live crawls in the org other than `exceptId` (a crawl untouched for 30 min is dead). */
+// A crawl proves it is alive through crawlHeartbeatAt (claim, start,
+// progress saves). updatedAt is a fallback for docs claimed before that field
+// existed; a rename must not make a dead crawl look alive.
+function aliveSince() {
+  const cutoff = new Date(Date.now() - STALE_CRAWL_MS);
+  return { $or: [{ crawlHeartbeatAt: { $gte: cutoff } }, { crawlHeartbeatAt: null, updatedAt: { $gte: cutoff } }] };
+}
+
+async function countActiveCrawls(organizationId, exceptId = null) {
+  const q = {
+    organizationId,
+    crawlStatus: 'crawling',
+    ...aliveSince(),
+  };
+  if (exceptId) q._id = { $ne: exceptId };
+  return Sitemap.countDocuments(q);
+}
+
+async function maxPagesForOrg(organizationId) {
+  try {
+    const { config } = await require('./tierService').getOrgTierConfig(organizationId);
+    return config.maxCrawlPages ?? DEFAULT_MAX_PAGES;
+  } catch {
+    return DEFAULT_MAX_PAGES;
+  }
+}
+
+/**
+ * Start the org's oldest queued crawl when no crawl is running. The claim is a
+ * conditional update, so two drains never start the same crawl. The crawl runs
+ * in the background; this returns once it is claimed.
+ */
+async function drainOrgQueue(organizationId) {
+  try {
+    if (!organizationId) return null;
+    if ((await countActiveCrawls(organizationId)) > 0) return null;
+    const next = await Sitemap.findOneAndUpdate(
+      { organizationId, crawlStatus: 'queued' },
+      { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null, crawlHeartbeatAt: new Date() } },
+      { sort: { queuedAt: 1, _id: 1 }, new: false },
+    );
+    if (!next) return null;
+    const maxPages = await maxPagesForOrg(organizationId);
+    crawlSite(next._id, { maxPages, trigger: next.queuedTrigger || 'manual', preClaimed: true }).catch((err) => {
+      console.error('[sitemap-crawler] queued crawl failed:', err.message);
+    });
+    return next._id;
+  } catch (err) {
+    console.error('[sitemap-crawler] queue drain failed:', err.message);
+    return null;
+  }
+}
+
+function scheduleQueueDrain(organizationId) {
+  if (!deps.autoDrain || !organizationId) return;
+  setImmediate(() => { drainOrgQueue(organizationId); });
+}
+
+/** Startup / cron safety net: advance every org that has queued crawls. */
+async function resumeQueuedCrawls() {
+  try {
+    const orgIds = await Sitemap.distinct('organizationId', { crawlStatus: 'queued' });
+    for (const orgId of orgIds) await drainOrgQueue(orgId);
+    return orgIds.length;
+  } catch (err) {
+    console.error('[sitemap-crawler] resume queued crawls failed:', err.message);
+    return 0;
+  }
+}
+
+/**
+ * Claim a crawl for a user action (create, Crawl Now, URL change) and either
+ * start it or queue it behind the org's running crawl. Never reports "started"
+ * for a crawl that will not run (S6).
+ *   filter: scopes the claim (must include _id; the controller adds org/workspace)
+ * Returns { status: 'crawling' | 'queued' | null, sitemap }. null = not
+ * claimable (already crawling or queued).
+ */
+async function startOrQueueCrawl(filter, { maxPages = DEFAULT_MAX_PAGES, trigger = 'manual' } = {}) {
+  // A 'crawling' doc with no heartbeat for 30 minutes is a dead crawl
+  // (crashed instance): Crawl Now may take it over instead of a 409.
+  const staleCutoff = new Date(Date.now() - STALE_CRAWL_MS);
+  const claimed = await Sitemap.findOneAndUpdate(
+    {
+      ...filter,
+      $or: [
+        { crawlStatus: { $in: MANUAL_CLAIMABLE_STATUSES } },
+        { crawlStatus: 'crawling', crawlHeartbeatAt: { $lt: staleCutoff } },
+        { crawlStatus: 'crawling', crawlHeartbeatAt: null, updatedAt: { $lt: staleCutoff } },
+      ],
+    },
+    { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null, crawlHeartbeatAt: new Date() } },
+    { new: true },
+  );
+  if (!claimed) return { status: null, sitemap: null };
+
+  if ((await countActiveCrawls(claimed.organizationId, claimed._id)) > 0) {
+    await Sitemap.updateOne(
+      { _id: claimed._id, crawlStatus: 'crawling' },
+      { $set: { crawlStatus: 'queued', queuedAt: new Date(nowMs()), queuedTrigger: trigger, crawlProgress: 0 } },
+    );
+    // Two requests can claim at once and each queue behind the other: when
+    // nothing is running any more, start the oldest queued one now.
+    await drainOrgQueue(claimed.organizationId);
+    const fresh = await Sitemap.findById(claimed._id).lean();
+    return { status: fresh ? fresh.crawlStatus : 'queued', sitemap: fresh };
+  }
+
+  crawlSite(claimed._id, { maxPages, trigger, preClaimed: true }).catch((err) => {
+    console.error('[sitemap-crawler] crawl failed:', err.message);
+  });
+  return { status: 'crawling', sitemap: claimed.toObject ? claimed.toObject() : claimed };
+}
+
+// ─── Crawl ───────────────────────────────────────────────────────────────────
+
+/**
+ * Crawl a site, or one sitemap file.
+ *
+ * @param {string} sitemapId - Sitemap document ID
+ * @param {object} [options]
+ * @param {number} [options.maxPages] - Max URLs to check (from tier config)
+ * @param {'manual'|'schedule'|'initial'} [options.trigger] - what started it (S20 schedule rule, S14 notifications)
+ * @returns {object|null} stats, or null when skipped / queued / failed
+ */
+async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES, trigger = 'schedule', preClaimed = false } = {}) {
   const startedAtMs = Date.now(); // real-clock latency for the crawl-duration metric
 
   // ── 1. Atomic guard: claim the crawl ──────────────────────────────────
   let sitemap = await Sitemap.findOneAndUpdate(
-    { _id: sitemapId, crawlStatus: { $in: ['idle', 'completed', 'error'] } },
-    { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null } },
+    { _id: sitemapId, crawlStatus: { $in: CLAIMABLE_STATUSES } },
+    { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null, crawlHeartbeatAt: new Date() } },
     { new: true },
   );
 
   if (!sitemap) {
-    // Controller may have pre-claimed (set status to 'crawling' before fire-and-forget)
-    sitemap = await Sitemap.findOne({ _id: sitemapId, crawlStatus: 'crawling' });
+    // startOrQueueCrawl / the queue drain claim before calling (preClaimed).
+    // Anyone else (the cron, with ids it read earlier) finding it 'crawling'
+    // must skip: that crawl is already running.
+    sitemap = preClaimed ? await Sitemap.findOne({ _id: sitemapId, crawlStatus: 'crawling' }) : null;
     if (!sitemap) {
       console.log(`[sitemap-crawler] skipping ${sitemapId}: not found or invalid state`);
       emitCrawlMetric(null, startedAtMs, { status: "skipped", reason: "not_claimable", sitemapId: String(sitemapId) });
@@ -584,383 +1184,644 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES } = {}) {
     }
   }
 
-  // ── 1b. Concurrent crawl limit: at most one active crawl per org ──────
-  // Deterministic tiebreaker: defer only if a crawling sibling has a LOWER _id.
-  // The claim-then-check here is not atomic, so two sibling crawls can both claim
-  // 'crawling' before either counts. A plain "any sibling crawling?" check then
-  // makes BOTH defer — and since the cron fans out an org's due sitemaps
-  // concurrently (index.js) and they share the +7d schedule, they collide every
-  // tick and starve forever. Gating on `_id < mine` guarantees exactly the
-  // lowest-id claimant proceeds and the rest defer, so the two can never both
-  // defer (worst case both proceed, a harmless one-time overlap — never a livelock).
-  const priorCrawling = await Sitemap.countDocuments({
-    organizationId: sitemap.organizationId,
-    crawlStatus: 'crawling',
-    _id: { $lt: sitemap._id },
-  });
-  if (priorCrawling > 0) {
-    // A normal queue condition, NOT an error (the old code marked it 'error',
-    // surfacing a spurious failure). Release the claim to 'idle' and make it due
-    // so the next cron pass picks it up once the in-flight crawl finishes.
-    await Sitemap.updateOne({ _id: sitemapId }, {
-      $set: { crawlStatus: 'idle', crawlProgress: 0, crawlError: null, nextCrawlAt: new Date(nowMs()) },
+  // ── 1b. One crawl per org at a time: wait in the queue (S6) ───────────
+  // The old code released the claim to 'idle' and relied on the daily 3 AM
+  // cron, so a second crawl looked dropped. Now it waits as 'queued' and the
+  // running crawl starts it when it ends.
+  if ((await countActiveCrawls(sitemap.organizationId, sitemap._id)) > 0) {
+    await Sitemap.updateOne({ _id: sitemap._id, crawlStatus: 'crawling' }, {
+      $set: {
+        crawlStatus: 'queued',
+        crawlProgress: 0,
+        crawlError: null,
+        queuedAt: sitemap.queuedAt || new Date(nowMs()),
+        queuedTrigger: trigger,
+      },
     });
-    console.log(`[sitemap-crawler] deferring ${sitemapId}: another crawl running for org ${sitemap.organizationId}`);
-    emitCrawlMetric(sitemap, startedAtMs, { status: "deferred", reason: "concurrent_org_crawl" });
+    console.log(`[sitemap-crawler] queued ${sitemapId}: another crawl running for org ${sitemap.organizationId}`);
+    emitCrawlMetric(sitemap, startedAtMs, { status: "queued", reason: "concurrent_org_crawl" });
+    scheduleQueueDrain(sitemap.organizationId); // the running one may have just ended
     return null;
   }
 
-  // Canonicalize the seed URL using the same normalizer that discovered links
-  // pass through. Without this, the controller stores 'https://example.com'
-  // (trailing slash stripped) while normalizeUrl produces 'https://example.com/'
-  // (root slash preserved), causing the root to appear twice in the sitemap.
-  const startUrl = normalizeUrl(sitemap.url, sitemap.url) || sitemap.url;
-  const baseDomain = new URL(startUrl).hostname;
-  const origin = new URL(startUrl).origin;
-  const originScheme = new URL(startUrl).protocol; // 'https:' or 'http:'
-  console.log(`[sitemap-crawler] starting crawl for ${sitemap.label || startUrl} (max ${maxPages} pages)`);
-
-  const visited = new Set();
-  const queue = []; // { url, depth }
-  const queued = new Set([startUrl]);
-  const results = []; // { url, title, statusCode, depth, responseTimeMs }
-  let errorCount = 0;
-  let pagesProcessed = 0;
-  let lastProgressSave = 0; // Track when we last saved progress to DB
-  let maxProgress = 0; // Never let progress go backwards
+  await Sitemap.updateOne({ _id: sitemap._id }, {
+    $set: { lastAttemptAt: new Date(nowMs()), queuedAt: null, queuedTrigger: null, blockedBy: null, crawlHeartbeatAt: new Date() },
+  });
 
   try {
-    // ── 2. Fetch robots.txt ──────────────────────────────────────────────
-    const { rules: robotsRules, sitemapUrls: robotsSitemapUrls } = await fetchRobotsTxt(origin);
-    if (robotsRules.length > 0) {
-      console.log(`[sitemap-crawler] loaded ${robotsRules.length} robots.txt rule(s) for ${baseDomain}`);
-    }
+    return await runCrawl(sitemap, { maxPages, trigger, startedAtMs });
+  } finally {
+    // Whatever the outcome, the org's next queued crawl may start now.
+    scheduleQueueDrain(sitemap.organizationId);
+  }
+}
 
-    // ── 3. Seed from sitemap.xml ─────────────────────────────────────────
-    // Resolve robots.txt Sitemap: directives against the origin so RELATIVE
-    // directives (e.g. "Sitemap: /sitemap.xml") work. Previously a raw relative
-    // value was passed straight to fetch(), threw, was swallowed, and — because
-    // the directive list was non-empty — suppressed the ${origin}/sitemap.xml
-    // fallback, silently losing ALL sitemap seeding. Drop unparseable directives;
-    // fall back to the default location only when none remain usable.
-    const resolvedSitemapUrls = [];
-    for (const raw of robotsSitemapUrls) {
-      try {
-        resolvedSitemapUrls.push(new URL(raw, origin).href);
-      } catch {
-        console.warn(`[sitemap-crawler] ignoring unparseable Sitemap: directive "${raw}"`);
+// The schedule may change in Settings while a crawl runs: always compute the
+// next crawl from the stored values, not from the copy read at the start.
+async function withFreshSchedule(sitemap) {
+  try {
+    const latest = await Sitemap.findById(sitemap._id).select('schedule nextCrawlAt').lean();
+    return latest ? { ...(sitemap.toObject ? sitemap.toObject() : sitemap), schedule: latest.schedule, nextCrawlAt: latest.nextCrawlAt } : sitemap;
+  } catch {
+    return sitemap;
+  }
+}
+
+async function failCrawl(sitemap, { reason, metricReason, startedAtMs, clearPages = false, trigger, mode = null }) {
+  const failCount = (sitemap.crawlFailCount || 0) + 1;
+  const fresh = await withFreshSchedule(sitemap);
+  await Sitemap.updateOne({ _id: sitemap._id }, {
+    $set: {
+      crawlStatus: 'error',
+      crawlProgress: 0,
+      crawlError: reason,
+      crawlFailCount: failCount,
+      nextCrawlAt: nextCrawlAfterFailure(fresh, failCount),
+      crawlStats: { totalFound: 0, newUrls: 0, removedUrls: 0, unchanged: 0, errors: 1, ...(mode ? { mode } : {}) },
+      ...(mode ? { sourceType: mode } : {}),
+    },
+  });
+  if (clearPages) await CrawlPage.deleteMany({ sitemapId: sitemap._id });
+  console.log(`[sitemap-crawler] crawl failed for ${sitemap.label || sitemap.url}: ${reason}`);
+  emitCrawlMetric(sitemap, startedAtMs, { status: "error", reason: metricReason, pagesFound: 0, errors: 1 });
+  // Tell the owner when a crawl STARTS failing, not on every retry of a
+  // site that stays down.
+  if (!(sitemap.crawlFailCount > 0)) await notifyCrawlOutcome(sitemap, { kind: 'failed', trigger, reason });
+  return null;
+}
+
+async function runCrawl(sitemap, { maxPages, trigger, startedAtMs }) {
+  const sitemapId = sitemap._id;
+  // Canonicalize the entered URL with the same normalizer discovered links use,
+  // so 'https://example.com' and 'https://example.com/' are one page.
+  const entered = normalizeUrl(sitemap.url, sitemap.url) || sitemap.url;
+  const enteredHost = hostOf(entered);
+  const findings = [];
+  const note = (s) => { if (findings.length < 12 && !findings.includes(s)) findings.push(s); };
+
+  try {
+    // robots.txt first: a site that disallows its start page is not crawled
+    // at all (a sitemap file is read regardless, as search engines do).
+    if (!isSitemapFilePath(entered)) {
+      const { rules } = await fetchRobotsTxt(new URL(entered).origin, { fresh: true });
+      const enteredRaw = (() => { try { return new URL(sitemap.url).pathname; } catch { return new URL(entered).pathname; } })();
+      if (!isAllowedByRobots(new URL(entered).pathname, rules) || !isAllowedByRobots(enteredRaw, rules)) {
+        return await failCrawl(sitemap, {
+          reason: `robots.txt on ${enteredHost} asks crawlers not to visit this address, so we did not crawl it.`,
+          metricReason: 'robots_disallowed', startedAtMs, trigger,
+        });
       }
     }
-    // Cap the number of seed sitemaps: robots.txt may list many Sitemap: lines,
-    // and each seed gets its own MAX_SITEMAP_DOCS budget, so an uncapped list
-    // (each pointing at a hostile index) would fan out to SEEDS×DOCS fetches.
-    const sitemapSeedUrls = (resolvedSitemapUrls.length > 0
-      ? resolvedSitemapUrls
-      : [`${origin}/sitemap.xml`]).slice(0, MAX_SITEMAP_SEEDS);
 
-    let seededCount = 0;
-    for (const sitemapUrl of sitemapSeedUrls) {
-      const discovered = await fetchSitemapXml(sitemapUrl, baseDomain, maxPages);
-      for (const url of discovered) {
-        const normalized = normalizeUrl(url, origin, baseDomain, originScheme);
-        if (normalized && !queued.has(normalized) && !shouldSkipUrl(normalized)) {
-          const urlPath = new URL(normalized).pathname;
-          if (isAllowedByRobots(urlPath, robotsRules)) {
-            queue.push({ url: normalized, depth: 0 }); // sitemap-seeded = depth 0
-            queued.add(normalized);
-            seededCount++;
+    // ── 2. Fetch the entered URL (S1 sitemap detection, S8 final host) ─────
+    let start = await fetchPage(entered, { readXml: true });
+    if (start.error) {
+      console.log(`[sitemap-crawler] start URL fetch failed (${start.error}), retrying in 3s...`);
+      await new Promise((r) => setTimeout(r, 3000));
+      start = await fetchPage(entered, { readXml: true });
+    }
+
+    const startFinal = (!start.error && start.finalUrl) ? (normalizeUrl(start.finalUrl, start.finalUrl) || entered) : entered;
+    // A sitemap is usually served as XML, but some servers label it text/html.
+    const startBody = start.body
+      || (start.html && /^\s*(<\?xml|<urlset|<sitemapindex)/i.test(start.html) ? start.html : null);
+    const startParsed = startBody ? parseSitemapXml(startBody) : null;
+    const okStart = !start.error && start.statusCode >= 200 && start.statusCode < 300;
+    const isSitemapFile = okStart && !!startParsed && startParsed.kind !== 'invalid';
+    const mode = isSitemapFile ? 'sitemap' : 'site';
+
+    // S1: an address that names a sitemap file is read as that file or the
+    // crawl fails and says why. It never quietly becomes a whole-site crawl.
+    if (!isSitemapFile && isSitemapFilePath(entered)) {
+      const vendor = !start.error ? detectBotProtection(start.statusCode, start.headers, start.html || '') : null;
+      const why = start.error
+        ? `${(start.errorReason || 'Could not connect to the server.').replace(/\.?$/, '.')}`
+        : vendor
+          ? `${vendor} blocked our crawler.`
+          : !okStart
+            ? `${httpReason(start.statusCode)}.`
+            : 'It is not a sitemap file. Enter the site address instead to crawl the whole site.';
+      return await failCrawl(sitemap, {
+        reason: `We could not read the sitemap file ${entered}. ${why}`,
+        metricReason: 'sitemap_unreadable', startedAtMs, trigger, mode: 'sitemap',
+      });
+    }
+    const resolvedUrl = sameUrl(startFinal, entered) ? null : startFinal;
+    if (resolvedUrl) {
+      note(mode === 'sitemap'
+        ? `${entered} redirects to ${startFinal}. We read the sitemap from there.`
+        : `${entered} redirects to ${startFinal}, so we crawled ${hostOf(startFinal)}.`);
+    }
+
+    const finalHost = hostOf(startFinal);
+    // Site mode: the final host without "www." and its subdomains (so
+    // www.backlinko.com and backlinko.com are one site, S8). Sitemap mode:
+    // the sitemap's registrable domain, because sitemaps often live on a
+    // sibling host (image.example.com listing www.example.com pages).
+    const siteDomain = mode === 'sitemap' ? registrableDomain(finalHost) : stripWww(finalHost);
+    // A sitemap file that redirects to a CDN on another domain still lists
+    // the entered site's pages: accept those too.
+    const enteredSite = registrableDomain(enteredHost);
+    const sameSite = mode === 'sitemap'
+      ? (u) => isSameDomain(u, siteDomain) || isSameDomain(u, enteredSite)
+      : (u) => isSameDomain(u, siteDomain);
+    // Links are followed on the final host, its www / non-www twin and its own
+    // subdomains only: entering www.example.com must not spend the page cap
+    // on app.example.com or shop.example.com (sitemaps may still list them).
+    const wwwTwin = finalHost.startsWith('www.') ? finalHost.slice(4) : `www.${finalHost}`;
+    const linkScope = (u) => isSameDomain(u, finalHost) || hostOf(u) === wwwTwin;
+    const origin = new URL(startFinal).origin;
+    const originScheme = new URL(startFinal).protocol;
+    console.log(`[sitemap-crawler] starting ${mode} crawl for ${sitemap.label || entered} (max ${maxPages} URLs)`);
+
+    // ── 3. Read the sitemap(s) and robots.txt ──────────────────────────────
+    let read;
+    let robotsRules = [];
+    if (mode === 'sitemap') {
+      const prefetched = new Map([[startFinal, { ...startParsed, status: start.statusCode, finalUrl: startFinal }]]);
+      read = await readSitemaps([startFinal], { sameSite, prefetched, maxUrls: sitemapUrlBudget(maxPages) });
+      const firstUrl = read.lists.find((l) => l.entries.length)?.entries[0]?.url;
+      const robotsOrigin = firstUrl ? new URL(firstUrl).origin : origin;
+      ({ rules: robotsRules } = await fetchRobotsTxt(robotsOrigin));
+      if (read.urlCount === 0) note(`The sitemap file lists no URLs on ${stripWww(enteredHost)}.`);
+    } else {
+      const robots = await fetchRobotsTxt(origin, { fresh: origin !== new URL(entered).origin });
+      robotsRules = robots.rules;
+      // The entered URL may redirect into a disallowed path (/blog → /blog/).
+      if (!start.error && start.finalUrl && !isAllowedByRobots(new URL(start.finalUrl).pathname, robotsRules)) {
+        return await failCrawl(sitemap, {
+          reason: `robots.txt on ${finalHost} asks crawlers not to visit this address, so we did not crawl it.`,
+          metricReason: 'robots_disallowed', startedAtMs, trigger,
+        });
+      }
+      const { valid, invalid } = classifyRobotsSitemapLines(robots.sitemapUrls, origin);
+      for (const bad of invalid.slice(0, 3)) note(`robots.txt has a broken Sitemap line: "${bad.slice(0, 120)}". Search engines can't use it.`);
+      const seeds = valid.slice(0, MAX_SITEMAP_SEEDS);
+      const robotsRead = seeds.length ? await readSitemaps(seeds, { sameSite, maxUrls: sitemapUrlBudget(maxPages) }) : null;
+      read = robotsRead;
+      if (!read || read.urlCount === 0) {
+        // S15: a broken or empty robots.txt sitemap must not stop discovery.
+        // Try the usual locations one by one and name the one that worked.
+        const fallbackTransient = [];
+        for (const fbUrl of [`${origin}/sitemap.xml`, `${origin}/sitemap_index.xml`].filter((u) => !seeds.includes(u))) {
+          const fb = await readSitemaps([fbUrl], { sameSite, maxUrls: sitemapUrlBudget(maxPages) });
+          if (fb.urlCount > 0) {
+            if (seeds.length || invalid.length) note(`robots.txt did not point to a working sitemap, so we used ${fbUrl}.`);
+            read = fb;
+            break;
+          }
+          // A 404 means "no sitemap here"; a 5xx, timeout or block means we
+          // could not tell this time.
+          fallbackTransient.push(...fb.failed.filter(isTransientSitemapFailure));
+        }
+        if (!read) read = { lists: [], urlCount: 0, exact: true, docsRead: 0, skippedDocs: 0, failed: [], readUrls: [], skippedUrls: [] };
+        if (read.urlCount === 0 && fallbackTransient.length) {
+          read = { ...read, failed: [...read.failed, ...fallbackTransient] };
+          for (const f of fallbackTransient.slice(0, 2)) {
+            note(`Could not read the sitemap ${f.url} this time (${f.blockedBy ? `blocked by ${f.blockedBy}` : f.status ? httpReason(f.status) : f.error || 'no answer'}). URLs it listed before are kept.`);
           }
         }
       }
-    }
-    if (seededCount > 0) {
-      console.log(`[sitemap-crawler] seeded ${seededCount} URLs from sitemap.xml`);
-    }
-
-    // ── 4. Validate homepage is reachable ─────────────────────────────────
-    {
-      // R5 review (N7): robotsTag too, so a homepage marked noindex by its
-      // X-Robots-Tag header is kept out of the link inventory like any page.
-      let { html, statusCode, error, responseTimeMs, robotsTag } = await fetchPage(startUrl);
-
-      if (error || !html) {
-        console.log(`[sitemap-crawler] homepage fetch failed (${error}), retrying in 3s...`);
-        await new Promise((r) => setTimeout(r, 3000));
-        ({ html, statusCode, error, responseTimeMs, robotsTag } = await fetchPage(startUrl));
-      }
-
-      visited.add(startUrl);
-      queued.add(startUrl);
-
-      if (error || !html) {
-        // If we already seeded URLs from sitemap.xml, the homepage being
-        // non-HTML (typical for SPA / JS-rendered marketing sites) shouldn't
-        // kill the whole crawl. Skip the homepage and let BFS process the
-        // seeded URLs. Don't push the homepage to results — it returned no
-        // useful content and shouldn't appear in the output sitemap.
-        if (seededCount > 0) {
-          console.log(`[sitemap-crawler] homepage returned no HTML for ${sitemap.label || startUrl} (${error || `HTTP ${statusCode}`}) — continuing with ${seededCount} seeded URLs`);
-          pagesProcessed = 0;
-        } else {
-          const reason = error === 'timeout'
-            ? `Cannot reach ${baseDomain}: connection timed out after ${REQUEST_TIMEOUT_MS / 1000}s`
-            : `Cannot reach ${baseDomain}: ${error || `HTTP ${statusCode} with no HTML content`}`;
-
-          const failCount = (sitemap.crawlFailCount || 0) + 1;
-          await Sitemap.updateOne({ _id: sitemapId }, {
-            $set: {
-              crawlStatus: 'error',
-              crawlProgress: 0,
-              crawlError: reason,
-              crawlFailCount: failCount,
-              nextCrawlAt: backoffNextCrawl(failCount),
-              crawlStats: { totalFound: 0, newUrls: 0, removedUrls: 0, unchanged: 0, errors: 1 },
-            },
-          });
-          console.log(`[sitemap-crawler] homepage unreachable for ${sitemap.label || startUrl}: ${reason}`);
-          emitCrawlMetric(sitemap, startedAtMs, { status: "error", reason: "homepage_unreachable", pagesFound: 0, errors: 1 });
-          return null;
+      // Problems with the sitemaps robots.txt names, even when a fallback worked.
+      for (const f of (robotsRead ? robotsRead.failed : []).slice(0, 3)) {
+        if (f.kind === 'failed' && seeds.includes(f.url)) {
+          note(f.blockedBy
+            ? `${f.blockedBy} blocked our crawler from reading ${f.url}.`
+            : `Could not read the sitemap ${f.url} (${f.status ? httpReason(f.status) : f.error || 'no answer'}).`);
+        } else if (f.kind === 'invalid' && seeds.includes(f.url)) {
+          note(`${f.url} is not a valid sitemap file.`);
         }
-      } else {
+      }
+    }
+    if (!read.exact) note(`This sitemap is very large. We read ${read.docsRead} sitemap files and ${read.urlCount.toLocaleString('en-US')} URLs and skipped the rest.`);
 
-      // Homepage succeeded — seed BFS with its links
-      const { title, links, noindex: homeNoindex } = extractLinksAndTitle(html, startUrl, baseDomain, originScheme);
+    // Sitemap entries in round-robin order across child sitemaps (S3).
+    const sitemapOrder = [];
+    const sitemapMeta = new Map(); // url → { lastmod, changefreq, priority, sitemapUrl }
+    {
+      const perList = read.lists.map((l) => l.entries.map((e) => ({ ...e, sitemapUrl: l.sitemapUrl })));
+      for (const e of interleave(perList)) {
+        if (sitemapMeta.has(e.url)) continue;
+        sitemapMeta.set(e.url, e);
+        sitemapOrder.push(e);
+      }
+      // A sitemap of http:// URLs on an https site: the https page they
+      // redirect to is the listed page (keeps "in sitemap" and lastmod).
+      if (originScheme === 'https:') {
+        for (const e of sitemapOrder) {
+          if (!e.raw || !e.raw.startsWith('http:')) continue;
+          const httpsRaw = `https:${e.raw.slice(5)}`;
+          const aliasKey = normalizeUrl(httpsRaw, httpsRaw);
+          if (aliasKey && !sitemapMeta.has(aliasKey)) sitemapMeta.set(aliasKey, { ...e, url: aliasKey, raw: httpsRaw, alias: true });
+        }
+      }
+    }
+    const sitemapsUsed = read.lists.map((l) => l.sitemapUrl).slice(0, 10);
 
-      // Capture diagnostic info (cheap — single cheerio parse already done).
-      // Persisted on the Sitemap doc at the end of the crawl so customer-
-      // reported "thin result" cases can be diagnosed via GET /sitemaps/:id
-      // without needing Railway log access.
-      {
-        const $diag = cheerio.load(html);
-        // eslint-disable-next-line no-var
-        var crawlDiag = {
-          htmlBytes: html.length,
+    // ── 4. Queue: sitemap URLs first (depth 0), then links (site mode) ────
+    const visited = new Set();
+    const queued = new Set();
+    const queue = []; // { url, depth, inSitemap, from }
+    let qi = 0;
+    let robotsBlockedInSitemap = 0;
+    for (const e of sitemapOrder) {
+      if (queued.has(e.url)) continue;
+      if (shouldSkipUrl(e.url)) continue;
+      if (!isAllowedByRobots(new URL(e.raw || e.url).pathname, robotsRules)) { robotsBlockedInSitemap++; continue; }
+      queue.push({ url: e.url, fetchUrl: e.raw || e.url, depth: 0, inSitemap: true, from: e.sitemapUrl });
+      queued.add(e.url);
+    }
+    if (robotsBlockedInSitemap > 0) {
+      note(`${robotsBlockedInSitemap.toLocaleString('en-US')} URL${robotsBlockedInSitemap === 1 ? '' : 's'} in the sitemap ${robotsBlockedInSitemap === 1 ? 'is' : 'are'} blocked by robots.txt, so we did not check ${robotsBlockedInSitemap === 1 ? 'it' : 'them'}.`);
+    }
+    const seededCount = queue.length;
+
+    const rows = [];
+    const counters = { ok: 0, errors: 0, redirects: 0, blocked: 0, forbidden: 0, noindex: 0, canonicalized: 0, rateLimited: 0 };
+    let blockedVendor = null;
+    let startBlocked = false;
+    let crawlDiag;
+
+    // item.url is the identity key; item.fetchUrl the URL as listed / linked /
+    // served, which is what a row stores. item.metaKey: the sitemap entry
+    // whose metadata applies (a listed http:// URL that redirects to https).
+    const pushRow = (item, fields) => {
+      const meta = item.inSitemap ? sitemapMeta.get(item.metaKey || item.url) : null;
+      rows.push({
+        url: item.fetchUrl || item.url,
+        title: '',
+        statusCode: null,
+        depth: item.depth,
+        responseTimeMs: null,
+        noindex: false,
+        fetchStatus: 'error',
+        errorReason: null,
+        redirectTo: null,
+        inSitemap: !!item.inSitemap,
+        discoveredFrom: item.from || null,
+        canonicalUrl: null,
+        canonicalized: false,
+        h1: '',
+        metaDescription: '',
+        lastmod: meta ? meta.lastmod : null,
+        changefreq: meta ? meta.changefreq : null,
+        priority: meta ? meta.priority : null,
+        ...fields,
+      });
+    };
+
+    const enqueueLinks = (linkPairs, depth, from) => {
+      if (mode !== 'site') return; // a sitemap file is checked as written, links are not followed
+      for (const { key, raw } of linkPairs) {
+        if (visited.has(key) || queued.has(key)) continue;
+        if (!linkScope(key) && !sitemapMeta.has(key)) continue;
+        if (!isAllowedByRobots(new URL(raw).pathname, robotsRules)) continue;
+        const listed = sitemapMeta.get(key);
+        queue.push({ url: key, fetchUrl: listed ? (listed.raw || raw) : raw, depth, inSitemap: !!listed, from });
+        queued.add(key);
+      }
+    };
+
+    // Record the FINAL response of a fetch as `item`'s row. Returns the row kind.
+    const recordFinal = (item, r) => {
+      if (r.error) {
+        counters.errors++;
+        pushRow(item, { statusCode: 0, responseTimeMs: r.responseTimeMs, fetchStatus: 'error', errorReason: r.errorReason || 'Could not connect to the server.' });
+        return 'error';
+      }
+      const status = r.statusCode;
+      const vendor = detectBotProtection(status, r.headers, r.html || '');
+      if (vendor) {
+        counters.blocked++;
+        if (vendor === 'rate limiting') counters.rateLimited++;
+        else if (!blockedVendor) blockedVendor = vendor;
+        pushRow(item, { statusCode: status, responseTimeMs: r.responseTimeMs, fetchStatus: 'blocked', errorReason: `Blocked by bot protection (${vendor})` });
+        return 'blocked';
+      }
+      if (!(status >= 200 && status < 300)) {
+        counters.errors++;
+        if (status === 403 || status === 429) counters.forbidden++;
+        pushRow(item, { statusCode: status, responseTimeMs: r.responseTimeMs, fetchStatus: 'error', errorReason: httpReason(status) });
+        return 'error';
+      }
+      if (!r.html) {
+        counters.errors++;
+        pushRow(item, { statusCode: status, responseTimeMs: r.responseTimeMs, fetchStatus: 'error', errorReason: `Not an HTML page (${(r.contentType || 'unknown type').split(';')[0].trim()})` });
+        return 'error';
+      }
+      // Resolve links against the URL the page was really served at
+      // (relative links on /blog/ differ from those on /blog).
+      const pageUrl = r.finalUrl || item.fetchUrl || item.url;
+      const info = extractLinksAndTitle(r.html, pageUrl, siteDomain, originScheme);
+      const noindex = info.noindex || robotsSaysNoindex(r.robotsTag);
+      const canonicalized = !!info.canonicalUrl && !sameUrl(info.canonicalUrl, pageUrl);
+      counters.ok++;
+      if (noindex) counters.noindex++;
+      if (canonicalized) counters.canonicalized++;
+      pushRow(item, {
+        title: info.title,
+        statusCode: status,
+        responseTimeMs: r.responseTimeMs,
+        noindex,
+        fetchStatus: 'ok',
+        canonicalUrl: info.canonicalUrl,
+        canonicalized,
+        h1: info.h1,
+        metaDescription: info.metaDescription,
+      });
+      enqueueLinks(info.linkPairs, item.depth + 1, pageUrl);
+      return { kind: 'ok', links: info.links };
+    };
+
+    // Record a fetch: a redirect becomes its own row (S8), and the page it
+    // lands on is recorded once, from the same response.
+    const recordFetch = (item, r) => {
+      if (!r.error && r.redirected) {
+        const target = normalizeUrl(r.finalUrl, r.finalUrl);
+        // A redirect that only adds a trailing slash or changes the host's
+        // letter case lands on the same page: store that page at the URL it
+        // is served from (it used to be a "redirect to itself" and was lost).
+        if (target === item.url && isAllowedByRobots(new URL(r.finalUrl).pathname, robotsRules)) {
+          return recordFinal({ ...item, fetchUrl: r.finalUrl }, r);
+        }
+        counters.redirects++;
+        pushRow(item, {
+          statusCode: r.firstStatus,
+          responseTimeMs: r.responseTimeMs,
+          fetchStatus: 'redirect',
+          redirectTo: r.finalUrl,
+          errorReason: `Redirects to ${r.finalUrl} (${r.firstStatus})`,
+        });
+        if (target && sameSite(target) && !visited.has(target) && visited.size < maxPages
+          && !shouldSkipUrl(target) && isAllowedByRobots(new URL(r.finalUrl).pathname, robotsRules)) {
+          visited.add(target);
+          queued.add(target);
+          // The page a listed URL redirects to keeps that sitemap entry (a
+          // sitemap of http:// URLs on an https site).
+          const listedTarget = sitemapMeta.has(target);
+          return recordFinal({
+            url: target,
+            fetchUrl: r.finalUrl,
+            depth: item.depth,
+            inSitemap: listedTarget || !!item.inSitemap,
+            metaKey: listedTarget ? target : (item.inSitemap ? (item.metaKey || item.url) : null),
+            from: item.fetchUrl || item.url,
+          }, r);
+        }
+        return 'redirect';
+      }
+      return recordFinal(item, r);
+    };
+
+    // ── 5. The start page (site mode) ─────────────────────────────────────
+    if (mode === 'site') {
+      // The entered URL is not a row of its own when it redirects (its target
+      // is), so only the final URL counts against the page cap.
+      queued.add(entered);
+      visited.add(startFinal);
+      queued.add(startFinal);
+      const startItem = {
+        url: startFinal,
+        fetchUrl: (!start.error && start.finalUrl) || entered,
+        depth: 0,
+        inSitemap: sitemapMeta.has(startFinal),
+        from: sitemapMeta.get(startFinal)?.sitemapUrl || null,
+      };
+      const outcome = recordFinal(startItem, start);
+      if (outcome === 'blocked') startBlocked = true;
+      const startLinks = outcome && outcome.kind === 'ok' ? outcome.links : [];
+
+      if (outcome && outcome.kind === 'ok') {
+        const $diag = cheerio.load(start.html);
+        crawlDiag = {
+          htmlBytes: start.html.length,
           anchors: $diag('a[href]').length,
           areas: $diag('area[href]').length,
-          sameDomainLinks: links.length,
+          sameDomainLinks: startLinks.length,
           seededCount,
         };
-      }
-      if (links.length < 5) {
-        console.log(`[sitemap-crawler] thin-response diag for ${baseDomain}: ${JSON.stringify(crawlDiag)}`);
+        if (startLinks.length < 5) console.log(`[sitemap-crawler] thin-response diag for ${finalHost}: ${JSON.stringify(crawlDiag)}`);
       }
 
-      results.push({ url: startUrl, title, statusCode, depth: 0, responseTimeMs, noindex: homeNoindex || robotsSaysNoindex(robotsTag) });
-      for (const link of links) {
-        if (!queued.has(link)) {
-          const linkPath = new URL(link).pathname;
-          if (isAllowedByRobots(linkPath, robotsRules)) {
-            queue.push({ url: link, depth: 1 });
-            queued.add(link);
+      if (!startBlocked && seededCount === 0) {
+        if (outcome && outcome.kind === 'ok' && startLinks.length === 0) {
+          // The sitemap could not be read this time: say so, and keep the
+          // previous results instead of wiping them.
+          const outage = read.failed.find(isTransientSitemapFailure);
+          if (outage) {
+            return await failCrawl(sitemap, {
+              reason: `We could not read the sitemap ${outage.url} this time, and the home page has no links to follow. Your previous results are kept. Try again later.`,
+              metricReason: 'sitemap_unavailable', startedAtMs, trigger,
+            });
           }
+          // Frameset sites, SPAs / JS-rendered apps: fail loudly rather than
+          // completing with a misleading 1-URL "successful" sitemap.
+          return await failCrawl(sitemap, {
+            reason: 'No internal links discovered. The site may be JavaScript-rendered or use non-standard navigation.',
+            metricReason: 'no_internal_links', startedAtMs, clearPages: true, trigger,
+          });
+        }
+        if (!outcome || outcome.kind !== 'ok') {
+          const row = rows[rows.length - 1];
+          const why = start.error
+            ? (start.errorReason || 'Could not connect to the server.')
+            : (row && row.errorReason) || `HTTP ${start.statusCode}`;
+          return await failCrawl(sitemap, {
+            reason: `We could not crawl ${enteredHost}. ${why.replace(/\.?$/, '.')}`,
+            metricReason: 'homepage_unreachable', startedAtMs, trigger,
+          });
         }
       }
-      pagesProcessed = 1;
-
-      // ── 4b. Fail loudly if no internal links were discovered ────────────
-      // Catches frameset-based sites, SPAs / JS-rendered apps, and sites
-      // with non-standard navigation — all of which would otherwise complete
-      // with a misleading 1-URL "successful" sitemap. Only error if BOTH
-      // sources (homepage <a> extraction AND sitemap.xml seeding) yielded
-      // zero same-domain URLs.
-      if (seededCount === 0 && links.length === 0) {
-        const failCount = (sitemap.crawlFailCount || 0) + 1;
-        await Sitemap.updateOne({ _id: sitemapId }, {
-          $set: {
-            crawlStatus: 'error',
-            crawlProgress: 0,
-            crawlError: 'No internal links discovered. The site may be JavaScript-rendered or use non-standard navigation.',
-            crawlFailCount: failCount,
-            nextCrawlAt: backoffNextCrawl(failCount),
-            crawlStats: { totalFound: 0, newUrls: 0, removedUrls: 0, unchanged: 0, errors: 1 },
-          },
-        });
-        await CrawlPage.deleteMany({ sitemapId: sitemap._id });
-        console.log(`[sitemap-crawler] no internal links discovered for ${sitemap.label || startUrl}`);
-        emitCrawlMetric(sitemap, startedAtMs, { status: "error", reason: "no_internal_links", pagesFound: 0, errors: 1 });
-        return null;
-      }
-      }
+    } else if (!okStart) {
+      // (unreachable: sitemap mode requires an OK start)
     }
 
-    // ── 5. BFS crawl remaining pages ──────────────────────────────────────
-    while (queue.length > 0 && visited.size < maxPages) {
-      const batchSize = Math.min(CONCURRENCY, queue.length, maxPages - visited.size);
+    if (mode === 'sitemap' && sitemapOrder.length === 0) {
+      return await failCrawl(sitemap, {
+        reason: `The sitemap file lists no URLs on ${stripWww(enteredHost)}. A sitemap can only list pages of its own site.`,
+        metricReason: 'empty_sitemap', startedAtMs, trigger, mode: 'sitemap',
+      });
+    }
+
+    // ── 6. Check the queued URLs ───────────────────────────────────────────
+    let pagesProcessed = rows.length;
+    let lastProgressSave = 0;
+    let maxProgress = 0;
+    let stoppedEarly = false;
+    while (!startBlocked && qi < queue.length && visited.size < maxPages) {
+      const batchSize = Math.min(CONCURRENCY, maxPages - visited.size);
       const batch = [];
-      while (batch.length < batchSize && queue.length > 0) {
-        const item = queue.shift();
+      while (batch.length < batchSize && qi < queue.length) {
+        const item = queue[qi++];
         if (visited.has(item.url)) continue;
         visited.add(item.url);
         batch.push(item);
       }
       if (batch.length === 0) break;
 
-      const batchResults = await asyncPool(CONCURRENCY, batch, async (item) => {
+      const fetched = await asyncPool(CONCURRENCY, batch, async (item) => {
         await new Promise((r) => setTimeout(r, deps.delayMs));
-        const { html, statusCode, error, responseTimeMs, robotsTag } = await fetchPage(item.url);
-
-        // ok requires THREE things: no network error, response had HTML body,
-        // AND HTTP status was 2xx/3xx (3xx is rare since fetch follows redirects).
-        // Without the status check, HN-style 503-with-HTML error pages would
-        // pass the html-exists check and pollute the sitemap. Smoking-gun fix:
-        // /hide?id=...&goto=news returns 503 with HTML — we still don't want it.
-        const okStatus = statusCode >= 200 && statusCode < 400;
-        if (error || !html || !okStatus) {
-          errorCount++;
-          return { url: item.url, title: '', statusCode, depth: item.depth, responseTimeMs, links: [], ok: false };
-        }
-
-        const { title, links, noindex } = extractLinksAndTitle(html, item.url, baseDomain, originScheme);
-        return {
-          url: item.url, title, statusCode, depth: item.depth, responseTimeMs, links, ok: true,
-          noindex: noindex || robotsSaysNoindex(robotsTag),
-        };
+        return { item, r: await fetchPage(item.fetchUrl || item.url) };
       });
-
-      for (const page of batchResults) {
-        // Only store URLs that successfully returned crawlable HTML. Failed
-        // fetches (4xx/5xx, network errors, non-HTML 200s) are tracked in
-        // errorCount but excluded from the exported sitemap. Smoking gun
-        // case: news.ycombinator.com /vote?id=... 401 endpoints — 68 of 100
-        // results were dead URLs before this filter.
-        if (page.ok) {
-          results.push({
-            url: page.url,
-            title: page.title,
-            statusCode: page.statusCode,
-            depth: page.depth,
-            responseTimeMs: page.responseTimeMs,
-            noindex: page.noindex,
-          });
-        }
-
-        for (const link of page.links) {
-          if (!visited.has(link) && !queued.has(link)) {
-            const linkPath = new URL(link).pathname;
-            if (isAllowedByRobots(linkPath, robotsRules)) {
-              queue.push({ url: link, depth: page.depth + 1 });
-              queued.add(link);
-            }
-          }
-        }
-      }
-
+      for (const { item, r } of fetched) recordFetch(item, r);
       pagesProcessed += batch.length;
+
+      // Stop hammering a site that blocks us: after 10 checks, if 9 in 10
+      // were blocked, the rest will be too.
+      if (rows.length >= 10 && (counters.blocked + counters.forbidden) >= 0.9 * rows.length) {
+        stoppedEarly = true;
+        break;
+      }
 
       if (pagesProcessed - lastProgressSave >= PROGRESS_SAVE_INTERVAL) {
         lastProgressSave = pagesProcessed;
-        // Use discovered pages (processed + remaining queue) as denominator, capped by maxPages
-        const totalEstimate = Math.min(pagesProcessed + queue.length, maxPages);
-        const rawProgress = Math.min(95, Math.round((pagesProcessed / totalEstimate) * 100));
+        const remaining = queue.length - qi;
+        const totalEstimate = Math.min(pagesProcessed + remaining, maxPages);
+        const rawProgress = Math.min(95, Math.round((pagesProcessed / Math.max(1, totalEstimate)) * 100));
         maxProgress = Math.max(rawProgress, maxProgress); // never go backwards
-        await Sitemap.updateOne(
-          { _id: sitemapId },
-          { $set: { crawlProgress: maxProgress } },
-        );
+        await Sitemap.updateOne({ _id: sitemapId }, { $set: { crawlProgress: maxProgress, crawlHeartbeatAt: new Date() } });
       }
     }
 
-    // ── 6. Compute diff vs approved baseline ────────────────────────────
-    // Read previous pages from the CrawlPage collection (not embedded anymore)
+    // ── 7. Blocked? (S5) ───────────────────────────────────────────────────
+    const checked = rows.length;
+    const blockedShare = checked ? (counters.blocked + counters.forbidden) / checked : 0;
+    const crawlBlocked = startBlocked
+      || (counters.blocked >= 3 && counters.blocked >= 0.5 * checked)
+      || (checked >= 5 && blockedShare >= 0.8)
+      || stoppedEarly;
+    const blockedBy = crawlBlocked
+      ? (blockedVendor || (counters.rateLimited > 0 && counters.rateLimited >= counters.blocked - counters.rateLimited ? 'rate limiting' : 'bot protection'))
+      : null;
+
+    // ── 8. Diff vs the previous crawl ──────────────────────────────────────
     const previousPages = await CrawlPage.find(
       { sitemapId: sitemap._id, diffStatus: { $ne: 'removed' } },
-      { url: 1, title: 1 },
     ).lean();
-    const approvedUrls = new Set(previousPages.map((p) => p.url));
-    const crawledUrls = new Set(results.map((r) => r.url));
+    // Compare on identity keys, so /about and /about/ (and rows stored before
+    // this crawler kept the trailing slash) are one URL.
+    const keyOf = (u) => normalizeUrl(u, u) || u;
+    const previousUrls = new Set(previousPages.map((p) => keyOf(p.url)));
+    const checkedUrls = new Set(rows.map((r) => keyOf(r.url)));
+    // Still listed or linked but not checked this time (page cap): neither
+    // checked nor removed. Only a URL found nowhere this crawl is "removed".
+    const knownUrls = new Set([...queued, ...sitemapMeta.keys()]);
+    // A sitemap file that could not be read this time (timeout, 5xx, block)
+    // or was left unread by the size budget says nothing about the URLs it
+    // listed before: keep those rows (up to the page cap), never call them
+    // removed. A file that WAS read and no longer lists a URL is a removal.
+    const transientFailures = read.failed.filter(isTransientSitemapFailure);
+    const sitemapReadFailed = transientFailures.length > 0;
+    const readDocs = new Set(read.readUrls || []);
+    const unreadOk = sitemapReadFailed || !read.exact;
+    let carryBudget = Math.max(0, maxPages - rows.length);
 
-    const crawlPages = [];
-
-    for (const page of results) {
-      crawlPages.push({
-        url: page.url,
-        title: page.title,
-        statusCode: page.statusCode,
-        depth: page.depth,
-        responseTimeMs: page.responseTimeMs,
-        noindex: !!page.noindex,
-        diffStatus: approvedUrls.has(page.url) ? 'unchanged' : 'new',
-      });
-    }
-
-    for (const prevPage of previousPages) {
-      if (!crawledUrls.has(prevPage.url)) {
+    const crawlPages = rows.map((r) => ({ ...r, diffStatus: previousUrls.has(keyOf(r.url)) ? 'unchanged' : 'new' }));
+    // A blocked crawl saw almost nothing: it must not report the whole site as
+    // removed. Keep the previous results it could not check, as they were.
+    const carryForward = (prev) => {
+      const { _id, __v, createdAt, updatedAt, sitemapId: _sid, ...kept } = prev; // eslint-disable-line no-unused-vars
+      crawlPages.push({ ...kept, diffStatus: 'unchanged' });
+    };
+    if (crawlBlocked) {
+      for (const prev of previousPages) {
+        if (checkedUrls.has(keyOf(prev.url))) continue;
+        carryForward(prev);
+      }
+    } else {
+      for (const prev of previousPages) {
+        const k = keyOf(prev.url);
+        if (checkedUrls.has(k) || knownUrls.has(k)) continue;
+        if (unreadOk && prev.inSitemap && prev.discoveredFrom && !readDocs.has(prev.discoveredFrom)) {
+          if (carryBudget > 0) { carryBudget--; carryForward(prev); }
+          continue;
+        }
         crawlPages.push({
-          url: prevPage.url,
-          title: prevPage.title,
-          statusCode: null,
-          depth: null,
-          responseTimeMs: null,
-          diffStatus: 'removed',
+          url: prev.url, title: prev.title, statusCode: null, depth: null, responseTimeMs: null,
+          noindex: false, fetchStatus: null, errorReason: null, redirectTo: null, inSitemap: !!prev.inSitemap,
+          discoveredFrom: null, canonicalUrl: null, canonicalized: false, h1: '', metaDescription: '',
+          lastmod: null, changefreq: null, priority: null, diffStatus: 'removed',
         });
       }
     }
 
-    // discoveredButSkipped = URLs we had queued but didn't crawl because the
-    // page cap was hit. The BFS loop exits on `visited.size >= maxPages`, so
-    // anything left in `queue` is the lower-bound of "more pages exist".
-    const truncated = visited.size >= maxPages && queue.length > 0;
+    let skipped = 0;
+    for (let i = qi; i < queue.length; i++) if (!visited.has(queue[i].url)) skipped++;
+    const truncated = !crawlBlocked && visited.size >= maxPages && skipped > 0;
+    const totalDiscovered = checked + skipped;
+    // The last crawl that produced results (a failed crawl overwrites
+    // crawlStats but adds no history entry).
+    const prevRun = (sitemap.crawlHistory || [])[0] || null;
+    const prevErrors = (prevRun && prevRun.stats && prevRun.stats.errors) || 0;
+
+    const live = crawlPages.filter((p) => p.diffStatus !== 'removed');
+    const countOf = (pred) => live.filter(pred).length;
     const stats = {
-      totalFound: results.length,
+      totalFound: countOf((p) => p.fetchStatus === 'ok' || (p.fetchStatus == null && p.statusCode >= 200 && p.statusCode < 300)),
+      checked,
       newUrls: crawlPages.filter((p) => p.diffStatus === 'new').length,
       removedUrls: crawlPages.filter((p) => p.diffStatus === 'removed').length,
       unchanged: crawlPages.filter((p) => p.diffStatus === 'unchanged').length,
-      errors: errorCount,
+      errors: countOf((p) => p.fetchStatus === 'error' || p.fetchStatus === 'blocked'),
+      redirects: countOf((p) => p.fetchStatus === 'redirect'),
+      blocked: countOf((p) => p.fetchStatus === 'blocked'),
+      noindex: countOf((p) => p.noindex === true),
+      canonicalized: countOf((p) => p.canonicalized === true),
       truncated,
-      discoveredButSkipped: queue.length,
-      // crawlDiag is set in the homepage-success branch (~line 535). If the
-      // homepage never succeeded (took the error path), the field stays as
-      // the schema default (all zeros) — also a valid diagnostic signal.
-      diag: typeof crawlDiag !== 'undefined' ? crawlDiag : undefined,
+      maxPages,
+      discoveredButSkipped: skipped,
+      totalDiscovered,
+      // A sitemap file's count is exact when it was read whole; a site crawl
+      // cut by the cap may have more pages behind links it never opened.
+      totalDiscoveredIsExact: read.exact && (mode === 'sitemap' || !truncated),
+      sitemapUrlCount: read.urlCount,
+      mode,
+      sitemapsUsed,
+      findings,
+      // Some sitemap file could not be read this time: this run is no
+      // baseline for change alerts (its sample may differ for that reason).
+      partialRead: sitemapReadFailed,
+      // crawlDiag is set when the start page returned HTML; otherwise the
+      // schema default (all zeros) is itself the diagnostic signal.
+      diag: crawlDiag,
     };
 
-    // ── 7. Save results to CrawlPage collection + update Sitemap ──────
+    // ── 9. Save ─────────────────────────────────────────────────────────────
+    // Deleted while crawling: write nothing (no orphan rows, no alert).
+    if (!(await Sitemap.exists({ _id: sitemapId }))) {
+      console.log(`[sitemap-crawler] ${sitemapId} was deleted during its crawl; results dropped`);
+      return null;
+    }
     const now = new Date(nowMs());
-    const nextCrawlAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
-
-    // Delete all old CrawlPages for this sitemap
     await CrawlPage.deleteMany({ sitemapId: sitemap._id });
-
-    // Bulk insert new pages — each as its own document in the CrawlPage collection
-    const crawlPageDocs = crawlPages.map((p) => ({
-      sitemapId: sitemap._id,
-      url: p.url,
-      title: p.title,
-      statusCode: p.statusCode,
-      depth: p.depth,
-      responseTimeMs: p.responseTimeMs,
-      noindex: !!p.noindex,
-      diffStatus: p.diffStatus,
-      // XML export fields (replaces approvedPages)
-      lastmod: p.diffStatus !== 'removed' ? now.toISOString().split('T')[0] : null,
-      changefreq: 'weekly',
-      priority: p.url === startUrl ? 1.0 : 0.5,
-    }));
-
+    const crawlPageDocs = crawlPages.map((p) => ({ sitemapId: sitemap._id, ...p, noindex: !!p.noindex }));
     if (crawlPageDocs.length > 0) {
       await CrawlPage.insertMany(crawlPageDocs, { ordered: false });
     }
 
-    // Build history entry from current crawl
-    const historyEntry = {
-      crawledAt: now,
-      stats: { ...stats },
-      pageCount: results.length,
-    };
+    const historyEntry = { crawledAt: now, stats: { ...stats }, pageCount: counters.ok, status: crawlBlocked ? 'blocked' : 'completed' };
+    const newHistory = [historyEntry, ...(sitemap.crawlHistory || [])].slice(0, MAX_CRAWL_HISTORY);
 
-    // Trim history to MAX_CRAWL_HISTORY (keep most recent)
-    const existingHistory = sitemap.crawlHistory || [];
-    const newHistory = [historyEntry, ...existingHistory].slice(0, MAX_CRAWL_HISTORY);
+    const blockedMessage = crawlBlocked
+      ? (blockedBy === 'bot protection'
+        ? `Bot protection on ${finalHost} blocked our crawler, so these results are incomplete. Ask the site owner to allow the SupaRankBot user agent.`
+        : blockedBy === 'rate limiting'
+          ? `${finalHost} limited how fast we could crawl, so these results are incomplete. Try again later.`
+          : `${blockedBy} blocked our crawler on ${finalHost}, so these results are incomplete. Ask the site owner to allow the SupaRankBot user agent.`)
+      : null;
 
-    // Update Sitemap document (no page data — just metadata and stats)
+    const freshSchedule = await withFreshSchedule(sitemap);
     await Sitemap.updateOne({ _id: sitemapId }, {
       $set: {
-        crawlStatus: 'completed',
+        crawlStatus: crawlBlocked ? 'blocked' : 'completed',
         crawlProgress: 100,
-        crawlError: null,
+        crawlError: blockedMessage,
+        blockedBy,
         crawlFailCount: 0,
+        sourceType: mode,
+        resolvedUrl,
         lastCrawlAt: now,
-        nextCrawlAt,
+        nextCrawlAt: nextScheduledCrawl(freshSchedule, trigger),
         crawlStats: stats,
         crawlCompletedAt: now,
         approvedAt: now,
@@ -968,7 +1829,7 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES } = {}) {
       },
     });
 
-    console.log(`[sitemap-crawler] completed ${sitemap.label || startUrl}: ${stats.totalFound} pages (${stats.newUrls} new, ${stats.removedUrls} removed, ${errorCount} errors)`);
+    console.log(`[sitemap-crawler] ${crawlBlocked ? 'blocked' : 'completed'} ${sitemap.label || entered}: ${checked} checked, ${stats.totalFound} pages (${stats.newUrls} new, ${stats.removedUrls} removed, ${stats.errors} errors, ${stats.redirects} redirects)`);
 
     // Fresh pages should reach the editor/agent link inventory immediately,
     // not after the 5-minute cache TTL.
@@ -979,42 +1840,141 @@ async function crawlSite(sitemapId, { maxPages = DEFAULT_MAX_PAGES } = {}) {
       console.warn('[sitemap-crawler] links cache invalidation failed:', cacheErr.message);
     }
     emitCrawlMetric(sitemap, startedAtMs, {
-      status: "completed", reason: null,
+      status: crawlBlocked ? "blocked" : "completed", reason: crawlBlocked ? "bot_protection" : null,
       pagesFound: stats.totalFound, newUrls: stats.newUrls, removedUrls: stats.removedUrls,
-      errors: errorCount, truncated: stats.truncated,
+      errors: stats.errors, truncated: stats.truncated,
     });
+
+    // Change alerts compare like with like: the previous crawl must come from
+    // this crawler (its stats carry `mode`). The first crawl after this
+    // release stores redirects and errors as rows and re-samples large
+    // sitemaps, so its "new" URLs are not news to the customer.
+    // A blocked run saw almost nothing, so it is no baseline either.
+    const prevComparable = !!(prevRun && prevRun.stats && prevRun.stats.mode) && prevRun.status !== 'blocked'
+      && !prevRun.stats.partialRead && previousPages.length > 0 && !sitemapReadFailed;
+    if (crawlBlocked) {
+      // Only when it starts being blocked, not on every scheduled retry.
+      if (!(prevRun && prevRun.status === 'blocked')) await notifyCrawlOutcome(sitemap, { kind: 'failed', trigger, reason: blockedMessage });
+    } else if (prevComparable && (stats.newUrls > 0 || stats.removedUrls > 0 || stats.errors > prevErrors)) {
+      await notifyCrawlOutcome(sitemap, { kind: 'changes', trigger, stats, rows: crawlPages });
+    }
     return stats;
   } catch (err) {
     console.error(`[sitemap-crawler] error crawling ${sitemapId}:`, err.message);
     const failCount = (sitemap.crawlFailCount || 0) + 1;
+    const freshAfterError = await withFreshSchedule(sitemap);
     await Sitemap.updateOne({ _id: sitemapId }, {
       $set: {
         crawlStatus: 'error',
         crawlProgress: 0,
-        crawlError: err.message,
+        // S11: plain language only; the raw message stays in the log above.
+        crawlError: 'The crawl stopped because of an unexpected problem on our side. Try again in a few minutes.',
         crawlFailCount: failCount,
-        nextCrawlAt: backoffNextCrawl(failCount),
+        nextCrawlAt: nextCrawlAfterFailure(freshAfterError, failCount),
       },
     });
-    emitCrawlMetric(sitemap, startedAtMs, { status: "error", reason: "exception", errors: errorCount });
+    emitCrawlMetric(sitemap, startedAtMs, { status: "error", reason: "exception", errors: 0 });
+    if (!(sitemap.crawlFailCount > 0)) {
+      await notifyCrawlOutcome(sitemap, { kind: 'failed', trigger, reason: 'The crawl stopped because of an unexpected problem on our side.' });
+    }
     return null;
   }
 }
 
-// ─── XML generation ───────────────────────────────────────────────────────────
+// ─── Notifications (S14) ─────────────────────────────────────────────────────
 
-function generateSitemapXml(pages) {
-  const today = new Date(nowMs()).toISOString().split('T')[0];
+function htmlEscape(s) {
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
 
+function plural(n, one, many) {
+  return `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
+}
+
+/**
+ * Tell the workspace owner what a crawl found. Never throws.
+ *  - 'changes': a re-crawl found new, removed or newly broken URLs. In-app
+ *    notification always; an email for scheduled crawls (the user who clicked
+ *    Crawl Now is watching the page), when email is enabled.
+ *  - 'failed': a scheduled crawl failed or was blocked. In-app only.
+ */
+async function notifyCrawlOutcome(sitemap, { kind, trigger, stats = null, rows = [], reason = '' }) {
+  try {
+    if (typeof deps.notify === 'function') { await deps.notify({ sitemap, kind, trigger, stats, reason }); return; }
+    if (kind === 'failed' && trigger !== 'schedule') return;
+    const Workspace = require('../models/Workspace');
+    const ws = await Workspace.findById(sitemap.workspaceId).select('userId workspaceNumber organizationId').lean();
+    if (!ws || !ws.userId) return;
+    const name = sitemap.label || hostOf(sitemap.url);
+    const link = `/workspace/${ws.workspaceNumber}/sitemap/${sitemap._id}`;
+    const notificationService = require('./notificationService');
+
+    if (kind === 'failed') {
+      await notificationService.emit({ userId: ws.userId, type: 'sitemap.crawl_failed', title: `Sitemap crawl failed: ${name}`, body: reason || 'Open it to see why and crawl again.', link });
+      return;
+    }
+
+    const parts = [];
+    if (stats.newUrls) parts.push(plural(stats.newUrls, 'new URL', 'new URLs'));
+    if (stats.removedUrls) parts.push(plural(stats.removedUrls, 'removed URL', 'removed URLs'));
+    if (stats.errors) parts.push(plural(stats.errors, 'broken URL', 'broken URLs'));
+    const summary = parts.join(', ');
+    await notificationService.emit({ userId: ws.userId, type: 'sitemap.changes', title: `Sitemap changes: ${name}`, body: `${summary}. Open it to see the URLs.`, link });
+
+    if (trigger !== 'schedule') return;
+    const { getSettings } = require('./systemSettingsService');
+    if (getSettings().emailNotificationsEnabled === false) return;
+    const User = require('../models/User');
+    const owner = await User.findById(ws.userId).select('email profile preferences').lean();
+    if (!owner || !owner.email || (owner.preferences && owner.preferences.emailNotifications === false)) return;
+
+    const pick = (pred) => rows.filter(pred).slice(0, 10);
+    const section = (title, list, fmt) => (list.length
+      ? `<h3 style="font:600 14px sans-serif;margin:18px 0 6px">${htmlEscape(title)}</h3><ul style="font:13px sans-serif;padding-left:18px;margin:0">${list.map((r) => `<li>${fmt(r)}</li>`).join('')}</ul>`
+      : '');
+    const appUrl = await require('./domainService').resolveBaseUrl(ws.organizationId || sitemap.organizationId);
+    const html = `<div style="max-width:600px">
+<p style="font:14px sans-serif">The ${htmlEscape(['daily', 'weekly', 'monthly'].includes(sitemap.schedule) ? sitemap.schedule : 'scheduled')} crawl of <strong>${htmlEscape(name)}</strong> found ${htmlEscape(summary)}.</p>
+${section('New URLs', pick((r) => r.diffStatus === 'new'), (r) => htmlEscape(r.url))}
+${section('Removed URLs', pick((r) => r.diffStatus === 'removed'), (r) => htmlEscape(r.url))}
+${section('Broken URLs', pick((r) => r.fetchStatus === 'error' || r.fetchStatus === 'blocked'), (r) => `${htmlEscape(r.url)} (${htmlEscape(r.errorReason || '')})`)}
+<p style="font:14px sans-serif;margin-top:20px"><a href="${htmlEscape(appUrl + link)}">Open the crawl in SupaRank</a></p>
+</div>`;
+    const { sendEmail } = require('../utils/emailService');
+    await sendEmail({ to: owner.email, subject: `Sitemap changes on ${name}: ${summary}`, html, orgId: ws.organizationId || null });
+  } catch (err) {
+    console.error('[sitemap-crawler] notification failed (non-fatal):', err.message);
+  }
+}
+
+// ─── Export (S2, S3, S12, S13) ───────────────────────────────────────────────
+
+/** A page that belongs in an XML sitemap: a live, indexable, self-canonical page. */
+function isExportablePage(p) {
+  if (p.diffStatus === 'removed') return false;
+  if (p.fetchStatus && p.fetchStatus !== 'ok') return false;
+  if (p.statusCode != null && !(p.statusCode >= 200 && p.statusCode < 300)) return false;
+  if (p.noindex) return false;
+  if (p.canonicalized) return false;
+  return true;
+}
+
+/**
+ * Build sitemap XML. Writes only the metadata the source sitemap had (S2):
+ * no invented lastmod, changefreq or priority. `note` becomes an XML comment
+ * (used to say an export is partial, S3).
+ */
+function generateSitemapXml(pages, { note = null } = {}) {
   let xml = '<?xml version="1.0" encoding="UTF-8"?>\n';
+  if (note) xml += `<!-- ${String(note).replace(/--/g, '-')} -->\n`;
   xml += '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n';
 
   for (const page of pages) {
     xml += '<url>\n';
     xml += `<loc>${escapeXml(page.url)}</loc>\n`;
-    xml += `<lastmod>${page.lastmod || today}</lastmod>\n`;
-    xml += `<changefreq>${page.changefreq || 'weekly'}</changefreq>\n`;
-    xml += `<priority>${page.priority ?? 0.5}</priority>\n`;
+    if (page.lastmod) xml += `<lastmod>${escapeXml(String(page.lastmod))}</lastmod>\n`;
+    if (page.changefreq) xml += `<changefreq>${escapeXml(String(page.changefreq))}</changefreq>\n`;
+    if (page.priority != null && Number.isFinite(Number(page.priority))) xml += `<priority>${Number(page.priority)}</priority>\n`;
     xml += '</url>\n';
   }
 
@@ -1023,7 +1983,7 @@ function generateSitemapXml(pages) {
 }
 
 function escapeXml(str) {
-  return str
+  return String(str)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -1031,12 +1991,65 @@ function escapeXml(str) {
     .replace(/'/g, '&apos;');
 }
 
+const CSV_COLUMNS = [
+  ['url', 'URL'], ['diffStatus', 'Change'], ['statusCode', 'HTTP status'], ['fetchStatus', 'Result'],
+  ['errorReason', 'Reason'], ['redirectTo', 'Redirects to'], ['inSitemap', 'In sitemap'],
+  ['discoveredFrom', 'Found on'], ['depth', 'Depth'], ['responseTimeMs', 'Response time (ms)'],
+  ['title', 'Title'], ['h1', 'H1'], ['metaDescription', 'Meta description'], ['noindex', 'Noindex'],
+  ['canonicalUrl', 'Canonical URL'], ['canonicalized', 'Canonical points elsewhere'],
+  ['lastmod', 'Lastmod (sitemap)'], ['changefreq', 'Changefreq (sitemap)'], ['priority', 'Priority (sitemap)'],
+];
+
+function csvCell(v) {
+  if (v == null) return '';
+  let s = typeof v === 'boolean' ? (v ? 'yes' : 'no') : String(v);
+  // Spreadsheet formula injection guard: a cell starting with = + - @ runs as a formula.
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+/** Every row, every column (S13). */
+function generateCsv(pages) {
+  const lines = [CSV_COLUMNS.map(([, h]) => h).join(',')];
+  for (const p of pages) lines.push(CSV_COLUMNS.map(([k]) => csvCell(p[k])).join(','));
+  return '﻿' + lines.join('\r\n') + '\r\n';
+}
+
+// ─── Add / edit helpers (S9, S10) ────────────────────────────────────────────
+
+/** Throws (SSRF-guard message) unless the URL may be crawled. Uses the crawler's DNS seam. */
+async function assertCrawlableUrl(url) {
+  await assertUrlAllowed(url, { resolver: deps.resolver });
+}
+
+/**
+ * Where the URL ends up after redirects, or null when it can't be reached in
+ * time. Used when a sitemap is added, so www / http variants of a tracked site
+ * are caught as duplicates (S10).
+ */
+async function resolveFinalUrl(url, { timeoutMs = 6000 } = {}) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const { res, finalUrl } = await httpGetTracked(url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': BOT_UA, 'Accept': 'text/html,application/xml;q=0.9,*/*;q=0.8' },
+    });
+    try { if (res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch { /* ignore */ }
+    return finalUrl;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 // ─── Test seams ─────────────────────────────────────────────────────────────
 // No effect on production behavior — these exist so crawlSite() and the fetchers
 // can be driven hermetically and so caches don't leak across cases. Plan §0.
 
 /** Override injectable deps for a test. Accepts any subset of
- *  { fetchImpl, dispatcher, resolver, now, delayMs, onMetric }. Pair with __resetTestDeps(). */
+ *  { fetchImpl, dispatcher, resolver, now, delayMs, onMetric, autoDrain, notify }. Pair with __resetTestDeps(). */
 function __setTestDeps(overrides = {}) {
   deps = { ...deps, ...overrides };
 }
@@ -1057,13 +2070,28 @@ function __resetCaches() {
 
 module.exports = {
   crawlSite,
+  startOrQueueCrawl,
+  drainOrgQueue,
+  resumeQueuedCrawls,
   generateSitemapXml,
+  generateCsv,
+  isExportablePage,
+  friendlyFetchError,
+  assertCrawlableUrl,
+  resolveFinalUrl,
+  looksLikeSitemapUrl,
+  isSitemapFilePath,
+  stripWww,
+  registrableDomain,
+  BOT_UA,
+  SCHEDULE_MS,
   // Exposed for unit testing. Not intended for external use.
   _internals: {
     normalizeUrl, shouldSkipUrl, extractLinksAndTitle, isSameDomain, robotsSaysNoindex,
-    parseRobotsTxt, isAllowedByRobots,
-    fetchRobotsTxt, fetchSitemapXml, fetchPage, httpGet, resolveHost, nowMs,
-    backoffNextCrawl, MAX_SITEMAP_DOCS, MAX_SITEMAP_DEPTH, MAX_SITEMAP_SEEDS,
+    parseRobotsTxt, isAllowedByRobots, parseSitemapXml, readSitemaps, interleave,
+    classifyRobotsSitemapLines, detectBotProtection, collapseIndexFile, nextScheduledCrawl,
+    fetchRobotsTxt, fetchSitemapXml, fetchPage, httpGet, httpGetTracked, resolveHost, nowMs,
+    backoffNextCrawl, countActiveCrawls, MAX_SITEMAP_DOCS, MAX_SITEMAP_DEPTH, MAX_SITEMAP_SEEDS,
   },
   __setTestDeps,
   __resetTestDeps,

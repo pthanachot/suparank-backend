@@ -41,5 +41,15 @@
   "adv-15": { "mentioned": true, "cited": true, "sentiment": "positive", "brands": ["SupaRank", "Peec AI"] },
   "adv-16": { "mentioned": false, "cited": false, "sentiment": null, "brands": ["Semrush"] },
   "adv-17": { "mentioned": true, "cited": true, "sentiment": "neutral", "brands": ["SupaRank", "Otterly"] },
-  "adv-18": { "mentioned": false, "cited": true, "sentiment": null, "brands": [] }
+  "adv-18": { "mentioned": false, "cited": true, "sentiment": null, "brands": [] },
+  "adv-19": { "mentioned": true, "cited": true, "sentiment": "positive", "brands": ["Pipedrive", "HubSpot", "Salesforce"], "note": "QA retest 3 (T3): Gmail, Zoom and Zapier are named only as integrations; G2 and Capterra are review sites. None is a competitor." },
+  "adv-20": { "mentioned": true, "cited": true, "sentiment": "positive", "brands": ["HubSpot", "Pipedrive", "Salesforce", "Zoho", "Microsoft Dynamics 365", "Copper", "Close", "Attio"], "note": "QA retest 3 (T15): Microsoft Dynamics 365 (\"Best for Microsoft-centric organizations\") is a competitor; Outlook, Teams, Gmail and Google Calendar are integrations; TechRadar is a cited review site." },
+  "adv-21": { "mentioned": false, "cited": false, "sentiment": null, "brands": ["HubSpot", "Zoho", "Salesforce", "Close"], "note": "QA retest 3 (T6): Pipedrive is only the subject (\"alternatives to Pipedrive\", \"switching from Pipedrive\")." },
+  "adv-22": { "mentioned": true, "cited": false, "sentiment": "neutral", "brands": ["HubSpot", "Streak", "Copper", "Pipedrive"], "note": "Review round #1: Gmail is the integration; the options after \"are\" are competitors." },
+  "adv-23": { "mentioned": false, "cited": false, "sentiment": null, "brands": ["ClickUp", "Notion", "Monday.com", "Trello"], "note": "Review round #1: Slack is the integration." },
+  "adv-24": { "mentioned": false, "cited": false, "sentiment": null, "brands": ["Ahrefs", "Moz Pro", "SE Ranking"] },
+  "adv-25": { "mentioned": false, "cited": false, "sentiment": null, "brands": ["Klaviyo", "Omnisend"], "note": "Review round #1: Shopify is the integration." },
+  "adv-26": { "mentioned": true, "cited": false, "sentiment": "neutral", "brands": ["Microsoft Dynamics 365", "Pipedrive"] },
+  "adv-27": { "mentioned": true, "cited": false, "sentiment": "positive", "brands": ["Credit Karma", "NerdWallet"], "note": "Review round #2: NerdWallet is a rival of a Credit Karma monitor; Forbes Advisor is only a source." },
+  "adv-28": { "mentioned": true, "cited": false, "sentiment": "positive", "brands": ["YouTube", "Wistia", "Vimeo"], "note": "Review round #2: YouTube is a rival of a Vimeo monitor; Reddit is only a source." }
 }

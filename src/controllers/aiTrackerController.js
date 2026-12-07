@@ -5,9 +5,26 @@ const AiTrackerCompetitor = require('../models/AiTrackerCompetitor');
 const AiTrackerScan = require('../models/AiTrackerScan');
 const Workspace = require('../models/Workspace');
 const User = require('../models/User');
-const { runScan, aggregateCompetitors, isSameBrand, normalizeBrandKey, canonicalBrandName, getAvailablePlatformIdsSilent, urlMatchesDomain, extractBrand, normalizeCitationUrl } = require('../services/aiTrackerScanEngine');
+const { runScan, aggregateCompetitors, isSameBrand, normalizeBrandKey, canonicalBrandName, getAvailablePlatformIdsSilent, urlMatchesDomain, extractBrand, normalizeCitationUrl, isNonCompetitorBrand, isPublisherName } = require('../services/aiTrackerScanEngine');
 // The read-side view shared with the client report (QA retest 2, N7).
-const { promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt } = require('../services/aiTrackerView');
+const aiTrackerView = require('../services/aiTrackerView');
+const { promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt } = aiTrackerView;
+// Retest 3 (T1/T4/T15): the read-time brand helpers (lane A,
+// services/aiTrackerView). Read through the module object so the controller
+// loads whatever order the modules are required in.
+//  - normalizeScansInPlace: every brand list canonical and merged, the
+//    non-competitors dropped, `rank`/`rankTotal`/`ownSubjectOnly` derived.
+//  - remeasurePlatform: an answer measured again with the current rule.
+//  - brandNameResolver: brand → the competitor table's display name.
+function normalizeScans(scans, ownBrand) {
+  if (ownBrand && Array.isArray(scans) && scans.length > 0) aiTrackerView.normalizeScansInPlace(scans, ownBrand);
+}
+function remeasurePlatform(plat, ownBrand) {
+  return aiTrackerView.remeasurePlatform(plat, ownBrand);
+}
+function tableNameResolver(tableNames) {
+  return aiTrackerView.brandNameResolver((tableNames || []).filter((n) => typeof n === 'string' && n.trim()));
+}
 const UsageTracker = require('../models/UsageTracker');
 const UserUsageTracker = require('../models/UserUsageTracker');
 const WorkspaceUsageTracker = require('../models/WorkspaceUsageTracker');
@@ -131,6 +148,39 @@ const { computeWeightedVisibility } = require('../services/aiTrackerVisibility')
  * (QA M3: the cards averaged per-prompt rates instead, 20% vs the pooled 22%;
  * S2: the citation-count delta summed per-prompt rate changes.)
  */
+/**
+ * Retest 3 (R1): the brand's real place in one answer (1 = named first) and
+ * the answer's list length, or nulls when the answer does not mention it or
+ * was never ranked. Stored `rank`/`rankTotal` (new scans, or set on read by
+ * normalizeScansInPlace) first, else the place in the brand list. Never the
+ * scaled 1-10 `position`.
+ */
+function realRankOf(p) {
+  if (!p || p.error || !p.mentioned) return { rank: null, rankTotal: null };
+  if (Number.isFinite(p.rank) && p.rank >= 1) {
+    // Fix round (FE review LOW): with no stored total, the answer's brand
+    // list gives it ("3rd of 5", not a bare "3rd") when it is long enough.
+    const listLen = !p.analysisDegraded && Array.isArray(p.brandRanking) ? p.brandRanking.length : 0;
+    const total = Number.isFinite(p.rankTotal) && p.rankTotal >= p.rank ? p.rankTotal : (listLen >= p.rank ? listLen : null);
+    return { rank: p.rank, rankTotal: total };
+  }
+  if (!p.analysisDegraded && Array.isArray(p.brandRanking) && p.brandRanking.length > 0) {
+    const i = p.brandRanking.findIndex((b) => b && b.isTargetBrand);
+    if (i >= 0) return { rank: i + 1, rankTotal: p.brandRanking.length };
+  }
+  return { rank: null, rankTotal: null };
+}
+
+/** Average real rank over answers (one decimal), or null when none is ranked. */
+function averageRealRank(platforms) {
+  const ranks = [];
+  for (const p of platforms || []) {
+    const { rank } = realRankOf(p);
+    if (rank != null) ranks.push(rank);
+  }
+  return ranks.length > 0 ? Math.round((ranks.reduce((s, v) => s + v, 0) / ranks.length) * 10) / 10 : null;
+}
+
 function pooledMetrics(results, competitorResults, domain) {
   let totalMentions = 0;
   let totalCitations = 0;
@@ -166,22 +216,10 @@ function pooledMetrics(results, competitorResults, domain) {
     ? Math.round(sentimentScores.reduce((sum, v) => sum + v, 0) / sentimentScores.length)
     : null;
 
-  // Average position: position (1-10), else brandRanking index, else normalizedPosition.
-  const positionRanks = [];
-  for (const p of allPlatforms) {
-    if (p.error || !p.mentioned) continue;
-    if (p.position != null) {
-      positionRanks.push(p.position);
-    } else if (p.brandRanking && p.brandRanking.length > 0) {
-      const targetIdx = p.brandRanking.findIndex((b) => b.isTargetBrand);
-      if (targetIdx >= 0) positionRanks.push(targetIdx + 1);
-    } else if (p.normalizedPosition != null) {
-      positionRanks.push(Math.round(p.normalizedPosition * 10) + 1);
-    }
-  }
-  const averagePosition = positionRanks.length > 0
-    ? Math.round((positionRanks.reduce((sum, v) => sum + v, 0) / positionRanks.length) * 10) / 10
-    : null;
+  // Average position = the average REAL rank of the brand in the answers that
+  // rank it (Retest 3, R1: it averaged the scaled 1-10 `position`, so 3rd of
+  // 5 read as "#6"). The score formula still uses `position`.
+  const averagePosition = averageRealRank(allPlatforms);
 
   // Own-domain citations: distinct matching URLs per answer (F6-02: exact
   // hostname match, so "realsuparank.com" never counts for "suparank.com").
@@ -333,6 +371,56 @@ function generatePromptSuggestions(scanResult, prevResult) {
 
 // "Last checked" for a prompt row: the relative label the table shows, and
 // the ISO time so the browser can keep it current and format it locally.
+/**
+ * Retest 3 (T15): one prompt's competitor chips from its own answers. Every
+ * brand the answers rank (not the own brand, not hidden), named by
+ * `resolveName` (the table's display name) and merged across engines
+ * (isSameBrand), most mentioned first. An answer without a brand list (legacy
+ * or the regex fallback) is matched by text against the table brands
+ * (`matchers`), as before; a table brand whose site an answer cites is
+ * marked cited (and listed when only cited).
+ */
+function promptCompetitorChips(result, matchers, { ownBrand = null, resolveName = null, isHidden = () => false } = {}) {
+  const name = (raw) => (typeof resolveName === 'function' ? resolveName(raw) : canonicalBrandName(raw)) || raw;
+  const chips = [];
+  const add = (display, count, at) => {
+    if (!display || isHidden(display) || (ownBrand && isSameBrand(display, ownBrand))) return null;
+    let chip = chips.find((c) => isSameBrand(c.name, display));
+    if (!chip) {
+      chip = { name: display, mentioned: false, cited: false, count: 0, at };
+      chips.push(chip);
+    }
+    chip.count += count;
+    if (at < chip.at) chip.at = at;
+    return chip;
+  };
+  for (const pl of result.platforms || []) {
+    if (pl.error) continue;
+    const ranking = Array.isArray(pl.brandRanking) ? pl.brandRanking : [];
+    const listed = ranking.length > 0 && !pl.analysisDegraded;
+    if (listed) {
+      ranking.forEach((b, i) => {
+        if (!b || b.isTargetBrand || typeof b.brandName !== 'string' || !b.brandName.trim()) return;
+        const chip = add(name(b.brandName), Number.isFinite(b.mentionCount) ? b.mentionCount : 1, i);
+        if (chip) chip.mentioned = true;
+      });
+    } else if (typeof pl.aiResponse === 'string' && pl.aiResponse) {
+      for (const cm of matchers) {
+        if (!cm.patterns.some((r) => r.test(pl.aiResponse))) continue;
+        const chip = add(name(cm.name), 1, Number.MAX_SAFE_INTEGER);
+        if (chip) chip.mentioned = true;
+      }
+    }
+  }
+  for (const cm of matchers) {
+    if (!(result.platforms || []).some((pl) => !pl.error && Array.isArray(pl.citedUrls) && pl.citedUrls.some((u) => cm.slugPattern.test(u)))) continue;
+    const chip = add(name(cm.name), 0, Number.MAX_SAFE_INTEGER);
+    if (chip) chip.cited = true;
+  }
+  chips.sort((a, b) => b.count - a.count || a.at - b.at || a.name.localeCompare(b.name));
+  return chips.map(({ name: n, mentioned, cited }) => ({ name: n, mentioned, cited }));
+}
+
 function lastCheckedFields(checkedAt, fallbackAt) {
   const at = checkedAt || fallbackAt || null;
   return {
@@ -341,7 +429,10 @@ function lastCheckedFields(checkedAt, fallbackAt) {
   };
 }
 
-function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, domain) {
+// `resolveName` (optional): brand name → the competitor table's display name
+// (brandNameResolver), so chips and the table name a brand the same way.
+// `hiddenNames`: brands the user hid, left out of the chips.
+function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, domain, { resolveName = null, hiddenNames = [] } = {}) {
   // Pre-build lookup: for each scan, promptId → result (avoids O(prompts × scans × results) find)
   // Also build text-based fallback maps for when promptIds don't match (e.g. prompts regenerated)
   // Oldest-first so the per-prompt history pipeline can carry-forward
@@ -391,6 +482,8 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
   // Filter own brand + deduplicate aliases (e.g. "OpenAI" + "ChatGPT" → "ChatGPT")
   // F9-04: use engine's extractBrand (see formatCompetitors).
   const ownBrand = domain ? extractBrand(domain) : null;
+  const hiddenList = (Array.isArray(hiddenNames) ? hiddenNames : []).filter((h) => typeof h === 'string' && h.trim());
+  const isHiddenName = (name) => hiddenList.some((h) => isSameBrand(h, name || ''));
   const allCR = (latestScan.competitorResults || []).filter((cr) => !cr.isOwn && !(ownBrand && isSameBrand(cr.name, ownBrand)));
   // Deduplicate: merge alias brands (keeps longest name as display)
   const dedupedCR = [];
@@ -500,11 +593,22 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
     // result. Stays null until the prompt's first-ever scan. Prevents
     // zero-spike valleys in detail-view charts for prompts on slower
     // frequencies than the tracker's scan cadence.
+    // Retest 3 (T7): a single-prompt refresh asked ONE prompt. It is a point
+    // in that prompt's history only: every other prompt used to get a copied
+    // point at each refresh (22:24, 22:31, 21:57), as if it had been checked.
+    // Full scans still carry forward (a slow-frequency prompt keeps its last
+    // value at each monitor scan).
     let lastResult = null;
-    const effectiveResults = scanResultMaps.map((m, i) => {
+    const effectiveResults = [];
+    const pointDates = [];
+    scanResultMaps.forEach((m, i) => {
       const result = m.get(pid) || scanResultMapsByText[i]?.get(textKey);
       if (result) lastResult = result;
-      return lastResult;
+      const scan = scansOldestFirst[i];
+      if (scan.trigger === 'single' && !result) return;
+      effectiveResults.push(lastResult);
+      const d = scan.completedAt || scan.startedAt;
+      pointDates.push(d ? new Date(d).toISOString() : null);
     });
 
     // Weighted visibility for current and previous scans
@@ -523,31 +627,18 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
     const trendDelta = currentVisibility - prevVisibility;
 
     // Per-prompt competitor attribution: the competitors this prompt's own
-    // answers name. QA retest 2 (R4/N4): read from the answers' brand lists
-    // (the same names the competitor table uses), not by a regex over the
-    // answer text, where a competitor's single words ("Sales" of "Salesforce
-    // Sales Cloud") matched almost any answer and listed brands under a
-    // prompt whose answers never named them. Legacy answers without a brand
-    // list keep the text match.
-    const promptCompetitors = [];
-    if (scanResult) {
-      for (const cm of competitorMatchers) {
-        let mentioned = false;
-        let cited = false;
-        for (const pl of (scanResult.platforms || [])) {
-          if (pl.error) continue;
-          const ranking = Array.isArray(pl.brandRanking) ? pl.brandRanking : [];
-          const listed = ranking.length > 0 && !pl.analysisDegraded;
-          if (!mentioned && listed && ranking.some((b) => !b.isTargetBrand && typeof b.brandName === 'string' && isSameBrand(canonicalBrandName(b.brandName), cm.name))) mentioned = true;
-          if (!mentioned && !listed && pl.aiResponse && cm.patterns.some((r) => r.test(pl.aiResponse))) mentioned = true;
-          if (!cited && pl.citedUrls && pl.citedUrls.some(u => cm.slugPattern.test(u))) cited = true;
-          if (mentioned && cited) break;
-        }
-        if (mentioned || cited) {
-          promptCompetitors.push({ name: cm.name, mentioned, cited });
-        }
-      }
-    }
+    // answers name. QA retest 2 (R4/N4): read from the answers' brand lists,
+    // not by a regex over the answer text, where a competitor's single words
+    // ("Sales" of "Salesforce Sales Cloud") matched almost any answer.
+    // Retest 3 (T15/D-T15): EVERY brand of the prompt's answers, merged and
+    // named like the competitor table (resolveName), hidden ones left out. It
+    // was matched against the monitor's top-20 table only, so a brand with
+    // few mentions (Microsoft Dynamics 365, 8th in one answer) vanished.
+    // Legacy answers without a brand list keep the text match against the
+    // table; a table brand whose site an answer cites is listed as cited.
+    const promptCompetitors = scanResult
+      ? promptCompetitorChips(scanResult, competitorMatchers, { ownBrand, resolveName, isHidden: isHiddenName })
+      : [];
 
     return {
       id: p._id.toString(),
@@ -562,10 +653,16 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
         citationCount: pl.citationCount ?? 0,
         citedUrls: pl.citedUrls || [],
         brandRanking: (pl.brandRanking || []).map(b => ({
-          brandName: b.brandName,
+          // Retest 3 (T4): the table's display name (names are canonical and
+          // merged on read by normalizeScansInPlace).
+          brandName: !b.isTargetBrand && typeof resolveName === 'function' && typeof b.brandName === 'string' ? resolveName(b.brandName) : b.brandName,
           isTargetBrand: b.isTargetBrand,
           mentionCount: b.mentionCount ?? 1,
         })),
+        // Retest 3 (R1/T6): the real place ("3rd of 5"), and whether the
+        // answer names the brand only as the subject of the question.
+        ...realRankOf(pl),
+        ownSubjectOnly: pl.ownSubjectOnly === true,
         aiResponse: pl.aiResponse || null,
         sentiment: pl.sentiment || null,
         sentimentScore: pl.sentimentScore ?? null,
@@ -602,12 +699,16 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       trendHistory: effectiveResults.map((r) =>
         r ? computeWeightedVisibility(r.platforms) : 0
       ),
+      // Retest 3 (T16/D-T16): null when no answer names the brand (a rate of
+      // nothing; it was 0, drawn as a real 0%). Only cited answers that also
+      // mention the brand count, the headline rule (0..100).
       citationHistory: effectiveResults.map((r) => {
-        if (!r) return 0;
+        if (!r) return null;
         const valid = (r.platforms || []).filter((pl) => !pl.error);
-        const citedCount = valid.filter((pl) => pl.cited).length;
         const mentionedCount = valid.filter((pl) => pl.mentioned).length;
-        return mentionedCount > 0 ? Math.round((citedCount / mentionedCount) * 100) : 0;
+        if (mentionedCount === 0) return null;
+        const citedCount = valid.filter((pl) => pl.mentioned && pl.cited).length;
+        return Math.round((citedCount / mentionedCount) * 100);
       }),
       mentionRateHistory: effectiveResults.map((r) => {
         if (!r) return 0;
@@ -615,33 +716,17 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
         if (valid.length === 0) return 0;
         return Math.round((valid.filter((pl) => pl.mentioned).length / valid.length) * 100);
       }),
-      positionHistory: effectiveResults.map((r) => {
-        if (!r) return null;
-        const ranks = [];
-        for (const pl of (r.platforms || [])) {
-          if (pl.error || !pl.mentioned) continue;
-          if (pl.position != null) {
-            ranks.push(pl.position);
-          } else if (pl.brandRanking && pl.brandRanking.length > 0) {
-            const idx = pl.brandRanking.findIndex((b) => b.isTargetBrand);
-            if (idx >= 0) ranks.push(idx + 1);
-          } else if (pl.normalizedPosition != null) {
-            ranks.push(Math.round(pl.normalizedPosition * 10) + 1);
-          }
-        }
-        if (ranks.length === 0) return null;
-        return Math.round((ranks.reduce((s, v) => s + v, 0) / ranks.length) * 10) / 10;
-      }),
+      // Retest 3 (R1): the average REAL rank of the brand (null = not
+      // ranked), never the scaled 1-10 position ("#6" for 3rd of 5).
+      positionHistory: effectiveResults.map((r) => (r ? averageRealRank(r.platforms) : null)),
       sentimentHistory: effectiveResults.map((r) => {
         if (!r) return null;
         const scores = (r.platforms || []).filter((pl) => pl.mentioned && !pl.error && pl.sentimentScore != null).map((pl) => pl.sentimentScore);
         if (scores.length === 0) return null;
         return Math.round(scores.reduce((s, v) => s + v, 0) / scores.length);
       }),
-      trendDates: scansOldestFirst.map((scan) => {
-        const d = scan.completedAt || scan.startedAt;
-        return d ? d.toISOString() : null;
-      }),
+      // One date per point above (T7: refreshes of other prompts left out).
+      trendDates: pointDates,
     };
   });
 }
@@ -699,12 +784,6 @@ function rankedBrands(plat) {
   return list.length > 0 ? list : null;
 }
 
-// 1-based rank of the own brand in a ranked answer, or null.
-function targetRank(brands) {
-  const i = brands.findIndex((b) => b.isTargetBrand);
-  return i >= 0 ? i + 1 : null;
-}
-
 // The brands ranked above the own brand ([] when it is first or absent).
 function brandsAhead(brands) {
   const i = brands.findIndex((b) => b.isTargetBrand);
@@ -719,12 +798,108 @@ function brandList(brands) {
   return names[0] || '';
 }
 
-// `refreshedIds` (Set, optional): prompts whose current answer came from a
-// single-prompt refresh after the latest full scan; their items carry
-// `fromRefresh: true` (QA retest 2, N22).
-function computeChanges(latestScan, previousScan, carryScans, { activeIds = null, hiddenNames = [], competitorMoves = true, refreshedIds = null } = {}) {
+/** 1 → "1st", 2 → "2nd", 11 → "11th", 23 → "23rd". */
+function ordinal(n) {
+  const v = n % 100;
+  if (v >= 11 && v <= 13) return `${n}th`;
+  return `${n}${({ 1: 'st', 2: 'nd', 3: 'rd' })[n % 10] || 'th'}`;
+}
+
+// The day the text-order counting rule (rank = first appearance in the prose;
+// a link, a source or "alternatives to X" is not a mention) went live. Stated
+// in the "not counted" change items (Retest 3, T1).
+const TEXT_ORDER_RULE_DATE = '7 Dec';
+
+// Scan-wide competitor totals with every spelling of a brand merged
+// (canonicalBrandName + isSameBrand: "HubSpot", "HubSpot CRM" and "HubSpot
+// Sales Hub" are one brand). Retest 3 (T4): the previous scan's stored totals
+// kept split names, so "HubSpot gained 8 new mentions" compared the merged 27
+// with the split 19 while HubSpot went 30 → 27. Memoised per scan object
+// (each scan is compared twice in the trend: as latest and as previous).
+// Fix round (VERIFY-1 #1, T3): the stored totals were written before the
+// non-competitor rules, so they still hold review sites ("TechRadar") and
+// integration partners ("Gmail"), which then "gained N mentions". They are
+// filtered, never rebuilt (aggregateCompetitors per point cost about 1.6 s of
+// CPU at 100 prompts, gate B M7):
+//  - a publisher or review site (isPublisherName) is always dropped;
+//  - when the scan's results carry brand lists (already normalized on read,
+//    so integration partners are gone from them), only names that are the
+//    same brand as some non-target brand in those lists are kept.
+const mergedTotalsMemo = new WeakMap();
+function mergedCompetitorTotals(scan, ownBrand = null) {
+  if (!scan || !Array.isArray(scan.competitorResults)) return [];
+  const hit = mergedTotalsMemo.get(scan);
+  if (hit) return hit;
+  const rankedNames = new Set();
+  let hasRankings = false;
+  for (const r of scan.results || []) {
+    for (const p of r?.platforms || []) {
+      if (!p || p.error || !Array.isArray(p.brandRanking) || p.brandRanking.length === 0) continue;
+      hasRankings = true;
+      for (const b of p.brandRanking) {
+        if (b && !b.isTargetBrand && typeof b.brandName === 'string' && b.brandName.trim()) rankedNames.add(b.brandName);
+      }
+    }
+  }
+  const ranked = [...rankedNames];
+  const isCompetitor = (raw, canonical) => {
+    if (isPublisherName(raw, ownBrand) || isPublisherName(canonical, ownBrand)) return false;
+    if (!hasRankings) return true;
+    return ranked.some((n) => isSameBrand(n, canonical) || isSameBrand(n, raw));
+  };
+  const merged = [];
+  for (const c of scan.competitorResults) {
+    if (!c || typeof c.name !== 'string' || !c.name.trim()) continue;
+    const name = canonicalBrandName(c.name) || c.name;
+    if (!c.isOwn && !isCompetitor(c.name, name)) continue;
+    const same = merged.find((m) => m.isOwn === !!c.isOwn && (isSameBrand(m.name, name) || isSameBrand(m.name, c.name)));
+    if (same) {
+      same.mentions += Number(c.mentions) || 0;
+      same.citations += Number(c.citations) || 0;
+    } else {
+      merged.push({ name, isOwn: !!c.isOwn, mentions: Number(c.mentions) || 0, citations: Number(c.citations) || 0 });
+    }
+  }
+  mergedTotalsMemo.set(scan, merged);
+  return merged;
+}
+
+/**
+ * The changes between each prompt's current answer and its previous
+ * delivered answer, per engine. Retest 3 (T1, D-T1):
+ *  - Own-brand items come first (`own: true`): mention gained or lost, rank
+ *    up or down (with fromRank / toRank / toRankTotal), citation gained, your
+ *    page no longer cited (kind 'citation_lost'), and "not counted" rule
+ *    items (type 'lost', kind 'rule'). Then competitors entering or leaving
+ *    an answer, then the scan-wide competitor totals.
+ *  - Across a change of counting rule (`rankMethod`: the analyzer's own order
+ *    before 7 Dec, the text order since), the PREVIOUS answer is re-measured
+ *    in memory with the current rule (remeasurePlatform, which needs its
+ *    answer text) and compared like for like. Stored history is untouched.
+ *    It used to skip every mention, rank and competitor item across the
+ *    change, so the first scan after the deploy listed only competitor
+ *    totals. When the stored previous answer counted the brand but the
+ *    re-measured one does not, and the current one does not either, one rule
+ *    item per answer says why ("only the subject of this question").
+ *  - Without the previous answer's text (or with an error or a degraded
+ *    analysis on it), no mention, rank or competitor item is made across the
+ *    rule change: there is nothing like for like to compare.
+ * Options: `ownBrand` (domain label, for the re-measure and to keep the own
+ * brand out of competitor lists), `brandName` (display name for the rule
+ * items), `resolveName` (brand → the competitor table's display name).
+ * `refreshedIds` (Set, optional): prompts whose current answer came from a
+ * single-prompt refresh after the latest full scan; their items carry
+ * `fromRefresh: true` (QA retest 2, N22).
+ */
+function computeChanges(latestScan, previousScan, carryScans, {
+  activeIds = null, hiddenNames = [], competitorMoves = true, refreshedIds = null,
+  ownBrand = null, brandName = null, resolveName = null,
+} = {}) {
   if (!latestScan) return [];
   const isHidden = (name) => (hiddenNames || []).some((h) => typeof h === 'string' && isSameBrand(h, name || ''));
+  const display = (name) => (typeof resolveName === 'function' ? (resolveName(name) || name) : name);
+  const isOwnName = (name) => !!ownBrand && isSameBrand(name || '', ownBrand);
+  const brandLabel = brandName || (ownBrand ? ownBrand.charAt(0).toUpperCase() + ownBrand.slice(1) : 'Your brand');
 
   // F18-07: when carryScans is supplied, build the per-prompt previous
   // result by walking carryScans newest-first and picking each prompt's
@@ -738,6 +913,272 @@ function computeChanges(latestScan, previousScan, carryScans, { activeIds = null
   // Only DELIVERED results count as "before" (gate B M5, same rule as S5): a
   // scan where every engine failed for a prompt used to become its previous
   // result, which hid real changes.
+  const prevMap = previousResultMap(latestScan, previousScan, carryScans, refreshedIds);
+  if (!prevMap) return [];
+
+  const ownItems = [];
+  const moveItems = [];
+  const totalItems = [];
+
+  // Helper to build platform metadata fields
+  const platMeta = (plat) => {
+    const meta = PLATFORM_DISPLAY.find((p) => p.platformId === plat.platformId);
+    // Defensive fallback for missing/empty platformId — was `plat.platformId[0]`
+    // which threw on undefined. PLATFORM_DISPLAY covers the active platform
+    // set, so this only matters for legacy results with stripped fields.
+    const pid = plat.platformId || '?';
+    return {
+      platform: meta ? meta.name : pid,
+      platformLetter: meta ? meta.letter : pid[0].toUpperCase(),
+      platformColor: meta ? meta.color : 'text-gray-600',
+      platformBg: meta ? meta.bgColor : 'bg-gray-50',
+    };
+  };
+
+  for (const result of (latestScan.results || [])) {
+    if (!result.promptId) continue;
+    const promptId = result.promptId.toString();
+    if (activeIds && !activeIds.has(promptId)) continue;
+    const prevResult = prevMap.get(promptId);
+    if (!prevResult) continue;
+    // The prompt each item belongs to, so the UI opens the right prompt (two
+    // prompts can share a text), and whether a later refresh produced it.
+    const base = {
+      prompt: result.prompt, promptId,
+      ...(refreshedIds && refreshedIds.has(promptId) ? { fromRefresh: true } : {}),
+    };
+
+    for (const plat of (result.platforms || [])) {
+      const prevPlat = (prevResult.platforms || []).find((pp) => pp.platformId === plat.platformId);
+      const m = platMeta(plat);
+      const item = (fields) => ({ ...fields, ...base, ...m });
+
+      // ── New platform (not scanned previously) ──
+      if (!prevPlat) {
+        // Don't report "newly tracked" for an errored platform — we don't
+        // actually know whether it was mentioned yet.
+        if (plat.error) continue;
+        if (plat.mentioned) {
+          ownItems.push(item({ type: 'gained', own: true, detail: `Now mentioned on ${m.platform} (newly tracked)` }));
+          if (plat.cited) {
+            ownItems.push(item({ type: 'new_citation', own: true, detail: `Cited on ${m.platform} (newly tracked)` }));
+          }
+        }
+        continue;
+      }
+
+      // F17-01 + F17-02: if either side errored, we have no reliable signal
+      // about the platform's mention/citation state. Skipping prevents
+      // ghost changes like "Lost mention on ChatGPT" when really the scan
+      // just failed. Errored ticks create gaps in the change log — a
+      // deliberate accuracy-over-completeness trade.
+      if (plat.error || prevPlat.error) continue;
+
+      // The previous answer measured the way the current one is. Same rule:
+      // as stored. Across the rule change: re-measured in memory (T1).
+      const sameMethod = (prevPlat.rankMethod || null) === (plat.rankMethod || null);
+      // Review round (REVIEW-BE #4): when exactly one side was read by the
+      // regex fallback (analysisDegraded), its mention flag, rank and brand
+      // list are not measured like the other side's. A degraded answer has
+      // no rankMethod, so it looked like a rule change and was compared
+      // anyway ("Lost mention on ChatGPT" as the notification headline). No
+      // mention, rank, rule or competitor item then; citations still compare.
+      const degradedPair = !!plat.analysisDegraded !== !!prevPlat.analysisDegraded;
+      let before = null;
+      if (degradedPair) {
+        before = null;
+      } else if (sameMethod) {
+        const r = realRankOf(prevPlat);
+        before = { mentioned: !!prevPlat.mentioned, rank: r.rank, brands: rankedBrands(prevPlat) };
+      } else if (ownBrand) {
+        const re = remeasurePlatform(prevPlat, ownBrand);
+        if (re) {
+          // Fix round (VERIFY-1 #6): an answer stored before brand lists
+          // existed (empty list) re-measures to the own brand alone, which
+          // would list every current competitor as "New in the answer". It
+          // has no competitor list to compare: no competitor moves from it,
+          // and no rank either (alone in its list it would read as 1st of 1).
+          const storedList = Array.isArray(prevPlat.brandRanking) && prevPlat.brandRanking.length > 0;
+          before = {
+            mentioned: !!re.mentioned,
+            rank: storedList && re.mentioned && Number.isFinite(re.rank) ? re.rank : null,
+            brands: storedList ? rankedBrands({ brandRanking: re.brandRanking }) : null,
+          };
+        }
+      }
+      const currBrands = rankedBrands(plat);
+      const curr = realRankOf(plat);
+
+      if (before) {
+        // ── Mention gained / lost (like for like) ──
+        if (plat.mentioned && !before.mentioned && !prevPlat.mentioned) {
+          ownItems.push(item({ type: 'gained', own: true, detail: `Now mentioned on ${m.platform}` }));
+        } else if (!plat.mentioned && before.mentioned) {
+          // Fix round (VERIFY-1 #2, T6): when the new answer names the brand
+          // only as the subject of the question, say so (it is still a loss).
+          ownItems.push(item({
+            type: 'lost', own: true,
+            detail: plat.ownSubjectOnly === true
+              ? `Lost mention on ${m.platform}: ${brandLabel} only appears as the subject of this question.`
+              : `Lost mention on ${m.platform}`,
+          }));
+        } else if (!plat.mentioned && !before.mentioned && prevPlat.mentioned && !sameMethod) {
+          // ── Not counted under the new rule ──
+          // The stored answer counted the brand; measured today it would not,
+          // and the new answer does not either: no real loss, but the row's
+          // score fell, so say why.
+          const subject = plat.ownSubjectOnly === true || prevPlat.ownSubjectOnly === true;
+          ownItems.push(item({
+            type: 'lost', kind: 'rule', own: true,
+            detail: subject
+              ? `${brandLabel} is only the subject of this question, so it no longer counts on ${m.platform}. The counting rule changed on ${TEXT_ORDER_RULE_DATE}.`
+              : `${brandLabel} is no longer counted on ${m.platform}. The counting rule changed on ${TEXT_ORDER_RULE_DATE}: a link, a source or the question itself is not a mention.`,
+          }));
+        }
+
+        // ── Rank change (mentioned in both, ranked in both) ──
+        // The brand's real place in each answer (1st → 2nd of 7). The scaled
+        // 1-10 position is never compared or shown (R1).
+        const rankItemsBefore = ownItems.length;
+        if (plat.mentioned && before.mentioned && curr.rank != null && before.rank != null) {
+          const prevRank = before.rank;
+          const currRank = curr.rank;
+          const posDelta = currRank - prevRank;
+          // F17-04: report any movement that touches the top 3 (the change
+          // user cares about most — #2 → #1 is a more meaningful event than
+          // #8 → #6), and require ≥2 elsewhere to keep noise down.
+          const touchesTopTier = Math.min(prevRank, currRank) <= 3;
+          if (posDelta !== 0 && (touchesTopTier || Math.abs(posDelta) >= 2)) {
+            // Who passed the brand (or whom it passed), hidden brands left out.
+            let who = '';
+            if (currBrands && before.brands) {
+              const aheadNow = brandsAhead(currBrands).filter((b) => !isHidden(b.brandName));
+              const aheadBefore = brandsAhead(before.brands).filter((b) => !isHidden(b.brandName));
+              const has = (list, b) => list.some((x) => isSameBrand(x.brandName, b.brandName));
+              const named = (list) => brandList(list.map((b) => ({ brandName: display(b.brandName) })));
+              if (posDelta > 0) {
+                const passedBy = aheadNow.filter((b) => !has(aheadBefore, b));
+                if (passedBy.length > 0) who = `, now behind ${named(passedBy)}`;
+              } else {
+                const overtook = aheadBefore.filter((b) => !has(aheadNow, b) && has(currBrands, b));
+                if (overtook.length > 0) who = `, now ahead of ${named(overtook)}`;
+              }
+            }
+            const total = curr.rankTotal || (currBrands ? currBrands.length : null);
+            const span = `${ordinal(prevRank)} → ${ordinal(currRank)}${total ? ` of ${total}` : ''}`;
+            ownItems.push(item({
+              type: posDelta < 0 ? 'improved' : 'declined', own: true,
+              fromRank: prevRank, toRank: currRank, toRankTotal: total || null,
+              detail: `${posDelta < 0 ? 'Rank improved' : 'Rank dropped'} on ${m.platform}: ${span}${who}`,
+            }));
+          }
+        }
+
+        // ── Rank re-counted under the new rule (T1) ──
+        // The stored previous rank (old rule: the analyzer's order) differs
+        // from the current one, but measured the same way the place did not
+        // move (or moved too little to report). The row's score still moved,
+        // because the stored previous answer scores with its old place, so
+        // say why instead of listing nothing.
+        if (!sameMethod && ownItems.length === rankItemsBefore
+            && plat.mentioned && prevPlat.mentioned && curr.rank != null) {
+          const storedPrev = realRankOf(prevPlat).rank;
+          if (storedPrev != null && storedPrev !== curr.rank) {
+            const total = curr.rankTotal || (currBrands ? currBrands.length : null);
+            ownItems.push(item({
+              type: curr.rank > storedPrev ? 'declined' : 'improved', kind: 'rule', own: true,
+              fromRank: storedPrev, toRank: curr.rank, toRankTotal: total || null,
+              detail: `On ${m.platform}, ${brandLabel} is now counted ${ordinal(curr.rank)}${total ? ` of ${total}` : ''} by where it first appears in the answer. The old rule counted it ${ordinal(storedPrev)}. The counting rule changed on ${TEXT_ORDER_RULE_DATE}.`,
+            }));
+          }
+        }
+      }
+
+      // ── Citation gained / lost (measured the same way under both rules) ──
+      if (!prevPlat.cited && plat.cited) {
+        const citUrl = (plat.citedUrls && plat.citedUrls[0]) || plat.citedFrom || m.platform;
+        ownItems.push(item({ type: 'new_citation', own: true, detail: `New citation from ${citUrl}` }));
+      }
+      if (prevPlat.cited && !plat.cited) {
+        ownItems.push(item({ type: 'declined', kind: 'citation_lost', own: true, detail: `Your page is no longer cited on ${m.platform}` }));
+      }
+
+      // ── Competitors that entered or left this answer ──
+      // Sent as type "competitor" with a `kind`, so a frontend from before this
+      // change renders them (it has no entry for a new type and would crash:
+      // gate B H1). The trend points leave these out (competitorMoves: false):
+      // one item per answer per move, repeated in 12 points, made the payload
+      // about 800 KB at 25 prompts (gate B M6). Across the rule change the
+      // re-measured previous list is used (T1).
+      if (competitorMoves && before && currBrands && before.brands) {
+        const rivals = (list) => list.filter((b) => !b.isTargetBrand && !isOwnName(b.brandName) && !isHidden(b.brandName));
+        const now = rivals(currBrands);
+        const then = rivals(before.brands);
+        const inList = (list, b) => list.some((x) => isSameBrand(x.brandName, b.brandName));
+        const named = (list) => brandList(list.map((b) => ({ brandName: display(b.brandName) })));
+        // When only one side's text is loaded, only that side's list was
+        // cleaned of non-competitors (normalizePlatformBrands): a brand that
+        // side's text names only as an integration or a source is not a move.
+        const textOf = (p) => (typeof p.aiResponse === 'string' && p.aiResponse.trim() ? p.aiResponse : null);
+        const currText = textOf(plat);
+        const prevText = textOf(prevPlat);
+        const notRival = (b, text) => !!text && isNonCompetitorBrand(b.brandName, text, { ownBrand });
+        const entered = now.filter((b) => !inList(then, b) && !(currText == null && notRival(b, prevText)));
+        const left = then.filter((b) => !inList(now, b) && !(prevText == null && notRival(b, currText)));
+        if (entered.length > 0) {
+          moveItems.push(item({ type: 'competitor', kind: 'entered', detail: `New in the ${m.platform} answer: ${named(entered)}` }));
+        }
+        if (left.length > 0) {
+          moveItems.push(item({ type: 'competitor', kind: 'left', detail: `No longer in the ${m.platform} answer: ${named(left)}` }));
+        }
+      }
+    }
+  }
+
+  // ── Scan-wide competitor totals ──
+  // F17-03: skip the own-brand entry. competitorResults always includes
+  // the user's own brand (set by the engine as `isOwn: true`). Without
+  // this filter, the user's own mention gains rendered as a RED
+  // "Competitor cited" warning — the exact opposite of the intent.
+  // Like-for-like only: competitorResults are scan-wide totals, so two scans
+  // are comparable only when they covered the same prompts. A one-prompt
+  // refresh compared with a full scan (or a daily run with a weekly one)
+  // reported phantom "gained N mentions" changes.
+  // Retest 3 (T4): both sides merged (mergedCompetitorTotals) before comparing.
+  if (latestScan.competitorResults && previousScan && previousScan.competitorResults
+      && sameScannedPrompts(latestScan, previousScan)) {
+    const prevCompList = mergedCompetitorTotals(previousScan, ownBrand);
+    for (const comp of mergedCompetitorTotals(latestScan, ownBrand)) {
+      if (comp.isOwn || isOwnName(comp.name) || isHidden(comp.name)) continue;
+      const prevComp = prevCompList.find((c) => !c.isOwn && isSameBrand(c.name, comp.name));
+      if (!prevComp) continue;
+      const name = display(comp.name);
+      const mentionDelta = comp.mentions - prevComp.mentions;
+      const citationDelta = comp.citations - prevComp.citations;
+      if (mentionDelta > 0) {
+        totalItems.push({
+          type: 'competitor', kind: 'mentions', prompt: name,
+          detail: `${name} gained ${mentionDelta} new mention${mentionDelta > 1 ? 's' : ''}`,
+        });
+      }
+      if (citationDelta > 0) {
+        totalItems.push({
+          type: 'competitor', kind: 'citations', prompt: name,
+          detail: `${name} gained ${citationDelta} new citation${citationDelta > 1 ? 's' : ''}`,
+        });
+      }
+    }
+  }
+
+  return [...ownItems, ...moveItems, ...totalItems].map((c, i) => ({ id: `ch_${i}`, ...c }));
+}
+
+/**
+ * Each prompt's previous DELIVERED result for computeChanges (promptId →
+ * result), or null when there is nothing to compare with. See the F18-07
+ * note in computeChanges.
+ */
+function previousResultMap(latestScan, previousScan, carryScans, refreshedIds = null) {
   const prevMap = new Map();
   if (Array.isArray(carryScans) && carryScans.length > 0) {
     for (const scan of carryScans) {
@@ -760,247 +1201,66 @@ function computeChanges(latestScan, previousScan, carryScans, { activeIds = null
         }
       }
     }
-  } else if (previousScan) {
+    return prevMap;
+  }
+  if (previousScan) {
     for (const r of (previousScan.results || [])) {
       if (r.promptId && promptDelivered(r)) prevMap.set(r.promptId.toString(), r);
     }
-  } else {
-    return [];
+    return prevMap;
   }
+  return null;
+}
 
-  const changes = [];
-  let changeId = 0;
-
-  // Helper to build platform metadata fields
-  const platMeta = (plat) => {
-    const meta = PLATFORM_DISPLAY.find((p) => p.platformId === plat.platformId);
-    // Defensive fallback for missing/empty platformId — was `plat.platformId[0]`
-    // which threw on undefined. PLATFORM_DISPLAY covers the active platform
-    // set, so this only matters for legacy results with stripped fields.
-    const pid = plat.platformId || '?';
-    return {
-      platform: meta ? meta.name : pid,
-      platformLetter: meta ? meta.letter : pid[0].toUpperCase(),
-      platformColor: meta ? meta.color : 'text-gray-600',
-      platformBg: meta ? meta.bgColor : 'bg-gray-50',
-    };
-  };
-
-  for (const result of (latestScan.results || [])) {
-    if (!result.promptId) continue;
-    if (activeIds && !activeIds.has(result.promptId.toString())) continue;
-    const prevResult = prevMap.get(result.promptId.toString());
-    if (!prevResult) continue;
-    const fromRefresh = !!(refreshedIds && refreshedIds.has(result.promptId.toString()));
-    const firstChange = changes.length;
-
-    for (const plat of (result.platforms || [])) {
-      const prevPlat = (prevResult.platforms || []).find((pp) => pp.platformId === plat.platformId);
-      const m = platMeta(plat);
-
-      // ── New platform (not scanned previously) ──
-      if (!prevPlat) {
-        // Don't report "newly tracked" for an errored platform — we don't
-        // actually know whether it was mentioned yet.
-        if (plat.error) continue;
-        if (plat.mentioned) {
-          changes.push({
-            id: `ch_${changeId++}`, type: 'gained', prompt: result.prompt, ...m,
-            detail: `Now mentioned on ${m.platform} (newly tracked)`,
-          });
-          if (plat.cited) {
-            changes.push({
-              id: `ch_${changeId++}`, type: 'new_citation', prompt: result.prompt, ...m,
-              detail: `Cited on ${m.platform} (newly tracked)`,
-            });
-          }
-        }
-        continue;
-      }
-
-      // F17-01 + F17-02: if either side errored, we have no reliable signal
-      // about the platform's mention/citation state. Skipping prevents
-      // ghost changes like "Lost mention on ChatGPT" when really the scan
-      // just failed. Errored ticks create gaps in the change log — a
-      // deliberate accuracy-over-completeness trade.
-      if (plat.error || prevPlat.error) continue;
-
-      // QA retest 2 (N1): mention, rank and the brand list are compared only
-      // between answers measured the same way. The text-order rule (rank =
-      // first appearance in the prose; a link, a URL or "alternatives to X"
-      // is not a mention) replaced the analyzer's own order: comparing across
-      // the two reported the change of method as "Rank dropped (#1 → #3)" or
-      // "Lost mention". Citations are measured the same way in both.
-      const sameMethod = (prevPlat.rankMethod || null) === (plat.rankMethod || null);
-
-      // ── Mention gained / lost ──
-      if (!sameMethod) {
-        // (no mention, rank or competitor items across a method change)
-      } else if (!prevPlat.mentioned && plat.mentioned) {
-        changes.push({
-          id: `ch_${changeId++}`, type: 'gained', prompt: result.prompt, ...m,
-          detail: `Now mentioned on ${m.platform}`,
-        });
-      } else if (prevPlat.mentioned && !plat.mentioned) {
-        changes.push({
-          id: `ch_${changeId++}`, type: 'lost', prompt: result.prompt, ...m,
-          detail: `Lost mention on ${m.platform}`,
-        });
-      }
-
-      // ── Citation gained ──
-      if (!prevPlat.cited && plat.cited) {
-        const citUrl = (plat.citedUrls && plat.citedUrls[0]) || plat.citedFrom || m.platform;
-        changes.push({
-          id: `ch_${changeId++}`, type: 'new_citation', prompt: result.prompt, ...m,
-          detail: `New citation from ${citUrl}`,
-        });
-      }
-
-      // ── Citation lost ──
-      if (prevPlat.cited && !plat.cited) {
-        changes.push({
-          id: `ch_${changeId++}`, type: 'declined', prompt: result.prompt, ...m,
-          detail: `Lost citation on ${m.platform}`,
-        });
-      }
-
-      // QA (AI Tracker report, S1): the brand lists the analyzer extracted from
-      // both answers (null when an answer was never ranked: the regex
-      // fallback, or legacy results), so rank moves and competitor moves are
-      // reported, not only mention yes/no.
-      const currBrands = sameMethod ? rankedBrands(plat) : null;
-      const prevBrands = sameMethod ? rankedBrands(prevPlat) : null;
-
-      // ── Rank change (both mentioned) ──
-      if (sameMethod && plat.mentioned && prevPlat.mentioned) {
-        // The brand's real rank in each answer (#2 → #3) when both answers
-        // were ranked; otherwise the stored position (1-10 scale) as before.
-        const prevRank = prevBrands ? targetRank(prevBrands) : null;
-        const currRank = currBrands ? targetRank(currBrands) : null;
-        const rankBased = prevRank != null && currRank != null;
-        const getPos = (p) => {
-          if (p.position != null) return p.position;
-          if (p.normalizedPosition != null) return Math.round(p.normalizedPosition * 10) + 1;
-          return null;
-        };
-        const prevPos = rankBased ? prevRank : getPos(prevPlat);
-        const currPos = rankBased ? currRank : getPos(plat);
-        if (prevPos != null && currPos != null) {
-          // Lower position = better.
-          //
-          // F17-04: report any movement that touches the top 3 (the change
-          // user cares about most — #2 → #1 is a more meaningful event than
-          // #8 → #6), and require ≥2 elsewhere to keep noise down.
-          const posDelta = currPos - prevPos;
-          const touchesTopTier = Math.min(prevPos, currPos) <= 3;
-          const isMeaningful = posDelta !== 0 && (touchesTopTier || Math.abs(posDelta) >= 2);
-          if (isMeaningful) {
-            // Who passed the brand (or whom it passed), hidden brands left out.
-            let who = '';
-            if (rankBased) {
-              const aheadNow = brandsAhead(currBrands).filter((b) => !isHidden(b.brandName));
-              const aheadBefore = brandsAhead(prevBrands).filter((b) => !isHidden(b.brandName));
-              const has = (list, b) => list.some((x) => isSameBrand(x.brandName, b.brandName));
-              if (posDelta > 0) {
-                const passedBy = aheadNow.filter((b) => !has(aheadBefore, b));
-                if (passedBy.length > 0) who = `, now behind ${brandList(passedBy)}`;
-              } else {
-                const overtook = aheadBefore.filter((b) => !has(aheadNow, b) && has(currBrands, b));
-                if (overtook.length > 0) who = `, now ahead of ${brandList(overtook)}`;
-              }
-            }
-            const noun = rankBased ? 'Rank' : 'Position';
-            if (posDelta < 0) {
-              changes.push({
-                id: `ch_${changeId++}`, type: 'improved', prompt: result.prompt, ...m,
-                detail: `${noun} improved on ${m.platform} (#${prevPos} → #${currPos})${who}`,
-              });
-            } else {
-              changes.push({
-                id: `ch_${changeId++}`, type: 'declined', prompt: result.prompt, ...m,
-                detail: `${noun} dropped on ${m.platform} (#${prevPos} → #${currPos})${who}`,
-              });
-            }
-          }
-        }
-      }
-
-      // ── Competitors that entered or left this answer ──
-      // Sent as type "competitor" with a `kind`, so a frontend from before this
-      // change renders them (it has no entry for a new type and would crash:
-      // gate B H1). The trend points leave these out (competitorMoves: false):
-      // one item per answer per move, repeated in 12 points, made the payload
-      // about 800 KB at 25 prompts (gate B M6).
-      if (competitorMoves && currBrands && prevBrands) {
-        const rivals = (list) => list.filter((b) => !b.isTargetBrand && !isHidden(b.brandName));
-        const curr = rivals(currBrands);
-        const prev = rivals(prevBrands);
-        const inList = (list, b) => list.some((x) => isSameBrand(x.brandName, b.brandName));
-        const entered = curr.filter((b) => !inList(prev, b));
-        const left = prev.filter((b) => !inList(curr, b));
-        if (entered.length > 0) {
-          changes.push({
-            id: `ch_${changeId++}`, type: 'competitor', kind: 'entered', prompt: result.prompt, ...m,
-            detail: `New in the ${m.platform} answer: ${brandList(entered)}`,
-          });
-        }
-        if (left.length > 0) {
-          changes.push({
-            id: `ch_${changeId++}`, type: 'competitor', kind: 'left', prompt: result.prompt, ...m,
-            detail: `No longer in the ${m.platform} answer: ${brandList(left)}`,
-          });
-        }
-      }
-    }
-    // The prompt each item belongs to, so the UI opens the right prompt (two
-    // prompts can share a text), and whether a later refresh produced it.
-    for (let i = firstChange; i < changes.length; i++) {
-      changes[i].promptId = result.promptId.toString();
-      if (fromRefresh) changes[i].fromRefresh = true;
+/**
+ * "Changes since last scan" (QA retest 2 N22, Retest 3 T1/T10): the current
+ * state (each active prompt's latest delivered answer, single refreshes
+ * included: `effective`, buildEffectiveScan over `carryScans`) against each
+ * prompt's answer before the latest FULL scan. Refreshed prompts' items carry
+ * `fromRefresh`. The scan-wide "X gained N mentions" items stay the latest
+ * full scan's against the previous full scan (a refresh does not make them
+ * stale). The dashboard list, the newest trend point's changeCount and
+ * GET scan-details?scanId=<newest point> all come from this one call.
+ */
+function currentStateChanges(latestScan, previousScan, carryScans, effective, {
+  activeIds = null, hiddenNames = [], ownBrand = null, brandName = null, resolveName = null,
+} = {}) {
+  if (!latestScan) return [];
+  const refreshedIds = new Set();
+  const seen = new Set();
+  for (const scan of carryScans || []) {
+    for (const r of scan.results || []) {
+      const pid = r.promptId?.toString();
+      if (!pid || seen.has(pid) || (activeIds && !activeIds.has(pid)) || !promptDelivered(r)) continue;
+      seen.add(pid);
+      if (scan.trigger === 'single' && scan.completedAt > latestScan.completedAt) refreshedIds.add(pid);
     }
   }
+  const currentView = effective
+    ? { results: effective.results, completedAt: latestScan.completedAt, competitorResults: latestScan.competitorResults }
+    : latestScan;
+  return computeChanges(currentView, previousScan, carryScans, {
+    activeIds, hiddenNames, refreshedIds, ownBrand, brandName, resolveName,
+  });
+}
 
-  // ── Competitor changes ──
-  // F17-03: skip the own-brand entry. competitorResults always includes
-  // the user's own brand (set by the engine as `isOwn: true`). Without
-  // this filter, the user's own mention gains rendered as a RED
-  // "Competitor cited" warning — the exact opposite of the intent.
-  // Like-for-like only: competitorResults are scan-wide totals, so two scans
-  // are comparable only when they covered the same prompts. A one-prompt
-  // refresh compared with a full scan (or a daily run with a weekly one)
-  // reported phantom "gained N mentions" changes.
-  if (latestScan.competitorResults && previousScan && previousScan.competitorResults
-      && sameScannedPrompts(latestScan, previousScan)) {
-    const prevCompList = previousScan.competitorResults;
-
-    for (const comp of latestScan.competitorResults) {
-      if (comp.isOwn || isHidden(comp.name)) continue;
-      const prevComp = prevCompList.find((c) => isSameBrand(c.name, comp.name));
-      if (!prevComp) continue;
-
-      const mentionDelta = comp.mentions - prevComp.mentions;
-      const citationDelta = comp.citations - prevComp.citations;
-
-      if (mentionDelta > 0) {
-        changes.push({
-          id: `ch_${changeId++}`, type: 'competitor',
-          prompt: comp.name,
-          detail: `${comp.name} gained ${mentionDelta} new mention${mentionDelta > 1 ? 's' : ''}`,
-        });
-      }
-
-      if (citationDelta > 0) {
-        changes.push({
-          id: `ch_${changeId++}`, type: 'competitor',
-          prompt: comp.name,
-          detail: `${comp.name} gained ${citationDelta} new citation${citationDelta > 1 ? 's' : ''}`,
-        });
-      }
-    }
-  }
-
-  return changes;
+/**
+ * Retest 3 (T10): the changes of trend point `idx` of `scans` (newest first)
+ * against each prompt's previous delivered answer in `carryScans`. The trend
+ * point's changeCount and GET scan-details?scanId= for that point both call
+ * this with the dashboard's loaded scans (loadDashboardScans), so the count
+ * and the list always agree. Scan-details used its own 90-day read with
+ * every answer's text, while the dashboard counts without most texts
+ * (VERIFY-1 #5: "17 changes" against a list of 16).
+ */
+function trendPointChanges(scans, idx, carryScans, {
+  activeIds = null, hiddenNames = [], ownBrand = null, brandName = null, resolveName = null,
+} = {}) {
+  const scan = scans?.[idx];
+  if (!scan) return [];
+  return computeChanges(scan, scans[idx + 1] || null, carryScans, {
+    activeIds, hiddenNames, ownBrand, brandName, resolveName,
+  });
 }
 
 // Sorted promptIds a scan covered ('' when none): two scans are comparable
@@ -1021,8 +1281,18 @@ function sameScannedPrompts(a, b) {
 // `activeIds` (Set of promptId strings, optional): only these prompts count,
 // so the chart's latest point agrees with the headline metrics, which cover
 // the active prompts only (deleted / paused / locked prompts drop out).
-function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [], domain = null) {
+// Retest 3 (T13): `recordedIds` (Set, optional): every NON-DELETED prompt
+// (active + paused). Each point's `recordedValue` (the chart and Scan History
+// value) is the score the scan recorded at completion (`scan.recorded`), or,
+// for scans from before that was stored, the score over these prompts. It
+// was recomputed over the CURRENT active set, so pausing a prompt rewrote
+// every past point (61 / 63 / 69 / 66 became 62 / 65 / 73 / 69). `value` and
+// the pooled fields stay like-for-like (active set) for deltas.
+function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [], domain = null, { recordedIds = null } = {}) {
   const counts = (pid) => !activeIds || activeIds.has(pid);
+  const countsRecorded = (pid) => !recordedIds || recordedIds.has(pid);
+  // Same prompt set: the recorded fallback is the like-for-like value.
+  const sameSets = !recordedIds || (activeIds && recordedIds.size === activeIds.size && [...activeIds].every((id) => recordedIds.has(id)));
   // Each point also carries the pooled headline numbers of that moment
   // (pooledMetrics), so the stat cards' history and deltas use stored scan
   // values (QA M3/S2). Share of voice leaves hidden brands out, like the
@@ -1057,10 +1327,10 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
     for (const r of pointResults) for (const p of (r.platforms || [])) for (const b of (p.brandRanking || [])) {
       if (typeof b.brandName === 'string') names.set(normalizeBrandKey(b.brandName), b.brandName);
     }
+    // Retest 3 (T15/D-T15): every brand counts (the top-20 cut made mention
+    // share depend on how many small brands a point had).
     const top = [...others.entries()]
-      .filter(([key]) => !(hidden.length > 0 && isHidden(names.get(key) || key)))
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 20);
+      .filter(([key]) => !(hidden.length > 0 && isHidden(names.get(key) || key)));
     const competitorResults = [{ isOwn: true, mentions: ownMentions }, ...top.map(([, mentions]) => ({ isOwn: false, mentions }))];
     return pooledMetrics(pointResults, competitorResults, domain);
   };
@@ -1089,14 +1359,13 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
   const carryDesc = Array.isArray(carryScans) && carryScans.length > 0 ? carryScans : null;
 
   return scans.map((scan, idx) => {
-    let value;
-    let pointResults;
     // QA retest 2 (N22): the newest point is the current state, so a
     // single-prompt refresh after it updates that prompt's part of it (the
     // headline numbers, which the newest point carries, already did) instead
     // of adding a point of its own.
     const cutoff = idx === 0 ? null : scan.completedAt;
-    if (carryDesc) {
+    const resultsFor = (include) => {
+      if (!carryDesc) return (scan.results || []).filter((r) => include(r.promptId?.toString()));
       const effectiveMap = new Map();
       // carryDesc is sorted DESC; we want all scans completedAt <= this scan's
       // completedAt, latest-first so "first seen" wins (carry-forward semantic).
@@ -1105,15 +1374,32 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
         for (const r of (cs.results || [])) {
           const pid = r.promptId?.toString();
           // Same rule as buildEffectiveScan: last DELIVERED result per prompt.
-          if (pid && counts(pid) && !effectiveMap.has(pid) && promptDelivered(r)) effectiveMap.set(pid, r);
+          if (pid && include(pid) && !effectiveMap.has(pid) && promptDelivered(r)) effectiveMap.set(pid, r);
         }
       }
-      pointResults = [...effectiveMap.values()];
-    } else {
-      pointResults = (scan.results || []).filter((r) => counts(r.promptId?.toString()));
-    }
+      return [...effectiveMap.values()];
+    };
+    const pointResults = resultsFor(counts);
     const allPlatforms = pointResults.flatMap((r) => r.platforms || []);
-    value = allPlatforms.length > 0 ? computeWeightedVisibility(allPlatforms) : 0;
+    const value = allPlatforms.length > 0 ? computeWeightedVisibility(allPlatforms) : 0;
+    // Single-prompt refreshes after the newest point, which its numbers include.
+    let refreshedAt = null;
+    if (idx === 0 && carryDesc) {
+      const later = carryDesc.find((cs) => cs.completedAt && cs.completedAt > scan.completedAt && cs.trigger === 'single');
+      if (later) refreshedAt = later.completedAt.toISOString();
+    }
+    // Retest 3 (T13): the score as recorded (see the note above). The newest
+    // point after a single-prompt refresh is the current state (N22), so it
+    // is computed over the non-deleted prompts, refresh included.
+    let recordedValue;
+    if (Number.isFinite(scan.recorded?.visibility) && !refreshedAt) {
+      recordedValue = scan.recorded.visibility;
+    } else if (sameSets) {
+      recordedValue = value;
+    } else {
+      const recPlatforms = resultsFor(countsRecorded).flatMap((r) => r.platforms || []);
+      recordedValue = recPlatforms.length > 0 ? computeWeightedVisibility(recPlatforms) : 0;
+    }
 
     const d = scan.completedAt || scan.startedAt;
     const month = d.toLocaleString('en-US', { month: 'short' });
@@ -1130,27 +1416,21 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
     // delivered answer (carry-forward), competitor moves included. Only the
     // count travels here (the lists made the payload grow with every point,
     // gate B M6); GET scan-details?scanId= serves the list for one scan.
-    const olderScan = scans[idx + 1] || null;
-    const changeCount = carryDesc
-      ? computeChanges(scan, olderScan, carryDesc, { activeIds, hiddenNames }).length
-      : computeChanges(scan, olderScan, null, { activeIds, hiddenNames }).length;
+    // Retest 3 (T1/T10): trendPointChanges, the call scan-details makes for
+    // this point on the same loaded scans (ownBrand for the re-measure across
+    // the counting-rule change). The newest point's count is replaced by the
+    // dashboard list's length (currentStateChanges) in buildDashboardResponse.
+    const changeCount = trendPointChanges(scans, idx, carryDesc, { activeIds, hiddenNames, ownBrand }).length;
 
     // A scan none of whose answers was ranked (the analysis fell back to the
     // regex) is not a fair baseline for rank or visibility deltas (N6).
     const unranked = isUnrankedScan(scan);
 
-    // Single-prompt refreshes after the newest point, which its numbers include.
-    let refreshedAt = null;
-    if (idx === 0 && carryDesc) {
-      const later = carryDesc.find((cs) => cs.completedAt && cs.completedAt > scan.completedAt && cs.trigger === 'single');
-      if (later) refreshedAt = later.completedAt.toISOString();
-    }
-
     // `week` is a server-formatted label kept for older clients; the browser
     // formats `date` in its own time zone (QA S4: these labels were UTC on a
     // page whose date filter was local). `changes` stays [] for older clients.
     return {
-      week: `${month} ${day}${time}`, value, date: d.toISOString(),
+      week: `${month} ${day}${time}`, value, recordedValue, date: d.toISOString(),
       scanId: scan._id ? scan._id.toString() : null,
       trigger: scan.trigger || null,
       changes: [], changeCount, unranked,
@@ -1215,111 +1495,185 @@ function computePlatformStats(latestScan, _domain) {
   });
 }
 
-function generateActionItems(latestScan) {
+// "A", "A and B", "A, B and C".
+function joinNames(names) {
+  const list = names.filter(Boolean);
+  if (list.length > 1) return `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`;
+  return list[0] || '';
+}
+
+// A prompt quoted for a title or a sentence (long prompts shortened).
+function quotePrompt(text) {
+  const t = String(text || '').trim().replace(/\s+/g, ' ');
+  return `"${t.length > 80 ? `${t.slice(0, 77)}...` : t}"`;
+}
+
+function engineName(platformId) {
+  return PLATFORM_DISPLAY.find((pd) => pd.platformId === platformId)?.name || platformId;
+}
+
+function pct(n, d) {
+  return d > 0 ? Math.round((n / d) * 100) : 0;
+}
+
+const ACTION_PROMPTS_MAX = 3;
+const ACTION_CITATION_PROMPTS_MAX = 2;
+
+/**
+ * Action items from the current answers (Retest 3, L13). Each item names the
+ * prompt and the engines it is about, and its `impact` is the headline rate
+ * it would move ("Mention rate 80% → 90%"), computed from these answers. It
+ * used to say "+10% visibility" for every case.
+ *
+ * Advice the brand cannot act on is left out:
+ *  - an answer that names the brand only as the subject of the question
+ *    (`ownSubjectOnly`) is never a gap;
+ *  - a prompt that names the brand itself ("best Pipedrive alternatives",
+ *    "Pipedrive vs HubSpot") gets no "get mentioned" advice: the brand cannot
+ *    publish its way into a list of its own alternatives. It still gets
+ *    citation advice (the brand's page can be the cited source).
+ *
+ * Options: `domain` (own site, for the branded-prompt test and the copy),
+ * `brandName` (display name), `promptTexts` (Map promptId → text, else the
+ * text stored on the result), `hiddenNames` (competitors left out of the copy),
+ * `resolveName` (brand → the competitor table's display name).
+ * Shape (frontend ActionItem): id, priority, title, description, impact,
+ * type, linkedPrompts, platformGap.
+ */
+function generateActionItems(latestScan, {
+  domain = null, brandName = null, promptTexts = null, hiddenNames = [], resolveName = null,
+} = {}) {
   if (!latestScan) return [];
 
-  // F6-03: alias guards `results`/`platforms` once so each filter below
-  // doesn't re-guard. Mongoose subdoc arrays default to [] but legacy or
-  // lean-projected docs may omit the field; this keeps the function pure
-  // and total against either shape.
-  const scanResults = latestScan.results || [];
+  // F6-03: alias guards `results`/`platforms` once.
+  const scanResults = (latestScan.results || []).filter((r) => r && Array.isArray(r.platforms));
+  const label = domain ? extractBrand(domain) : '';
+  const brand = brandName || (label ? label.charAt(0).toUpperCase() + label.slice(1) : 'your brand');
+  const site = domain ? String(domain).replace(/^(https?:\/\/)?(www\.)?/i, '').split('/')[0] : 'your site';
+  const hidden = (Array.isArray(hiddenNames) ? hiddenNames : []).filter((h) => typeof h === 'string' && h.trim());
+  const textOf = (r) => (promptTexts && r.promptId && promptTexts.get(r.promptId.toString())) || r.prompt || '';
+  const nameOf = (raw) => (typeof resolveName === 'function' ? resolveName(raw) : raw) || raw;
+  const branded = (r) => !!domain && isBrandedPrompt(textOf(r), domain);
+
+  // The headline rates the items move (pooled, as computeMetrics counts them).
+  let answers = 0;
+  let mentionedAnswers = 0;
+  let citedMentioned = 0;
+  for (const r of scanResults) {
+    for (const p of r.platforms) {
+      if (p.error) continue;
+      answers++;
+      if (p.mentioned) {
+        mentionedAnswers++;
+        if (p.cited) citedMentioned++;
+      }
+    }
+  }
+
+  // The competitors an answer names instead, most mentioned first.
+  const rivalsOf = (platforms) => {
+    const tally = [];
+    for (const p of platforms) {
+      for (const b of p.brandRanking || []) {
+        if (!b || b.isTargetBrand || typeof b.brandName !== 'string' || !b.brandName.trim()) continue;
+        if (label && isSameBrand(b.brandName, label)) continue;
+        if (hidden.some((h) => isSameBrand(h, b.brandName))) continue;
+        const name = nameOf(b.brandName);
+        const hit = tally.find((t) => isSameBrand(t.name, name));
+        const count = Number.isFinite(b.mentionCount) ? b.mentionCount : 1;
+        if (hit) hit.count += count;
+        else tally.push({ name, count });
+      }
+    }
+    return tally.sort((a, b) => b.count - a.count).map((t) => t.name);
+  };
 
   const items = [];
   let id = 0;
 
-  // Prompts not mentioned on any platform (exclude all-errored prompts)
-  const missingAll = scanResults.filter((r) => {
-    const valid = (r.platforms || []).filter((p) => !p.error);
-    return valid.length > 0 && valid.every((p) => !p.mentioned);
-  });
-  if (missingAll.length > 0) {
+  // ── 1. Not mentioned: one item per prompt, the engines that left the brand out.
+  const gaps = [];
+  for (const r of scanResults) {
+    if (!r.promptId || branded(r)) continue;
+    const missing = r.platforms.filter((p) => !p.error && !p.mentioned && p.ownSubjectOnly !== true);
+    if (missing.length === 0) continue;
+    gaps.push({ r, missing, rivals: rivalsOf(missing) });
+  }
+  gaps.sort((a, b) => b.missing.length - a.missing.length || b.rivals.length - a.rivals.length);
+  for (const { r, missing, rivals } of gaps.slice(0, ACTION_PROMPTS_MAX)) {
+    const engines = joinNames(missing.map((p) => engineName(p.platformId)));
+    const top = rivals.slice(0, 3);
     items.push({
       id: `ai_${id++}`,
       priority: 'high',
-      title: `Create targeted content for ${missingAll.length} unmentioned prompt${missingAll.length > 1 ? 's' : ''}`,
-      description: `Your brand is not mentioned in any AI platform for ${missingAll.length} tracked prompts. Creating comprehensive content targeting these queries can improve visibility.`,
-      impact: `+${Math.min(missingAll.length * 10, 40)}% visibility`,
+      title: `Get ${brand} into the ${engines} answer for ${quotePrompt(textOf(r))}`,
+      description: top.length > 0
+        ? `${engines} named ${joinNames(top)} for this prompt, but not ${brand}. Publish a page that answers this question and compares ${brand} with ${top.length === 1 ? 'it' : 'them'}.`
+        : `${engines} did not name ${brand} for this prompt. Publish a page that answers this question directly.`,
+      impact: `Mention rate ${pct(mentionedAnswers, answers)}% → ${pct(mentionedAnswers + missing.length, answers)}%`,
       type: 'content',
-      linkedPrompts: missingAll.filter((r) => r.promptId).map((r) => r.promptId.toString()),
+      linkedPrompts: [r.promptId.toString()],
+      platformGap: missing.map((p) => p.platformId),
     });
   }
 
-  // Mentioned but not cited (exclude errored platforms).
-  //
-  // F13-02: copy now says "on some platforms for N prompts" instead of the
-  // pre-fix "you are mentioned in N prompts but not cited" — which implied
-  // those prompts had ZERO citations even when they were cited on 2 of 3
-  // platforms. The more honest framing also counts the platform-level
-  // instances (a richer signal than per-prompt presence) for the impact
-  // estimate.
-  // F13-03: linkedPrompts added so UI can deep-link the recommendation to
-  // the affected prompts (parity with the missingAll action item).
-  const mentionedNotCited = scanResults.filter((r) =>
-    (r.platforms || []).some((p) => !p.error && p.mentioned && !p.cited)
-  );
-  if (mentionedNotCited.length > 0) {
-    let mncInstances = 0;
-    for (const r of mentionedNotCited) {
-      for (const p of (r.platforms || [])) {
-        if (!p.error && p.mentioned && !p.cited) mncInstances++;
-      }
-    }
+  // ── 2. Mentioned but not cited: one item per prompt, the engines that name
+  // the brand without linking to its site.
+  const uncited = [];
+  for (const r of scanResults) {
+    if (!r.promptId) continue;
+    const plats = r.platforms.filter((p) => !p.error && p.mentioned && !p.cited);
+    if (plats.length > 0) uncited.push({ r, plats });
+  }
+  uncited.sort((a, b) => b.plats.length - a.plats.length);
+  for (const { r, plats } of uncited.slice(0, ACTION_CITATION_PROMPTS_MAX)) {
+    const engines = joinNames(plats.map((p) => engineName(p.platformId)));
+    const sources = [...new Set(plats.flatMap((p) => (p.citedUrls || []).map((u) => {
+      try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return null; }
+    }).filter(Boolean)))].slice(0, 3);
     items.push({
       id: `ai_${id++}`,
       priority: 'medium',
-      title: 'Add structured data and citations to boost citation rate',
-      description: `On some platforms for ${mentionedNotCited.length} prompt${mentionedNotCited.length > 1 ? 's' : ''} (${mncInstances} platform mention${mncInstances > 1 ? 's' : ''} total), your brand is mentioned but no link back to your site is cited. Adding FAQ schema, clear brand mentions, and authoritative content structure can improve citation rates.`,
-      impact: `+${Math.min(mncInstances * 2, 25)}% citation rate`,
+      title: `Get ${site} cited on ${engines} for ${quotePrompt(textOf(r))}`,
+      description: `${engines} ${plats.length === 1 ? 'mentions' : 'mention'} ${brand} for this prompt but ${plats.length === 1 ? 'does' : 'do'} not link to ${site}.`
+        + (sources.length > 0 ? ` ${plats.length === 1 ? 'It cites' : 'They cite'} ${joinNames(sources)} instead.` : '')
+        + ' Give your page on this topic a direct answer near the top and FAQ schema.',
+      impact: `Citation rate ${pct(citedMentioned, mentionedAnswers)}% → ${pct(citedMentioned + plats.length, mentionedAnswers)}%`,
       type: 'technical',
-      linkedPrompts: mentionedNotCited.filter((r) => r.promptId).map((r) => r.promptId.toString()),
+      linkedPrompts: [r.promptId.toString()],
     });
   }
 
-  // Platform gaps: identify platforms with LOW mention rates across the
-  // tracker, not just any platform that's missing on a single prompt.
-  //
-  // F13-01: pre-fix the recommendation listed EVERY platform that had a gap
-  // on any single prompt — so a platform mentioning own brand 49 of 50 times
-  // (98% rate) was flagged as a "gap platform" the user should "close". Now
-  // we compute per-platform mention rates over the non-errored prompt set
-  // and only flag platforms whose rate is below `PLATFORM_GAP_THRESHOLD`.
+  // ── 3. Engine gaps: an engine that names the brand in fewer than half of
+  // its answers (F13-01), with the prompts it can act on. An engine whose
+  // only misses are branded or subject-only prompts gets no item.
   const PLATFORM_GAP_THRESHOLD = 0.5;
-  const platformStatsMap = new Map(); // platformId → { mentioned, total, promptIds }
+  const perEngine = new Map(); // platformId → { mentioned, total, prompts: [result] }
   for (const r of scanResults) {
-    for (const p of (r.platforms || [])) {
+    for (const p of r.platforms) {
       if (p.error) continue;
-      const stat = platformStatsMap.get(p.platformId) || { mentioned: 0, total: 0, promptIds: [] };
+      const stat = perEngine.get(p.platformId) || { mentioned: 0, total: 0, prompts: [] };
       stat.total++;
       if (p.mentioned) stat.mentioned++;
-      else if (r.promptId) stat.promptIds.push(r.promptId.toString());
-      platformStatsMap.set(p.platformId, stat);
+      else if (r.promptId && p.ownSubjectOnly !== true && !branded(r)) stat.prompts.push(r);
+      perEngine.set(p.platformId, stat);
     }
   }
-  const lowRatePlatforms = [...platformStatsMap.entries()]
-    .filter(([_, s]) => s.total > 0 && (s.mentioned / s.total) < PLATFORM_GAP_THRESHOLD)
-    .map(([pid, s]) => ({ pid, rate: s.mentioned / s.total, promptIds: s.promptIds }));
-
-  if (lowRatePlatforms.length > 0) {
-    const gapPlatformIds = lowRatePlatforms.map((x) => x.pid);
-    const gapNames = gapPlatformIds
-      .map((pid) => PLATFORM_DISPLAY.find((pd) => pd.platformId === pid)?.name || pid)
-      .join(', ');
-    // F13-03: linkedPrompts = union of un-mentioned prompts across the
-    // low-rate platforms (deduped).
-    const linkedPrompts = [...new Set(lowRatePlatforms.flatMap((x) => x.promptIds))];
-    // Worst rate determines impact estimate (more honest than the prior
-    // `gaps.length * 8` heuristic).
-    const worstGap = Math.min(...lowRatePlatforms.map((x) => x.rate));
-    const liftPct = Math.round((PLATFORM_GAP_THRESHOLD - worstGap) * 100);
+  for (const [pid, s] of perEngine) {
+    if (s.total === 0 || s.mentioned / s.total >= PLATFORM_GAP_THRESHOLD || s.prompts.length === 0) continue;
+    const name = engineName(pid);
+    const named = s.prompts.slice(0, 2).map((r) => quotePrompt(textOf(r)));
+    const more = s.prompts.length - named.length;
     items.push({
       id: `ai_${id++}`,
       priority: 'medium',
-      title: `Close platform gaps on ${gapNames}`,
-      description: `${gapNames} ${gapPlatformIds.length === 1 ? 'is' : 'are'} mentioning your brand on fewer than ${Math.round(PLATFORM_GAP_THRESHOLD * 100)}% of tracked prompts. Diversifying content format and structure can help reach those AI platforms.`,
-      impact: `+${Math.min(liftPct, 30)}% cross-platform visibility`,
+      title: `Close the gap on ${name}`,
+      description: `${name} names ${brand} in ${s.mentioned} of ${s.total} prompts.`
+        + ` It leaves ${brand} out of ${more > 0 ? `${named.join(', ')} and ${more} more` : joinNames(named)}.`,
+      impact: `${name} mention rate ${pct(s.mentioned, s.total)}% → ${pct(s.mentioned + s.prompts.length, s.total)}%`,
       type: 'strategy',
-      platformGap: gapPlatformIds,
-      linkedPrompts,
+      platformGap: [pid],
+      linkedPrompts: [...new Set(s.prompts.map((r) => r.promptId.toString()))],
     });
   }
 
@@ -1385,6 +1739,19 @@ function deliveredPromptCount(results) {
   return Array.isArray(results) ? results.filter(promptDelivered).length : 0;
 }
 
+/**
+ * Prompts finished so far from the engine's progress percent (Retest 3,
+ * UX5/R9). runScan reports done engine×prompt steps as a rounded percent and
+ * runs each engine's prompts in order, so done steps / engines = prompts done
+ * per engine. The half point undoes the percent's rounding; 100% = all.
+ */
+function promptsDoneOf(progress, total) {
+  if (!Number.isFinite(total) || total <= 0) return 0;
+  if (!Number.isFinite(progress) || progress <= 0) return 0;
+  if (progress >= 100) return total;
+  return Math.max(0, Math.min(total, Math.floor(((progress + 0.5) * total) / 100)));
+}
+
 // ── Fixed-rate scheduler math ────────────────────────────────────────────────
 // Pure helpers extracted from executeScan so the scheduling contract is
 // property-testable (test plan Phase 2). Behavior-identical to the previous
@@ -1434,6 +1801,124 @@ function advanceLastScannedAt(p, { scanStart, now, timeScale, singlePrompt = fal
   return now;
 }
 
+/**
+ * Retest 3 (T13): record a finished FULL scan's headline numbers on the scan
+ * document (`recorded`), computed exactly as the dashboard headline is at
+ * this moment: the same scans (loadDashboardScans, normalized), the prompts
+ * active now, the same carry-forward view (buildEffectiveScan) and formula
+ * (computeMetrics). Charts and Scan History show this value later, so pausing
+ * a prompt no longer rewrites past scores.
+ * Also returns what the scan notification says (UX5): the score, the change
+ * against the previous full scan (like for like) and the top own-brand
+ * change. Returns null when the scan is not the newest full scan (another one
+ * finished meanwhile) or there is nothing to record. Never throws.
+ */
+// Review round (REVIEW-BE #2): `summary: false` (a scheduled scan, which
+// sends no notification) records the score only: the scans are loaded and
+// normalized for the headline view alone, and no change list is built.
+async function recordFullScanMetrics(tracker, scanId, { summary = true } = {}) {
+  try {
+    const prompts = await AiTrackerPrompt.find({ trackerId: tracker._id }).select('_id active locked lastScannedAt').lean();
+    const activeIds = new Set(prompts.filter((p) => p.active !== false && !p.locked).map((p) => p._id.toString()));
+    const pausedCount = prompts.filter((p) => p.active === false && !p.locked).length;
+    // The dashboard's window anchor (buildDashboardResponse).
+    const oldestNeeded = carryAnchorOf(prompts);
+    const ownBrand = extractBrand(tracker.domain);
+    const { recentScans, carryScans } = await loadDashboardScans(tracker._id, oldestNeeded, { ownBrand, viewOnly: !summary });
+    const latest = recentScans[0];
+    if (!latest || String(latest._id) !== String(scanId)) return null;
+    const hidden = Array.isArray(tracker.dismissedCompetitors) ? tracker.dismissedCompetitors : [];
+    const effective = buildEffectiveScan(carryScans, activeIds, ownBrand, hidden, { legacyCompetitors: latest.competitorResults });
+    const metrics = computeMetrics(effective, activeIds.size, null, tracker.domain);
+    if (!metrics) return null;
+    const recorded = {
+      visibility: metrics.visibility,
+      mentionRate: metrics.mentionRate,
+      citationRate: metrics.citationRate,
+      shareOfVoice: metrics.shareOfVoice,
+      averagePosition: metrics.averagePosition,
+      avgSentiment: metrics.avgSentiment,
+      totalCitationCount: metrics.totalCitationCount,
+      promptCount: activeIds.size,
+      pausedCount,
+    };
+    await AiTrackerScan.updateOne({ _id: scanId }, { $set: { recorded } });
+    if (!summary) return { recorded, previousVisibility: null, topChange: null };
+
+    // The previous full scan's score over the same prompts (the trend
+    // point's like-for-like value, which the dashboard delta uses).
+    const previous = recentScans[1] || null;
+    const before = previous
+      ? buildEffectiveScan(carryScans, activeIds, ownBrand, hidden, { atOrBefore: previous.completedAt })
+      : null;
+    const beforePlatforms = before ? before.results.flatMap((r) => r.platforms || []) : [];
+    const previousVisibility = beforePlatforms.length > 0 ? computeWeightedVisibility(beforePlatforms) : null;
+    const tableNames = (effective.competitorResults || []).filter((c) => !c.isOwn).map((c) => c.name);
+    const changes = computeChanges(
+      { results: effective.results, completedAt: latest.completedAt, competitorResults: latest.competitorResults },
+      previous, carryScans,
+      { activeIds, hiddenNames: hidden, ownBrand, brandName: brandDisplayName(effective.results, tracker.domain), resolveName: tableNameResolver(tableNames) },
+    );
+    return { recorded, previousVisibility, topChange: topOwnChange(changes) };
+  } catch (err) {
+    console.error(`[ai-tracker-scan] recording scan metrics failed for tracker ${tracker?._id}:`, err.message);
+    return null;
+  }
+}
+
+// The own-brand change a notification leads with: a real loss first, then a
+// rank drop, a lost citation, a gain, a rank gain, a new citation, a rule note.
+function topOwnChange(changes) {
+  const rankOf = (c) => {
+    // A counting-rule note is not a move: never the "top change".
+    if (c.kind === 'rule') return 6;
+    if (c.type === 'lost') return 0;
+    if (c.type === 'declined' && c.kind !== 'citation_lost') return 1;
+    if (c.kind === 'citation_lost') return 2;
+    if (c.type === 'gained') return 3;
+    if (c.type === 'improved') return 4;
+    if (c.type === 'new_citation') return 5;
+    return 6;
+  };
+  // A re-counted rank (kind 'rule' on a rank item) never headlines a
+  // notification: it is not a move, and "rank dropped" would say it was.
+  const own = (changes || []).filter((c) => c.own && !(c.kind === 'rule' && c.type !== 'lost'));
+  if (own.length === 0) return null;
+  return own.reduce((best, c) => (rankOf(c) < rankOf(best) ? c : best), own[0]);
+}
+
+/**
+ * The scan_ready notification body (UX5). "“Pipedrive AI Visibility”: 5 of 5
+ * prompts answered. Visibility 61/100, down 5. Top change: rank dropped on
+ * Perplexity for “best CRM software for sales teams”." The summary is left
+ * out when it could not be computed.
+ */
+function scanReadyBody(name, answered, total, summary) {
+  const parts = [`“${name}”: ${answered} of ${total} prompt${total === 1 ? '' : 's'} answered.`];
+  if (summary && summary.recorded && Number.isFinite(summary.recorded.visibility)) {
+    const v = summary.recorded.visibility;
+    const prev = summary.previousVisibility;
+    const delta = Number.isFinite(prev) ? v - prev : null;
+    const move = delta == null ? '' : delta > 0 ? `, up ${delta}` : delta < 0 ? `, down ${-delta}` : ', no change';
+    parts.push(`Visibility ${v}/100${move}.`);
+  }
+  const c = summary?.topChange;
+  if (c) {
+    const on = c.platform ? ` on ${c.platform}` : '';
+    const what = c.kind === 'rule' ? `no longer counted${on}`
+      : c.kind === 'citation_lost' ? `page no longer cited${on}`
+      : c.type === 'lost' ? `mention lost${on}`
+      : c.type === 'gained' ? `now mentioned${on}`
+      : c.type === 'improved' ? `rank up${on}`
+      : c.type === 'declined' ? `rank dropped${on}`
+      : c.type === 'new_citation' ? `new citation${on}`
+      : null;
+    if (what) parts.push(`Top change: ${what}${c.prompt ? ` for “${c.prompt}”` : ''}.`);
+  }
+  if (parts.length === 1) parts.push('Open it to see what changed.');
+  return parts.join(' ');
+}
+
 async function executeScan(trackerId, userId = null, { force = false, promptIds = null, costAction = 'trackerRefreshAll', bill = true, trigger = null } = {}) {
   // promptIds  → restrict this run to specific prompts (Phase 8 single on-demand
   //              refresh). Implies force semantics for those prompts.
@@ -1461,6 +1946,9 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
           // What this run covers (QA retest 2, N22), whoever started it.
           scanScope: singlePrompt ? 'single' : 'all',
           scanPromptId: singlePrompt && promptIds.length === 1 && isValidObjectId(String(promptIds[0])) ? promptIds[0] : null,
+          // Retest 3 (UX5/R9): per-prompt progress; the total is set once the
+          // prompts of this run are known (step 6).
+          scanStartedAt: new Date(), scanPromptsDone: 0, scanPromptsTotal: null,
         },
       },
       { new: true }
@@ -1595,7 +2083,14 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       try {
         const { transactionId } = await creditService.preDeduct(
           orgId, userId, estimatedCredits,
-          'aiTrackerScan', { feature: 'aiTrackerScan', trackerId: trackerId.toString(), estimatedCredits, workspaceId: tracker.workspaceId?.toString() }
+          'aiTrackerScan', {
+            feature: 'aiTrackerScan', trackerId: trackerId.toString(), estimatedCredits, workspaceId: tracker.workspaceId?.toString(),
+            // Retest 3 (T2): what the credit history labels the row with
+            // ("AI Tracker scan (5 prompts)", "AI Tracker refresh (1 prompt)").
+            scope: costAction === 'trackerRefreshSingle' ? 'single' : 'all',
+            promptCount,
+            trackerName: tracker.name || tracker.domain,
+          }
         );
         creditTxId = transactionId;
       } catch (creditErr) {
@@ -1670,13 +2165,17 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       trackerId: trackerId?.toString(),
     };
 
+    // Retest 3 (UX5/R9): the prompts of this run, for "2 of 5 prompts".
+    const promptsTotal = prompts.length;
+    await AiTracker.findByIdAndUpdate(trackerId, { $set: { scanPromptsTotal: promptsTotal, scanPromptsDone: 0 } });
+
     const { results, competitorResults, detectedBrands, availablePlatformIds, telemetry } = await runScan(
       tracker,
       prompts,
       [], // competitors auto-detected by scan engine
       async (progress, platformStatuses) => {
         await AiTracker.findByIdAndUpdate(trackerId, {
-          $set: { scanProgress: progress, platformStatuses },
+          $set: { scanProgress: progress, platformStatuses, scanPromptsDone: promptsDoneOf(progress, promptsTotal) },
         });
       },
       costCtx
@@ -1879,10 +2378,21 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       `scanId=${scanDocId}`
     );
 
+    // ── 10a. Retest 3 (T13): a finished FULL scan records its headline
+    // numbers (the prompts active now), so later pauses never rewrite them.
+    // Never throws (recordFullScanMetrics catches): the results are saved.
+    // Review round (REVIEW-BE #2): the change list behind the notification
+    // is built only when a notification is sent (not for scheduled scans).
+    const summary = !singlePrompt && engineRan && !nothingDelivered
+      ? await recordFullScanMetrics(tracker, scan._id, { summary: scanTrigger !== 'cron' })
+      : null;
+
     // ── 10b. QA M14: tell the person who started the scan, in the app, that it
     // finished. (The summary email below needs SMTP and goes to the owner.)
     // Scheduled runs stay quiet: a notification every day would be noise.
     // notificationService.emit never throws or rejects.
+    // Retest 3 (UX5/N15): a full scan's notification gives the score, its
+    // move since the previous scan and the top change for your brand.
     if (scanTrigger !== 'cron' && engineRan) {
       const notifyUserId = userId || ws?.userId;
       const link = ws?.workspaceNumber ? `/workspace/${ws.workspaceNumber}/ai-tracker?monitor=${trackerId}` : '';
@@ -1890,7 +2400,7 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       const answered = deliveredPromptCount(results);
       void notificationService.emit(nothingDelivered
         ? { userId: notifyUserId, type: 'tracker.scan_failed', title: 'AI Tracker scan didn’t finish', body: `No AI engine answered for “${name}”, so nothing was charged. Open it to scan again.`, link }
-        : { userId: notifyUserId, type: 'tracker.scan_ready', title: 'AI Tracker scan finished', body: `“${name}”: ${answered} of ${prompts.length} prompt${prompts.length === 1 ? '' : 's'} answered. Open it to see what changed.`, link });
+        : { userId: notifyUserId, type: 'tracker.scan_ready', title: 'AI Tracker scan finished', body: scanReadyBody(name, answered, prompts.length, summary), link });
     }
 
     // ── 11. Send scan summary email to workspace owner
@@ -1958,7 +2468,7 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
           const metrics = computeMetrics(fakeScan, allActivePrompts.length, undefined, tracker.domain) || {};
           // Platform stats reflect only current scan (represents actual API calls made this run)
           const platStats = computePlatformStats({ results, competitorResults: competitorResults || [] }, tracker.domain);
-          const actionItems = generateActionItems(fakeScan);
+          const actionItems = generateActionItems(fakeScan, { domain: tracker.domain });
           const sortedCompetitors = [...(competitorResults || [])].sort((a, b) => b.visibility - a.visibility);
 
           // Sentiment label
@@ -2137,7 +2647,14 @@ const SCAN_ANSWERS_ONLY = 'results.promptId results.platforms.platformId results
 // prompt's latest answer (carry-forward), so every aggregate uses it.
 const FULL_SCAN = { trigger: { $ne: 'single' } };
 
-async function loadDashboardScans(trackerId, oldestNeeded) {
+// `ownBrand` (optional): when given, every loaded scan is normalized for
+// reading (normalizeScansInPlace, Retest 3 T4) after the answers are patched,
+// so every brand name served or compared is canonical and merged.
+// Review round (REVIEW-BE #2): `viewOnly: true` (recordFullScanMetrics for a
+// scheduled scan) loads and normalizes only what the headline reads: the
+// scans holding each prompt's latest delivered answer. No compared answers
+// (no change list is built) and no other scan is normalized.
+async function loadDashboardScans(trackerId, oldestNeeded, { ownBrand = null, viewOnly = false } = {}) {
   // recentScans: the TREND_POINTS most recent FULL scans (legacy scans have
   // no trigger and count as full). A monitor whose only delivered runs are
   // single refreshes (its first scan failed) falls back to every run.
@@ -2186,25 +2703,110 @@ async function loadDashboardScans(trackerId, oldestNeeded) {
       if (text) seenText.add(text);
     }
   }
-  if (needAnswers.size > 0) {
-    const withAnswers = await AiTrackerScan.find({ _id: { $in: [...needAnswers] } })
-      .select(SCAN_ANSWERS_ONLY).lean();
-    const byId = new Map(withAnswers.map((s) => [s._id.toString(), s]));
-    // recentScans may share scan objects with carryScans; patch each once.
-    for (const scan of new Set([...carryScans, ...recentScans])) {
-      const full = byId.get(scan._id.toString());
-      if (!full) continue;
-      (scan.results || []).forEach((r, i) => {
-        const fr = full.results?.[i];
-        if (!fr || String(fr.promptId) !== String(r.promptId)) return;
-        (r.platforms || []).forEach((pl, j) => {
-          const fp = fr.platforms?.[j];
-          if (fp && fp.platformId === pl.platformId && typeof fp.aiResponse === 'string') pl.aiResponse = fp.aiResponse;
-        });
+  // Retest 3 (T1): the answers the change list compares with. "Changes since
+  // last scan" compares each prompt's current answer with its previous
+  // delivered answer before the latest full scan; across the counting-rule
+  // change that answer is re-measured from its text (remeasurePlatform), and
+  // both sides need their text so their brand lists are cleaned by the same
+  // rule (no "Gmail left" because only one side was cleaned). The same for a
+  // trend point whose answers cross the rule change, so its changeCount and
+  // GET scan-details?scanId= count alike.
+  if (viewOnly) {
+    if (needAnswers.size > 0) await patchAnswers(carryScans, needAnswers);
+    if (ownBrand) normalizeScans(carryScans.filter((s) => needAnswers.has(s._id.toString())), ownBrand);
+    return { recentScans, carryScans };
+  }
+  for (const id of comparedAnswerScanIds(recentScans, carryScans)) needAnswers.add(id);
+  if (needAnswers.size > 0) await patchAnswers(new Set([...carryScans, ...recentScans]), needAnswers);
+  if (ownBrand) normalizeScans([...new Set([...carryScans, ...recentScans])], ownBrand);
+  return { recentScans, carryScans };
+}
+
+/**
+ * Read back the answer text (aiResponse) of the scans in `scanIds` and patch
+ * it into the matching lean scan objects of `scans` (results and platforms
+ * matched by index, promptId and platformId).
+ */
+async function patchAnswers(scans, scanIds) {
+  const ids = [...scanIds];
+  if (ids.length === 0) return;
+  const withAnswers = await AiTrackerScan.find({ _id: { $in: ids } }).select(SCAN_ANSWERS_ONLY).lean();
+  const byId = new Map(withAnswers.map((s) => [s._id.toString(), s]));
+  // Scan objects may be shared between lists; patch each once.
+  for (const scan of scans) {
+    const full = byId.get(scan._id.toString());
+    if (!full) continue;
+    (scan.results || []).forEach((r, i) => {
+      const fr = full.results?.[i];
+      if (!fr || String(fr.promptId) !== String(r.promptId)) return;
+      (r.platforms || []).forEach((pl, j) => {
+        const fp = fr.platforms?.[j];
+        if (fp && fp.platformId === pl.platformId && typeof fp.aiResponse === 'string') pl.aiResponse = fp.aiResponse;
       });
+    });
+  }
+}
+
+// True when some engine's answer was measured by a different counting rule
+// in `a` than in `b` (rankMethod; Retest 3, T1).
+// Review round (REVIEW-BE #4): a pair with a degraded (regex fallback) answer
+// is never compared for mentions or ranks (computeChanges), so it is no rule
+// change either: its answers are not loaded for a re-measure.
+function crossesRuleChange(a, b) {
+  for (const p of a?.platforms || []) {
+    if (p.error || p.analysisDegraded) continue;
+    const q = (b?.platforms || []).find((x) => x.platformId === p.platformId);
+    if (q && !q.error && !q.analysisDegraded && (q.rankMethod || null) !== (p.rankMethod || null)) return true;
+  }
+  return false;
+}
+
+/**
+ * Retest 3 (T1): ids of the scans whose answer text computeChanges needs:
+ *  - for the newest point (the "Changes since last scan" list), the scan
+ *    holding each prompt's previous delivered answer before it;
+ *  - for every trend point, when a prompt's answer and its previous answer
+ *    were measured by different rules, both scans (the previous one is
+ *    re-measured; both lists are cleaned with their text).
+ * Each prompt's delivered results are indexed once (newest first).
+ */
+function comparedAnswerScanIds(recentScans, carryScans) {
+  const ids = new Set();
+  const byPrompt = new Map();
+  for (const scan of carryScans || []) {
+    for (const r of scan.results || []) {
+      const pid = r.promptId?.toString();
+      if (!pid || !promptDelivered(r) || !scan.completedAt) continue;
+      if (!byPrompt.has(pid)) byPrompt.set(pid, []);
+      byPrompt.get(pid).push({ scan, r });
     }
   }
-  return { recentScans, carryScans };
+  const previousOf = (pid, before) => (byPrompt.get(pid) || []).find((e) => e.scan.completedAt < before) || null;
+  (recentScans || []).forEach((point, idx) => {
+    if (!point?.completedAt) return;
+    for (const r of point.results || []) {
+      const pid = r.promptId?.toString();
+      if (!pid || !promptDelivered(r)) continue;
+      const prev = previousOf(pid, point.completedAt);
+      if (!prev) continue;
+      if (idx === 0) ids.add(prev.scan._id.toString());
+      if (crossesRuleChange(r, prev.r)) {
+        ids.add(prev.scan._id.toString());
+        ids.add(point._id.toString());
+      }
+    }
+  });
+  // The newest point's current view also holds refreshed and carried
+  // answers: their previous answers before the latest full scan.
+  const latest = recentScans?.[0];
+  if (latest?.completedAt) {
+    for (const [pid, list] of byPrompt) {
+      if (list[0].scan.completedAt < latest.completedAt) continue;
+      const prev = previousOf(pid, latest.completedAt);
+      if (prev) ids.add(prev.scan._id.toString());
+    }
+  }
+  return ids;
 }
 
 // buildEffectiveScan (services/aiTrackerView): each active prompt's latest
@@ -2258,6 +2860,21 @@ async function scheduleNewPromptScan(trackerId, tierInfo) {
   );
 }
 
+/**
+ * The dashboard's carry-forward anchor: the oldest lastScannedAt among the
+ * active, unlocked prompts, clamped to 90 days (F18-03), or null. Shared with
+ * getScanDetails (Retest 3, T10) so both read the same scans.
+ */
+function carryAnchorOf(prompts) {
+  const activePrompts = (prompts || []).filter((p) => p.active !== false && !p.locked && p.lastScannedAt);
+  const NINETY_DAYS_AGO = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+  let oldestNeeded = activePrompts.length > 0
+    ? activePrompts.reduce((min, p) => (p.lastScannedAt < min ? p.lastScannedAt : min), activePrompts[0].lastScannedAt)
+    : null;
+  if (oldestNeeded && oldestNeeded < NINETY_DAYS_AGO) oldestNeeded = NINETY_DAYS_AGO;
+  return oldestNeeded;
+}
+
 async function buildDashboardResponse(tracker) {
   // F20-01: include locked prompts too. The ManagePromptsView component
   // imports and renders LockedSectionBanner + LockedBadge (components/ManagePromptsView.tsx:409-446)
@@ -2275,6 +2892,12 @@ async function buildDashboardResponse(tracker) {
     prompts.filter((p) => p.active !== false && !p.locked).map((p) => p._id.toString()),
   );
   const activePromptCount = activeIds.size;
+  // Retest 3 (T13): paused prompts (inactive, unlocked) are left out of the
+  // headline and the deltas ("Excludes N paused prompts"), and the scores of
+  // past scans as recorded fall back to every non-deleted prompt (active +
+  // paused) for scans from before scores were stored.
+  const pausedPromptCount = prompts.filter((p) => p.active === false && !p.locked).length;
+  const recordedIds = new Set(prompts.filter((p) => !p.locked).map((p) => p._id.toString()));
 
   // carryScans: anchored on oldest lastScannedAt so carry-forward never loses slow-frequency prompts.
   // A monthly prompt last scanned 30 days ago will always be found, regardless of scan volume since then.
@@ -2288,13 +2911,11 @@ async function buildDashboardResponse(tracker) {
   // stale lastScannedAt doesn't widen the carryScans window unnecessarily.
   // Locked prompts still appear in `trackedPrompts` for the ManagePromptsView
   // archive section; only the anchor calculation excludes them.
-  const activePrompts = prompts.filter(p => p.active !== false && !p.locked && p.lastScannedAt);
-  const NINETY_DAYS_AGO = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
-  let oldestNeeded = activePrompts.length > 0
-    ? activePrompts.reduce((min, p) => p.lastScannedAt < min ? p.lastScannedAt : min, activePrompts[0].lastScannedAt)
-    : null;
-  if (oldestNeeded && oldestNeeded < NINETY_DAYS_AGO) oldestNeeded = NINETY_DAYS_AGO;
-  const { recentScans, carryScans } = await loadDashboardScans(tracker._id, oldestNeeded);
+  const oldestNeeded = carryAnchorOf(prompts);
+  // Retest 3 (T4): the scans come back normalized for reading (canonical,
+  // merged brand names; rank, rankTotal and ownSubjectOnly derived).
+  const ownBrand = extractBrand(tracker.domain);
+  const { recentScans, carryScans } = await loadDashboardScans(tracker._id, oldestNeeded, { ownBrand });
   // F18-08 (documented residual): dashboard trend chart is bounded to
   // `recentScans.length` (≤12) while per-prompt charts in trackedPrompts
   // can extend to `carryScans.length` (≥12 when slow-frequency prompts
@@ -2310,7 +2931,6 @@ async function buildDashboardResponse(tracker) {
   // be a one-prompt refresh or a scheduled run that scanned only the due
   // prompts, and the competitor table, platform breakdown, share of voice and
   // action items built from it described only those prompts.
-  const ownBrand = extractBrand(tracker.domain);
   const hiddenCompetitors = Array.isArray(tracker.dismissedCompetitors) ? tracker.dismissedCompetitors : [];
   const effective = latestScan
     ? buildEffectiveScan(carryScans, activeIds, ownBrand, hiddenCompetitors, { legacyCompetitors: latestScan.competitorResults })
@@ -2339,9 +2959,12 @@ async function buildDashboardResponse(tracker) {
   }
   // The brand's display name ("Pipedrive", not the domain label "pipedrive").
   const displayName = brandDisplayName(effective?.results || [], tracker.domain);
-  const trackedPrompts = formatTrackedPrompts(prompts, effective, previousScan, carryScans, tracker.domain);
   const formattedCompetitors = formatCompetitors(effective, effectiveBefore, tracker.domain);
   for (const c of formattedCompetitors) if (c.isOwn && displayName) c.name = displayName;
+  // Retest 3 (T4/T15): one name per brand everywhere the dashboard names it
+  // (chips, rankings, changes): the competitor table's display name.
+  const resolveName = tableNameResolver(formattedCompetitors.filter((c) => !c.isOwn).map((c) => c.name));
+  const trackedPrompts = formatTrackedPrompts(prompts, effective, previousScan, carryScans, tracker.domain, { resolveName, hiddenNames: hiddenCompetitors });
 
   // Merge in tracked competitors (created via POST /competitors). The dashboard
   // previously surfaced only auto-discovered ones (with synthetic `auto-N` ids),
@@ -2353,10 +2976,19 @@ async function buildDashboardResponse(tracker) {
   // but keeps the scan metrics from the auto entry.
   try {
     const trackedComps = await AiTrackerCompetitor.find({ trackerId: tracker._id })
+      .sort({ _id: 1 }) // oldest first: it stands for a brand tracked twice
       .select('_id name isOwn')
       .lean();
     for (const tc of trackedComps) {
-      const existingIdx = formattedCompetitors.findIndex((c) => !c.isTracked && isSameBrand(c.name || '', tc.name || ''));
+      // Retest 3 (R13): a tracked row that is the own brand or domain (added
+      // before addCompetitor refused them) is not a competitor: it showed as
+      // a second "You" row with no Untrack.
+      if (tc.isOwn || isOwnBrandName(tc.name, tracker.domain)) continue;
+      // Fix round (VERIFY-3 #5): a second tracked row of a brand already
+      // shown ("salesflare" tracked before R14 next to "Salesflare") is not a
+      // second row of zeros: the first tracked row (oldest) stands for it.
+      if (formattedCompetitors.some((c) => c.isTracked && isSameBrand(c.name || '', tc.name || ''))) continue;
+      const existingIdx = formattedCompetitors.findIndex((c) => !c.isTracked && !c.isOwn && isSameBrand(c.name || '', tc.name || ''));
       if (existingIdx !== -1) {
         // Collision: replace the auto entry's synthetic id with the real one,
         // mark as tracked, preserve metrics.
@@ -2385,31 +3017,13 @@ async function buildDashboardResponse(tracker) {
     console.error('[ai-tracker] failed to merge tracked competitors:', err.message);
   }
 
-  // QA retest 2 (N22): "Changes since last scan" = the current state (each
-  // prompt's latest answer, single refreshes included) against the state
-  // before the latest FULL scan. A refresh used to become "the last scan":
-  // the panel then listed only its prompt's changes (2 instead of 17), and a
-  // second refresh compared with the first one 3 minutes earlier ("No
-  // changes detected").
-  const refreshedIds = new Set();
-  if (latestScan) {
-    const seen = new Set();
-    for (const scan of carryScans) {
-      for (const r of scan.results || []) {
-        const pid = r.promptId?.toString();
-        if (!pid || seen.has(pid) || !activeIds.has(pid) || !promptDelivered(r)) continue;
-        seen.add(pid);
-        if (scan.trigger === 'single' && scan.completedAt > latestScan.completedAt) refreshedIds.add(pid);
-      }
-    }
-  }
-  // The scan-wide "X gained N mentions" items stay the latest full scan's
-  // against the previous full scan (a refresh does not make them stale).
-  const currentView = latestScan && effective
-    ? { results: effective.results, completedAt: latestScan.completedAt, competitorResults: latestScan.competitorResults }
-    : latestScan;
-  const changes = computeChanges(currentView, previousScan, carryScans, { activeIds, hiddenNames: hiddenCompetitors, refreshedIds });
-  const trendData = computeTrendData(recentScans, carryScans, activeIds, hiddenCompetitors, tracker.domain);
+  // "Changes since last scan" (QA retest 2 N22, Retest 3 T1): the current
+  // state against the state before the latest FULL scan. See
+  // currentStateChanges.
+  const changes = currentStateChanges(latestScan, previousScan, carryScans, effective, {
+    activeIds, hiddenNames: hiddenCompetitors, ownBrand, brandName: displayName, resolveName,
+  });
+  const trendData = computeTrendData(recentScans, carryScans, activeIds, hiddenCompetitors, tracker.domain, { recordedIds });
   // The latest point is the headline's own moment: give it the exact headline
   // numbers (the per-point share of voice uses a lighter tally).
   const lastPoint = trendData[trendData.length - 1];
@@ -2419,7 +3033,17 @@ async function buildDashboardResponse(tracker) {
       avgSentiment: metrics.avgSentiment, averagePosition: metrics.averagePosition, totalCitationCount: metrics.totalCitationCount,
     });
   }
-  const actionItems = generateActionItems(effective);
+  // Retest 3 (T10): the newest point IS the current state (N22: its score
+  // already includes later single refreshes), so its count is the list above
+  // ("16 changes detected"). It counted the raw full scan instead, which
+  // ignored a refreshed prompt's newer answer ("17 changes").
+  if (lastPoint && latestScan && lastPoint.scanId === String(latestScan._id)) lastPoint.changeCount = changes.length;
+  // Retest 3 (L13): specific, prompt-linked items; prompts that name the
+  // brand and subject-only answers give no "get mentioned" advice.
+  const actionItems = generateActionItems(effective, {
+    domain: tracker.domain, brandName: displayName, hiddenNames: hiddenCompetitors, resolveName,
+    promptTexts: new Map(prompts.map((p) => [p._id.toString(), p.prompt])),
+  });
   const platformStats = computePlatformStats(effective, tracker.domain);
   const refreshAllAt = await refreshAllCooldownUntil(tracker._id);
 
@@ -2444,6 +3068,8 @@ async function buildDashboardResponse(tracker) {
     // scan to compute aggregates from) and `trackedPrompts` is empty
     // (formatTrackedPrompts only emits entries from the latest scan results).
     activePromptCount,
+    // Retest 3 (T13): paused prompts left out of the headline and deltas.
+    pausedPromptCount,
     availablePlatformIds: computeAvailablePlatformIds(tracker),
     trackedPrompts,
     competitors: formattedCompetitors,
@@ -3049,6 +3675,27 @@ function computeAvailablePlatformIds(tracker) {
   return env.filter((id) => dm.includes(id));
 }
 
+// The scan-status body (both route families). Retest 3 (UX5/R9): plus the
+// per-prompt progress of the running scan (null when none runs).
+// The per-prompt progress of no run (set when a scan is queued).
+const CLEAR_SCAN_PROGRESS = { scanPromptsDone: null, scanPromptsTotal: null, scanStartedAt: null };
+
+function scanStatusBody(tracker) {
+  const progress = AiTracker.scanProgressFields(tracker);
+  return {
+    status: tracker.scanStatus,
+    progress: tracker.scanProgress,
+    platformStatuses: tracker.platformStatuses || [],
+    availablePlatformIds: computeAvailablePlatformIds(tracker),
+    scanScope: tracker.scanScope || 'all',
+    scanPromptId: tracker.scanPromptId ? tracker.scanPromptId.toString() : null,
+    promptsDone: progress.scanPromptsDone,
+    promptsTotal: progress.scanPromptsTotal,
+    startedAt: progress.scanStartedAt,
+    ...(tracker.scanError ? { error: tracker.scanError } : {}),
+  };
+}
+
 const getScanStatus = async (req, res) => {
   try {
     const workspace = req.workspace;
@@ -3056,15 +3703,7 @@ const getScanStatus = async (req, res) => {
     const tracker = await resolveTracker(workspace, res);
     if (!tracker) return;
 
-    res.json({
-      status: tracker.scanStatus,
-      progress: tracker.scanProgress,
-      platformStatuses: tracker.platformStatuses || [],
-      availablePlatformIds: computeAvailablePlatformIds(tracker),
-      scanScope: tracker.scanScope || 'all',
-      scanPromptId: tracker.scanPromptId ? tracker.scanPromptId.toString() : null,
-      ...(tracker.scanError ? { error: tracker.scanError } : {}),
-    });
+    res.json(scanStatusBody(tracker));
   } catch (err) {
     console.error('getScanStatus error:', err.message);
     res.status(500).json({ error: 'Failed to fetch scan status' });
@@ -3144,7 +3783,9 @@ const triggerScan = async (req, res) => {
 
     // Set to pending — executeScan atomically claims it to prevent double-execution
     await AiTracker.findByIdAndUpdate(tracker._id, {
-      $set: { scanStatus: 'pending', scanProgress: 0, scanError: null, scanScope: 'all', scanPromptId: null },
+      // Fix round (VERIFY-3 #7): the previous run's progress is cleared, so a
+      // poll before executeScan claims the monitor never reads "5 of 5".
+      $set: { scanStatus: 'pending', scanProgress: 0, scanError: null, scanScope: 'all', scanPromptId: null, ...CLEAR_SCAN_PROGRESS },
     });
 
     // executeScan handles its own errors via Phase H; the .catch here only
@@ -3216,7 +3857,8 @@ const refreshPrompt = async (req, res) => {
     // QA retest 2 (N22): the run covers one prompt; the UI keeps the
     // dashboard and shows the refresh on that prompt only.
     await AiTracker.findByIdAndUpdate(tracker._id, {
-      $set: { scanStatus: 'pending', scanProgress: 0, scanError: null, scanScope: 'single', scanPromptId: prompt._id },
+      // Fix round (VERIFY-3 #7): see triggerScan.
+      $set: { scanStatus: 'pending', scanProgress: 0, scanError: null, scanScope: 'single', scanPromptId: prompt._id, ...CLEAR_SCAN_PROGRESS },
     });
 
     executeScan(tracker._id, req.user?.userId, {
@@ -3593,14 +4235,61 @@ function hiddenMatches(tracker, name) {
   return (tracker.dismissedCompetitors || []).filter((h) => h === name || isSameBrand(h, name));
 }
 
+/**
+ * Retest 3 (R13): is this name the monitor's own brand or domain?
+ * "pipedrive", "Pipedrive CRM", "pipedrive.com", "https://www.pipedrive.com/en"
+ * are all Pipedrive for a pipedrive.com monitor. A name that looks like a
+ * domain or URL is compared by its brand label too.
+ */
+function isOwnBrandName(name, domain) {
+  if (typeof name !== 'string' || !name.trim() || !domain) return false;
+  const own = extractBrand(domain);
+  if (!own) return false;
+  const raw = name.trim();
+  // A short label ("go" of go.com) must match whole: as a word it is part of
+  // other brands' names ("Go High Level").
+  if (own.length < 4) {
+    if (normalizeBrandKey(raw) === normalizeBrandKey(own) || normalizeBrandKey(canonicalBrandName(raw)) === normalizeBrandKey(own)) return true;
+  } else if (isSameBrand(raw, own) || isSameBrand(canonicalBrandName(raw), own)) {
+    return true;
+  }
+  // A domain or URL ("pipedrive.com", "www.pipedrive.com/blog").
+  if (/^(https?:\/\/)?[^\s/]+\.[a-z]{2,}([/:?#].*)?$/i.test(raw)) {
+    const label = extractBrand(raw);
+    if (label && label.toLowerCase() === own.toLowerCase()) return true;
+  }
+  return false;
+}
+
 // POST …/competitors {name}: track a competitor. Tracking a brand the user
-// had hidden shows it again.
+// had hidden shows it again. Tracking costs nothing.
+// Retest 3 (R13/R14): the own brand or domain is refused (400 OWN_BRAND; it
+// was accepted and showed as a second "You" row), and so is a second spelling
+// of a brand already tracked (409 ALREADY_TRACKED; "salesflare" was accepted
+// next to "Salesflare": only the exact name was unique).
 const addCompetitor = async (req, res) => {
   try {
     const tracker = await resolveRouteTracker(req, res);
     if (!tracker) return;
     const name = readCompetitorName(req, res);
     if (!name) return;
+
+    if (isOwnBrandName(name, tracker.domain)) {
+      // The own row's name, as the dashboard shows it ("Pipedrive").
+      const latest = await AiTrackerScan.findOne({ trackerId: tracker._id, status: 'ready' })
+        .sort({ completedAt: -1 }).select('results.platforms.brandRanking results.platforms.error').lean();
+      const display = brandDisplayName(latest?.results || [], tracker.domain);
+      return res.status(400).json({
+        error: `${name} is your own brand. It already shows as ${display} (you).`,
+        code: 'OWN_BRAND',
+      });
+    }
+    const tracked = await AiTrackerCompetitor.find({ trackerId: tracker._id }).select('name').lean();
+    const same = tracked.find((c) => typeof c.name === 'string'
+      && (c.name.toLowerCase() === name.toLowerCase() || isSameBrand(c.name, name) || isSameBrand(canonicalBrandName(c.name), canonicalBrandName(name))));
+    if (same) {
+      return res.status(409).json({ error: `${same.name} is already tracked.`, code: 'ALREADY_TRACKED' });
+    }
 
     const doc = await AiTrackerCompetitor.create({ trackerId: tracker._id, name, isOwn: false });
     const unhide = hiddenMatches(tracker, name);
@@ -3610,7 +4299,7 @@ const addCompetitor = async (req, res) => {
     res.status(201).json({ id: doc._id.toString(), name: doc.name });
   } catch (err) {
     if (err.code === 11000) {
-      return res.status(409).json({ error: 'This competitor is already being tracked' });
+      return res.status(409).json({ error: `${(req.body?.name || 'This competitor').toString().trim().slice(0, COMPETITOR_NAME_MAX)} is already tracked.`, code: 'ALREADY_TRACKED' });
     }
     console.error('addCompetitor error:', err.message);
     res.status(500).json({ error: 'Failed to add competitor' });
@@ -3766,6 +4455,43 @@ const bulkUpdatePrompts = async (req, res) => {
 
 // ─── GET /:wn/ai-tracker/monitors ────────────────────────────────────────
 
+/**
+ * Retest 3 (UX4): each monitor's visibility score for its card: the score
+ * its latest full scan recorded at completion (`recorded.visibility`, the
+ * dashboard headline of that moment). A scan from before scores were
+ * recorded falls back to the weighted visibility of that scan's own answers
+ * (a full scan asks every active prompt). Monitors with no full scan are left
+ * out (null on the card). Map of trackerId → score.
+ */
+async function monitorVisibilities(trackerIds) {
+  const out = new Map();
+  if (!Array.isArray(trackerIds) || trackerIds.length === 0) return out;
+  // Review round (REVIEW-BE #5): one indexed point read per monitor
+  // ({ trackerId, status, completedAt } index, newest first, stops at the
+  // first full scan), projecting only the recorded score. The aggregation
+  // ($match on the unindexed trigger, $sort, $group $first) fetched EVERY
+  // ready full scan of every monitor, answers included, on each list load.
+  const latest = await Promise.all(trackerIds.map((trackerId) => AiTrackerScan
+    .findOne({ trackerId, status: 'ready', ...FULL_SCAN })
+    .sort({ completedAt: -1 })
+    .select({ _id: 1, trackerId: 1, 'recorded.visibility': 1 })
+    .lean()));
+  const missing = [];
+  for (const l of latest) {
+    if (!l) continue;
+    if (Number.isFinite(l.recorded?.visibility)) out.set(String(l.trackerId), l.recorded.visibility);
+    else missing.push(l._id);
+  }
+  if (missing.length > 0) {
+    const scans = await AiTrackerScan.find({ _id: { $in: missing } }).select(SCAN_WITHOUT_ANSWERS).lean();
+    for (const s of scans) {
+      const platforms = (s.results || []).filter(promptDelivered).flatMap((r) => r.platforms || []);
+      out.set(String(s.trackerId), platforms.length > 0 ? computeWeightedVisibility(platforms) : 0);
+    }
+  }
+  return out;
+}
+
 const listMonitors = async (req, res) => {
   try {
     const workspace = req.workspace;
@@ -3781,6 +4507,7 @@ const listMonitors = async (req, res) => {
       { $group: { _id: '$trackerId', count: { $sum: 1 } } },
     ]);
     const countMap = Object.fromEntries(promptCounts.map((p) => [p._id.toString(), p.count]));
+    const visibilityMap = await monitorVisibilities(trackers.map((t) => t._id));
 
     const monitors = trackers.map((t) => ({
       id: t._id.toString(),
@@ -3790,6 +4517,8 @@ const listMonitors = async (req, res) => {
       lastScanAt: t.lastScanAt ? t.lastScanAt.toISOString() : null,
       createdAt: t.createdAt.toISOString(),
       promptCount: countMap[t._id.toString()] || 0,
+      // Retest 3 (UX4): the score on the monitor card, null before a scan.
+      visibility: visibilityMap.has(t._id.toString()) ? visibilityMap.get(t._id.toString()) : null,
     }));
 
     res.json({ monitors });
@@ -4168,15 +4897,7 @@ const getMonitorScanStatus = async (req, res) => {
     const tracker = await resolveMonitor(req, workspace, res);
     if (!tracker) return;
 
-    res.json({
-      status: tracker.scanStatus,
-      progress: tracker.scanProgress,
-      platformStatuses: tracker.platformStatuses || [],
-      availablePlatformIds: computeAvailablePlatformIds(tracker),
-      scanScope: tracker.scanScope || 'all',
-      scanPromptId: tracker.scanPromptId ? tracker.scanPromptId.toString() : null,
-      ...(tracker.scanError ? { error: tracker.scanError } : {}),
-    });
+    res.json(scanStatusBody(tracker));
   } catch (err) {
     console.error('getMonitorScanStatus error:', err.message);
     res.status(500).json({ error: 'Failed to fetch scan status' });
@@ -4527,44 +5248,104 @@ const getScanDetails = async (req, res) => {
     // prompt's latest delivered answer at or before it, the same
     // carry-forward rule as the trend point. A raw scan document left every
     // prompt it did not cover at 0 ("0→67").
-    const prompts = await AiTrackerPrompt.find({ trackerId: tracker._id }).select('_id active locked').lean();
+    const prompts = await AiTrackerPrompt.find({ trackerId: tracker._id }).select('_id active locked lastScannedAt').lean();
     const activeIds = new Set(prompts.filter((p) => p.active !== false && !p.locked).map((p) => p._id.toString()));
     const hidden = Array.isArray(tracker.dismissedCompetitors) ? tracker.dismissedCompetitors : [];
     const windowStart = new Date(scan.completedAt.getTime() - 90 * 24 * 60 * 60 * 1000);
     const history = await AiTrackerScan.find({
       trackerId: tracker._id, status: 'ready', completedAt: { $gte: windowStart, $lte: scan.completedAt },
     }).sort({ completedAt: -1 }).limit(200).select(SCAN_WITHOUT_ANSWERS).lean();
-    if (!history.some((s) => String(s._id) === String(scan._id))) history.unshift(scan);
-    const view = buildEffectiveScan(history, activeIds, extractBrand(tracker.domain), hidden, { atOrBefore: scan.completedAt, legacyCompetitors: scan.competitorResults })
-      || { results: [], competitorResults: [] };
+    const inHistory = history.find((s) => String(s._id) === String(scan._id));
+    // One object for the scan, so the answer patch and the normalization
+    // below reach the results computeChanges reads.
+    if (inHistory) scan = inHistory;
+    else history.unshift(scan);
+    const ownBrand = extractBrand(tracker.domain);
 
-    // The answers of the results in the view, read back only for those scans.
-    const sourceIds = new Set();
-    for (const r of view.results) {
-      const src = history.find((s) => (s.results || []).includes(r));
-      if (src) sourceIds.add(String(src._id));
+    // Retest 3 (T10, VERIFY-1 #5): a trend point's list (Scan History opens
+    // it by scanId) is computed on the SAME loaded scans and by the same call
+    // as its changeCount: loadDashboardScans, then currentStateChanges for the
+    // newest point (the dashboard's "Changes since last scan" list, later
+    // refreshes included) or trendPointChanges for an older one. Its own
+    // 90-day read loaded every answer's text, the dashboard most of them not,
+    // so "17 changes" opened a list of 16. A scan that is no trend point (a
+    // date lookup, or older than the 12 points) keeps the 90-day read below.
+    let dash = null;
+    let pointIdx = -1;
+    if (scanId) {
+      dash = await loadDashboardScans(tracker._id, carryAnchorOf(prompts), { ownBrand });
+      pointIdx = dash.recentScans.findIndex((s) => String(s._id) === String(scan._id));
     }
-    if (sourceIds.size > 0) {
-      const withAnswers = await AiTrackerScan.find({ _id: { $in: [...sourceIds] } }).select(SCAN_ANSWERS_ONLY).lean();
-      for (const full of withAnswers) {
-        const src = history.find((s) => String(s._id) === String(full._id));
-        (src?.results || []).forEach((r, i) => {
-          const fr = full.results?.[i];
-          if (!fr || String(fr.promptId) !== String(r.promptId)) return;
-          (r.platforms || []).forEach((pl, j) => {
-            const fp = fr.platforms?.[j];
-            if (fp && fp.platformId === pl.platformId && typeof fp.aiResponse === 'string') pl.aiResponse = fp.aiResponse;
-          });
-        });
+
+    // Review round (REVIEW-BE #2, #10): only the scans this answer reads are
+    // patched and normalized, and the view is built once. It normalized all
+    // of `history` (up to 200 scans, about 2.5 to 5.5 s of CPU at 100
+    // prompts) and built the view twice.
+    //  - The view's sources: each active prompt's latest delivered result at
+    //    or before the scan (buildEffectiveScan's rule, walked once).
+    //  - For a scan that is no trend point: the scan itself, each covered
+    //    prompt's previous delivered answer (T1: re-measured across the rule
+    //    change, both lists cleaned alike) and the previous full scan (the
+    //    scan-wide totals).
+    const viewSources = new Set();
+    const seenPrompts = new Set();
+    for (const s of history) {
+      if (!s.completedAt || s.completedAt > scan.completedAt) continue;
+      for (const r of s.results || []) {
+        const pid = r.promptId?.toString();
+        if (!pid || seenPrompts.has(pid) || !activeIds.has(pid) || !promptDelivered(r)) continue;
+        seenPrompts.add(pid);
+        viewSources.add(s);
       }
     }
+    // The scan itself is always read (`unranked` below).
+    const read = new Set([...viewSources, scan]);
+    const textIds = new Set([...viewSources].map((s) => String(s._id)));
+    const previousFull = pointIdx >= 0 || scan.trigger === 'single'
+      ? null
+      : (history.find((s) => s.completedAt < scan.completedAt && s.trigger !== 'single') || null);
+    if (pointIdx < 0) {
+      read.add(scan);
+      if (previousFull) read.add(previousFull);
+      for (const r of scan.results || []) {
+        const pid = r.promptId?.toString();
+        if (!pid || !promptDelivered(r)) continue;
+        const prev = history.find((s) => s.completedAt < scan.completedAt
+          && (s.results || []).some((x) => x.promptId?.toString() === pid && promptDelivered(x)));
+        if (prev) {
+          read.add(prev);
+          textIds.add(String(prev._id));
+        }
+      }
+    }
+    await patchAnswers(history, textIds);
+    // Retest 3 (T4): canonical, merged names; non-competitors dropped; rank,
+    // rankTotal and ownSubjectOnly derived. The view is built after, so the
+    // competitor table of an older scan uses the same names as today's.
+    normalizeScans([...read], ownBrand);
+    const view = buildEffectiveScan(history, activeIds, ownBrand, hidden, { atOrBefore: scan.completedAt, legacyCompetitors: scan.competitorResults })
+      || { results: [], competitorResults: [] };
+    const resolveName = tableNameResolver((view.competitorResults || []).filter((c) => !c.isOwn).map((c) => c.name));
 
     // This scan's own changes (N23): each prompt it covered against that
     // prompt's previous delivered answer, competitor moves included.
-    // The previous FULL scan, for the scan-wide "X gained N mentions" items:
-    // the same pair the trend point counts (changeCount).
-    const previousFull = scan.trigger === 'single' ? null : (history.find((s) => s.completedAt < scan.completedAt && s.trigger !== 'single') || null);
-    const changes = computeChanges(scan, previousFull, history, { activeIds, hiddenNames: hidden });
+    let changes = null;
+    if (pointIdx === 0) {
+      const latest = dash.recentScans[0];
+      const eff = buildEffectiveScan(dash.carryScans, activeIds, ownBrand, hidden, { legacyCompetitors: latest.competitorResults });
+      changes = currentStateChanges(latest, dash.recentScans[1] || null, dash.carryScans, eff, {
+        activeIds, hiddenNames: hidden, ownBrand, brandName: brandDisplayName(eff?.results || [], tracker.domain), resolveName,
+      });
+    } else if (pointIdx > 0) {
+      changes = trendPointChanges(dash.recentScans, pointIdx, dash.carryScans, {
+        activeIds, hiddenNames: hidden, ownBrand, brandName: brandDisplayName(view.results, tracker.domain), resolveName,
+      });
+    } else {
+      // The previous FULL scan, for the scan-wide "X gained N mentions" items.
+      changes = computeChanges(scan, previousFull, history, {
+        activeIds, hiddenNames: hidden, ownBrand, brandName: brandDisplayName(view.results, tracker.domain), resolveName,
+      });
+    }
 
     // Build promptPlatforms map: { promptId → platforms[] }
     const promptPlatforms = {};
@@ -4578,7 +5359,13 @@ const getScanDetails = async (req, res) => {
         cited: pl.cited,
         citationCount: pl.citationCount || 0,
         citedUrls: pl.citedUrls || [],
-        brandRanking: pl.brandRanking || [],
+        // Retest 3 (T4): named as the competitor table names them.
+        brandRanking: (pl.brandRanking || []).map((b) => ({
+          ...b, brandName: !b.isTargetBrand && typeof b.brandName === 'string' ? resolveName(b.brandName) : b.brandName,
+        })),
+        // Retest 3 (R1/T6): real place and the subject-only flag.
+        ...realRankOf(pl),
+        ownSubjectOnly: pl.ownSubjectOnly === true,
         aiResponse: pl.aiResponse || '',
         sentiment: pl.sentiment || null,
         sentimentScore: pl.sentimentScore ?? null,
@@ -4654,6 +5441,23 @@ const getPromptHistory = async (req, res) => {
       .limit(limit * 2)
       .select({ completedAt: 1, trigger: 1, results: { $elemMatch: { promptId: prompt._id } } })
       .lean();
+    // Retest 3 (T4/R1/T6): canonical, merged brand names (the answers are
+    // loaded, so integration partners and sources drop out too), the real
+    // rank and the subject-only flag, as on the dashboard.
+    const ownBrand = extractBrand(tracker.domain);
+    normalizeScans(scans, ownBrand);
+    // Fix round (VERIFY-1 #7, T4): names spelled as the competitor table
+    // spells them. The table is the latest full scan's competitor totals (one
+    // small indexed read, cleaned like the scan-wide totals): the dashboard's
+    // table is built from the same answers for every prompt that scan asked.
+    // Rebuilding the dashboard's whole view here would cost its full load.
+    const latestFull = await AiTrackerScan.findOne({ trackerId: tracker._id, status: 'ready', ...FULL_SCAN })
+      .sort({ completedAt: -1 }).select('competitorResults').lean();
+    const resolveName = tableNameResolver(
+      (latestFull?.competitorResults || [])
+        .filter((c) => c && !c.isOwn && typeof c.name === 'string' && !isPublisherName(c.name, ownBrand) && !(ownBrand && isSameBrand(c.name, ownBrand)))
+        .map((c) => canonicalBrandName(c.name) || c.name),
+    );
 
     const entries = [];
     for (const scan of scans) {
@@ -4673,7 +5477,13 @@ const getPromptHistory = async (req, res) => {
           aiResponse: pl.aiResponse || '',
           citedUrls: pl.citedUrls || [],
           fanoutQueries: pl.fanoutQueries || [],
-          brandRanking: (pl.brandRanking || []).map((b) => ({ brandName: b.brandName, isTargetBrand: !!b.isTargetBrand, mentionCount: b.mentionCount ?? 1 })),
+          brandRanking: (pl.brandRanking || []).map((b) => ({
+            brandName: !b.isTargetBrand && typeof b.brandName === 'string' ? resolveName(b.brandName) : b.brandName,
+            isTargetBrand: !!b.isTargetBrand,
+            mentionCount: b.mentionCount ?? 1,
+          })),
+          ...realRankOf(pl),
+          ownSubjectOnly: pl.ownSubjectOnly === true,
           error: !!pl.error,
           analysisDegraded: !!pl.analysisDegraded,
           modelVariant: pl.modelVariant || null,
@@ -5106,4 +5916,10 @@ module.exports.__test = {
   computeWeightedVisibility, FREQ_DAYS, freqMsOf, cronToleranceMs, isPromptDue, advanceLastScannedAt,
   // Phase 4: recovery seam (also exercised through the trigger handlers)
   recoverStuckScans,
+  // Retest 3 (lane B): dashboard, change list and scan-summary seams
+  formatTrackedPrompts, pooledMetrics, realRankOf, promptCompetitorChips, isOwnBrandName,
+  promptsDoneOf, scanReadyBody, topOwnChange, mergedCompetitorTotals, comparedAnswerScanIds,
+  recordFullScanMetrics,
+  // Retest 3 (low lane): T10 and L13 seams
+  currentStateChanges, trendPointChanges, generateActionItems, carryAnchorOf,
 };

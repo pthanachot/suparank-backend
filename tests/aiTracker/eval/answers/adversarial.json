@@ -162,5 +162,95 @@
     "domain": "suparank.com",
     "answer": "[suparank.com](https://suparank.com/start) [ahrefs.com](https://ahrefs.com) [semrush.com](https://semrush.com) [surferseo.com](https://surferseo.com) [peec.ai](https://peec.ai)",
     "note": "pure link dump — no prose brand mentions"
+  },
+  {
+    "id": "adv-19",
+    "source": "adversarial",
+    "query": "what is Pipedrive",
+    "targetBrand": "pipedrive",
+    "domain": "pipedrive.com",
+    "answer": "Pipedrive is a sales-focused CRM (customer relationship management) platform built to help small and mid-sized teams manage their sales pipeline [pipedrive.com](https://www.pipedrive.com/).\n\n**Key features:**\n- **Visual pipeline management:** drag deals through customizable stages.\n- **Automation:** automate repetitive tasks such as follow-up emails.\n- **Integrations:** Pipedrive offers integrations with applications like Gmail, Zoom, and Zapier, so your data stays in sync.\n- **Reporting:** customizable dashboards and revenue forecasts.\n\nPipedrive is often compared with HubSpot and Salesforce. It is simpler and cheaper than both, and reviewers on G2 and Capterra praise its ease of use [g2.com](https://www.g2.com/products/pipedrive/reviews).",
+    "note": "QA retest 3 (T3): integration partners in one sentence (\"integrations with applications like Gmail, Zoom, and Zapier\") and review sites in prose. Only HubSpot and Salesforce are options."
+  },
+  {
+    "id": "adv-20",
+    "source": "adversarial",
+    "query": "best CRM software for sales teams",
+    "targetBrand": "pipedrive",
+    "domain": "pipedrive.com",
+    "answer": "The best CRM for a sales team depends on team size, sales motion and the tools you already use.[1][2]\n\n## Top picks\n\n| Best for | CRM | Why |\n|---|---|---|\n| Small and mid-sized teams | HubSpot Sales Hub | Free CRM core, strong email tracking |\n| Pipeline-driven teams | Pipedrive | Visual deal pipeline, fast setup |\n| Enterprise sales | Salesforce Sales Cloud | Deep customization and reporting |\n| Budget-conscious teams | Zoho CRM | Low price, broad suite |\n\n- **Best for Microsoft-centric organizations:** Microsoft Dynamics 365 Sales, which integrates natively with Outlook and Teams.[3]\n- **Best for Google Workspace users:** Copper, which syncs with Gmail and Google Calendar.[4]\n\nCompared with Close and Attio, Pipedrive is easier to learn for new reps.[2]\n\nSources: [pipedrive.com](https://www.pipedrive.com/en/blog/best-crm) [techradar.com](https://www.techradar.com/best/best-crm-software)",
+    "note": "QA retest 3 (T15): Perplexity table + \"Best for Microsoft-centric organizations: Microsoft Dynamics 365 Sales\" must stay a competitor; Outlook, Teams, Gmail and Google Calendar are integrations; TechRadar is a cited review site."
+  },
+  {
+    "id": "adv-21",
+    "source": "adversarial",
+    "query": "best Pipedrive alternatives",
+    "targetBrand": "pipedrive",
+    "domain": "pipedrive.com",
+    "answer": "Looking for alternatives to Pipedrive? Here are the strongest options in 2026:\n\n1. **HubSpot CRM**: free core CRM with marketing tools.\n2. **Zoho CRM**: affordable and highly customizable.\n3. **Salesforce Sales Cloud**: the enterprise standard.\n4. **Close**: built for inside sales and calling.\n\nIf you are switching from Pipedrive, HubSpot is the easiest migration [hubspot.com](https://www.hubspot.com/comparisons/pipedrive-alternatives).",
+    "note": "QA retest 3 (T6): the own brand is only the subject (\"alternatives to Pipedrive\", \"switching from Pipedrive\"): not mentioned, ownSubjectOnly."
+  },
+  {
+    "id": "adv-22",
+    "source": "adversarial",
+    "query": "best CRM that integrates with Gmail",
+    "targetBrand": "pipedrive",
+    "domain": "pipedrive.com",
+    "answer": "The best CRMs that integrate with Gmail are HubSpot, Streak and Copper. Pipedrive also offers a Gmail add-on, but its sync is one-way.",
+    "note": "Review round #1: a verb (\"are\") ends the integration object list. HubSpot, Streak and Copper are options; Gmail is the integration."
+  },
+  {
+    "id": "adv-23",
+    "source": "adversarial",
+    "query": "project management tools for Slack",
+    "targetBrand": "asana",
+    "domain": "asana.com",
+    "answer": "Project management tools that integrate with Slack include ClickUp, Notion, Monday.com and Trello. Each sends task updates to channels.",
+    "note": "Review round #1: \"include\" ends the object list. Slack is the integration."
+  },
+  {
+    "id": "adv-24",
+    "source": "adversarial",
+    "query": "best SEO tools for agencies",
+    "targetBrand": "semrush",
+    "domain": "semrush.com",
+    "answer": "Agencies that work with many clients usually pick Ahrefs, Moz Pro or SE Ranking, since all three offer white-label reports.",
+    "note": "Review round #1: \"work with\" followed by a clause is not an integration cue."
+  },
+  {
+    "id": "adv-25",
+    "source": "adversarial",
+    "query": "email marketing for Shopify stores",
+    "targetBrand": "mailchimp",
+    "domain": "mailchimp.com",
+    "answer": "For email marketing that integrates with Shopify, consider Klaviyo or Omnisend.",
+    "note": "Review round #1: \"consider\" ends the object list. Shopify is the integration."
+  },
+  {
+    "id": "adv-26",
+    "source": "adversarial",
+    "query": "CRM for Microsoft teams",
+    "targetBrand": "pipedrive",
+    "domain": "pipedrive.com",
+    "answer": "Larger teams that work with Microsoft tools often choose Microsoft Dynamics 365. Pipedrive suits smaller sales teams that want a simple pipeline.",
+    "note": "Review round #1: Microsoft Dynamics 365 is an option, not a \"work with\" object."
+  },
+  {
+    "id": "adv-27",
+    "source": "adversarial",
+    "query": "free credit score sites",
+    "targetBrand": "creditkarma",
+    "domain": "creditkarma.com",
+    "answer": "For free credit scores, Credit Karma and NerdWallet are both popular. According to Forbes Advisor, NerdWallet has the better budgeting tools.",
+    "note": "Review round #2: a publisher monitor keeps its publisher rival (NerdWallet); Forbes Advisor is only a source."
+  },
+  {
+    "id": "adv-28",
+    "source": "adversarial",
+    "query": "best video hosting for creators",
+    "targetBrand": "vimeo",
+    "domain": "vimeo.com",
+    "answer": "For video hosting, YouTube is the default; Wistia suits marketing teams. Reddit users often recommend Vimeo for creators who want no ads.",
+    "note": "Review round #2: YouTube is an option for a Vimeo monitor; Reddit is only a source."
   }
 ]

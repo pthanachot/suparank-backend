@@ -19,12 +19,17 @@ const reportPdfService = require('../services/reportPdfService');
 const domainService = require('../services/domainService');
 const auditService = require('../services/auditService');
 
-/** Report payload shape shared by generate/get and the public resolver. */
+/**
+ * Report payload shape shared by generate/get and the public resolver.
+ * QA retest 3 (T11): through presentReportData, so a snapshot generated
+ * before a fix shows the same cover title and What's Next as the public
+ * link (never "My Workspace", never the old content-editor tips).
+ */
 function _serialize(snapshot) {
   return {
     period: snapshot.period,
     generatedAt: snapshot.generatedAt,
-    ...(snapshot.data || {}),
+    ...(reportService.presentReportData(snapshot.data || {}) || {}),
   };
 }
 

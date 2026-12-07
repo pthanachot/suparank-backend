@@ -746,26 +746,28 @@ describe('computeChanges own-brand skip (F17-03)', () => {
 // ────────────────────────────────────────────────────────────────
 // F17-04 — computeChanges position threshold (top-tier sensitivity)
 // ────────────────────────────────────────────────────────────────
+// Retest 3 (R1): rank moves compare the REAL rank (`rank`, 1 = named first),
+// never the scaled 1-10 `position`; these fixtures carry `rank` now.
 describe('computeChanges position threshold (F17-04)', () => {
   it('reports #2 → #1 movement (top-tier change, even though |delta|=1)', () => {
     const latest = buildTrendScan('2026-05-02', [
-      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, position: 1 }] },
+      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, rank: 1, rankTotal: 10 }] },
     ]);
     const prev = buildTrendScan('2026-05-01', [
-      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, position: 2 }] },
+      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, rank: 2, rankTotal: 10 }] },
     ]);
     const ch = computeChanges(latest, prev);
     const improved = ch.filter(c => c.type === 'improved');
     assert.equal(improved.length, 1, 'top-tier improvement must be reported even with |delta|=1');
-    assert.ok(improved[0].detail.includes('#2 → #1'));
+    assert.ok(improved[0].detail.includes('2nd → 1st of 10'));
   });
 
   it('reports #1 → #3 movement (dropping out of top spot)', () => {
     const latest = buildTrendScan('2026-05-02', [
-      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, position: 3 }] },
+      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, rank: 3, rankTotal: 10 }] },
     ]);
     const prev = buildTrendScan('2026-05-01', [
-      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, position: 1 }] },
+      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, rank: 1, rankTotal: 10 }] },
     ]);
     const ch = computeChanges(latest, prev);
     assert.equal(ch.filter(c => c.type === 'declined').length, 1);
@@ -773,10 +775,10 @@ describe('computeChanges position threshold (F17-04)', () => {
 
   it('does NOT report #8 → #7 (small mid-pack movement)', () => {
     const latest = buildTrendScan('2026-05-02', [
-      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, position: 7 }] },
+      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, rank: 7, rankTotal: 10 }] },
     ]);
     const prev = buildTrendScan('2026-05-01', [
-      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, position: 8 }] },
+      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, rank: 8, rankTotal: 10 }] },
     ]);
     const ch = computeChanges(latest, prev);
     assert.equal(ch.filter(c => c.type === 'improved' || c.type === 'declined').length, 0,
@@ -785,10 +787,10 @@ describe('computeChanges position threshold (F17-04)', () => {
 
   it('still reports |delta| ≥ 2 outside the top tier', () => {
     const latest = buildTrendScan('2026-05-02', [
-      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, position: 5 }] },
+      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, rank: 5, rankTotal: 10 }] },
     ]);
     const prev = buildTrendScan('2026-05-01', [
-      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, position: 8 }] },
+      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, rank: 8, rankTotal: 10 }] },
     ]);
     const ch = computeChanges(latest, prev);
     assert.equal(ch.filter(c => c.type === 'improved').length, 1);
@@ -796,10 +798,10 @@ describe('computeChanges position threshold (F17-04)', () => {
 
   it('does NOT report identical positions (no movement)', () => {
     const latest = buildTrendScan('2026-05-02', [
-      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, position: 1 }] },
+      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, rank: 1, rankTotal: 10 }] },
     ]);
     const prev = buildTrendScan('2026-05-01', [
-      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, position: 1 }] },
+      { promptId: 'p1', prompt: 'q', platforms: [{ platformId: 'chatgpt', error: false, mentioned: true, rank: 1, rankTotal: 10 }] },
     ]);
     const ch = computeChanges(latest, prev);
     assert.equal(ch.filter(c => c.type === 'improved' || c.type === 'declined').length, 0);

@@ -41,7 +41,7 @@ const { computeWeightedVisibility } = require('./aiTrackerVisibility');
 // same answers the AI Tracker page shows, each active prompt's latest
 // delivered result minus hidden competitors, never the latest scan document
 // alone (a one-prompt refresh made the report describe one prompt).
-const { promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt } = require('./aiTrackerView');
+const { promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt, normalizeScansInPlace } = require('./aiTrackerView');
 
 const PERIOD_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const DEFAULT_SHARE_TTL_DAYS = 90;
@@ -173,7 +173,7 @@ function _computeScanMetrics(scan, isHidden = null) {
 const SCAN_METRICS_PROJECTION =
   'completedAt results.platforms.platformId results.platforms.mentioned ' +
   'results.platforms.cited results.platforms.position results.platforms.error ' +
-  'results.platforms.brandRanking results.platforms.sentimentScore competitorResults';
+  'results.platforms.brandRanking results.platforms.sentimentScore competitorResults recorded.visibility';
 
 // Defensive cap: real cadences produce ≤31 in-period scans, but the dev
 // time-scale can flood a month with hundreds. monitorsDetail.scansInPeriod
@@ -201,9 +201,14 @@ function _scanTrendPoint(scan, { activeIds = null, isHidden = null } = {}) {
   const citationRate = mentioned.length > 0 ? Math.round((cited.length / mentioned.length) * 100) : 0;
   const scores = mentioned.filter((p) => p.sentimentScore != null).map((p) => p.sentimentScore);
   const sentiment = scores.length > 0 ? Math.round(scores.reduce((s, v) => s + v, 0) / scores.length) : null;
+  // QA retest 3 (T13 parity): the score the full scan recorded when it
+  // finished, the value the dashboard chart and Scan History show ("66/100"),
+  // so pausing a prompt later never rewrites a past point. Older scans have
+  // no recorded score and keep the computed one.
+  const recordedVisibility = Number.isFinite(scan.recorded?.visibility) ? scan.recorded.visibility : null;
   return {
     date: scan.completedAt ? scan.completedAt.toISOString() : null,
-    visibility: metrics.visibility,
+    visibility: recordedVisibility ?? metrics.visibility,
     mentionRate: metrics.mentionRate,
     shareOfVoice: metrics.shareOfVoice,
     citationRate,
@@ -760,6 +765,12 @@ async function _loadMonitorView(tracker, latestScan, hidden, { end }) {
   }
 
   const ownBrand = tracker.domain ? extractBrand(tracker.domain) : null;
+  // QA retest 3 (T4): the same read-time names as the dashboard: canonical
+  // and merged ("Zoho CRM" → "Zoho", "HubSpot" + "HubSpot CRM" one row),
+  // review sites and integration partners dropped (the answers are loaded
+  // for the view's results). A report built from older scans named brands
+  // the way those scans stored them ("TechRadar", "Salesforce Sales Cloud").
+  if (ownBrand) normalizeScansInPlace(carryScans, ownBrand);
   const view = buildEffectiveScan(carryScans, activeIds, ownBrand, hidden, {
     legacyCompetitors: latestScan.competitorResults || null,
   });
@@ -1139,7 +1150,9 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
   }
   // Phase 4: top open opportunities for "What's next" (AEO gaps first).
   try {
-    data.opportunities = await _aggregateOpportunities(workspaceId);
+    // QA retest 3 (T11): SEO page rows only when this report has Search
+    // Console data (gsc is aggregated above).
+    data.opportunities = _reportOpportunities(await _aggregateOpportunities(workspaceId), data.gsc);
   } catch (err) {
     data.opportunities = null;
     sourceErrors.push({ source: 'opportunities', error: err.message });
@@ -1190,21 +1203,142 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
 // own fallback.
 const DEFAULT_WORKSPACE_NAMES = new Set(['my workspace', 'workspace']);
 
+function _isDefaultWorkspaceName(name) {
+  return typeof name === 'string' && DEFAULT_WORKSPACE_NAMES.has(name.trim().toLowerCase());
+}
+
 /**
- * The report cover title (QA retest 2, N7). A client report titled "My
- * Workspace" tells the client nothing: while the workspace still has its
- * default name and monitors exactly one brand, the cover names that brand
- * ("Pipedrive"). A name the user chose always wins.
+ * One monitor's brand for the cover. QA retest 3 (T11): snapshots generated
+ * before 7 Dec carry no `brandName`, so the brand comes from the domain's
+ * label, spelled the way the monitor's own name spells it ("Pipedrive AI
+ * Visibility" on pipedrive.com gives "Pipedrive"), else capitalised.
+ */
+function _monitorBrand(m) {
+  if (!m || typeof m !== 'object') return '';
+  if (typeof m.brandName === 'string' && m.brandName.trim()) return m.brandName.trim();
+  const label = typeof m.domain === 'string' && m.domain.trim() ? extractBrand(m.domain.trim()) : '';
+  const name = typeof m.name === 'string' ? m.name.trim() : '';
+  if (label) {
+    const at = name.toLowerCase().indexOf(label.toLowerCase());
+    if (at !== -1) return name.slice(at, at + label.length);
+    return label.charAt(0).toUpperCase() + label.slice(1);
+  }
+  return name;
+}
+
+/**
+ * The report cover title (QA retest 2, N7; retest 3, T11). A client report
+ * titled "My Workspace" tells the client nothing: while the workspace keeps
+ * its default name, the cover names the monitored brand ("Pipedrive"), or
+ * up to three brands ("Pipedrive and Monday"). A name the user chose always
+ * wins. With no monitor (a report that is not AI-Tracker-led) the workspace
+ * name stays.
  */
 function reportTitleFor(workspaceName, tracker) {
   const name = typeof workspaceName === 'string' ? workspaceName.trim() : '';
-  if (name && !DEFAULT_WORKSPACE_NAMES.has(name.toLowerCase())) return name;
+  if (name && !_isDefaultWorkspaceName(name)) return name;
   const monitors = Array.isArray(tracker?.monitorsDetail) ? tracker.monitorsDetail : [];
-  if (monitors.length === 1) {
-    const brand = monitors[0].brandName || monitors[0].name || '';
-    if (typeof brand === 'string' && brand.trim()) return brand.trim();
+  const brands = [];
+  for (const m of monitors) {
+    const brand = _monitorBrand(m);
+    if (brand && !brands.some((b) => b.toLowerCase() === brand.toLowerCase() || isSameBrand(b, brand))) brands.push(brand);
+  }
+  if (brands.length === 1) return brands[0];
+  if (brands.length === 2 || brands.length === 3) {
+    return `${brands.slice(0, -1).join(', ')} and ${brands[brands.length - 1]}`;
   }
   return name || 'Workspace';
+}
+
+// ─── Read-time presentation (QA retest 3, T11) ───────────────────
+//
+// A snapshot is frozen at generate time, so one generated before a fix
+// keeps the old output until someone refreshes it. Every read path (the
+// in-app GET and generate replies via reportController._serialize, and the
+// public link, the PDF and the monthly email link via resolvePublicReport)
+// passes the stored data through presentReportData, which brings old
+// snapshots in line without touching their numbers:
+//   - the cover title: the monitored brand, never "My Workspace";
+//   - What's Next: AI-visibility actions only. Snapshots from before 7 Dec
+//     stored the dashboard's generic content-editor tips ("Use clear H2/H3
+//     headings", "Add FAQ schema") for the weakest prompt. They are dropped
+//     and rebuilt from the snapshot's own prompt rows;
+//   - SEO page rows (Search Console striking distance) only when the report
+//     carries Search Console data.
+
+// Every action _aiVisibilityActions writes has this marker; the old
+// generatePromptSuggestions tips never do.
+const AI_ACTION_MARKER = 'Next step:';
+const SEO_OPPORTUNITY_SOURCES = new Set(['gsc_striking', 'gsc_decay']);
+
+function _isAiVisibilityAction(text) {
+  return typeof text === 'string' && text.includes(AI_ACTION_MARKER);
+}
+
+/**
+ * AI-visibility actions rebuilt from a snapshot's stored prompt rows (the
+ * answers are not in the snapshot, so no rival is named: tiers "absent",
+ * "named by some engines only" and "named but never linked").
+ */
+function _actionsFromPromptRows(tracker) {
+  const rows = Array.isArray(tracker?.promptsDetail?.rows) ? tracker.promptsDetail.rows : [];
+  const monitors = Array.isArray(tracker?.monitorsDetail) ? tracker.monitorsDetail : [];
+  const scored = [];
+  for (const r of rows) {
+    if (!r || typeof r.prompt !== 'string') continue;
+    const m = (r.monitor && monitors.find((x) => x && x.name === r.monitor)) || (monitors.length === 1 ? monitors[0] : null);
+    const ownBrand = m ? _monitorBrand(m) : '';
+    if (!ownBrand) continue;
+    const platforms = (Array.isArray(r.engines) ? r.engines : [])
+      .filter((en) => en && typeof en.platformId === 'string')
+      .map((en) => ({ platformId: en.platformId, mentioned: !!en.mentioned, cited: !!en.cited, brandRanking: [] }));
+    if (platforms.length === 0) continue;
+    scored.push({
+      e: { prompt: r.prompt, ownBrand, domain: m.domain || null, isHidden: null, platforms },
+      vis: typeof r.visibility === 'number' ? r.visibility : 0,
+    });
+  }
+  return _aiVisibilityActions(scored);
+}
+
+/** Opportunity rows a report may show: SEO rows need Search Console data. */
+function _reportOpportunities(rows, gsc) {
+  if (!Array.isArray(rows)) return rows ?? null;
+  const kept = gsc ? rows : rows.filter((o) => !(o && SEO_OPPORTUNITY_SOURCES.has(o.source)));
+  return kept.length > 0 ? kept : null;
+}
+
+/**
+ * The stored snapshot data as every surface shows it (see the note above).
+ * Pure: returns a new object, never mutates the stored data.
+ */
+function presentReportData(data) {
+  if (!data || typeof data !== 'object') return data;
+  const out = { ...data };
+
+  const baked = typeof data.reportTitle === 'string' ? data.reportTitle.trim() : '';
+  if (!baked || _isDefaultWorkspaceName(baked)) {
+    // Only a real name is added: with nothing better, the page keeps its
+    // own fallback (the workspace name).
+    const title = reportTitleFor(data.workspaceName, data.tracker);
+    const name = typeof data.workspaceName === 'string' ? data.workspaceName.trim() : '';
+    if (title && title !== name && !_isDefaultWorkspaceName(title)) out.reportTitle = title;
+  }
+
+  const tracker = data.tracker && typeof data.tracker === 'object' ? data.tracker : null;
+  if (tracker && Array.isArray(tracker.promptSuggestions)) {
+    const kept = tracker.promptSuggestions.filter(_isAiVisibilityAction);
+    if (kept.length !== tracker.promptSuggestions.length) {
+      const actions = kept.length > 0 ? kept : _actionsFromPromptRows(tracker);
+      const next = { ...tracker };
+      if (actions.length > 0) next.promptSuggestions = actions;
+      else delete next.promptSuggestions;
+      out.tracker = next;
+    }
+  }
+
+  if ('opportunities' in data) out.opportunities = _reportOpportunities(data.opportunities, data.gsc);
+  return out;
 }
 
 /**
@@ -1335,7 +1469,9 @@ async function resolvePublicReport(rawToken) {
   // cards from null sections).
   const PUBLIC_REPORT_KEYS = ['content', 'tracker', 'gsc', 'outcomes', 'opportunities', 'deltas'];
 
-  const data = snapshot.data || {};
+  // QA retest 3 (T11): old snapshots get the cover title and What's Next
+  // every other surface shows (presentReportData).
+  const data = presentReportData(snapshot.data || {});
   const report = {
     workspaceName: data.workspaceName || 'Workspace',
     // Older snapshots have no reportTitle; the page falls back to the name.
@@ -1408,6 +1544,8 @@ module.exports = {
   findSharedReportIds,
   DEFAULT_SHARE_TTL_DAYS,
   reportTitleFor,
+  presentReportData,
   // Exposed for unit tests (pure functions).
   _aiVisibilityActions,
+  _scanTrendPoint,
 };

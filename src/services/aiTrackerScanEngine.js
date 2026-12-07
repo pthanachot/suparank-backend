@@ -1357,9 +1357,25 @@ function parseAnalyzerOutput(rawText, targetBrand, domain, answerText = null) {
   // prose, the own brand counted only where the prose names it (not inside a
   // link, a URL, or "alternatives to X"), and brands that appear only in
   // links or URLs (a cited review site) dropped.
+  // QA retest 3 (T3): review aggregators are never competitors, also when
+  // there is no answer text to check (by name). Review round: every brand
+  // dropped as a non-competitor is kept in `excludedBrands` with the reason
+  // (stored, never scored), so a wrong drop can be recovered later.
+  const excludedBrands = [];
+  brandRanking = brandRanking.filter((b) => {
+    if (b.isTargetBrand || !isPublisherName(b.brandName, targetBrand)) return true;
+    excludedBrands.push({ name: b.brandName, reason: 'publisher' });
+    return false;
+  });
   let rankMethod = null;
+  // QA retest 3 (T6): the own brand's prose occurrences, and how many of them
+  // count (the rest name it only as the subject: "alternatives to X").
+  let ownStats = null;
   if (typeof answerText === 'string' && answerText.trim()) {
-    brandRanking = rankByAnswerText(brandRanking, answerText, targetBrand);
+    ownStats = ownMentionStats(answerText, targetSpellingsOf(brandRanking, targetBrand));
+    // Also drops integration partners named only where the answer talks
+    // about integrations (T3, isNonCompetitorBrand).
+    brandRanking = rankByAnswerText(brandRanking, answerText, targetBrand, { excluded: excludedBrands });
     rankMethod = 'text-order';
   }
 
@@ -1367,13 +1383,20 @@ function parseAnalyzerOutput(rawText, targetBrand, domain, answerText = null) {
   const targetEntry = brandRanking.find(b => b.isTargetBrand);
   const mentioned = !!targetEntry;
 
-  // Compute position (1-10 scale)
+  // Compute position (1-10 scale). QA retest 3 (R1): the real place too
+  // (`rank` of `rankTotal`, "3rd of 5"); `position` stays the scaled value
+  // the score formula uses.
   let position = null;
+  let rank = null;
+  let rankTotal = null;
   if (mentioned) {
-    const rank = brandRanking.indexOf(targetEntry) + 1; // 1-indexed
-    const total = brandRanking.length;
-    position = computePosition(rank, total);
+    rank = brandRanking.indexOf(targetEntry) + 1; // 1-indexed
+    rankTotal = brandRanking.length;
+    position = computePosition(rank, rankTotal);
   }
+  // T6: the prose names the own brand, but only as the subject of the
+  // question, so it does not count. Stored so every surface can say why.
+  const ownSubjectOnly = !mentioned && !!ownStats && ownStats.raw > 0 && ownStats.counted === 0;
 
   // Process citation URLs. F3-08 — funnel through isSafeCitationURL (rejects
   // private-IP targets and javascript:/data:/file: URLs).
@@ -1421,7 +1444,7 @@ function parseAnalyzerOutput(rawText, targetBrand, domain, answerText = null) {
     sentimentScore = null;
   }
 
-  return { mentioned, position, cited, citedUrls, citationCount, brandRanking, sentiment, sentimentScore, rankMethod };
+  return { mentioned, position, rank, rankTotal, ownSubjectOnly, excludedBrands, cited, citedUrls, citationCount, brandRanking, sentiment, sentimentScore, rankMethod };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1440,9 +1463,13 @@ const BRAND_DESCRIPTOR_WORDS = new Set([
   'corp.', 'corporation',
 ]);
 
-/** "HubSpot Sales Hub" → "HubSpot"; "Less Annoying CRM" → "Less Annoying". */
+/** "HubSpot Sales Hub" → "HubSpot"; "Less Annoying CRM" → "Less Annoying". Memoized (review round, perf). */
+const canonicalNameMemo = new Map();
 function canonicalBrandName(name) {
   if (typeof name !== 'string') return '';
+  return memoGet(canonicalNameMemo, name, () => canonicalBrandNameUncached(name));
+}
+function canonicalBrandNameUncached(name) {
   const words = name.trim().replace(/\s+/g, ' ').split(' ').filter(Boolean);
   const bare = (w) => w.toLowerCase().replace(/[(),:]/g, '');
   while (words.length > 1 && BRAND_DESCRIPTOR_WORDS.has(bare(words[words.length - 1]))) {
@@ -1485,17 +1512,26 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
  * `firstLetterCase`: a capitalised brand name must also be capitalised in the
  * text, so the brand "Close" is not found in "close the deal" (QA R4).
  */
+// One compiled pattern per term (review round, perf); reset before each use.
+const termRegexMemo = new Map();
+function termRegex(term) {
+  return memoGet(termRegexMemo, term, () => {
+    // ASCII names get ASCII word boundaries only, so "Pipedriveเป็น" (a Latin
+    // name followed by Thai with no space) still matches; other scripts match
+    // as a substring.
+    const ascii = /^[\x20-\x7E]+$/.test(term);
+    const body = escapeRe(term).replace(/\\?\s+/g, '[\\s-]+');
+    return ascii
+      ? new RegExp(`(?<![A-Za-z0-9])${body}(?![A-Za-z0-9])`, 'gi')
+      : new RegExp(body, 'giu');
+  });
+}
+
 function termOffsets(text, term, { firstLetterCase = false } = {}) {
   if (!term) return [];
   const capital = firstLetterCase && /^[A-Z]/.test(term) ? term[0] : null;
-  // ASCII names get ASCII word boundaries only, so "Pipedriveเป็น" (a Latin
-  // name followed by Thai with no space) still matches; other scripts match
-  // as a substring.
-  const ascii = /^[\x20-\x7E]+$/.test(term);
-  const body = escapeRe(term).replace(/\\?\s+/g, '[\\s-]+');
-  const re = ascii
-    ? new RegExp(`(?<![A-Za-z0-9])${body}(?![A-Za-z0-9])`, 'gi')
-    : new RegExp(body, 'giu');
+  const re = termRegex(term);
+  re.lastIndex = 0;
   const out = [];
   let m;
   while ((m = re.exec(text)) !== null) {
@@ -1579,23 +1615,29 @@ function ownMentionOffsets(prose, spellings) {
  *  - order = order of first appearance (the analyzer listed by "prominence",
  *    which put the target first in answers that named it third or fifth).
  */
-function rankByAnswerText(brandRanking, answerText, targetBrand) {
-  const prose = answerProse(answerText);
-  const targetSpellings = new Set([targetBrand].filter(Boolean));
-  for (const b of brandRanking) if (b.isTargetBrand) targetSpellings.add(b.brandName);
-  const ownOffsets = ownMentionOffsets(prose, [...targetSpellings]);
+function rankByAnswerText(brandRanking, answerText, targetBrand, { excluded = null } = {}) {
+  const prose = proseOf(answerText);
+  const ownOffsets = ownMentionOffsets(prose, targetSpellingsOf(brandRanking, targetBrand));
 
   const placed = [];
   const targetEntry = brandRanking.find((b) => b.isTargetBrand);
   if (ownOffsets.length > 0) {
     // The analyzer may leave the own brand out; then name it as the text
-    // writes it ("Pipedrive"), not by the lower-case domain label.
-    const written = prose.substr(ownOffsets[0], (targetBrand || '').length);
-    const textName = written.toLowerCase() === (targetBrand || '').toLowerCase() ? written : targetBrand;
+    // writes it ("Pipedrive"), not by the lower-case domain label. QA retest
+    // 3 (T4): the capitalised spelling wins over a lower-case one
+    // ("pipedrive.com" written as text), so the name does not alternate
+    // between "Pipedrive" and "pipedrive" from scan to scan.
+    const label = targetBrand || '';
+    const spellings = ownOffsets
+      .map((at) => prose.substr(at, label.length))
+      .filter((w) => w.toLowerCase() === label.toLowerCase());
+    const textName = spellings.find((w) => /^[A-Z]/.test(w)) || spellings[0] || label;
+    let name = targetEntry ? targetEntry.brandName : textName;
+    if (!/[A-Z]/.test(name) && /[A-Z]/.test(textName) && isSameBrand(name, textName)) name = textName;
     placed.push({
       at: ownOffsets[0],
       entry: {
-        brandName: targetEntry ? targetEntry.brandName : textName,
+        brandName: name,
         isTargetBrand: true,
         mentionCount: ownOffsets.length,
       },
@@ -1603,12 +1645,450 @@ function rankByAnswerText(brandRanking, answerText, targetBrand) {
   }
   for (const b of brandRanking) {
     if (b.isTargetBrand) continue;
+    // QA retest 3 (T3): a review aggregator, a site named only as a source,
+    // or a brand named only as an integration ("integrates with Gmail, Zoom
+    // and Zapier") is not an option: not a competitor. `excluded` (optional)
+    // collects what was dropped and why (stored as excludedBrands).
+    const reason = nonCompetitorReason(b.brandName, prose, targetBrand);
+    if (reason) {
+      if (Array.isArray(excluded) && !excluded.some((x) => x.name === b.brandName)) excluded.push({ name: b.brandName, reason });
+      continue;
+    }
     const at = firstOffset(prose, b.brandName);
     if (at === null) continue;
     placed.push({ at, entry: b });
   }
   placed.sort((a, b) => a.at - b.at);
   return placed.map((p) => p.entry);
+}
+
+/** The own brand's spellings: the label (domain) and every analyzer target spelling. */
+function targetSpellingsOf(brandRanking, targetBrand) {
+  const out = new Set([targetBrand].filter((s) => typeof s === 'string' && s.trim()));
+  for (const b of brandRanking || []) {
+    if (b && b.isTargetBrand && typeof b.brandName === 'string' && b.brandName.trim()) out.add(b.brandName);
+  }
+  return [...out];
+}
+
+/**
+ * QA retest 3 (T6). How the prose names the own brand: `raw` = every prose
+ * occurrence of any spelling (links and URLs excluded), `counted` = those that
+ * name it as itself (not "alternatives to X", see REFERENCE_BEFORE/AFTER).
+ * `raw > 0 && counted === 0` = the brand is only the subject of the answer.
+ * Spellings shorter than 3 characters are ignored (as ownMentionOffsets does).
+ */
+function ownMentionStats(answerText, spellings) {
+  const prose = proseOf(answerText);
+  const list = (Array.isArray(spellings) ? spellings : [spellings])
+    .filter((s) => typeof s === 'string' && s.trim());
+  const raw = new Set();
+  for (const s of list) {
+    for (const term of [s, s.replace(/\s+/g, '')]) {
+      if (!term || term.length < 3) continue;
+      for (const at of termOffsets(prose, term)) raw.add(at);
+    }
+  }
+  return { raw: raw.size, counted: ownMentionOffsets(prose, list).length };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// NON-COMPETITORS (QA retest 3, T3; review round)
+// A competitor is a brand the answer presents as an option. Not competitors:
+//  - review aggregators (G2, Capterra, GetApp, Software Advice, TrustRadius):
+//    always;
+//  - press, review media and content platforms (TechRadar, Forbes, YouTube,
+//    Reddit, ...) only where the answer names them as a SOURCE ("according to
+//    TechRadar", "Reddit users", "YouTube videos"). Named as an option they
+//    stay: NerdWallet for a Credit Karma monitor, YouTube for Vimeo;
+//  - a brand the prose names only in the OBJECT LIST of an integration cue
+//    ("integrates with Gmail, Zoom and Zapier"). A verb or a clause between
+//    the cue and the brand ends that list: in "CRMs that integrate with Gmail
+//    are HubSpot, Streak and Copper" only Gmail is an integration.
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Bounded memo (review round, perf): the pure string helpers run thousands of
+// times per dashboard read on the same few names and answers. Each map is
+// cleared once it holds MEMO_LIMIT entries, so memory stays bounded.
+const MEMO_LIMIT = 10000;
+function memoGet(map, key, compute, limit = MEMO_LIMIT) {
+  const hit = map.get(key);
+  if (hit !== undefined || map.has(key)) return hit;
+  if (map.size >= limit) map.clear();
+  const v = compute();
+  map.set(key, v);
+  return v;
+}
+
+// Pure review aggregators: a source in every category, never an option.
+// Keys: normalizeBrandKey without spaces ("Software Advice" → "softwareadvice").
+const REVIEW_AGGREGATOR_KEYS = new Set(['g2', 'g2crowd', 'capterra', 'getapp', 'softwareadvice', 'trustradius']);
+// Press, review media and content platforms: usually a source, but a real
+// option for some monitors (NerdWallet vs Credit Karma, TechCrunch vs
+// Engadget, YouTube vs Vimeo, Medium vs Substack). Judged per answer.
+const MEDIA_PLATFORM_KEYS = new Set(['reddit', 'wikipedia', 'youtube', 'medium', 'quora', 'producthunt']);
+const SOURCE_SITE_KEYS = new Set([
+  'techradar', 'techradarpro', 'forbes', 'forbesadvisor', 'pcmag', 'pcmagazine', 'nerdwallet', 'gartner',
+  'gartnerpeerinsights', 'forrester', 'zdnet', 'cnet', 'techcrunch', 'techrepublic', 'trustpilot',
+  'investopedia', 'businessinsider', 'theverge', 'tomsguide',
+  ...MEDIA_PLATFORM_KEYS,
+]);
+
+const publisherKeyMemo = new Map();
+const publisherKey = (name) => memoGet(publisherKeyMemo, String(name || ''), () => normalizeBrandKey(String(name || '')).replace(/[\s'’]/g, ''));
+const isSourceKey = (key) => REVIEW_AGGREGATOR_KEYS.has(key) || SOURCE_SITE_KEYS.has(key);
+
+/**
+ * Is the name a review aggregator (G2, Capterra, GetApp, Software Advice,
+ * TrustRadius)? Always a non-competitor, also without the answer text. Never
+ * when the tracked brand is a review or media site itself (a G2 monitor
+ * competes with Capterra).
+ */
+function isPublisherName(name, ownBrand = null) {
+  if (typeof name !== 'string' || !name.trim()) return false;
+  if (ownBrand && isSourceKey(publisherKey(ownBrand))) return false;
+  return REVIEW_AGGREGATOR_KEYS.has(publisherKey(name));
+}
+
+/**
+ * Press, review media or a content platform (TechRadar, Forbes, YouTube, ...),
+ * by name only. Used where no answer text exists to judge it: a stored list
+ * written before the per-answer rule (no `excludedBrands`) and the legacy
+ * stored totals. Never when the tracked brand is in that space itself.
+ */
+function isSourceSiteName(name, ownBrand = null) {
+  if (typeof name !== 'string' || !name.trim()) return false;
+  if (ownBrand && isSourceKey(publisherKey(ownBrand))) return false;
+  const key = publisherKey(name);
+  return REVIEW_AGGREGATOR_KEYS.has(key) || (SOURCE_SITE_KEYS.has(key) && !MEDIA_PLATFORM_KEYS.has(key));
+}
+
+// Words that, BEFORE a brand in the same clause, introduce what a product
+// connects to: "integrations with applications like Gmail", "integrates with
+// Slack", "syncs with Google Calendar", "works with Zapier", "add-ons such as".
+// Only the cue's object list counts (isObjectListGap), so a broad cue ("works
+// with", "connects to") is harmless when a clause follows it.
+const INTEGRATION_CUE = new RegExp([
+  String.raw`\bintegrat(?:e|es|ed|ing)\s+(?:(?:seamlessly|natively|directly|easily|well|deeply|tightly)\s+)?(?:with|into)\b`,
+  String.raw`\bintegrations?\s*(?:with|for|to|into|:|\(|include|includes|including|such\s+as|like|e\.g\.)`,
+  String.raw`\bconnect(?:s|ed|ing)?\s+(?:(?:seamlessly|natively|directly|easily)\s+)?(?:with|to)\b`,
+  String.raw`\bconnect(?:ions?|ors?)\s*(?:with|to|for|like|such\s+as|including|:|\()`,
+  String.raw`\bsync(?:s|ed|ing|hroni[sz]es|hroni[sz]ation)?\s+(?:(?:seamlessly|automatically|directly|natively|easily)\s+)?(?:with|to|across)\b`,
+  String.raw`\b(?:plug-?ins?|add-?ons?|extensions?)\s*(?:for|with|like|such\s+as|including|:|\()`,
+  String.raw`\bplugs?\s+(?:in)?to\b`,
+  String.raw`\bworks?\s+(?:(?:seamlessly|well|natively|directly|nicely)\s+)?with\b`,
+  String.raw`\b(?:third[-\s]party|external|existing|favou?rite|everyday|productivity|communication)\s+(?:apps|applications|tools|services|software)\s*(?:like|such\s+as|including|e\.g\.|\()`,
+  String.raw`\b(?:apps?|integrations?)\s+marketplace\b`,
+  String.raw`\bmarketplace\s+(?:apps|integrations|of|with|offers|includes|including)\b`,
+].join('|'), 'gi');
+// Any integration word at all: answers without one skip the per-brand work.
+const INTEGRATION_WORD = /integrat|connect|sync|plug|add-?on|extension|works?\s+(?:\w+\s+)?with|marketplace/i;
+// Right AFTER a brand (possibly a list of names first): "Gmail and Outlook
+// integrations", "a Slack integration", "the Zapier connector". Not after a
+// possessive ("HubSpot's integrations" describes HubSpot, an option).
+const INTEGRATION_AFTER = /^(?:(?:\s*(?:,|and|or|&|\/|\+)\s*|\s+)[A-Z0-9][\w.&+-]*){0,8}\s+(?:integrations?|add-?ons?|plug-?ins?|extensions?|connectors?|sync)\b/;
+// A list or table heading whose subject is integrations: "Integrations:",
+// "Key integrations", "Integrates with:", "Popular add-ons".
+const INTEGRATION_HEADING = /^(?:(?:key|native|main|top|popular|notable|common|available|built-in|third-party)\s+)?(?:integrations?|integrates?\s+with|connects?\s+(?:with|to)|syncs?\s+with|works?\s+with|add-?ons?|plug-?ins?|extensions?|connectors?|apps?\s+marketplace|marketplace)\b/i;
+// Words that name a SOURCE before a brand: "according to TechRadar", "reviews
+// on Trustpilot", "featured in Forbes", "a roundup by PCMag".
+const SOURCE_CUE = /\bsources?\s*:|\b(?:according\s+to|as\s+reported\s+by|reported\s+by|per|via|cited\s+by|citing|reviews?\s+(?:on|from|in|by)|ratings?\s+(?:on|from)|rated\s+(?:on|by)|ranked\s+(?:on|by)|listed\s+(?:on|by)|featured\s+(?:on|in|by)|published\s+(?:on|by|in)|reviewed\s+(?:on|by|in)|(?:review|ranking|roundup|article|guide|report|survey|comparison)\s+(?:by|from|on|in))\b/gi;
+// ...and AFTER a brand: "Reddit users", "YouTube videos", "TechRadar's review".
+const SOURCE_AFTER = /^(?:['’]s?\s+)?(?:users?|threads?|posts?|reviews?|reviewers?|ratings?|rated|articles?|survey|reports?|says|said|notes|noted|lists|listed|ranks|ranked|rates|editors?|videos?|links?|channels?|tutorials?|comments?|discussions?|communit(?:y|ies)|pages?|entry|entries|guides?|roundups?|answers?|results?|rankings?|writers?|staff|experts?|analysts?|scores?|data)\b/i;
+// A verb right after a brand (or after the list it ends): the names are the
+// subject of a new clause, i.e. options ("..., Monday.com and Zoho CRM are
+// worth a look", "Brevo and ActiveCampaign are strong options").
+const SUBJECT_VERB = /^(?:(?:both|also|all|each|often|usually|typically|generally|still|really|clearly)\s+)*(?:is|are|was|were|offers?|has|have|provides?|gives?|lets?|stands?|remains?|excels?|focus(?:es)?|costs?|starts?|leads?|lead|shines?|suits?|targets?|delivers?|comes?|speciali[sz]es?|beats?|outperforms?|wins?|tops?|dominates?|makes?|includes?|supports?|can|could|will|would|should|may|might)\b/i;
+// List-item and heading decoration before an item's text.
+const ITEM_PREFIX = /^[\s>#*_`~•·+-]*(?:\d+[.)]\s*)?[\s*_`~]*/;
+
+// Lower-case words that may sit in an integration's object list between the
+// cue and a name: separators, introducers ("applications like", "apps such
+// as", "including"), quantities and the kind of thing integrated ("email
+// tools like"). Anything else (a verb, "teams", "clients") ends the list.
+const LIST_WORDS = new Set([
+  'and', 'or', 'plus', 'like', 'such', 'as', 'including', 'e.g', 'eg', 'i.e', 'etc', 'other', 'others',
+  'popular', 'third-party', 'external', 'existing', 'your', 'their', 'its', 'favorite', 'favourite',
+  'native', 'key', 'common', 'major', 'leading', 'various', 'many', 'top', 'the', 'a', 'an', 'both',
+  'app', 'apps', 'application', 'applications', 'tool', 'tools', 'platform', 'platforms', 'service',
+  'services', 'software', 'solution', 'solutions', 'system', 'systems', 'provider', 'providers',
+  'program', 'programs', 'integrations', 'connectors', 'add-ons', 'addons', 'plugins', 'plug-ins',
+  'email', 'calendar', 'calendars', 'video', 'payment', 'payments', 'accounting', 'messaging', 'chat',
+  'storage', 'file', 'cloud', 'office', 'productivity', 'business', 'communication', 'collaboration',
+  'marketing', 'crm', 'crms', 'erp', 'helpdesk', 'phone', 'calling', 'sms', 'social', 'ecommerce',
+  'e-commerce', 'everyday', 'daily', 'well-known',
+]);
+
+/** Is `gap` (text between a cue and a brand) only an object list: names, separators, list words? */
+function isObjectListGap(gap) {
+  const text = gap.replace(/\b(?:more\s+than|over|upwards\s+of|up\s+to)\s+(?=\d)/gi, ' ');
+  const tokens = text.match(/[A-Za-z0-9][\w.&+'’-]*|[^\sA-Za-z0-9]/g) || [];
+  for (const t of tokens) {
+    if (/^[,;:&/+()[\]"'“”‘’*_-]$/.test(t)) continue;
+    const lt = t.toLowerCase().replace(/[.,:]+$/, '');
+    if (LIST_WORDS.has(lt)) continue;
+    if (/^\d[\d,.]*\+?$/.test(t)) continue; // "400+", "1,000"
+    if (/^[A-Z0-9]/.test(t)) continue; // a name: "Gmail", "Microsoft", "365"
+    if (/\.[a-z]{2,}$/i.test(lt) || /\d/.test(lt)) continue; // "monday.com", "n8n"
+    return false;
+  }
+  return true;
+}
+
+/** The text after a brand with any list of further names skipped ("and Zoho CRM are …" → "are …"). */
+function afterList(after) {
+  const m = after.match(/^(?:\s*(?:,|\band\b|\bor\b|&|\/|\+)\s*(?:[A-Z0-9][\w.&+'’-]*|[a-z][\w-]*\.[a-z]{2,})|\s+(?:[A-Z0-9][\w.&+'’-]*|[a-z][\w-]*\.[a-z]{2,}))*/);
+  return after.slice(m ? m[0].length : 0).replace(/^\s*,?\s*/, '');
+}
+
+/** End offset of the last match of a global cue regex in `text`, or -1. */
+function lastCueEnd(re, text) {
+  re.lastIndex = 0;
+  let end = -1;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    end = m.index + m[0].length;
+    if (m[0].length === 0) re.lastIndex++;
+  }
+  return end;
+}
+
+const lineStartOf = (prose, at) => prose.lastIndexOf('\n', at - 1) + 1;
+
+/** Start of the clause holding `at`: line, table cell, sentence or ";". */
+function clauseStart(prose, at) {
+  let start = lineStartOf(prose, at);
+  const pipe = prose.lastIndexOf('|', at - 1);
+  if (pipe >= start) start = pipe + 1;
+  const re = /[.!?;](?=\s)/g;
+  const seg = prose.slice(start, at);
+  let m;
+  let last = -1;
+  while ((m = re.exec(seg)) !== null) {
+    // "e.g. Gmail", "vs. HubSpot", "Inc. and" do not end a sentence.
+    if (m[0] === '.' && /(?:\be\.g|\bi\.e|\betc|\bvs|\binc|\bincl|\bapprox|\bco|\bltd)$/i.test(seg.slice(0, m.index))) continue;
+    last = m.index;
+  }
+  return last >= 0 ? start + last + 1 : start;
+}
+
+/** End of the clause holding the text right after `from`. */
+function clauseEnd(prose, from) {
+  let end = prose.indexOf('\n', from);
+  if (end < 0) end = prose.length;
+  const pipe = prose.indexOf('|', from);
+  if (pipe >= 0 && pipe < end) end = pipe;
+  const m = /[!?;](?=\s)|\.(?=\s+[A-Z])/.exec(prose.slice(from, end));
+  return m ? from + m.index : end;
+}
+
+/** Does the occurrence lead its list item, table cell or heading (an option)? */
+function leadsItem(prose, at) {
+  let start = lineStartOf(prose, at);
+  const pipe = prose.lastIndexOf('|', at - 1);
+  if (pipe >= start) start = pipe + 1;
+  return prose.slice(start, at).replace(ITEM_PREFIX, '') === '';
+}
+
+const isItemLine = (l) => /^\s*(?:[-*+•]|\d+[.)])\s+/.test(l);
+const indentOf = (l) => l.match(/^\s*/)[0].length;
+
+/**
+ * The heading a list item sits under: the nearest earlier non-blank line that
+ * is not a sibling item (or a sibling's child). Walks back line by line from
+ * the item (review round, perf: no split of the whole answer).
+ */
+function parentHeading(prose, lineStart) {
+  let lineEnd = prose.indexOf('\n', lineStart);
+  if (lineEnd < 0) lineEnd = prose.length;
+  const current = prose.slice(lineStart, lineEnd);
+  if (!isItemLine(current)) return null;
+  const indent = indentOf(current);
+  let end = lineStart - 1; // the "\n" before the item
+  for (let seen = 0; end >= 0 && seen < 40; seen++) {
+    const start = prose.lastIndexOf('\n', end - 1) + 1;
+    const l = prose.slice(start, end);
+    end = start - 1;
+    if (!l.trim()) continue;
+    if (isItemLine(l) && indentOf(l) >= indent) continue;
+    return l;
+  }
+  return null;
+}
+
+/** Table context of an offset: the row's label cell and the column's header, or null. */
+function tableContext(prose, at) {
+  const lineStart = lineStartOf(prose, at);
+  let lineEnd = prose.indexOf('\n', at);
+  if (lineEnd < 0) lineEnd = prose.length;
+  const line = prose.slice(lineStart, lineEnd);
+  if (!/^\s*\|/.test(line)) return null;
+  const col = (prose.slice(lineStart, at).match(/\|/g) || []).length - 1;
+  const cells = (l) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+  // The table's first row (its header): walk up while lines are table rows.
+  let headerStart = lineStart;
+  while (headerStart > 0) {
+    const prevStart = prose.lastIndexOf('\n', headerStart - 2) + 1;
+    const prev = prose.slice(prevStart, headerStart - 1);
+    if (!/^\s*\|/.test(prev)) break;
+    headerStart = prevStart;
+  }
+  let headerEnd = prose.indexOf('\n', headerStart);
+  if (headerEnd < 0) headerEnd = prose.length;
+  const header = headerStart === lineStart ? null : cells(prose.slice(headerStart, headerEnd));
+  return { col, rowLabel: col > 0 ? cells(line)[0] : null, header: header && col >= 0 ? header[col] || null : null };
+}
+
+const bareCell = (s) => String(s || '').replace(ITEM_PREFIX, '').replace(/[*_`]/g, '').trim();
+
+/**
+ * Is this one occurrence of a brand an integration (not an option)?
+ *  - an item under an "Integrations" heading, or a cell in an "Integrations"
+ *    table row or column;
+ *  - in the OBJECT LIST of an integration cue earlier in its clause: only
+ *    names, separators and list words between the cue and the brand
+ *    (isObjectListGap). "CRMs that integrate with Gmail are HubSpot": "are"
+ *    ends the list, so HubSpot is an option;
+ *  - right before "integration(s)/add-on/plug-in/connector" ("Gmail and
+ *    Outlook integrations").
+ * Never when it leads its list item or cell, or when it (or the list it
+ * ends) is the subject of a verb ("..., Monday.com and Zoho CRM are worth a
+ * look").
+ */
+function integrationOccurrence(prose, at, len) {
+  const lead = leadsItem(prose, at);
+  if (lead) {
+    const parent = parentHeading(prose, lineStartOf(prose, at));
+    if (parent && bareCell(parent).length <= 60 && INTEGRATION_HEADING.test(bareCell(parent))) return true;
+  }
+  const table = tableContext(prose, at);
+  if (table && ((table.rowLabel && INTEGRATION_HEADING.test(bareCell(table.rowLabel)))
+    || (table.header && table.col > 0 && INTEGRATION_HEADING.test(bareCell(table.header))))) return true;
+  if (lead) return false;
+
+  const after = prose.slice(at + len, Math.min(clauseEnd(prose, at + len), at + len + 160));
+  const subject = SUBJECT_VERB.test(afterList(after));
+  const before = prose.slice(clauseStart(prose, at), at);
+  const cueEnd = lastCueEnd(INTEGRATION_CUE, before);
+  if (cueEnd >= 0 && before.length - cueEnd <= 220) {
+    const gap = before.slice(cueEnd);
+    if (isObjectListGap(gap)) {
+      // The cue's first object is the integration even when the main
+      // clause's verb follows it ("CRMs that integrate with Gmail are
+      // HubSpot, ..."). A later name followed by a verb starts a new
+      // subject ("sync with Outlook, Monday.com and Zoho CRM are worth a
+      // look"; "works with 400+ apps, Freshsales offers ...").
+      const firstObject = !/[A-Z0-9,]/.test(gap);
+      return firstObject || !subject;
+    }
+  }
+  if (subject) return false;
+  return INTEGRATION_AFTER.test(after);
+}
+
+/**
+ * Is this one occurrence of a press, media or content-platform name a SOURCE
+ * ("according to TechRadar", "reviews on Trustpilot", "Reddit users",
+ * "YouTube videos")? Never when it leads an item or cell (an option).
+ */
+function sourceOccurrence(prose, at, len) {
+  if (leadsItem(prose, at)) return false;
+  const after = prose.slice(at + len, Math.min(clauseEnd(prose, at + len), at + len + 160));
+  if (SOURCE_AFTER.test(afterList(after))) return true;
+  const before = prose.slice(clauseStart(prose, at), at);
+  const cueEnd = lastCueEnd(SOURCE_CUE, before);
+  return cueEnd >= 0 && before.length - cueEnd <= 120 && isObjectListGap(before.slice(cueEnd));
+}
+
+/**
+ * Every prose occurrence of a brand, capitalised as the name is: the name, its
+ * no-space form, and its distinctive words except a leading parent name when
+ * there are others ("Microsoft Teams" is looked for as "Teams", not as the
+ * "Microsoft" of "Microsoft Dynamics 365" or "Microsoft-centric").
+ */
+function brandOccurrences(prose, name) {
+  const n = name.trim().replace(/\s+/g, ' ');
+  const terms = new Set([n, n.replace(/\s+/g, '')]);
+  const distinctive = n.split(' ').filter((w) => {
+    const lw = w.toLowerCase();
+    return lw.length >= 3 && !GENERIC_BRAND_WORDS.has(lw) && !BRAND_DESCRIPTOR_WORDS.has(lw);
+  });
+  for (const w of distinctive.length > 1 ? distinctive.slice(1) : distinctive) terms.add(w);
+  const out = [];
+  for (const term of terms) {
+    for (const at of termOffsets(prose, term, { firstLetterCase: true })) out.push({ at, len: term.length });
+  }
+  return out;
+}
+
+// Per answer (prose string) → per (own brand, name) → reason. Bounded; maps
+// keyed by answer text hold at most ANSWER_MEMO_LIMIT answers (a few MB).
+const ANSWER_MEMO_LIMIT = 500;
+const reasonMemo = new Map();
+const integrationTalkMemo = new Map();
+
+/**
+ * Why `name` is not a competitor in this answer's prose, or null:
+ * 'publisher' (a review aggregator, or press named only as a source),
+ * 'media' (a content platform named only as a source), 'integration'.
+ */
+function nonCompetitorReason(name, prose, ownBrand = null) {
+  if (typeof name !== 'string' || !name.trim()) return null;
+  // Never the tracked brand itself.
+  if (ownBrand && isSameBrand(name, ownBrand)) return null;
+  if (isPublisherName(name, ownBrand)) return 'publisher';
+  if (typeof prose !== 'string' || !prose.trim()) return null;
+  let perProse = reasonMemo.get(prose);
+  if (!perProse) {
+    if (reasonMemo.size >= ANSWER_MEMO_LIMIT) reasonMemo.clear();
+    perProse = new Map();
+    reasonMemo.set(prose, perProse);
+  }
+  return memoGet(perProse, `${ownBrand || ''}\u0000${name}`, () => {
+    const key = publisherKey(name);
+    const sourceSite = SOURCE_SITE_KEYS.has(key) && !(ownBrand && isSourceKey(publisherKey(ownBrand)));
+    const talksIntegrations = memoGet(integrationTalkMemo, prose, () => INTEGRATION_WORD.test(prose), ANSWER_MEMO_LIMIT);
+    if (!sourceSite && !talksIntegrations) return null;
+    const occurrences = brandOccurrences(prose, name);
+    // A press or media site the prose never names is only in a link: a citation.
+    if (occurrences.length === 0) return sourceSite ? (MEDIA_PLATFORM_KEYS.has(key) ? 'media' : 'publisher') : null;
+    if (sourceSite && occurrences.every((o) => sourceOccurrence(prose, o.at, o.len))) {
+      return MEDIA_PLATFORM_KEYS.has(key) ? 'media' : 'publisher';
+    }
+    if (talksIntegrations && occurrences.every((o) => integrationOccurrence(prose, o.at, o.len))) return 'integration';
+    return null;
+  });
+}
+
+/** isNonCompetitorBrand on prose already built (answerProse). */
+function nonCompetitorInProse(name, prose, ownBrand = null) {
+  return nonCompetitorReason(name, prose, ownBrand) !== null;
+}
+
+/**
+ * QA retest 3 (T3). Is `name` NOT a competitor in this answer?
+ *  - a review aggregator (G2, Capterra, GetApp, Software Advice, TrustRadius);
+ *  - press, review media or a content platform (TechRadar, Forbes, YouTube,
+ *    Reddit, ...) that the answer names only as a source;
+ *  - a brand the prose names only in an integration's object list ("integrates
+ *    with Gmail, Zoom and Zapier"), under an "Integrations" heading, in an
+ *    "Integrations" table row or column, or right before "integration(s)".
+ * A brand the prose never names is not judged here (false): rankByAnswerText
+ * drops it anyway. `answerText` may be null (then only the aggregators).
+ * `opts.ownBrand`: the tracked brand, never a non-competitor; when it is a
+ * review or media site itself the source lists do not apply.
+ */
+function isNonCompetitorBrand(name, answerText, opts = {}) {
+  const ownBrand = opts && typeof opts === 'object' ? opts.ownBrand || null : null;
+  return nonCompetitorInProse(name, proseOf(answerText), ownBrand);
+}
+
+// Answer text → prose, bounded: callers check every brand of one answer in a
+// row (normalizePlatformBrands), and the same answers on every read.
+const proseMemo = new Map();
+function proseOf(answerText) {
+  if (typeof answerText !== 'string') return '';
+  return memoGet(proseMemo, answerText, () => answerProse(answerText), ANSWER_MEMO_LIMIT);
 }
 
 async function analyzeResponse(aiResponse, query, targetBrand, domain, ctx) {
@@ -1665,7 +2145,7 @@ function _fallbackAnalysis(aiResponse, targetBrand, domain) {
     // `fallback: true` is an observability marker only — runScan counts it for
     // the scan-summary log (Phase 9); it is never persisted on PlatformResult
     // (the assembler copies fields explicitly).
-    return { mentioned: false, position: null, cited: false, citedUrls: [], citationCount: 0, brandRanking: [], sentiment: null, sentimentScore: null, fallback: true };
+    return { mentioned: false, position: null, rank: null, rankTotal: null, ownSubjectOnly: false, excludedBrands: [], cited: false, citedUrls: [], citationCount: 0, brandRanking: [], sentiment: null, sentimentScore: null, fallback: true };
   }
 
   // F3-03: skip the brand match for very short target names (2-3 characters
@@ -1704,6 +2184,12 @@ function _fallbackAnalysis(aiResponse, targetBrand, domain) {
     // dashboard's positionScore to a constant 55.6 (= (10-5)/9 * 100) whenever
     // fallback fired. Null is honest; the frontend renders it as "—".
     position: null,
+    // No ranking, so no real rank either (R1); the subject-only flag is not
+    // judged without the analyzer (T6).
+    rank: null,
+    rankTotal: null,
+    ownSubjectOnly: false,
+    excludedBrands: [],
     cited,
     citedUrls,
     citationCount: citedUrls.length,
@@ -1731,7 +2217,12 @@ function _fallbackAnalysis(aiResponse, targetBrand, domain) {
  *  - Strip leading "the "
  *  - Collapse spaces and hyphens
  */
+const brandKeyMemo = new Map();
 function normalizeBrandKey(name) {
+  if (typeof name !== 'string') return normalizeBrandKeyUncached(name);
+  return memoGet(brandKeyMemo, name, () => normalizeBrandKeyUncached(name));
+}
+function normalizeBrandKeyUncached(name) {
   let key = name.toLowerCase().trim();
   // Strip domain suffixes
   key = key.replace(/\.(com|ai|io|org|net|co|app|dev|tools?)$/i, '').trim();
@@ -1766,10 +2257,30 @@ const GENERIC_BRAND_WORDS = new Set([
  *    "Gemini" ⊂ "Google Gemini" is fine, but "AI" ⊂ "Microsoft AI" must
  *    not collapse them. Gated by GENERIC_BRAND_WORDS (F2-17 fix).
  */
+// Memoized on the two normalized keys, order-free, in nested maps so no key
+// string is built per call (review round, perf).
+const sameBrandMemo = new Map();
+let sameBrandMemoSize = 0;
 function isSameBrand(nameA, nameB) {
   const a = normalizeBrandKey(nameA);
   const b = normalizeBrandKey(nameB);
   if (a === b) return true;
+  const [lo, hi] = a < b ? [a, b] : [b, a];
+  let inner = sameBrandMemo.get(lo);
+  if (inner === undefined) {
+    if (sameBrandMemoSize >= MEMO_LIMIT) { sameBrandMemo.clear(); sameBrandMemoSize = 0; }
+    inner = new Map();
+    sameBrandMemo.set(lo, inner);
+  }
+  let v = inner.get(hi);
+  if (v === undefined) {
+    v = sameBrandKeys(lo, hi);
+    inner.set(hi, v);
+    sameBrandMemoSize++;
+  }
+  return v;
+}
+function sameBrandKeys(a, b) {
   // Strip spaces and compare (e.g. "hub spot" vs "hubspot", "sem rush" vs "semrush")
   const aNoSpace = a.replace(/\s/g, '');
   const bNoSpace = b.replace(/\s/g, '');
@@ -1805,6 +2316,9 @@ function deduplicateBrands(brands) {
   // "Bigin by Zoho" (1) showed as "Bigin by Zoho", and the name flipped
   // whenever a longer variant came or went. Matching still uses every
   // spelling seen in the group.
+  // QA retest 3 (T4): a capitalised spelling beats a lower-case one first
+  // ("Pipedrive" over "pipedrive", "Monday.com" over "monday"), so the name
+  // does not alternate with whichever spelling this scan happened to use.
   const groups = [];
   for (const brand of brands) {
     const match = groups.find((g) => g._names.some((n) => isSameBrand(n, brand.name)));
@@ -1818,7 +2332,7 @@ function deduplicateBrands(brands) {
       }
       match._names.push(brand.name);
       const count = Number(brand.mentionCount) || 0;
-      if (count > match._bestCount || (count === match._bestCount && brand.name.length < match.name.length)) {
+      if (preferDisplayName(brand.name, count, match.name, match._bestCount)) {
         match.name = brand.name;
         match._bestCount = count;
       }
@@ -1827,6 +2341,24 @@ function deduplicateBrands(brands) {
     }
   }
   return groups.map(({ _names, _bestCount, ...g }) => g);
+}
+
+/**
+ * QA retest 3 (T4): which of two spellings of one brand to show. A spelling
+ * that starts with a capital letter first ("Pipedrive" over "pipedrive"),
+ * then the most-mentioned, then the shorter, then alphabetical (so the
+ * choice never depends on the order the answers came in).
+ * True when `name` (with `count` mentions) beats `current` (`currentCount`).
+ */
+function preferDisplayName(name, count, current, currentCount) {
+  if (typeof current !== 'string' || !current) return true;
+  if (typeof name !== 'string' || !name) return false;
+  const capA = /^[A-Z]/.test(name);
+  const capB = /^[A-Z]/.test(current);
+  if (capA !== capB) return capA;
+  if ((count || 0) !== (currentCount || 0)) return (count || 0) > (currentCount || 0);
+  if (name.length !== current.length) return name.length < current.length;
+  return name < current;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1913,12 +2445,13 @@ function citedUrlBrands(urls) {
  * result, so a one-prompt refresh or a scheduled run that scanned only the
  * due prompts never shrinks the competitor table to the prompts it ran.
  *
- * Returns { competitorResults: [ownBrandRow, ...top 20 competitors],
+ * Returns { competitorResults: [ownBrandRow, ...up to 100 competitors],
  *           detectedBrands: [{ name, mentionCount }] }.
  */
-// `isExcluded(name)` (optional): brands to leave out BEFORE the top-20 cut
-// (the dashboard's hidden competitors), so hiding k brands does not shrink the
-// table to 20 − k rows and they stay out of share of voice.
+// `isExcluded(name)` (optional): brands to leave out BEFORE the cap (the
+// dashboard's hidden competitors), so hiding k brands does not shrink the
+// table and they stay out of share of voice.
+const COMPETITOR_CAP = 100;
 function aggregateCompetitors(results, ownBrand, { isExcluded = null } = {}) {
   // F9-01: TWO-PASS structure. Pre-fix the citation match ran in the same
   // loop that was BUILDING competitorMap from each (prompt, platform)'s
@@ -1954,6 +2487,9 @@ function aggregateCompetitors(results, ownBrand, { isExcluded = null } = {}) {
         // names were canonicalised at analysis time.
         const brandName = canonicalBrandName(brand.brandName);
         if (!brandName || isSameBrand(brandName, ownBrand)) continue;
+        // QA retest 3 (T3): a review site stored by an older scan ("TechRadar")
+        // is never a competitor row.
+        if (isPublisherName(brandName, ownBrand)) continue;
         const mentionCount = Number.isFinite(brand.mentionCount) ? brand.mentionCount : 1;
 
         const key = normalizeBrandKey(brandName);
@@ -1961,20 +2497,32 @@ function aggregateCompetitors(results, ownBrand, { isExcluded = null } = {}) {
         if (existing) {
           existing.mentions += mentionCount;
           existing.appearances++;
-          // Prefer the longer (more specific) name
-          if (brandName.length > existing.name.length) {
-            existing.name = brandName;
-          }
+          existing.spellings.set(brandName, (existing.spellings.get(brandName) || 0) + mentionCount);
         } else {
           competitorMap.set(key, {
             name: brandName,
             mentions: mentionCount,
             appearances: 1,
             citations: 0,
+            spellings: new Map([[brandName, mentionCount]]),
           });
         }
       }
     }
+  }
+  // QA retest 3 (T4): one spelling per key ("Pipedrive" / "pipedrive",
+  // "monday" / "Monday"): capitalised first, then the most-mentioned
+  // (preferDisplayName), not whichever answer came first or was longest.
+  for (const c of competitorMap.values()) {
+    let best = null;
+    let bestCount = 0;
+    for (const [spelling, count] of c.spellings) {
+      if (best === null || preferDisplayName(spelling, count, best, bestCount)) {
+        best = spelling;
+        bestCount = count;
+      }
+    }
+    if (best) c.name = best;
   }
 
   // PASS 2: count citations against the COMPLETE competitorMap. A
@@ -2033,9 +2581,13 @@ function aggregateCompetitors(results, ownBrand, { isExcluded = null } = {}) {
   };
 
   const others = dedupedCompetitors.filter((b) => !isSameBrand(b.name, ownBrand) && !(isExcluded && isExcluded(b.name)));
+  // QA retest 3 (T15): every competitor, not the top 20 ("Microsoft Dynamics
+  // 365", 8th in one Perplexity answer, fell under the cut and vanished from
+  // the table and the prompt's chips). 100 only bounds the payload; the UI
+  // shows the top 5, then "See more".
   const detectedCompetitorResults = [...others]
     .sort((a, b) => b.mentionCount - a.mentionCount)
-    .slice(0, 20)
+    .slice(0, COMPETITOR_CAP)
     .map((brand) => ({
       competitorId: null,
       name: brand.name,
@@ -2193,6 +2745,14 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
 
       platformResult.mentioned = analysis.mentioned;
       platformResult.position = analysis.position;
+      // QA retest 3 (R1): the real place in the answer ("3rd of 5"); (T6)
+      // named only as the subject of the question.
+      platformResult.rank = analysis.rank ?? null;
+      platformResult.rankTotal = analysis.rankTotal ?? null;
+      platformResult.ownSubjectOnly = analysis.ownSubjectOnly === true;
+      // Review round: what the non-competitor filter dropped, and why (not
+      // scored; kept so a wrong drop can be recovered).
+      platformResult.excludedBrands = Array.isArray(analysis.excludedBrands) ? analysis.excludedBrands : [];
       platformResult.cited = analysis.cited;
       platformResult.citationCount = analysis.citationCount;
       platformResult.citedUrls = analysis.citedUrls;
@@ -2296,5 +2856,13 @@ module.exports = {
   // full executeScan, so it had zero direct coverage — which is how G1 (every
   // citation silently dropped when inline positioning failed) survived.
   normalizeCitationUrl,
-  __test: { embedGeminiCitations, appendGeminiSources, resolveRedirectURL, parseAnalyzerOutput, buildAnalyzerPrompt, currentDateLine, answerProse, rankByAnswerText, ownMentionOffsets },
+  // QA retest 3: the measurement helpers the dashboard re-runs on stored
+  // answers (aiTrackerView) and the changes diff uses (T1, T3, T4, T6).
+  rankByAnswerText,
+  ownMentionStats,
+  isNonCompetitorBrand,
+  isPublisherName,
+  isSourceSiteName,
+  preferDisplayName,
+  __test: { embedGeminiCitations, appendGeminiSources, resolveRedirectURL, parseAnalyzerOutput, buildAnalyzerPrompt, currentDateLine, answerProse, rankByAnswerText, ownMentionOffsets, integrationOccurrence, sourceOccurrence, isObjectListGap, nonCompetitorReason },
 };

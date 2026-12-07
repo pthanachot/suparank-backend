@@ -1,7 +1,7 @@
 {
   "mode": "mocked",
-  "generatedAt": "2026-08-02T21:25:50.107Z",
-  "scored": 39,
+  "generatedAt": "2026-12-07T17:12:10.581Z",
+  "scored": 49,
   "skippedNoLabel": 0,
   "skippedDraft": 30,
   "skippedNoRecording": 0,
@@ -13,12 +13,6 @@
     }
   ],
   "failures": [
-    {
-      "id": "syn-04",
-      "field": "mentioned",
-      "expected": false,
-      "got": true
-    },
     {
       "id": "syn-11",
       "field": "sentiment",
@@ -36,32 +30,14 @@
       "field": "sentiment",
       "expected": "neutral",
       "got": "positive"
-    },
-    {
-      "id": "adv-13",
-      "field": "sentiment",
-      "expected": "negative",
-      "got": "neutral"
-    },
-    {
-      "id": "adv-14",
-      "field": "mentioned",
-      "expected": false,
-      "got": true
-    },
-    {
-      "id": "adv-18",
-      "field": "mentioned",
-      "expected": false,
-      "got": true
     }
   ],
   "scores": {
-    "mentionedAcc": 92.3,
+    "mentionedAcc": 100,
     "citedAcc": 100,
-    "sentimentAcc": 86.2,
+    "sentimentAcc": 91.2,
     "brandRecall": 100,
-    "brandPrecision": 85.3,
+    "brandPrecision": 94.8,
     "positionPresent": 100,
     "unsafeLeakRows": 0
   }

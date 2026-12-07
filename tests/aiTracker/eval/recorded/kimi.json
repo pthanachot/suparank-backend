@@ -1844,5 +1844,165 @@
         "audio_tokens": 0
       }
     }
+  },
+  "adv-19": {
+    "model": "moonshotai/kimi-k2-0905",
+    "_note": "hand-written (QA retest 3): reproduces the analyzer output the report saw, before the prompt change",
+    "choices": [
+      {
+        "message": {
+          "content": "{\"brands\":[{\"name\":\"Pipedrive\",\"mentions\":3},{\"name\":\"Gmail\",\"mentions\":1},{\"name\":\"Zoom\",\"mentions\":1},{\"name\":\"Zapier\",\"mentions\":1},{\"name\":\"HubSpot\",\"mentions\":1},{\"name\":\"Salesforce\",\"mentions\":1},{\"name\":\"G2\",\"mentions\":1},{\"name\":\"Capterra\",\"mentions\":1}],\"citationUrls\":[\"https://www.pipedrive.com/\",\"https://www.g2.com/products/pipedrive/reviews\"],\"sentiment\":{\"label\":\"positive\",\"score\":80}}"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 600,
+      "completion_tokens": 120
+    }
+  },
+  "adv-20": {
+    "model": "moonshotai/kimi-k2-0905",
+    "_note": "hand-written (QA retest 3): reproduces the analyzer output the report saw, before the prompt change",
+    "choices": [
+      {
+        "message": {
+          "content": "{\"brands\":[{\"name\":\"HubSpot Sales Hub\",\"mentions\":1},{\"name\":\"Pipedrive\",\"mentions\":2},{\"name\":\"Salesforce Sales Cloud\",\"mentions\":1},{\"name\":\"Zoho CRM\",\"mentions\":1},{\"name\":\"Microsoft Dynamics 365 Sales\",\"mentions\":1},{\"name\":\"Outlook\",\"mentions\":1},{\"name\":\"Microsoft Teams\",\"mentions\":1},{\"name\":\"Copper\",\"mentions\":1},{\"name\":\"Gmail\",\"mentions\":1},{\"name\":\"Google Calendar\",\"mentions\":1},{\"name\":\"Close\",\"mentions\":1},{\"name\":\"Attio\",\"mentions\":1},{\"name\":\"TechRadar\",\"mentions\":1}],\"citationUrls\":[\"https://www.pipedrive.com/en/blog/best-crm\",\"https://www.techradar.com/best/best-crm-software\"],\"sentiment\":{\"label\":\"positive\",\"score\":78}}"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 600,
+      "completion_tokens": 120
+    }
+  },
+  "adv-21": {
+    "model": "moonshotai/kimi-k2-0905",
+    "_note": "hand-written (QA retest 3): reproduces the analyzer output the report saw, before the prompt change",
+    "choices": [
+      {
+        "message": {
+          "content": "{\"brands\":[{\"name\":\"Pipedrive\",\"mentions\":2},{\"name\":\"HubSpot CRM\",\"mentions\":2},{\"name\":\"Zoho CRM\",\"mentions\":1},{\"name\":\"Salesforce Sales Cloud\",\"mentions\":1},{\"name\":\"Close\",\"mentions\":1}],\"citationUrls\":[\"https://www.hubspot.com/comparisons/pipedrive-alternatives\"],\"sentiment\":{\"label\":\"neutral\",\"score\":50}}"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 600,
+      "completion_tokens": 120
+    }
+  },
+  "adv-22": {
+    "model": "moonshotai/kimi-k2-0905",
+    "_note": "hand-written (QA retest 3 review round): every brand the answer names, so the post-filter decides",
+    "choices": [
+      {
+        "message": {
+          "content": "{\"brands\":[{\"name\":\"Gmail\",\"mentions\":1},{\"name\":\"HubSpot\",\"mentions\":1},{\"name\":\"Streak\",\"mentions\":1},{\"name\":\"Copper\",\"mentions\":1},{\"name\":\"Pipedrive\",\"mentions\":1}],\"citationUrls\":[],\"sentiment\":{\"label\":\"neutral\",\"score\":50}}"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 500,
+      "completion_tokens": 80
+    }
+  },
+  "adv-23": {
+    "model": "moonshotai/kimi-k2-0905",
+    "_note": "hand-written (QA retest 3 review round): every brand the answer names, so the post-filter decides",
+    "choices": [
+      {
+        "message": {
+          "content": "{\"brands\":[{\"name\":\"Slack\",\"mentions\":1},{\"name\":\"ClickUp\",\"mentions\":1},{\"name\":\"Notion\",\"mentions\":1},{\"name\":\"Monday.com\",\"mentions\":1},{\"name\":\"Trello\",\"mentions\":1}],\"citationUrls\":[],\"sentiment\":null}"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 500,
+      "completion_tokens": 80
+    }
+  },
+  "adv-24": {
+    "model": "moonshotai/kimi-k2-0905",
+    "_note": "hand-written (QA retest 3 review round): every brand the answer names, so the post-filter decides",
+    "choices": [
+      {
+        "message": {
+          "content": "{\"brands\":[{\"name\":\"Ahrefs\",\"mentions\":1},{\"name\":\"Moz Pro\",\"mentions\":1},{\"name\":\"SE Ranking\",\"mentions\":1}],\"citationUrls\":[],\"sentiment\":null}"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 500,
+      "completion_tokens": 80
+    }
+  },
+  "adv-25": {
+    "model": "moonshotai/kimi-k2-0905",
+    "_note": "hand-written (QA retest 3 review round): every brand the answer names, so the post-filter decides",
+    "choices": [
+      {
+        "message": {
+          "content": "{\"brands\":[{\"name\":\"Shopify\",\"mentions\":1},{\"name\":\"Klaviyo\",\"mentions\":1},{\"name\":\"Omnisend\",\"mentions\":1}],\"citationUrls\":[],\"sentiment\":null}"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 500,
+      "completion_tokens": 80
+    }
+  },
+  "adv-26": {
+    "model": "moonshotai/kimi-k2-0905",
+    "_note": "hand-written (QA retest 3 review round): every brand the answer names, so the post-filter decides",
+    "choices": [
+      {
+        "message": {
+          "content": "{\"brands\":[{\"name\":\"Microsoft Dynamics 365\",\"mentions\":1},{\"name\":\"Pipedrive\",\"mentions\":1}],\"citationUrls\":[],\"sentiment\":{\"label\":\"neutral\",\"score\":55}}"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 500,
+      "completion_tokens": 80
+    }
+  },
+  "adv-27": {
+    "model": "moonshotai/kimi-k2-0905",
+    "_note": "hand-written (QA retest 3 review round): every brand the answer names, so the post-filter decides",
+    "choices": [
+      {
+        "message": {
+          "content": "{\"brands\":[{\"name\":\"Credit Karma\",\"mentions\":1},{\"name\":\"NerdWallet\",\"mentions\":1},{\"name\":\"Forbes Advisor\",\"mentions\":1}],\"citationUrls\":[],\"sentiment\":{\"label\":\"positive\",\"score\":70}}"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 500,
+      "completion_tokens": 80
+    }
+  },
+  "adv-28": {
+    "model": "moonshotai/kimi-k2-0905",
+    "_note": "hand-written (QA retest 3 review round): every brand the answer names, so the post-filter decides",
+    "choices": [
+      {
+        "message": {
+          "content": "{\"brands\":[{\"name\":\"YouTube\",\"mentions\":1},{\"name\":\"Wistia\",\"mentions\":1},{\"name\":\"Reddit\",\"mentions\":1},{\"name\":\"Vimeo\",\"mentions\":1}],\"citationUrls\":[],\"sentiment\":{\"label\":\"positive\",\"score\":75}}"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 500,
+      "completion_tokens": 80
+    }
   }
 }

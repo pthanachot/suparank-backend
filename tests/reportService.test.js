@@ -1424,7 +1424,12 @@ describe('reportService trend + deltas + recommendations (Phase 4)', () => {
     assert.ok(data.deltas.content);
   });
 
+  // QA retest 3 (T11): SEO (striking) rows now need Search Console data in
+  // the report, so these two fixtures connect it (they used to have none).
+  const GSC_ROW = { clicks: 10, impressions: 100, ctr: 10, position: 5, rangeEnd: '2026-06-30' };
+
   it('ranks opportunities AEO-gaps-first, potentialClicks within source, cap 3', async () => {
+    state.gscPeriodRows = [GSC_ROW];
     state.opportunityRows = [
       { source: 'gsc_striking', query: 'striking big', page: '/a', metrics: { potentialClicks: 900 } },
       { source: 'ai_citation_gap', query: 'gap small', page: '/b', metrics: { potentialClicks: 100 } },
@@ -1454,6 +1459,7 @@ describe('reportService trend + deltas + recommendations (Phase 4)', () => {
     // Many high-click striking rows + one modest citation-gap row. A single
     // capped/unsorted window could return only striking rows; the per-source
     // queries guarantee the AEO-first slot.
+    state.gscPeriodRows = [GSC_ROW];
     state.opportunityRows = [
       ...Array.from({ length: 8 }, (_, i) => ({
         source: 'gsc_striking',
@@ -1470,6 +1476,20 @@ describe('reportService trend + deltas + recommendations (Phase 4)', () => {
     assert.equal(data.opportunities[0].source, 'ai_citation_gap');
     assert.equal(data.opportunities[0].query, 'the one gap');
     assert.equal(data.opportunities[1].source, 'gsc_striking');
+  });
+
+  it('QA retest 3 (T11): without Search Console data, SEO rows stay out of What\'s Next', async () => {
+    state.opportunityRows = [
+      { source: 'gsc_striking', query: 'striking big', page: '/a', metrics: { potentialClicks: 900 } },
+      { source: 'ai_citation_gap', query: 'gap', page: '/b', metrics: { potentialClicks: 1 } },
+    ];
+    const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+    assert.equal(data.gsc, null);
+    assert.deepEqual(data.opportunities, [{ source: 'ai_citation_gap', query: 'gap', page: '/b', potentialClicks: 1 }]);
+
+    state.opportunityRows = [{ source: 'gsc_striking', query: 'only seo', page: '/a', metrics: { potentialClicks: 9 } }];
+    const again = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+    assert.equal(again.data.opportunities, null);
   });
 
   // QA retest 2 (N7): "What's Next" used to list the dashboard's on-page SEO
@@ -2058,10 +2078,14 @@ describe('reportService.reportTitleFor', () => {
     assert.equal(reportService.reportTitleFor('my workspace ', tracker), 'Pipedrive');
     assert.equal(reportService.reportTitleFor('', tracker), 'Pipedrive');
   });
-  it('keeps a name the user chose, and the default when several brands are monitored', () => {
+  // QA retest 3 (T11) changed the multi-brand case: it used to keep "My
+  // Workspace"; now up to three brands are named, four or more keep the name.
+  it('keeps a name the user chose; names up to three monitored brands', () => {
     assert.equal(reportService.reportTitleFor('Acme SEO', tracker), 'Acme SEO');
-    const two = { monitorsDetail: [{ brandName: 'A' }, { brandName: 'B' }] };
-    assert.equal(reportService.reportTitleFor('My Workspace', two), 'My Workspace');
+    const two = { monitorsDetail: [{ brandName: 'Alpha' }, { brandName: 'Bravo' }] };
+    assert.equal(reportService.reportTitleFor('My Workspace', two), 'Alpha and Bravo');
+    const four = { monitorsDetail: ['Alpha', 'Bravo', 'Charlie', 'Delta'].map((b) => ({ brandName: b })) };
+    assert.equal(reportService.reportTitleFor('My Workspace', four), 'My Workspace');
     assert.equal(reportService.reportTitleFor('My Workspace', null), 'My Workspace');
   });
 });

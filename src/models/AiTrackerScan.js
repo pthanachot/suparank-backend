@@ -39,6 +39,29 @@ const platformResultSchema = new mongoose.Schema({
   // own "prominence" order (older scans). Ranks are compared only between
   // answers measured the same way.
   rankMethod: { type: String, default: null },
+  // QA retest 3 (R1): the brand's real place in the answer's brandRanking
+  // (1-based) and the list's length: "3rd of 5". Null when not mentioned or
+  // not ranked. `position` above stays the scaled 1-10 value the score uses.
+  // Older scans: derived on read from brandRanking (aiTrackerView).
+  rank: { type: Number, default: null },
+  rankTotal: { type: Number, default: null },
+  // QA retest 3 (T6): the answer names the brand only as the subject of the
+  // question ("alternatives to Pipedrive"), so it does not count as a
+  // mention. Null on older scans (derived on read from the answer text).
+  ownSubjectOnly: { type: Boolean, default: null },
+  // QA retest 3 review round: the brands the analysis dropped as
+  // non-competitors, and why ('integration', 'publisher', 'media'). Never
+  // scored; kept so a wrong drop can be recovered from stored data. Absent on
+  // scans analysed before the per-answer rule (readers use that to tell them
+  // apart), [] when nothing was dropped.
+  excludedBrands: {
+    type: [{
+      _id: false,
+      name: { type: String, required: true },
+      reason: { type: String, enum: ['integration', 'publisher', 'media'], required: true },
+    }],
+    default: undefined,
+  },
 }, { _id: false });
 
 const promptResultSchema = new mongoose.Schema({
@@ -66,6 +89,22 @@ const detectedBrandSchema = new mongoose.Schema({
   mentionCount: { type: Number, default: 1 },
 }, { _id: false });
 
+// QA retest 3 (T13): the monitor's metrics as recorded when a full scan
+// completed, over the prompts active at that moment. Charts and Scan History
+// show these, so pausing a prompt later never rewrites a past point. Absent on
+// older scans (the dashboard then falls back to every non-deleted prompt).
+const recordedMetricsSchema = new mongoose.Schema({
+  visibility: { type: Number, default: undefined },
+  mentionRate: { type: Number, default: undefined },
+  citationRate: { type: Number, default: undefined },
+  shareOfVoice: { type: Number, default: undefined },
+  averagePosition: { type: Number, default: undefined },
+  avgSentiment: { type: Number, default: undefined },
+  totalCitationCount: { type: Number, default: undefined },
+  promptCount: { type: Number, default: undefined },
+  pausedCount: { type: Number, default: undefined },
+}, { _id: false });
+
 const aiTrackerScanSchema = new mongoose.Schema({
   trackerId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -87,6 +126,8 @@ const aiTrackerScanSchema = new mongoose.Schema({
   results: { type: [promptResultSchema], default: [] },
   competitorResults: { type: [competitorResultSchema], default: [] },
   detectedBrands: { type: [detectedBrandSchema], default: [] },
+  // QA retest 3 (T13): see recordedMetricsSchema. Optional: absent on older scans.
+  recorded: { type: recordedMetricsSchema, default: undefined },
 }, { timestamps: true });
 
 aiTrackerScanSchema.index({ trackerId: 1, completedAt: -1 });

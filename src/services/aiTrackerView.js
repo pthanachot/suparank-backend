@@ -6,7 +6,10 @@
  * describe the same answers: each active prompt's latest DELIVERED result.
  */
 
-const { aggregateCompetitors, isSameBrand, extractBrand } = require('./aiTrackerScanEngine');
+const {
+  aggregateCompetitors, isSameBrand, extractBrand, canonicalBrandName,
+  isNonCompetitorBrand, isPublisherName, isSourceSiteName, rankByAnswerText, ownMentionStats, preferDisplayName,
+} = require('./aiTrackerScanEngine');
 
 /**
  * Did this prompt deliver? At least one engine answered (not errored). A
@@ -54,14 +57,207 @@ function buildEffectiveScan(scansDesc, activeIds, ownBrand, hiddenNames, { befor
   // Legacy scans (before brand rankings) only: there ARE active results but
   // none carries rankings. Never when the active set is empty, or the table
   // would describe prompts that were paused or deleted.
-  if (results.length > 0 && !hasRankings && Array.isArray(legacyCompetitors) && legacyCompetitors.some((c) => !c.isOwn)) {
-    competitorResults = legacyCompetitors;
-  }
+  const usedLegacy = results.length > 0 && !hasRankings && Array.isArray(legacyCompetitors) && legacyCompetitors.some((c) => !c.isOwn);
+  if (usedLegacy) competitorResults = legacyCompetitors;
   // The legacy stored totals were not built with the exclusion.
   if (hidden.length > 0) {
     competitorResults = competitorResults.filter((c) => c.isOwn || !isHidden(c.name));
   }
+  // QA retest 3 (T3): nor without review sites ("TechRadar" in a Dec 5
+  // scan). No answer text exists for these totals, so by name
+  // (isSourceSiteName). Review round (#9): a flag, not an identity check,
+  // which failed once the hidden filter above had made a new array.
+  if (usedLegacy) {
+    competitorResults = competitorResults.filter((c) => c.isOwn || !isSourceSiteName(c.name, ownBrand));
+  }
   return { results, competitorResults };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// READ-TIME NORMALIZATION (QA retest 3: T3, T4, T6, R1)
+// Stored answers keep the names and lists their analysis wrote. Every read
+// passes them through the same rules new scans use, so an older range never
+// shows "Zoho CRM", "TechRadar" or Gmail where a new scan shows "Zoho".
+// ═══════════════════════════════════════════════════════════════════════════
+
+/**
+ * A platform result's brandRanking as the current rules see it. Returns a NEW
+ * array of new entries; never mutates `plat`.
+ *  - names canonical (canonicalBrandName: "HubSpot Sales Hub" → "HubSpot");
+ *  - isSameBrand duplicates merged: mention counts summed, the first place
+ *    kept, the name by preferDisplayName (capitalised, then most-mentioned);
+ *  - non-competitors dropped (isNonCompetitorBrand): with the answer text,
+ *    review aggregators, sites named only as a source and integration
+ *    partners; without it, review aggregators only for a list analysed under
+ *    the per-answer rule (it carries `excludedBrands`: its drops were made
+ *    with the text at scan time), and also press and review media by name
+ *    (isSourceSiteName) for an older list;
+ *  - a name every spelling of which is lower-case and has no dot shows with
+ *    a capital first letter ("zoho crm" → "Zoho"; "monday.com" stays);
+ *  - a non-target entry that is the own brand is dropped (the own brand is
+ *    the target entry; aggregateCompetitors never counts it either);
+ *  - the target entry is kept as is (copied).
+ * Review round (perf): the result is memoized per (answer text, own brand,
+ * list) in a bounded map, so a dashboard read that re-normalizes the same
+ * stored lists (polling, every trend point) does the work once; each call
+ * still returns new entry objects.
+ */
+const LIST_MEMO_LIMIT = 10000;
+const ANSWER_MEMO_LIMIT = 500;
+const listMemo = new Map(); // answer text ('' when none) → Map(list signature → entries)
+let listMemoSize = 0;
+function normalizePlatformBrands(plat, ownBrand) {
+  const list = Array.isArray(plat?.brandRanking) ? plat.brandRanking : [];
+  const text = typeof plat?.aiResponse === 'string' && plat.aiResponse.trim() ? plat.aiResponse : null;
+  const olderList = !text && !Array.isArray(plat?.excludedBrands);
+  let sig = `${ownBrand || ''}\u0001${olderList ? 1 : 0}`;
+  for (const b of list) sig += b ? `\u0003${b.isTargetBrand ? 1 : 0}${b.brandName}\u0002${b.mentionCount}` : '\u0003';
+  let perText = listMemo.get(text || '');
+  if (perText === undefined) {
+    if (listMemo.size >= ANSWER_MEMO_LIMIT || listMemoSize >= LIST_MEMO_LIMIT) { listMemo.clear(); listMemoSize = 0; }
+    perText = new Map();
+    listMemo.set(text || '', perText);
+  }
+  let cached = perText.get(sig);
+  if (cached === undefined) {
+    if (listMemoSize >= LIST_MEMO_LIMIT) {
+      listMemo.clear();
+      listMemoSize = 0;
+      perText = new Map();
+      listMemo.set(text || '', perText);
+    }
+    cached = normalizeListUncached(list, text, ownBrand, olderList);
+    perText.set(sig, cached);
+    listMemoSize++;
+  }
+  return cached.map((e) => ({ ...e }));
+}
+
+function normalizeListUncached(list, text, ownBrand, olderList) {
+  const opts = { ownBrand: ownBrand || null };
+  const out = [];
+  for (const b of list) {
+    if (!b || typeof b.brandName !== 'string' || !b.brandName.trim()) continue;
+    // Entries carry exactly the stored fields (the subdocument _id is not
+    // served), so a memoized result is the same for every equal list.
+    if (b.isTargetBrand) {
+      out.push({ brandName: b.brandName, isTargetBrand: true, mentionCount: b.mentionCount });
+      continue;
+    }
+    const name = canonicalBrandName(b.brandName) || b.brandName.trim();
+    if (ownBrand && isSameBrand(name, ownBrand)) continue;
+    if (text ? isNonCompetitorBrand(name, text, opts) : isPublisherName(name, ownBrand)) continue;
+    if (olderList && isSourceSiteName(name, ownBrand)) continue;
+    const count = Number.isFinite(b.mentionCount) ? b.mentionCount : 1;
+    const existing = out.find((e) => !e.isTargetBrand && isSameBrand(e.brandName, name));
+    if (existing) {
+      const merged = existing.mentionCount + count;
+      if (/[A-Z]/.test(name)) existing._anyUpper = true;
+      if (preferDisplayName(name, count, existing.brandName, existing._nameCount)) {
+        existing.brandName = name;
+        existing._nameCount = count;
+      }
+      existing.mentionCount = merged;
+      continue;
+    }
+    out.push({ brandName: name, isTargetBrand: false, mentionCount: count, _nameCount: count, _anyUpper: /[A-Z]/.test(name) });
+  }
+  return out.map(({ _nameCount, _anyUpper, ...e }) => (
+    e.isTargetBrand || _anyUpper ? e : { ...e, brandName: displayCase(e.brandName) }
+  ));
+}
+
+/**
+ * Review round (#11): a name seen only in lower case and without a dot gets a
+ * capital first letter for display ("zoho" → "Zoho"). A dotted name is a
+ * domain-style brand and stays as written ("monday.com").
+ */
+function displayCase(name) {
+  if (typeof name !== 'string' || !name || /[A-Z]/.test(name) || name.includes('.')) return name;
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+/** The target's 1-based place and the list length, or nulls. */
+function rankOfTarget(list) {
+  const i = Array.isArray(list) ? list.findIndex((b) => b && b.isTargetBrand) : -1;
+  return i >= 0 ? { rank: i + 1, rankTotal: list.length } : { rank: null, rankTotal: null };
+}
+
+/**
+ * Normalize lean scan docs in place for reading (each scan object once, so
+ * the dashboard's carryScans and recentScans, which share objects, are not
+ * done twice). For every non-error platform result:
+ *  - brandRanking = normalizePlatformBrands(...);
+ *  - `rank`/`rankTotal` (R1) when missing: the target's place in that list,
+ *    when the answer is ranked (non-empty list, not degraded) and mentioned;
+ *  - `ownSubjectOnly` (T6) when missing and the answer text is loaded: the
+ *    prose names the brand, but only as the subject (ownMentionStats).
+ * Idempotent: a second pass changes nothing. Returns `scans`.
+ */
+function normalizeScansInPlace(scans, ownBrand) {
+  const seen = new Set();
+  for (const scan of Array.isArray(scans) ? scans : []) {
+    if (!scan || typeof scan !== 'object' || seen.has(scan)) continue;
+    seen.add(scan);
+    for (const r of scan.results || []) {
+      for (const p of r?.platforms || []) {
+        if (!p || p.error) continue;
+        p.brandRanking = normalizePlatformBrands(p, ownBrand);
+        if (p.rank == null) {
+          const ranked = p.brandRanking.length > 0 && !p.analysisDegraded;
+          const { rank, rankTotal } = ranked && p.mentioned ? rankOfTarget(p.brandRanking) : { rank: null, rankTotal: null };
+          p.rank = rank;
+          p.rankTotal = rankTotal;
+        }
+        if (p.ownSubjectOnly == null && typeof p.aiResponse === 'string' && p.aiResponse.trim()) {
+          const spellings = [ownBrand, ...p.brandRanking.filter((b) => b.isTargetBrand).map((b) => b.brandName)];
+          const { raw, counted } = ownMentionStats(p.aiResponse, spellings);
+          p.ownSubjectOnly = !p.mentioned && raw > 0 && counted === 0;
+        }
+      }
+    }
+  }
+  return scans;
+}
+
+/**
+ * Re-measure a stored answer with the CURRENT rules (QA retest 3, T1): the
+ * diff across a rankMethod change compares like with like. Re-runs
+ * rankByAnswerText on the normalized stored list and the answer text. Null
+ * when there is no answer text, or the result errored or was degraded (no
+ * ranking to re-measure). Pure: `plat` is not changed.
+ * Returns { mentioned, rank, rankTotal, brandRanking }.
+ */
+function remeasurePlatform(plat, targetBrand) {
+  if (!plat || plat.error || plat.analysisDegraded) return null;
+  if (typeof plat.aiResponse !== 'string' || !plat.aiResponse.trim()) return null;
+  const list = normalizePlatformBrands(plat, targetBrand);
+  const brandRanking = rankByAnswerText(list, plat.aiResponse, targetBrand);
+  const { rank, rankTotal } = rankOfTarget(brandRanking);
+  return { mentioned: rank !== null, rank, rankTotal, brandRanking };
+}
+
+/**
+ * One display name per brand for every name the API serves (QA retest 3,
+ * T4): the canonical name ("Zoho CRM" → "Zoho"), mapped onto the first of
+ * `tableNames` (the monitor's competitor table) that is the same brand, so a
+ * chip, a ranking, a change item and a table row always agree. Names not in
+ * the table stay canonical, with a capital first letter when written only in
+ * lower case without a dot (displayCase). Returns (name) => displayName.
+ */
+function brandNameResolver(tableNames) {
+  const table = (Array.isArray(tableNames) ? tableNames : [])
+    .filter((n) => typeof n === 'string' && n.trim());
+  const cache = new Map();
+  return (name) => {
+    if (typeof name !== 'string' || !name.trim()) return name;
+    if (cache.has(name)) return cache.get(name);
+    const canonical = canonicalBrandName(name) || name.trim();
+    const hit = table.find((t) => isSameBrand(t, canonical));
+    const out = hit || displayCase(canonical);
+    cache.set(name, out);
+    return out;
+  };
 }
 
 /**
@@ -86,7 +282,12 @@ function brandDisplayName(results, domain) {
       }
     }
   }
-  const best = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0];
+  // QA retest 3 (T4): a capitalised spelling first ("Pipedrive" over
+  // "pipedrive", which a tie used to pick), then the most common.
+  let best = null;
+  for (const [name, count] of counts) {
+    if (!best || preferDisplayName(name, count, best[0], best[1])) best = [name, count];
+  }
   if (best) return best[0];
   return label ? label.charAt(0).toUpperCase() + label.slice(1) : '';
 }
@@ -110,4 +311,8 @@ function isBrandedPrompt(promptText, domain) {
   return new RegExp(`(^|[^\\p{L}\\p{N}])${escaped}($|[^\\p{L}\\p{N}])`, 'u').test(text);
 }
 
-module.exports = { promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt };
+module.exports = {
+  promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt,
+  // QA retest 3 (T1, T3, T4, T6, R1): read-time normalization of stored scans.
+  normalizePlatformBrands, normalizeScansInPlace, remeasurePlatform, brandNameResolver,
+};

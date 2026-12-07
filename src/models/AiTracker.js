@@ -31,8 +31,24 @@ const aiTrackerSchema = new mongoose.Schema({
   // of switching the whole monitor to "Scanning". Reset to 'all' when a run ends.
   scanScope: { type: String, enum: ['all', 'single'], default: 'all' },
   scanPromptId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  // Retest 3 (UX5/R9): per-prompt progress of the running scan, for "2 of 5
+  // prompts, about 6 min left". Written by executeScan as each prompt
+  // finishes; served only while a scan is pending or running.
+  scanPromptsDone: { type: Number, default: null, min: 0 },
+  scanPromptsTotal: { type: Number, default: null, min: 0 },
+  scanStartedAt: { type: Date, default: null },
   dismissedCompetitors: { type: [String], default: [] },
 }, { timestamps: true });
+
+/** The running scan's progress fields, or nulls when no scan runs. */
+function scanProgressFields(doc) {
+  const running = doc.scanStatus === 'scanning' || doc.scanStatus === 'pending';
+  return {
+    scanPromptsDone: running && Number.isFinite(doc.scanPromptsDone) ? doc.scanPromptsDone : null,
+    scanPromptsTotal: running && Number.isFinite(doc.scanPromptsTotal) ? doc.scanPromptsTotal : null,
+    scanStartedAt: running && doc.scanStartedAt ? new Date(doc.scanStartedAt).toISOString() : null,
+  };
+}
 
 // Default name to domain if not set
 aiTrackerSchema.pre('save', function (next) {
@@ -62,7 +78,10 @@ aiTrackerSchema.methods.toTrackerState = function () {
     // engines). The dashboard shows it next to the data it still has.
     scanError: this.scanError || null,
     defaultModels: this.defaultModels,
+    ...scanProgressFields(this),
   };
 };
 
-module.exports = mongoose.model('AiTracker', aiTrackerSchema);
+const AiTracker = mongoose.model('AiTracker', aiTrackerSchema);
+AiTracker.scanProgressFields = scanProgressFields;
+module.exports = AiTracker;

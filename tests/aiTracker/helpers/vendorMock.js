@@ -44,6 +44,19 @@ const HOSTS = {
 
 const HOST_TO_VENDOR = Object.fromEntries(Object.entries(HOSTS).map(([v, h]) => [h, v]));
 
+// KR agency H3: Keyword Research also calls DataForSEO's keyword_suggestions
+// endpoint. It is scripted as its own vendor so `dataforseo` keeps meaning the
+// related_keywords request every existing count is about. A test that does
+// not script it sees the endpoint fail, which a search tolerates (fewer rows).
+const PATH_VENDORS = [{ vendor: 'dataforseoSuggestions', host: HOSTS.dataforseo, path: '/keyword_suggestions/' }];
+const PATH_VENDOR_NAMES = new Set(PATH_VENDORS.map((p) => p.vendor));
+
+function vendorOf(url) {
+  const parsed = new URL(url);
+  const byPath = PATH_VENDORS.find((p) => p.host === parsed.hostname && parsed.pathname.includes(p.path));
+  return byPath ? byPath.vendor : HOST_TO_VENDOR[parsed.hostname];
+}
+
 let realFetch = null;
 let queues = {};
 let installed = false;
@@ -57,7 +70,7 @@ function jsonReply(obj, extra = {}) {
 function script(perVendor) {
   queues = {};
   for (const [vendor, steps] of Object.entries(perVendor)) {
-    if (!HOSTS[vendor]) throw new Error(`vendorMock.script: unknown vendor '${vendor}'`);
+    if (!HOSTS[vendor] && !PATH_VENDOR_NAMES.has(vendor)) throw new Error(`vendorMock.script: unknown vendor '${vendor}'`);
     queues[vendor] = [...steps];
   }
   calls.length = 0;
@@ -78,7 +91,7 @@ function makeResponse(step) {
 async function fakeFetch(input, init = {}) {
   const url = typeof input === 'string' ? input : input.url;
   const host = new URL(url).hostname;
-  const vendor = HOST_TO_VENDOR[host];
+  const vendor = vendorOf(url);
 
   if (!vendor) {
     throw new Error(`vendorMock: unmocked fetch to ${host} (${url}) — tests must script every host they reach`);

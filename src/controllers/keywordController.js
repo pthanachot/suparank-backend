@@ -3,9 +3,10 @@ const KeywordSearch = require('../models/KeywordSearch');
 const KeywordDetail = require('../models/KeywordDetail');
 const KeywordResearchHistory = require('../models/KeywordResearchHistory');
 const {
-  resolveCountry, fetchRelatedKeywords, fetchSerpResults, SUPPORTED_COUNTRIES,
+  resolveCountry, fetchRelatedKeywords, fetchKeywordSuggestions, mergeKeywordRows, fetchSerpResults, SUPPORTED_COUNTRIES,
   DATAFORSEO_UNSUPPORTED_COUNTRIES, canonicalKeyword, normalizeStoredItem,
   isNavigationalSerp, topSerpDomain, isPaaQuestion, alignPaaFeature,
+  rankingSiteLabels, brandInKeyword, alignIntent,
 } = require('../services/keywordService');
 const tierService = require('../services/tierService');
 const creditService = require('../services/creditService');
@@ -37,6 +38,20 @@ function freshSince() {
 // keyword re-billing DataForSEO on every request, short enough that a
 // transient vendor failure clears itself within the hour.
 const NEGATIVE_CACHE_TTL_MS = 60 * 60 * 1000;
+/**
+ * KR agency H4: the KeywordSearch row format the search path serves. Rows
+ * written in an older format (rowsVersion missing or lower) are refetched by
+ * a paid search instead of being served: before 6 Dec 2026 a missing volume
+ * was stored as 0 (indistinguishable from a real 0 afterwards), rows carried
+ * no secondary intents, and searches had no phrase-match rows. /cached replay
+ * (free) still serves them as they are.
+ */
+const KEYWORD_ROWS_VERSION = 2;
+
+/** True when a cached KeywordSearch row is in the current format. */
+function isCurrentRows(cached) {
+  return !!cached && typeof cached.rowsVersion === 'number' && cached.rowsVersion >= KEYWORD_ROWS_VERSION;
+}
 // C3: upper bound on a seed keyword. Enforced before the vendor call so abuse
 // costs us nothing. Generous by design — real seeds are a handful of words.
 const MAX_KEYWORD_LENGTH = 200;
@@ -147,9 +162,18 @@ async function findOwnHistory(workspaceId, rawKeyword, countryCode, extra = {}) 
  */
 const _inFlightWorkspaceSearches = new Map();
 
-/** The one key for E: workspace, canonical seed, country code, quota source. */
-function workspaceSearchKey(workspace, seedKeyword, countryCode, quotaSource) {
-  return `${workspace?._id}|${seedKeyword}|${countryCode}|${quotaSource === 'free' ? 'free' : 'paid'}`;
+/**
+ * The one key for E: workspace, canonical seed, country code, quota source,
+ * and whether it is a refresh (a "Run again" must not be answered by a plain
+ * search that may serve the cache, nor the other way round).
+ */
+function workspaceSearchKey(workspace, seedKeyword, countryCode, quotaSource, refresh = false) {
+  return `${workspace?._id}|${seedKeyword}|${countryCode}|${quotaSource === 'free' ? 'free' : 'paid'}|${refresh === true ? 'refresh' : 'any'}`;
+}
+
+/** KR agency H4: the search asks for fresh vendor data (the "Run again" action). */
+function wantsRefresh(body) {
+  return body?.refresh === true;
 }
 
 /**
@@ -169,7 +193,7 @@ async function serveInFlightDuplicate(req, res, next) {
       return next();
     }
     const countryConfig = resolveCountry(typeof country === 'string' && country.trim() ? country : 'United States');
-    const key = workspaceSearchKey(req.workspace, normalizeKeyword(keyword), normalizeCountryCode(countryConfig.gl), req.body.quotaSource);
+    const key = workspaceSearchKey(req.workspace, normalizeKeyword(keyword), normalizeCountryCode(countryConfig.gl), req.body.quotaSource, wantsRefresh(req.body));
     const existing = _inFlightWorkspaceSearches.get(key);
     if (!existing) return next();
     const shared = await existing;
@@ -296,7 +320,30 @@ function buildSeedSerp(seedKeyword, serp) {
       .map((q) => ({ question: q.question, snippet: q.snippet || '', link: q.link || '' })),
     topDomain: topSerpDomain(organic),
     navigational: isNavigationalSerp(seedKeyword, organic, serp.knowledgeGraph),
+    // KR agency M2: who ranks, so the difficulty score can be judged.
+    topDomains: topSerpDomains(organic, TOP_DOMAINS_SHOWN),
   };
+}
+
+/** How many ranking sites the seed's difficulty card names. */
+const TOP_DOMAINS_SHOWN = 5;
+
+/** The first `n` distinct organic hosts (without "www."), by position. */
+function topSerpDomains(organic, n) {
+  const out = [];
+  const ranked = (Array.isArray(organic) ? organic : [])
+    .filter((r) => r && typeof r === 'object')
+    .sort((a, b) => (a.position ?? Infinity) - (b.position ?? Infinity));
+  for (const r of ranked) {
+    let host = typeof r.domain === 'string' && r.domain ? r.domain : '';
+    if (!host && typeof r.link === 'string') {
+      try { host = new URL(r.link).hostname; } catch { host = ''; }
+    }
+    host = host.trim().toLowerCase().replace(/^www\./, '');
+    if (host && !out.includes(host)) out.push(host);
+    if (out.length >= n) break;
+  }
+  return out;
 }
 
 /** A KeywordDetail row as fetchSerpResults' shape, or null. */
@@ -383,7 +430,7 @@ async function liveSerpsForRows(rows, countryCode) {
       keyword: { $in: [...keys] },
       country: countryCode,
       fetchedAt: { $gte: freshSince() },
-    }).select('keyword paaQuestions.question serpResults.position').lean();
+    }).select('keyword paaQuestions.question serpResults.position serpResults.domain serpResults.link serpResults.sitelinks knowledgeGraph').lean();
     for (const doc of docs) found.set(doc.keyword, serpFromDetail(doc));
   } catch (err) {
     console.warn('[keywordController] row SERP lookup failed:', err.message);
@@ -391,28 +438,37 @@ async function liveSerpsForRows(rows, countryCode) {
   return found;
 }
 
-/** Each row's PAA feature aligned with its live SERP (see alignPaaFeature). New array; rows are never edited. */
-async function alignRowsWithLiveSerp(rows, countryCode) {
+/**
+ * Each row as served: its PAA feature aligned with its live SERP (see
+ * alignPaaFeature), the competitor brand it names (`brand`, KR agency H3),
+ * and its intent corrected from that evidence (alignIntent, M3). New array;
+ * rows are never edited (they may be shared with the cache write).
+ */
+async function alignRowsWithLiveSerp(rows, countryCode, { seedKeyword, brandLabels }) {
   const serps = await liveSerpsForRows(rows, countryCode);
-  if (serps.size === 0) return rows;
   return rows.map((row) => {
-    const kw = typeof row?.keyword === 'string' ? row.keyword : '';
-    return alignPaaFeature(row, serps.get(normalizeKeyword(kw)) || serps.get(legacyKeyword(kw)));
+    if (!row) return row;
+    const kw = typeof row.keyword === 'string' ? row.keyword : '';
+    const live = serps.get(normalizeKeyword(kw)) || serps.get(legacyKeyword(kw)) || null;
+    const brand = brandInKeyword(kw, brandLabels, seedKeyword);
+    return alignIntent({ ...alignPaaFeature(row, live), brand }, { brand, serp: live });
   });
 }
 
 /**
  * The 200 body of every results response (fresh /search, /search cache hit,
  * and /cached replay; an in-flight duplicate shares the first caller's). The
- * seed SERP sets the seed's intent and PAA feature, each row's KeywordDetail
- * SERP sets its PAA feature. Response only: the KeywordSearch cache keeps the
- * vendor's values.
+ * seed SERP sets the seed's intent and PAA feature and names the competitor
+ * sites; each row's KeywordDetail SERP sets its PAA feature. Response only:
+ * the KeywordSearch cache keeps the vendor's values.
  */
 async function resultsBody({ seedKeyword, countryCode, seedMetrics, relatedKeywords, totalCount, serp }) {
   const seedSerp = buildSeedSerp(seedKeyword, serp);
+  const brandLabels = serp ? rankingSiteLabels(seedKeyword, serp.organic) : [];
+  const seed = alignPaaFeature(applyNavigationalIntent(seedMetrics, seedSerp), serp);
   return {
-    seedMetrics: alignPaaFeature(applyNavigationalIntent(seedMetrics, seedSerp), serp),
-    relatedKeywords: await alignRowsWithLiveSerp(relatedKeywords, countryCode),
+    seedMetrics: seed ? { ...alignIntent(seed, { serp }), brand: null } : seed,
+    relatedKeywords: await alignRowsWithLiveSerp(relatedKeywords, countryCode, { seedKeyword, brandLabels }),
     totalCount,
     seedSerp,
   };
@@ -470,17 +526,26 @@ const NO_DATA_BODY = Object.freeze({ seedMetrics: null, relatedKeywords: [], tot
  * parallel. A Serper failure only means no seed SERP; a DataForSEO failure
  * fails the search.
  */
-async function fetchFreshSearch(seedKeyword, countryConfig, countryCode) {
-  const detail = await readSeedDetail(seedKeyword, countryCode);
-  const [dfs, serp] = await Promise.allSettled([
+async function fetchFreshSearch(seedKeyword, countryConfig, countryCode, { refresh = false } = {}) {
+  // KR agency H4: a refresh re-reads the seed's SERP too, so "Run again"
+  // brings the questions and ranking sites up to date with the rows.
+  const detail = refresh ? null : await readSeedDetail(seedKeyword, countryCode);
+  const [dfs, suggestions, serp] = await Promise.allSettled([
     fetchRelatedKeywords(seedKeyword, countryConfig.countryName),
+    // KR agency H3 / M4: phrase-match rows. Optional: a failure only means
+    // fewer rows, never a failed search.
+    fetchKeywordSuggestions(seedKeyword, countryConfig.countryName),
     detail ? Promise.resolve(serpFromDetail(detail)) : fetchAndStoreSeedSerp(seedKeyword, countryConfig, countryCode),
   ]);
   if (dfs.status === 'rejected') throw dfs.reason;
+  if (suggestions.status === 'rejected') {
+    console.warn(`[keywordController] keyword suggestions unavailable for "${seedKeyword}" (${countryCode}):`, suggestions.reason?.message);
+  }
   if (serp.status === 'rejected') {
     console.warn(`[keywordController] seed SERP unavailable for "${seedKeyword}" (${countryCode}):`, serp.reason?.message);
   }
-  return { ...dfs.value, serp: serp.status === 'fulfilled' ? serp.value : null };
+  const related = mergeKeywordRows(dfs.value.related, suggestions.status === 'fulfilled' ? suggestions.value : [], seedKeyword);
+  return { seed: dfs.value.seed, related, serp: serp.status === 'fulfilled' ? serp.value : null };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -525,13 +590,14 @@ async function searchKeywords(req, res) {
 
     // KR trust fix (E): a concurrent duplicate from the same workspace shares
     // the first request's outcome and is not charged again.
-    const dedupeKey = workspaceSearchKey(workspace, seedKeyword, countryCode, req.body.quotaSource);
+    const refresh = wantsRefresh(req.body);
+    const dedupeKey = workspaceSearchKey(workspace, seedKeyword, countryCode, req.body.quotaSource, refresh);
     const existing = _inFlightWorkspaceSearches.get(dedupeKey);
     if (existing) {
       const shared = await existing;
       return res.status(shared.status).json(shared.body);
     }
-    const run = runSearch(req, { workspace, seedKeyword, countryConfig, countryCode });
+    const run = runSearch(req, { workspace, seedKeyword, countryConfig, countryCode, refresh });
     _inFlightWorkspaceSearches.set(dedupeKey, run);
     let outcome;
     try {
@@ -553,7 +619,7 @@ async function searchKeywords(req, res) {
  * The search itself. Resolves to { status, body } and never rejects, so
  * same-workspace duplicates (E) receive exactly what the first caller got.
  */
-async function runSearch(req, { workspace, seedKeyword, countryConfig, countryCode }) {
+async function runSearch(req, { workspace, seedKeyword, countryConfig, countryCode, refresh = false }) {
   let reserved = false;
   const release = async () => {
     if (!reserved) return;
@@ -575,12 +641,15 @@ async function runSearch(req, { workspace, seedKeyword, countryConfig, countryCo
       createdOnPlan = tier === 'free' ? 'free' : 'paid';
     }
 
-    // Check cache (global — not workspace-scoped)
-    const cached = await KeywordSearch.findOne({
+    // Check cache (global — not workspace-scoped). KR agency H4: a refresh
+    // ("Run again") skips it, and a row in an older format counts as a miss,
+    // so a paid search never re-serves data it cannot show correctly.
+    const found = refresh ? null : await KeywordSearch.findOne({
       seedKeyword,
       country: countryCode,
       fetchedAt: { $gte: freshSince() },
     });
+    const cached = isCurrentRows(found) ? found : null;
 
     // KR-09: a negatively-cached "no data" row is served free, exactly like
     // the fresh fetch that produced it.
@@ -656,7 +725,7 @@ async function runSearch(req, { workspace, seedKeyword, countryConfig, countryCo
     // along in parallel (KR trust fix I).
     const { seed, related, serp } = await singleFlightSearch(
       `${seedKeyword}|${countryCode}`,
-      () => fetchFreshSearch(seedKeyword, countryConfig, countryCode),
+      () => fetchFreshSearch(seedKeyword, countryConfig, countryCode, { refresh }),
     );
 
     const totalCount = related.length;
@@ -679,6 +748,7 @@ async function runSearch(req, { workspace, seedKeyword, countryConfig, countryCo
         seedMetrics: seed,
         relatedKeywords: related,
         totalCount,
+        rowsVersion: KEYWORD_ROWS_VERSION,
         fetchedAt: isEmpty
           ? new Date(Date.now() - (CACHE_TTL_MS - NEGATIVE_CACHE_TTL_MS))
           : new Date(),
@@ -1039,7 +1109,10 @@ async function getCachedResults(req, res) {
       || (storedKey !== seedKeyword ? await readFreshDetail(storedKey, countryCode) : null),
     );
 
-    return res.json(await resultsBody({ seedKeyword, countryCode, ...servedFromCache(cached), serp }));
+    // KR agency H4: tell the page when the saved rows predate the current
+    // format (a missing volume saved as 0), so it can offer fresh data.
+    const body = await resultsBody({ seedKeyword, countryCode, ...servedFromCache(cached), serp });
+    return res.json(isCurrentRows(cached) ? body : { ...body, outdated: true });
   } catch (err) {
     console.error('[keywordController] getCachedResults error:', err.message); // K5: generic to client
     return res.status(500).json({ error: 'Failed to get cached results' });
@@ -1062,4 +1135,5 @@ module.exports.__test = {
   normalizeCountryCode, normalizeKeyword, hasNoData, singleFlightSearch, CACHE_TTL_MS,
   applyNavigationalIntent, buildSeedSerp, coverageCounts,
   legacyKeyword, findOwnHistory, workspaceSearchKey,
+  KEYWORD_ROWS_VERSION, isCurrentRows, resultsBody,
 };

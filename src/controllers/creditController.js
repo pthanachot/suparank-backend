@@ -161,22 +161,97 @@ function featureOf(row) {
   return m ? m[1] : null;
 }
 
+// Retest 4 (U17): a name for EVERY key a ledger row can carry: each action
+// in CREDIT_COSTS (active or not: an inactive one, like avatarCreate, was
+// billed before it was switched off and its rows are still in the window),
+// plus the gate keys the routes pass (aiChat, aiAgent, aiInlineEdit,
+// aiTrackerScan, writingQualityAudit). A key missing here still never shows
+// raw: humanizeKey below turns it into words.
 const SIMPLE_LABELS = {
+  // Content Editor
+  articleGenerate: 'Article generation',
+  fullDocRewrite: 'Full-document rewrite',
+  aiChatMessage: 'AI chat message',
+  inlineAction: 'Editor AI command',
+  fullDocPass: 'Full-document AI command',
+  imageGenerate: 'AI image',
+  reScore: 'Content re-score',
+  briefOutline: 'New outline',
+  importUrl: 'Import from URL',
+  // Keywords
+  keywordLookup: 'Keyword lookup',
+  relatedIdeasReport: 'Related keyword ideas',
+  serpDeepDive: 'SERP deep dive',
+  clusteringRun: 'Keyword clustering',
+  // AI Tracker
   trackerRefreshAll: 'AI Tracker scan',
   trackerRefreshSingle: 'AI Tracker single refresh',
   promptResearch: 'AI Tracker prompt ideas',
-  brandVoiceTest: 'Brand voice test',
-  avatarTest: 'Avatar test',
-  keywordLookup: 'Keyword lookup',
+  extraPromptSlotDaily: 'Extra daily prompt slot',
+  extraPromptSlotWeekly: 'Extra weekly prompt slot',
+  // Audits
   contentAudit: 'Content audit',
   writingQualityAudit: 'Writing quality check',
-  reScore: 'Content re-score',
-  importUrl: 'Import from URL',
   internalLinks: 'Internal link suggestions',
-  briefOutline: 'New outline',
-  imageGenerate: 'AI image',
-  articleGenerate: 'Article generation',
+  scheduledReAudit: 'Scheduled re-audit',
+  // Brand Voice
+  voiceExtraction: 'Brand voice extraction',
+  avatarCreate: 'Avatar created',
+  brandVoiceTest: 'Brand voice test',
+  avatarTest: 'Avatar test',
 };
+
+/**
+ * Feature filter groups (U17). Each group names the ledger keys it covers;
+ * 'credits' is the plan and top-up rows (no feature key). Server side, so a
+ * filtered list pages honestly.
+ */
+const FEATURE_GROUPS = {
+  tracker: ['aiTrackerScan', 'trackerRefreshAll', 'trackerRefreshSingle', 'promptResearch', 'extraPromptSlotDaily', 'extraPromptSlotWeekly'],
+  editor: [
+    'aiChat', 'aiChatMessage', 'aiInlineEdit', 'aiAgent', 'articleGenerate', 'fullDocRewrite', 'inlineAction',
+    'fullDocPass', 'imageGenerate', 'reScore', 'briefOutline', 'importUrl', 'contentAudit', 'writingQualityAudit',
+    'internalLinks', 'scheduledReAudit',
+  ],
+  keywords: ['keywordLookup', 'relatedIdeasReport', 'serpDeepDive', 'clusteringRun'],
+  brandVoice: ['brandVoiceTest', 'avatarTest', 'avatarCreate', 'voiceExtraction'],
+};
+const CREDIT_ROW_TYPES = ['subscription_grant', 'general_grant', 'purchase', 'expiration', 'adjustment'];
+
+/**
+ * The $match clause for one filter group, or null for "all" / an unknown
+ * value. A row names its feature in metadata.feature; rows written without
+ * it name it in the description prefix ("brandVoiceTest: 2 credits"), which
+ * featureOf reads, so the filter reads it too.
+ */
+function featureMatch(group) {
+  if (group === 'credits') return { type: { $in: CREDIT_ROW_TYPES } };
+  // Own keys only: "?feature=constructor" must not reach Object.prototype.
+  if (!Object.prototype.hasOwnProperty.call(FEATURE_GROUPS, group)) return null;
+  const keys = FEATURE_GROUPS[group];
+  return {
+    $or: [
+      { 'metadata.feature': { $in: keys } },
+      {
+        'metadata.feature': { $in: [null, ''] },
+        description: { $regex: `^(?:${keys.join('|')}):\\s` },
+      },
+    ],
+  };
+}
+
+/** "avatarCreate" -> "Avatar create": never a raw camelCase key on screen. */
+function humanizeKey(key) {
+  const words = String(key || '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .trim()
+    .toLowerCase()
+    .replace(/\bai\b/g, 'AI');
+  if (!words) return 'Credit change';
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
 
 /**
  * The human action name for one run.
@@ -234,8 +309,8 @@ function labelFor(group, scanTrigger) {
     if (held > base && perImage > 0 && (held - base) % perImage === 0) return 'AI image command';
     return 'Editor AI command';
   }
-  if (feature && SIMPLE_LABELS[feature]) return SIMPLE_LABELS[feature];
-  return feature ? `${feature}` : 'Credit change';
+  if (feature && Object.prototype.hasOwnProperty.call(SIMPLE_LABELS, feature)) return SIMPLE_LABELS[feature];
+  return feature ? humanizeKey(feature) : 'Credit change';
 }
 
 /**
@@ -332,6 +407,12 @@ const getCreditHistory = async (req, res) => {
     const scopeMatch = access.restricted
       ? { 'metadata.workspaceId': { $in: access.workspaceIds.flatMap((id) => [id, String(id)]) } }
       : {};
+    // Retest 4 (U17): the feature filter, applied before grouping and paging
+    // so every page and the total count only the chosen feature's runs.
+    const featureFilter = typeof req.query.feature === 'string' && featureMatch(req.query.feature)
+      ? req.query.feature
+      : null;
+    const featureClause = featureFilter ? featureMatch(featureFilter) : null;
 
     // 1. One group per run. Refund rows tied to a run row are left out here
     //    and folded into that run below. Bounded to the last 13 months
@@ -342,7 +423,10 @@ const getCreditHistory = async (req, res) => {
         $match: {
           organizationId: orgObjectId,
           createdAt: { $gte: since },
-          $or: [{ type: { $ne: 'refund' } }, { relatedTransactionId: null }],
+          $and: [
+            { $or: [{ type: { $ne: 'refund' } }, { relatedTransactionId: null }] },
+            ...(featureClause ? [featureClause] : []),
+          ],
           ...scopeMatch,
         },
       },
@@ -366,12 +450,40 @@ const getCreditHistory = async (req, res) => {
         },
       },
       { $sort: { createdAt: -1, firstId: -1 } },
-      { $facet: { items: [{ $skip: skip }, { $limit: limit }], total: [{ $count: 'n' }] } },
+      {
+        $facet: {
+          items: [{ $skip: skip }, { $limit: limit }],
+          total: [{ $count: 'n' }],
+          // U17: which balance the listed runs drew on, over every page, so
+          // the note under the heading says the same as the rows. Personal =
+          // only the member's own free credits (pool 'user_free').
+          mix: [
+            {
+              $group: {
+                _id: null,
+                personal: {
+                  $sum: {
+                    $cond: [
+                      { $and: [{ $gt: [{ $size: '$pools' }, 0] }, { $setIsSubset: ['$pools', ['user_free']] }] },
+                      1,
+                      0,
+                    ],
+                  },
+                },
+                all: { $sum: 1 },
+              },
+            },
+          ],
+        },
+      },
     // The group stage reads the org's whole ledger: let a large one spill to
     // disk instead of failing at the 100 MB in-memory stage limit.
     ]).allowDiskUse(true);
     const groups = facet?.items || [];
     const total = facet?.total?.[0]?.n || 0;
+    const mixRow = facet?.mix?.[0] || null;
+    const personalRuns = Number(mixRow?.personal) || 0;
+    const poolMix = { personal: personalRuns, shared: Math.max(0, (Number(mixRow?.all) || 0) - personalRuns) };
 
     // 2. What settle / refund gave back to each run on this page.
     const rowToGroup = new Map();
@@ -478,6 +590,10 @@ const getCreditHistory = async (req, res) => {
       // the caller's assigned workspaces.
       since: since.toISOString(),
       scope: access.restricted ? 'assigned' : 'all',
+      // U17: the filter applied (null = every feature), and how many of the
+      // listed runs drew only on personal free credits vs the shared pool.
+      feature: featureFilter,
+      poolMix,
     });
   } catch (err) {
     console.error('getCreditHistory error:', err.message);
@@ -489,5 +605,5 @@ module.exports = {
   getCredits,
   getCreditHistory,
   // Pure helpers, exported for tests (Retest 3 T2).
-  _history: { labelFor, stateFor, featureOf, matchScanTrigger },
+  _history: { labelFor, stateFor, featureOf, matchScanTrigger, humanizeKey, featureMatch, FEATURE_GROUPS, SIMPLE_LABELS },
 };

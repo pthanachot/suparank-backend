@@ -145,6 +145,9 @@ describe('T1: the change list after the first scan under the text-order rule', (
       'own lost/rule: Pipedrive is only the subject of this question, so it no longer counts on ChatGPT. The counting rule changed on 7 Dec.',
       'own lost/rule: Pipedrive is only the subject of this question, so it no longer counts on Perplexity. The counting rule changed on 7 Dec.',
       '--- competitor/entered: New in the ChatGPT answer: HubSpot and Salesforce',
+      // Retest 4 (T1): a fall is listed like a gain. Across the rule change
+      // the own total (10 → 8) is not: the rule items above say why.
+      '--- competitor/mentions_down: HubSpot: 3 fewer mentions (30 → 27)',
       '--- competitor/mentions: Zoho gained 2 new mentions',
     ]);
     const rank = changes[0];

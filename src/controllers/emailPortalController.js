@@ -617,7 +617,7 @@ const ORIGINAL_DEFAULT_TEMPLATES = {
   <table style="width:100%;border-collapse:collapse;border:1px solid #E5E7EB;border-radius:8px;overflow:hidden;margin-bottom:24px;">
     <tr>
       <td style="font-family:${FONT_STACK};padding:14px;text-align:center;border-right:1px solid #E5E7EB;background:#F9FAFB;">
-        <div style="color:#6B7280;font-size:10px;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:3px;">Visibility</div>
+        <div style="color:#6B7280;font-size:10px;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:3px;">Visibility score</div>
         <div style="font-size:22px;font-weight:700;">{{visibility}}</div>
       </td>
       <td style="font-family:${FONT_STACK};padding:14px;text-align:center;border-right:1px solid #E5E7EB;background:#F9FAFB;">
@@ -625,7 +625,7 @@ const ORIGINAL_DEFAULT_TEMPLATES = {
         <div style="font-size:22px;font-weight:700;">{{mentionRate}}%</div>
       </td>
       <td style="font-family:${FONT_STACK};padding:14px;text-align:center;border-right:1px solid #E5E7EB;background:#F9FAFB;">
-        <div style="color:#6B7280;font-size:10px;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:3px;">Share of Voice</div>
+        <div style="color:#6B7280;font-size:10px;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:3px;">Mention share</div>
         <div style="font-size:22px;font-weight:700;">{{shareOfVoice}}%</div>
       </td>
       <td style="font-family:${FONT_STACK};padding:14px;text-align:center;border-right:1px solid #E5E7EB;background:#F9FAFB;">

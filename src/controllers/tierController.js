@@ -274,8 +274,16 @@ const getTierInfo = async (req, res) => {
     // become visible. Sync, no DB hit.
     const disabledCommands = systemSettings.getSettings().disabledAgentCommands;
 
+    // QA retest 4 (R2): Free has no scheduled AI Tracker scans (the scheduler
+    // refuses on the tier), but its stored config says 'weekly'. Served as
+    // 'manual'; the stored value stays (the TierConfig enum and the seed).
+    // Every reader compares with 'daily' only, so nothing that read 'weekly'
+    // changes behaviour.
+    const servedConfig = tier === 'free' && config && config.aiTrackerRefreshInterval
+      ? { ...config, aiTrackerRefreshInterval: 'manual' }
+      : config;
     res.json({
-      tier, config, usage, creditBalance, freeQuotaSlots,
+      tier, config: servedConfig, usage, creditBalance, freeQuotaSlots,
       creditCosts, creditCostShapes, disabledCommands,
     });
   } catch (err) {

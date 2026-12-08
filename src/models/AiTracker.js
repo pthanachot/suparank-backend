@@ -61,13 +61,15 @@ aiTrackerSchema.index({ workspaceId: 1 });
 aiTrackerSchema.index({ workspaceId: 1, name: 1 }, { unique: true });
 aiTrackerSchema.index({ nextScanAt: 1, scanStatus: 1 });
 
-aiTrackerSchema.methods.toTrackerState = function () {
+// QA retest 4 (R2): `scheduled: false` (a Free or org-less monitor, which the
+// scheduler never runs) serves scanCadence 'manual'; the stored value stays.
+aiTrackerSchema.methods.toTrackerState = function ({ scheduled = true } = {}) {
   return {
     id: this._id.toString(),
     name: this.name || this.domain,
     domain: this.domain,
     createdAt: this.createdAt.toISOString(),
-    scanCadence: this.scanCadence,
+    scanCadence: scheduled ? this.scanCadence : 'manual',
     lastScanAt: this.lastScanAt ? this.lastScanAt.toISOString() : null,
     nextScanAt: this.nextScanAt ? this.nextScanAt.toISOString() : null,
     scanStatus: this.scanStatus,
@@ -79,6 +81,11 @@ aiTrackerSchema.methods.toTrackerState = function () {
     scanError: this.scanError || null,
     defaultModels: this.defaultModels,
     ...scanProgressFields(this),
+    // Retest 4 (S9): when the monitor last changed. Every scan writes the
+    // monitor as it starts, runs and ends, so a tab compares this with the
+    // scan-status poll's copy to see that a scan ran elsewhere, including one
+    // that started and finished between two checks.
+    updatedAt: this.updatedAt ? new Date(this.updatedAt).toISOString() : null,
   };
 };
 

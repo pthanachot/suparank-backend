@@ -96,7 +96,8 @@ function buildEffectiveScan(scansDesc, activeIds, ownBrand, hiddenNames, { befor
  *    a capital first letter ("zoho crm" → "Zoho"; "monday.com" stays);
  *  - a non-target entry that is the own brand is dropped (the own brand is
  *    the target entry; aggregateCompetitors never counts it either);
- *  - the target entry is kept as is (copied).
+ *  - the target entry is kept (copied), its name display-cased when stored
+ *    all lower case (R4: "pipedrive" → "Pipedrive").
  * Review round (perf): the result is memoized per (answer text, own brand,
  * list) in a bounded map, so a dashboard read that re-normalizes the same
  * stored lists (polling, every trend point) does the work once; each call
@@ -141,7 +142,9 @@ function normalizeListUncached(list, text, ownBrand, olderList) {
     // Entries carry exactly the stored fields (the subdocument _id is not
     // served), so a memoized result is the same for every equal list.
     if (b.isTargetBrand) {
-      out.push({ brandName: b.brandName, isTargetBrand: true, mentionCount: b.mentionCount });
+      // QA retest 4 (R4): an entry stored all lower case ("pipedrive") reads
+      // as the display name ("Pipedrive"); "HubSpot" and "monday.com" stay.
+      out.push({ brandName: displayCase(b.brandName), isTargetBrand: true, mentionCount: b.mentionCount });
       continue;
     }
     const name = canonicalBrandName(b.brandName) || b.brandName.trim();
@@ -194,6 +197,19 @@ function rankOfTarget(list) {
  *    prose names the brand, but only as the subject (ownMentionStats).
  * Idempotent: a second pass changes nothing. Returns `scans`.
  */
+// Answers whose stored place was recounted on read (QA retest 4, T3). A
+// recount needs the answer text, which is loaded only for some trend points,
+// so computeChanges must not compare a recounted place with a stored one whose
+// text was not loaded (review round #4: a false "Rank improved 2nd → 1st").
+const recountedRanks = new WeakSet();
+
+/** True when one side's place was recounted from its text and the other's
+ *  text was not loaded: the two places are not counted alike. */
+function rankBasisDiffers(a, b) {
+  const hasText = (p) => typeof p?.aiResponse === 'string' && p.aiResponse.trim() !== '';
+  return (!!a && recountedRanks.has(a) && !hasText(b)) || (!!b && recountedRanks.has(b) && !hasText(a));
+}
+
 function normalizeScansInPlace(scans, ownBrand) {
   const seen = new Set();
   for (const scan of Array.isArray(scans) ? scans : []) {
@@ -203,11 +219,25 @@ function normalizeScansInPlace(scans, ownBrand) {
       for (const p of r?.platforms || []) {
         if (!p || p.error) continue;
         p.brandRanking = normalizePlatformBrands(p, ownBrand);
+        const ranked = p.brandRanking.length > 0 && !p.analysisDegraded;
         if (p.rank == null) {
-          const ranked = p.brandRanking.length > 0 && !p.analysisDegraded;
           const { rank, rankTotal } = ranked && p.mentioned ? rankOfTarget(p.brandRanking) : { rank: null, rankTotal: null };
           p.rank = rank;
           p.rankTotal = rankTotal;
+        } else if (ranked && p.mentioned) {
+          // QA retest 4 (T3): the stored place counted names the current
+          // rules drop (an integration list stored as "1st of 4" with Gmail,
+          // Zoom and Zapier). The list keeps its text order, so the target's
+          // place in the cleaned list is the place under today's rules. Only
+          // when the cleaned list is shorter than the stored total (names
+          // were dropped); otherwise the stored place stands. The scaled
+          // `position` (the score) stays as recorded.
+          const now = rankOfTarget(p.brandRanking);
+          if (now.rank != null && Number.isFinite(p.rankTotal) && now.rankTotal < p.rankTotal) {
+            p.rank = now.rank;
+            p.rankTotal = now.rankTotal;
+            recountedRanks.add(p);
+          }
         }
         if (p.ownSubjectOnly == null && typeof p.aiResponse === 'string' && p.aiResponse.trim()) {
           const spellings = [ownBrand, ...p.brandRanking.filter((b) => b.isTargetBrand).map((b) => b.brandName)];
@@ -315,4 +345,6 @@ module.exports = {
   promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt,
   // QA retest 3 (T1, T3, T4, T6, R1): read-time normalization of stored scans.
   normalizePlatformBrands, normalizeScansInPlace, remeasurePlatform, brandNameResolver,
+  // QA retest 4 (T3, review round #4).
+  rankBasisDiffers,
 };

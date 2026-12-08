@@ -865,6 +865,86 @@ function mergedCompetitorTotals(scan, ownBrand = null) {
 }
 
 /**
+ * Retest 4 (T1): the pages of `domain` one answer cites, keyed so the same
+ * page counts once: tracking parameters and #fragments dropped
+ * (normalizeCitationUrl), then the scheme, "www." and a trailing slash
+ * ignored. Map key → { url (first seen, tracking parameters dropped), label
+ * ("pipedrive.com/", "pipedrive.com/en/crm") }. null without a domain or a
+ * URL list.
+ */
+// Review round (#3, perf): memoised per answer object and domain (each answer
+// is compared at every trend point it is part of), and a URL that does not
+// even contain the bare domain is skipped before any URL parsing.
+const ownPagesMemo = new WeakMap();
+function ownCitedPages(plat, domain) {
+  if (!domain || !plat || !Array.isArray(plat.citedUrls)) return null;
+  let perDomain = ownPagesMemo.get(plat);
+  if (!perDomain) {
+    perDomain = new Map();
+    ownPagesMemo.set(plat, perDomain);
+  }
+  if (perDomain.has(domain)) return perDomain.get(domain);
+  const pages = ownCitedPagesUncached(plat.citedUrls, domain);
+  perDomain.set(domain, pages);
+  return pages;
+}
+
+function ownCitedPagesUncached(citedUrls, domain) {
+  const bare = String(domain).toLowerCase().replace(/^[a-z]+:\/\//, '').replace(/^www\./, '').split(/[/?#]/)[0];
+  const pages = new Map();
+  for (const raw of citedUrls) {
+    if (typeof raw !== 'string' || (bare && !raw.toLowerCase().includes(bare)) || !urlMatchesDomain(raw, domain)) continue;
+    const url = normalizeCitationUrl(raw);
+    let key;
+    let label;
+    try {
+      const u = new URL(url);
+      const host = u.hostname.replace(/^www\./, '').toLowerCase();
+      const path = u.pathname.replace(/\/+$/, '');
+      key = `${host}${path}${u.search}${u.hash}`;
+      label = `${host}${path || '/'}${u.search}${u.hash}`;
+    } catch {
+      key = url.trim().toLowerCase();
+      label = url.trim();
+    }
+    if (!pages.has(key)) pages.set(key, { url, label });
+  }
+  return pages;
+}
+
+// Retest 4 (T1): true when every answer the two scans share (same prompt,
+// same engine, both delivered) was measured the same way: the same counting
+// rule (rankMethod) and neither side alone read by the regex fallback
+// (analysisDegraded). Only then is the own brand's scan-wide total compared.
+function measuredAlike(a, b, { rule = true } = {}) {
+  const prevByPrompt = new Map();
+  for (const r of b?.results || []) {
+    const pid = r.promptId?.toString();
+    if (pid) prevByPrompt.set(pid, r);
+  }
+  for (const r of a?.results || []) {
+    const prev = prevByPrompt.get(r.promptId?.toString());
+    if (!prev) continue;
+    for (const p of r.platforms || []) {
+      if (!p || p.error) continue;
+      const pp = (prev.platforms || []).find((x) => x && x.platformId === p.platformId);
+      if (!pp || pp.error) continue;
+      if (rule && (pp.rankMethod || null) !== (p.rankMethod || null)) return false;
+      if (!!pp.analysisDegraded !== !!p.analysisDegraded) return false;
+    }
+  }
+  return true;
+}
+
+// "Your page pipedrive.com/ is no longer cited on ChatGPT"; "Your pages A and
+// B are ..."; "Your page is ..." when the pages are not known.
+function pagesNoLongerCited(pages, platformName) {
+  if (!pages || pages.length === 0) return `Your page is no longer cited on ${platformName}`;
+  if (pages.length === 1) return `Your page ${pages[0].label} is no longer cited on ${platformName}`;
+  return `Your pages ${brandList(pages.map((p) => ({ brandName: p.label })))} are no longer cited on ${platformName}`;
+}
+
+/**
  * The changes between each prompt's current answer and its previous
  * delivered answer, per engine. Retest 3 (T1, D-T1):
  *  - Own-brand items come first (`own: true`): mention gained or lost, rank
@@ -890,16 +970,33 @@ function mergedCompetitorTotals(scan, ownBrand = null) {
  * `refreshedIds` (Set, optional): prompts whose current answer came from a
  * single-prompt refresh after the latest full scan; their items carry
  * `fromRefresh: true` (QA retest 2, N22).
+ * Retest 4 (T1): losses are listed like gains.
+ *  - `domain` (the tracker's domain, optional): each answer's own cited
+ *    pages are compared (ownCitedPages). A page cited before and not now is
+ *    a 'citation_lost' item even when the answer still cites another of your
+ *    pages (2 → 1 pages moved the "Your pages cited" card with no item), and
+ *    a newly cited page in an answer that was already cited is a
+ *    'new_citation' item. Without it only the cited flag flips are compared.
+ *  - Scan-wide (like for like, sameScannedPrompts): the own brand's total
+ *    mentions up or down (type 'gained' / 'lost', kind 'mentions_up' /
+ *    'mentions_down', own), and competitor totals down as well as up (type
+ *    'competitor', kind 'mentions_down' / 'citations_down'). New kinds keep
+ *    a type every frontend knows, so an older page never meets an unknown
+ *    type. Totals items carry `fromCount` / `toCount`.
  */
 function computeChanges(latestScan, previousScan, carryScans, {
   activeIds = null, hiddenNames = [], competitorMoves = true, refreshedIds = null,
-  ownBrand = null, brandName = null, resolveName = null,
+  ownBrand = null, brandName = null, resolveName = null, domain = null, totalsScan = null,
 } = {}) {
   if (!latestScan) return [];
+  // The scan whose stored competitorResults are the latest totals (trace
+  // round): `latestScan` itself unless the caller passes a merged view.
+  const totalsOf = totalsScan || latestScan;
   const isHidden = (name) => (hiddenNames || []).some((h) => typeof h === 'string' && isSameBrand(h, name || ''));
   const display = (name) => (typeof resolveName === 'function' ? (resolveName(name) || name) : name);
   const isOwnName = (name) => !!ownBrand && isSameBrand(name || '', ownBrand);
   const brandLabel = brandName || (ownBrand ? ownBrand.charAt(0).toUpperCase() + ownBrand.slice(1) : 'Your brand');
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
   // F18-07: when carryScans is supplied, build the per-prompt previous
   // result by walking carryScans newest-first and picking each prompt's
@@ -989,7 +1086,10 @@ function computeChanges(latestScan, previousScan, carryScans, {
         before = null;
       } else if (sameMethod) {
         const r = realRankOf(prevPlat);
-        before = { mentioned: !!prevPlat.mentioned, rank: r.rank, brands: rankedBrands(prevPlat) };
+        // Review round (#4): a place recounted from one side's text is not
+        // compared with a stored place whose text was not loaded.
+        const rankComparable = !aiTrackerView.rankBasisDiffers(plat, prevPlat);
+        before = { mentioned: !!prevPlat.mentioned, rank: rankComparable ? r.rank : null, brands: rankedBrands(prevPlat) };
       } else if (ownBrand) {
         const re = remeasurePlatform(prevPlat, ownBrand);
         if (re) {
@@ -1095,12 +1195,36 @@ function computeChanges(latestScan, previousScan, carryScans, {
       }
 
       // ── Citation gained / lost (measured the same way under both rules) ──
+      // Retest 4 (T1): with the domain, each answer's own cited pages are
+      // compared, so a page dropped while another is still cited is listed.
+      const prevPages = ownCitedPages(prevPlat, domain);
+      const currPages = ownCitedPages(plat, domain);
+      const firstOwnUrl = currPages && currPages.size > 0 ? [...currPages.values()][0].url : null;
       if (!prevPlat.cited && plat.cited) {
-        const citUrl = (plat.citedUrls && plat.citedUrls[0]) || plat.citedFrom || m.platform;
-        ownItems.push(item({ type: 'new_citation', own: true, detail: `New citation from ${citUrl}` }));
+        const citUrl = firstOwnUrl || (plat.citedUrls && plat.citedUrls[0]) || plat.citedFrom || m.platform;
+        const more = currPages ? currPages.size - 1 : 0;
+        ownItems.push(item({
+          type: 'new_citation', own: true,
+          detail: more > 0 ? `New citations from ${citUrl} and ${plural(more, 'more page')}` : `New citation from ${citUrl}`,
+        }));
       }
       if (prevPlat.cited && !plat.cited) {
-        ownItems.push(item({ type: 'declined', kind: 'citation_lost', own: true, detail: `Your page is no longer cited on ${m.platform}` }));
+        ownItems.push(item({ type: 'declined', kind: 'citation_lost', own: true, detail: pagesNoLongerCited(prevPages ? [...prevPages.values()] : [], m.platform) }));
+      }
+      if (prevPlat.cited && plat.cited && prevPages && currPages && prevPages.size > 0 && currPages.size > 0) {
+        const dropped = [...prevPages.entries()].filter(([k]) => !currPages.has(k)).map(([, p]) => p);
+        const added = [...currPages.entries()].filter(([k]) => !prevPages.has(k)).map(([, p]) => p);
+        if (dropped.length > 0) {
+          ownItems.push(item({ type: 'declined', kind: 'citation_lost', own: true, detail: pagesNoLongerCited(dropped, m.platform) }));
+        }
+        if (added.length > 0) {
+          ownItems.push(item({
+            type: 'new_citation', own: true,
+            detail: added.length > 1
+              ? `New citations from ${brandList(added.map((p) => ({ brandName: p.label })))}`
+              : `New citation from ${added[0].url}`,
+          }));
+        }
       }
 
       // ── Competitors that entered or left this answer ──
@@ -1145,26 +1269,69 @@ function computeChanges(latestScan, previousScan, carryScans, {
   // refresh compared with a full scan (or a daily run with a weekly one)
   // reported phantom "gained N mentions" changes.
   // Retest 3 (T4): both sides merged (mergedCompetitorTotals) before comparing.
+  // Retest 4 (T1): decreases are listed too ("Salesforce: 2 fewer mentions
+  // (12 → 10)"), and the own brand's total mentions ("Pipedrive mentions:
+  // 32 → 30") is an own item, last of the own items. A brand in only one of
+  // the two lists is not compared (an older scan stored only the top 20).
+  // Review round (#1): and only when both scans DELIVERED the same answers
+  // (same prompt and engine, not errored), neither side alone read by the
+  // regex fallback. The totals leave errored answers out, so an engine that
+  // failed on two prompts read as "Pipedrive mentions: 4 → 2" plus "2 fewer
+  // mentions" for every rival (and an engine back from an outage as phantom
+  // gains). Competitor totals still compare across the 7 Dec counting-rule
+  // change (retest 3); the own total does not (measuredAlike below).
   if (latestScan.competitorResults && previousScan && previousScan.competitorResults
-      && sameScannedPrompts(latestScan, previousScan)) {
+      && sameScannedPrompts(totalsOf, previousScan)
+      && sameDeliveredAnswers(totalsOf, previousScan)
+      && measuredAlike(totalsOf, previousScan, { rule: false })) {
     const prevCompList = mergedCompetitorTotals(previousScan, ownBrand);
-    for (const comp of mergedCompetitorTotals(latestScan, ownBrand)) {
+    const currCompList = mergedCompetitorTotals(latestScan, ownBrand);
+    const ownTotal = (list) => {
+      const own = list.filter((c) => c.isOwn);
+      return own.length > 0 ? own.reduce((s, c) => s + c.mentions, 0) : null;
+    };
+    const ownBefore = ownTotal(prevCompList);
+    const ownNow = ownTotal(currCompList);
+    // Across the counting-rule change (or a regex-read answer on one side)
+    // the own total was not counted alike: the rule items above say why the
+    // brand counts less, so no "fewer mentions" item (no false loss).
+    if (ownBefore != null && ownNow != null && ownNow !== ownBefore && measuredAlike(totalsOf, previousScan)) {
+      const up = ownNow > ownBefore;
+      ownItems.push({
+        type: up ? 'gained' : 'lost', kind: up ? 'mentions_up' : 'mentions_down', own: true,
+        prompt: brandLabel, fromCount: ownBefore, toCount: ownNow,
+        detail: `${brandLabel} mentions: ${ownBefore} → ${ownNow} (${Math.abs(ownNow - ownBefore)} ${up ? 'more' : 'fewer'})`,
+      });
+    }
+    for (const comp of currCompList) {
       if (comp.isOwn || isOwnName(comp.name) || isHidden(comp.name)) continue;
       const prevComp = prevCompList.find((c) => !c.isOwn && isSameBrand(c.name, comp.name));
       if (!prevComp) continue;
       const name = display(comp.name);
       const mentionDelta = comp.mentions - prevComp.mentions;
       const citationDelta = comp.citations - prevComp.citations;
+      const mentionCounts = { fromCount: prevComp.mentions, toCount: comp.mentions };
+      const citationCounts = { fromCount: prevComp.citations, toCount: comp.citations };
       if (mentionDelta > 0) {
         totalItems.push({
-          type: 'competitor', kind: 'mentions', prompt: name,
+          type: 'competitor', kind: 'mentions', prompt: name, ...mentionCounts,
           detail: `${name} gained ${mentionDelta} new mention${mentionDelta > 1 ? 's' : ''}`,
+        });
+      } else if (mentionDelta < 0) {
+        totalItems.push({
+          type: 'competitor', kind: 'mentions_down', prompt: name, ...mentionCounts,
+          detail: `${name}: ${plural(-mentionDelta, 'fewer mention')} (${prevComp.mentions} → ${comp.mentions})`,
         });
       }
       if (citationDelta > 0) {
         totalItems.push({
-          type: 'competitor', kind: 'citations', prompt: name,
+          type: 'competitor', kind: 'citations', prompt: name, ...citationCounts,
           detail: `${name} gained ${citationDelta} new citation${citationDelta > 1 ? 's' : ''}`,
+        });
+      } else if (citationDelta < 0) {
+        totalItems.push({
+          type: 'competitor', kind: 'citations_down', prompt: name, ...citationCounts,
+          detail: `${name}: ${plural(-citationDelta, 'fewer citation')} (${prevComp.citations} → ${comp.citations})`,
         });
       }
     }
@@ -1223,7 +1390,7 @@ function previousResultMap(latestScan, previousScan, carryScans, refreshedIds = 
  * GET scan-details?scanId=<newest point> all come from this one call.
  */
 function currentStateChanges(latestScan, previousScan, carryScans, effective, {
-  activeIds = null, hiddenNames = [], ownBrand = null, brandName = null, resolveName = null,
+  activeIds = null, hiddenNames = [], ownBrand = null, brandName = null, resolveName = null, domain = null,
 } = {}) {
   if (!latestScan) return [];
   const refreshedIds = new Set();
@@ -1239,8 +1406,30 @@ function currentStateChanges(latestScan, previousScan, carryScans, effective, {
   const currentView = effective
     ? { results: effective.results, completedAt: latestScan.completedAt, competitorResults: latestScan.competitorResults }
     : latestScan;
+  // Trace round: the stored totals are the latest FULL scan's, so they are
+  // compared on that scan's own answers (`totalsScan`), never on the merged
+  // view, where a prompt that failed (or was refreshed after failing) shows
+  // its carried answer and looked delivered: a false "32 → 28".
   return computeChanges(currentView, previousScan, carryScans, {
-    activeIds, hiddenNames, refreshedIds, ownBrand, brandName, resolveName,
+    activeIds, hiddenNames, refreshedIds, ownBrand, brandName, resolveName, domain, totalsScan: latestScan,
+  });
+}
+
+/**
+ * Retest 4 (U15): the newest trend point's changes as recorded: the current
+ * state over every non-deleted prompt (`recordedIds`, paused ones included),
+ * so pausing a prompt never recounts the Scan History row. With no paused
+ * prompt this is the active list itself (`activeChanges`, when given).
+ */
+function recordedStateChanges(latestScan, previousScan, carryScans, {
+  activeChanges = null, pausedCount = 0, recordedIds = null, hiddenNames = [],
+  ownBrand = null, brandName = null, resolveName = null, domain = null,
+} = {}) {
+  if (!latestScan) return [];
+  if (activeChanges && (!recordedIds || pausedCount === 0)) return activeChanges;
+  const eff = buildEffectiveScan(carryScans, recordedIds, ownBrand, hiddenNames, { legacyCompetitors: latestScan.competitorResults });
+  return currentStateChanges(latestScan, previousScan, carryScans, eff, {
+    activeIds: recordedIds, hiddenNames, ownBrand, brandName, resolveName, domain,
   });
 }
 
@@ -1254,12 +1443,12 @@ function currentStateChanges(latestScan, previousScan, carryScans, effective, {
  * (VERIFY-1 #5: "17 changes" against a list of 16).
  */
 function trendPointChanges(scans, idx, carryScans, {
-  activeIds = null, hiddenNames = [], ownBrand = null, brandName = null, resolveName = null,
+  activeIds = null, hiddenNames = [], ownBrand = null, brandName = null, resolveName = null, domain = null,
 } = {}) {
   const scan = scans?.[idx];
   if (!scan) return [];
   return computeChanges(scan, scans[idx + 1] || null, carryScans, {
-    activeIds, hiddenNames, ownBrand, brandName, resolveName,
+    activeIds, hiddenNames, ownBrand, brandName, resolveName, domain,
   });
 }
 
@@ -1276,6 +1465,33 @@ function scannedPromptKey(scan) {
 function sameScannedPrompts(a, b) {
   const key = scannedPromptKey(a);
   return key !== '' && key === scannedPromptKey(b);
+}
+
+// Review round (#1): the answers a scan delivered, as sorted
+// "promptId:platformId" keys (errored answers left out). Memoised per scan
+// object: each scan is compared twice in the trend.
+const deliveredKeyMemo = new WeakMap();
+function deliveredAnswerKey(scan) {
+  if (!scan || typeof scan !== 'object') return '';
+  const hit = deliveredKeyMemo.get(scan);
+  if (hit !== undefined) return hit;
+  const keys = [];
+  for (const r of scan.results || []) {
+    const pid = r?.promptId?.toString();
+    if (!pid) continue;
+    for (const p of r.platforms || []) {
+      if (p && !p.error && p.platformId) keys.push(`${pid}:${p.platformId}`);
+    }
+  }
+  const key = keys.sort().join(',');
+  deliveredKeyMemo.set(scan, key);
+  return key;
+}
+
+// Equal sets, the empty set included (results stored without per-engine
+// entries compare as before; sameScannedPrompts already needs prompts).
+function sameDeliveredAnswers(a, b) {
+  return deliveredAnswerKey(a) === deliveredAnswerKey(b);
 }
 
 // `activeIds` (Set of promptId strings, optional): only these prompts count,
@@ -1420,7 +1636,12 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
     // this point on the same loaded scans (ownBrand for the re-measure across
     // the counting-rule change). The newest point's count is replaced by the
     // dashboard list's length (currentStateChanges) in buildDashboardResponse.
-    const changeCount = trendPointChanges(scans, idx, carryDesc, { activeIds, hiddenNames, ownBrand }).length;
+    // Retest 4 (T1): `domain` too, so the own cited pages are compared here
+    // exactly as in the list scan-details serves for this point.
+    // Retest 4 (U15): counted as recorded, over the non-deleted prompts
+    // (`recordedIds`, like recordedValue), so pausing a prompt never recounts
+    // a past row (7 became 4). GET scan-details lists the same set.
+    const changeCount = trendPointChanges(scans, idx, carryDesc, { activeIds: recordedIds || activeIds, hiddenNames, ownBrand, domain }).length;
 
     // A scan none of whose answers was ranked (the analysis fell back to the
     // regex) is not a fair baseline for rank or visibility deltas (N6).
@@ -1715,6 +1936,21 @@ async function recoverStuckScans(workspaceId) {
   }
 }
 
+// Retest 4 (trace round, S9): GET /scan never recovered a stuck scan (only a
+// new scan request did), so every open tab now following a scan polled one
+// that had died every 4 s with no end. When the monitor read for the status
+// is itself scanning or pending and has not been written for the same 30
+// minutes recoverStuckScans uses, recover it and serve the fresh state (the
+// poll then sees 'failed' with the recovery message and stops).
+const STUCK_SCAN_MS = 30 * 60 * 1000;
+async function recoverIfStuck(tracker) {
+  if (!tracker || !['scanning', 'pending'].includes(tracker.scanStatus)) return tracker;
+  const at = tracker.updatedAt ? new Date(tracker.updatedAt).getTime() : NaN;
+  if (!Number.isFinite(at) || Date.now() - at < STUCK_SCAN_MS) return tracker;
+  await recoverStuckScans(tracker.workspaceId);
+  return (await AiTracker.findById(tracker._id)) || tracker;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // BACKGROUND SCAN EXECUTION (fire-and-forget)
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1857,9 +2093,10 @@ async function recordFullScanMetrics(tracker, scanId, { summary = true } = {}) {
     const changes = computeChanges(
       { results: effective.results, completedAt: latest.completedAt, competitorResults: latest.competitorResults },
       previous, carryScans,
-      { activeIds, hiddenNames: hidden, ownBrand, brandName: brandDisplayName(effective.results, tracker.domain), resolveName: tableNameResolver(tableNames) },
+      { activeIds, hiddenNames: hidden, ownBrand, brandName: brandDisplayName(effective.results, tracker.domain), resolveName: tableNameResolver(tableNames), domain: tracker.domain },
     );
-    return { recorded, previousVisibility, topChange: topOwnChange(changes) };
+    // Retest 4 (N15): own items first, else the biggest competitor item.
+    return { recorded, previousVisibility, topChange: topScanChange(changes) };
   } catch (err) {
     console.error(`[ai-tracker-scan] recording scan metrics failed for tracker ${tracker?._id}:`, err.message);
     return null;
@@ -1868,10 +2105,15 @@ async function recordFullScanMetrics(tracker, scanId, { summary = true } = {}) {
 
 // The own-brand change a notification leads with: a real loss first, then a
 // rank drop, a lost citation, a gain, a rank gain, a new citation, a rule note.
+// Retest 4 (T1): the scan-wide own total ("Pipedrive mentions: 32 → 30") is
+// typed 'lost' / 'gained' for older pages, but it is not one answer's event:
+// fewer mentions comes after a lost citation, more mentions after a new one.
 function topOwnChange(changes) {
   const rankOf = (c) => {
     // A counting-rule note is not a move: never the "top change".
     if (c.kind === 'rule') return 6;
+    if (c.kind === 'mentions_down') return 2.5;
+    if (c.kind === 'mentions_up') return 5.5;
     if (c.type === 'lost') return 0;
     if (c.type === 'declined' && c.kind !== 'citation_lost') return 1;
     if (c.kind === 'citation_lost') return 2;
@@ -1888,6 +2130,73 @@ function topOwnChange(changes) {
 }
 
 /**
+ * Retest 4 (N15): the change a scan notification names. The own-brand change
+ * first (topOwnChange); with none, the biggest competitor item: the largest
+ * scan-wide total move (mentions before citations on a tie), else the first
+ * competitor that entered or left an answer. Null only when nothing changed.
+ */
+function topScanChange(changes) {
+  const own = topOwnChange(changes);
+  if (own) return own;
+  const comp = (changes || []).filter((c) => c && c.type === 'competitor');
+  const totals = comp.filter((c) => Number.isFinite(c.fromCount) && Number.isFinite(c.toCount) && c.toCount !== c.fromCount);
+  if (totals.length > 0) {
+    const size = (c) => Math.abs(c.toCount - c.fromCount) + (c.kind === 'mentions' || c.kind === 'mentions_down' ? 0.5 : 0);
+    return totals.reduce((best, c) => (size(c) > size(best) ? c : best), totals[0]);
+  }
+  return comp.find((c) => c.kind === 'entered') || comp.find((c) => c.kind === 'left') || null;
+}
+
+// Retest 4 (N15): a competitor item as notification words.
+function competitorChangeWords(c) {
+  if (Number.isFinite(c.fromCount) && Number.isFinite(c.toCount) && typeof c.prompt === 'string') {
+    const n = Math.abs(c.toCount - c.fromCount);
+    const up = c.toCount > c.fromCount;
+    const what = c.kind === 'citations' || c.kind === 'citations_down' ? 'citation' : 'mention';
+    return `${c.prompt} ${up ? 'gained' : 'lost'} ${n} ${what}${n === 1 ? '' : 's'} (${c.fromCount} → ${c.toCount})`;
+  }
+  if ((c.kind === 'entered' || c.kind === 'left') && typeof c.detail === 'string') {
+    // "New in the ChatGPT answer: HubSpot" → "HubSpot new in the ChatGPT answer"
+    const cut = c.detail.indexOf(': ');
+    const names = cut >= 0 ? c.detail.slice(cut + 2) : '';
+    const on = c.platform ? ` the ${c.platform} answer` : ' the answer';
+    if (!names) return null;
+    return c.kind === 'entered' ? `${names} now in${on}` : `${names} no longer in${on}`;
+  }
+  return null;
+}
+
+/**
+ * Retest 4 (N15): a single-prompt refresh's notification. "Refresh finished:
+ * best CRM software for sales teams" and "Score 58/100 on 3 of 4 engines."
+ * (the prompt's score over the engines that answered).
+ */
+function truncateWords(text, max) {
+  const t = String(text || '').trim().replace(/\s+/g, ' ');
+  if (t.length <= max) return t;
+  const cut = t.slice(0, max - 1);
+  const space = cut.lastIndexOf(' ');
+  return `${(space > max / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
+}
+
+function singleRefreshNotice(name, result) {
+  const promptText = truncateWords(result?.prompt || 'your prompt', 80);
+  const platforms = Array.isArray(result?.platforms) ? result.platforms : [];
+  const answered = platforms.filter((p) => p && !p.error);
+  const parts = [`“${name}”: “${promptText}” was checked again.`];
+  if (answered.length > 0) {
+    const score = computeWeightedVisibility(answered);
+    const engines = answered.length === platforms.length
+      ? `${answered.length} engine${answered.length === 1 ? '' : 's'}`
+      : `${answered.length} of ${platforms.length} engines`;
+    parts.push(`Score ${score}/100 on ${engines}.`);
+  } else {
+    parts.push('Open it to see what changed.');
+  }
+  return { title: `Refresh finished: ${truncateWords(result?.prompt || 'your prompt', 60)}`, body: parts.join(' ') };
+}
+
+/**
  * The scan_ready notification body (UX5). "“Pipedrive AI Visibility”: 5 of 5
  * prompts answered. Visibility 61/100, down 5. Top change: rank dropped on
  * Perplexity for “best CRM software for sales teams”." The summary is left
@@ -1899,11 +2208,22 @@ function scanReadyBody(name, answered, total, summary) {
     const v = summary.recorded.visibility;
     const prev = summary.previousVisibility;
     const delta = Number.isFinite(prev) ? v - prev : null;
-    const move = delta == null ? '' : delta > 0 ? `, up ${delta}` : delta < 0 ? `, down ${-delta}` : ', no change';
+    // Retest 4 (N15): "no change" read as "nothing changed" next to 9 changes.
+    const move = delta == null ? '' : delta > 0 ? `, up ${delta}` : delta < 0 ? `, down ${-delta}` : ', same as last scan';
     parts.push(`Visibility ${v}/100${move}.`);
   }
   const c = summary?.topChange;
-  if (c) {
+  const isTotal = c && c.type !== 'competitor' && (c.kind === 'mentions_down' || c.kind === 'mentions_up')
+    && Number.isFinite(c.fromCount) && Number.isFinite(c.toCount);
+  if (isTotal) {
+    // Retest 4 (T1): a scan-wide total names no prompt ("2 fewer mentions (32 → 30)").
+    const n = Math.abs(c.toCount - c.fromCount);
+    parts.push(`Top change: ${n} ${c.kind === 'mentions_up' ? 'more' : 'fewer'} mention${n === 1 ? '' : 's'} (${c.fromCount} → ${c.toCount}).`);
+  } else if (c && c.type === 'competitor') {
+    // Retest 4 (N15): no own change, so the biggest competitor move.
+    const words = competitorChangeWords(c);
+    if (words) parts.push(`Top change: ${words}${c.kind === 'entered' || c.kind === 'left' ? (c.prompt ? ` for “${c.prompt}”` : '') : ''}.`);
+  } else if (c) {
     const on = c.platform ? ` on ${c.platform}` : '';
     const what = c.kind === 'rule' ? `no longer counted${on}`
       : c.kind === 'citation_lost' ? `page no longer cited${on}`
@@ -2398,9 +2718,15 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       const link = ws?.workspaceNumber ? `/workspace/${ws.workspaceNumber}/ai-tracker?monitor=${trackerId}` : '';
       const name = tracker.name || tracker.domain || 'your monitor';
       const answered = deliveredPromptCount(results);
+      // Retest 4 (N15): a one-prompt refresh names its prompt and score.
+      const single = singlePrompt && prompts.length === 1 && !nothingDelivered
+        ? singleRefreshNotice(name, (results || []).find((r) => String(r?.promptId) === String(prompts[0]._id)) || { prompt: prompts[0].prompt, platforms: [] })
+        : null;
       void notificationService.emit(nothingDelivered
         ? { userId: notifyUserId, type: 'tracker.scan_failed', title: 'AI Tracker scan didn’t finish', body: `No AI engine answered for “${name}”, so nothing was charged. Open it to scan again.`, link }
-        : { userId: notifyUserId, type: 'tracker.scan_ready', title: 'AI Tracker scan finished', body: scanReadyBody(name, answered, prompts.length, summary), link });
+        : single
+          ? { userId: notifyUserId, type: 'tracker.scan_ready', title: single.title, body: single.body, link }
+          : { userId: notifyUserId, type: 'tracker.scan_ready', title: 'AI Tracker scan finished', body: scanReadyBody(name, answered, prompts.length, summary), link });
     }
 
     // ── 11. Send scan summary email to workspace owner
@@ -2875,7 +3201,22 @@ function carryAnchorOf(prompts) {
   return oldestNeeded;
 }
 
-async function buildDashboardResponse(tracker) {
+// QA retest 4 (R2): `workspace` (optional) lets the monitor serve
+// scanCadence 'manual' on Free / with no org, the scheduler's own rule
+// (executeScan step 2a). Without it the stored cadence is served, as before.
+async function scheduledScansAllowed(workspace) {
+  if (!workspace) return true;
+  if (!workspace.organizationId) return false;
+  try {
+    const { tier } = await tierService.getOrgTierConfig(workspace.organizationId);
+    return tier !== 'free';
+  } catch {
+    return true;
+  }
+}
+
+async function buildDashboardResponse(tracker, { workspace = null } = {}) {
+  const scheduled = await scheduledScansAllowed(workspace);
   // F20-01: include locked prompts too. The ManagePromptsView component
   // imports and renders LockedSectionBanner + LockedBadge (components/ManagePromptsView.tsx:409-446)
   // expecting locked prompts to be present in the dashboard response, but
@@ -3021,7 +3362,7 @@ async function buildDashboardResponse(tracker) {
   // state against the state before the latest FULL scan. See
   // currentStateChanges.
   const changes = currentStateChanges(latestScan, previousScan, carryScans, effective, {
-    activeIds, hiddenNames: hiddenCompetitors, ownBrand, brandName: displayName, resolveName,
+    activeIds, hiddenNames: hiddenCompetitors, ownBrand, brandName: displayName, resolveName, domain: tracker.domain,
   });
   const trendData = computeTrendData(recentScans, carryScans, activeIds, hiddenCompetitors, tracker.domain, { recordedIds });
   // The latest point is the headline's own moment: give it the exact headline
@@ -3037,7 +3378,15 @@ async function buildDashboardResponse(tracker) {
   // already includes later single refreshes), so its count is the list above
   // ("16 changes detected"). It counted the raw full scan instead, which
   // ignored a refreshed prompt's newer answer ("17 changes").
-  if (lastPoint && latestScan && lastPoint.scanId === String(latestScan._id)) lastPoint.changeCount = changes.length;
+  // Retest 4 (U15): Scan History counts as recorded (every non-deleted prompt,
+  // paused ones too), so pausing a prompt never recounts its rows. The list
+  // above stays the active prompts' (the panel says "Excludes N paused").
+  if (lastPoint && latestScan && lastPoint.scanId === String(latestScan._id)) {
+    lastPoint.changeCount = recordedStateChanges(latestScan, previousScan, carryScans, {
+      activeChanges: changes, pausedCount: pausedPromptCount, recordedIds, hiddenNames: hiddenCompetitors,
+      ownBrand, brandName: displayName, resolveName, domain: tracker.domain,
+    }).length;
+  }
   // Retest 3 (L13): specific, prompt-linked items; prompts that name the
   // brand and subject-only answers give no "get mentioned" advice.
   const actionItems = generateActionItems(effective, {
@@ -3061,7 +3410,7 @@ async function buildDashboardResponse(tracker) {
   }
 
   return {
-    tracker: tracker.toTrackerState(),
+    tracker: tracker.toTrackerState({ scheduled }),
     metrics,
     // Top-level count so the scanning view (F14-07) can show real numbers
     // during the first scan, when `metrics` is still null (no completed
@@ -3117,7 +3466,7 @@ const getTracker = async (req, res) => {
       return res.status(404).json({ error: 'AI Tracker not set up' });
     }
 
-    res.json(await buildDashboardResponse(tracker));
+    res.json(await buildDashboardResponse(tracker, { workspace }));
   } catch (err) {
     console.error('getTracker error:', err.message);
     res.status(500).json({ error: 'Failed to fetch AI tracker data' });
@@ -3692,6 +4041,9 @@ function scanStatusBody(tracker) {
     promptsDone: progress.scanPromptsDone,
     promptsTotal: progress.scanPromptsTotal,
     startedAt: progress.scanStartedAt,
+    // Retest 4 (S9): the same stamp as the dashboard's tracker.updatedAt. A
+    // newer one tells a tab that a scan or refresh ran since it loaded.
+    updatedAt: tracker.updatedAt ? new Date(tracker.updatedAt).toISOString() : null,
     ...(tracker.scanError ? { error: tracker.scanError } : {}),
   };
 }
@@ -3703,7 +4055,7 @@ const getScanStatus = async (req, res) => {
     const tracker = await resolveTracker(workspace, res);
     if (!tracker) return;
 
-    res.json(scanStatusBody(tracker));
+    res.json(scanStatusBody(await recoverIfStuck(tracker)));
   } catch (err) {
     console.error('getScanStatus error:', err.message);
     res.status(500).json({ error: 'Failed to fetch scan status' });
@@ -4814,7 +5166,7 @@ const getMonitor = async (req, res) => {
     const tracker = await resolveMonitor(req, workspace, res);
     if (!tracker) return;
 
-    res.json(await buildDashboardResponse(tracker));
+    res.json(await buildDashboardResponse(tracker, { workspace }));
   } catch (err) {
     console.error('getMonitor error:', err.message);
     res.status(500).json({ error: 'Failed to fetch monitor data' });
@@ -4897,7 +5249,7 @@ const getMonitorScanStatus = async (req, res) => {
     const tracker = await resolveMonitor(req, workspace, res);
     if (!tracker) return;
 
-    res.json(scanStatusBody(tracker));
+    res.json(scanStatusBody(await recoverIfStuck(tracker)));
   } catch (err) {
     console.error('getMonitorScanStatus error:', err.message);
     res.status(500).json({ error: 'Failed to fetch scan status' });
@@ -5329,21 +5681,32 @@ const getScanDetails = async (req, res) => {
 
     // This scan's own changes (N23): each prompt it covered against that
     // prompt's previous delivered answer, competitor moves included.
+    // Retest 4 (U15): a scan's changes are listed as recorded, over every
+    // non-deleted prompt (paused ones too), the set its Scan History count
+    // uses, so pausing a prompt changes neither the count nor the list.
+    const recordedIds = new Set(prompts.filter((p) => !p.locked).map((p) => p._id.toString()));
+    const pausedCount = prompts.filter((p) => p.active === false && !p.locked).length;
     let changes = null;
     if (pointIdx === 0) {
       const latest = dash.recentScans[0];
       const eff = buildEffectiveScan(dash.carryScans, activeIds, ownBrand, hidden, { legacyCompetitors: latest.competitorResults });
-      changes = currentStateChanges(latest, dash.recentScans[1] || null, dash.carryScans, eff, {
-        activeIds, hiddenNames: hidden, ownBrand, brandName: brandDisplayName(eff?.results || [], tracker.domain), resolveName,
+      const brandName = brandDisplayName(eff?.results || [], tracker.domain);
+      changes = recordedStateChanges(latest, dash.recentScans[1] || null, dash.carryScans, {
+        pausedCount, recordedIds, hiddenNames: hidden, ownBrand, brandName, resolveName, domain: tracker.domain,
+        activeChanges: pausedCount === 0
+          ? currentStateChanges(latest, dash.recentScans[1] || null, dash.carryScans, eff, {
+            activeIds, hiddenNames: hidden, ownBrand, brandName, resolveName, domain: tracker.domain,
+          })
+          : null,
       });
     } else if (pointIdx > 0) {
       changes = trendPointChanges(dash.recentScans, pointIdx, dash.carryScans, {
-        activeIds, hiddenNames: hidden, ownBrand, brandName: brandDisplayName(view.results, tracker.domain), resolveName,
+        activeIds: recordedIds, hiddenNames: hidden, ownBrand, brandName: brandDisplayName(view.results, tracker.domain), resolveName, domain: tracker.domain,
       });
     } else {
       // The previous FULL scan, for the scan-wide "X gained N mentions" items.
       changes = computeChanges(scan, previousFull, history, {
-        activeIds, hiddenNames: hidden, ownBrand, brandName: brandDisplayName(view.results, tracker.domain), resolveName,
+        activeIds: recordedIds, hiddenNames: hidden, ownBrand, brandName: brandDisplayName(view.results, tracker.domain), resolveName, domain: tracker.domain,
       });
     }
 
@@ -5918,7 +6281,7 @@ module.exports.__test = {
   recoverStuckScans,
   // Retest 3 (lane B): dashboard, change list and scan-summary seams
   formatTrackedPrompts, pooledMetrics, realRankOf, promptCompetitorChips, isOwnBrandName,
-  promptsDoneOf, scanReadyBody, topOwnChange, mergedCompetitorTotals, comparedAnswerScanIds,
+  promptsDoneOf, scanReadyBody, topOwnChange, topScanChange, singleRefreshNotice, recordedStateChanges, scheduledScansAllowed, mergedCompetitorTotals, comparedAnswerScanIds,
   recordFullScanMetrics,
   // Retest 3 (low lane): T10 and L13 seams
   currentStateChanges, trendPointChanges, generateActionItems, carryAnchorOf,

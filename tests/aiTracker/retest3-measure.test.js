@@ -370,7 +370,8 @@ describe('review round: read-time fixes', () => {
       { brandName: 'zoho crm', isTargetBrand: false, mentionCount: 1 }, { brandName: 'monday.com', isTargetBrand: false, mentionCount: 1 },
       { brandName: 'pipedrive', isTargetBrand: true, mentionCount: 1 },
     ] };
-    assert.deepEqual(normalizePlatformBrands(plat, 'pipedrive').map((b) => b.brandName), ['Zoho', 'monday.com', 'pipedrive']);
+    // Retest 4 (R4): the target entry is display-cased too ("pipedrive" → "Pipedrive").
+    assert.deepEqual(normalizePlatformBrands(plat, 'pipedrive').map((b) => b.brandName), ['Zoho', 'monday.com', 'Pipedrive']);
     assert.equal(brandNameResolver(['HubSpot'])('zoho crm'), 'Zoho');
   });
 

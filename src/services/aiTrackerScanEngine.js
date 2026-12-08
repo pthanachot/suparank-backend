@@ -1634,6 +1634,11 @@ function rankByAnswerText(brandRanking, answerText, targetBrand, { excluded = nu
     const textName = spellings.find((w) => /^[A-Z]/.test(w)) || spellings[0] || label;
     let name = targetEntry ? targetEntry.brandName : textName;
     if (!/[A-Z]/.test(name) && /[A-Z]/.test(textName) && isSameBrand(name, textName)) name = textName;
+    // QA retest 4 (R4): a name still all lower case without a dot (the text
+    // writes "pipedrive" too) is stored as the display name ("Pipedrive").
+    if (typeof name === 'string' && name && !/[A-Z]/.test(name) && !name.includes('.')) {
+      name = name.charAt(0).toUpperCase() + name.slice(1);
+    }
     placed.push({
       at: ownOffsets[0],
       entry: {
@@ -1768,16 +1773,29 @@ function isSourceSiteName(name, ownBrand = null) {
 // Slack", "syncs with Google Calendar", "works with Zapier", "add-ons such as".
 // Only the cue's object list counts (isObjectListGap), so a broad cue ("works
 // with", "connects to") is harmless when a clause follows it.
+// QA retest 4 (T3): also the comma forms ChatGPT writes, "Sync your CRM with
+// over 500 app integrations, including Gmail, Zoom, Zapier" and "its
+// Marketplace has 500+ apps, including ...". The comma forms need a count
+// AND either "app integrations" or a verb that gives the product its
+// integrations ("has / offers 1,000+ integrations, like"): "CRMs with 500+
+// integrations, like HubSpot", "a CRM with native integrations, such as Zoho
+// CRM", "CRMs with hundreds of integrations, including Monday.com" name
+// options (review and trace rounds: a first draft dropped those).
+const INTEGRATION_COUNT = String.raw`(?:\d[\d,.]*\+?|(?:hundreds|thousands|dozens)\s+of)`;
 const INTEGRATION_CUE = new RegExp([
   String.raw`\bintegrat(?:e|es|ed|ing)\s+(?:(?:seamlessly|natively|directly|easily|well|deeply|tightly)\s+)?(?:with|into)\b`,
+  String.raw`\b(?:integrat(?:e|es|ed|ing)|sync(?:s|ed|ing)?|connect(?:s|ed|ing)?)\s+(?:your|its|all|existing)\s+(?:[a-z][\w-]*\s+)?(?:crm|data|calendars?|emails?|inbox(?:es)?|accounts?|contacts|pipelines?|deals|leads|workflows?|systems?|software|stack|tools|apps)\s+(?:with|to)\b`,
   String.raw`\bintegrations?\s*(?:with|for|to|into|:|\(|include|includes|including|such\s+as|like|e\.g\.)`,
+  String.raw`\b${INTEGRATION_COUNT}\s+(?:app|apps|third[-\s]party)\s+integrations?\s*[,–—-]\s*(?:including|such\s+as|like|e\.g\.|for\s+example)`,
+  String.raw`\b(?:has|have|offers?|provides?|supports?|boasts?)\s+(?:over\s+|more\s+than\s+|upwards\s+of\s+)?${INTEGRATION_COUNT}\s+(?:(?:native|built-in|pre-?built|ready-made)\s+)?integrations?\s*[,–—-]\s*(?:including|such\s+as|like|e\.g\.|for\s+example)`,
+  String.raw`\b(?:marketplace|app\s+(?:store|directory))\b[^.!?;\n]{0,80}?${INTEGRATION_COUNT}\s+(?:(?:third[-\s]party|external|business|popular|connected|native|other)\s+)?(?:apps|applications|tools|services|add-?ons|plug-?ins|extensions|connectors|integrations)\s*[,–—-]?\s*(?:including|such\s+as|like|e\.g\.|for\s+example)`,
   String.raw`\bconnect(?:s|ed|ing)?\s+(?:(?:seamlessly|natively|directly|easily)\s+)?(?:with|to)\b`,
-  String.raw`\bconnect(?:ions?|ors?)\s*(?:with|to|for|like|such\s+as|including|:|\()`,
+  String.raw`\bconnect(?:ions?|ors?)\s*[,–—-]?\s*(?:with|to|for|like|such\s+as|including|:|\()`,
   String.raw`\bsync(?:s|ed|ing|hroni[sz]es|hroni[sz]ation)?\s+(?:(?:seamlessly|automatically|directly|natively|easily)\s+)?(?:with|to|across)\b`,
-  String.raw`\b(?:plug-?ins?|add-?ons?|extensions?)\s*(?:for|with|like|such\s+as|including|:|\()`,
+  String.raw`\b(?:plug-?ins?|add-?ons?|extensions?)\s*[,–—-]?\s*(?:for|with|like|such\s+as|including|:|\()`,
   String.raw`\bplugs?\s+(?:in)?to\b`,
   String.raw`\bworks?\s+(?:(?:seamlessly|well|natively|directly|nicely)\s+)?with\b`,
-  String.raw`\b(?:third[-\s]party|external|existing|favou?rite|everyday|productivity|communication)\s+(?:apps|applications|tools|services|software)\s*(?:like|such\s+as|including|e\.g\.|\()`,
+  String.raw`\b(?:third[-\s]party|external|existing|favou?rite|everyday|productivity|communication)\s+(?:apps|applications|tools|services|software)\s*[,–—-]?\s*(?:like|such\s+as|including|e\.g\.|\()`,
   String.raw`\b(?:apps?|integrations?)\s+marketplace\b`,
   String.raw`\bmarketplace\s+(?:apps|integrations|of|with|offers|includes|including)\b`,
 ].join('|'), 'gi');

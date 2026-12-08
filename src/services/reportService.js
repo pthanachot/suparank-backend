@@ -35,7 +35,7 @@ const Opportunity = require('../models/Opportunity');
 const brandService = require('./brandService');
 // Brand/URL matching reused from the scan engine so report numbers dedup
 // and attribute exactly like the AI-tracker dashboard.
-const { isSameBrand, extractBrand, urlMatchesDomain } = require('./aiTrackerScanEngine');
+const { isSameBrand, extractBrand, urlMatchesDomain, isPublisherName, canonicalBrandName } = require('./aiTrackerScanEngine');
 const { computeWeightedVisibility } = require('./aiTrackerVisibility');
 // The dashboard's read-side view (QA retest 2, N7): the report describes the
 // same answers the AI Tracker page shows, each active prompt's latest
@@ -170,10 +170,16 @@ function _computeScanMetrics(scan, isHidden = null) {
 // Trend/baseline scans only need metric fields — this projection drops
 // aiResponse / citedUrls / fanoutQueries / prompt text, which dominate scan
 // document size (a month of daily scans would otherwise pull tens of MB).
+// QA retest 4 (U14): results.promptId is required. _scanTrendPoint and the
+// baseline roll-up keep only the monitor's active prompts by id; without the
+// id every result was dropped, so a report generated or refreshed after
+// 7 Dec had no trend points, no baseline and no deltas ("Visibility Trend"
+// disappeared on refresh).
 const SCAN_METRICS_PROJECTION =
-  'completedAt results.platforms.platformId results.platforms.mentioned ' +
+  'completedAt results.promptId results.platforms.platformId results.platforms.mentioned ' +
   'results.platforms.cited results.platforms.position results.platforms.error ' +
-  'results.platforms.brandRanking results.platforms.sentimentScore competitorResults recorded.visibility';
+  'results.platforms.brandRanking results.platforms.excludedBrands results.platforms.sentimentScore ' +
+  'competitorResults recorded.visibility';
 
 // Defensive cap: real cadences produce ≤31 in-period scans, but the dev
 // time-scale can flood a month with hundreds. monitorsDetail.scansInPeriod
@@ -252,6 +258,71 @@ function _mergeLatestScans(scans) {
   };
 }
 
+/**
+ * Low fix (L5): a scan's stored competitor totals filtered the way the
+ * dashboard filters them (aiTrackerController.mergedCompetitorTotals):
+ * publishers and review sites (isPublisherName) out; when the scan's brand
+ * lists are present (normalized on read, so integration partners are gone),
+ * only names that are a brand in those lists stay; rows of one brand merge.
+ */
+function _cleanCompetitorRows(scan, ownBrand = null) {
+  if (!scan || !Array.isArray(scan.competitorResults)) return [];
+  const ranked = [];
+  let hasRankings = false;
+  for (const r of scan.results || []) {
+    for (const p of r?.platforms || []) {
+      if (!p || p.error || !Array.isArray(p.brandRanking) || p.brandRanking.length === 0) continue;
+      hasRankings = true;
+      for (const b of p.brandRanking) {
+        if (b && !b.isTargetBrand && typeof b.brandName === 'string' && b.brandName.trim()) ranked.push(b.brandName);
+      }
+    }
+  }
+  const isCompetitor = (raw, canonical) => {
+    if (isPublisherName(raw, ownBrand) || isPublisherName(canonical, ownBrand)) return false;
+    if (!hasRankings) return true;
+    return ranked.some((n) => isSameBrand(n, canonical) || isSameBrand(n, raw));
+  };
+  const merged = [];
+  for (const c of scan.competitorResults) {
+    if (!c || typeof c.name !== 'string' || !c.name.trim()) continue;
+    const name = canonicalBrandName(c.name) || c.name;
+    if (!c.isOwn && !isCompetitor(c.name, name)) continue;
+    const same = merged.find((m) => m.isOwn === !!c.isOwn && (isSameBrand(m.name, name) || isSameBrand(m.name, c.name)));
+    if (same) {
+      same.mentions += Number(c.mentions) || 0;
+      same.citations += Number(c.citations) || 0;
+    } else {
+      merged.push({ name, isOwn: !!c.isOwn, mentions: Number(c.mentions) || 0, citations: Number(c.citations) || 0 });
+    }
+  }
+  return merged;
+}
+
+/**
+ * Low fix (L5): for a refresh-only monitor, a function that turns each run
+ * (fed oldest first) into the view at that run: every prompt's latest
+ * delivered result so far, with the competitor totals of the runs that
+ * hold them. The recorded score is dropped (a refresh records none for the
+ * whole view).
+ */
+function _carryForward() {
+  const latestByPrompt = new Map(); // promptId -> { result, scan }
+  return (scan) => {
+    for (const r of scan.results || []) {
+      const pid = r?.promptId != null ? String(r.promptId) : null;
+      if (pid && promptDelivered(r)) latestByPrompt.set(pid, { result: r, scan });
+    }
+    const holders = [...new Set([...latestByPrompt.values()].map((v) => v.scan))];
+    const merged = holders.length > 0 ? _mergeLatestScans(holders) : { competitorResults: [] };
+    return {
+      completedAt: scan.completedAt,
+      results: [...latestByPrompt.values()].map((v) => v.result),
+      competitorResults: merged.competitorResults || [],
+    };
+  };
+}
+
 // ─── Phase 3: tracker enrichment (engines / funnel / competitors /
 //     citations / highlights / prompt detail) ──────────────────────
 //
@@ -266,12 +337,210 @@ const CITATIONS_CAP = 10;
 const EXCERPT_RADIUS = 200;
 const ENGINE_ORDER = ['chatgpt', 'gemini', 'claude', 'perplexity'];
 
-/** Strip HTML tags + markdown link syntax; collapse whitespace. */
+// ─── Answer text → plain quote (QA retest 4, U14) ──────────────────
+//
+// The report quotes AI answers on the client-facing page and PDF, where
+// markdown shows raw ("**cloud-based CRM platform**") and the engines'
+// source links read as part of the answer ("Pipedrive Reviews 2026 | G2").
+// A quote is plain prose: emphasis, headings, list and table markup go; a
+// link keeps its text only when it is prose ("according to [G2](...)");
+// citation chips, page titles, bare URLs and reference markers go.
+
+// [text](url "title"): the url may hold one level of parentheses.
+const MD_LINK_SRC = String.raw`\[([^\[\]\n]*)\]\(\s*((?:[^()\s]|\([^()\s]*\))*)(?:\s+"[^"\n]*")?\s*\)`;
+const MD_LINK_BARE_SRC = String.raw`\[[^\[\]\n]*\]\(\s*(?:[^()\s]|\([^()\s]*\))*(?:\s+"[^"\n]*")?\s*\)`;
+// "([g2.com](...))", "([A](...), [B](...))": a chip that only lists sources.
+const MD_CHIP_GROUP_RE = new RegExp(String.raw`\(\s*${MD_LINK_BARE_SRC}(?:\s*[,;]\s*${MD_LINK_BARE_SRC})*\s*\)`, 'g');
+// A line that is nothing but links (a "Sources" list entry). Review round
+// (#6): each run of blanks has one way to match (no "[ \t]*[,;]?[ \t]*", which
+// split a long run of spaces quadratically: 1.6 s for 20k spaces).
+const MD_LINK_ONLY_LINE_RE = new RegExp(
+  String.raw`^[ \t]*(?:[-*+•][ \t]+|\d{1,3}[.)][ \t]+)?${MD_LINK_BARE_SRC}(?:[ \t]*(?:[,;][ \t]*)?${MD_LINK_BARE_SRC})*[ \t]*(?:[.,;][ \t]*)?$`,
+  'gm'
+);
+const MD_LINK_RE = new RegExp(MD_LINK_SRC, 'g');
+const SOURCES_HEADING_RE = /^[ \t]*(?:#{1,6}[ \t]*)?[*_]{0,3}(?:sources?|references?|citations?|further reading)[*_]{0,3}[ \t]*:?[ \t]*[*_]{0,3}[ \t]*$/gim;
+// Common TLDs only, so "(Node.js)" or "(v2.0)" never reads as a domain chip.
+const CHIP_TLD = '(?:com|org|net|io|co|ai|app|dev|gov|edu|info|biz|me|tv|us|uk|ca|au|de|fr|nl|se|es|it|in|eu|jp|br)';
+const DOMAIN_SRC = String.raw`(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.${CHIP_TLD}(?:\/[^\s()]*)?`;
+// Chips already flattened to text (snapshots stored before this fix kept the
+// link text): "(g2.com)", "(g2.com, capterra.com)", "(Pipedrive Reviews | G2)".
+const FLAT_DOMAIN_CHIP_RE = new RegExp(String.raw`\(\s*${DOMAIN_SRC}(?:\s*[,;]\s*${DOMAIN_SRC})*\s*\)`, 'gi');
+const FLAT_TITLE_CHIP_RE = /\([^()\n]*\s\|\s[^()\n]*\)/g;
+const DOMAIN_ONLY_RE = new RegExp(`^${DOMAIN_SRC}$`, 'i');
+const TERMINAL_PUNCT_RE = /[.!?:;,…]$/;
+
+function _hostBrand(url) {
+  try {
+    return url ? extractBrand(String(url)) : '';
+  } catch {
+    return '';
+  }
+}
+
+/** True when `name` (a title's last part) is the site the url points at. */
+function _namesHost(name, host) {
+  const n = String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  return !!(host && n && (n.startsWith(host) || host.startsWith(n)));
+}
+
+/**
+ * True when a markdown link names a source rather than reading as prose.
+ * `inProse`: the link sits mid-sentence (a word on each side).
+ */
+function _isSourceLink(text, url, inProse = false) {
+  const t = String(text || '').replace(/[*_`]/g, '').trim();
+  if (!t) return true;
+  if (/^(?:https?:\/\/|www\.)/i.test(t)) return true; // the URL as text
+  if (DOMAIN_ONLY_RE.test(t)) return true; // "g2.com"
+  if (/^\d+$/.test(t)) return true; // [1](url)
+  const host = _hostBrand(url);
+  // Page title "Pipedrive Reviews 2026 | G2": the last part names the site,
+  // or the link stands apart from the sentence (a chip). Low fix (L5): a
+  // link inside a sentence whose text holds "|" ("the [CRM | sales tool](...)
+  // teams love") is prose and keeps its text; dropping it broke the sentence.
+  if (t.includes('|')) {
+    if (_namesHost(t.split('|').pop(), host) || !inProse) return true;
+  }
+  // "Best CRMs of 2026 - Forbes Advisor": a title ending in the site's name.
+  const site = /\s[-–—:]\s+([^-–—:]+)$/.exec(t);
+  if (site && _namesHost(site[1], host)) return true;
+  return false;
+}
+
+/** True when the match at [offset, offset+length) has a word on both sides. */
+function _inProse(whole, offset, length) {
+  const before = whole.slice(Math.max(0, offset - 40), offset);
+  const after = whole.slice(offset + length, offset + length + 40);
+  return /[\p{L}\p{N}][ \t]+$/u.test(before) && /^[ \t]+[\p{L}\p{N}]/u.test(after);
+}
+
+/**
+ * Low fix (L5): "Monday CRM (monday.com)" names the brand's own site, which
+ * is part of the sentence; "popular (g2.com)" is a citation chip. True when
+ * the one domain in `chip` belongs to the name written right before it
+ * (one to three words, the first a capital or a digit).
+ */
+function _chipNamesPrecedingBrand(before, chip) {
+  const inner = chip.replace(/^\(\s*|\s*\)$/g, '');
+  if (/[,;\s/]/.test(inner)) return false; // a list or a page path: a chip
+  const label = _hostBrand(inner);
+  if (!label) return false;
+  const words = before.replace(/\s+$/, '').split(/\s+/).slice(-3);
+  for (let k = 1; k <= words.length; k += 1) {
+    const span = words.slice(-k);
+    if (!/^[\p{Lu}\p{N}]/u.test(span[0])) continue;
+    const cand = span.join('').toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (!cand) continue;
+    if (cand === label || cand.startsWith(label) || (cand.length >= 3 && label.startsWith(cand))) return true;
+  }
+  return false;
+}
+
+/** Markdown emphasis, inline code and strike-through markers removed. */
+function _stripEmphasis(s) {
+  return s
+    .replace(/\*\*\*(?=\S)([^*\n]+?)\*\*\*/g, '$1')
+    .replace(/\*\*(?=\S)([^\n]+?)\*\*/g, '$1')
+    .replace(/(^|[^\w])__(?=\S)([^\n]+?)__(?!\w)/g, '$1$2')
+    .replace(/(^|[^\w*])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![\w*])/g, '$1$2')
+    .replace(/(^|[^\w])_(?=[^\s_])([^_\n]*?[^\s_])_(?!\w)/g, '$1$2')
+    .replace(/~~(?=\S)([^\n]+?)~~/g, '$1')
+    .replace(/`([^`\n]+)`/g, '$1')
+    // Unpaired leftovers: "**", "__", a lone "*" between spaces.
+    .replace(/\*{2,}|(^|\s)_{2,}(?=\s|$)/g, '$1')
+    // Low fix (L5): a "*" between two numbers is arithmetic ("5 * 6 = 30").
+    .replace(/(^|\s)\*(?=\s|$)/g, (m, pre, off, str) => (
+      // A short window each side keeps this linear on long answers.
+      /[\d)]\s*$/.test(str.slice(Math.max(0, off + pre.length - 16), off + pre.length))
+        && /^\s*[\d(]/.test(str.slice(off + m.length, off + m.length + 16)) ? m : pre
+    ));
+}
+
+/**
+ * One line of an answer without its block markup. Returns the text and
+ * whether the line was a block of its own (heading, list item, table row),
+ * which ends a sentence when lines are joined.
+ */
+function _plainLine(raw) {
+  let line = raw;
+  let block = false;
+  if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)) return { text: '', block: true }; // ---
+  if (/^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line)) return { text: '', block: true }; // |---|
+  const row = /^\s*\|(.*)\|\s*$/.exec(line);
+  if (row) {
+    line = row[1].split('|').map((c) => c.trim()).filter(Boolean).join(', ');
+    block = true;
+  }
+  const heading = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/.exec(line);
+  if (heading) {
+    line = heading[1];
+    block = true;
+  }
+  line = line.replace(/^\s*(?:>\s?)+/, '');
+  const list = /^\s*(?:[-*+•]|\d{1,3}[.)])\s+/.exec(line);
+  if (list) {
+    line = line.slice(list[0].length);
+    block = true;
+  }
+  return { text: _stripEmphasis(line).trim(), block };
+}
+
+/**
+ * AI answer text (markdown, sometimes HTML) as a plain quote: one line of
+ * prose, no markup and no source links (see the note above). Safe to run on
+ * text it already cleaned.
+ */
 function _cleanAnswerText(text) {
-  return String(text || '')
+  let s = String(text || '')
     .replace(/<[^>]*>/g, ' ')
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(MD_LINK_ONLY_LINE_RE, '')
+    .replace(SOURCES_HEADING_RE, '')
+    .replace(MD_CHIP_GROUP_RE, '')
+    .replace(MD_LINK_RE, (m, linkText, url, offset, whole) => (
+      _isSourceLink(linkText, url, _inProse(whole, offset, m.length)) ? '' : linkText
+    ))
+    // Low fix (L5): a URL may hold one level of parentheses
+    // ("https://en.wikipedia.org/wiki/Pipedrive_(software)"); it goes whole.
+    .replace(/\(\s*<?https?:\/\/(?:[^\s()<>]|\([^\s()<>]*\))+>?\s*\)/gi, '')
+    .replace(/<?https?:\/\/(?:[^\s<>()]|\([^\s<>()]*\))*(?:\([^\s<>()]*\)|[^\s<>().,;:!?'"])>?/gi, '')
+    .replace(/\[\^?\d+(?:\s*[,–-]\s*\d+)*\]/g, '') // [1], [^2], [1, 3]
+    .replace(/【[^】\n]*】/g, '');
+
+  // Block markup per line; a heading, list item or paragraph that ends
+  // without punctuation gets a period so the joined quote still reads.
+  const lines = s.split(/\r?\n/).map((l) => (l.trim() ? _plainLine(l) : null));
+  let lastText = -1;
+  lines.forEach((l, i) => {
+    if (l && l.text) lastText = i;
+  });
+  const parts = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const cur = lines[i];
+    if (!cur || !cur.text) continue;
+    let j = i + 1;
+    while (j < lines.length && lines[j] && !lines[j].text) j += 1;
+    const next = j < lines.length ? lines[j] : undefined; // null: a blank line
+    const endsSentence = cur.block || next === null || (next && next.block);
+    parts.push(i < lastText && endsSentence && !TERMINAL_PUNCT_RE.test(cur.text) ? `${cur.text}.` : cur.text);
+  }
+  s = parts.join(' ');
+
+  return s
+    .replace(/(^|\s)#{1,6}\s+/g, '$1') // heading markers in text flattened before this fix
+    .replace(FLAT_DOMAIN_CHIP_RE, (m, off, str) => (
+      _chipNamesPrecedingBrand(str.slice(Math.max(0, off - 80), off), m) ? m : ''
+    ))
+    .replace(FLAT_TITLE_CHIP_RE, '')
+    .replace(/\(\s*\)/g, '')
     .replace(/\s+/g, ' ')
+    .replace(/\(\s+/g, '(')
+    .replace(/\s+\)/g, ')')
+    .replace(/\s+([.,;:!?…])/g, '$1')
+    // "sales. ." left by a removed chip; a real "..." stays.
+    .replace(/(^|[^.])\.\.(?!\.)/g, '$1.')
+    .replace(/([,;:!?])\1+/g, '$1')
     .trim();
 }
 
@@ -793,10 +1062,15 @@ async function _aggregateTracker(workspaceId, { start, end }) {
   // stable: a June report must never absorb July scans.
   const perMonitor = await Promise.all(
     trackers.map(async (t) => {
-      const [scansInPeriod, latestScan, baselineScan, trendScans] = await Promise.all([
+      let [scansInPeriod, latestScan, baselineScan, trendScans] = await Promise.all([
+        // QA retest 4 (U14): full scans only, the rule Scan History uses
+        // (aiTrackerController FULL_SCAN). A single-prompt refresh re-asks
+        // one prompt: it is not a scan of the monitor, so "N scans this
+        // period" no longer counts it.
         AiTrackerScan.countDocuments({
           trackerId: t._id,
           status: 'ready',
+          trigger: { $ne: 'single' },
           completedAt: { $gte: start, $lt: end },
         }),
         AiTrackerScan.findOne({
@@ -836,12 +1110,42 @@ async function _aggregateTracker(workspaceId, { start, end }) {
           .select(SCAN_METRICS_PROJECTION)
           .lean(),
       ]);
+      // Low fix (L5): the dashboard's fallback (aiTrackerController
+      // loadDashboardScans): a monitor whose only delivered runs are single
+      // refreshes (its first scan failed) lists every run. No full scan in
+      // the period and none before it means none before the period end, so
+      // the report counts every run and charts them (carried forward below)
+      // instead of "0 scans this period" and no trend.
+      let allRuns = false;
+      if (latestScan && scansInPeriod === 0 && !baselineScan && (trendScans || []).length === 0) {
+        allRuns = true;
+        const anyRun = { trackerId: t._id, status: 'ready' };
+        [scansInPeriod, baselineScan, trendScans] = await Promise.all([
+          AiTrackerScan.countDocuments({ ...anyRun, completedAt: { $gte: start, $lt: end } }),
+          AiTrackerScan.findOne({ ...anyRun, completedAt: { $lt: start } })
+            .sort({ completedAt: -1 })
+            .select(SCAN_METRICS_PROJECTION)
+            .lean(),
+          AiTrackerScan.find({ ...anyRun, completedAt: { $gte: start, $lt: end } })
+            .sort({ completedAt: -1 })
+            .limit(TREND_POINTS_CAP)
+            .select(SCAN_METRICS_PROJECTION)
+            .lean(),
+        ]);
+      }
       const hidden = (Array.isArray(t.dismissedCompetitors) ? t.dismissedCompetitors : [])
         .filter((h) => typeof h === 'string' && h.trim());
       const isHidden = hidden.length > 0 ? (name) => hidden.some((h) => isSameBrand(h, name || '')) : null;
       const { view, activeIds } = await _loadMonitorView(t, latestScan, hidden, { start, end });
       const brandName = brandDisplayName(view ? view.results : [], t.domain);
-      return { tracker: t, scansInPeriod, latestScan, baselineScan, trendScans, view, activeIds, hidden, isHidden, brandName };
+      // Low fix (L5): trend points and the baseline count the competitor
+      // totals the dashboard counts (review sites and integration partners
+      // out), not the totals as older scans stored them.
+      const ownBrand = t.domain ? extractBrand(t.domain) : null;
+      const metricScans = [baselineScan, ...(trendScans || [])].filter(Boolean);
+      if (ownBrand) normalizeScansInPlace(metricScans, ownBrand);
+      for (const s of metricScans) s.competitorResults = _cleanCompetitorRows(s, ownBrand);
+      return { tracker: t, scansInPeriod, latestScan, baselineScan, trendScans, view, activeIds, hidden, isHidden, brandName, allRuns };
     })
   );
 
@@ -890,10 +1194,14 @@ async function _aggregateTracker(workspaceId, { start, end }) {
     const monitorName = m.tracker.name || m.tracker.domain;
     const pts = [];
     const opts = { activeIds: m.activeIds, isHidden: m.isHidden };
-    const basePoint = m.baselineScan ? _scanTrendPoint(m.baselineScan, opts) : null;
+    // A refresh-only monitor (allRuns): each run re-asks one prompt, so a
+    // point is the view at that run (every prompt's latest answer so far),
+    // the dashboard's carry-forward, never one prompt alone.
+    const carry = m.allRuns ? _carryForward() : (s) => s;
+    const basePoint = m.baselineScan ? _scanTrendPoint(carry(m.baselineScan), opts) : null;
     if (basePoint) pts.push({ ...basePoint, baseline: true });
     for (const s of [...(m.trendScans || [])].reverse()) {
-      const pt = _scanTrendPoint(s, opts);
+      const pt = _scanTrendPoint(carry(s), opts);
       if (pt) pts.push(pt);
     }
     for (const p of pts) trendPoints.push(multi ? { monitor: monitorName, ...p } : p);
@@ -1337,6 +1645,22 @@ function presentReportData(data) {
     }
   }
 
+  // QA retest 4 (U14): quotes stored before 8 Dec kept markdown ("**...**",
+  // "## ") and flattened citation chips ("(g2.com)", "(Title | G2)"). The
+  // same cleaner runs on them; a quote already plain is left as stored.
+  const highlights = tracker && Array.isArray(tracker.highlights) ? tracker.highlights : null;
+  if (highlights) {
+    let changed = false;
+    const cleaned = highlights.map((h) => {
+      if (!h || typeof h.excerpt !== 'string') return h;
+      const excerpt = _cleanAnswerText(h.excerpt);
+      if (excerpt === h.excerpt) return h;
+      changed = true;
+      return { ...h, excerpt };
+    });
+    if (changed) out.tracker = { ...(out.tracker || tracker), highlights: cleaned };
+  }
+
   if ('opportunities' in data) out.opportunities = _reportOpportunities(data.opportunities, data.gsc);
   return out;
 }
@@ -1548,4 +1872,6 @@ module.exports = {
   // Exposed for unit tests (pure functions).
   _aiVisibilityActions,
   _scanTrendPoint,
+  _cleanAnswerText,
+  SCAN_METRICS_PROJECTION,
 };

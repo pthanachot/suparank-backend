@@ -42,6 +42,7 @@ const Site = require('../models/Site');
 const GscPeriodStat = require('../models/GscPeriodStat');
 const Sitemap = require('../models/Sitemap');
 const CrawlPage = require('../models/CrawlPage');
+const SitemapRunSnapshot = require('../models/SitemapRunSnapshot');
 const BrandVoice = require('../models/BrandVoice');
 const Avatar = require('../models/Avatar');
 const AiTracker = require('../models/AiTracker');
@@ -206,10 +207,12 @@ async function deleteWorkspaceData(workspaceId, counts = {}) {
   }
   await _del(counts, 'aiTrackers', AiTracker, { workspaceId });
 
-  // Sitemap children (CrawlPage scoped by sitemapId) BEFORE the sitemaps.
+  // Sitemap children (CrawlPage and the run snapshots, scoped by sitemapId)
+  // BEFORE the sitemaps.
   const sitemapIds = (await Sitemap.find({ workspaceId }).select('_id').lean()).map((s) => s._id);
   if (sitemapIds.length) {
     await _del(counts, 'crawlPages', CrawlPage, { sitemapId: { $in: sitemapIds } });
+    await _del(counts, 'sitemapRunSnapshots', SitemapRunSnapshot, { sitemapId: { $in: sitemapIds } });
   }
   await _del(counts, 'sitemaps', Sitemap, { workspaceId });
 
@@ -306,7 +309,10 @@ async function deleteOrgData(orgId, counts = {}) {
   // one whose workspaceId no longer maps to a live workspace) would otherwise
   // leave its crawl pages orphaned.
   const orgSitemapIds = (await Sitemap.find({ organizationId: orgId }).select('_id').lean()).map((s) => s._id);
-  if (orgSitemapIds.length) await _del(counts, 'crawlPages', CrawlPage, { sitemapId: { $in: orgSitemapIds } });
+  if (orgSitemapIds.length) {
+    await _del(counts, 'crawlPages', CrawlPage, { sitemapId: { $in: orgSitemapIds } });
+    await _del(counts, 'sitemapRunSnapshots', SitemapRunSnapshot, { sitemapId: { $in: orgSitemapIds } });
+  }
   await _del(counts, 'sitemaps', Sitemap, { organizationId: orgId });
   await _del(counts, 'workspaceMembers', WorkspaceMember, { organizationId: orgId });
   // Threads P5 review (BUG-1): the per-workspace ledger scrub misses rows

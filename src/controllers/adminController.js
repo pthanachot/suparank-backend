@@ -25,6 +25,7 @@ const KeywordResearchHistory = require('../models/KeywordResearchHistory');
 const Site = require('../models/Site');
 const Sitemap = require('../models/Sitemap');
 const CrawlPage = require('../models/CrawlPage');
+const SitemapRunSnapshot = require('../models/SitemapRunSnapshot');
 const Session = require('../models/Session');
 const ResetToken = require('../models/ResetToken');
 const BrandVoiceTestLog = require('../models/BrandVoiceTestLog');
@@ -1720,7 +1721,10 @@ async function cascadeDeleteWorkspaces(workspaceIds) {
   // pages before the sitemaps. Omitting these orphaned crawl pages on admin-side
   // workspace deletion, mirroring the workspaceController bug.
   const sitemapIds = (await Sitemap.find({ workspaceId: { $in: workspaceIds } }).select('_id').lean()).map((s) => s._id);
-  if (sitemapIds.length) await CrawlPage.deleteMany({ sitemapId: { $in: sitemapIds } });
+  if (sitemapIds.length) {
+    await CrawlPage.deleteMany({ sitemapId: { $in: sitemapIds } });
+    await SitemapRunSnapshot.deleteMany({ sitemapId: { $in: sitemapIds } });
+  }
 
   // Delete workspace-level data
   await Promise.all([

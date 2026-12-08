@@ -32,5 +32,7 @@ router.get('/:workspaceNumber/sitemaps/:sitemapId/pages',    ...rwrSitemap, rp('
 // Crawl actions
 router.post('/:workspaceNumber/sitemaps/:sitemapId/crawl',   ...rwrSitemap, rp('sitemap', 'use'),    sitemapController.triggerCrawl);
 router.get('/:workspaceNumber/sitemaps/:sitemapId/export',   ...rwrSitemap, rp('sitemap', 'read'),   sitemapController.exportXml);
+// S29: compare two runs of the crawl history.
+router.get('/:workspaceNumber/sitemaps/:sitemapId/compare',  ...rwrSitemap, rp('sitemap', 'read'),   sitemapController.compareSitemapRuns);
 
 module.exports = router;

@@ -312,11 +312,10 @@ if (process.env.NODE_ENV !== 'production') {
 // in dev, manually invoke executeScan or change cronSchedule below.
 const cron = require('node-cron');
 const AiTracker = require('./models/AiTracker');
-const SitemapModel = require('./models/Sitemap');
 const Workspace = require('./models/Workspace');
 const { executeScan } = require('./controllers/aiTrackerController');
-const { crawlSite: crawlSitemapSite, resumeQueuedCrawls: resumeQueuedSitemapCrawls, sweepStaleCrawls: sweepStaleSitemapCrawls } = require('./services/sitemapCrawlerService');
-const tierServiceForCron = require('./services/tierService');
+const { resumeQueuedCrawls: resumeQueuedSitemapCrawls, sweepStaleCrawls: sweepStaleSitemapCrawls, runScheduledCrawls: runScheduledSitemapCrawls } = require('./services/sitemapCrawlerService');
+const tierServiceForCron = require('./services/tierService'); // monthly credit grants below
 
 const cronSchedule = '0 3 * * *'; // Daily at 3 AM
 console.log(`[cron] scheduled tasks: daily at 3 AM`);
@@ -468,42 +467,13 @@ cron.schedule('* * * * *', async () => {
 // ─── Sitemap crawl scheduler (daily at 03:00; nextCrawlAt snaps to it) ──────
 cron.schedule(cronSchedule, async () => {
   try {
-    const dueSitemaps = await SitemapModel.find({
-      crawlStatus: { $in: ['idle', 'completed', 'error', 'blocked'] },
-      schedule: { $ne: 'manual' }, // S20: manual-only sitemaps never auto-crawl
-      nextCrawlAt: { $lte: new Date() },
-    });
-
     // S6 safety net: an org whose queue stalled (e.g. its running crawl was
     // recovered above) starts its oldest queued crawl.
     await resumeQueuedSitemapCrawls();
-
-    if (dueSitemaps.length === 0) return;
-    console.log(`[cron] ${dueSitemaps.length} sitemap(s) due for crawl`);
-
-    // Group by org and crawl each org's due sitemaps SEQUENTIALLY (the per-org
-    // guard allows only one active crawl per org), running different orgs in
-    // parallel. A flat concurrent fan-out would start an org's sitemaps at once,
-    // so all but the lowest-id one would defer to the next tick (finding H1).
-    const dueByOrg = new Map();
-    for (const s of dueSitemaps) {
-      const key = String(s.organizationId);
-      if (!dueByOrg.has(key)) dueByOrg.set(key, []);
-      dueByOrg.get(key).push(s);
-    }
-    await Promise.allSettled([...dueByOrg.values()].map(async (orgSitemaps) => {
-      for (const s of orgSitemaps) {
-        try {
-          const { config } = await tierServiceForCron.getOrgTierConfig(s.organizationId);
-          const maxPages = config.maxCrawlPages ?? 500;
-          // dueOnly: re-checked at claim time (it may have been switched to
-          // manual or crawled by hand since the list above was read).
-          await crawlSitemapSite(s._id, { maxPages, trigger: 'schedule', dueOnly: true });
-        } catch (err) {
-          console.error(`[cron] sitemap crawl failed for ${s._id}:`, err.message);
-        }
-      }
-    }));
+    // Every due sitemap joins its org's queue (stored in MongoDB, so a deploy
+    // mid-run loses nothing: the boot sweep resumes it), one crawl per org at
+    // a time, orgs side by side. The queue re-checks schedule and due time.
+    await runScheduledSitemapCrawls();
   } catch (err) {
     console.error('[cron] sitemap scheduler error:', err.message);
   }

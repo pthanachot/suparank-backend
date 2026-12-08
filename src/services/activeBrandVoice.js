@@ -151,6 +151,30 @@ async function findActiveVoice(workspaceId, { switchOff = true } = {}) {
   return other && !isDormantDefault(other) ? other : null;
 }
 
+/**
+ * Brand Voice round 4 (follow-up): the voice a writer avatar's samples, its
+ * test and its vocabulary warnings use. The voice in use (switched on); when
+ * none is on, the workspace's most recently updated voice that is not locked
+ * (on Free, the only voice). The tester switched the one Free voice off and
+ * on, and the avatar then had no voice at all. `switchedOff` says the voice
+ * applies only to articles that pick it. null: the workspace has no voice.
+ * A failed read throws, as findActiveVoice does.
+ * @returns {Promise<{ voice: object, switchedOff: boolean }|null>}
+ */
+async function findAvatarVoice(workspaceId) {
+  if (!workspaceId) return null;
+  const inUse = await findActiveVoice(workspaceId);
+  if (inUse) return { voice: inUse, switchedOff: false };
+  // Tracer fix: only a voice someone chose (saved or switched on) is a
+  // fallback. The auto-created, untouched "Default" is nobody's voice: it
+  // must not shape a writer's samples or block its word lists.
+  const unlocked = await BrandVoice.find({ workspace: workspaceId, locked: { $ne: true } })
+    .sort({ updatedAt: -1 })
+    .lean();
+  const latest = (unlocked || []).find((v) => wasChosen(v) && !isDormantDefault(v));
+  return latest ? { voice: latest, switchedOff: true } : null;
+}
+
 module.exports = {
   DEFAULT_SETTINGS,
   DEFAULT_VOICE_NAME,
@@ -160,4 +184,5 @@ module.exports = {
   wasChosen,
   switchOffDormantVoice,
   findActiveVoice,
+  findAvatarVoice,
 };

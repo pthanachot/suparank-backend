@@ -124,6 +124,10 @@ function normalizeWordList(list) {
 }
 
 const NEVER_USE_RULE = 'Never write these words or phrases in any form. That includes plurals, other verb forms and different capital letters.';
+// Round 4 ("Never use wins", M8): the voice's and the writer's lists are one
+// rule set. A word on any Never use list is never written, even where another
+// list says to always use it.
+const NEVER_USE_WINS = 'Never use wins: a word on any Never use list (the brand voice\'s or the writer\'s) is never written, even if a list says to always use it.';
 const ALWAYS_USE_RULE = 'Use each of these where it fits naturally. Never invent a fact, feature, price or claim to fit one in.';
 
 // A perspective's own words. Saves refuse them as never-use words (D7); a
@@ -137,16 +141,20 @@ const PERSPECTIVE_OWN_WORDS = {
 
 // Never-use first: it is the hard rule. A word in both lists stays only in
 // never-use (never-use wins, as in the engine's rules).
+// "US" in capitals is the country: its own key, never the pronoun "us".
+const banKey = (w) => (w.trim() === 'US' ? 'US' : w.toLowerCase());
+
 function pushVocabulary(lines, { heading, avoidHeading, useHeading, avoidWords, useWords, perspective }) {
   const own = new Set(PERSPECTIVE_OWN_WORDS[perspective] || []);
-  const avoid = normalizeWordList(avoidWords).filter((w) => !own.has(w.toLowerCase()));
-  const avoidKeys = new Set(avoid.map((w) => w.toLowerCase()));
-  const use = normalizeWordList(useWords).filter((w) => !avoidKeys.has(w.toLowerCase()));
+  const avoid = normalizeWordList(avoidWords).filter((w) => !own.has(banKey(w)));
+  const avoidKeys = new Set(avoid.map(banKey));
+  const use = normalizeWordList(useWords).filter((w) => !avoidKeys.has(banKey(w)));
   if (avoid.length === 0 && use.length === 0) return;
   lines.push(heading);
   if (avoid.length > 0) {
     lines.push(avoidHeading);
     lines.push(NEVER_USE_RULE);
+    lines.push(NEVER_USE_WINS);
     for (const w of avoid) lines.push(`- "${w}"`);
     lines.push('');
   }
@@ -321,7 +329,11 @@ function generateAvatarMarkdown(avatar) {
   const a = avatar || {};
   const name = text(a.name) || 'Writer';
   const lines = [`# Writer Avatar: ${name}`, ''];
-  lines.push(`Write as ${name}. Keep the brand voice rules, except where this profile overrides them.`);
+  // Round 4 (M8): the profile used to "override" the voice, and samples and
+  // tests wrote "you" and "your" that the voice bans. It adds to the voice;
+  // it never changes its perspective, and Never use always wins.
+  lines.push(`Write as ${name}. Keep every brand voice rule. This profile can change the tone and add word choices and habits. `
+    + 'It never changes the brand voice\'s perspective. ' + NEVER_USE_WINS);
   lines.push('');
 
   // Identity
@@ -387,6 +399,7 @@ function generateAvatarMarkdown(avatar) {
   // Signature Sample
   if (text(a.sample)) {
     lines.push('## Signature Writing Sample');
+    lines.push('Copy its rhythm and attitude. Do not copy a word a Never use list bans, or a pronoun the brand voice\'s perspective rules out.');
     for (const line of text(a.sample).split(/\r?\n/)) lines.push(`> ${line}`);
     lines.push('');
   }

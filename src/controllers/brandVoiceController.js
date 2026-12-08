@@ -21,6 +21,26 @@ const { sessionVoicePayload, cleanVoiceSettings } = require('../services/session
 const activeBrandVoice = require('../services/activeBrandVoice');
 
 const { findActiveVoice, isDormantDefault, switchOffDormantVoice, wasChosen } = activeBrandVoice;
+
+/**
+ * Round 4 (follow-up): the voice an avatar writes under for its samples and
+ * test (activeBrandVoice.findAvatarVoice): the voice switched on, else the
+ * most recently updated unlocked voice, else none. Lean voice or null.
+ */
+async function avatarVoiceOf(workspaceId) {
+  return activeBrandVoice.findAvatarVoice(workspaceId);
+}
+
+/**
+ * Tracer fix: the voice's own-perspective rule for an avatar's Never use is
+ * ENFORCED only when that voice is switched on (it shapes every article that
+ * uses the workspace default). A switched-off fallback voice only applies to
+ * articles that pick it, so its rule is a warning on the page, not a refusal.
+ */
+function enforcedVoice(found) {
+  if (!found || found.switchedOff || !found.voice) return {};
+  return { perspective: found.voice.settings?.perspective, voiceName: found.voice.name };
+}
 // Round 3 (M8, test box): previews are checked against the voice's word
 // lists, perspective and sentence style, and repaired once when a banned word
 // survives. The samples and the test box use the workspace's own topic.
@@ -28,6 +48,8 @@ const {
   checkVoiceOutput, buildRepairPrompt, pronounBan, ownWordsKeptLine,
 } = require('../services/voiceOutputCheck');
 const { workspaceTopic, genericTextFor, sampleRequestFor } = require('../services/workspaceTopic');
+// Round 4 (M5, M8): the client's facts a test rewrite must keep.
+const { missingFacts, factsOf, factsRepairLine } = require('../services/voiceFactsCheck');
 // Round 3 (7.3a): draft a voice from a URL (SSRF guarded) or pasted text.
 const draftSource = require('../services/voiceDraftSource');
 
@@ -247,11 +269,14 @@ function validateWordList(raw, label) {
  * `perspectiveNote` explains whose perspective it is. Returns an error or null.
  */
 function vocabularyConflict(useWords, avoidWords, perspective, labels, perspectiveNote) {
-  const useKeys = new Set(useWords.map((w) => w.toLowerCase()));
-  const both = avoidWords.find((w) => useKeys.has(w.toLowerCase()));
+  // Tracer fix: "US" in capitals is the country, its own word: never the
+  // pronoun "us" (not a clash with "us", never a perspective word).
+  const key = (w) => (w.trim() === 'US' ? 'US' : w.toLowerCase());
+  const useKeys = new Set(useWords.map(key));
+  const both = avoidWords.find((w) => useKeys.has(key(w)));
   if (both) return `"${both}" can't be in both ${labels.use} and ${labels.avoid}.`;
   const own = PERSPECTIVE_WORDS[perspective] || [];
-  const needed = avoidWords.find((w) => own.includes(w.toLowerCase()));
+  const needed = avoidWords.find((w) => own.includes(key(w)));
   if (needed) return `"${needed}" can't be in ${labels.avoid}. ${perspectiveNote}`;
   return null;
 }
@@ -314,7 +339,7 @@ const AVATAR_PLAIN_FIELDS = ['emoji', 'avatarIconId', 'role', 'experience', 'tag
  * vocabulary or tone update. Run validateAvatarInput first (types).
  * @returns {{ values?: object, error?: string }} values holds only the fields sent
  */
-function normalizeAvatarFields(body, { perspective, current } = {}) {
+function normalizeAvatarFields(body, { perspective, voiceName, current } = {}) {
   const values = {};
   if (body.name !== undefined) {
     const checked = validateName(body.name);
@@ -331,8 +356,9 @@ function normalizeAvatarFields(body, { perspective, current } = {}) {
       ? validateWordList(body.vocabulary.avoids, AVATAR_LIST_LABELS.avoid)
       : { value: normalizeWordList(saved.avoids) };
     if (avoids.error) return { error: avoids.error };
+    const who = voiceName ? `The brand voice "${voiceName}"` : 'The brand voice in use';
     const conflict = vocabularyConflict(uses.value, avoids.value, perspective,
-      AVATAR_LIST_LABELS, `The active brand voice writes as "${perspective}".`);
+      AVATAR_LIST_LABELS, `${who} writes as "${perspective}".`);
     if (conflict) return { error: conflict };
     values.vocabulary = { uses: uses.value, avoids: avoids.value };
   }
@@ -435,11 +461,16 @@ function validateAvatarInput(body) {
 // fact to fit one in. A test must show every always-use word (round 3 trace,
 // N5): its prompt asks for each one at least once and never says "leave it
 // out" (the two lines used to contradict each other).
+const USE_WHERE_THEY_FIT = 'Use the always-use words where they fit what the text says. Never add a sentence or a claim just to fit one in.';
+
 function sharedVoiceRules({ mustUse }) {
   return [
-    'Never write a word or phrase from a never-use list, in any form. No exceptions.',
+    // Round 4 (M8): "Never use wins" across the voice's and the writer's lists.
+    'Never write a word or phrase from a never-use list, in any form. No exceptions, even if a list says to always use it: Never use wins.',
+    // Round 4 (M5): "heads-up" was forced into a client's text. A test uses
+    // the always-use words where they fit; it never adds a sentence for one.
     mustUse
-      ? 'Use each always-use word or phrase at least once, in a sentence where it fits. Never add a fact to make room for one.'
+      ? USE_WHERE_THEY_FIT
       : 'Use each always-use word or phrase only where it fits naturally. If one does not fit, leave it out.',
   ];
 }
@@ -499,7 +530,8 @@ function wordListRules(rules, { mustUse }) {
     if (kept) lines.push(kept);
   }
   if (use.length && mustUse) {
-    lines.push(`Work each of these in at least once, in a sentence where it fits: ${use.map((w) => `"${w}"`).join(', ')}. Never add a fact to make room for one.`);
+    // Round 4 (M5): no longer "work each of these in at least once".
+    lines.push(`Always-use words: ${use.map((w) => `"${w}"`).join(', ')}. Use them where they fit what the text says. Never add a sentence or a claim just to fit one in.`);
   }
   return lines;
 }
@@ -814,32 +846,91 @@ async function generateOnePreview(markdownContent, userMessage, signal, costCtx 
 const bannedHits = (check) => check.bannedFound.reduce((n, b) => n + b.count, 0);
 
 /**
- * Round 3 (M8): check a preview against the rules and, when a never-use word
- * survived, repair it ONCE. The repair is our cost (cost ledger), never the
- * user's: no credit is charged for it. A repair that is not better (as many
- * banned words or more, or much shorter) is dropped and the first text kept.
- * @returns {Promise<{ text: string, check: object, repaired: boolean, repairFailed: boolean }>}
- *   repairFailed: a banned word is still in the returned text.
+ * Round 4 (M5, M8): the repair prompt for what the first text got wrong: the
+ * never-use words (voiceOutputCheck.buildRepairPrompt) and the client's facts
+ * it dropped (voiceFactsCheck), in one call when both apply. `input` is the
+ * user's text, quoted so the facts can be stated as the user did.
  */
-async function checkAndRepair({ text, guide, rules, inputWords, signal, costCtx, onRepairStart }) {
-  const check = checkVoiceOutput(text, rules, { inputWords });
-  if (check.bannedFound.length === 0) return { text, check, repaired: false, repairFailed: false };
-  if (onRepairStart) onRepairStart(check.bannedFound);
+function buildFixPrompt(guide, banned, missing, { perspective, input } = {}) {
+  const factsLine = factsRepairLine(missing);
+  const source = missing.length && input ? `\nThe user's text, for its facts:\n"""${String(input).slice(0, 2000)}"""` : '';
+  if (banned.length) {
+    const base = buildRepairPrompt(guide, banned, { perspective });
+    if (!factsLine) return base;
+    const cut = base.indexOf('\n\nThe brand voice, for reference:');
+    const head = cut >= 0 ? base.slice(0, cut) : base;
+    const tail = cut >= 0 ? base.slice(cut) : '';
+    return `${head}\n${factsLine}${source}${tail}`;
+  }
+  return [
+    'You fix one problem in a short text: it dropped facts the user\'s text states.',
+    factsLine,
+    'Change only what you must to state them again. Keep every other sentence word for word.',
+    'Keep the tone, the length and the formatting. Add no new fact, claim or offer.',
+    'Output only the fixed text. No preamble, no comments, no quotes.',
+  ].join('\n') + `${source}\n\nThe brand voice, for reference:\n\n${guide}`;
+}
+
+/**
+ * Round 3 (M8): check a preview against the rules and, when a never-use word
+ * survived, repair it ONCE. Round 4 (M5, M8): with the user's text (`input`),
+ * the client's facts it states are checked too (voiceFactsCheck), and the one
+ * repair also asks to keep the lost ones (one call when both apply).
+ *
+ * The repair is our cost (cost ledger), never the user's: no credit is
+ * charged for it. It is kept only when it is not worse on either count
+ * (banned words, facts lost), better on at least one, and not much shorter;
+ * otherwise the first text stays.
+ *
+ * check.facts = { total, missing }: how many facts the user's text states,
+ * and the ones the returned text still does not (as the user wrote them).
+ * @returns {Promise<{ text: string, check: object, repaired: boolean, repairFailed: boolean }>}
+ *   repairFailed: a banned word or a lost fact is still in the returned text.
+ */
+async function checkAndRepair({ text, guide, rules, inputWords, input, signal, costCtx, onRepairStart }) {
+  const total = input ? factsOf(input).length : 0;
+  // Tracer fix: repairedWords / repairedFacts say what the one repair fixed,
+  // so the page words each row from it (a facts-only repair removed no word).
+  const withFacts = (check, out) => ({
+    ...check, facts: { total, missing: input ? missingFacts(input, out) : [] }, repairedWords: [], repairedFacts: [],
+  });
+  const check = withFacts(checkVoiceOutput(text, rules, { inputWords }), text);
+  if (check.bannedFound.length === 0 && check.facts.missing.length === 0) {
+    return { text, check, repaired: false, repairFailed: false };
+  }
+  if (onRepairStart) onRepairStart(check.bannedFound, check.facts.missing);
   let fixed = '';
   try {
     // D1: the voice's own person is never banned by a contraction of it.
-    fixed = await rewriteOnce(buildRepairPrompt(guide, check.bannedFound, { perspective: rules?.perspective }), text, signal,
+    fixed = await rewriteOnce(buildFixPrompt(guide, check.bannedFound, check.facts.missing, { perspective: rules?.perspective, input }), text, signal,
       costCtx ? { ...costCtx, metadata: { ...(costCtx.metadata || {}), repair: true } } : null);
   } catch (err) {
     console.error('[brand-voice] repair pass failed:', err.message);
   }
   if (!fixed) return { text, check, repaired: false, repairFailed: true };
-  const fixedCheck = checkVoiceOutput(fixed, rules, { inputWords });
+  const fixedCheck = withFacts(checkVoiceOutput(fixed, rules, { inputWords }), fixed);
   const tooShort = fixedCheck.sentences.words < Math.floor(check.sentences.words * 0.6);
-  if (tooShort || bannedHits(fixedCheck) >= bannedHits(check)) {
+  const banned0 = bannedHits(check);
+  const banned1 = bannedHits(fixedCheck);
+  const lost0 = check.facts.missing.length;
+  const lost1 = fixedCheck.facts.missing.length;
+  const notWorse = banned1 <= banned0 && lost1 <= lost0;
+  const better = banned1 < banned0 || lost1 < lost0;
+  if (tooShort || !notWorse || !better) {
     return { text, check, repaired: false, repairFailed: true };
   }
-  return { text: fixed, check: fixedCheck, repaired: true, repairFailed: fixedCheck.bannedFound.length > 0 };
+  const stillBanned = new Set(fixedCheck.bannedFound.map((b) => b.word));
+  const stillLost = new Set(fixedCheck.facts.missing);
+  return {
+    text: fixed,
+    check: {
+      ...fixedCheck,
+      repairedWords: check.bannedFound.map((b) => b.word).filter((w) => !stillBanned.has(w)),
+      repairedFacts: check.facts.missing.filter((f) => !stillLost.has(f)),
+    },
+    repaired: true,
+    repairFailed: fixedCheck.bannedFound.length > 0 || lost1 > 0,
+  };
 }
 
 /**
@@ -865,7 +956,7 @@ async function checkAndRepair({ text, guide, rules, inputWords, signal, costCtx,
  * @param {{ rules?: object|null, topic?: string, topicSource?: string }} [opts]
  * @returns {'success'|'failed'|'rate_limited'} generation status
  */
-async function generateAvatarPreviews(avatar, markdownContent, { rules = null, topic = '', topicSource = '' } = {}) {
+async function generateAvatarPreviews(avatar, markdownContent, { rules = null, topic = '', topicSource = '', voice = null } = {}) {
   // ── Rate limit check ──
   const now = new Date();
   const windowStart = avatar.previewRegenWindowStart;
@@ -958,6 +1049,9 @@ async function generateAvatarPreviews(avatar, markdownContent, { rules = null, t
       avatar.previewTopicSource = topicSource || '';
       avatar.previewGenericText = genericText;
       avatar.previewBannedWords = stillBanned;
+      // Tracer fix: the voice these samples follow (the page names it).
+      avatar.previewVoiceId = voice && voice.id ? String(voice.id) : '';
+      avatar.previewVoiceName = voice && voice.name ? String(voice.name) : '';
       avatar.previewRegenCount += 1;
       avatar.previewsStale = false;
       avatar.previewsGenerating = false;
@@ -985,6 +1079,7 @@ async function generateAvatarPreviews(avatar, markdownContent, { rules = null, t
 const SAMPLE_FIELDS = [
   'generatedComparison', 'generatedSample', 'previewTopic', 'previewTopicSource', 'previewGenericText',
   'previewBannedWords', 'previewRegenCount', 'previewRegenWindowStart', 'previewsStale', 'previewSourceHash',
+  'previewVoiceId', 'previewVoiceName',
 ];
 
 /**
@@ -1024,7 +1119,7 @@ async function storeSampleRun(avatar, workspaceId) {
 async function writeSamplesInBackground(avatar, plan, workspaceId) {
   try {
     const { topic, source: topicSource } = await workspaceTopic(workspaceId);
-    const result = await generateAvatarPreviews(avatar, plan.context, { rules: plan.rules, topic, topicSource });
+    const result = await generateAvatarPreviews(avatar, plan.context, { rules: plan.rules, topic, topicSource, voice: plan.voice });
     if (result === 'success') avatar.previewSourceHash = plan.contextHash;
   } catch (err) {
     console.error(`[brand-voice] sample generation failed for avatar ${avatar._id}:`, err.message);
@@ -1376,7 +1471,46 @@ const saveBrandVoice = async (req, res) => {
  * once and sends { type: 'replace', text } with the fixed text. The repair is
  * free: the run is charged once, as before, and only when text was delivered.
  */
-async function runVoiceTest(req, res, { systemPrompt, input, metadata, rules = null, guide = '', lengthFromInput = true }) {
+/**
+ * Tracer fix: the avatar test takes a topic or an instruction ("Write a
+ * 100-word intro… Give 3 tips.") as well as text to rewrite. Only text to
+ * rewrite has client facts to keep; an instruction's numbers are not facts.
+ */
+const INSTRUCTION_RE = /^\s*(?:please\s+)?(?:write|give|create|draft|list|explain|describe|make|generate|compose|tell|summari[sz]e|outline|share|suggest|produce|craft|add|turn)\b/i;
+// "Rewrite this as a LinkedIn post: <client text>": the client text is after the colon.
+const REWRITE_THIS_RE = /^\s*(?:please\s+)?rewrite\s+(?:this|the\s+following|it)\b[^:\n]*:\s*([\s\S]+)$/i;
+const ASKS_THE_AI_RE = /^\s*(?:please\s+)?(?:can|could|would|will)\s+you\b/i;
+
+/**
+ * Verifier fix: the client text in an avatar test's input, to fact-check, or
+ * null when the input is a request to the AI (no facts of a client's):
+ *  - "Rewrite this as …: <text>": the text after the colon;
+ *  - a question to the AI ("Can you write …?", or one sentence ending "?");
+ *  - an instruction (starts with an imperative: "Write …", "Give …");
+ *  - a short topic line: one line, one sentence, under 15 words, with no
+ *    closing full stop ("5 reasons to switch CRMs").
+ * Anything else is text to rewrite.
+ */
+function clientTextOf(input) {
+  const text = String(input || '').trim();
+  if (!text) return null;
+  const rewrite = REWRITE_THIS_RE.exec(text);
+  if (rewrite) return rewrite[1].trim() || null;
+  if (ASKS_THE_AI_RE.test(text) || INSTRUCTION_RE.test(text)) return null;
+  const oneLine = !/\n/.test(text);
+  const words = text.split(/\s+/).filter(Boolean).length;
+  const sentences = text.split(/(?<=[.!?])\s+/).filter(Boolean).length;
+  if (oneLine && sentences === 1 && /\?["'”’)]*$/.test(text)) return null;
+  if (oneLine && sentences === 1 && words < 15 && !/[.!]["'”’)]*$/.test(text)) return null;
+  return text;
+}
+
+/** The input is a request to the AI, not client text (clientTextOf). */
+function isInstruction(input) {
+  return clientTextOf(input) === null;
+}
+
+async function runVoiceTest(req, res, { systemPrompt, input, metadata, rules = null, guide = '', lengthFromInput = true, factsInput = null }) {
   const reservation = await reserveTestSlot(req.user.userId);
   if (!reservation.ok) return sendTestLimitReached(res, reservation.usage);
 
@@ -1407,6 +1541,9 @@ async function runVoiceTest(req, res, { systemPrompt, input, metadata, rules = n
           rules,
           // A rewrite keeps the input's length; a topic ("write about…") has none to keep.
           inputWords: lengthFromInput ? countWords(input) : undefined,
+          // Round 4 (M5, M8): the client's facts the rewrite must keep, only
+          // when the input is text to rewrite (tracer fix).
+          input: factsInput || undefined,
           signal,
           costCtx: {
             action: 'voice_test',
@@ -1415,7 +1552,7 @@ async function runVoiceTest(req, res, { systemPrompt, input, metadata, rules = n
             userId: req.user?.userId,
             metadata: { ...(metadata || {}) },
           },
-          onRepairStart: (banned) => send({ type: 'repairing', words: banned.map((b) => b.word) }),
+          onRepairStart: (banned, lostFacts) => send({ type: 'repairing', words: banned.map((b) => b.word), facts: lostFacts || [] }),
         });
         if (outcome.repaired) send({ type: 'replace', text: outcome.text });
         send({ type: 'voice_check', check: outcome.check, repaired: outcome.repaired, repairFailed: outcome.repairFailed });
@@ -1474,7 +1611,8 @@ const testBrandVoice = async (req, res) => {
       rules = payload.rules;
     }
 
-    await runVoiceTest(req, res, { systemPrompt: buildTestSystemPrompt(guide, 'rewrite', rules), input, rules, guide });
+    // The voice test always rewrites the user's text: its facts must stay.
+    await runVoiceTest(req, res, { systemPrompt: buildTestSystemPrompt(guide, 'rewrite', rules), input, rules, guide, factsInput: input });
   } catch (err) {
     if (!res.headersSent) {
       console.error('testBrandVoice error:', err.message);
@@ -1497,18 +1635,67 @@ const testBrandVoice = async (req, res) => {
  * charged only when usable settings come back.
  *
  * Round 3 trace (D9): the slot is taken BEFORE the page is fetched (only the
- * checks that need no network come first), and a draft from a web page keeps
- * its slot from the moment the fetch starts, even when it fails, so failed
- * fetches can't be repeated for free. A pasted-text draft keeps its slot once
- * the model ran (retrace), even when its answer is unusable; it gives the
- * slot back only when the engine failed or the client left before the model
- * call. A draft whose browser left (the page's request was aborted, which the
- * proxy passes on) stops its model call and is never charged. The count is
- * read before the charge, so a failed read can't follow a charge.
- * Answers { settings, summary, source: { kind, host, title, words }, quota }.
+ * checks that need no network come first). Round 4 reverses D9's page rule:
+ * a page that is refused (blocked, private, unknown, failed to load, too
+ * little text) gives its slot back, and page fetches are limited to
+ * DRAFT_FETCH_LIMIT per workspace per hour instead (429 DRAFT_FETCH_LIMIT).
+ * A draft keeps its slot once the model ran, even when its answer is
+ * unusable; it gives the slot back only when the engine failed or the client
+ * left before the model call. A draft whose browser left (the page's request
+ * was aborted, which the proxy passes on) stops its model call and is never
+ * charged. The count is read before the charge, so a failed read can't follow
+ * a charge.
+ * Answers { settings, summary, detected, source: { kind, host, title, words }, quota }.
  * A refusal after the slot was taken also carries remaining, limit, used and
  * resetAt, so the page's count stays right.
  */
+// Round 4 (minor table, row 1): a refused web page gives its test back, so
+// page fetches for drafts have their own limit, or the endpoint would be a
+// free fetcher: 20 per workspace per hour, in memory, per process.
+const DRAFT_FETCH_LIMIT = 20;
+const DRAFT_FETCH_WINDOW_MS = 60 * 60 * 1000;
+const draftFetches = new Map(); // workspace id -> request times (ms)
+
+function draftFetchTimes(workspaceKey, now = Date.now()) {
+  const times = (draftFetches.get(workspaceKey) || []).filter((t) => now - t < DRAFT_FETCH_WINDOW_MS);
+  if (times.length) draftFetches.set(workspaceKey, times);
+  else draftFetches.delete(workspaceKey);
+  return times;
+}
+
+/** The page fetches this workspace may still make this hour (0 = none). */
+function draftFetchesLeft(workspaceKey) {
+  return Math.max(0, DRAFT_FETCH_LIMIT - draftFetchTimes(workspaceKey).length);
+}
+
+/** Seconds until this workspace's oldest counted fetch leaves the window (at least 1). */
+function draftFetchRetryAfter(workspaceKey) {
+  const times = draftFetchTimes(workspaceKey);
+  if (!times.length) return 1;
+  const oldest = Math.min(...times);
+  return Math.max(1, Math.ceil((oldest + DRAFT_FETCH_WINDOW_MS - Date.now()) / 1000));
+}
+
+/** Count one page fetch now; returns its time, for unnoteDraftFetch. */
+function noteDraftFetch(workspaceKey) {
+  const times = draftFetchTimes(workspaceKey);
+  const at = Date.now();
+  times.push(at);
+  draftFetches.set(workspaceKey, times);
+  return at;
+}
+
+/** Take back one counted fetch (no slot was reserved, so no fetch ran). */
+function unnoteDraftFetch(workspaceKey, at) {
+  const times = draftFetches.get(workspaceKey) || [];
+  const i = times.indexOf(at);
+  if (i >= 0) times.splice(i, 1);
+  if (times.length) draftFetches.set(workspaceKey, times);
+  else draftFetches.delete(workspaceKey);
+}
+
+const DRAFT_FETCH_LIMIT_MESSAGE = `You can draft from ${DRAFT_FETCH_LIMIT} web pages an hour in this workspace. Try again later, or paste the text instead.`;
+
 const draftVoiceFromSource = async (req, res) => {
   let reservation = null;
   let keepSlot = false;
@@ -1540,18 +1727,41 @@ const draftVoiceFromSource = async (req, res) => {
       throw err;
     }
 
+    // Round 4: page fetches for drafts are held to DRAFT_FETCH_LIMIT per
+    // workspace per hour (a refused page gives its test back, so this keeps
+    // the endpoint from being a free fetcher). Tracer fix: checked BEFORE a
+    // test slot is taken, and Retry-After is the real time left.
+    const workspaceKey = String(req.workspace?._id || '');
+    let countedAt = null;
+    if (url) {
+      if (draftFetchesLeft(workspaceKey) === 0) {
+        res.set('Retry-After', String(draftFetchRetryAfter(workspaceKey)));
+        return res.status(429).json({ error: DRAFT_FETCH_LIMIT_MESSAGE, code: 'DRAFT_FETCH_LIMIT', ...(await currentQuota()) });
+      }
+      // Verifier fix: counted here, before any await, so parallel drafts
+      // can't all pass the check. Taken back below if no slot is reserved.
+      countedAt = noteDraftFetch(workspaceKey);
+    }
+
     reservation = await reserveTestSlot(req.user.userId);
-    if (!reservation.ok) return sendTestLimitReached(res, reservation.usage);
+    if (!reservation.ok) {
+      if (countedAt !== null) unnoteDraftFetch(workspaceKey, countedAt);
+      return sendTestLimitReached(res, reservation.usage);
+    }
 
     let source;
     if (url) {
-      // From here the attempt counts against the window, whatever happens.
-      keepSlot = true;
+      // Round 4: a page that is refused never uses a test. One refused before
+      // any request (a blocked, private or unknown address) and one fetched
+      // with too little text both give the slot back. Tracer fix: every
+      // attempt counts toward the page limit, DNS-refused ones too (the DNS
+      // lookup alone could probe internal host names). Counted above.
       try {
         const page = await draftSource.fetchReadableText(url, { signal: gone.signal });
         source = { kind: 'url', host: page.host, title: page.title, text: page.text };
       } catch (err) {
         if (!(err instanceof draftSource.DraftSourceError)) throw err;
+        await releaseTestSlot(reservation.logId);
         if (gone.signal.aborted) return;
         return res.status(400).json({ error: err.message, ...(await currentQuota()) });
       }
@@ -1615,6 +1825,9 @@ const draftVoiceFromSource = async (req, res) => {
     res.json({
       settings: normalized.settings,
       summary: parsed.summary,
+      // Round 4 (M10): what was measured in the sample. perspective null =
+      // the sample mixes both or has too few pronouns: the page keeps its own.
+      detected: parsed.detected,
       source: { kind: source.kind, host: source.host, title: source.title, words: countWords(source.text) },
       quota: quotaOf(usage),
     });
@@ -1665,8 +1878,11 @@ const createAvatar = async (req, res) => {
 
     // D7 (name, vocabulary). The avatar inherits the active voice's perspective.
     // Round 3: the voice also shapes the samples a create now writes.
-    const activeVoice = await findActiveVoice(workspace._id);
-    const fields = normalizeAvatarFields(req.body, { perspective: activeVoice?.settings?.perspective });
+    // Round 4: the voice the avatar writes under (switched on, else the
+    // latest unlocked voice), as for its samples and test.
+    const found = await avatarVoiceOf(workspace._id);
+    const activeVoice = found ? found.voice : null;
+    const fields = normalizeAvatarFields(req.body, enforcedVoice(found));
     if (fields.error) {
       return res.status(400).json({ error: fields.error });
     }
@@ -1808,7 +2024,13 @@ function planAvatarPreviews(avatar, brandVoice, { force = false } = {}) {
   const currentCount = windowExpired ? 0 : avatar.previewRegenCount;
   if (currentCount >= PREVIEW_REGEN_LIMIT) return { status: 'rate_limited' };
 
-  return { status: 'generating', context, contextHash, rules: payload.rules };
+  return {
+    status: 'generating',
+    context,
+    contextHash,
+    rules: payload.rules,
+    voice: brandVoice ? { id: String(brandVoice._id || ''), name: brandVoice.name || '' } : null,
+  };
 }
 
 const updateAvatar = async (req, res) => {
@@ -1823,10 +2045,13 @@ const updateAvatar = async (req, res) => {
       return res.status(400).json({ error: inputErr });
     }
 
-    const [avatar, brandVoice] = await Promise.all([
+    // Round 4: the voice the avatar writes under (switched on, else the latest
+    // unlocked voice): its samples and its vocabulary check use it.
+    const [avatar, found] = await Promise.all([
       Avatar.findOne({ _id: avatarId, workspace: workspace._id }),
-      findActiveVoice(workspace._id),
+      avatarVoiceOf(workspace._id),
     ]);
+    const brandVoice = found ? found.voice : null;
     if (!avatar) {
       return res.status(404).json({ error: 'Avatar not found' });
     }
@@ -1845,7 +2070,7 @@ const updateAvatar = async (req, res) => {
     // D7: name and vocabulary checked and tidied. The avatar inherits the
     // active voice's perspective, so its never-use list can't hold its words.
     const fields = normalizeAvatarFields(req.body, {
-      perspective: brandVoice?.settings?.perspective,
+      ...enforcedVoice(found),
       current: avatar.toObject(),
     });
     if (fields.error) {
@@ -1978,7 +2203,10 @@ const toggleAvatar = async (req, res) => {
       return res.status(404).json({ error: 'Avatar not found' });
     }
 
-    avatar.active = !avatar.active;
+    // Tracer fix: the switch sends the state it shows ({ active }), so a stale
+    // tab can't flip a writer back (as the voice toggle). No body: flip, for
+    // older clients.
+    avatar.active = typeof req.body?.active === 'boolean' ? req.body.active : !avatar.active;
     await avatar.save();
     res.json({ avatar });
   } catch (err) {
@@ -2005,11 +2233,14 @@ const testAvatar = async (req, res) => {
       return res.status(400).json({ error: `Input must be ${MAX_TEST_WORDS} words or less` });
     }
 
-    // Parallelize DB lookups (use active brand voice)
-    const [avatar, brandVoice] = await Promise.all([
+    // Round 4: the voice the avatar writes under, as for its samples: the
+    // voice switched on, else the latest unlocked voice (a Free workspace
+    // whose one voice is switched off still tests against it).
+    const [avatar, found] = await Promise.all([
       Avatar.findOne({ _id: avatarId, workspace: workspace._id }).lean(),
-      findActiveVoice(workspace._id),
+      avatarVoiceOf(workspace._id),
     ]);
+    const brandVoice = found ? found.voice : null;
     if (!avatar) {
       return res.status(404).json({ error: 'Avatar not found' });
     }
@@ -2025,7 +2256,7 @@ const testAvatar = async (req, res) => {
       const draftErr = validateAvatarInput(draft);
       if (draftErr) return res.status(400).json({ error: draftErr });
       const fields = normalizeAvatarFields(draft, {
-        perspective: brandVoice?.settings?.perspective,
+        ...enforcedVoice(found),
         current: avatar,
       });
       if (fields.error) return res.status(400).json({ error: fields.error });
@@ -2043,6 +2274,8 @@ const testAvatar = async (req, res) => {
       rules: payload.rules,
       guide: payload.content,
       lengthFromInput: false,
+      // Tracer fix: only text to rewrite has facts to keep, never an instruction.
+      factsInput: clientTextOf(input),
     });
   } catch (err) {
     if (!res.headersSent && handleMongooseError(res, err)) return;
@@ -2549,6 +2782,9 @@ const listBrandVoices = async (req, res) => {
       for (const v of dormant) v.active = false;
     }
 
+    // Tracer fix: `chosen` (activeBrandVoice.wasChosen) lets the page pick an
+    // avatar's fallback voice as the server does (findAvatarVoice).
+    for (const v of voices) v.chosen = wasChosen(v);
     // limit (null = unlimited) and used let the page disable "New Voice".
     const allowance = await workspaceAllowance(workspace, BrandVoice, 'maxBrandVoices');
     res.json({ voices, limit: allowance.limit, used: allowance.used });
@@ -2895,5 +3131,7 @@ module.exports = {
     humorRule, lengthRule, rulesFromSettings, checkAndRepair,
     // Round 3 trace.
     wordListRules, sharedVoiceRules, keptWithinLimit, planAvatarPreviews, generateAvatarPreviews,
+    // Round 4.
+    draftFetches, DRAFT_FETCH_LIMIT, buildFixPrompt, isInstruction, clientTextOf,
   },
 };

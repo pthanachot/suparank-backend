@@ -61,7 +61,10 @@ async function voiceState(content) {
       .sort({ createdAt: 1 })
       .lean(),
     contentVoice.resolveBrandVoice(content),
-    choice.avatarChosen && choice.avatarId ? contentVoice.findActiveAvatar(content, choice.avatarId) : Promise.resolve(null),
+    // Round 4: the writer the article picked is kept when it is switched off
+    // (as a voice is), flagged switchedOff so the chip can say so. The same
+    // rule as the AI runs (aiController.loadSessionVoice).
+    choice.avatarChosen && choice.avatarId ? contentVoice.findChosenAvatar(content, choice.avatarId) : Promise.resolve(null),
   ]);
   const brandVoice = resolvedVoice.brandVoice;
   const payload = sessionVoice.sessionVoicePayload(brandVoice, chosenAvatar);
@@ -81,7 +84,13 @@ async function voiceState(content) {
     ...(missingChoice ? { missingChoice: true } : {}),
     resolved: {
       voice: brandVoice ? { id: String(brandVoice._id), name: cleanName(brandVoice.name, 'Untitled'), source: resolvedVoice.source } : null,
-      avatar: chosenAvatar ? { id: String(chosenAvatar._id), name: cleanName(chosenAvatar.name, 'Untitled writer') } : null,
+      avatar: chosenAvatar
+        ? {
+          id: String(chosenAvatar._id),
+          name: cleanName(chosenAvatar.name, 'Untitled writer'),
+          ...(chosenAvatar.active === true ? {} : { switchedOff: true }),
+        }
+        : null,
       rules: payload.rules || null,
       signature: contentVoice.voiceSignature(payload, { voice: effective.voice, avatarId: effective.avatarId, avatarChosen: effective.avatarChosen }),
     },
@@ -149,7 +158,11 @@ const putVoice = async (req, res) => {
       } else if (typeof a === 'string' && contentVoice.isId(a)) {
         const avatar = await Avatar.findOne({ _id: a, workspace: workspaceId, locked: { $ne: true } }).select('_id active').lean();
         if (!avatar) return res.status(404).json({ error: 'That writer is not in this workspace.', code: 'AVATAR_NOT_FOUND' });
-        if (avatar.active !== true) {
+        // A switched-off writer can't be a new pick. The article's own pick
+        // stays allowed (round 4: an article that picked it keeps it).
+        const current = contentVoice.choiceOf(content);
+        const keeps = current.avatarChosen && current.avatarId === String(avatar._id);
+        if (avatar.active !== true && !keeps) {
           return res.status(409).json({ error: 'That writer is turned off. Turn it on in Brand Voice, Writer Avatars.', code: 'AVATAR_OFF' });
         }
         set['voiceChoice.avatarId'] = new mongoose.Types.ObjectId(a);

@@ -89,6 +89,13 @@ const avatarSchema = new mongoose.Schema(
     // Never-use words (voice and avatar) the samples still hold after their
     // one repair pass (M8). Empty = the samples follow the word lists.
     previewBannedWords: { type: [String], default: [] },
+    // Tracer fix: the brand voice the current samples were written under
+    // (findAvatarVoice at the time), so the page names that voice, and says so
+    // when today's voice is another one. '' = written with no voice (a sample
+    // run always sets both). Verifier fix: no default, so samples from before
+    // this field read as "unknown" (absent), not as "no voice".
+    previewVoiceId: { type: String },
+    previewVoiceName: { type: String },
     active: { type: Boolean, default: true },
     // Counts saves of the editor's persona fields (round 3, two-tabs check):
     // a save names the revision it was edited from and gets 409

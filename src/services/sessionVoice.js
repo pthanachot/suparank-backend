@@ -33,6 +33,9 @@
  */
 
 const brandVoiceMarkdown = require('./brandVoiceMarkdown');
+// The output check's pronoun rules (round 3, D1), so the word lists and the
+// check agree on what a banned pronoun covers.
+const { pronounBan, PRONOUN_FAMILIES } = require('./voiceOutputCheck');
 
 const { generateBrandVoiceMarkdown, generateAvatarMarkdown } = brandVoiceMarkdown;
 
@@ -149,18 +152,52 @@ function voiceSettings(raw) {
   };
 }
 
+/** The person ("you", "we", "they") a word is a pronoun form of, or null. "US" in capitals is the country. */
+function personOf(word) {
+  if (typeof word !== 'string' || word.trim() === 'US') return null;
+  const key = lower(word.trim()).replace(/[‘’ʼ]/g, "'");
+  for (const [person, forms] of Object.entries(PRONOUN_FAMILIES)) {
+    if (forms.includes(key)) return person;
+  }
+  return null;
+}
+
+/**
+ * Round 4 ("Never use wins", M8): does a never-use list ban this always-use
+ * word? The same word does (any case; "US" in capitals only by "US"), and so
+ * does a banned base pronoun for every form of its person (round 3, D1: a
+ * contraction or "let's" bans only itself, and nothing is expanded into the
+ * voice's own `perspective`).
+ */
+function bannedBy(avoidList, perspective) {
+  const exact = new Set(avoidList.filter((w) => w.trim() !== 'US').map(lower));
+  const capitalUS = avoidList.some((w) => w.trim() === 'US');
+  const families = new Set(avoidList
+    .filter((w) => pronounBan(w, perspective) === 'family' && w.trim() !== 'US')
+    .map((w) => personOf(w)));
+  return (w) => {
+    if (w.trim() === 'US') return capitalUS;
+    if (exact.has(lower(w))) return true;
+    const person = personOf(w);
+    return !!person && families.has(person);
+  };
+}
+
 /**
  * The four word lists after cleaning: the perspective's own words leave the
- * never-use lists, and a word in any never-use list leaves the always-use
- * lists (never-use wins).
+ * never-use lists, and a word any never-use list bans (voice or avatar)
+ * leaves every always-use list: never-use wins (round 4: a banned base
+ * pronoun also takes its other forms out, "your" when "you" is banned).
  */
 function cleanedWordLists(settings, vocab) {
-  const own = new Set(PERSPECTIVE_WORDS[settings ? settings.perspective : ''] || []);
-  const notOwn = (w) => !own.has(lower(w));
+  const perspective = settings ? settings.perspective : '';
+  const own = new Set(PERSPECTIVE_WORDS[perspective] || []);
+  // "US" in capitals is the country, never the voice's own "us".
+  const notOwn = (w) => w.trim() === 'US' || !own.has(lower(w));
   const voiceAvoid = settings ? settings.avoidWords.filter(notOwn) : [];
   const avatarAvoid = wordList(vocab.avoids).filter(notOwn);
-  const avoid = new Set([...voiceAvoid, ...avatarAvoid].map(lower));
-  const notAvoided = (w) => !avoid.has(lower(w));
+  const banned = bannedBy([...voiceAvoid, ...avatarAvoid], perspective);
+  const notAvoided = (w) => !banned(w);
   return {
     voiceUse: settings ? settings.useWords.filter(notAvoided) : [],
     voiceAvoid,

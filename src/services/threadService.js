@@ -369,7 +369,7 @@ async function setUserRowScope(thread, runId, scope) {
 // QA R9 4: a command run's last message as parts (runEnd) and what became of
 // its edits (runState), so the history shows the live message and state.
 // QA R12 (C2): closing, a typed run that ended with the engine's closing line.
-const CLIENT_META_KEYS = ['channel', 'docWrites', 'stopReason', 'turns', 'runId', 'sessionId', 'applied', 'commandName', 'refusalRule', 'reverted', 'documentChanged', 'charged', 'articleUsed', 'stopped', 'closing', 'instruction', 'scopeKind', 'scopeLabel', 'runEnd', 'runState'];
+const CLIENT_META_KEYS = ['channel', 'docWrites', 'stopReason', 'turns', 'runId', 'sessionId', 'applied', 'commandName', 'refusalRule', 'reverted', 'documentChanged', 'voiceReverted', 'charged', 'articleUsed', 'stopped', 'closing', 'instruction', 'scopeKind', 'scopeLabel', 'runEnd', 'runState'];
 
 /**
  * QA B43 residue: where a USER row came from, stored on the row at append

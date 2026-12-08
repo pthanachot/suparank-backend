@@ -299,12 +299,14 @@ test('D1: the samples (checkAndRepair) store only the contraction as still banne
 
 /* ── N5: the test prompt asks for every always-use word ───────────────── */
 
-test('N5: the test prompt never says "leave it out"; the samples still may', () => {
+test('N5 + round 4 (M5): the test prompt never says "leave it out" and never forces an always-use word in', () => {
   const rules = { perspective: 'you', sentenceStyle: 'mixed', useWords: ['folks'], avoidWords: [] };
   const testPrompt = buildTestSystemPrompt('# G', 'rewrite', rules);
   assert.doesNotMatch(testPrompt, /leave it out/);
-  assert.match(testPrompt, /at least once/);
-  assert.match(buildTestSystemPrompt('# G', 'write'), /at least once/);
+  // Round 4: "heads-up" was forced into a client's text.
+  assert.doesNotMatch(testPrompt, /at least once/);
+  assert.match(testPrompt, /Use them where they fit what the text says\. Never add a sentence or a claim just to fit one in\./);
+  assert.match(buildTestSystemPrompt('# G', 'write'), /Never add a sentence or a claim just to fit one in\./);
   assert.match(buildPreviewSystemPrompt('# G', rules), /If one does not fit, leave it out\./);
 });
 
@@ -422,6 +424,46 @@ test('D7: the copy keeps every setting and leaves out only the clashing words', 
   assert.deepStrictEqual(cleanVoiceSettings(old.settings).leftOut, ['synergy', 'our']);
 });
 
+/* ── Tracer fix 1: a switched-off voice never blocks a writer's lists ── */
+
+test('Tracer 1: a switched-off fallback voice warns but never blocks; a voice switched on blocks and is named', async () => {
+  const sales = seedVoice({ name: 'Sales', active: false, chosenAt: new Date(), settings: { ...SETTINGS, perspective: 'you' } });
+  const a = seedAvatar({ name: 'Dana', role: 'Coach' });
+  const off = res();
+  await controller.updateAvatar(req({ avatarId: a._id }, { vocabulary: { uses: [], avoids: ['you', 'your'] } }), off);
+  assert.strictEqual(off.statusCode, 200, JSON.stringify(off.body));
+  // The untouched auto-created Default is nobody's voice: no block either.
+  voices.store = [];
+  seedVoice({ name: 'Default', active: false, chosenAt: null, createdAt: new Date(), settings: { formality: 35, warmth: 70, humor: 25, technicality: 40, perspective: 'you', sentenceStyle: 'mixed', formattingHabits: ['questions-as-headings', 'short-paragraphs', 'no-intro-filler'], useWords: [], avoidWords: [] } });
+  const dflt = res();
+  await controller.updateAvatar(req({ avatarId: a._id }, { vocabulary: { uses: [], avoids: ['you'] } }), dflt);
+  assert.strictEqual(dflt.statusCode, 200, JSON.stringify(dflt.body));
+  // Verifier fix: fails if the untouched Default were used as the avatar's voice.
+  assert.strictEqual(await require('../src/services/activeBrandVoice').findAvatarVoice('ws1'), null);
+  // Switched on: the rule is enforced, and the message names the voice.
+  voices.store = [];
+  seedVoice({ ...sales, active: true });
+  const on = res();
+  await controller.updateAvatar(req({ avatarId: a._id }, { vocabulary: { uses: [], avoids: ['your'] } }), on);
+  assert.strictEqual(on.statusCode, 400);
+  assert.match(on.body.error, /The brand voice "Sales" writes as "you"\./);
+  assert.doesNotMatch(on.body.error, /active brand voice/);
+});
+
+test('Tracer 8: the avatar switch sets the state it is sent; no body still flips', async () => {
+  const a = seedAvatar({ name: 'Dana', active: true });
+  const keep = res();
+  await controller.toggleAvatar(req({ avatarId: a._id }, { active: true }), keep);
+  assert.strictEqual(keep.statusCode, 200);
+  assert.strictEqual(avatars.store.find((x) => x._id === a._id).active, true, 'a stale tab asking for "on" never flips it off');
+  const off = res();
+  await controller.toggleAvatar(req({ avatarId: a._id }, { active: false }), off);
+  assert.strictEqual(avatars.store.find((x) => x._id === a._id).active, false);
+  const flip = res();
+  await controller.toggleAvatar(req({ avatarId: a._id }, {}), flip);
+  assert.strictEqual(avatars.store.find((x) => x._id === a._id).active, true);
+});
+
 /* ── D9: the draft's slot, charge and client ──────────────────────────── */
 
 const DRAFT_JSON = JSON.stringify({ formality: 30, warmth: 80, humor: 40, technicality: 20, perspective: 'we', sentenceStyle: 'short', useWords: ['folks'], summary: 'Friendly — and short.' });
@@ -493,19 +535,129 @@ test('D9c: the slot is reserved before the page is fetched', async () => {
   }
 });
 
-test('D9c: a failed page fetch counts against the window, is not charged, and reports the count', async () => {
+test('Round 4 (reverses D9c): a refused page gives its test back, is not charged, and reports the count', async () => {
   const realFetchPage = draftSource.fetchReadableText;
-  draftSource.fetchReadableText = async () => { throw new draftSource.DraftSourceError(draftSource.LOAD_FAILED); };
+  controller._test.draftFetches.clear();
   try {
-    const r = res();
-    await controller.draftVoiceFromSource(req({}, { url: 'https://example.com/' }, draftCtx), r);
-    assert.strictEqual(r.statusCode, 400);
-    assert.strictEqual(r.body.error, draftSource.LOAD_FAILED);
-    assert.strictEqual(r.body.remaining, 9);
-    assert.strictEqual(logs.length, 1);
+    // Refused before any request (localhost, a blocked or unknown address).
+    draftSource.fetchReadableText = async () => { throw new draftSource.DraftSourceError('That address can’t be read. Use a public web page.'); };
+    const blocked = res();
+    await controller.draftVoiceFromSource(req({}, { url: 'http://localhost:3000/' }, draftCtx), blocked);
+    assert.strictEqual(blocked.statusCode, 400);
+    assert.strictEqual(blocked.body.remaining, 10);
+    assert.strictEqual(logs.length, 0);
+    // Fetched, but too little text: the slot goes back too.
+    draftSource.fetchReadableText = async (url, deps) => {
+      deps.onRequest?.();
+      throw new draftSource.DraftSourceError('That page has too little text to learn from. Try an article or an About page.', { fetched: true });
+    };
+    const thin = res();
+    await controller.draftVoiceFromSource(req({}, { url: 'https://example.com/' }, draftCtx), thin);
+    assert.strictEqual(thin.statusCode, 400);
+    assert.match(thin.body.error, /too little text/);
+    assert.strictEqual(thin.body.remaining, 10);
+    assert.strictEqual(logs.length, 0);
     assert.strictEqual(charges, 0);
   } finally {
     draftSource.fetchReadableText = realFetchPage;
+    controller._test.draftFetches.clear();
+  }
+});
+
+test('Verifier H: parallel drafts never overshoot the 20 page fetches an hour', async () => {
+  const realFetchPage = draftSource.fetchReadableText;
+  controller._test.draftFetches.clear();
+  let fetched = 0;
+  draftSource.fetchReadableText = async () => {
+    fetched += 1;
+    throw new draftSource.DraftSourceError(draftSource.LOAD_FAILED, { fetched: true });
+  };
+  // Each person has their own test slots: only the page limit can refuse.
+  BrandVoiceTestLog.countDocuments = async () => 0;
+  try {
+    // 25 people of one workspace at once (each with their own test slots).
+    await Promise.all(Array.from({ length: 25 }, (_, i) => controller.draftVoiceFromSource(
+      req({}, { url: `https://example.com/${i}` }, { ...draftCtx, user: { userId: `p${i}` } }), res())));
+    assert.strictEqual(fetched, 20);
+  } finally {
+    draftSource.fetchReadableText = realFetchPage;
+    controller._test.draftFetches.clear();
+  }
+});
+
+test('Tracer 9: addresses refused before any request (DNS) count toward the page limit too', async () => {
+  const realFetchPage = draftSource.fetchReadableText;
+  controller._test.draftFetches.clear();
+  let attempts = 0;
+  draftSource.fetchReadableText = async () => {
+    attempts += 1;
+    throw new draftSource.DraftSourceError('Could not load that page. Check the address and try again.', { fetched: false });
+  };
+  try {
+    for (let i = 0; i < controller._test.DRAFT_FETCH_LIMIT; i += 1) {
+      await controller.draftVoiceFromSource(req({}, { url: `https://internal-${i}.example/` }, draftCtx), res());
+    }
+    assert.strictEqual(attempts, 20);
+    const over = res();
+    await controller.draftVoiceFromSource(req({}, { url: 'https://internal-x.example/' }, draftCtx), over);
+    assert.strictEqual(over.statusCode, 429);
+    assert.strictEqual(attempts, 20, 'no DNS lookup past the limit');
+    assert.strictEqual(logs.length, 0);
+  } finally {
+    draftSource.fetchReadableText = realFetchPage;
+    controller._test.draftFetches.clear();
+  }
+});
+
+test('Round 4: page fetches for drafts are held to 20 per workspace per hour (429, no slot, no fetch)', async () => {
+  const realFetchPage = draftSource.fetchReadableText;
+  controller._test.draftFetches.clear();
+  let fetched = 0;
+  draftSource.fetchReadableText = async (url, deps) => {
+    fetched += 1;
+    deps.onRequest?.();
+    throw new draftSource.DraftSourceError(draftSource.LOAD_FAILED, { fetched: true });
+  };
+  try {
+    for (let i = 0; i < controller._test.DRAFT_FETCH_LIMIT; i += 1) {
+      await controller.draftVoiceFromSource(req({}, { url: 'https://example.com/' }, draftCtx), res());
+    }
+    assert.strictEqual(fetched, 20);
+    assert.strictEqual(logs.length, 0);
+    const over = res();
+    const headers = {};
+    over.set = (k, v) => { headers[k] = v; return over; };
+    const creates = [];
+    const realCreate = BrandVoiceTestLog.create;
+    BrandVoiceTestLog.create = async (doc) => { creates.push(doc); return realCreate(doc); };
+    try {
+      await controller.draftVoiceFromSource(req({}, { url: 'https://example.com/' }, draftCtx), over);
+    } finally {
+      BrandVoiceTestLog.create = realCreate;
+    }
+    assert.strictEqual(over.statusCode, 429);
+    assert.strictEqual(over.body.code, 'DRAFT_FETCH_LIMIT');
+    // Tracer fix: refused before a slot is taken; Retry-After is the time left.
+    assert.strictEqual(creates.length, 0);
+    const retry = Number(headers['Retry-After']);
+    assert.ok(retry > 3500 && retry <= 3600, String(retry));
+    assert.match(over.body.error, /20 web pages an hour/);
+    assert.doesNotMatch(over.body.error, /—/);
+    assert.strictEqual(fetched, 20);
+    assert.strictEqual(logs.length, 0);
+    // Pasted text keeps its own rules: not held by the page limit.
+    global.fetch = async () => sse([DRAFT_JSON]);
+    const pasted = res();
+    await controller.draftVoiceFromSource(req({}, { text: LONG }, draftCtx), pasted);
+    assert.strictEqual(pasted.statusCode, 200);
+    // Another workspace has its own count.
+    const other = res();
+    await controller.draftVoiceFromSource(req({}, { url: 'https://example.com/' }, { ...draftCtx, workspace: { _id: 'ws2' } }), other);
+    assert.strictEqual(other.statusCode, 400);
+    assert.strictEqual(fetched, 21);
+  } finally {
+    draftSource.fetchReadableText = realFetchPage;
+    controller._test.draftFetches.clear();
   }
 });
 
@@ -575,9 +727,14 @@ test('D9: a good draft is charged once and returns the settings, the count and a
   assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
   assert.strictEqual(charges, 1);
   assert.strictEqual(logs.length, 1);
-  assert.strictEqual(r.body.settings.perspective, 'we');
-  assert.deepStrictEqual(r.body.settings.useWords, ['folks']);
+  // Round 4 (M10): measured from the text, not the model's "we" and "short".
+  // LONG has no pronoun: "they". One sentence of 80 words: 'detailed'.
+  // "folks" appears once: not repeated, so not kept.
+  assert.strictEqual(r.body.settings.perspective, 'they');
+  assert.strictEqual(r.body.settings.sentenceStyle, 'detailed');
+  assert.deepStrictEqual(r.body.settings.useWords, []);
   assert.deepStrictEqual(r.body.settings.avoidWords, []);
+  assert.strictEqual(r.body.detected.perspective, 'they');
   assert.strictEqual(r.body.summary, 'Friendly, and short.');
   assert.strictEqual(r.body.quota.remaining, 9);
 });

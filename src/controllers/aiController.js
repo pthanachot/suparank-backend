@@ -296,6 +296,14 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
   let docWrites = 0;
   // QA R6 (set F item 2): the stream carried an error the editor stops at.
   let editorStopsAtError = false;
+  // Brand Voice round 4 (M9): the engine put the article back as it was
+  // before the run (its new text still broke the voice after the repair).
+  let voiceReverted = false;
+  // Brand Voice round 4 (M6): what the model said after its last tool call
+  // (turns joined by a blank line), and whether it called a tool at all.
+  let textAfterTool = '';
+  let sawToolStart = false;
+  let closingPruned = false;
   // W4-c prerequisite: capture the run's terminal metadata from the complete
   // event so the run record (AgentUsageLog) can persist stopReason — the
   // future catch-up UI needs to tell a finished run from a died one.
@@ -320,6 +328,7 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
   // text_delta into the transcript live, so THEIR record stays the joined
   // deltas — sawTextDelta picks the branch.
   let completionFinalText = '';
+  let completionFinalTextAny = '';
   // V8: the engine's closing message on article runs (completion.closingSummary),
   // built from facts for every stop reason; the editor shows it whatever the stop.
   let completionClosingSummary = '';
@@ -440,7 +449,11 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
           }
           if (ev && (ev.type === 'text_delta' || ev.type === 'agent_commentary') && typeof ev.textDelta === 'string') {
             currentSegment += ev.textDelta;
+            textAfterTool += ev.textDelta;
             if (ev.type === 'text_delta') sawTextDelta = true;
+          } else if (ev && ev.type === 'tool_start') {
+            textAfterTool = '';
+            sawToolStart = true;
           } else if (ev && ev.type === 'steering_applied') {
             steeringApplied = true;
           }
@@ -465,7 +478,7 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
           if (ev && ev.type === 'document_diff') {
             // A write AFTER the completion verdict (the post-run image pass)
             // makes that verdict stale: the document did change.
-            if (documentChanged === false) documentChanged = true;
+            if (documentChanged === false && !voiceReverted) documentChanged = true;
             if (typeof ev.documentContent === 'string') lastDocumentContent = ev.documentContent;
           }
           if (ev && ev.type === 'complete' && ev.completion && typeof ev.completion.stopReason === 'string') {
@@ -492,6 +505,13 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
                 && typeof ev.completion.finalText === 'string' && ev.completion.finalText.trim()) {
               completionFinalText = ev.completion.finalText.trim();
             }
+            // Brand Voice round 4 (M6): the engine's closing text on ANY stop.
+            // For a typed run that changed the article it is checked: dropped
+            // when the article changed after it, and pruned of work still to
+            // do (finalAssistantText's typed-run rule prefers it).
+            if (typeof ev.completion.finalText === 'string' && ev.completion.finalText.trim()) {
+              completionFinalTextAny = ev.completion.finalText.trim();
+            }
             if (typeof ev.completion.closingSummary === 'string' && ev.completion.closingSummary.trim()) {
               completionClosingSummary = ev.completion.closingSummary.trim().slice(0, 4000);
             }
@@ -506,6 +526,7 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
             if (currentSegment.trim()) segments.push(currentSegment.trim());
             currentSegment = '';
             turns++;
+            if (textAfterTool.trim() && !textAfterTool.endsWith('\n\n')) textAfterTool = `${textAfterTool.trim()}\n\n`;
           }
           // W4-c (review V5): the token-budget / output-limit caps emit an
           // `error` event (with a code) and break WITHOUT a `complete` event,
@@ -516,6 +537,21 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
           if (ev && ev.type === 'error' && typeof ev.code === 'string' && ev.code) {
             stopReason = ev.code;
           }
+          // Brand Voice round 4 (M9): the engine's error says it put the
+          // article back (the document_diff before it carries the old text).
+          // The run changed nothing: documentChanged false (charged 0, QA
+          // B81), whatever a later `complete` says.
+          if (ev && ev.type === 'error' && ev.voiceReverted === true) {
+            voiceReverted = true;
+            documentChanged = false;
+          }
+          // Round 4 trace: a run that could not finish without an error
+          // (edits_failed, edits_refused) says it on its `complete`.
+          if (ev && ev.type === 'complete' && ev.completion && ev.completion.voiceReverted === true) voiceReverted = true;
+          if (voiceReverted && ev && ev.type === 'complete') documentChanged = false;
+          // Round 4 (M6): the engine dropped every sentence of the closing
+          // text (a to-do list older than the run's end): no reply is stored.
+          if (ev && ev.type === 'complete' && ev.completion && ev.completion.closingPruned === true) closingPruned = true;
           // QA R6 (set F item 2): the editor stops reading a run at an `error`
           // event that is not a truncation (EditorChatBar: isTruncationCode),
           // so a slash command's held edits are never applied after one.
@@ -598,7 +634,7 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
       return shown === ev ? rest : Buffer.from(`data: ${JSON.stringify(shown)}`, 'utf8');
     },
     snapshot() {
-      return { inputTokens, outputTokens, maxTurnInputTokens, model, docWrites, stopReason, images, imageModel, documentChanged, refusedEdits, refusedReason, refusalRule, unlinked, editorStopsAtError };
+      return { inputTokens, outputTokens, maxTurnInputTokens, model, docWrites, stopReason, images, imageModel, documentChanged, refusedEdits, refusedReason, refusalRule, unlinked, editorStopsAtError, voiceReverted };
     },
     // QA B54: the last full document the engine streamed (null when it sent none).
     lastDocumentContent() {
@@ -662,6 +698,18 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
       // Chat runs are excluded: their deltas streamed into the transcript live,
       // so the record must match what the user already read.
       if (!sawTextDelta && TRUNCATED_STOPS.has(stopReason)) return '';
+      // Brand Voice round 4 (M6): a commentary run that changed the article
+      // records only what the model said after its last tool call. Earlier
+      // narration (run #13's to-do list "fix you/your, crucial, 10%", written
+      // before the edit that fixed them) is not its reply, and the next run
+      // replays this row to the model as its own words. With nothing said
+      // after the last tool, the row is the run summary line (caller).
+      if (!sawTextDelta && sawToolStart && docWrites > 0) {
+        if (closingPruned) return '';
+        if (completionFinalTextAny) return shown(completionFinalTextAny);
+        const tail = textAfterTool.trim();
+        return tail ? shown(tail) : '';
+      }
       const all = [...segments];
       if (currentSegment.trim()) all.push(currentSegment.trim());
       const deduped = all.filter((seg, i) => i === 0 || seg !== all[i - 1]);
@@ -1265,10 +1313,19 @@ async function loadSessionVoice(content, avatarId, timings = {}) {
   const runAvatar = contentVoice.effectiveAvatarId(content, avatarId);
   const avatarKey = sessionVoice.validAvatarId(runAvatar);
   if (runAvatar && !avatarKey) console.warn(`[voice] avatar id ignored (not an id) content=${content.contentNumber}`);
+  // Brand Voice round 4 (on/off like voices): the writer the ARTICLE chose is
+  // used even when it is switched off (an article that picked a switched-off
+  // voice keeps it too); a writer a run sends without an article choice must
+  // be switched on. A locked writer (a downgraded plan) is never used.
+  const choice = contentVoice.choiceOf(content);
+  const articleWriter = !!(avatarKey && choice.avatarChosen && choice.avatarId && String(choice.avatarId) === String(avatarKey));
+  const avatarQuery = articleWriter
+    ? { _id: avatarKey, workspace: workspaceId, locked: { $ne: true } }
+    : { _id: avatarKey, workspace: workspaceId, active: true, locked: { $ne: true } };
   const [resolved, avatar] = await Promise.all([
     timed(timings, 'brandVoiceLookup', () => contentVoice.resolveBrandVoice(content)),
     avatarKey
-      ? timed(timings, 'avatarLookup', () => Avatar.findOne({ _id: avatarKey, workspace: workspaceId, active: true }).lean())
+      ? timed(timings, 'avatarLookup', () => Avatar.findOne(avatarQuery).lean())
       : Promise.resolve(null),
   ]);
   return { brandVoice: (resolved && resolved.brandVoice) || null, avatar: avatar || null };
@@ -1535,6 +1592,10 @@ async function setupSession(content, { avatarId, reuseSession, secondary, memory
   // Brand Voice QA (C7): the brief-vs-voice setup warning of this run, set by
   // taskBrandVoice (a retried fan-out sets it again, so it is sent once).
   let voiceConflict = null;
+  // Brand Voice round 4: the checkable rules the session holds for this run
+  // (null: no voice and no writer). Undefined when the lookup or the push
+  // failed: then the run's voice is not known here.
+  let runVoiceRules;
 
   const markdown = blocksToMarkdown(content.blocks || []);
 
@@ -1670,6 +1731,7 @@ async function setupSession(content, { avatarId, reuseSession, secondary, memory
       // one computed against the dead session must not outlive a failed push
       // to the new one.
       voiceConflict = null;
+      runVoiceRules = undefined;
       let sources;
       try {
         sources = await loadSessionVoice(content, avatarId, timings);
@@ -1679,6 +1741,7 @@ async function setupSession(content, { avatarId, reuseSession, secondary, memory
       }
       try {
         const payload = await pushSessionVoice({ sessionId, sources, hashes, reused, skipped, timings });
+        runVoiceRules = payload.rules || null;
         rememberVoiceAvatar(contentId, sessionId, sources.avatar);
         // Only once the session holds the voice: the warning says the AI
         // follows it.
@@ -1858,8 +1921,14 @@ async function setupSession(content, { avatarId, reuseSession, secondary, memory
   // Brand Voice QA (C7): the brief asks for another perspective or the other
   // end of formality than the voice. {type:'warning', code:'voice_conflict'}.
   if (voiceConflict) warnings.push(voiceConflict);
-  return { sessionId, markdown, warnings };
+  return { sessionId, markdown, warnings, ...(runVoiceRules !== undefined ? { voiceRules: runVoiceRules } : {}) };
 }
+
+// Brand Voice round 4 (M9): the stored line of a run the engine put back.
+// The lead sentence of the editor's live line (EditorChatBar). Round 4
+// verify (N7): no charge sentence, as for every typed-run row (p9 Y5): the
+// next run replays this row as the model's own words.
+const VOICE_REVERTED_LINE = "The AI's draft broke the brand voice and could not be fixed, so the article was left as it was.";
 
 // SSE event shapes for a context-file-system (CFS) failure (QA N5/B34).
 // chat / agent (degraded run continues):
@@ -2365,7 +2434,7 @@ const chat = async (req, res) => {
     // single-flight lock), seeded from the durable thread by the setup fan-out
     // so it still has full conversation memory. `secondary` keeps it out of
     // the primary slot (pre-fix, every chat turn truncated agent memory).
-    const { sessionId, warnings: setupWarnings } = await setupSession(content, { avatarId, secondary: true });
+    const { sessionId, warnings: setupWarnings, voiceRules: chatVoiceRules } = await setupSession(content, { avatarId, secondary: true });
     // W2-b: poison the doc-write marker until this run completes cleanly — a
     // crashed run must not leave a stale 0 that would let the next setup skip
     // the document push while the engine's copy is ahead of the FE's.
@@ -2461,7 +2530,10 @@ const chat = async (req, res) => {
     // QA R9 4: the run id this turn's row is stored under, so an Undo in the
     // editor can be stored with it (POST /ai/run-state). An older editor
     // ignores the event.
-    res.write(`data: ${JSON.stringify({ type: 'run_info', runId })}\n\n`);
+    // Brand Voice round 4: the rules the server used for this turn (as the
+    // agent route's session_init), for the voice check of /meta-description
+    // candidates. Absent when the setup could not tell.
+    res.write(`data: ${JSON.stringify({ type: 'run_info', runId, ...(chatVoiceRules !== undefined ? { voiceRules: chatVoiceRules } : {}) })}\n\n`);
 
     const reader = chatRes.body.getReader();
     const usageTap = makeUsageTap({ articleMode: content.mode || 'chat' });
@@ -3016,7 +3088,7 @@ const agent = async (req, res) => {
     // mode). P2: memoryRun mirrors isFreeform — sequential runs are outside
     // the memory contract (D5): no seed (the engine wipes it), no marker.
     const isFreeform = safeMode === 'freeform';
-    const { sessionId, markdown: markdownBefore, warnings: setupWarnings } = await setupSession(content, { avatarId, reuseSession: isFreeform, memoryRun: isFreeform, draftRun });
+    const { sessionId, markdown: markdownBefore, warnings: setupWarnings, voiceRules: runVoiceRules } = await setupSession(content, { avatarId, reuseSession: isFreeform, memoryRun: isFreeform, draftRun });
     // Complete the reservation placed above. Until this line the entry holds the
     // slot but matches no sessionId, so stop/stop-revert correctly report "no
     // matching run in flight" rather than acting on a run that has not started.
@@ -3163,7 +3235,11 @@ const agent = async (req, res) => {
       // Emit session_init event so frontend knows the sessionId for mid-run actions
       // runId (QA B74): what the editor reports the run's outcome against.
       // QA R9 5: a picked scope rides along (a typed one comes as the engine's run_scope).
-      res.write(`data: ${JSON.stringify({ type: 'session_init', sessionId, runId, ...(scopeGate.sessionScope ? { scope: scopeGate.sessionScope } : {}) })}\n\n`);
+      // Brand Voice round 4: the voice and writer rules the server used for
+      // this run (GET /ai/voice's `rules` shape), so the editor checks the
+      // run against them, not against a voice it loaded earlier. Absent when
+      // the setup could not tell.
+      res.write(`data: ${JSON.stringify({ type: 'session_init', sessionId, runId, ...(scopeGate.sessionScope ? { scope: scopeGate.sessionScope } : {}), ...(runVoiceRules !== undefined ? { voiceRules: runVoiceRules } : {}) })}\n\n`);
       writeSetupWarnings(res, setupWarnings);
       // QA R9 8: this request closed the article's open plan; the editor re-reads it.
       if (planClosed) res.write(`data: ${JSON.stringify(planClosure.planClosedEvent())}\n\n`);
@@ -3333,7 +3409,11 @@ const agent = async (req, res) => {
     // the mutating tool ran and changed nothing (see makeUsageTap) — an articleGenerate
     // run that only talked (e.g. a question asked in execute mode before "write
     // it") settles down to inlineAction cost and never consumes a slot.
-    const wroteDocument = usageTap.snapshot().docWrites > 0;
+    // Brand Voice round 4 (M9): a run the engine put back (its new text
+    // still broke the voice after the repair) wrote nothing that stayed: no
+    // charge, no article slot, nothing kept.
+    const voiceRevertedRun = !!usageTap.snapshot().voiceReverted;
+    const wroteDocument = usageTap.snapshot().docWrites > 0 && !voiceRevertedRun;
     // QA R6 (set F item 2): a review run (a slash command; the editor holds
     // its edits until the stream ends) that wrote and then ended on an engine
     // error the editor stops at. The editor never applies those edits, old or
@@ -3681,12 +3761,15 @@ const agent = async (req, res) => {
     // next run starts a fresh session seeded from the thread, where this
     // run's reply is replayed as reverted (threadService.replayText).
     if (notReceived && wroteDocument) forgetUndoneRuns(content, revertFinal ? 'stop and revert' : 'edits not delivered');
+    // Brand Voice round 4 (M9): the engine put the article back, so its
+    // history holds edits the article no longer has, as after an Undo.
+    else if (voiceRevertedRun) forgetUndoneRuns(content, 'voice revert');
 
     console.log(`[timing] ai.agent stream-total=${Date.now() - tReq}ms${revertFinal ? ' (stop-revert)' : ''}`);
     // W2-b: gate the next setup's document-push skip on whether THIS run
     // wrote to the engine-side document. A reverted run poisons the marker
     // so the next setup re-pushes regardless of the restore's hash.
-    recordRunDocWrites(content._id.toString(), sessionId, notReceived ? -1 : usageTap.snapshot().docWrites);
+    recordRunDocWrites(content._id.toString(), sessionId, (notReceived || voiceRevertedRun) ? -1 : usageTap.snapshot().docWrites);
     // aborted reflects whether the RUN finished, not whether the CLIENT stayed:
     // a detached run that completed server-side is NOT aborted (the catch-up UI
     // reads this to show "finished while you were away" vs "was stopped").
@@ -3704,7 +3787,9 @@ const agent = async (req, res) => {
       // QA R6 (set F item 2): recorded as not received, so the "finished while
       // you were away" banner never offers these edits (at the fee) and a
       // later outcome report changes nothing.
-      if (undeliveredFinal) await aiRunLedger.markUndelivered(runId);
+      // Round 4 trace: a run the engine put back has nothing to offer either
+      // ("finished while you were away" in another browser or after a detach).
+      if (undeliveredFinal || voiceRevertedRun) await aiRunLedger.markUndelivered(runId);
     }
     // p9 follow-up (E7, integration N4): what the run cost, as far as it is
     // decided now. A reservation refunded above (nothing written, or a stop
@@ -3725,7 +3810,8 @@ const agent = async (req, res) => {
       // Review: awaited, so the lock's new state is stored before the stream
       // closes. The same tab's next run (Continue) takes the lock only when it
       // is ended or gone, and must not race this write. Neither call throws.
-      if (notReceived || detached) await aiRunLock.release(Content, aiLock.contentId, runId);
+      // Round 4 trace: a run the engine put back left nothing to save either.
+      if (notReceived || detached || voiceRevertedRun) await aiRunLock.release(Content, aiLock.contentId, runId);
       else await aiRunLock.markEnded(Content, aiLock.contentId, runId, { review: aiLock.review });
     }
     // Threads Phase 1: record the assistant turn at the convergence point —
@@ -3789,6 +3875,9 @@ const agent = async (req, res) => {
       }
       // QA R9 4: a runEndAck command run stores the message the chat showed.
       if (commandRun && runEnd && runEnd.text) finalText = runEnd.text;
+      // Brand Voice round 4 (M9): the engine put the article back; the row
+      // says so, as the live chat does, and replays as nothing changed.
+      if (voiceRevertedRun) finalText = VOICE_REVERTED_LINE;
       // Review BUG-2: a SUCCESSFUL run whose model narrated nothing (tools
       // only) must still record an assistant row, else the thread ends in a
       // dangling user message and the Phase-2 replay shaper brands a
@@ -3834,6 +3923,9 @@ const agent = async (req, res) => {
             // leave docWrites above 0, and the history must not then claim
             // "edits applied" under a line that says nothing changed.
             ...(!notReceived && typeof t.documentChanged === 'boolean' ? { documentChanged: t.documentChanged } : {}),
+            // Brand Voice round 4 (M9, verify): the engine put the article
+            // back. The history shows the row's line alone, no refusal chip.
+            ...(voiceRevertedRun ? { voiceReverted: true } : {}),
             // p9 follow-up (integration N4): what the run was settled at, so
             // the history says "not charged" only when it was 0 (a run that
             // bought images is charged even when its edits cancel out).

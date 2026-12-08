@@ -552,6 +552,9 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
           // Round 4 (M6): the engine dropped every sentence of the closing
           // text (a to-do list older than the run's end): no reply is stored.
           if (ev && ev.type === 'complete' && ev.completion && ev.completion.closingPruned === true) closingPruned = true;
+          // Low pass (O1): an error ending whose voice step rewrote the
+          // article after the model's last words says it on the error.
+          if (ev && ev.type === 'error' && ev.closingPruned === true) closingPruned = true;
           // QA R6 (set F item 2): the editor stops reading a run at an `error`
           // event that is not a truncation (EditorChatBar: isTruncationCode),
           // so a slash command's held edits are never applied after one.

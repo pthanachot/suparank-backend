@@ -175,3 +175,17 @@ test('M6 reload: a typed run that changed the article stores the engine checked 
   ]);
   assert.strictEqual(r.tap.finalAssistantText(), 'Added the ROI section.');
 });
+
+test('low pass (O1): an error ending whose voice step rewrote the article stores no reply from before it', () => {
+  const usage = { type: 'usage', usage: { inputTokens: 10, outputTokens: 5 } };
+  const events = (flag) => [
+    { type: 'tool_start', toolName: 'EditTool' },
+    { type: 'document_diff', toolName: 'EditTool', documentContent: DRAFT }, usage,
+    { type: 'agent_commentary', textDelta: 'I need to fix "you/your" and "crucial".' }, usage,
+    { type: 'document_diff', toolName: 'EditTool', documentContent: DRAFT.replace('your', 'the') },
+    { type: 'error', code: 'api_error', error: 'Provider failed', ...(flag ? { closingPruned: true } : {}) },
+  ];
+  assert.strictEqual(relay(events(true)).tap.finalAssistantText(), '');
+  // Without the flag the text after the last tool call stays the reply.
+  assert.match(relay(events(false)).tap.finalAssistantText(), /I need to fix/);
+});

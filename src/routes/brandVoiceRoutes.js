@@ -63,12 +63,17 @@ router.get('/:workspaceNumber/brand-voice', rwr, rp('brandVoice', 'read'), brand
 router.put('/:workspaceNumber/brand-voice', rwr, requirePermission('brandVoice.manage'), brandVoiceController.saveBrandVoice);
 router.post('/:workspaceNumber/brand-voice/test', rwr, requirePermission('brandVoice.manage'), rc('brandVoiceTest', estBvTest), brandVoiceController.testBrandVoice);
 router.get('/:workspaceNumber/brand-voice/rate-limit', rwr, rp('brandVoice', 'read'), brandVoiceController.getTestRateLimit);
+// Round 3 (7.3a): draft voice settings from a URL or pasted text. Priced and
+// rate-limited as one voice test (charged only when settings come back).
+router.post('/:workspaceNumber/brand-voice/draft', rwr, requirePermission('brandVoice.manage'), rc('brandVoiceTest', estBvTest), brandVoiceController.draftVoiceFromSource);
 
 // Brand voice CRUD (multiple voices per workspace)
 router.get('/:workspaceNumber/brand-voice/voices', rwr, rp('brandVoice', 'read'), brandVoiceController.listBrandVoices);
 router.post('/:workspaceNumber/brand-voice/voices', rwr, requirePermission('brandVoice.manage'), brandVoiceController.createBrandVoice);
 router.put('/:workspaceNumber/brand-voice/voices/:brandVoiceId', rwr, requirePermission('brandVoice.manage'), rejectIfLocked(BrandVoice, 'brandVoiceId'), brandVoiceController.saveBrandVoice);
 router.delete('/:workspaceNumber/brand-voice/voices/:brandVoiceId', rwr, requirePermission('brandVoice.manage'), brandVoiceController.deleteBrandVoice);
+// Round 3 (M7): a copy of a voice; refused at the plan limit (403 QUOTA_EXCEEDED).
+router.post('/:workspaceNumber/brand-voice/voices/:brandVoiceId/duplicate', rwr, requirePermission('brandVoice.manage'), rejectIfLocked(BrandVoice, 'brandVoiceId'), brandVoiceController.duplicateBrandVoice);
 router.patch('/:workspaceNumber/brand-voice/voices/:brandVoiceId/toggle', rwr, requirePermission('brandVoice.manage'), rejectIfLocked(BrandVoice, 'brandVoiceId'), brandVoiceController.toggleBrandVoice);
 
 // Avatars

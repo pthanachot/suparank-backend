@@ -283,7 +283,12 @@ const REFUSAL_REASONS = {
   outside_scope: 'You said where the new text goes, and this edit put it somewhere else.',
   add_limit: 'That would add more than you asked for.',
   invented_link: 'The AI tried to add a made-up link.',
-  duplicate_section: 'It would have added a section the article already has.',
+  // Brand Voice round 3 (M1): the duplicated heading was the one the model
+  // pasted into its own edit (the FAQ heading of "before the FAQ"), never
+  // the section the writer asked for, so the old line read as false.
+  duplicate_section: 'It would have repeated a heading the article already has.',
+  // Brand Voice round 3 (M1): the add-only guard ("change nothing else").
+  kept_existing: 'You asked to change nothing else, and it tried to change text the article already has.',
   duplicate_text: 'It would have repeated text the article already has.',
   policy_unknown: "This command's rules are not available right now.",
   // QA R8 B108: an edit that failed for a reason other than a rule (the engine

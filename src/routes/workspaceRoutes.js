@@ -9,6 +9,7 @@ const reviewListController = require('../controllers/reviewListController');
 const analysisController = require('../controllers/analysisController');
 const opportunitiesController = require('../controllers/opportunitiesController');
 const aiController = require('../controllers/aiController');
+const contentVoiceController = require('../controllers/contentVoiceController'); // Brand Voice round 3
 const planController = require('../controllers/planController');
 const contextController = require('../controllers/contextController');
 const reportController = require('../controllers/reportController');
@@ -279,6 +280,14 @@ router.get('/:workspaceNumber/content/:contentNumber/ai/engine-content', rwr, rf
 // engine's builders, with NO model call, so no rc credit gate (like run-status
 // and engine-content). Not rejectIfDone: it changes no text.
 router.post('/:workspaceNumber/content/:contentNumber/ai/review-list/recheck', rwr, rf('aiChat'), rp('aiChat', 'use'), aiController.recheckReviewList);
+// Brand Voice round 3 (UX 7.2): the article's voice and writer. Reading it
+// needs read access to the article; choosing needs edit access. No credits,
+// and not rejectIfDone: it is not article text.
+// Round 3 trace (7.2-D1): the answer lists the workspace's voices, writers
+// and the voice rules, so it also needs Brand Voice read access (the client
+// role can read content but not Brand Voice). The editor hides the chips on 403.
+router.get('/:workspaceNumber/content/:contentNumber/ai/voice', rwr, rp('content', 'read'), rp('brandVoice', 'read'), contentVoiceController.getVoice);
+router.put('/:workspaceNumber/content/:contentNumber/ai/voice', rwr, rp('content', 'update'), rp('brandVoice', 'read'), contentVoiceController.putVoice);
 // Threads Phase 1: durable conversation history. Gated on the aiThreads flag
 // (rf — the same flag also gates the capture writes via flagService inside
 // the handlers) + the aiChat permission family like run-status. No rc.

@@ -21,9 +21,11 @@ const { classifyAgentRun, isPlanArticleWrite, resolveAgentRun, commandDeliverabl
 // Brand Voice QA (Dec 2026): the voice every editor AI path is given (C1/C2)
 // and the brief-vs-voice conflict check (C7).
 const sessionVoice = require('../services/sessionVoice');
-// The workspace's voice in use: a voice steers the editor's AI only once
-// someone chose it (an untouched, auto-created "Default" reads as off).
-const activeBrandVoice = require('../services/activeBrandVoice');
+// Brand Voice round 3 (UX 7.2): the voice and writer the ARTICLE chose, else
+// the workspace's voice in use (activeBrandVoice: a voice steers the editor's
+// AI only once someone chose it; an untouched, auto-created "Default" reads as
+// off).
+const contentVoice = require('../services/contentVoice');
 // QA R9 8: plans only for new articles (services/planClosure.js).
 const planClosure = require('../services/planClosure');
 const { hasArticleBody } = require('../services/articleBody');
@@ -44,7 +46,7 @@ const threadService = require('../services/threadService');
 const { storedCommandReply, withoutEngineVocabulary, runSummaryLine, stoppedRunSummary, unsavedRunLine, TRUNCATED_STOPS, KEPT_EDITS_STOPS } = require('../services/commandRunReply');
 const clientPresenter = require('../services/clientPresenter');
 const runEndService = require('../services/runEnd'); // QA R9 4: a command run's one last message
-const { sanitizeReviewList, storedReviewList, carryReviewChecks, reviewListStoreUpdate, sanitizeDocHash } = require('../services/reviewList');
+const { sanitizeReviewList, storedReviewList, carryReviewChecks, reviewListStoreUpdate, sanitizeDocHash, sanitizeVoiceSignature } = require('../services/reviewList');
 const { tierToPreset } = require('../config/modelPreset');
 
 /**
@@ -204,6 +206,32 @@ function rememberSessionSecondary(contentId, sessionId) {
  */
 function forgetSession(contentId) {
   contentSessionMap.delete(contentId);
+}
+
+/**
+ * Brand Voice round 3 (C1): "The AI doesn't know about Undo: undone changes
+ * come back, or block later requests." The warm engine session keeps its own
+ * history WITH the edit calls (the full new text of every edit), and an Undo
+ * in the editor never reached it: the next run re-inserted an undone section
+ * word for word, reused an undone rewrite, and refused an add as a duplicate
+ * of what it remembered.
+ *
+ * An Undo reported by the editor (POST /ai/run-state undone | partly_undone,
+ * or a version restore that undid runs) now marks this article's warm session
+ * as stale. The next freeform run does not reuse it: it starts a fresh session
+ * planned from the current document and seeded from the durable thread, where
+ * the undone run's reply is replayed as a note that its change was undone,
+ * without its text (threadService.replayText). The entry itself stays, so a
+ * detached run still streaming on the old session keeps its tenancy
+ * (sessionIds); rememberSession replaces the stale entry with the fresh one.
+ */
+function forgetUndoneRuns(content, why) {
+  const contentId = content && content._id ? content._id.toString() : '';
+  const entry = contentId ? contentSessionMap.get(contentId) : null;
+  if (!entry) return false;
+  entry.memoryStale = true;
+  console.log(`[threads] ${why}: the next run on content ${content.contentNumber} starts a fresh AI session from the conversation`);
+  return true;
 }
 
 // Resume tenancy: is `sessionId` one of the recent sessions bound to THIS
@@ -671,12 +699,12 @@ async function persistReviewList(contentId, list, runId) {
 // the item ids the new list still has. One atomic write (the checks are read
 // inside it), so a check saved while the run ends is kept. Returns what was
 // stored, or null.
-async function storeReviewList(contentId, list, runId, docHash = '') {
+async function storeReviewList(contentId, list, runId, docHash = '', voiceSignature = '') {
   if (!contentId || !list) return null;
   try {
     const doc = await Content.findOneAndUpdate(
       { _id: contentId },
-      reviewListStoreUpdate(list, { runId: runId || '', at: new Date(), docHash }),
+      reviewListStoreUpdate(list, { runId: runId || '', at: new Date(), docHash, voiceSignature }),
       { returnDocument: 'after', projection: { reviewList: 1 }, lean: true },
     );
     return doc ? storedReviewList(doc.reviewList) : null;
@@ -725,6 +753,9 @@ const recheckReviewList = async (req, res) => {
     // QA R12: the editor's hash of the document this check is for, kept with
     // the list so the editor can tell when the article has changed since.
     const docHash = sanitizeDocHash(req.body && req.body.docHash);
+    // Brand Voice round 3 (M3): the voice this check runs with, as the editor
+    // read it (GET /ai/voice resolved.signature), kept with the list.
+    const voiceSignature = sanitizeVoiceSignature(req.body && req.body.voiceSignature);
     let raw;
     try {
       // QA R12 review: an emptied article has nothing to review. The lite
@@ -732,7 +763,7 @@ const recheckReviewList = async (req, res) => {
       // against the text it held before (and the old items kept, stamped as
       // checked against the empty article). No engine call is needed.
       if (!md && !blocksToMarkdown(content.blocks || []).trim()) {
-        const emptied = await storeReviewList(content._id, { total: 0, items: [] }, prev ? prev.runId : '', docHash);
+        const emptied = await storeReviewList(content._id, { total: 0, items: [] }, prev ? prev.runId : '', docHash, voiceSignature);
         return res.json({ reviewList: emptied || { total: 0, items: [], checks: {} } });
       }
       // Brand Voice QA (Dec 2026): the review list checks the voice's words
@@ -767,7 +798,7 @@ const recheckReviewList = async (req, res) => {
     }
     const list = sanitizeReviewList(raw && raw.reviewList);
     if (!list) return res.status(503).json({ error: 'Could not check the article again. Try again.', code: 'upstream_unavailable' });
-    const stored = await storeReviewList(content._id, list, prev ? prev.runId : '', docHash);
+    const stored = await storeReviewList(content._id, list, prev ? prev.runId : '', docHash, voiceSignature);
     return res.json({ reviewList: stored || { ...list, checks: carryReviewChecks(prev, list) } });
   } catch (err) {
     console.error('[review-list] check again error:', err.message);
@@ -796,7 +827,8 @@ async function persistUsage(req, content, tap, source, runMeta = {}) {
   // stream end (same voice pushed at setup seconds earlier). Best-effort.
   let voiceId = null;
   try {
-    const v = await activeBrandVoice.findActiveVoice(content.workspaceId);
+    // Brand Voice round 3: the voice the run used (the article's choice first).
+    const { brandVoice: v } = await contentVoice.resolveBrandVoice(content);
     voiceId = v ? String(v._id) : null;
   } catch { /* attribution must never block the usage write */ }
 
@@ -1222,18 +1254,24 @@ function pushHash(s) {
  * CastError that dropped the whole brand voice push. Throws on a database
  * failure, and the caller then pushes nothing: it cannot tell "no voice" from
  * "lookup failed", and a clear would wipe a voice that exists.
+ *
+ * Brand Voice round 3 (UX 7.2): the ARTICLE's choice comes first
+ * (services/contentVoice): its own voice or "no voice", and once it chose a
+ * writer, that writer instead of the run's avatarId (a stale tab's chooser no
+ * longer decides). Without a choice, as before.
  */
 async function loadSessionVoice(content, avatarId, timings = {}) {
   const workspaceId = content.workspaceId || content.workspace;
-  const avatarKey = sessionVoice.validAvatarId(avatarId);
-  if (avatarId && !avatarKey) console.warn(`[voice] avatar id ignored (not an id) content=${content.contentNumber}`);
-  const [brandVoice, avatar] = await Promise.all([
-    timed(timings, 'brandVoiceLookup', () => activeBrandVoice.findActiveVoice(workspaceId)),
+  const runAvatar = contentVoice.effectiveAvatarId(content, avatarId);
+  const avatarKey = sessionVoice.validAvatarId(runAvatar);
+  if (runAvatar && !avatarKey) console.warn(`[voice] avatar id ignored (not an id) content=${content.contentNumber}`);
+  const [resolved, avatar] = await Promise.all([
+    timed(timings, 'brandVoiceLookup', () => contentVoice.resolveBrandVoice(content)),
     avatarKey
       ? timed(timings, 'avatarLookup', () => Avatar.findOne({ _id: avatarKey, workspace: workspaceId, active: true }).lean())
       : Promise.resolve(null),
   ]);
-  return { brandVoice: brandVoice || null, avatar: avatar || null };
+  return { brandVoice: (resolved && resolved.brandVoice) || null, avatar: avatar || null };
 }
 
 /**
@@ -1462,10 +1500,12 @@ async function setupSession(content, { avatarId, reuseSession, secondary, memory
   const tSetup = Date.now();
   let reused = false;
 
-  // Reuse existing session if available (conversation memory)
+  // Reuse existing session if available (conversation memory). Brand Voice
+  // round 3 (C1): not after an Undo (forgetUndoneRuns): that session's history
+  // still holds the undone edits.
   if (reuseSession) {
     const existing = contentSessionMap.get(contentId);
-    if (existing) {
+    if (existing && !existing.memoryStale) {
       existing.lastUsed = Date.now();
       sessionId = existing.sessionId;
       reused = true;
@@ -1970,8 +2010,8 @@ async function setupSessionImage(content) {
   }
 
   try {
-    const workspaceId = content.workspaceId || content.workspace;
-    const brandVoice = await activeBrandVoice.findActiveVoice(workspaceId);
+    // Brand Voice round 3: the article's own voice (or none) decides the style.
+    const { brandVoice } = await contentVoice.resolveBrandVoice(content);
     // 11d: bound the style push too. Still best-effort (see the catch) — a
     // transient/timed-out push leaves the engine's previously persisted style.
     await writingEngine.pushImageStyle(sessionId, brandVoice?.imageStyle || '', AbortSignal.timeout(15000));
@@ -3636,6 +3676,11 @@ const agent = async (req, res) => {
         console.warn('[agent] revert doc restore failed (next setup re-pushes):', e.message);
       }
     }
+    // Brand Voice round 3 (C1): the session's history holds this run's edit
+    // calls with their full text, and none of it reached the article. The
+    // next run starts a fresh session seeded from the thread, where this
+    // run's reply is replayed as reverted (threadService.replayText).
+    if (notReceived && wroteDocument) forgetUndoneRuns(content, revertFinal ? 'stop and revert' : 'edits not delivered');
 
     console.log(`[timing] ai.agent stream-total=${Date.now() - tReq}ms${revertFinal ? ' (stop-revert)' : ''}`);
     // W2-b: gate the next setup's document-push skip on whether THIS run
@@ -3751,6 +3796,13 @@ const agent = async (req, res) => {
       if (!finalText && streamCompleted && (t.docWrites > 0 || t.stopReason)) {
         finalText = runSummaryLine(t.docWrites, t.stopReason); // QA R11 C2: a cut-off run says so
       }
+      // Brand Voice round 3 trace (C1-D4): a typed run stopped and reverted
+      // before it wrote any reply still gets its row (meta.reverted), so the
+      // history replays it as reverted (not "interrupted") and the editor's
+      // run-state report finds it.
+      if (!finalText && revertFinal && !commandRun) {
+        finalText = 'The run was stopped before it replied.';
+      }
       // Review CAVEAT-5: partial text from a stopped/TTL-aborted/errored
       // stream must not read as a complete reply (revert has its own marker).
       // A command's line, and a stopped run's, already says how it ended.
@@ -3802,6 +3854,10 @@ const agent = async (req, res) => {
               commandName: typeof commandName === 'string' ? commandName.slice(0, 64) : '',
               ...(t.refusalRule ? { refusalRule: t.refusalRule } : {}),
             } : {}),
+            // Brand Voice round 3 trace (Refusal-D1): a typed run keeps its
+            // refusing rule too, so a reload words the reason the live chat
+            // gave ("You asked to change nothing else, and it tried to...").
+            ...(!commandRun && t.refusalRule ? { refusalRule: t.refusalRule } : {}),
             // QA R9 4: the message in parts, and what became of the edits
             // (the editor's outcome report, Undo and restore keep it current).
             ...(commandRun && runEnd ? {
@@ -4800,6 +4856,14 @@ const runOutcome = async (req, res) => {
     if (r.recorded && aiRunLedger.NOT_DELIVERED.has(r.outcome)) {
       aiRunLock.release(Content, content._id, runId);
     }
+    // Brand Voice round 3 trace (C1-D6): edits the writer never received are
+    // not in the article: the AI must not plan from them (forgetUndoneRuns
+    // resets the warm session's memory). Not after save_failed (round 2
+    // trace): the edits are on screen and "Keep mine" can still save them,
+    // while a fresh session would replay the row as not saved.
+    if (r.recorded && aiRunLedger.NOT_DELIVERED.has(r.outcome)) {
+      forgetUndoneRuns(content, `run ${runId} ${r.outcome}`);
+    }
     // QA R9 4: a runEndAck command run's stored message follows the outcome:
     // applied keeps it (with what it cost) and marks the edits applied; a run
     // the writer did not receive says so, with its charge. Awaited, so a
@@ -4871,6 +4935,9 @@ const runState = async (req, res) => {
       const content = await resolveContent(req, res);
       if (!content) return;
       const undone = await threadService.markRunsUndoneSince(content._id, since);
+      // Brand Voice round 3 (C1): the AI must not plan from runs that are no
+      // longer in the article (forgetUndoneRuns).
+      if (undone.length) forgetUndoneRuns(content, 'version restore');
       return res.json({ undone });
     }
     if (typeof runId !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(runId)) {
@@ -4883,8 +4950,18 @@ const runState = async (req, res) => {
     if (!content) return;
     const r = await threadService.setRunState(content._id, runId, state, { userId: req.user?.userId });
     if (r === 'not_found') return res.status(404).json({ error: 'No such run on this article.', code: 'RUN_NOT_FOUND' });
+    // A teammate's Undo (the catch-up banner) cannot rewrite the run's record
+    // (QA R9). Its memory is not reset either (round 2 trace): a fresh session
+    // would replay the unmarked row as applied, while the warm one still holds
+    // the edit calls, which the engine's own Undo check takes out
+    // (undone_edits.go).
     if (r === 'not_owner') return res.status(403).json({ error: 'Only the person who started this run can change how it is recorded.', code: 'NOT_RUN_OWNER' });
     if (r !== 'ok') return res.status(503).json({ error: 'The run could not be updated. Try again.', code: 'RUN_STATE_UNAVAILABLE' });
+    // Brand Voice round 3 (C1): an Undo (whole or part) resets the AI's memory
+    // of the article. So does a Redo ("applied", round 3 trace C1-D7): a run
+    // made between the Undo and the Redo kept a note that the change was
+    // undone, and the next run must re-seed from the thread as it is now.
+    forgetUndoneRuns(content, `run ${runId} ${state}`);
     return res.json({ runState: state });
   } catch (err) {
     console.error('Run-state error:', err);
@@ -5405,6 +5482,8 @@ module.exports = { chat, agent, generateImage, inlineEdit, INLINE_EDIT_COST_ACTI
   // Conversations Phase 4: exported so tests can pin "a destructive thread
   // action makes the engine forget" — the property Phase 5's delete rests on.
   forgetSession,
+  // Brand Voice round 3 (C1): an Undo resets the AI's memory of the article.
+  forgetUndoneRuns, loadSessionVoice,
   // P2: exported for the seeding-marker contiguity tests (review BUG-2).
   maybeBumpSeededMarker,
   // P4: exported for the thread-write-lock guard tests (review BUG-2).

@@ -1,0 +1,95 @@
+'use strict';
+
+/**
+ * Brand Voice QA round 3: the workspace's own topic, for the avatar samples
+ * and the voice test box. The samples were always about project management,
+ * which is not useful to show a CRM client.
+ *
+ * What the workspace knows about itself, in order: the target keywords of its
+ * newest articles, then their titles, then the label or address of its first
+ * connected site. With none of these, a neutral topic is used (and `source`
+ * says 'none', so the page can say so).
+ */
+
+const Content = require('../models/Content');
+const Site = require('../models/Site');
+
+const FALLBACK_TOPIC = 'choosing the right tools for a small business';
+const MAX_TOPIC_CHARS = 80;
+
+function tidy(s) {
+  return typeof s === 'string' ? s.replace(/\s+/g, ' ').trim() : '';
+}
+
+function usable(s) {
+  const t = tidy(s);
+  return t && t.length <= MAX_TOPIC_CHARS && !/^untitled$/i.test(t) ? t : '';
+}
+
+/** "acme-crm.com" from "https://www.acme-crm.com/blog", or ''. */
+function hostOf(url) {
+  try {
+    const u = new URL(/^https?:\/\//i.test(url) ? url : `https://${url}`);
+    return u.hostname.replace(/^www\./i, '');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * @returns {Promise<{ topic: string, source: 'keywords'|'titles'|'site'|'none', keywords: string[] }>}
+ */
+async function workspaceTopic(workspaceId) {
+  if (!workspaceId) return { topic: FALLBACK_TOPIC, source: 'none', keywords: [] };
+  try {
+    const recent = await Content.find({ workspaceId })
+      .sort({ updatedAt: -1 })
+      .limit(10)
+      .select('title targetKeywords')
+      .lean();
+    const keywords = [];
+    const seen = new Set();
+    for (const c of recent || []) {
+      for (const k of Array.isArray(c.targetKeywords) ? c.targetKeywords : []) {
+        const kw = usable(typeof k === 'string' ? k : k && (k.keyword || k.term));
+        if (kw && !seen.has(kw.toLowerCase())) {
+          seen.add(kw.toLowerCase());
+          keywords.push(kw);
+        }
+      }
+    }
+    if (keywords.length) return { topic: keywords[0], source: 'keywords', keywords: keywords.slice(0, 5) };
+    const title = (recent || []).map((c) => usable(c.title)).find(Boolean);
+    if (title) return { topic: title, source: 'titles', keywords: [] };
+  } catch (err) {
+    console.warn('[brand-voice] could not read the workspace articles for a topic:', err.message);
+  }
+  try {
+    const site = await Site.findOne({ workspaceId }).select('label url').lean();
+    const label = site ? usable(site.label) || hostOf(site.url || '') : '';
+    if (label) return { topic: label, source: 'site', keywords: [] };
+  } catch (err) {
+    console.warn('[brand-voice] could not read the workspace site for a topic:', err.message);
+  }
+  return { topic: FALLBACK_TOPIC, source: 'none', keywords: [] };
+}
+
+/**
+ * Plain, generic text on the topic for the "Generic vs avatar" comparison and
+ * the voice test box: bland on purpose, with no fact, number or claim, so a
+ * rewrite has nothing to invent from.
+ */
+function genericTextFor(topic) {
+  const t = tidy(topic) || FALLBACK_TOPIC;
+  return `When it comes to ${t}, many businesses are not sure where to start. `
+    + `There are a lot of options, and it can be hard to compare them. `
+    + `Taking the time to understand what matters most can help teams make a better choice.`;
+}
+
+/** The sample opener request for the avatar samples, on the topic. */
+function sampleRequestFor(topic) {
+  const t = tidy(topic) || FALLBACK_TOPIC;
+  return `Write a short opening paragraph (2-3 sentences) for an article about ${t}. Use the voice, style and opening approach above. Do not invent facts, numbers or claims.`;
+}
+
+module.exports = { workspaceTopic, genericTextFor, sampleRequestFor, FALLBACK_TOPIC };

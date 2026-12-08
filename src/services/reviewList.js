@@ -127,7 +127,7 @@ function carryReviewChecks(prevStored, nextList) {
  * is data, never a field path). A stored checks value that is not an object
  * counts as no checks, so it cannot fail the store.
  */
-function reviewListStoreUpdate(list, { runId = '', at = new Date(), docHash = '' } = {}) {
+function reviewListStoreUpdate(list, { runId = '', at = new Date(), docHash = '', voiceSignature = '' } = {}) {
   const ids = list.items.map((i) => i.id);
   // QA R12: the editor's hash of the document the list was checked against
   // (Check again sends it). A run's list is stored without one: the backend
@@ -136,6 +136,11 @@ function reviewListStoreUpdate(list, { runId = '', at = new Date(), docHash = ''
   const hash = sanitizeDocHash(docHash);
   const head = { total: list.total, items: list.items, runId, at };
   if (hash) head.docHash = hash;
+  // Brand Voice round 3 (M3): the voice the list was checked with (GET
+  // /ai/voice resolved.signature, sent by Check again), so every editor of
+  // the article can tell a list checked with an older voice.
+  const sig = sanitizeVoiceSignature(voiceSignature);
+  if (sig) head.voiceSignature = sig;
   const prevChecks = {
     $cond: [{ $eq: [{ $type: '$reviewList.checks' }, 'object'] }, '$reviewList.checks', { $literal: {} }],
   };
@@ -167,7 +172,16 @@ function storedReviewList(raw) {
   if (raw.at) out.at = raw.at;
   const docHash = sanitizeDocHash(raw.docHash);
   if (docHash) out.docHash = docHash;
+  const voiceSignature = sanitizeVoiceSignature(raw.voiceSignature);
+  if (voiceSignature) out.voiceSignature = voiceSignature;
   return out;
+}
+
+// Brand Voice round 3: the voice signature (services/contentVoice
+// voiceSignature: lowercase hex). Anything else is no signature.
+const VOICE_SIG_RE = /^[0-9a-f]{8,64}$/;
+function sanitizeVoiceSignature(v) {
+  return typeof v === 'string' && VOICE_SIG_RE.test(v) ? v : '';
 }
 
 // QA R12: the editor's document hash (components/editor/reviewList
@@ -178,7 +192,7 @@ function sanitizeDocHash(v) {
 }
 
 module.exports = {
-  sanitizeReviewList, storedReviewList, carryReviewChecks, sanitizeChecks, reviewItemId, reviewListStoreUpdate, sanitizeDocHash,
+  sanitizeReviewList, storedReviewList, carryReviewChecks, sanitizeChecks, reviewItemId, reviewListStoreUpdate, sanitizeDocHash, sanitizeVoiceSignature,
   REVIEW_KINDS: KINDS, REVIEW_SEVERITIES: SEVERITIES, MAX_REVIEW_ITEMS: MAX_ITEMS,
   REVIEW_ID_RE: ID_RE, REVIEW_CHECK_STATES: CHECK_STATES,
 };

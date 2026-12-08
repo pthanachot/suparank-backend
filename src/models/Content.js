@@ -630,6 +630,23 @@ const contentSchema = new mongoose.Schema(
       }, { _id: false }),
       default: undefined,
     },
+    // Brand Voice round 3 (UX 7.2): the voice and writer THIS article's AI runs
+    // use, chosen in the editor and shared by everyone who opens the article
+    // (services/contentVoice). voice: 'workspace' follows the workspace's
+    // voice in use, 'none' runs with no brand voice, or a BrandVoice id of the
+    // same workspace. avatarChosen: the article has its own writer choice
+    // (avatarId null = no writer); until then a run's own avatarId is used, as
+    // before. Not part of the article body: never bumps `revision`.
+    voiceChoice: {
+      type: new mongoose.Schema({
+        voice: { type: String, default: 'workspace' },
+        avatarId: { type: mongoose.Schema.Types.ObjectId, default: null },
+        avatarChosen: { type: Boolean, default: false },
+        at: Date,
+        by: String,
+      }, { _id: false }),
+      default: undefined,
+    },
   },
   { timestamps: true }
 );

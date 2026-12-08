@@ -69,6 +69,10 @@ const aiThreadMessageSchema = new mongoose.Schema(
       // when the run's edits cancelled out (docWrites stays above 0), so the
       // history does not claim "edits applied" under "Nothing was changed".
       documentChanged: { type: Boolean, default: undefined },
+      // Agent assistant rows (Brand Voice round 4, M9): the engine put the
+      // article back because the run's new text still broke the voice. The
+      // history shows the row's line alone, never a refusal chip.
+      voiceReverted: { type: Boolean, default: undefined },
       // Agent and chat assistant rows (p9 follow-up, integration N4): the
       // credits the run was settled at when the row was written. Absent while
       // a held run waits for its outcome, and on older rows: the history then

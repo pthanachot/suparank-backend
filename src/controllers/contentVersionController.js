@@ -135,6 +135,42 @@ async function rehostSnapshotImages(blocks, workspaceId, contentNumber) {
 }
 
 const versionsOf = (doc) => (Array.isArray(doc?.versions) ? doc.versions : []);
+
+// The list a response carries: newest first by time, ties in stored order.
+// Brand Voice round 4 low pass (L5): a deduped copy refreshes an older
+// automatic twin's time in place, so the stored order alone would show a
+// "just now" copy below older ones. Logic keeps the stored order.
+const listed = (list) => list
+  .map((v, i) => [v, i])
+  .sort(([a, ai], [b, bi]) => ((Number(b?.timestamp) || 0) - (Number(a?.timestamp) || 0)) || (ai - bi))
+  .map(([v]) => v);
+
+/** A snapshot's content as one comparable string (keys sorted, so a stored row and a request compare equal). */
+function canonical(value) {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).filter((k) => value[k] !== undefined).sort()
+      .map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value === undefined ? null : value);
+}
+/**
+ * Verifier fix (1): blocks as the schema stores them (defaults filled in, such
+ * as a table's columnAligns: [] or a block's text: '', unknown keys dropped,
+ * number strings cast), so a request and its stored twin compare equal. A
+ * value the schema can't cast keeps the blocks as sent.
+ */
+function storedForm(blocks) {
+  const list = Array.isArray(blocks) ? blocks : [];
+  try {
+    const doc = new Content({ versions: [{ id: 'k', timestamp: 1, blocks: list }] });
+    const cast = doc.toObject({ depopulate: true }).versions[0].blocks;
+    return Array.isArray(cast) ? cast : list;
+  } catch {
+    return list;
+  }
+}
+const contentKeyOf = (blocks) => canonical(storedForm(blocks));
 const plain = (doc) => (doc && typeof doc.toObject === 'function' ? doc.toObject() : doc);
 
 // ─── LIST ─────────────────────────────────────────────────────
@@ -143,7 +179,7 @@ const listVersions = async (req, res) => {
   try {
     const doc = await Content.findOne(docFilterOf(req), { versions: 1 }, { lean: true });
     if (!doc) return res.status(404).json({ error: 'Content not found' });
-    res.json({ versions: versionsOf(doc) });
+    res.json({ versions: listed(versionsOf(doc)) });
   } catch (err) {
     console.error('listVersions error:', err.message);
     res.status(500).json({ error: 'Failed to load versions' });
@@ -179,7 +215,7 @@ async function storeSnapshot(filter, workspace, contentNumber, input) {
     // A retried request (same client id) answers with what is already stored.
     const id = body.id || `v${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const existing = versionsOf(current).find((v) => v.id === id);
-    if (existing) return res.status(200).json({ version: existing, versions: versionsOf(current) });
+    if (existing) return res.status(200).json({ version: existing, versions: listed(versionsOf(current)) });
 
     const kind = kindOf({ kind: body.kind, label: body.label });
     // QA R10 N3: is this automatic copy one to keep? Asked for by the client,
@@ -195,6 +231,43 @@ async function storeSnapshot(filter, workspace, contentNumber, input) {
     const cleaned = sanitizeBlocks(body.blocks.map((b) => (b && typeof b === 'object' ? { ...b } : b)));
     if (cleaned.changed) console.warn(`[sanitize] stripped unsafe markup from content ${req.params.contentNumber} version`);
     const blocks = cleaned.blocks;
+
+    // Low pass (L5): every AI run stores a "Before AI edit" copy, and runs on
+    // an unchanged article stored the same text again and again, pushing
+    // older automatic copies out on Free (10 slots). An AUTOMATIC copy whose
+    // content equals a version the article already has is not stored again:
+    // the existing version is returned (deduped: true) and nothing is removed.
+    // Manual versions are always stored. QA R10 N3: a copy to keep is still
+    // stored when its twin is an ordinary automatic copy (which could be
+    // removed later); a kept or manual twin already keeps that text.
+    if (kind === 'auto') {
+      const key = contentKeyOf(blocks);
+      // Verifier fix (5): every twin counts, not only the first one listed.
+      const twins = versionsOf(current).filter((v) => contentKeyOf(v.blocks) === key);
+      const keeper = twins.find((v) => kindOf(v) === 'manual' || isProtected(v));
+      if (keeper) {
+        // A manual or kept twin already keeps this text: never touched.
+        return res.status(200).json({ version: keeper, versions: listed(versionsOf(current)), deduped: true });
+      }
+      const ordinary = twins.filter((v) => typeof v.id === 'string' && v.id);
+      if (ordinary.length && !keepThis) {
+        // Verifier fix (2): the newest ordinary twin becomes this copy. Its
+        // time and label are refreshed, so it counts as the newest automatic
+        // copy (the cap and the plan's window remove the oldest first). Only
+        // an ordinary automatic copy is ever refreshed.
+        const newest = ordinary.reduce((a, b) => ((Number(b.timestamp) || 0) > (Number(a.timestamp) || 0) ? b : a));
+        const label = sentLabel || (typeof newest.label === 'string' ? newest.label : '');
+        const updated = await Content.findOneAndUpdate(
+          { ...filter, versions: { $elemMatch: { id: newest.id, protected: { $ne: true } } } },
+          { $set: { 'versions.$.timestamp': Date.now(), 'versions.$.label': label } },
+          { new: true, projection: { versions: 1 } },
+        );
+        if (updated) {
+          const now = versionsOf(plain(updated));
+          return res.status(200).json({ version: now.find((v) => v.id === newest.id) || newest, versions: listed(now), deduped: true });
+        }
+      }
+    }
 
     // The version being restored (QA R5 B124): never removed by this copy.
     const keepId = typeof body.keepId === 'string' && body.keepId ? body.keepId : null;
@@ -284,7 +357,7 @@ async function storeSnapshot(filter, workspace, contentNumber, input) {
       const now = await Content.findOne(filter, { versions: 1 }, { lean: true });
       if (!now) return res.status(404).json({ error: 'Content not found' });
       const dup = versionsOf(now).find((v) => v.id === id);
-      if (dup) return res.status(200).json({ version: dup, versions: versionsOf(now) });
+      if (dup) return res.status(200).json({ version: dup, versions: listed(versionsOf(now)) });
       if (versionsOf(now).length >= MAX_VERSIONS) {
         // Full: only an automatic snapshot may make room, oldest first, and
         // never the one being restored. One without an id cannot be
@@ -302,7 +375,7 @@ async function storeSnapshot(filter, workspace, contentNumber, input) {
     const versions = versionsOf(plain(saved));
     return res.status(201).json({
       version: versions.find((v) => v.id === id) || version,
-      versions,
+      versions: listed(versions),
       ...(evicted ? { evicted } : {}),
       // QA R5 B124: what the plan's window removed, so the editor can say so.
       ...(expired.length ? { expired: expired.map((v) => ({ id: v.id, label: v.label || '', seq: v.seq })), retentionDays } : {}),
@@ -398,7 +471,7 @@ const renameVersion = async (req, res) => {
     if (!content) return res.status(404).json({ error: 'Content or version not found' });
 
     const versions = versionsOf(plain(content));
-    res.json({ version: versions.find((v) => v.id === versionId), versions });
+    res.json({ version: versions.find((v) => v.id === versionId), versions: listed(versions) });
   } catch (err) {
     console.error('renameVersion error:', err.message);
     res.status(500).json({ error: 'Failed to rename version' });
@@ -415,7 +488,7 @@ const deleteVersion = async (req, res) => {
       { new: true, projection: { versions: 1 } },
     );
     if (!content) return res.status(404).json({ error: 'Content not found' });
-    res.json({ versions: versionsOf(plain(content)) });
+    res.json({ versions: listed(versionsOf(plain(content))) });
   } catch (err) {
     console.error('deleteVersion error:', err.message);
     res.status(500).json({ error: 'Failed to delete version' });

@@ -18,9 +18,11 @@
  *                                   back to the workspace's voice in use.
  *   writer  avatarChosen false      the run's own avatarId (the editor's
  *                                   chooser, as before this change)
- *           avatarChosen true       avatarId (null = no writer). A writer
- *                                   switched off on the Brand Voice page is
- *                                   not used, as before.
+ *           avatarChosen true       avatarId (null = no writer). Round 4: a
+ *                                   writer switched off on the Brand Voice
+ *                                   page is still used by an article that
+ *                                   picked it (as voices); a new pick needs
+ *                                   it on (PUT answers 409 AVATAR_OFF).
  */
 
 const crypto = require('crypto');
@@ -94,6 +96,20 @@ async function findActiveAvatar(content, avatarId) {
 }
 
 /**
+ * Round 4 (on/off works like the voices'): the writer an ARTICLE picked
+ * (lean), switched on or off, or null. "Switched off" means a writer is not
+ * offered for new choices; an article that already picked it keeps it, as an
+ * article that picked a switched-off voice keeps that voice. A writer locked
+ * by a downgrade, or deleted, is not used. The same query as aiController's
+ * loadSessionVoice for the article's writer: { _id, workspace, locked: { $ne: true } }.
+ */
+async function findChosenAvatar(content, avatarId) {
+  const workspaceId = workspaceOf(content);
+  if (!workspaceId || !isId(typeof avatarId === 'string' ? avatarId : String(avatarId || ''))) return null;
+  return Avatar.findOne({ _id: String(avatarId), workspace: workspaceId, locked: { $ne: true } }).lean();
+}
+
+/**
  * What the next AI run would be given changes exactly when this changes: the
  * session voice payload (guide + rules, sessionVoice.sessionVoicePayload) and
  * the article's choice.
@@ -112,5 +128,6 @@ module.exports = {
   resolveBrandVoice,
   effectiveAvatarId,
   findActiveAvatar,
+  findChosenAvatar,
   voiceSignature,
 };

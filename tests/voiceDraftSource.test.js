@@ -226,18 +226,22 @@ test('readPastedText needs enough words', () => {
   assert.ok(readPastedText(LONG).length > 0);
 });
 
-test('parseDraftSettings clamps sliders, filters enums and habits, and keeps only words found in the source', () => {
+test('parseDraftSettings clamps sliders and measures the rest from the source, never from the model (round 4, M10)', () => {
   const base = { formality: 35, warmth: 70, humor: 25, technicality: 40, perspective: 'you', sentenceStyle: 'mixed', formattingHabits: [], useWords: [], avoidWords: [] };
-  const source = 'Hey folks, quick heads-up: our team ships every Friday.';
-  const raw = 'Sure! {"formality": 140, "warmth": -5, "humor": "62.4", "technicality": null, "perspective": "us", "sentenceStyle": "detailed", "formattingHabits": ["numbered-lists", "emoji-everywhere"], "useWords": ["folks", "heads-up", "synergy", "2024 launch"], "summary": "Casual and upbeat."}';
+  const source = 'Hey folks, quick heads-up: folks like our team ship every Friday. Another heads-up for folks.';
+  const raw = 'Sure! {"formality": 140, "warmth": -5, "humor": "62.4", "technicality": null, "perspective": "they", "sentenceStyle": "detailed", "formattingHabits": ["numbered-lists", "emoji-everywhere"], "useWords": ["folks", "heads-up", "synergy", "2024 launch", "quick"], "summary": "Casual and upbeat."}';
   const out = parseDraftSettings(raw, source, base);
   assert.strictEqual(out.settings.formality, 100);
   assert.strictEqual(out.settings.warmth, 0);
   assert.strictEqual(out.settings.humor, 62);
   assert.strictEqual(out.settings.technicality, 40); // missing: the base value
-  assert.strictEqual(out.settings.perspective, 'you'); // "us" is not a perspective
-  assert.strictEqual(out.settings.sentenceStyle, 'detailed');
-  assert.deepStrictEqual(out.settings.formattingHabits, ['numbered-lists']);
+  // One "our" is too few to tell: the base perspective, and detected says so.
+  assert.strictEqual(out.settings.perspective, 'you');
+  assert.strictEqual(out.detected.perspective, null);
+  assert.strictEqual(out.detected.perspectiveMixed, false);
+  assert.strictEqual(out.settings.sentenceStyle, 'short'); // 2 sentences, 8 words on average
+  assert.deepStrictEqual(out.settings.formattingHabits, []); // the model's "numbered-lists" is not in the text
+  // Only the model's terms the text repeats: "quick" and "synergy" are not.
   assert.deepStrictEqual(out.settings.useWords, ['folks', 'heads-up']);
   assert.deepStrictEqual(out.settings.avoidWords, []);
   assert.strictEqual(out.summary, 'Casual and upbeat.');
@@ -261,5 +265,7 @@ test('the draft prompt asks for JSON only and forbids invented facts', () => {
   const p = buildDraftPrompt();
   assert.match(p, /Return ONLY one JSON object/);
   assert.match(p, /Copy them exactly from the text/);
+  // Round 4: perspective, style and habits are measured, not asked.
+  assert.doesNotMatch(p, /"perspective"/);
   assert.doesNotMatch(p, /—/);
 });

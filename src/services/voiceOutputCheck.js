@@ -104,6 +104,8 @@ function entryKey(entry) {
  * bans only itself; null when it is not a pronoun.
  */
 function pronounBan(entry, perspective) {
+  // Tracer fix: a listed "US" (capitals) is the country: it bans only itself.
+  if (String(entry || '').trim() === 'US') return null;
   const key = entryKey(entry);
   const person = FAMILY_OF.get(key);
   if (!person) return null;
@@ -120,6 +122,7 @@ function pronounBan(entry, perspective) {
 function formsOf(entry, { perspective } = {}) {
   const clean = entryKey(entry);
   if (!clean) return [];
+  if (String(entry).trim() === 'US') return ['us']; // matched as "US" only (findWords)
   const ban = pronounBan(clean, perspective);
   if (ban === 'family') return [...PRONOUN_FAMILIES[FAMILY_OF.get(clean)]];
   if (ban === 'self') return [clean];
@@ -160,8 +163,11 @@ function findWords(text, list, opts = {}) {
     seen.add(key);
     const re = entryRegex(entry, opts);
     if (!re) continue;
-    const found = t.match(re);
-    if (found && found.length) {
+    // Round 4: "US" in capitals is the country, never the pronoun "us" (the
+    // engine and the editor read it so). Only a listed "US" matches it.
+    const listedUS = entry.trim() === 'US';
+    const found = (t.match(re) || []).filter((m) => (listedUS ? m === 'US' : m !== 'US'));
+    if (found.length) {
       out.push({ word: entry.trim(), matches: [...new Set(found)], count: found.length });
     }
   }
@@ -174,7 +180,8 @@ function personCounts(text) {
   const counts = { you: 0, we: 0, they: 0 };
   for (const [person, forms] of Object.entries(PRONOUN_FAMILIES)) {
     const re = new RegExp(`(?<![\\p{L}\\p{N}'])(?:${forms.map(escapeRegExp).join('|')})(?![\\p{L}\\p{N}])`, 'giu');
-    counts[person] = (t.match(re) || []).length;
+    // Round 4: "US" in capitals is the country, not "us".
+    counts[person] = (t.match(re) || []).filter((m) => m !== 'US').length;
   }
   return counts;
 }

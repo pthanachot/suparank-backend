@@ -28,6 +28,7 @@ const zlib = require('zlib');
 const { URL, domainToUnicode } = require('url');
 const dns = require('dns');
 const { assertUrlAllowed } = require('./ssrfGuard');
+const { withLock, LockBusyError } = require('./orgLock');
 const Sitemap = require('../models/Sitemap');
 const CrawlPage = require('../models/CrawlPage');
 
@@ -105,6 +106,12 @@ const defaultDeps = {
   // S6: start the next queued crawl of the org when one ends. Tests that don't
   // exercise the queue may turn it off so no DB work outlives the test.
   autoDrain: true,
+  // A drain that failed (a jammed crawl lock, a database error) tries again
+  // after this many ms instead of waiting for the per-minute sweep.
+  drainRetryMs: 10000,
+  // The per-org crawl lock: a dead holder frees it after ttlMs; a caller
+  // waits up to waitMs. Tests shorten the wait.
+  crawlLock: { ttlMs: 30000, waitMs: 20000 },
   // S14: change / failure notifications. Overridable so tests can observe them.
   notify: null,
 };
@@ -712,8 +719,8 @@ function isTransientSitemapFailure(f) {
   return SITEMAP_TRANSIENT_STATUSES.has(f.status) && !f.guess;
 }
 
-/** Fetch and parse one sitemap document. Never throws. */
-async function fetchSitemapDoc(url) {
+/** Fetch one sitemap document as text. Never throws. */
+async function fetchSitemapDocOnce(url) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
@@ -737,12 +744,83 @@ async function fetchSitemapDoc(url) {
     }
     // Parsed by readSitemaps, which knows how many entries this file may add.
     const text = await readBodyText(res);
-    return { kind: 'text', text, children: [], entries: [], status, finalUrl, blockedBy: null };
+    return { kind: 'text', text, children: [], entries: [], status, finalUrl, blockedBy: null, ageSeconds: cachedAgeSeconds(res.headers) };
   } catch (err) {
     return { kind: 'failed', children: [], entries: [], status: 0, finalUrl: url, blockedBy: null, error: friendlyFetchError(err, hostOf(url)) };
   } finally {
     clearTimeout(timeout);
   }
+}
+
+// ─── Stale CDN copies (S34) ──────────────────────────────────────────────────
+// Some CDNs ignore "Cache-Control: no-cache" on the request and even the
+// site's own "no-store": The Verge's news sitemap came back with "Age: 89520"
+// (a 25-hour-old copy, 20 stories, the newest from the day before) while the
+// same URL with a cache-busting query string came back fresh ("Age: 0", 35
+// stories). A copy that a shared cache has held for more than 10 minutes is
+// fetched once more with a query string the CDN has not cached; the fresh copy
+// is used when it is a sitemap, the old one otherwise.
+const STALE_SITEMAP_AGE_S = 600;
+const CACHE_BUST_PARAM = '_sr';
+
+/** Seconds a shared cache says it has held this response ("Age"), or 0. */
+function cachedAgeSeconds(headers) {
+  const v = Number(headerOf(headers, 'age'));
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+}
+
+function withCacheBuster(url) {
+  try {
+    const u = new URL(url);
+    u.searchParams.set(CACHE_BUST_PARAM, String(Math.floor(nowMs() / 1000)));
+    return u.href;
+  } catch { return null; }
+}
+
+/** "25 hours", "40 minutes": the age of a stale copy, for a crawl note. */
+function ageText(seconds) {
+  const m = Math.round(seconds / 60);
+  if (m < 90) return `${m} minute${m === 1 ? '' : 's'}`;
+  const h = Math.round(seconds / 3600);
+  if (h < 48) return `${h} hours`;
+  return `${Math.round(seconds / 86400)} days`;
+}
+
+/** True when a fetched copy is one a shared cache has held too long (S34). */
+function isStaleCopy(doc) {
+  return !!doc && doc.kind === 'text' && doc.ageSeconds > STALE_SITEMAP_AGE_S;
+}
+
+/**
+ * `first` is a stale copy already in hand. Ask once more with a cache-busting
+ * query string and return the copy to use, with `stale: { ageSeconds,
+ * refreshed }`. Never throws. The second copy counts as fresh only when the
+ * CDN says it is young: a CDN whose cache key ignores the query string
+ * (CloudFront's default policy, Cloudflare's "ignore query string") answers
+ * with the same old object. When no fresh copy comes back, the younger of
+ * the two is used and the note says it may be missing new URLs.
+ */
+async function refreshStaleDoc(first, url) {
+  // The sitemap's own address, without the cache-buster: relative <loc>s
+  // and the "sitemaps used" list use it.
+  const base = first.finalUrl || url;
+  const busted = withCacheBuster(base);
+  const fresh = busted ? await fetchSitemapDocOnce(busted) : null;
+  const usable = !!fresh && fresh.kind === 'text' && /<(?:[\w.-]+:)?(urlset|sitemapindex)\b/i.test(fresh.text.slice(0, 4096));
+  if (usable && !(fresh.ageSeconds > STALE_SITEMAP_AGE_S)) {
+    return { ...fresh, finalUrl: base, stale: { ageSeconds: first.ageSeconds, refreshed: true } };
+  }
+  const keep = usable && fresh.ageSeconds < first.ageSeconds ? { ...fresh, finalUrl: base } : first;
+  return { ...keep, stale: { ageSeconds: keep.ageSeconds, refreshed: false } };
+}
+
+/**
+ * Fetch one sitemap document. Never throws. A copy served stale by a CDN is
+ * replaced by a fresh one when possible (S34); `stale` then says so.
+ */
+async function fetchSitemapDoc(url) {
+  const first = await fetchSitemapDocOnce(url);
+  return isStaleCopy(first) ? refreshStaleDoc(first, url) : first;
 }
 
 /**
@@ -776,6 +854,7 @@ async function readSitemaps(seedUrls, { sameSite, maxDocs = MAX_SITEMAP_DOCS, ma
   let skippedDocs = 0;
   const readUrls = [];    // sitemap files parsed this time (urlset or index)
   const skippedUrls = []; // sitemap files left unread (budget / depth)
+  const staleDocs = [];   // S34: files a CDN served from an old cached copy
   let urlCount = 0;
   let exact = true;
 
@@ -793,6 +872,7 @@ async function readSitemaps(seedUrls, { sameSite, maxDocs = MAX_SITEMAP_DOCS, ma
 
     const results = new Array(todo.length).fill(null);
     const processDoc = (u, i, fetched) => {
+      if (fetched && fetched.stale) staleDocs.push({ url: u, ageSeconds: fetched.stale.ageSeconds, refreshed: fetched.stale.refreshed });
       // This file's share of the budget still left in this level.
       const docsLeft = todo.length - i;
       const share = Math.max(1, Math.floor((maxUrls - urlCount) / docsLeft));
@@ -847,7 +927,13 @@ async function readSitemaps(seedUrls, { sameSite, maxDocs = MAX_SITEMAP_DOCS, ma
         skippedUrls.push(...chunk.map((c2) => c2.u));
         continue;
       }
-      const docs = await Promise.all(chunk.map(({ u }) => (prefetched && prefetched.has(u) ? prefetched.get(u) : fetchSitemapDoc(u))));
+      const docs = await Promise.all(chunk.map(({ u }) => {
+        const given = prefetched && prefetched.has(u) ? prefetched.get(u) : null;
+        if (!given) return fetchSitemapDoc(u);
+        // A start file a CDN served stale: only the cache-busted request is
+        // made, and the copy in hand is kept if it fails (S34).
+        return isStaleCopy(given) ? refreshStaleDoc(given, u) : given;
+      }));
       chunk.forEach(({ u, i }, j) => processDoc(u, i, docs[j]));
     }
 
@@ -875,7 +961,7 @@ async function readSitemaps(seedUrls, { sameSite, maxDocs = MAX_SITEMAP_DOCS, ma
     level = interleave(childGroups);
   }
 
-  return { lists, urlCount, exact, docsRead, skippedDocs, failed, readUrls, skippedUrls };
+  return { lists, urlCount, exact, docsRead, skippedDocs, failed, readUrls, skippedUrls, staleDocs };
 }
 
 // Round-robin merge: [a1,a2],[b1] → [a1,b1,a2]. Spreads the page cap across
@@ -1078,10 +1164,13 @@ function detectChallengeHeaders(headers) {
 function detectBotProtection(status, headers, body) {
   const marked = detectChallengeHeaders(headers);
   if (marked) return marked;
-  // Imperva's challenge / block page, which it may serve with a 200.
+  // Challenge pages served with a 200: Imperva's, and Sucuri's JavaScript
+  // check ("You are being redirected...", a script that sets a cookie and
+  // reloads). Ordinary pages behind Sucuri never carry its script variable.
   if (status >= 200 && status < 300) {
     const head = String(body || '').slice(0, 30000).toLowerCase();
     if (head.includes('request unsuccessful. incapsula incident id')) return 'Imperva';
+    if (head.includes('sucuri_cloudproxy_js')) return 'Sucuri';
     return null;
   }
   if (!(status === 403 || status === 429 || status === 503)) return null;
@@ -1442,20 +1531,113 @@ async function maxPagesForOrg(organizationId) {
 }
 
 /**
- * Start the org's oldest queued crawl when no crawl is running. The claim is a
- * conditional update, so two drains never start the same crawl. The crawl runs
- * in the background; this returns once it is claimed.
+ * One "may this organization start a crawl now?" decision at a time (S6
+ * retest). Counting the org's running crawls and the claim that follows used
+ * to be two separate steps: two requests a few milliseconds apart could both
+ * count "nothing running", both answer "Crawl started", and two crawls of one
+ * org then ran at once. Every path that starts or queues a crawl (Crawl Now,
+ * add, URL change, the queue drain, the scheduler) now decides under the
+ * org's crawl lock, and a claim is written as 'crawling' or 'queued' in one
+ * step, so it never shows "crawling" before it is decided. The crawl itself
+ * runs outside the lock. Lock timings: deps.crawlLock.
  */
-async function drainOrgQueue(organizationId) {
+function withCrawlLock(organizationId, fn) {
+  return withLock(`sitemap-crawl:${organizationId}`, fn, deps.crawlLock);
+}
+
+// The fields that put a claimed sitemap in the queue. An update pipeline, so
+// a sitemap that was already waiting keeps its place (its first queuedAt),
+// what queued it first (a Crawl Now queued behind the 03:00 run stays a manual
+// crawl when the scheduler reaches it), its priority and the status it came
+// from. All are cleared when a crawl starts. Every expression reads the
+// document as it was before this update.
+const REST_STATUSES = ['idle', 'completed', 'error', 'blocked'];
+function queuedSet(trigger) {
+  return [{ $set: {
+    crawlStatus: 'queued',
+    crawlProgress: 0,
+    crawlError: null,
+    crawlRunId: null,
+    queuedAt: { $ifNull: ['$queuedAt', new Date(nowMs())] },
+    queuedTrigger: { $ifNull: ['$queuedTrigger', { $literal: trigger }] },
+    queuedPriority: { $ifNull: ['$queuedPriority', { $literal: trigger === 'schedule' ? 1 : 0 }] },
+    queuedFrom: {
+      $ifNull: ['$queuedFrom', {
+        $cond: [{ $in: ['$crawlStatus', REST_STATUSES] }, { status: '$crawlStatus', error: '$crawlError' }, null],
+      }],
+    },
+  } }];
+}
+
+/** The order a queue runs in: people's requests first, then oldest first. */
+const QUEUE_ORDER = { queuedPriority: 1, queuedAt: 1, _id: 1 };
+
+/**
+ * S20, as the old 03:00 loop re-checked each sitemap right before crawling
+ * it: a scheduled crawl that stopped being due while it waited (switched to
+ * manual-only, or rescheduled to a later date) leaves the queue and gets back
+ * the status and message it had. Runs under the org's crawl lock, before the
+ * drain picks the next crawl.
+ */
+async function unqueueNoLongerDue(organizationId) {
+  await Sitemap.updateMany(
+    {
+      organizationId,
+      crawlStatus: 'queued',
+      queuedTrigger: 'schedule',
+      $or: [{ schedule: 'manual' }, { nextCrawlAt: null }, { nextCrawlAt: { $gt: new Date(nowMs()) } }],
+    },
+    [{ $set: {
+      crawlStatus: {
+        $cond: [
+          { $in: ['$queuedFrom.status', REST_STATUSES] }, '$queuedFrom.status',
+          { $cond: [{ $ifNull: ['$crawlCompletedAt', false] }, 'completed', 'idle'] },
+        ],
+      },
+      crawlError: { $ifNull: ['$queuedFrom.error', null] },
+      crawlProgress: { $cond: [{ $in: ['$queuedFrom.status', ['completed', 'blocked']] }, 100, 0] },
+      queuedAt: null,
+      queuedTrigger: null,
+      queuedPriority: null,
+      queuedFrom: null,
+    } }],
+  );
+}
+
+/**
+ * Must this sitemap wait? Yes while another crawl of the org runs, and also
+ * while another sitemap of the org is already waiting: oldest first, even in
+ * the moment between a crawl's end and the drain that starts the next one.
+ * `kick`: nothing runs but others wait, so a drain must be scheduled.
+ */
+async function mustWait(organizationId, exceptId) {
+  if ((await countActiveCrawls(organizationId, exceptId)) > 0) return { busy: true, kick: false };
+  const waiting = await Sitemap.exists({ organizationId, crawlStatus: 'queued', _id: { $ne: exceptId } });
+  return waiting ? { busy: true, kick: true } : { busy: false, kick: false };
+}
+
+/**
+ * Start the org's oldest queued crawl when no crawl is running. Decided under
+ * the org's crawl lock, so two drains (or a drain and a Crawl Now) never start
+ * two crawls. The crawl runs in the background; this returns once it is
+ * claimed. A drain that fails tries again after deps.drainRetryMs, up to
+ * DRAIN_RETRIES times: a lock whose holder died frees itself within 30 s,
+ * so the queue starts then, not at the next per-minute sweep.
+ */
+const DRAIN_RETRIES = 3;
+async function drainOrgQueue(organizationId, { attempt = 0 } = {}) {
   try {
     if (!organizationId) return null;
-    if ((await countActiveCrawls(organizationId)) > 0) return null;
     const runId = newRunId();
-    const next = await Sitemap.findOneAndUpdate(
-      { organizationId, crawlStatus: 'queued' },
-      { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null, crawlHeartbeatAt: new Date(), crawlRunId: runId } },
-      { sort: { queuedAt: 1, _id: 1 }, new: false },
-    );
+    const next = await withCrawlLock(organizationId, async () => {
+      if ((await countActiveCrawls(organizationId)) > 0) return null;
+      await unqueueNoLongerDue(organizationId);
+      return Sitemap.findOneAndUpdate(
+        { organizationId, crawlStatus: 'queued' },
+        { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null, crawlHeartbeatAt: new Date(), crawlRunId: runId } },
+        { sort: QUEUE_ORDER, new: false },
+      );
+    });
     if (!next) return null;
     const maxPages = await maxPagesForOrg(organizationId);
     crawlSite(next._id, { maxPages, trigger: next.queuedTrigger || 'manual', preClaimed: true, runId }).catch((err) => {
@@ -1464,6 +1646,10 @@ async function drainOrgQueue(organizationId) {
     return next._id;
   } catch (err) {
     console.error('[sitemap-crawler] queue drain failed:', err.message);
+    if (deps.autoDrain && organizationId && attempt < DRAIN_RETRIES) {
+      const t = setTimeout(() => { drainOrgQueue(organizationId, { attempt: attempt + 1 }); }, deps.drainRetryMs);
+      if (typeof t.unref === 'function') t.unref();
+    }
     return null;
   }
 }
@@ -1532,39 +1718,56 @@ async function resumeQueuedCrawls() {
  * claimable (already crawling or queued).
  */
 async function startOrQueueCrawl(filter, { maxPages = DEFAULT_MAX_PAGES, trigger = 'manual' } = {}) {
+  const head = await Sitemap.findOne(filter).select('_id organizationId').lean();
+  if (!head) return { status: null, sitemap: null };
   // A 'crawling' doc whose run stopped beating is a dead crawl (crashed
   // instance): Crawl Now may take it over instead of a 409. The new run id
   // fences off any late write from the dead run.
+  const claimFilter = {
+    ...filter,
+    $or: [
+      { crawlStatus: { $in: MANUAL_CLAIMABLE_STATUSES } },
+      ...deadOr().map((c) => ({ crawlStatus: 'crawling', ...c })),
+    ],
+  };
   const runId = newRunId();
-  const claimed = await Sitemap.findOneAndUpdate(
-    {
-      ...filter,
-      $or: [
-        { crawlStatus: { $in: MANUAL_CLAIMABLE_STATUSES } },
-        ...deadOr().map((c) => ({ crawlStatus: 'crawling', ...c })),
-      ],
-    },
-    { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null, crawlHeartbeatAt: new Date(), crawlRunId: runId } },
-    { new: true },
-  );
-  if (!claimed) return { status: null, sitemap: null };
-
-  if ((await countActiveCrawls(claimed.organizationId, claimed._id)) > 0) {
-    await Sitemap.updateOne(
-      { _id: claimed._id, crawlStatus: 'crawling', crawlRunId: runId },
-      { $set: { crawlStatus: 'queued', queuedAt: new Date(nowMs()), queuedTrigger: trigger, crawlProgress: 0, crawlRunId: null } },
-    );
-    // Two requests can claim at once and each queue behind the other: when
-    // nothing is running any more, start the oldest queued one now.
-    await drainOrgQueue(claimed.organizationId);
-    const fresh = await Sitemap.findById(claimed._id).lean();
-    return { status: fresh ? fresh.crawlStatus : 'queued', sitemap: fresh };
+  let decided;
+  try {
+    decided = await withCrawlLock(head.organizationId, async () => {
+      const { busy, kick } = await mustWait(head.organizationId, head._id);
+      const claimed = await Sitemap.findOneAndUpdate(
+        claimFilter,
+        busy
+          ? queuedSet(trigger)
+          : { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null, crawlHeartbeatAt: new Date(), crawlRunId: runId } },
+        { new: true },
+      );
+      return claimed ? { claimed, busy, kick } : null;
+    });
+  } catch (err) {
+    if (!(err instanceof LockBusyError)) throw err;
+    // The org's crawl decisions are jammed (a holder that died keeps the lock
+    // for up to 30 s): wait in the queue. The drain and the per-minute sweep
+    // start it; it is never "started" when it is not, and never dropped.
+    const queued = await Sitemap.findOneAndUpdate(claimFilter, queuedSet(trigger), { new: true });
+    if (!queued) return { status: null, sitemap: null };
+    scheduleQueueDrain(head.organizationId);
+    return { status: 'queued', sitemap: queued.toObject ? queued.toObject() : queued };
+  }
+  if (!decided) return { status: null, sitemap: null };
+  const { claimed, busy, kick } = decided;
+  const plain = claimed.toObject ? claimed.toObject() : claimed;
+  // Queued behind a running crawl (which starts the next one when it ends) or
+  // behind older queued ones (started by a drain now).
+  if (busy) {
+    if (kick) scheduleQueueDrain(head.organizationId);
+    return { status: 'queued', sitemap: plain };
   }
 
   crawlSite(claimed._id, { maxPages, trigger, preClaimed: true, runId }).catch((err) => {
     console.error('[sitemap-crawler] crawl failed:', err.message);
   });
-  return { status: 'crawling', sitemap: claimed.toObject ? claimed.toObject() : claimed };
+  return { status: 'crawling', sitemap: plain };
 }
 
 // ─── Crawl ───────────────────────────────────────────────────────────────────
@@ -1584,55 +1787,65 @@ async function crawlSite(sitemapId, {
   const startedAtMs = Date.now(); // real-clock latency for the crawl-duration metric
   const runStartMs = nowMs(); // schedule base (test clock)
 
-  // ── 1. Atomic guard: claim the crawl ──────────────────────────────────
-  // dueOnly (the cron): the list of due sitemaps was read earlier, so check
-  // again that it is still scheduled and due (switched to manual, or crawled
-  // by hand since, means skip).
-  const claimFilter = { _id: sitemapId, crawlStatus: { $in: CLAIMABLE_STATUSES } };
-  if (dueOnly) Object.assign(claimFilter, { schedule: { $ne: 'manual' }, nextCrawlAt: { $ne: null, $lte: new Date(nowMs()) } });
-  let sitemap = await Sitemap.findOneAndUpdate(
-    claimFilter,
-    { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null, crawlHeartbeatAt: new Date(), crawlRunId: newRunId() } },
-    { new: true },
-  );
-
-  if (!sitemap) {
-    // startOrQueueCrawl / the queue drain claim before calling (preClaimed).
-    // Anyone else (the cron, with ids it read earlier) finding it 'crawling'
-    // must skip: that crawl is already running.
-    sitemap = preClaimed
-      ? await Sitemap.findOne({ _id: sitemapId, crawlStatus: 'crawling', ...(runId ? { crawlRunId: runId } : {}) })
-      : null;
-    if (!sitemap) {
-      console.log(`[sitemap-crawler] skipping ${sitemapId}: not found or invalid state`);
-      emitCrawlMetric(null, startedAtMs, { status: "skipped", reason: "not_claimable", sitemapId: String(sitemapId) });
+  // ── 1. Claim the crawl, or queue it (S6) ──────────────────────────────
+  // startOrQueueCrawl and the queue drain claim before calling (preClaimed),
+  // under the org's crawl lock. Anyone else (the cron, with ids it read
+  // earlier) claims here, under the same lock: it starts only when no other
+  // crawl of the org runs, and otherwise waits as 'queued' (the old code set
+  // it back to 'idle', so a second crawl looked dropped). A sitemap already
+  // 'crawling' is skipped: that crawl is running.
+  const skip = () => {
+    console.log(`[sitemap-crawler] skipping ${sitemapId}: not found or invalid state`);
+    emitCrawlMetric(null, startedAtMs, { status: "skipped", reason: "not_claimable", sitemapId: String(sitemapId) });
+    return null;
+  };
+  let sitemap;
+  if (preClaimed) {
+    sitemap = await Sitemap.findOne({ _id: sitemapId, crawlStatus: 'crawling', ...(runId ? { crawlRunId: runId } : {}) });
+    if (!sitemap) return skip();
+  } else {
+    const head = await Sitemap.findById(sitemapId).select('_id organizationId').lean();
+    if (!head) return skip();
+    // dueOnly (the cron): the list of due sitemaps was read earlier, so check
+    // again that it is still scheduled and due (switched to manual, or
+    // crawled by hand since, means skip).
+    const claimFilter = { _id: sitemapId, crawlStatus: { $in: CLAIMABLE_STATUSES } };
+    if (dueOnly) Object.assign(claimFilter, { schedule: { $ne: 'manual' }, nextCrawlAt: { $ne: null, $lte: new Date(nowMs()) } });
+    let decided;
+    try {
+      decided = await withCrawlLock(head.organizationId, async () => {
+        const { busy, kick } = await mustWait(head.organizationId, head._id);
+        const claimed = await Sitemap.findOneAndUpdate(
+          claimFilter,
+          busy
+            ? queuedSet(trigger)
+            : { $set: { crawlStatus: 'crawling', crawlProgress: 0, crawlError: null, crawlHeartbeatAt: new Date(), crawlRunId: newRunId() } },
+          { new: true },
+        );
+        return claimed ? { claimed, busy, kick } : null;
+      });
+    } catch (err) {
+      if (!(err instanceof LockBusyError)) throw err;
+      decided = null;
+      // Jammed decisions: queue it; the drain and the per-minute sweep start it.
+      const queued = await Sitemap.findOneAndUpdate(claimFilter, queuedSet(trigger), { new: true });
+      if (queued) {
+        scheduleQueueDrain(queued.organizationId);
+        return null;
+      }
+    }
+    if (!decided) return skip();
+    if (decided.busy) {
+      console.log(`[sitemap-crawler] queued ${sitemapId}: another crawl of org ${head.organizationId} runs or waits`);
+      emitCrawlMetric(decided.claimed, startedAtMs, { status: "queued", reason: "concurrent_org_crawl" });
+      if (decided.kick) scheduleQueueDrain(head.organizationId);
       return null;
     }
-  }
-
-  // ── 1b. One crawl per org at a time: wait in the queue (S6) ───────────
-  // The old code released the claim to 'idle' and relied on the daily 3 AM
-  // cron, so a second crawl looked dropped. Now it waits as 'queued' and the
-  // running crawl starts it when it ends.
-  if ((await countActiveCrawls(sitemap.organizationId, sitemap._id)) > 0) {
-    await Sitemap.updateOne({ ...ownFilter(sitemap), crawlStatus: 'crawling' }, {
-      $set: {
-        crawlStatus: 'queued',
-        crawlProgress: 0,
-        crawlError: null,
-        crawlRunId: null,
-        queuedAt: sitemap.queuedAt || new Date(nowMs()),
-        queuedTrigger: trigger,
-      },
-    });
-    console.log(`[sitemap-crawler] queued ${sitemapId}: another crawl running for org ${sitemap.organizationId}`);
-    emitCrawlMetric(sitemap, startedAtMs, { status: "queued", reason: "concurrent_org_crawl" });
-    scheduleQueueDrain(sitemap.organizationId); // the running one may have just ended
-    return null;
+    sitemap = decided.claimed;
   }
 
   await Sitemap.updateOne(ownFilter(sitemap), {
-    $set: { lastAttemptAt: new Date(nowMs()), queuedAt: null, queuedTrigger: null, blockedBy: null, crawlHeartbeatAt: new Date() },
+    $set: { lastAttemptAt: new Date(nowMs()), queuedAt: null, queuedTrigger: null, queuedPriority: null, queuedFrom: null, blockedBy: null, crawlHeartbeatAt: new Date() },
   });
 
   // Prove the run is alive while it works (sweepStaleCrawls reclaims a run
@@ -1803,7 +2016,9 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
     if (sitemapFileBlocked) {
       read = { lists: [], urlCount: 0, exact: true, docsRead: 0, skippedDocs: 0, failed: [], readUrls: [], skippedUrls: [] };
     } else if (mode === 'sitemap') {
-      const prefetched = new Map([[startFinal, { kind: 'text', text: startBody, status: start.statusCode, finalUrl: startFinal }]]);
+      // ageSeconds: a start file a CDN served from an old copy is refreshed
+      // by readSitemaps (S34).
+      const prefetched = new Map([[startFinal, { kind: 'text', text: startBody, status: start.statusCode, finalUrl: startFinal, ageSeconds: cachedAgeSeconds(start.headers) }]]);
       read = await readSitemaps([startFinal], { sameSite, prefetched, maxUrls: sitemapUrlBudget(maxPages) });
       // The file's text (up to 50 MB) is not needed for the rest of the crawl.
       prefetched.clear();
@@ -1869,6 +2084,11 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
       }
     }
     if (!read.exact) note(`This sitemap is very large. We read ${read.docsRead} sitemap files and ${read.urlCount.toLocaleString('en-US')} URLs and skipped the rest.`);
+    for (const s of (read.staleDocs || []).slice(0, 2)) {
+      note(s.refreshed
+        ? `The CDN in front of ${hostOf(s.url)} served a copy of ${shortUrl(s.url)} that was ${ageText(s.ageSeconds)} old, so we fetched a fresh copy and used it. Search engines may be getting the old copy too.`
+        : `The CDN in front of ${hostOf(s.url)} served a copy of ${shortUrl(s.url)} that was ${ageText(s.ageSeconds)} old, and we could not get a fresher one. New URLs may be missing from this crawl.`);
+    }
 
     // Sitemap entries in round-robin order across child sitemaps (S3).
     const sitemapOrder = [];
@@ -2317,6 +2537,8 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
       removedSample: sampleOf((p) => p.diffStatus === 'removed'),
       errorSample: sampleOf((p) => p.diffStatus !== 'removed' && (p.fetchStatus === 'error' || p.fetchStatus === 'blocked')),
     };
+    // S29: everything this run found, so it can be compared with any other run.
+    if (await saveRunSnapshot(sitemap, now, live)) historyEntry.hasSnapshot = true;
     const newHistory = [historyEntry, ...(sitemap.crawlHistory || [])].slice(0, MAX_CRAWL_HISTORY);
 
     const blockedMessage = crawlBlocked
@@ -2347,8 +2569,11 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
     });
     if (!saved.matchedCount) {
       console.log(`[sitemap-crawler] ${sitemapId}: results not saved, the run no longer owns the sitemap`);
+      await deleteRunSnapshots(sitemap._id, { only: now });
       return null;
     }
+    // Snapshots live as long as their history entry.
+    await deleteRunSnapshots(sitemap._id, { keep: newHistory.map((h) => h.crawledAt) });
 
     console.log(`[sitemap-crawler] ${crawlBlocked ? 'blocked' : 'completed'} ${sitemap.label || entered}: ${checked} checked, ${stats.totalFound} pages (${stats.newUrls} new, ${stats.removedUrls} removed, ${stats.errors} errors, ${stats.redirects} redirects)`);
 
@@ -2502,6 +2727,149 @@ async function sendChangeEmail(sitemap, ws, { name, summary, rows, link }) {
   await sendEmail(emailOptions);
 }
 
+// ─── Run snapshots and comparing two runs (S29) ──────────────────────────────
+
+const MAX_SNAPSHOT_URLS = 60000;
+const gzipAsync = require('util').promisify(zlib.gzip);
+const gunzipAsync = require('util').promisify(zlib.gunzip);
+
+/** Store what a run found (non-removed rows). Never throws; false when not stored. */
+async function saveRunSnapshot(sitemap, crawledAt, rows) {
+  try {
+    const SitemapRunSnapshot = require('../models/SitemapRunSnapshot');
+    const lines = [];
+    for (const p of rows) {
+      if (lines.length >= MAX_SNAPSHOT_URLS) break;
+      if (!p || !p.url) continue;
+      lines.push(`${String(p.url).replace(/[\t\n\r]/g, ' ')}\t${p.fetchStatus || ''}\t${p.statusCode == null ? '' : p.statusCode}`);
+    }
+    const data = await gzipAsync(Buffer.from(lines.join('\n'), 'utf8'));
+    await SitemapRunSnapshot.create({
+      sitemapId: sitemap._id,
+      workspaceId: sitemap.workspaceId || null,
+      organizationId: sitemap.organizationId || null,
+      crawledAt,
+      count: lines.length,
+      data,
+    });
+    return true;
+  } catch (err) {
+    console.warn('[sitemap-crawler] run snapshot not saved (non-fatal):', err.message);
+    return false;
+  }
+}
+
+/**
+ * Delete a sitemap's run snapshots: all of them, only the one of `only`, or
+ * every one whose run is not in `keep` (crawledAt dates). Never throws.
+ */
+async function deleteRunSnapshots(sitemapId, { only = null, keep = null } = {}) {
+  try {
+    const SitemapRunSnapshot = require('../models/SitemapRunSnapshot');
+    const filter = { sitemapId };
+    if (only) filter.crawledAt = only;
+    else if (keep) filter.crawledAt = { $nin: keep.map((d) => new Date(d)) };
+    await SitemapRunSnapshot.deleteMany(filter);
+  } catch (err) {
+    console.warn('[sitemap-crawler] run snapshot cleanup failed (non-fatal):', err.message);
+  }
+}
+
+/** Map of identity key → { url, fetchStatus, statusCode } for one run, or null. */
+async function loadRunSnapshot(sitemapId, crawledAt) {
+  const SitemapRunSnapshot = require('../models/SitemapRunSnapshot');
+  const doc = await SitemapRunSnapshot.findOne({ sitemapId, crawledAt }).lean();
+  if (!doc || !doc.data) return null;
+  const raw = Buffer.isBuffer(doc.data) ? doc.data : Buffer.from(doc.data.buffer || doc.data);
+  const text = (await gunzipAsync(raw)).toString('utf8');
+  const map = new Map();
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    const [url, fetchStatus, code] = line.split('\t');
+    const key = normalizeUrl(url, url) || url;
+    map.set(key, { url, fetchStatus: fetchStatus || null, statusCode: code === '' || code == null ? null : Number(code) });
+  }
+  return map;
+}
+
+/**
+ * What changed between two runs (older `fromAt`, newer `toAt`): URLs found
+ * only in the newer run (added), only in the older run (removed), and in both
+ * with another result or status code (changed). Lists are sorted by URL and
+ * capped at `limit`; totals are exact. null when a run has no snapshot.
+ */
+async function compareRuns(sitemapId, fromAt, toAt, { limit = 200 } = {}) {
+  const [a, b] = await Promise.all([loadRunSnapshot(sitemapId, fromAt), loadRunSnapshot(sitemapId, toAt)]);
+  if (!a || !b) return null;
+  const added = [];
+  const removed = [];
+  const changed = [];
+  for (const [k, now] of b) {
+    const before = a.get(k);
+    if (!before) added.push(now.url);
+    else if (before.fetchStatus !== now.fetchStatus || before.statusCode !== now.statusCode) {
+      changed.push({
+        url: now.url,
+        before: { fetchStatus: before.fetchStatus, statusCode: before.statusCode },
+        after: { fetchStatus: now.fetchStatus, statusCode: now.statusCode },
+      });
+    }
+  }
+  for (const [k, then] of a) if (!b.has(k)) removed.push(then.url);
+  const byUrl = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+  added.sort(byUrl);
+  removed.sort(byUrl);
+  changed.sort((x, y) => byUrl(x.url, y.url));
+  return {
+    added: { total: added.length, urls: added.slice(0, limit) },
+    removed: { total: removed.length, urls: removed.slice(0, limit) },
+    changed: { total: changed.length, items: changed.slice(0, limit) },
+  };
+}
+
+// ─── The 03:00 scheduler (index.js) ──────────────────────────────────────────
+
+/**
+ * Every due sitemap goes into its organization's queue, which is stored in
+ * MongoDB, then each organization's queue starts: one crawl per organization
+ * at a time, organizations side by side. The old loop crawled an org's due
+ * sitemaps one by one in memory, so a deploy or restart in the middle left
+ * the rest for the next night; a queued sitemap is resumed at boot by
+ * sweepStaleCrawls. Returns { due, queued, orgs }.
+ */
+async function runScheduledCrawls() {
+  const due = await Sitemap.find({
+    crawlStatus: { $in: ['idle', 'completed', 'error', 'blocked'] },
+    schedule: { $ne: 'manual' }, // S20: manual-only sitemaps never auto-crawl
+    nextCrawlAt: { $ne: null, $lte: new Date(nowMs()) },
+  }).select('_id organizationId').lean();
+  const orgs = new Map();
+  let queued = 0;
+  for (const s of due) {
+    try {
+      // Queueing starts nothing, so it needs no lock: the drain decides.
+      // Re-checked here: it may have been crawled by hand or switched to
+      // manual since the list was read.
+      const q = await Sitemap.findOneAndUpdate(
+        {
+          _id: s._id,
+          crawlStatus: { $in: ['idle', 'completed', 'error', 'blocked'] },
+          schedule: { $ne: 'manual' },
+          nextCrawlAt: { $ne: null, $lte: new Date(nowMs()) },
+        },
+        queuedSet('schedule'),
+        { new: true },
+      );
+      if (q) { queued++; orgs.set(String(q.organizationId), q.organizationId); }
+    } catch (err) {
+      console.error(`[sitemap-crawler] could not queue scheduled crawl ${s._id}:`, err.message);
+    }
+  }
+  for (const orgId of orgs.values()) await drainOrgQueue(orgId);
+  if (due.length) console.log(`[sitemap-crawler] scheduler: ${due.length} due, ${queued} queued across ${orgs.size} organization(s)`);
+  return { due: due.length, queued, orgs: orgs.size };
+}
+
 // ─── Export (S2, S3, S12, S13) ───────────────────────────────────────────────
 
 /** A page that belongs in an XML sitemap: a live, indexable, self-canonical page. */
@@ -2629,6 +2997,9 @@ module.exports = {
   drainOrgQueue,
   resumeQueuedCrawls,
   sweepStaleCrawls,
+  runScheduledCrawls,
+  compareRuns,
+  deleteRunSnapshots,
   scheduledAfter,
   nextSchedulerRun,
   generateSitemapXml,

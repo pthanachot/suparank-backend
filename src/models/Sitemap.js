@@ -58,6 +58,9 @@ const crawlHistoryEntrySchema = new mongoose.Schema({
   newSample: { type: [String], default: undefined },
   removedSample: { type: [String], default: undefined },
   errorSample: { type: [String], default: undefined },
+  // S29: a SitemapRunSnapshot of this run exists, so it can be compared with
+  // another run. Absent on runs crawled before comparison was added.
+  hasSnapshot: { type: Boolean, default: undefined },
 }, { _id: false });
 
 // ─── Main schema ──────────────────────────────────────────────────────────────
@@ -97,6 +100,17 @@ const sitemapSchema = new mongoose.Schema({
   // What started the queued crawl ('manual' | 'schedule' | 'initial'), so the
   // drained run keeps the right nextCrawlAt rule (S20).
   queuedTrigger: { type: String, default: null },
+  // 0 = a person asked for it (Crawl Now, a new sitemap, a URL change),
+  // 1 = the 03:00 scheduler. The queue runs 0 before 1, oldest first in each,
+  // so a click never waits behind a whole nightly batch.
+  queuedPriority: { type: Number, default: null },
+  // The status and message a scheduled crawl had when it was queued. Restored
+  // if it stops being due while it waits (switched to manual-only, or
+  // rescheduled), as the old loop's re-check left such a sitemap untouched.
+  queuedFrom: {
+    type: new mongoose.Schema({ status: { type: String, default: null }, error: { type: String, default: null } }, { _id: false }),
+    default: null,
+  },
   // Plain language only (S11): never SSRF/Mongoose/library text.
   crawlError: { type: String, default: null },
   // Bot-protection vendor when crawlStatus is 'blocked' (S5).

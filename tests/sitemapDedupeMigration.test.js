@@ -20,7 +20,10 @@ const { dedupeSitemaps } = require('../src/scripts/dedupeSitemaps');
 
 const oid = () => new mongoose.Types.ObjectId();
 
-before(async () => { await connect(); }, { timeout: 120000 });
+// Wait for Mongoose's own first index build: left running in the background,
+// it could finish after a test dropped the indexes and bring the unique index
+// back mid-test (seen as a rare E11000 when many suites run at once).
+before(async () => { await connect(); await Sitemap.init(); }, { timeout: 120000 });
 after(async () => { await disconnect(); });
 // Drop indexes too, so a prior test's unique index doesn't reject the duplicate
 // fixtures the next test needs to seed.

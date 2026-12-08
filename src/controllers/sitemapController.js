@@ -7,6 +7,9 @@ const { isPrivateIp, isBlockedHostname } = require('../services/ssrfGuard');
 const { withLock, LockBusyError } = require('../services/orgLock');
 const {
   startOrQueueCrawl,
+  drainOrgQueue,
+  compareRuns,
+  deleteRunSnapshots,
   generateSitemapXml,
   generateCsv,
   isExportablePage,
@@ -219,7 +222,10 @@ function presentLabel(label) {
 }
 
 function presentSitemap(doc) {
-  return doc ? { ...doc, label: presentLabel(doc.label), crawlError: presentCrawlError(doc.crawlError) } : doc;
+  if (!doc) return doc;
+  // queuedFrom / queuedPriority are the queue's own bookkeeping.
+  const { queuedFrom: _from, queuedPriority: _priority, ...rest } = doc;
+  return { ...rest, label: presentLabel(doc.label), crawlError: presentCrawlError(doc.crawlError) };
 }
 
 // Rows saved by the old crawler carry invented metadata (the crawl date,
@@ -288,12 +294,19 @@ const createSitemap = async (req, res) => {
         resolvedUrl: finalUrl && keys[1] && keys[1] !== keys[0] ? finalUrl : null,
         sourceType: isSitemapFilePath(url) ? 'sitemap' : 'site',
         nextCrawlAt: nextCrawlFor(schedule),
+        // S6 retest: a new sitemap is born waiting for its first crawl, so it
+        // never shows "Never crawled" / Idle, even for a moment, while other
+        // adds of the org are being processed.
+        crawlStatus: 'queued',
+        queuedAt: new Date(),
+        queuedTrigger: 'initial',
+        queuedPriority: 0, // a person asked for it: ahead of the 03:00 batch
       });
     });
 
-    // Start the first crawl now, or queue it behind the org's running crawl.
-    const maxPages = config.maxCrawlPages ?? 500;
-    await startOrQueueCrawl({ _id: sitemap._id }, { maxPages, trigger: 'initial' });
+    // Start the first crawl now (oldest queued first), or leave it queued
+    // behind the org's running crawl, which starts it when it ends.
+    await drainOrgQueue(orgId);
     const fresh = await Sitemap.findById(sitemap._id).lean();
     res.status(201).json({ sitemap: presentSitemap(fresh || (sitemap.toObject ? sitemap.toObject() : sitemap)) });
   } catch (err) {
@@ -396,6 +409,7 @@ const updateSitemap = async (req, res) => {
 
     if (urlChanged) {
       await CrawlPage.deleteMany({ sitemapId: updated._id });
+      await deleteRunSnapshots(updated._id); // the history they belong to was cleared
       const { config } = await tierService.getOrgTierConfig(req.workspace.organizationId);
       await startOrQueueCrawl({ _id: updated._id }, { maxPages: config.maxCrawlPages ?? 500, trigger: 'initial' });
       try { require('../services/benchmarkToContentBrief').invalidateLinksCache(req.workspace._id); } catch { /* best effort */ }
@@ -451,8 +465,9 @@ const deleteSitemap = async (req, res) => {
 
     if (!result) return res.status(404).json({ error: 'Sitemap not found' });
 
-    // Also delete all crawl pages for this sitemap
+    // Also delete all crawl pages and run snapshots for this sitemap
     await CrawlPage.deleteMany({ sitemapId: result._id });
+    await deleteRunSnapshots(result._id);
     try { require('../services/benchmarkToContentBrief').invalidateLinksCache(req.workspace._id); } catch { /* best effort */ }
 
     res.json({ message: 'Sitemap deleted' });
@@ -605,6 +620,41 @@ const triggerCrawl = async (req, res) => {
   }
 };
 
+// S29: compare two runs of the crawl history.
+//   GET /sitemaps/:id/compare?from=<crawledAt>&to=<crawledAt>[&limit=200]
+const compareSitemapRuns = async (req, res) => {
+  try {
+    if (!ensureValidObjectId(res, req.params.sitemapId, 'sitemap id')) return;
+    const sitemap = await Sitemap.findOne(scopeFilter(req, req.params.sitemapId)).select('crawlHistory').lean();
+    if (!sitemap) return res.status(404).json({ error: 'Sitemap not found' });
+
+    const at = (v) => (typeof v === 'string' && v.length <= 64 ? new Date(v) : null);
+    const a = at(req.query.from);
+    const b = at(req.query.to);
+    if (!a || !b || Number.isNaN(a.getTime()) || Number.isNaN(b.getTime()) || a.getTime() === b.getTime()) {
+      return res.status(400).json({ error: 'Choose two different crawls to compare.', code: 'BAD_RANGE' });
+    }
+    const [olderAt, newerAt] = a < b ? [a, b] : [b, a];
+    const runOf = (d) => (sitemap.crawlHistory || []).find((h) => h && h.crawledAt && new Date(h.crawledAt).getTime() === d.getTime());
+    const older = runOf(olderAt);
+    const newer = runOf(newerAt);
+    if (!older || !newer) {
+      return res.status(400).json({ error: "Choose two crawls from this sitemap's history.", code: 'BAD_RANGE' });
+    }
+    const noSnapshot = { error: "This crawl ran before run comparison was added, so it can't be compared.", code: 'NO_SNAPSHOT' };
+    if (!older.hasSnapshot || !newer.hasSnapshot) return res.status(409).json(noSnapshot);
+
+    const limit = Math.min(1000, Math.max(1, parseInt(req.query.limit, 10) || 200));
+    const diff = await compareRuns(sitemap._id, olderAt, newerAt, { limit });
+    if (!diff) return res.status(409).json(noSnapshot);
+    res.json({ from: olderAt.toISOString(), to: newerAt.toISOString(), limit, ...diff });
+  } catch (err) {
+    if (handleMongooseError(res, err)) return;
+    console.error('compareSitemapRuns error:', err.message);
+    res.status(500).json({ error: 'Failed to compare the crawls' });
+  }
+};
+
 // S2 / S3 / S12 / S13: XML of live, indexable, self-canonical pages with the
 // sitemap's own metadata only; CSV of every row and column. scope=sitemap
 // keeps only URLs listed in a sitemap file.
@@ -680,6 +730,7 @@ module.exports = {
   getSitemapPages,
   triggerCrawl,
   exportXml,
+  compareSitemapRuns,
   // Exposed for unit tests.
   _internals: { parseSitemapInput, siteKeyOf, findDuplicate, cleanLabel, nextCrawlFor, InputError, presentCrawlError, presentPage, presentSitemap, presentLabel },
 };

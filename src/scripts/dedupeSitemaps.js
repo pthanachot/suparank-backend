@@ -12,6 +12,7 @@
 const mongoose = require('mongoose');
 const Sitemap = require('../models/Sitemap');
 const CrawlPage = require('../models/CrawlPage');
+const SitemapRunSnapshot = require('../models/SitemapRunSnapshot');
 
 async function dedupeSitemaps() {
   const groups = await Sitemap.aggregate([
@@ -32,6 +33,7 @@ async function dedupeSitemaps() {
     if (drop.length) {
       const pageRes = await CrawlPage.deleteMany({ sitemapId: { $in: drop } });
       crawlPagesRemoved += pageRes.deletedCount || 0;
+      await SitemapRunSnapshot.deleteMany({ sitemapId: { $in: drop } });
       const smRes = await Sitemap.deleteMany({ _id: { $in: drop } });
       removed += smRes.deletedCount || 0;
     }

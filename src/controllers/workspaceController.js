@@ -330,6 +330,8 @@ const deleteWorkspace = async (req, res) => {
     if (Sitemap) {
       const sitemapIds = (await Sitemap.find({ workspaceId }, '_id').lean()).map((s) => s._id);
       if (CrawlPage && sitemapIds.length) await CrawlPage.deleteMany({ sitemapId: { $in: sitemapIds } });
+      // Each run snapshot lists every URL of the client's site.
+      if (sitemapIds.length) await require('../models/SitemapRunSnapshot').deleteMany({ sitemapId: { $in: sitemapIds } });
       await Sitemap.deleteMany({ workspaceId });
     }
     const cascadeModels = [

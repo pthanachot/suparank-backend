@@ -469,6 +469,7 @@ describe('docTooLarge and serializeDesign', () => {
     assert.deepStrictEqual(summary, {
       id: _id, name: 'Monthly', templateKey: 'seo-monthly', isDefault: true, format: 'slide-16x9',
       pageCount: 2, version: 4, createdAt: stored.createdAt, updatedAt: stored.updatedAt,
+      orgTemplate: null,
     });
     const full = svc.serializeDesign(stored, { withDoc: true });
     assert.deepStrictEqual(full.doc, svc.sanitizeDoc(stored.doc));

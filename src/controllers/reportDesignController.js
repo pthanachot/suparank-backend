@@ -9,6 +9,13 @@
  *   PATCH  /:workspaceNumber/report-designs/:designId             analysis:use
  *   DELETE /:workspaceNumber/report-designs/:designId             analysis:use
  *   POST   /:workspaceNumber/report-designs/:designId/duplicate   analysis:use
+ *   POST   /:workspaceNumber/report-designs/:designId/update-from-template   analysis:use
+ *
+ * Agency templates (v2): POST also accepts { name, orgTemplateId } (doc
+ * copied from the template server-side), and update-from-template { version }
+ * replaces a linked design's doc with its template's current doc (404
+ * { code: 'template_gone' } when the template is gone or in another org).
+ * Every design carries orgTemplate: { id, docVersion, localEdits? } | null.
  *
  * Responses: list { designs: ReportDesignSummary[] } (no docs); every other
  * success { design } (with its doc), DELETE { success: true }.
@@ -52,6 +59,8 @@ const listDesigns = _handle('List report designs', 'Failed to load designs', asy
 
 const createDesign = _handle('Create report design', 'Failed to create design', async (req, res) => {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
+  // { name, orgTemplateId }: the server copies the agency template's doc
+  // (the client doc is ignored); the template must be in this workspace's org.
   const design = await reportDesignService.createDesign({
     workspaceId: req.workspace._id,
     organizationId: req.workspace.organizationId || null,
@@ -59,12 +68,17 @@ const createDesign = _handle('Create report design', 'Failed to create design', 
     name: body.name,
     templateKey: body.templateKey,
     doc: body.doc,
+    orgTemplateId: body.orgTemplateId === undefined ? null : body.orgTemplateId,
   });
 
   auditService.fromReq(req, {
     action: 'report.design_create',
     resourceId: design.id,
-    meta: { name: design.name, templateKey: design.templateKey },
+    meta: {
+      name: design.name,
+      templateKey: design.templateKey,
+      ...(design.orgTemplate && { orgTemplateId: design.orgTemplate.id }),
+    },
   });
 
   res.status(201).json({ design });
@@ -139,6 +153,34 @@ const duplicateDesign = _handle('Duplicate report design', 'Failed to duplicate 
   res.status(201).json({ design });
 });
 
+// ─── UPDATE FROM AGENCY TEMPLATE ─────────────────────────────────
+
+const updateFromTemplate = _handle('Update report design from template', 'Failed to update the design', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  if (!Number.isInteger(body.version)) {
+    return res.status(400).json({ error: 'version must be an integer' });
+  }
+  const design = await reportDesignService.updateFromTemplate(
+    req.workspace._id,
+    req.workspace.organizationId || null,
+    req.params.designId,
+    { version: body.version },
+    req.user?.userId || null
+  );
+
+  auditService.fromReq(req, {
+    action: 'report.design_update_from_template',
+    resourceId: design.id,
+    meta: {
+      name: design.name,
+      orgTemplateId: design.orgTemplate ? design.orgTemplate.id : null,
+      docVersion: design.orgTemplate ? design.orgTemplate.docVersion : null,
+    },
+  });
+
+  res.json({ design });
+});
+
 module.exports = {
   listDesigns,
   createDesign,
@@ -146,4 +188,5 @@ module.exports = {
   updateDesign,
   deleteDesign,
   duplicateDesign,
+  updateFromTemplate,
 };

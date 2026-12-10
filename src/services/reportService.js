@@ -786,6 +786,77 @@ function _trackerSources(entries) {
 }
 
 /**
+ * Report Builder v2: per-engine counts of a (merged) view, the way
+ * _trackerEnrichment counts tracker.engines for the current view: one row
+ * per engine, `prompts` = the answers it gave, errored answers left out
+ * (an outage is not "not named"), sorted by ENGINE_ORDER then id. The caller
+ * passes results already filtered to the monitor's active prompts.
+ * Display-safe (ids and counts only): it ships to the public payload.
+ */
+function _baselineEngines(scan) {
+  const byEngine = new Map();
+  for (const r of (scan && scan.results) || []) {
+    for (const p of (r && r.platforms) || []) {
+      if (!p || p.error || typeof p.platformId !== 'string' || !p.platformId) continue;
+      let row = byEngine.get(p.platformId);
+      if (!row) {
+        row = { platformId: p.platformId, prompts: 0, mentioned: 0, cited: 0 };
+        byEngine.set(p.platformId, row);
+      }
+      row.prompts += 1;
+      if (p.mentioned) row.mentioned += 1;
+      if (p.cited) row.cited += 1;
+    }
+  }
+  const rank = (id) => {
+    const i = ENGINE_ORDER.indexOf(id);
+    return i === -1 ? ENGINE_ORDER.length : i;
+  };
+  return [...byEngine.values()].sort((a, b) => rank(a.platformId) - rank(b.platformId) || a.platformId.localeCompare(b.platformId));
+}
+
+/**
+ * Per engine, the questions it answered (errored answers out) in a list of
+ * views, one per monitor: "<monitor index>:<promptId>" keys, sorted.
+ */
+function _engineQuestions(views) {
+  const byEngine = new Map();
+  views.forEach((v, i) => {
+    for (const r of (v && v.results) || []) {
+      const pid = r && r.promptId != null ? String(r.promptId) : '';
+      for (const p of (r && r.platforms) || []) {
+        if (!p || p.error || typeof p.platformId !== 'string' || !p.platformId) continue;
+        if (!byEngine.has(p.platformId)) byEngine.set(p.platformId, []);
+        byEngine.get(p.platformId).push(`${i}:${pid}`);
+      }
+    }
+  });
+  for (const keys of byEngine.values()) keys.sort();
+  return byEngine;
+}
+
+/**
+ * Report Builder v2 (review #22): tracker.baseline.engines, comparable with
+ * tracker.engines question for question. `views` and `baseViews` are
+ * index-aligned, one per monitor: the current view and the view right after
+ * the monitor's baseline scan (null when it has none). An engine's baseline
+ * row is kept only when that engine answered exactly the same questions
+ * then as now. So "now names you" never sets 6 of 24 questions against 0 of
+ * 4 (a cron scan that asked only the due prompts), nor counts a question or
+ * a monitor added this month, nor one an engine failed to answer on one
+ * side. Null when no engine compares exactly: the key then stays absent
+ * and the builder skips the rule.
+ */
+function _comparableBaselineEngines(views, baseViews) {
+  const now = _engineQuestions(views);
+  const then = _engineQuestions(baseViews);
+  const same = (a, b) => !!a && !!b && a.length === b.length && a.every((k, i) => k === b[i]);
+  const rows = _baselineEngines({ results: baseViews.flatMap((v) => (v && v.results) || []) })
+    .filter((row) => same(now.get(row.platformId), then.get(row.platformId)));
+  return rows.length > 0 ? rows : null;
+}
+
+/**
  * Build the enriched tracker sections from each monitor's current view
  * (each active prompt's latest delivered answer, hidden competitors left
  * out). Returns null when no monitor has an answer (keys stay absent,
@@ -1038,6 +1109,12 @@ const VIEW_SCANS_CAP = 500; // defensive: dev time-scale can flood a window
 const VIEW_PROMPTS_CAP = 500;
 const VIEW_SCAN_PROJECTION = { 'results.platforms.aiResponse': 0, 'results.platforms.fanoutQueries': 0 };
 const VIEW_ANSWERS_PROJECTION = 'results.promptId results.platforms.platformId results.platforms.aiResponse';
+// The view at the baseline scan feeds engine counts only
+// (_comparableBaselineEngines): which prompt, which engine, and whether it
+// answered, named or cited the brand. Nothing else is read for it.
+const VIEW_BASELINE_PROJECTION =
+  'completedAt results.promptId results.platforms.platformId results.platforms.mentioned ' +
+  'results.platforms.cited results.platforms.error';
 
 /**
  * Ids of the scans holding each active prompt's latest delivered result
@@ -1061,9 +1138,19 @@ function _viewScanIds(scansDesc, activeIds) {
  * The monitor's view as of the period end: { results, competitorResults }
  * from buildEffectiveScan, plus the active prompt ids (null when the
  * monitor has no ready scan at all, so no extra reads are made).
+ *
+ * Report Builder v2 (review #22): with `baselineAt` (the monitor's baseline
+ * scan time), also `baseView`, the view right after that scan: each active
+ * prompt's latest delivered answer at or before it, the carry-forward the AI
+ * Tracker draws for a past scan (computeTrendData). It feeds
+ * tracker.baseline.engines only. Regression review (finding 14): the window
+ * read covers the current view's own window again (the baseline once
+ * widened it to ~120 days of full scans), and the 90 days before the
+ * baseline scan come from one slim read (VIEW_BASELINE_PROJECTION), made
+ * only when the monitor has a baseline. The current view is unchanged.
  */
-async function _loadMonitorView(tracker, latestScan, hidden, { end }) {
-  if (!latestScan) return { view: null, activeIds: null };
+async function _loadMonitorView(tracker, latestScan, hidden, { end, baselineAt = null }) {
+  if (!latestScan) return { view: null, activeIds: null, baseView: null };
   const prompts = await AiTrackerPrompt.find({
     trackerId: tracker._id,
     active: { $ne: false },
@@ -1087,18 +1174,25 @@ async function _loadMonitorView(tracker, latestScan, hidden, { end }) {
   let windowStart = oldest && oldest < end ? oldest : floor;
   if (windowStart < floor) windowStart = floor;
 
-  const base = { trackerId: tracker._id, status: 'ready' };
-  const [windowScans, recentScans] = await Promise.all([
-    AiTrackerScan.find({ ...base, completedAt: { $gte: windowStart, $lt: end } })
+  // Review #22: the view at the baseline scan needs the 90 days before it,
+  // the scan itself included ($lte, as atOrBefore). Refreshes count, as in
+  // the current view. Newest first and capped like the window.
+  const baseAt = baselineAt ? new Date(baselineAt) : null;
+  const hasBase = !!baseAt && !Number.isNaN(baseAt.getTime()) && baseAt < end;
+
+  // Ready scans of this monitor in `completedAt`, newest first.
+  const scansIn = (completedAt, limit, projection) =>
+    AiTrackerScan.find({ trackerId: tracker._id, status: 'ready', completedAt })
       .sort({ completedAt: -1 })
-      .limit(VIEW_SCANS_CAP)
-      .select(VIEW_SCAN_PROJECTION)
-      .lean(),
-    AiTrackerScan.find({ ...base, completedAt: { $lt: end } })
-      .sort({ completedAt: -1 })
-      .limit(VIEW_RECENT_SCANS)
-      .select(VIEW_SCAN_PROJECTION)
-      .lean(),
+      .limit(limit)
+      .select(projection)
+      .lean();
+  const [windowScans, recentScans, baseScans] = await Promise.all([
+    scansIn({ $gte: windowStart, $lt: end }, VIEW_SCANS_CAP, VIEW_SCAN_PROJECTION),
+    scansIn({ $lt: end }, VIEW_RECENT_SCANS, VIEW_SCAN_PROJECTION),
+    hasBase
+      ? scansIn({ $gte: new Date(baseAt.getTime() - VIEW_WINDOW_MS), $lte: baseAt }, VIEW_SCANS_CAP, VIEW_BASELINE_PROJECTION)
+      : null,
   ]);
   const byId = new Map();
   for (const s of [...(windowScans || []), ...(recentScans || [])]) {
@@ -1141,7 +1235,26 @@ async function _loadMonitorView(tracker, latestScan, hidden, { end }) {
   const view = buildEffectiveScan(carryScans, activeIds, ownBrand, hidden, {
     legacyCompetitors: latestScan.competitorResults || null,
   });
-  return { view, activeIds };
+
+  // The view at the baseline scan: the slim baseline read, plus the scans
+  // the current view already holds (no extra read; the 12 most recent can
+  // carry a slow prompt's older answer, as they do for the current view).
+  // Only engine counts read it, and read-time names never change
+  // `mentioned`, `cited` or `error`, so the slim scans are not normalized.
+  // Null when no active prompt had an answer by then.
+  let baseView = null;
+  if (hasBase) {
+    const history = new Map(byId);
+    for (const s of baseScans || []) {
+      const key = s._id ? s._id.toString() : s;
+      if (!history.has(key)) history.set(key, s);
+    }
+    const historyDesc = [...history.values()].sort(
+      (a, b) => new Date(b.completedAt || 0) - new Date(a.completedAt || 0)
+    );
+    baseView = buildEffectiveScan(historyDesc, activeIds, ownBrand, hidden, { atOrBefore: baseAt });
+  }
+  return { view, activeIds, baseView };
 }
 
 async function _aggregateTracker(workspaceId, { start, end }) {
@@ -1234,7 +1347,12 @@ async function _aggregateTracker(workspaceId, { start, end }) {
       const hidden = (Array.isArray(t.dismissedCompetitors) ? t.dismissedCompetitors : [])
         .filter((h) => typeof h === 'string' && h.trim());
       const isHidden = hidden.length > 0 ? (name) => hidden.some((h) => isSameBrand(h, name || '')) : null;
-      const { view, activeIds } = await _loadMonitorView(t, latestScan, hidden, { start, end });
+      // Report Builder v2 (review #22): also the view at the baseline scan,
+      // for tracker.baseline.engines (a refresh-only monitor's baseline run
+      // too).
+      const { view, activeIds, baseView } = await _loadMonitorView(t, latestScan, hidden, {
+        start, end, baselineAt: baselineScan ? baselineScan.completedAt : null,
+      });
       const brandName = brandDisplayName(view ? view.results : [], t.domain);
       // Low fix (L5): trend points and the baseline count the competitor
       // totals the dashboard counts (review sites and integration partners
@@ -1243,7 +1361,7 @@ async function _aggregateTracker(workspaceId, { start, end }) {
       const metricScans = [baselineScan, ...(trendScans || [])].filter(Boolean);
       if (ownBrand) normalizeScansInPlace(metricScans, ownBrand);
       for (const s of metricScans) s.competitorResults = _cleanCompetitorRows(s, ownBrand);
-      return { tracker: t, scansInPeriod, latestScan, baselineScan, trendScans, view, activeIds, hidden, isHidden, brandName, allRuns };
+      return { tracker: t, scansInPeriod, latestScan, baselineScan, trendScans, view, baseView, activeIds, hidden, isHidden, brandName, allRuns };
     })
   );
 
@@ -1333,7 +1451,15 @@ async function _aggregateTracker(workspaceId, { start, end }) {
       const c = m.baselineScan.completedAt;
       return c && (!max || c > max) ? c : max;
     }, null);
-    baseline = { ..._computeScanMetrics(merged), scannedAt };
+    // Report Builder v2: per-engine counts at the baseline, so the builder
+    // can say which engines name the client now and did not then. Review
+    // #22: counted over each monitor's carry-forward view at its baseline
+    // scan (not the raw scan, which may have asked only the due prompts), and
+    // kept per engine only when it answered the same questions as now.
+    // Absent when no engine compares; older snapshots lack it too, and the
+    // builder then skips that rule.
+    const engines = _comparableBaselineEngines(perMonitor.map((m) => m.view), perMonitor.map((m) => m.baseView));
+    baseline = { ..._computeScanMetrics(merged), scannedAt, ...(engines ? { engines } : {}) };
   }
 
   return {
@@ -2213,4 +2339,6 @@ module.exports = {
   _isPartialMonth,
   _trackerSources,
   _sourceHost,
+  // Report Builder v2: per-engine baseline counts, for unit tests.
+  _baselineEngines,
 };

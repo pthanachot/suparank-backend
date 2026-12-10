@@ -16,10 +16,10 @@
  *    requests (the handler is wired before goto with the frontend's origin);
  *    a design waits for domcontentloaded, the classic page for networkidle0;
  *    a puppeteer timeout answers 504. Puppeteer is faked.
- *  - runMonthlyReports puts the workspace's default design on the link.
+ *  - (the monthly email's default design: tests/reportDelivery.test.js)
  *
  * Real (in-memory) MongoDB for the share/public/controller paths; stubbed
- * seams for puppeteer and the cron (same harness as monthlyReportJob.test).
+ * seams for puppeteer.
  */
 const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
@@ -626,110 +626,11 @@ describe('reportPdfService.generatePdf with a design', () => {
   });
 });
 
-// ─── Monthly cron (stubbed seams) ───────────────────────────────
-
-describe('runMonthlyReports default design', () => {
-  const Subscription = require('../src/models/Subscription');
-  const WorkspaceMember = require('../src/models/WorkspaceMember');
-  const Organization = require('../src/models/Organization');
-  const User = require('../src/models/User');
-  const Workspace = require('../src/models/Workspace');
-  const emailPortalController = require('../src/controllers/emailPortalController');
-  const emailService = require('../src/utils/emailService');
-  const job = require('../src/services/monthlyReportService');
-
-  const leanQuery = (val) => ({
-    select() {
-      return this;
-    },
-    lean: async () => val,
-  });
-  const origs = {};
-  let state;
-
-  beforeEach(() => {
-    state = { rotated: [], sent: [], designLookups: [], defaultDesign: null, designError: null };
-    Object.assign(origs, {
-      subFind: Subscription.find,
-      snapFindOne: ReportSnapshot.findOne,
-      snapUpdateOne: ReportSnapshot.updateOne,
-      wmFind: WorkspaceMember.find,
-      orgFindById: Organization.findById,
-      userFindById: User.findById,
-      wsFind: Workspace.find,
-      generateSnapshot: reportService.generateSnapshot,
-      rotateShare: reportService.rotateShare,
-      applyCustomTemplate: emailPortalController.applyCustomTemplate,
-      sendEmail: emailService.sendEmail,
-      getDefaultDesignId: reportDesignService.getDefaultDesignId,
-    });
-    Subscription.find = () => leanQuery([{ organizationId: 'org1' }]);
-    Organization.findById = () => leanQuery({ _id: 'org1', ownerId: 'u1', name: 'Agency' });
-    Workspace.find = () => leanQuery([{ _id: 'ws1', name: 'Client A' }]);
-    User.findById = () => leanQuery({ email: 'owner@agency.com' });
-    WorkspaceMember.find = () => leanQuery([]);
-    ReportSnapshot.findOne = () => leanQuery(null);
-    ReportSnapshot.updateOne = async () => ({});
-    reportService.generateSnapshot = async (wsId) => ({ _id: `snap-${wsId}` });
-    reportService.rotateShare = async (reportId, opts) => {
-      state.rotated.push({ reportId, opts });
-      return { rawToken: 'tok' };
-    };
-    emailPortalController.applyCustomTemplate = async () => {};
-    emailService.sendEmail = async (o) => {
-      state.sent.push(o);
-    };
-    reportDesignService.getDefaultDesignId = async (wsId) => {
-      state.designLookups.push(wsId);
-      if (state.designError) throw state.designError;
-      return state.defaultDesign;
-    };
-  });
-  afterEach(() => {
-    Subscription.find = origs.subFind;
-    ReportSnapshot.findOne = origs.snapFindOne;
-    ReportSnapshot.updateOne = origs.snapUpdateOne;
-    WorkspaceMember.find = origs.wmFind;
-    Organization.findById = origs.orgFindById;
-    User.findById = origs.userFindById;
-    Workspace.find = origs.wsFind;
-    reportService.generateSnapshot = origs.generateSnapshot;
-    reportService.rotateShare = origs.rotateShare;
-    emailPortalController.applyCustomTemplate = origs.applyCustomTemplate;
-    emailService.sendEmail = origs.sendEmail;
-    reportDesignService.getDefaultDesignId = origs.getDefaultDesignId;
-  });
-
-  it("the emailed link carries the workspace's default design", async () => {
-    const designId = new mongoose.Types.ObjectId();
-    state.defaultDesign = designId;
-    const r = await job.runMonthlyReports({ period: '2026-11' });
-    assert.deepStrictEqual(state.designLookups, ['ws1']);
-    assert.deepStrictEqual(state.rotated, [{ reportId: 'snap-ws1', opts: { ttlDays: 90, designId } }]);
-    assert.equal(state.sent.length, 1);
-    assert.equal(r.failures, 0);
-  });
-
-  it('no default design: exactly the classic share options', async () => {
-    await job.runMonthlyReports({ period: '2026-11' });
-    assert.deepStrictEqual(state.rotated[0].opts, { ttlDays: 90 });
-  });
-
-  it('a failed design lookup never blocks the email (classic layout)', async () => {
-    state.designError = new Error('db down');
-    const realError = console.error;
-    console.error = () => {};
-    try {
-      const r = await job.runMonthlyReports({ period: '2026-11' });
-      assert.deepStrictEqual(state.rotated[0].opts, { ttlDays: 90 });
-      assert.equal(state.sent.length, 1);
-      assert.equal(r.failures, 0);
-      assert.equal(r.emailed, 1);
-    } finally {
-      console.error = realError;
-    }
-  });
-});
+// ─── Monthly email ──────────────────────────────────────────────
+// Report Builder v2 replaced the 1st-of-month runMonthlyReports with the
+// hourly tick. The default design on the emailed link (and the classic
+// layout without one) is covered in tests/reportDelivery.test.js
+// ("the emailed link").
 
 describe('getDefaultDesignId (real DB)', () => {
   it('null for a workspace without a default or a non-ObjectId id; the default id otherwise', async () => {

@@ -9,12 +9,13 @@
  *   ai-tracker/<name>-<id>/{tracker,prompts,scans}.json
  *   reports/<period>.json
  *   report-designs/<name>-<id>.json      — Report Builder layouts
+ *   monthly-email.json                   — monthly report email schedule, sends, unsubscribes
  *   keyword-research.json
  *   brand-voices.json
  *
  * Per-org wraps each workspace under workspaces/<name>-<id>/… and adds org-level
  * files (organization.json, agency-plans.json, client-subscriptions.json,
- * brand-config.json).
+ * brand-config.json, report-templates/<name>-<id>.json).
  *
  * Content is emitted three ways: Markdown (blocksToMarkdown), a standalone HTML
  * document, and the raw JSON (lossless). The whole archive is built in memory —
@@ -35,6 +36,7 @@ const Workspace = require('../models/Workspace');
 const Organization = require('../models/Organization');
 const AgencyPlan = require('../models/AgencyPlan');
 const ClientSubscription = require('../models/ClientSubscription');
+const OrgReportTemplate = require('../models/OrgReportTemplate');
 
 const { blocksToMarkdown } = require('./blocksToMarkdown');
 const brandService = require('./brandService');
@@ -44,6 +46,7 @@ const { cellInlineHtml } = require('./tableCellInline');
 const { toClientThreadMessage, presentThreadRows } = require('./threadService');
 const { foldLatin, LATIN_EXTRA } = require('./contextFs/slug');
 const { canonicalUrlOf, contentJsonLd } = require('./exportJsonLd');
+const reportEmailService = require('./reportEmailService');
 
 // ─── helpers ────────────────────────────────────────────────────────
 
@@ -330,6 +333,13 @@ async function serializeWorkspace(workspaceId, prefix = '', opts = {}) {
     entries.push({ name: `${p}report-designs/${slugify(d.name)}-${d._id}.json`, data: json(d) });
   }
 
+  // ── monthly report email (Report Builder v2): schedule, sends, unsubscribes.
+  // Outside addresses are masked except in the org export (owner/full admin).
+  const monthlyEmail = await reportEmailService.exportMonthlyEmail(workspaceId, { fullEmails: opts.orgExport === true });
+  if (monthlyEmail) {
+    entries.push({ name: `${p}monthly-email.json`, data: json(monthlyEmail) });
+  }
+
   // ── keyword research history ──
   const keywords = await KeywordResearchHistory.find({ workspaceId }).sort({ searchedAt: 1 }).lean();
   if (keywords.length) {
@@ -390,9 +400,15 @@ async function serializeOrg(orgId, opts = {}) {
   if (subs.length) entries.push({ name: 'client-subscriptions.json', data: json(subs) });
   if (brand?.config) entries.push({ name: 'brand-config.json', data: json(brand.config) });
 
+  // ── agency report templates (Report Builder, org-scoped layouts) ──
+  const reportTemplates = await OrgReportTemplate.find({ organizationId: orgId }).lean();
+  for (const t of reportTemplates) {
+    entries.push({ name: `report-templates/${slugify(t.name)}-${t._id}.json`, data: json(t) });
+  }
+
   for (const ws of workspaces) {
     const wsPrefix = `workspaces/${slugify(ws.name)}-${ws._id}/`;
-    const wsEntries = await serializeWorkspace(ws._id, wsPrefix, opts);
+    const wsEntries = await serializeWorkspace(ws._id, wsPrefix, { ...opts, orgExport: true });
     entries.push(...wsEntries);
   }
 
@@ -402,7 +418,12 @@ async function serializeOrg(orgId, opts = {}) {
       generatedBy: 'SupaRank data export (Phase 18)',
       exportedAt: new Date().toISOString(),
       organization: { id: String(org._id), name: org.name, slug: org.slug },
-      counts: { workspaces: workspaces.length, agencyPlans: plans.length, clientSubscriptions: subs.length },
+      counts: {
+        workspaces: workspaces.length,
+        agencyPlans: plans.length,
+        clientSubscriptions: subs.length,
+        reportTemplates: reportTemplates.length,
+      },
     }),
   });
 

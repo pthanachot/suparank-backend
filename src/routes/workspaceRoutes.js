@@ -13,7 +13,9 @@ const contentVoiceController = require('../controllers/contentVoiceController');
 const planController = require('../controllers/planController');
 const contextController = require('../controllers/contextController');
 const reportController = require('../controllers/reportController');
+const reportDeliveryController = require('../controllers/reportDeliveryController');
 const reportDesignController = require('../controllers/reportDesignController');
+const orgReportTemplateController = require('../controllers/orgReportTemplateController');
 const exportController = require('../controllers/exportController');
 const erasureController = require('../controllers/erasureController');
 const denyImpersonation = require('../middleware/denyImpersonation');
@@ -61,6 +63,9 @@ const perUserLimiter = (max) => rateLimit({
 });
 const syncLimiter = perUserLimiter(120);
 const scoreTermsLimiter = perUserLimiter(120);
+// Report Builder v2: a bulk "apply agency template" writes to up to 100
+// workspaces, so its own per-user bucket of 10 a minute.
+const applyTemplateLimiter = perUserLimiter(10);
 
 // Phase 6 credit-cost estimators (pull the amount from creditCosts/creditRules
 // so Option B (Free fixed-bundle → 0) and mode-aware costs apply consistently).
@@ -256,6 +261,32 @@ router.get('/:workspaceNumber/report-designs/:designId', rwr, rp('analysis', 're
 router.patch('/:workspaceNumber/report-designs/:designId', rwr, rp('analysis', 'use'), reportDesignController.updateDesign);
 router.delete('/:workspaceNumber/report-designs/:designId', rwr, rp('analysis', 'use'), reportDesignController.deleteDesign);
 router.post('/:workspaceNumber/report-designs/:designId/duplicate', rwr, rp('analysis', 'use'), reportDesignController.duplicateDesign);
+router.post('/:workspaceNumber/report-designs/:designId/update-from-template', rwr, rp('analysis', 'use'), reportDesignController.updateFromTemplate);
+
+// Agency templates (Report Builder v2): org-wide layouts reached through any
+// workspace of the org (the org is the live req.workspace.organizationId).
+// analysis:use keeps viewers and clients out; managing (create, edit,
+// delete) is further limited to the org owner or a full-access admin in the
+// controller. Free like designs (no rc or rf gate).
+router.get('/:workspaceNumber/report-templates', rwr, rp('analysis', 'use'), orgReportTemplateController.listTemplates);
+router.post('/:workspaceNumber/report-templates', rwr, rp('analysis', 'use'), orgReportTemplateController.createTemplate);
+router.get('/:workspaceNumber/report-templates/:templateId', rwr, rp('analysis', 'use'), orgReportTemplateController.getTemplate);
+router.patch('/:workspaceNumber/report-templates/:templateId', rwr, rp('analysis', 'use'), orgReportTemplateController.updateTemplate);
+router.delete('/:workspaceNumber/report-templates/:templateId', rwr, rp('analysis', 'use'), orgReportTemplateController.deleteTemplate);
+router.post('/:workspaceNumber/report-templates/:templateId/apply', applyTemplateLimiter, rwr, rp('analysis', 'use'), orgReportTemplateController.applyTemplate);
+
+// Monthly report email (Report Builder v2): schedule, contacts, approval.
+// Everyone who can see the team (members:read) sees the status; owners and
+// admins (members:manage, like share create and revoke) change settings,
+// approve, pause and resend. Clients never see it. Free (no rc or rf gate).
+router.get('/:workspaceNumber/report-email', rwr, rp('members', 'read'), reportDeliveryController.getReportEmail);
+router.put('/:workspaceNumber/report-email', rwr, rp('members', 'manage'), reportDeliveryController.updateSettings);
+router.post('/:workspaceNumber/report-email/contacts', rwr, rp('members', 'manage'), reportDeliveryController.addContact);
+router.delete('/:workspaceNumber/report-email/contacts/:email', rwr, rp('members', 'manage'), reportDeliveryController.removeContact);
+router.post('/:workspaceNumber/report-email/deliveries/:period/approve', rwr, rp('members', 'manage'), reportDeliveryController.approve);
+router.post('/:workspaceNumber/report-email/deliveries/:period/pause', rwr, rp('members', 'manage'), reportDeliveryController.pause);
+router.post('/:workspaceNumber/report-email/deliveries/:period/resume', rwr, rp('members', 'manage'), reportDeliveryController.resume);
+router.post('/:workspaceNumber/report-email/deliveries/:period/recipients/resend', rwr, rp('members', 'manage'), reportDeliveryController.resend);
 
 // AI writing under content: /api/workspace/:workspaceNumber/content/:contentNumber/ai/...
 // rejectIfDone (QA gap, server half of B28): no AI work starts on an article

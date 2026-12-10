@@ -136,6 +136,7 @@ beforeEach(() => {
     promptQueries: [],
     promptsByTracker: null,
     scanViewQueries: [],
+    scanViewSelects: [],
   };
 
   Workspace.findById = () => ({ select: () => ({ lean: async () => state.workspace }) });
@@ -231,21 +232,25 @@ beforeEach(() => {
   };
   // Phase 4 trend list: newest-first, slim projection. Fixtures store
   // newest-first arrays (the code reverses to ascending). Only the trend
-  // query filters on trigger; the view reads (window, recent, answers) are
-  // served from the fixture history.
+  // query filters on trigger; the view reads (window, recent, baseline,
+  // answers) are served from the fixture history.
   AiTrackerScan.find = (query) => {
     if (query && !('trigger' in query)) {
       state.scanViewQueries.push(query);
       const chain = {
         sort: () => chain,
         limit: () => chain,
-        select: () => chain,
+        select: (proj) => {
+          state.scanViewSelects.push({ query, proj });
+          return chain;
+        },
         lean: async () => {
           if (query._id) return []; // answers: fixtures already carry aiResponse
           const lt = query.completedAt?.$lt;
+          const lte = query.completedAt?.$lte;
           const gte = query.completedAt?.$gte;
           return fixtureScans(String(query.trackerId))
-            .filter((s) => !s.completedAt || ((!lt || s.completedAt < lt) && (!gte || s.completedAt >= gte)))
+            .filter((s) => !s.completedAt || ((!lt || s.completedAt < lt) && (!lte || s.completedAt <= lte) && (!gte || s.completedAt >= gte)))
             .sort((a, b) => new Date(b.completedAt || 0) - new Date(a.completedAt || 0));
         },
       };
@@ -1919,9 +1924,26 @@ describe('reportService worst case (Phase 9 hardening)', () => {
     assert.equal(state.scanFindOneQueries.length, MONITORS * 2); // latest + baseline
     assert.equal(state.scanTrendQueries.length, MONITORS);
     // The view (QA retest 2, N7): one prompt list + window + recent + at most
-    // one answers read per monitor.
+    // one answers read per monitor, plus (review #22) one baseline read per
+    // monitor with a baseline (all of them here).
     assert.equal(state.promptQueries.length, MONITORS);
-    assert.ok(state.scanViewQueries.length <= MONITORS * 3);
+    assert.ok(state.scanViewQueries.length <= MONITORS * 4);
+    // Regression review (finding 14): the baseline read is its own slim
+    // query, up to the baseline scan; the window read never reaches back
+    // for it, and neither read fetches answer text.
+    const baselineReads = state.scanViewSelects.filter((s) => s.query.completedAt && s.query.completedAt.$lte);
+    assert.equal(baselineReads.length, MONITORS);
+    for (const { query, proj } of baselineReads) {
+      assert.equal(query.completedAt.$lte.toISOString(), '2026-05-20T00:00:00.000Z');
+      assert.equal(typeof proj, 'string');
+      assert.ok(!proj.includes('aiResponse') && !proj.includes('brandRanking') && !proj.includes('citedUrls'));
+    }
+    const windowReads = state.scanViewSelects.filter((s) => s.query.completedAt && s.query.completedAt.$gte && s.query.completedAt.$lt);
+    assert.equal(windowReads.length, MONITORS);
+    for (const { query } of windowReads) {
+      // The 90-day floor before the period end (no prompt lastScannedAt here).
+      assert.equal(query.completedAt.$gte.toISOString(), new Date(Date.UTC(2026, 6, 1) - 90 * 86400000).toISOString());
+    }
     // Slim projection on every trend/baseline read — answers never fetched
     for (const proj of state.scanTrendProjections) {
       assert.ok(!proj.includes('aiResponse'));

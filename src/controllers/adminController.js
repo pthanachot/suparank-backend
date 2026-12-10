@@ -1775,6 +1775,8 @@ async function cascadeDeleteOrganization(orgId) {
     CreditTransaction.deleteMany({ organizationId: orgId }),
     UsageTracker.deleteMany({ organizationId: orgId }),
     Site.deleteMany({ organizationId: orgId }),
+    // Report Builder agency templates (org-scoped)
+    require('../models/OrgReportTemplate').deleteMany({ organizationId: orgId }),
   ]);
   counts.members = membersResult.deletedCount;
 

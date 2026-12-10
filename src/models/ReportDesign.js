@@ -36,6 +36,18 @@ const mongoose = require('mongoose');
  *
  * `templateKey` records which starter the design was cloned from
  * ('seo-monthly' | 'ai-visibility' | 'executive-summary' | 'blank'), or null.
+ *
+ * Agency templates (v2): a design created from (or saved as) an
+ * OrgReportTemplate is LINKED to it:
+ *   orgTemplateId          the template, or null (never put it in templateKey)
+ *   orgTemplateDocVersion  the template docVersion this design was last synced to
+ *   orgTemplateDocSig      sha1 of the doc written at that sync; the design has
+ *                          local edits when sha1(doc) differs from it
+ * `applyId` is "<templateId>:<client apply id>" of the bulk "apply to
+ * workspaces" request that created the design (null otherwise), so a reused
+ * client id for another template is a new apply. The partial unique index below makes a
+ * retried or double-submitted apply create at most one design per workspace.
+ * Deleting a template unlinks its designs (the three link fields go null).
  */
 const reportDesignSchema = new mongoose.Schema(
   {
@@ -56,6 +68,15 @@ const reportDesignSchema = new mongoose.Schema(
     doc: { type: mongoose.Schema.Types.Mixed, required: true },
     isDefault: { type: Boolean, default: false },
     version: { type: Number, default: 1 },
+    orgTemplateId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'OrgReportTemplate',
+      default: null,
+      index: true,
+    },
+    orgTemplateDocVersion: { type: Number, default: null },
+    orgTemplateDocSig: { type: String, default: null },
+    applyId: { type: String, default: null },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
@@ -74,5 +95,12 @@ const reportDesignSchema = new mongoose.Schema(
 
 // Reports home lists a workspace's designs, most recently edited first.
 reportDesignSchema.index({ workspaceId: 1, updatedAt: -1 });
+// One design per workspace per bulk apply. PARTIAL (not sparse): applyId
+// defaults to null, and a sparse unique index would still collide on the
+// nulls (same reasoning as Workspace.clientProvisionedSubId).
+reportDesignSchema.index(
+  { workspaceId: 1, applyId: 1 },
+  { unique: true, partialFilterExpression: { applyId: { $type: 'string' } } }
+);
 
 module.exports = mongoose.model('ReportDesign', reportDesignSchema);

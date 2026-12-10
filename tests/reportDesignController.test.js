@@ -186,7 +186,8 @@ describe('list + get', () => {
     assert.equal(second.id, b.id);
     for (const d of r.body.designs) {
       assert.ok(!('doc' in d), 'summaries carry no doc');
-      assert.deepStrictEqual(Object.keys(d).sort(), ['createdAt', 'format', 'id', 'isDefault', 'name', 'pageCount', 'templateKey', 'updatedAt', 'version']);
+      assert.deepStrictEqual(Object.keys(d).sort(), ['createdAt', 'format', 'id', 'isDefault', 'name', 'orgTemplate', 'pageCount', 'templateKey', 'updatedAt', 'version']);
+      assert.equal(d.orgTemplate, null, 'not linked to an agency template');
     }
   });
 

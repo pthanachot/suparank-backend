@@ -41,8 +41,13 @@ transporter.verify().then(() => {
  * verified domain sends as "Their Name <platform address>". Resolution is
  * fail-open — identity problems fall back to the platform default and the
  * email still goes out.
+ *
+ * `headers` (optional) adds extra mail headers, e.g. List-Unsubscribe and
+ * List-Unsubscribe-Post for the monthly report email (RFC 8058). String
+ * values only, CR/LF stripped (no header injection); they never replace
+ * X-Mailin-track.
  */
-const sendEmail = async ({ to, subject, html, text, fromName, replyTo, orgId }) => {
+const sendEmail = async ({ to, subject, html, text, fromName, replyTo, orgId, headers }) => {
   const defaultFrom = process.env.EMAIL_FROM || 'SupaRank <no-reply@suparank.ai>';
   let from = fromName
     ? `${fromName} <${defaultFrom.match(/<(.+)>/)?.[1] || 'no-reply@suparank.ai'}>`
@@ -74,6 +79,21 @@ const sendEmail = async ({ to, subject, html, text, fromName, replyTo, orgId }) 
     }
   }
 
+  const extraHeaders = {};
+  if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
+    for (const [name, value] of Object.entries(headers)) {
+      if (typeof value !== 'string' || !/^[A-Za-z0-9-]+$/.test(name)) continue;
+      if (name.toLowerCase() === 'x-mailin-track') continue;
+      extraHeaders[name] = value.replace(/[\r\n]+/g, ' ').trim();
+    }
+  }
+  const allHeaders = {
+    ...extraHeaders,
+    // Brevo adds an open-tracking pixel and rewrites every link through
+    // sendibt3.com unless told otherwise (see below).
+    ...(!useSupportTransport && { 'X-Mailin-track': '0' }),
+  };
+
   const mailOptions = {
     from: useSupportTransport ? `SupaRank <${process.env.SUPPORT_SMTP_USER}>` : from,
     to,
@@ -87,7 +107,7 @@ const sendEmail = async ({ to, subject, html, text, fromName, replyTo, orgId }) 
     // redirect domain inside security mail, two alt-less images, and ~1.3
     // SpamAssassin points (measured on mail-tester, 2026-08-11). Brevo-specific
     // header, so it is left off the privateemail support transport.
-    ...(!useSupportTransport && { headers: { 'X-Mailin-track': '0' } }),
+    ...(Object.keys(allHeaders).length > 0 && { headers: allHeaders }),
   };
 
   try {

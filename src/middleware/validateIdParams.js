@@ -44,6 +44,7 @@ const ID_PARAMS = [
   'promptId',
   'siteId',
   'sitemapId',
+  'templateId', // OrgReportTemplate (Report Builder agency templates)
   'uploadId',
   // Org / user / admin
   'domainId',

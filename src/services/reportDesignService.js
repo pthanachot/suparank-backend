@@ -22,8 +22,10 @@
  * maps them to JSON.
  */
 
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const ReportDesign = require('../models/ReportDesign');
+const OrgReportTemplate = require('../models/OrgReportTemplate');
 const SPEC = require('../config/reportWidgetSpec.json');
 
 const FORMATS = SPEC.formats;
@@ -239,18 +241,73 @@ function docTooLarge(doc) {
   return JSON.stringify(doc).length > LIMITS.maxDocBytes;
 }
 
+/**
+ * sha1 of the doc's JSON, as stored. Agency templates keep it as docSig (a
+ * doc write bumps docVersion only when it changes), and a linked design keeps
+ * the signature of the doc written at its last sync (orgTemplateDocSig): the
+ * design has local edits when its stored doc no longer hashes to it. Stored
+ * docs are sanitizeDoc output (fixed key order, JSON-only values) and Mongo
+ * keeps key order, so the same doc always hashes the same.
+ */
+function docSignature(doc) {
+  return crypto.createHash('sha1').update(JSON.stringify(doc === undefined ? null : doc)).digest('hex');
+}
+
 // ─── Serialization ──────────────────────────────────────────────
 
-/** Fields the Reports home needs; `doc.pages.id` is enough to count pages. */
-const SUMMARY_PROJECTION = 'name templateKey isDefault version createdAt updatedAt doc.format doc.pages.id';
+/**
+ * Fields the Reports home needs; `doc.pages.id` is enough to count pages.
+ * The agency-template link rides along (orgTemplateDocSig is only read when
+ * listDesigns works out local edits for linked designs).
+ */
+const SUMMARY_PROJECTION =
+  'name templateKey isDefault version createdAt updatedAt doc.format doc.pages.id orgTemplateId orgTemplateDocVersion';
+
+/**
+ * Format and page count of a stored doc WITHOUT sanitizing it (works on a
+ * summary projection), with the same fallbacks sanitizeDoc applies.
+ */
+function docShape(rawDoc) {
+  const raw = rawDoc && typeof rawDoc === 'object' && !Array.isArray(rawDoc) ? rawDoc : null;
+  const format = raw && typeof raw.format === 'string' && _hasOwn(FORMATS, raw.format) ? raw.format : DEFAULT_FORMAT;
+  const pages = raw && Array.isArray(raw.pages)
+    ? raw.pages.filter((p) => p && typeof p === 'object' && !Array.isArray(p))
+    : [];
+  return { format, pageCount: Math.max(1, Math.min(pages.length, LIMITS.maxPages)) };
+}
+
+/**
+ * True when a linked design's stored doc differs from the doc written at its
+ * last template sync. A linked design without a signature counts as edited
+ * (unknown), so "Update from template" always warns before replacing it.
+ */
+function hasLocalEdits(d) {
+  if (!d || typeof d.orgTemplateDocSig !== 'string') return true;
+  return docSignature(d.doc) !== d.orgTemplateDocSig;
+}
+
+/** The API `orgTemplate` link: { id, docVersion, localEdits? } or null. */
+function _serializeLink(d, localEdits) {
+  if (!d || !d.orgTemplateId) return null;
+  const link = {
+    id: String(d.orgTemplateId),
+    docVersion: Number.isInteger(d.orgTemplateDocVersion) ? d.orgTemplateDocVersion : 1,
+  };
+  if (typeof localEdits === 'boolean') link.localEdits = localEdits;
+  return link;
+}
 
 /**
  * API shape (frontend ReportDesignSummary / ReportDesign). The doc is
  * re-sanitized on the way out (idempotent), so a design saved under an older
  * widget spec still renders. Without the doc, format and pageCount come
  * from the summary projection with the same fallbacks sanitizeDoc applies.
+ *
+ * `orgTemplate` is the agency-template link or null. With the doc, its
+ * localEdits is computed from the stored doc; a summary carries it only when
+ * the caller passes `localEdits` (listDesigns does, for linked designs).
  */
-function serializeDesign(d, { withDoc = false } = {}) {
+function serializeDesign(d, { withDoc = false, localEdits } = {}) {
   const raw = d && d.doc && typeof d.doc === 'object' && !Array.isArray(d.doc) ? d.doc : null;
   let doc = null;
   let format;
@@ -260,11 +317,7 @@ function serializeDesign(d, { withDoc = false } = {}) {
     format = doc.format;
     pageCount = doc.pages.length;
   } else {
-    format = raw && typeof raw.format === 'string' && _hasOwn(FORMATS, raw.format) ? raw.format : DEFAULT_FORMAT;
-    const pages = raw && Array.isArray(raw.pages)
-      ? raw.pages.filter((p) => p && typeof p === 'object' && !Array.isArray(p))
-      : [];
-    pageCount = Math.max(1, Math.min(pages.length, LIMITS.maxPages));
+    ({ format, pageCount } = docShape(raw));
   }
   const out = {
     id: String(d._id),
@@ -276,6 +329,7 @@ function serializeDesign(d, { withDoc = false } = {}) {
     version: typeof d.version === 'number' ? d.version : 1,
     createdAt: d.createdAt || null,
     updatedAt: d.updatedAt || null,
+    orgTemplate: _serializeLink(d, withDoc && d.orgTemplateId ? hasLocalEdits(d) : localEdits),
   };
   if (withDoc) out.doc = doc;
   return out;
@@ -321,6 +375,61 @@ function _capError() {
   );
 }
 
+/** An agency template that is missing, deleted, or not in this org. */
+function _templateGone() {
+  return _error(404, 'This template was deleted.', 'template_gone');
+}
+
+/**
+ * The agency template `templateId` of `organizationId` (lean, with its doc),
+ * or 404 template_gone. The org is the LIVE Workspace.organizationId of the
+ * request (never a design's denormalized organizationId), so a template of
+ * another org is never reachable, and a personal workspace (no org) has none.
+ */
+async function loadOrgTemplate(organizationId, templateId) {
+  if (!organizationId || !_isId(organizationId) || !_isId(templateId)) throw _templateGone();
+  const t = await OrgReportTemplate.findOne({ _id: templateId, organizationId }).lean();
+  if (!t) throw _templateGone();
+  return t;
+}
+
+/** The three link fields of a design synced to `template` with `doc`. */
+function _linkFields(template, doc) {
+  return {
+    orgTemplateId: template._id,
+    orgTemplateDocVersion: Number.isInteger(template.docVersion) ? template.docVersion : 1,
+    orgTemplateDocSig: docSignature(doc),
+  };
+}
+
+const UNLINKED = { orgTemplateId: null, orgTemplateDocVersion: null, orgTemplateDocSig: null };
+
+/**
+ * Unlink every design from a template (template deleted). No version bump and
+ * no updatedAt change: the layout did not change, and bumping would hand an
+ * editor open on a linked design a false 409. Returns how many were unlinked.
+ */
+async function unlinkTemplate(templateId) {
+  if (!_isId(templateId)) return 0;
+  const res = await ReportDesign.updateMany(
+    { orgTemplateId: templateId },
+    { $set: { ...UNLINKED } },
+    { timestamps: false }
+  );
+  return res?.modifiedCount || 0;
+}
+
+/**
+ * Close the delete race: a design linked while its template was being deleted
+ * (the delete's unlink ran first) is unlinked again, so no design points at a
+ * template that is gone.
+ */
+async function _unlinkIfTemplateGone(templateId) {
+  if (await OrgReportTemplate.exists({ _id: templateId })) return false;
+  await unlinkTemplate(templateId);
+  return true;
+}
+
 /** The cheap early check: a full workspace answers 422 before any write. */
 async function _assertBelowCap(workspaceId) {
   const count = await ReportDesign.countDocuments({ workspaceId });
@@ -346,14 +455,26 @@ async function _createBelowCap(workspaceId, fields) {
   return created;
 }
 
-/** Summaries for the Reports home, most recently edited first (no docs). */
+/**
+ * Summaries for the Reports home, most recently edited first (no docs).
+ * Designs linked to an agency template also carry orgTemplate.localEdits
+ * (the card's "Update from template" confirm warns about them): only those
+ * docs are read, in a second query, so an unlinked workspace pays nothing.
+ */
 async function listDesigns(workspaceId) {
   if (!_isId(workspaceId)) return [];
   const rows = await ReportDesign.find({ workspaceId })
     .select(SUMMARY_PROJECTION)
     .sort({ updatedAt: -1, _id: -1 })
     .lean();
-  return rows.map((d) => serializeDesign(d));
+  const edits = new Map();
+  if (rows.some((d) => d.orgTemplateId)) {
+    const linked = await ReportDesign.find({ workspaceId, orgTemplateId: { $ne: null } })
+      .select('doc orgTemplateDocSig')
+      .lean();
+    for (const l of linked) edits.set(String(l._id), hasLocalEdits(l));
+  }
+  return rows.map((d) => serializeDesign(d, d.orgTemplateId ? { localEdits: edits.get(String(d._id)) } : {}));
 }
 
 async function getDesign(workspaceId, designId) {
@@ -369,10 +490,30 @@ async function designExists(workspaceId, designId) {
   return Boolean(await ReportDesign.exists({ _id: designId, workspaceId }));
 }
 
-async function createDesign({ workspaceId, organizationId = null, userId = null, name, templateKey = null, doc } = {}) {
+/**
+ * Create a design. With `orgTemplateId` (an agency template of the
+ * workspace's org) the server copies the template's doc and its
+ * baseTemplateKey, and links the design; any client doc and templateKey are
+ * ignored. A template that is missing or in another org answers 404
+ * template_gone.
+ */
+async function createDesign({
+  workspaceId,
+  organizationId = null,
+  userId = null,
+  name,
+  templateKey = null,
+  doc,
+  orgTemplateId = null,
+} = {}) {
   if (!_isId(workspaceId)) throw _error(400, 'Invalid workspace');
   const cleanName = _cleanName(name);
   if (!cleanName) throw _nameError();
+  if (orgTemplateId !== null) {
+    if (typeof orgTemplateId !== 'string' || !_isId(orgTemplateId)) throw _error(400, 'Unknown template');
+    const template = await loadOrgTemplate(organizationId, orgTemplateId);
+    return createDesignFromOrgTemplate({ workspaceId, organizationId, userId, name: cleanName, template });
+  }
   const key = templateKey; // absent -> null (destructuring default)
   if (key !== null && !TEMPLATE_KEYS.includes(key)) throw _error(400, 'Unknown template');
   const clean = sanitizeDoc(doc);
@@ -390,6 +531,101 @@ async function createDesign({ workspaceId, organizationId = null, userId = null,
     updatedBy: userId || null,
   });
   return serializeDesign(created.toObject(), { withDoc: true });
+}
+
+/**
+ * A design linked to an already-loaded agency template (its doc copied and
+ * re-sanitized, templateKey = the template's baseTemplateKey when it is a
+ * known starter). The design cap applies (422 design_limit). `applyId` tags
+ * a bulk apply: the { workspaceId, applyId } partial unique index turns a
+ * second insert for the same apply into a duplicate-key error (code 11000),
+ * which the bulk apply maps back to the design that already landed.
+ */
+async function createDesignFromOrgTemplate({
+  workspaceId,
+  organizationId = null,
+  userId = null,
+  name,
+  template,
+  applyId = null,
+}) {
+  if (!_isId(workspaceId)) throw _error(400, 'Invalid workspace');
+  const cleanName = _cleanName(name);
+  if (!cleanName) throw _nameError();
+  if (!template || !template._id) throw _templateGone();
+  const clean = sanitizeDoc(template.doc);
+  if (docTooLarge(clean)) throw _tooLargeError();
+  await _assertBelowCap(workspaceId);
+
+  const key = TEMPLATE_KEYS.includes(template.baseTemplateKey) ? template.baseTemplateKey : null;
+  const created = await _createBelowCap(workspaceId, {
+    organizationId: organizationId || null,
+    name: cleanName,
+    templateKey: key,
+    doc: clean,
+    isDefault: false,
+    version: 1,
+    ..._linkFields(template, clean),
+    applyId: typeof applyId === 'string' ? applyId : null,
+    createdBy: userId || null,
+    updatedBy: userId || null,
+  });
+  const out = created.toObject();
+  if (await _unlinkIfTemplateGone(template._id)) Object.assign(out, UNLINKED);
+  return serializeDesign(out, { withDoc: true });
+}
+
+/**
+ * "Update from template": replace a linked design's doc with its agency
+ * template's current doc. Optimistic like updateDesign (`version` must be
+ * the version the client loaded; a stale one answers 409 version_conflict
+ * with the current version). Name, isDefault and share links are kept; the
+ * link is reset to the template's current docVersion and the signature of
+ * the doc written, so the design has no local edits afterwards.
+ * 404 template_gone when the design is not linked, or its template was
+ * deleted or is not in the workspace's live org (a moved workspace).
+ */
+async function updateFromTemplate(workspaceId, organizationId, designId, input = {}, userId = null) {
+  const body = input && typeof input === 'object' ? input : {};
+  const { version } = body;
+  if (!Number.isInteger(version)) throw _error(400, 'version must be an integer');
+  if (!_isId(workspaceId) || !_isId(designId)) throw _notFound();
+
+  const current = await ReportDesign.findOne({ _id: designId, workspaceId })
+    .select('orgTemplateId version')
+    .lean();
+  if (!current) throw _notFound();
+  if (!current.orgTemplateId) throw _templateGone();
+  const template = await loadOrgTemplate(organizationId, current.orgTemplateId);
+  const clean = sanitizeDoc(template.doc);
+  if (docTooLarge(clean)) throw _tooLargeError();
+
+  const updated = await ReportDesign.findOneAndUpdate(
+    // The link is part of the filter: a design re-linked or unlinked since
+    // it was read is not overwritten with the wrong template.
+    { _id: designId, workspaceId, version, orgTemplateId: current.orgTemplateId },
+    {
+      $set: { doc: clean, ..._linkFields(template, clean), updatedBy: userId || null },
+      $inc: { version: 1 },
+    },
+    { new: true }
+  ).lean();
+
+  if (!updated) {
+    const now = await ReportDesign.findOne({ _id: designId, workspaceId }).select('version orgTemplateId').lean();
+    if (!now) throw _notFound();
+    // Same version but no link: the template was deleted meanwhile.
+    if (now.version === version && !now.orgTemplateId) throw _templateGone();
+    const err = _error(
+      409,
+      'This design changed in another tab. Reload to see the latest version.',
+      'version_conflict'
+    );
+    err.version = now.version;
+    throw err;
+  }
+  if (await _unlinkIfTemplateGone(template._id)) Object.assign(updated, UNLINKED);
+  return serializeDesign(updated, { withDoc: true });
 }
 
 /**
@@ -514,7 +750,10 @@ async function deleteDesign(workspaceId, designId) {
 
 /**
  * Copy of a design in the same workspace: "<name> copy" (cut to nameMax),
- * never the monthly default, version 1. The design cap applies.
+ * never the monthly default, version 1. The design cap applies. A copy of a
+ * linked design stays linked to the same agency template (same docVersion
+ * and sync signature, so the same local-edit state); it never inherits the
+ * source's applyId (that tags the bulk apply's own design only).
  */
 async function duplicateDesign(workspaceId, designId, { userId = null, organizationId } = {}) {
   if (!_isId(workspaceId) || !_isId(designId)) throw _notFound();
@@ -531,6 +770,11 @@ async function duplicateDesign(workspaceId, designId, { userId = null, organizat
     doc: sanitizeDoc(src.doc),
     isDefault: false,
     version: 1,
+    ...(src.orgTemplateId && {
+      orgTemplateId: src.orgTemplateId,
+      orgTemplateDocVersion: Number.isInteger(src.orgTemplateDocVersion) ? src.orgTemplateDocVersion : null,
+      orgTemplateDocSig: typeof src.orgTemplateDocSig === 'string' ? src.orgTemplateDocSig : null,
+    }),
     createdBy: userId || null,
     updatedBy: userId || null,
   });
@@ -595,11 +839,18 @@ module.exports = {
   emptyDoc,
   sanitizeDoc,
   docTooLarge,
+  docSignature,
+  docShape,
+  hasLocalEdits,
   serializeDesign,
   listDesigns,
   getDesign,
   designExists,
   createDesign,
+  createDesignFromOrgTemplate,
+  loadOrgTemplate,
+  unlinkTemplate,
+  updateFromTemplate,
   updateDesign,
   setDefault,
   deleteDesign,
@@ -607,6 +858,8 @@ module.exports = {
   getDefaultDesignId,
   getDesignForShare,
   getDesignFormat,
+  // Shared with orgReportTemplateService (same name rule as designs).
+  cleanName: _cleanName,
   // Exposed for unit tests.
   _uniqueId,
   _normalizeTheme,

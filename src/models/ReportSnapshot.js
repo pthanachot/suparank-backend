@@ -38,7 +38,8 @@ const mongoose = require('mongoose');
  *                       // zeros for scanless gaps); baseline = last pre-period scan,
  *                       // flagged in trend and merged for delta anchoring. ≤31
  *                       // points/monitor (true count in monitorsDetail.scansInPeriod).
- *                       baseline?: { visibility, mentionRate, shareOfVoice, scannedAt },
+ *                       baseline?: { visibility, mentionRate, shareOfVoice, scannedAt,
+ *                                    engines?: [{ platformId, prompts, mentioned, cited }] (v2) },
  *                       trend?: [{ monitor?, date, visibility, mentionRate, shareOfVoice,
  *                                  citationRate, sentiment, baseline?: true }],
  *                       // ≤3 AI-visibility actions, each naming the prompt and holding

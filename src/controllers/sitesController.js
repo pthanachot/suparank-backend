@@ -111,10 +111,20 @@ function sendNotConfigured(res) {
   });
 }
 
-function sendBadState(res) {
+/**
+ * GA4 shares this callback (decision 2). When the refused flow is known to be
+ * a GA4 one, the body names it (product 'ga4') so the Next route sends the
+ * user back with &product=ga4; GSC refusals keep their shape.
+ */
+function productField(product) {
+  return product === 'ga4' ? { product: 'ga4' } : {};
+}
+
+function sendBadState(res, product) {
   return res.status(400).json({
     error: 'This Google sign-in link is not valid or has expired. Start the connection again.',
     code: 'GSC_BAD_STATE',
+    ...productField(product),
   });
 }
 
@@ -316,10 +326,16 @@ const handleGscCallback = async (req, res) => {
     !safeEqual(nonce, payload.nonce || '') ||
     String(payload.userId || '') !== String(req.user.userId)
   ) {
-    return sendBadState(res);
+    return sendBadState(res, gscService.stateProduct(payload));
   }
 
-  if (!(await ensureStillOrgWideManager(res, payload.orgId, req.user.userId))) return;
+  const product = gscService.stateProduct(payload);
+  if (!(await ensureStillOrgWideManager(res, payload.orgId, req.user.userId, product))) return;
+
+  // GA4 SPEC decision 2: GA4 shares this callback; its state says product 'ga4'.
+  if (product === 'ga4') {
+    return require('./ga4Controller').completeGa4Callback(req, res, code, payload);
+  }
 
   let result;
   try {
@@ -330,18 +346,21 @@ const handleGscCallback = async (req, res) => {
   return finishConnect(req, res, payload, result);
 };
 
-function sendForbiddenOrg(res) {
+function sendForbiddenOrg(res, product) {
   return res.status(403).json({
-    error: 'You can no longer manage Google Search Console for this organization.',
+    error: product === 'ga4'
+      ? 'You can no longer manage Google Analytics for this organization.'
+      : 'You can no longer manage Google Search Console for this organization.',
     code: 'GSC_FORBIDDEN_ORG',
+    ...productField(product),
   });
 }
 
 /** Decision 6: the caller must still be an org-wide manager. Sends 403/500 when not. */
-async function ensureStillOrgWideManager(res, orgId, userId) {
+async function ensureStillOrgWideManager(res, orgId, userId, product) {
   try {
     if (await isOrgWideManager(orgId, userId)) return true;
-    sendForbiddenOrg(res);
+    sendForbiddenOrg(res, product);
   } catch (err) {
     console.error('handleGscCallback: permission check failed:', err.message);
     res.status(500).json({ error: 'Permission check failed' });
@@ -435,6 +454,8 @@ async function claimPendingGrant(req, res) {
   }
   if (!pending) return sendBadState(res);
   const payload = pending.statePayload || {};
+  // The parked state's product, so every refusal below can name GA4.
+  const product = gscService.stateProduct(payload);
   const expired = !(pending.expiresAt instanceof Date && pending.expiresAt.getTime() > Date.now());
   if (
     expired ||
@@ -445,7 +466,7 @@ async function claimPendingGrant(req, res) {
     // A refused or expired ticket is burned: the grant is discarded (revoked
     // only when no connection shares the Google account), never left behind.
     await discardPendingGrant(pending._id, expired ? 'expired' : 'refused');
-    return sendBadState(res);
+    return sendBadState(res, product);
   }
 
   let allowed;
@@ -457,9 +478,11 @@ async function claimPendingGrant(req, res) {
   }
   if (!allowed) {
     await discardPendingGrant(pending._id, 'refused');
-    return sendForbiddenOrg(res);
+    return sendForbiddenOrg(res, product);
   }
 
+  // GA4 SPEC decision 2: a parked GA4 grant is stored as a GA4 connection.
+  const isGa4 = product === 'ga4';
   let result;
   let exchanged = null;
   try {
@@ -468,16 +491,19 @@ async function claimPendingGrant(req, res) {
       _id: pending._id,
       expiresAt: { $gt: new Date() },
     }).lean();
-    if (!claimed) return sendBadState(res);
+    if (!claimed) return sendBadState(res, product);
     const tokens = JSON.parse(GscConnection.decrypt(claimed.tokens));
     exchanged = { tokens, googleEmail: claimed.googleEmail || null, googleSub: claimed.googleSub || null };
-    result = await gscService.storeExchangedGrant(payload, exchanged, req.user.userId);
+    result = isGa4
+      ? await require('../services/ga4Service').storeExchangedGrant(payload, exchanged, req.user.userId)
+      : await gscService.storeExchangedGrant(payload, exchanged, req.user.userId);
   } catch (err) {
     // The row is gone and nothing was stored: discard the grant (a stored
     // connection on the same account makes discardExchangedGrant keep it).
     if (exchanged) await gscService.discardExchangedGrant(exchanged);
-    return sendExchangeError(res, err);
+    return isGa4 ? require('./ga4Controller').sendExchangeError(res, err) : sendExchangeError(res, err);
   }
+  if (isGa4) return require('./ga4Controller').finishGa4Connect(req, res, payload, result);
   return finishConnect(req, res, payload, result);
 }
 
@@ -492,6 +518,7 @@ async function readSignedStatePayload(state) {
     nonce: json.nonce,
     exp: json.exp,
     returnOrigin: returnOrigin || null,
+    product: gscService.stateProduct(json),
   };
 }
 
@@ -531,11 +558,15 @@ const gscHop = async (req, res) => {
     return res.status(500).json({ error: 'OAuth exchange failed', code: 'GSC_EXCHANGE_FAILED' });
   }
 
+  // GA4 SPEC decision 2: a GA4 state is exchanged for the GA4 scope.
+  const isGa4 = payload.product === 'ga4';
   let exchanged;
   try {
-    exchanged = await gscService.exchangeCode(code);
+    exchanged = isGa4
+      ? await require('../services/ga4Service').exchangeCode(code)
+      : await gscService.exchangeCode(code);
   } catch (err) {
-    return sendExchangeError(res, err);
+    return isGa4 ? require('./ga4Controller').sendExchangeError(res, err) : sendExchangeError(res, err);
   }
 
   try {
@@ -617,7 +648,7 @@ async function finishConnect(req, res, payload, result) {
     impersonatedBy: req.user.impersonatedBy || null,
   });
 
-  res.json({ success: true, properties, workspaceNumber: payload.workspaceNumber });
+  res.json({ success: true, product: 'gsc', properties, workspaceNumber: payload.workspaceNumber });
 }
 
 /**
@@ -635,11 +666,15 @@ const getStateOrigin = async (req, res) => {
     // The signature is valid, so the payload is ours: read its workspace
     // number for the redirect (U14). Same encoding as gscService's state.
     let workspaceNumber = null;
+    let product = 'gsc';
     try {
       const json = JSON.parse(Buffer.from(state.split('.')[0], 'base64url').toString('utf8'));
       if (json && /^\d+$/.test(String(json.workspaceNumber))) workspaceNumber = String(json.workspaceNumber);
+      product = gscService.stateProduct(json);
     } catch { /* optional */ }
-    res.json({ returnOrigin: returnOrigin || null, workspaceNumber });
+    // GA4 SPEC decision 2: only a GA4 flow says so, so the Next route can send
+    // its errors with &product=ga4. GSC answers keep their shape.
+    res.json({ returnOrigin: returnOrigin || null, workspaceNumber, ...(product === 'ga4' ? { product } : {}) });
   } catch (err) {
     return sendBadState(res);
   }
@@ -1020,6 +1055,8 @@ const deleteSite = async (req, res) => {
         console.error('deleteSite: workspace GSC purge incomplete:', err.message);
       }
     }
+    // GA4 / Bing links and IndexNow rows of this site (ints SPEC decision 12). Never throws.
+    await require('../services/integrationsPurge').deleteSiteIntegrations(site._id);
     auditService.fromReq(req, {
       action: 'site.delete',
       resource: 'site',
@@ -1238,6 +1275,8 @@ module.exports = {
   getDeclining,
   getTopPages,
   getStrikingDistance,
+  // Shared with ga4Controller (same white-label origin rule)
+  resolveReturnOrigin,
   // exported for tests
   DATE_RANGES,
   GSC_ERROR_STATUS,

@@ -346,6 +346,8 @@ const deleteWorkspace = async (req, res) => {
       const Model = mongoose.models[name];
       if (Model) await Model.deleteMany(filter);
     }
+    // GA4 / Bing links and IndexNow rows of its sites (ints SPEC decision 12). Never throws.
+    await require('../services/integrationsPurge').deleteWorkspaceIntegrations([workspace._id]);
     // Search Console rows: Site, GscPeriodStat and the GSC-derived Opportunity
     // and ContentOutcome rows of this workspace (decision 19).
     await gscPurge.deleteWorkspaceGscData([workspace._id]);

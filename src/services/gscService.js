@@ -368,14 +368,20 @@ function getOAuth2Client(redirectUri) {
   );
 }
 
+// Google products that share this OAuth client, the HMAC state, the nonce
+// cookie and the /api/gsc/callback redirect URI. The callback dispatches on
+// the state's product (GA4 SPEC decision 2).
+const OAUTH_PRODUCTS = new Set(['gsc', 'ga4']);
+
 /**
- * Consent URL bound to one org, one user and a 10-minute window. The nonce
- * goes back to the caller (the Next proxy keeps it in an httpOnly cookie);
- * verifyState requires it again at the callback.
+ * Signed OAuth state + nonce for one org, one user and a 10-minute window.
+ * Shared by the GSC and GA4 consent URLs; `product` says which one the
+ * callback must complete.
  */
-function generateAuthUrl(orgId, workspaceNumber, { userId, returnOrigin = null } = {}) {
-  if (!orgId) throw new Error('generateAuthUrl: orgId is required');
-  if (!userId) throw new Error('generateAuthUrl: userId is required');
+function createOAuthState(orgId, workspaceNumber, { userId, returnOrigin = null, product = 'gsc' } = {}) {
+  if (!orgId) throw new Error('createOAuthState: orgId is required');
+  if (!userId) throw new Error('createOAuthState: userId is required');
+  if (!OAUTH_PRODUCTS.has(product)) throw new Error('createOAuthState: unknown product');
   const nonce = crypto.randomBytes(16).toString('hex');
   const state = signState({
     orgId: String(orgId),
@@ -384,7 +390,25 @@ function generateAuthUrl(orgId, workspaceNumber, { userId, returnOrigin = null }
     nonce,
     exp: Date.now() + STATE_TTL_MS,
     returnOrigin: returnOrigin || null,
+    product,
   });
+  return { state, nonce };
+}
+
+/** The product a verified state payload belongs to ('gsc' for older states). */
+function stateProduct(payload) {
+  return payload && payload.product === 'ga4' ? 'ga4' : 'gsc';
+}
+
+/**
+ * Consent URL bound to one org, one user and a 10-minute window. The nonce
+ * goes back to the caller (the Next proxy keeps it in an httpOnly cookie);
+ * verifyState requires it again at the callback.
+ */
+function generateAuthUrl(orgId, workspaceNumber, { userId, returnOrigin = null } = {}) {
+  if (!orgId) throw new Error('generateAuthUrl: orgId is required');
+  if (!userId) throw new Error('generateAuthUrl: userId is required');
+  const { state, nonce } = createOAuthState(orgId, workspaceNumber, { userId, returnOrigin, product: 'gsc' });
   const client = getOAuth2Client(GSC_REDIRECT_URI);
   const authUrl = client.generateAuthUrl({
     access_type: 'offline',
@@ -410,6 +434,7 @@ function verifyState(state, { nonce, now = Date.now() } = {}) {
     nonce: payload.nonce,
     exp: payload.exp,
     returnOrigin: payload.returnOrigin || null,
+    product: stateProduct(payload),
   };
 }
 
@@ -585,16 +610,34 @@ function escapeRegex(s) {
  * revoking then would break that other org too (S12).
  */
 async function isGoogleAccountShared(orgId, { googleSub, googleEmail } = {}) {
+  return isGoogleAccountInUse({ googleSub, googleEmail }, { exceptGscOrgId: orgId });
+}
+
+/**
+ * True when a live Google grant of this OAuth client, other than the excluded
+ * ones, belongs to the Google account (googleSub, else googleEmail). GSC and
+ * GA4 share one OAuth client and Google revokes the whole user+client grant,
+ * so revoking for one product would also break the other product's grant of
+ * the same account, in any org (this org's included). exceptGscOrgId /
+ * exceptGa4OrgId skip that org's row of that product only (the grant being
+ * revoked). null/undefined excludes nothing.
+ */
+async function isGoogleAccountInUse({ googleSub, googleEmail } = {}, { exceptGscOrgId = null, exceptGa4OrgId = null } = {}) {
   const or = [];
   if (googleSub) or.push({ googleSub });
   if (googleEmail) or.push({ googleEmail: new RegExp(`^${escapeRegex(googleEmail)}$`, 'i') });
   if (!or.length) return false;
-  const other = await GscConnection.findOne({
-    organizationId: { $ne: orgId },
+  const live = (exceptOrgId) => ({
+    organizationId: { $ne: exceptOrgId },
     refreshToken: { $nin: [null, ''] },
     $or: or,
-  }).select('_id').lean();
-  return !!other;
+  });
+  const other = await GscConnection.findOne(live(exceptGscOrgId)).select('_id').lean();
+  if (other) return true;
+  // Lazy: the GA4 model is optional for GSC-only callers and tests.
+  const Ga4Connection = require('../models/Ga4Connection');
+  const ga4 = await Ga4Connection.findOne(live(exceptGa4OrgId)).select('_id').lean();
+  return !!ga4;
 }
 
 function sameGoogleAccount(a, b) {
@@ -1787,6 +1830,16 @@ module.exports = {
   isGoogleAccountShared,
   isConnected,
   getAuthenticatedClient,
+  // Shared with the GA4 integration (same OAuth client, state and callback)
+  createOAuthState,
+  stateProduct,
+  getOAuth2Client,
+  GSC_REDIRECT_URI,
+  isGoogleAccountInUse,
+  isInvalidGrant,
+  isClientConfigError,
+  isServerConfigError,
+  querySearchAnalytics,
   // Errors
   classifyGoogleError,
   gscErrorMessage,

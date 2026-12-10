@@ -970,6 +970,24 @@ const updateContent = async (req, res) => {
       }
     }
 
+    // IndexNow (ints/SPEC.md decision 11a): the published URL was set or
+    // changed, or an article that has one was marked published / done.
+    // Fire-and-forget: the service checks the site's opt-in and repeats,
+    // never throws, and never holds this response.
+    // SEC-2 (accepted by design): this route needs only content:update, so an
+    // editor's publish can send a URL. It does so only after a sites:manage
+    // user turned autoSubmit.published on for a verified site, and the 24 h
+    // repeat guard, the per-site daily cap and the 429 pause still apply.
+    if (content.publishedUrl && (updates.publishedUrl !== undefined || updates.status === 'published' || updates.status === 'done')) {
+      try {
+        require('../services/indexNowService')
+          .onContentPublished({ workspaceId: workspace._id, url: content.publishedUrl, contentId: content._id })
+          .catch(() => {});
+      } catch (err) {
+        console.error('[indexnow] publish hook failed (non-fatal):', err.message);
+      }
+    }
+
     // Autosave fires every ~1.5s while typing — dedupe to one entry per
     // 30 minutes per user per document. Meaningful changes bypass the
     // window: status/publish transitions always write, and a rename

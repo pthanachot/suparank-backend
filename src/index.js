@@ -86,6 +86,12 @@ connectDB()
       if (n > 0) console.log(`[startup] recovered ${n} interrupted sitemap crawl(s)`);
     });
 
+    // IndexNow: URLs queued during a 429 pause (or held at the daily cap)
+    // live in the DB; set their send timers again after a restart. Never throws.
+    require('./services/indexNowService').resumePendingFlushes().then((n) => {
+      if (n > 0) console.log(`[startup] rescheduled queued IndexNow addresses for ${n} site(s)`);
+    });
+
     // Recover analyses stranded mid-run by a restart. A content doc sits at
     // 'analyzing' for the minutes the engine pipeline takes, and every re-run
     // route 409s while it reads that way — so without this sweep an interrupted
@@ -287,6 +293,10 @@ app.use('/api/workspace', aiTrackerRoutes);
 app.use('/api/workspace', keywordRoutes);
 app.use('/api/workspace', brandVoiceRoutes);
 app.use('/api/workspace', sitesRoutes);
+// GA4, Bing Webmaster Tools and IndexNow (Sites integrations, see ints/SPEC.md)
+app.use('/api/workspace', require('./routes/ga4Routes'));
+app.use('/api/workspace', require('./routes/bingRoutes'));
+app.use('/api/workspace', require('./routes/indexNowRoutes'));
 app.use('/api/workspace', sitemapRoutes);
 // Static GSC OAuth callback (Google redirects here — workspace number is in the state param).
 // The org comes from the signed state; the controller checks the state's
@@ -295,6 +305,11 @@ app.use('/api/workspace', sitemapRoutes);
 const { authenticateToken: authForGsc } = require('./middleware/auth');
 const sitesController = require('./controllers/sitesController');
 app.get('/api/gsc/callback', authForGsc, sitesController.handleGscCallback);
+// Bing Webmaster Tools OAuth callback (Microsoft redirects to the Next route
+// /api/bing/callback, which forwards here with the session and X-Bing-Nonce).
+// Same checks as GSC: signed state (product 'bing'), nonce, same user, still
+// an org-wide manager of the state's org.
+app.get('/api/bing/callback', authForGsc, require('./controllers/bingController').handleOAuthCallback);
 // S13: unauthenticated on purpose (the browser may have no platform session
 // yet). Verifies the state's HMAC and returns only { returnOrigin, workspaceNumber }.
 app.get('/api/gsc/state-origin', sitesController.getStateOrigin);

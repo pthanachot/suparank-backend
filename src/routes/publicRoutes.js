@@ -4,10 +4,30 @@
  * display-safe payloads only — no auth middleware on purpose.
  */
 const express = require('express');
+const rateLimit = require('express-rate-limit');
 const router = express.Router();
 const reportController = require('../controllers/reportController');
+const reportDeliveryController = require('../controllers/reportDeliveryController');
+const { makeHandler } = require('../middleware/apiRateLimit');
 
 // Shared monthly report (Phase 14) — token minted via the share endpoint
 router.get('/reports/:token', reportController.publicReport);
+
+// Monthly report email unsubscribe (Report Builder v2). The token is a
+// signed { workspace, email } pair (reportEmailService). GET shows the page,
+// POST unsubscribes (also the RFC 8058 one-click POST a mail client sends).
+// Per-IP flood guard: sized so a mail provider's one-click requests from a
+// shared address never reach it.
+const UNSUBSCRIBE_WINDOW_MS = 60 * 1000;
+const unsubscribeLimiter = rateLimit({
+  windowMs: UNSUBSCRIBE_WINDOW_MS,
+  max: 60,
+  keyGenerator: (req) => `unsub:${req.ip || req.socket?.remoteAddress || 'unknown'}`,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: makeHandler(UNSUBSCRIBE_WINDOW_MS, 'report-unsubscribe'),
+});
+router.get('/report-email/unsubscribe/:token', unsubscribeLimiter, reportDeliveryController.publicUnsubscribeInfo);
+router.post('/report-email/unsubscribe/:token', unsubscribeLimiter, reportDeliveryController.publicUnsubscribe);
 
 module.exports = router;

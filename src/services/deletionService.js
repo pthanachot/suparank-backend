@@ -35,6 +35,12 @@ const AgentUsageLog = require('../models/AgentUsageLog');
 const KeywordResearchHistory = require('../models/KeywordResearchHistory');
 const ReportShare = require('../models/ReportShare');
 const ReportSnapshot = require('../models/ReportSnapshot');
+const ReportDesign = require('../models/ReportDesign');
+// Report Builder v2 monthly email: schedule (holds contact emails), the
+// per-month deliveries (recipient emails), and unsubscribe suppressions.
+const ReportSchedule = require('../models/ReportSchedule');
+const ReportDelivery = require('../models/ReportDelivery');
+const ReportEmailSuppression = require('../models/ReportEmailSuppression');
 const WorkspaceUsageTracker = require('../models/WorkspaceUsageTracker');
 const WorkspaceMember = require('../models/WorkspaceMember');
 const ClientSubscription = require('../models/ClientSubscription');
@@ -57,6 +63,7 @@ const AiCostLedger = require('../models/AiCostLedger');
 
 // org-scoped models
 const AgencyPlan = require('../models/AgencyPlan');
+const OrgReportTemplate = require('../models/OrgReportTemplate'); // Report Builder agency templates
 const BrandConfig = require('../models/BrandConfig');
 const Credit = require('../models/Credit');
 const CreditTransaction = require('../models/CreditTransaction');
@@ -250,6 +257,10 @@ async function deleteWorkspaceData(workspaceId, counts = {}) {
   await _del(counts, 'keywordResearch', KeywordResearchHistory, { workspaceId });
   await _del(counts, 'reportShares', ReportShare, { workspaceId });
   await _del(counts, 'reportSnapshots', ReportSnapshot, { workspaceId });
+  await _del(counts, 'reportDesigns', ReportDesign, { workspaceId });
+  await _del(counts, 'reportSchedules', ReportSchedule, { workspaceId });
+  await _del(counts, 'reportDeliveries', ReportDelivery, { workspaceId });
+  await _del(counts, 'reportEmailSuppressions', ReportEmailSuppression, { workspaceId });
   await _del(counts, 'workspaceUsage', WorkspaceUsageTracker, { workspaceId });
   await _del(counts, 'workspaceMembers', WorkspaceMember, { workspaceId });
   await _del(counts, 'clientSubscriptions', ClientSubscription, { workspaceId });
@@ -298,6 +309,7 @@ async function deleteOrgData(orgId, counts = {}) {
 
   await _del(counts, 'agencyPlans', AgencyPlan, { organizationId: orgId });
   await _del(counts, 'brandConfigs', BrandConfig, { organizationId: orgId });
+  await _del(counts, 'reportTemplates', OrgReportTemplate, { organizationId: orgId });
   await _del(counts, 'credits', Credit, { organizationId: orgId });
   await _del(counts, 'creditTransactions', CreditTransaction, { organizationId: orgId });
   await _del(counts, 'domains', Domain, { organizationId: orgId });
@@ -318,6 +330,10 @@ async function deleteOrgData(orgId, counts = {}) {
   await _del(counts, 'clientSubscriptions', ClientSubscription, { organizationId: orgId });
   await _del(counts, 'reportSnapshots', ReportSnapshot, { organizationId: orgId });
   await _del(counts, 'reportShares', ReportShare, { organizationId: orgId });
+  await _del(counts, 'reportDesigns', ReportDesign, { organizationId: orgId });
+  await _del(counts, 'reportSchedules', ReportSchedule, { organizationId: orgId });
+  await _del(counts, 'reportDeliveries', ReportDelivery, { organizationId: orgId });
+  await _del(counts, 'reportEmailSuppressions', ReportEmailSuppression, { organizationId: orgId });
   // Sites and period rows still marked with this org: a workspace moved to
   // another org before the N2 fix keeps its rows (re-homed to that org).
   await gscPurge.deleteOrgSites(orgId, counts);

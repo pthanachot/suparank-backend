@@ -1792,6 +1792,8 @@ async function cascadeDeleteOrganization(orgId) {
     // No Site.deleteMany by org id here: deleteOrgGscData above already
     // deleted the org's sites and re-homed (or kept) the sites of workspaces
     // moved to another org before the N2 fix.
+    // Report Builder agency templates (org-scoped)
+    require('../models/OrgReportTemplate').deleteMany({ organizationId: orgId }),
   ]);
   counts.members = membersResult.deletedCount;
 

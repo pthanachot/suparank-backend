@@ -13,6 +13,9 @@ const contentVoiceController = require('../controllers/contentVoiceController');
 const planController = require('../controllers/planController');
 const contextController = require('../controllers/contextController');
 const reportController = require('../controllers/reportController');
+const reportDeliveryController = require('../controllers/reportDeliveryController');
+const reportDesignController = require('../controllers/reportDesignController');
+const orgReportTemplateController = require('../controllers/orgReportTemplateController');
 const exportController = require('../controllers/exportController');
 const erasureController = require('../controllers/erasureController');
 const denyImpersonation = require('../middleware/denyImpersonation');
@@ -60,6 +63,9 @@ const perUserLimiter = (max) => rateLimit({
 });
 const syncLimiter = perUserLimiter(120);
 const scoreTermsLimiter = perUserLimiter(120);
+// Report Builder v2: a bulk "apply agency template" writes to up to 100
+// workspaces, so its own per-user bucket of 10 a minute.
+const applyTemplateLimiter = perUserLimiter(10);
 
 // Phase 6 credit-cost estimators (pull the amount from creditCosts/creditRules
 // so Option B (Free fixed-bundle → 0) and mode-aware costs apply consistently).
@@ -242,16 +248,57 @@ router.post('/:workspaceNumber/content/:contentNumber/regenerate-outline', rwr, 
 // sharing EXISTING reports is intentionally NOT feature-gated, for two reasons:
 // (1) it mirrors the downgrade model (existing resources stay readable, not
 // hidden), and (2) it keeps share-REVOKE reachable through the reports UI so a
-// downgraded org can still kill a live public link (gating the list — the only
-// path to ShareModal — would make revoke UI-unreachable). A never-entitled tier
-// simply has no reports to list, since generate is gated. Share create/revoke
-// stay owner/admin via members.manage.
+// downgraded org can still kill a live public link. Since the report builder,
+// ShareModal opens from two places: the editor's Share button and the "Manage
+// link" action beside each shared month in the Client Reports page's Monthly
+// data panel (both need this list; gating it would make revoke UI-unreachable).
+// A never-entitled tier simply has no reports to list, since generate is
+// gated. Share create/revoke stay owner/admin via members.manage.
 router.get('/:workspaceNumber/reports', rwr, rp('analysis', 'read'), reportController.listReports);
 router.post('/:workspaceNumber/reports/generate', rwr, rf('analysis'), rp('analysis', 'use'), reportController.generateReport);
 router.get('/:workspaceNumber/reports/:period', rwr, rp('analysis', 'read'), reportController.getReport);
 router.post('/:workspaceNumber/reports/:period/share', rwr, rp('members', 'manage'), reportController.createShareLink);
 router.delete('/:workspaceNumber/reports/:period/share', rwr, rp('members', 'manage'), reportController.revokeShareLink);
 router.get('/:workspaceNumber/reports/:period/pdf', rwr, rp('analysis', 'read'), reportController.downloadPdf);
+
+// Report Builder designs: /api/workspace/:workspaceNumber/report-designs.
+// A design is a canvas LAYOUT; its numbers come from the monthly snapshot,
+// so no route here spends credits (no rc gate) and none is feature-gated:
+// like viewing reports, designs stay usable after a downgrade. Everyone who
+// reads reports can open a design read-only; editors+ create and edit.
+// Own prefix (not /reports/...) so GET /reports/:period never captures it.
+router.get('/:workspaceNumber/report-designs', rwr, rp('analysis', 'read'), reportDesignController.listDesigns);
+router.post('/:workspaceNumber/report-designs', rwr, rp('analysis', 'use'), reportDesignController.createDesign);
+router.get('/:workspaceNumber/report-designs/:designId', rwr, rp('analysis', 'read'), reportDesignController.getDesign);
+router.patch('/:workspaceNumber/report-designs/:designId', rwr, rp('analysis', 'use'), reportDesignController.updateDesign);
+router.delete('/:workspaceNumber/report-designs/:designId', rwr, rp('analysis', 'use'), reportDesignController.deleteDesign);
+router.post('/:workspaceNumber/report-designs/:designId/duplicate', rwr, rp('analysis', 'use'), reportDesignController.duplicateDesign);
+router.post('/:workspaceNumber/report-designs/:designId/update-from-template', rwr, rp('analysis', 'use'), reportDesignController.updateFromTemplate);
+
+// Agency templates (Report Builder v2): org-wide layouts reached through any
+// workspace of the org (the org is the live req.workspace.organizationId).
+// analysis:use keeps viewers and clients out; managing (create, edit,
+// delete) is further limited to the org owner or a full-access admin in the
+// controller. Free like designs (no rc or rf gate).
+router.get('/:workspaceNumber/report-templates', rwr, rp('analysis', 'use'), orgReportTemplateController.listTemplates);
+router.post('/:workspaceNumber/report-templates', rwr, rp('analysis', 'use'), orgReportTemplateController.createTemplate);
+router.get('/:workspaceNumber/report-templates/:templateId', rwr, rp('analysis', 'use'), orgReportTemplateController.getTemplate);
+router.patch('/:workspaceNumber/report-templates/:templateId', rwr, rp('analysis', 'use'), orgReportTemplateController.updateTemplate);
+router.delete('/:workspaceNumber/report-templates/:templateId', rwr, rp('analysis', 'use'), orgReportTemplateController.deleteTemplate);
+router.post('/:workspaceNumber/report-templates/:templateId/apply', applyTemplateLimiter, rwr, rp('analysis', 'use'), orgReportTemplateController.applyTemplate);
+
+// Monthly report email (Report Builder v2): schedule, contacts, approval.
+// Everyone who can see the team (members:read) sees the status; owners and
+// admins (members:manage, like share create and revoke) change settings,
+// approve, pause and resend. Clients never see it. Free (no rc or rf gate).
+router.get('/:workspaceNumber/report-email', rwr, rp('members', 'read'), reportDeliveryController.getReportEmail);
+router.put('/:workspaceNumber/report-email', rwr, rp('members', 'manage'), reportDeliveryController.updateSettings);
+router.post('/:workspaceNumber/report-email/contacts', rwr, rp('members', 'manage'), reportDeliveryController.addContact);
+router.delete('/:workspaceNumber/report-email/contacts/:email', rwr, rp('members', 'manage'), reportDeliveryController.removeContact);
+router.post('/:workspaceNumber/report-email/deliveries/:period/approve', rwr, rp('members', 'manage'), reportDeliveryController.approve);
+router.post('/:workspaceNumber/report-email/deliveries/:period/pause', rwr, rp('members', 'manage'), reportDeliveryController.pause);
+router.post('/:workspaceNumber/report-email/deliveries/:period/resume', rwr, rp('members', 'manage'), reportDeliveryController.resume);
+router.post('/:workspaceNumber/report-email/deliveries/:period/recipients/resend', rwr, rp('members', 'manage'), reportDeliveryController.resend);
 
 // AI writing under content: /api/workspace/:workspaceNumber/content/:contentNumber/ai/...
 // rejectIfDone (QA gap, server half of B28): no AI work starts on an article

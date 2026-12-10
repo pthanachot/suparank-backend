@@ -6,8 +6,10 @@
  *   POST   /:workspaceNumber/reports/generate           analysis:use
  *   GET    /:workspaceNumber/reports/:period            analysis:read
  *   POST   /:workspaceNumber/reports/:period/share      members:manage
+ *          optional JSON { designId } (Report Builder layout)
  *   DELETE /:workspaceNumber/reports/:period/share      members:manage
  *   GET    /:workspaceNumber/reports/:period/pdf        analysis:read
+ *          optional ?designId= (Report Builder layout)
  *
  * Public (no auth, mounted under /api/public):
  *   GET /reports/:token
@@ -16,6 +18,7 @@
 const ReportSnapshot = require('../models/ReportSnapshot');
 const reportService = require('../services/reportService');
 const reportPdfService = require('../services/reportPdfService');
+const reportDesignService = require('../services/reportDesignService');
 const domainService = require('../services/domainService');
 const auditService = require('../services/auditService');
 
@@ -49,6 +52,29 @@ async function _findSnapshotForPeriod(req, res) {
     return null;
   }
   return snapshot;
+}
+
+const OBJECT_ID_RE = /^[0-9a-fA-F]{24}$/;
+
+/**
+ * Report Builder: the optional design a share link or PDF renders (body
+ * `designId` for share, query `designId` for PDF). Absent, null or '' means
+ * the classic layout (returns null). Otherwise it must be the id of a design
+ * in THIS workspace: 400 "Invalid design" for a malformed id, 404 "Design not
+ * found" for another workspace's or a deleted one. Returns undefined after
+ * replying with an error.
+ */
+async function _designIdFor(req, res, raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string' || !OBJECT_ID_RE.test(raw)) {
+    res.status(400).json({ error: 'Invalid design' });
+    return undefined;
+  }
+  if (!(await reportDesignService.designExists(req.workspace._id, raw))) {
+    res.status(404).json({ error: 'Design not found' });
+    return undefined;
+  }
+  return raw;
 }
 
 // ─── LIST ────────────────────────────────────────────────────────
@@ -156,11 +182,15 @@ const createShareLink = async (req, res) => {
   try {
     const snapshot = await _findSnapshotForPeriod(req, res);
     if (!snapshot) return;
+    // Report Builder: optional JSON { designId } binds the link to a design.
+    const designId = await _designIdFor(req, res, req.body?.designId);
+    if (designId === undefined) return;
 
     // One live public link per report — re-sharing replaces the old one
     // (mirrors invite semantics), so DELETE reliably kills all access.
     const { share, rawToken } = await reportService.rotateShare(snapshot._id, {
       createdBy: req.user.userId,
+      designId,
     });
 
     // Invariant I1: tenant-facing links use the org's custom domain
@@ -169,7 +199,7 @@ const createShareLink = async (req, res) => {
     auditService.fromReq(req, {
       action: 'report.share',
       resourceId: snapshot._id,
-      meta: { period: snapshot.period, expiresAt: share.expiresAt },
+      meta: { period: snapshot.period, expiresAt: share.expiresAt, ...(designId && { designId }) },
     });
 
     res.json({
@@ -208,12 +238,18 @@ const downloadPdf = async (req, res) => {
   try {
     const snapshot = await _findSnapshotForPeriod(req, res);
     if (!snapshot) return;
+    // Report Builder: optional ?designId= prints that design (its own page
+    // size) instead of the classic A4 layout.
+    const designId = await _designIdFor(req, res, req.query?.designId);
+    if (designId === undefined) return;
 
     let buffer;
     try {
-      buffer = await reportPdfService.generatePdf(snapshot._id);
+      buffer = await reportPdfService.generatePdf(snapshot._id, { designId });
     } catch (err) {
-      // 501 unavailable/misconfigured, 429 concurrency cap, 502 render error
+      // 501 unavailable/misconfigured, 429 concurrency cap, 503 render error,
+      // 504 the page did not load or get ready in time (a puppeteer timeout,
+      // mapped by the service with a short message to show as is)
       if (err.status) return res.status(err.status).json({ error: err.message });
       throw err;
     }

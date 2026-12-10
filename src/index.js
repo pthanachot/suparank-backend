@@ -630,35 +630,36 @@ cron.schedule(cronSchedule, async () => {
   }
 });
 
-// ─── Monthly workspace reports (Phase 14) ───────────────────────────────────
-// 1st of each month at 03:30 UTC: for every org on a PAID tier
-// (active/trialing Subscription), generate the previous month's snapshot for
-// each workspace (if missing) and email the org owner + client-role workspace
-// members a fresh 90-day share link. Dedupe marker: reportEmailedAt on the
-// snapshot — emails go out whenever it is null (manual generation must not
-// suppress the monthly email; a crash between generate and email retries on
-// the next run), and re-runs (deploy/restart on the 1st) never double-send.
-// Phase 9: the job body lives in services/monthlyReportService so the full
-// chain (generate → share → email → dedupe marker) is unit-tested.
+// ─── Monthly report email (Report Builder v2) — hourly tick ─────────────────
+// Replaces the 1st-of-month 03:30 job. Every hour at :20 UTC (after the
+// 03:00 sweeps), monthlyReportService.tick() prepares each paid workspace's
+// report the day before its send day (default the 4th at 13:00 UTC, so the
+// Search Console month is complete), emails the agency a review digest,
+// then sends on the day. Hourly gives catch-up after downtime. Every step is
+// a compare-and-set on ReportDelivery, so two instances overlapping during a
+// deploy never send twice; the flag below only stops one instance from
+// stacking its own ticks.
+// timezone MUST be UTC: the period and send-time math is UTC.
 const monthlyReportServiceForCron = require('./services/monthlyReportService');
-
-// timezone MUST be UTC: previousPeriod() is UTC month math. If this job
-// fired in server-local time on a UTC+N box, midnight-local on the 1st is
-// still the PREVIOUS month in UTC — previousPeriod() would compute the wrong
-// month, collide with the already-emailed snapshot, and silently skip every
-// workspace forever.
-cron.schedule('30 3 1 * *', async () => {
+let reportEmailTickRunning = false;
+cron.schedule('20 * * * *', async () => {
+  if (reportEmailTickRunning || require('mongoose').connection.readyState !== 1) return;
+  reportEmailTickRunning = true;
   try {
-    const r = await monthlyReportServiceForCron.runMonthlyReports();
-    if (r.orgs > 0) {
+    const r = await monthlyReportServiceForCron.tick({ now: new Date() });
+    const busy = r.created + r.legacy + r.prepared + r.digests + r.emailed + r.emailFailures + r.expired + r.failures;
+    if (busy > 0) {
       console.log(
-        `[cron] monthly reports (${r.period}): ${r.emailed} email(s) sent, ` +
-          `${r.generated} generated, ${r.skippedAlreadyEmailed} already emailed, ` +
-          `${r.failures} failure(s) across ${r.orgs} paid org(s)`
+        `[cron] report email (${r.period}): ${r.created} created, ${r.legacy} already sent, ` +
+          `${r.prepared} prepared (${r.readyForReview} to review), ${r.digests} digest(s), ` +
+          `${r.emailed} email(s) sent, ${r.emailFailures} failed, ${r.uncertain} uncertain, ` +
+          `${r.blocked} held for approval, ${r.expired} expired, ${r.failures} failure(s)`
       );
     }
   } catch (err) {
-    console.error('[cron] monthly report scheduler error:', err.message);
+    console.error('[cron] report email tick error:', err.message);
+  } finally {
+    reportEmailTickRunning = false;
   }
 }, { timezone: 'Etc/UTC' });
 

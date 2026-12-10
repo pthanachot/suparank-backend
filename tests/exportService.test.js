@@ -16,12 +16,14 @@ const AiTracker = require('../src/models/AiTracker');
 const AiTrackerPrompt = require('../src/models/AiTrackerPrompt');
 const AiTrackerScan = require('../src/models/AiTrackerScan');
 const ReportSnapshot = require('../src/models/ReportSnapshot');
+const ReportDesign = require('../src/models/ReportDesign');
 const KeywordResearchHistory = require('../src/models/KeywordResearchHistory');
 const BrandVoice = require('../src/models/BrandVoice');
 const Workspace = require('../src/models/Workspace');
 const Organization = require('../src/models/Organization');
 const AgencyPlan = require('../src/models/AgencyPlan');
 const ClientSubscription = require('../src/models/ClientSubscription');
+const OrgReportTemplate = require('../src/models/OrgReportTemplate');
 const brandService = require('../src/services/brandService');
 
 // chainable query mock: .select().sort().lean() all resolve to `val`
@@ -38,6 +40,7 @@ const content = {
 };
 const tracker = { _id: 't1', workspaceId: 'ws1', name: 'Brand Watch', domain: 'acme.com' };
 const report = { _id: 'r1', workspaceId: 'ws1', period: '2026-06', data: { visibility: 42 } };
+const reportDesign = { _id: 'd1', workspaceId: 'ws1', name: 'Monthly SEO', doc: { schemaVersion: 1, pages: [] } };
 const ws = { _id: 'ws1', workspaceNumber: 7, name: 'Acme Client', organizationId: 'org1' };
 const org = { _id: 'org1', name: 'Acme Agency', slug: 'acme', ownerId: 'owner1' };
 
@@ -48,6 +51,13 @@ beforeEach(() => {
   real.bvFind = BrandVoice.find; real.wsFindById = Workspace.findById; real.wsFind = Workspace.find;
   real.orgFindById = Organization.findById; real.planFind = AgencyPlan.find; real.subFind = ClientSubscription.find;
   real.brandFor = brandService.getBrandForOrg;
+  real.designFind = ReportDesign.find;
+  ReportDesign.find = () => q([reportDesign]);
+  // Report Builder agency templates (org-level).
+  real.templateFind = OrgReportTemplate.find;
+  OrgReportTemplate.find = (f) => q(f && f.organizationId === 'org1'
+    ? [{ _id: 'tpl1', organizationId: 'org1', name: 'Agency Monthly', doc: { schemaVersion: 1, pages: [] } }]
+    : []);
   // Threads P5: conversations ride the bundle now — default empty.
   const AiThread = require('../src/models/AiThread');
   const AiThreadMessage = require('../src/models/AiThreadMessage');
@@ -78,6 +88,8 @@ afterEach(() => {
   BrandVoice.find = real.bvFind; Workspace.findById = real.wsFindById; Workspace.find = real.wsFind;
   Organization.findById = real.orgFindById; AgencyPlan.find = real.planFind; ClientSubscription.find = real.subFind;
   brandService.getBrandForOrg = real.brandFor;
+  ReportDesign.find = real.designFind;
+  OrgReportTemplate.find = real.templateFind;
   require('../src/models/AiThread').find = real.threadFind;
   require('../src/models/AiThreadMessage').find = real.threadMsgFind;
 });
@@ -96,6 +108,7 @@ describe('serializeWorkspace', () => {
     assert.ok(n.includes('ai-tracker/brand-watch-t1/prompts.json'));
     assert.ok(n.includes('ai-tracker/brand-watch-t1/scans.json'));
     assert.ok(n.includes('reports/2026-06.json'));
+    assert.ok(n.includes('report-designs/monthly-seo-d1.json'), 'Report Builder designs export');
     assert.ok(n.includes('manifest.json'));
   });
 
@@ -149,6 +162,7 @@ describe('serializeWorkspace', () => {
     assert.equal(m.counts.content, 1);
     assert.equal(m.counts.aiTrackers, 1);
     assert.equal(m.counts.reports, 1);
+    assert.equal(m.counts.reportDesigns, 1);
     assert.equal(m.workspace.name, 'Acme Client');
   });
 
@@ -168,6 +182,17 @@ describe('serializeOrg', () => {
     assert.ok(n.includes('brand-config.json'));
     assert.ok(n.includes('manifest.json'));
     assert.ok(n.some((x) => x.startsWith('workspaces/acme-client-ws1/') && x.endsWith('manifest.json')));
+  });
+
+  it('exports the agency report templates at the org level, counted in the manifest', async () => {
+    const entries = await exportService.serializeOrg('org1');
+    const tpl = byName(entries, 'report-templates/agency-monthly-tpl1.json');
+    assert.ok(tpl, 'template file present');
+    assert.equal(JSON.parse(tpl).name, 'Agency Monthly');
+    assert.ok(!names(entries).some((x) => x.startsWith('workspaces/') && x.includes('report-templates/')),
+      'templates are not nested under a workspace');
+    const m = JSON.parse(byName(entries, 'manifest.json'));
+    assert.equal(m.counts.reportTemplates, 1);
   });
 });
 

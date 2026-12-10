@@ -150,12 +150,13 @@ test('serializeWorkspace bundles non-empty conversations under conversations/<co
   const Workspace = require('../src/models/Workspace');
   const AiTracker = require('../src/models/AiTracker');
   const ReportSnapshot = require('../src/models/ReportSnapshot');
+  const ReportDesign = require('../src/models/ReportDesign');
   const KeywordResearchHistory = require('../src/models/KeywordResearchHistory');
   const BrandVoice = require('../src/models/BrandVoice');
 
   const saved = {
     ws: Workspace.findById, c: Content.find, t: AiThread.find, m: AiThreadMessage.find,
-    tr: AiTracker.find, rs: ReportSnapshot.find, kw: KeywordResearchHistory.find, bv: BrandVoice.find,
+    tr: AiTracker.find, rs: ReportSnapshot.find, rd: ReportDesign.find, kw: KeywordResearchHistory.find, bv: BrandVoice.find,
   };
   const lean = (val) => ({ select() { return this; }, sort() { return this; }, lean: async () => val });
   Workspace.findById = () => lean({ _id: 'w1', workspaceNumber: 42, name: 'WS' });
@@ -171,6 +172,7 @@ test('serializeWorkspace bundles non-empty conversations under conversations/<co
   ]);
   AiTracker.find = () => lean([]);
   ReportSnapshot.find = () => lean([]);
+  ReportDesign.find = () => lean([]);
   KeywordResearchHistory.find = () => lean([]);
   BrandVoice.find = () => lean([]);
   try {
@@ -185,7 +187,7 @@ test('serializeWorkspace bundles non-empty conversations under conversations/<co
     assert.strictEqual(manifest.counts.conversations, 1);
   } finally {
     Workspace.findById = saved.ws; Content.find = saved.c; AiThread.find = saved.t; AiThreadMessage.find = saved.m;
-    AiTracker.find = saved.tr; ReportSnapshot.find = saved.rs; KeywordResearchHistory.find = saved.kw; BrandVoice.find = saved.bv;
+    AiTracker.find = saved.tr; ReportSnapshot.find = saved.rs; ReportDesign.find = saved.rd; KeywordResearchHistory.find = saved.kw; BrandVoice.find = saved.bv;
   }
 });
 
@@ -198,12 +200,13 @@ test('serializeWorkspace exports LOCKED contents\' conversations (body excluded,
   const Workspace = require('../src/models/Workspace');
   const AiTracker = require('../src/models/AiTracker');
   const ReportSnapshot = require('../src/models/ReportSnapshot');
+  const ReportDesign = require('../src/models/ReportDesign');
   const KeywordResearchHistory = require('../src/models/KeywordResearchHistory');
   const BrandVoice = require('../src/models/BrandVoice');
 
   const saved = {
     ws: Workspace.findById, c: Content.find, t: AiThread.find, m: AiThreadMessage.find,
-    tr: AiTracker.find, rs: ReportSnapshot.find, kw: KeywordResearchHistory.find, bv: BrandVoice.find,
+    tr: AiTracker.find, rs: ReportSnapshot.find, rd: ReportDesign.find, kw: KeywordResearchHistory.find, bv: BrandVoice.find,
   };
   const lean = (val) => ({ select() { return this; }, sort() { return this; }, lean: async () => val });
   Workspace.findById = () => lean({ _id: 'w1', workspaceNumber: 42, name: 'WS' });
@@ -219,6 +222,7 @@ test('serializeWorkspace exports LOCKED contents\' conversations (body excluded,
   AiThreadMessage.find = () => lean([{ seq: 0, kind: 'user', text: 'my prompt' }]);
   AiTracker.find = () => lean([]);
   ReportSnapshot.find = () => lean([]);
+  ReportDesign.find = () => lean([]);
   KeywordResearchHistory.find = () => lean([]);
   BrandVoice.find = () => lean([]);
   try {
@@ -232,6 +236,6 @@ test('serializeWorkspace exports LOCKED contents\' conversations (body excluded,
     assert.strictEqual(manifest.counts.conversations, 1);
   } finally {
     Workspace.findById = saved.ws; Content.find = saved.c; AiThread.find = saved.t; AiThreadMessage.find = saved.m;
-    AiTracker.find = saved.tr; ReportSnapshot.find = saved.rs; KeywordResearchHistory.find = saved.kw; BrandVoice.find = saved.bv;
+    AiTracker.find = saved.tr; ReportSnapshot.find = saved.rs; ReportDesign.find = saved.rd; KeywordResearchHistory.find = saved.kw; BrandVoice.find = saved.bv;
   }
 });

@@ -35,6 +35,11 @@ const DELETE_MODELS = {
   KeywordResearchHistory: require('../src/models/KeywordResearchHistory'),
   ReportShare: require('../src/models/ReportShare'),
   ReportSnapshot: require('../src/models/ReportSnapshot'),
+  ReportDesign: require('../src/models/ReportDesign'),
+  // Report Builder v2 monthly email
+  ReportSchedule: require('../src/models/ReportSchedule'),
+  ReportDelivery: require('../src/models/ReportDelivery'),
+  ReportEmailSuppression: require('../src/models/ReportEmailSuppression'),
   WorkspaceUsageTracker: require('../src/models/WorkspaceUsageTracker'),
   WorkspaceMember: require('../src/models/WorkspaceMember'),
   ClientSubscription,
@@ -56,6 +61,7 @@ const DELETE_MODELS = {
   Workspace,
   Organization,
   AgencyPlan: require('../src/models/AgencyPlan'),
+  OrgReportTemplate: require('../src/models/OrgReportTemplate'), // Report Builder agency templates
   BrandConfig: require('../src/models/BrandConfig'),
   Credit: require('../src/models/Credit'),
   CreditTransaction: require('../src/models/CreditTransaction'),
@@ -166,6 +172,7 @@ describe('deleteWorkspaceData', () => {
     const n = deletedNames();
     for (const expected of [
       'Content', 'Plan', 'AgentUsageLog', 'KeywordResearchHistory', 'ReportShare', 'ReportSnapshot',
+      'ReportDesign', // Report Builder layouts
       'WorkspaceUsageTracker', 'WorkspaceMember', 'ClientSubscription', 'Site', 'Sitemap',
       'BrandVoice', 'Avatar', 'AiTracker', 'Invite', 'Workspace',
       'AiThread', // Threads P5
@@ -181,9 +188,16 @@ describe('deleteWorkspaceData', () => {
     // brand assets are scoped by `workspace`, not `workspaceId`
     assert.deepEqual(filterFor('BrandVoice'), { workspace: 'ws1' });
     assert.deepEqual(filterFor('Content'), { workspaceId: 'ws1' });
+    assert.deepEqual(filterFor('ReportDesign'), { workspaceId: 'ws1' });
+    // Report Builder v2 monthly email: contacts, sends and unsubscribes go too
+    for (const name of ['ReportSchedule', 'ReportDelivery', 'ReportEmailSuppression']) {
+      assert.deepEqual(filterFor(name), { workspaceId: 'ws1' }, `${name} erased with the workspace`);
+    }
     // pending invites targeting this workspace (invitee email) are removed
     assert.deepEqual(filterFor('Invite'), { workspaceIds: 'ws1' });
     assert.equal(counts.workspace, 1);
+    // agency templates belong to the org, not to one client workspace
+    assert.ok(!n.includes('OrgReportTemplate'), 'a workspace erasure keeps the org templates');
   });
 
   it('deletes AI-tracker children (by trackerId) BEFORE the trackers', async () => {
@@ -257,6 +271,16 @@ describe('deleteOrgData', () => {
     }
     // two workspaces erased → Workspace.deleteMany called twice
     assert.equal(deletes.filter((d) => d.name === 'Workspace').length, 2);
+    // Report Builder designs: per workspace, then the org-level remnant sweep
+    assert.ok(deletes.some((d) => d.name === 'ReportDesign' && d.filter.organizationId === 'org1'),
+      'org-level ReportDesign sweep');
+    // Report Builder v2 monthly email: per workspace, then the org-level sweep
+    for (const name of ['ReportSchedule', 'ReportDelivery', 'ReportEmailSuppression']) {
+      assert.ok(deletes.some((d) => d.name === name && d.filter.organizationId === 'org1'), `org-level ${name} sweep`);
+    }
+    // Report Builder agency templates are org-scoped
+    assert.deepEqual(filterFor('OrgReportTemplate'), { organizationId: 'org1' });
+    assert.equal(counts.reportTemplates, 1);
     assert.deepEqual(filterFor('Organization'), { _id: 'org1' });
     assert.equal(counts.organization, 1);
     // Sites fix 2026-12-10 (L2): the Google grant is revoked BEFORE the token row goes

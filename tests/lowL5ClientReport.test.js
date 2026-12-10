@@ -87,6 +87,8 @@ function matchValue(v, cond) {
       if (op === '$ne') return !same(v, arg);
       if (op === '$gte') return v != null && v >= arg;
       if (op === '$lt') return v != null && v < arg;
+      // The view at the baseline reads up to the baseline scan, inclusive.
+      if (op === '$lte') return v != null && v <= arg;
       if (op === '$in') return arg.some((a) => same(v, a));
       throw new Error(`test store: unsupported operator ${op}`);
     });

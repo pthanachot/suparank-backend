@@ -5,18 +5,23 @@ const mongoose = require('mongoose');
  *
  * One snapshot per {workspaceId, period} — regeneration upserts in place
  * (idempotent). `data` is a denormalized, display-ready aggregate built by
- * reportService.generateSnapshot from Content, AiTracker/AiTrackerScan and
- * locally-stored GSC snapshot stats (Site.snapshotStats). Report generation
- * NEVER calls external APIs — it only reads what is already in Mongo.
+ * reportService.generateSnapshot from Content, AiTracker/AiTrackerScan,
+ * GscPeriodStat (Site.snapshotStats only as the approximate fallback),
+ * ContentOutcome, Opportunity and earlier snapshots of the same workspace
+ * (gsc.history gap fill). Report generation NEVER calls external APIs — it
+ * only reads what is already in Mongo.
  *
  * data shape:
  *   {
  *     workspaceName,
+ *     reportTitle,  // cover title: a workspace name the user chose, else the
+ *                   // monitored brand(s): "A", "A and B", "A, B and C".
+ *                   // Older snapshots may lack it (re-derived on read).
  *     content: null | { total, createdInPeriod, avgScore, scoredCount,
- *                       topContent: [{ contentNumber, title, score, wordCount }] },
+ *                       topContent: [{ contentNumber, title, score, wordCount }] },  // ≤10
  *     tracker: null | { monitors, scansInPeriod,
  *                       latest: null | { visibility, mentionRate, shareOfVoice, scannedAt },
- *                       monitorsDetail: [{ name, domain, scansInPeriod,
+ *                       monitorsDetail: [{ name, domain, brandName?, scansInPeriod,
  *                         latest: null | { visibility, mentionRate, shareOfVoice, scannedAt } }],
  *                       // Phase 3 enrichment — keys ABSENT when no monitor has a scan.
  *                       // All bounded: prompts ≤20 rows, competitors ≤1+10, citations ≤10,
@@ -33,12 +38,52 @@ const mongoose = require('mongoose');
  *                       // zeros for scanless gaps); baseline = last pre-period scan,
  *                       // flagged in trend and merged for delta anchoring. ≤31
  *                       // points/monitor (true count in monitorsDetail.scansInPeriod).
- *                       baseline?: { visibility, mentionRate, shareOfVoice, scannedAt },
+ *                       baseline?: { visibility, mentionRate, shareOfVoice, scannedAt,
+ *                                    engines?: [{ platformId, prompts, mentioned, cited }] (v2) },
  *                       trend?: [{ monitor?, date, visibility, mentionRate, shareOfVoice,
  *                                  citationRate, sentiment, baseline?: true }],
- *                       promptSuggestions?: [string] },  // weakest prompt, ≤6
+ *                       // ≤3 AI-visibility actions, each naming the prompt and holding
+ *                       // "Next step:". Deterministic, built from the stored answers.
+ *                       promptSuggestions?: [string],
+ *                       // Report builder: the domains the answers cite. Hostnames only,
+ *                       // never URLs; a domain counts once per answer. isOwn uses the
+ *                       // citationsWon matcher. Top 10 by answers, then own domains
+ *                       // outside them (≤3). Absent when no answer cited anything.
+ *                       sources?: { answersWithSources, totalAnswers,
+ *                                   rows: [{ domain, answers, prompts, engines: [platformId],
+ *                                            isOwn }] } },
+ *     gsc:     null | { sites, clicks, impressions, avgCtr, avgPosition, updatedAt,
+ *                       // avgCtr and avgPosition are weighted by impressions (Sites
+ *                       // fix W7; a 0-impression site weighs nothing). Snapshots made
+ *                       // before that change averaged every site and lack the flag;
+ *                       // gsc.history reads it to keep one formula per series. A
+ *                       // boolean about the formula only, so it is safe on the public
+ *                       // payload (gsc passes whole).
+ *                       ratesWeighted?: true,
+ *                       dataThrough?: 'YYYY-MM-DD',  // period path: min complete
+ *                                                    // coverage across sites
+ *                       topQueries?: [{ query, clicks, impressions, ctr, position }],
+ *                       approximate?: true,  // true = snapshotStats fallback,
+ *                                            // NOT period-scoped data
+ *                       // Report builder: ≤12 months ending at the period, ascending,
+ *                       // only when NOT approximate. Each month reduces its period rows
+ *                       // like the headline (same row rules; sums; ctr/position weighted
+ *                       // by impressions); the last point is the headline.
+ *                       // A month comes from that month's earlier snapshot (period
+ *                       // numbers only) when it has no rows, or when that snapshot
+ *                       // counted more sites than the month has rows now. Such a point
+ *                       // keeps ctr/position only when that snapshot has
+ *                       // ratesWeighted or one site; else both are null (no
+ *                       // data). A month with neither is absent, never a zero.
+ *                       // partial: the month's data ends before its last day.
+ *                       history?: [{ period, clicks, impressions, ctr: number|null,
+ *                                    position: number|null, partial?: true }] },
+ *     outcomes: null | { deltas: [{ title, contentNumber, positionDelta, clicksDelta,
+ *                                   scoreDelta }] },  // ≤20; current state, not
+ *                                                     // bounded by the period
  *     opportunities: null | [{ source: 'ai_citation_gap'|'gsc_striking',
- *                              query, page, potentialClicks }],  // ≤3, AEO gaps first
+ *                              query, page, potentialClicks }],  // ≤3, AEO gaps first;
+ *                                                                // SEO rows only with gsc
  *     deltas: null | {  // vs previous period; each side only when real
  *       tracker: null | { visibility|mentionRate|shareOfVoice:
  *                           { current, previous, delta } },
@@ -48,14 +93,12 @@ const mongoose = require('mongoose');
  *                           // chars, plain text. Edited via the commentary-only
  *                           // $set path (never re-aggregates a past period);
  *                           // full regenerates carry it forward.
- *     gsc:     null | { sites, clicks, impressions, avgCtr, avgPosition, updatedAt,
- *                       dataThrough?: 'YYYY-MM-DD',  // period path: min complete
- *                                                    // coverage across sites
- *                       topQueries?: [{ query, clicks, impressions, ctr, position }],
- *                       approximate?: true },  // true = snapshotStats fallback,
- *                                              // NOT period-scoped data
-
- *     sourceErrors?: [{ source, error }]   // present only when a source failed
+ *     sourceErrors?: [{ source, error }]   // present only when a source failed:
+ *                                          // content, tracker, gsc, gsc_history,
+ *                                          // outcomes, opportunities, deltas.
+ *                                          // gsc_history is builder-only: the
+ *                                          // public payload's sourcesUnavailable
+ *                                          // leaves it out (classic layout).
  *   }
  */
 const reportSnapshotSchema = new mongoose.Schema(

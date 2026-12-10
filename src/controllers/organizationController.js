@@ -269,6 +269,8 @@ const deleteOrganization = async (req, res) => {
     // Cascade: members + non-active subscription rows (canceled history)
     await OrgMember.deleteMany({ organizationId: org._id });
     await Subscription.deleteMany({ organizationId: org._id });
+    // Report Builder agency templates are org-scoped (no workspace left to hold them).
+    await require('../models/OrgReportTemplate').deleteMany({ organizationId: org._id });
     await org.deleteOne();
 
     // Phase 10: record the deletion AFTER the cascade succeeds (only on the

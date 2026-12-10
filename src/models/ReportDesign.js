@@ -1,0 +1,106 @@
+const mongoose = require('mongoose');
+
+/**
+ * Report Builder design (feat/report-builder).
+ *
+ * A design is a LAYOUT only: a canvas document of fixed-size pages holding
+ * absolutely positioned widgets. The numbers always come from the workspace's
+ * monthly ReportSnapshot for whichever period is viewed, shared or exported,
+ * so a design never stores report data and rendering stays free.
+ *
+ * `doc` is ALWAYS the output of reportDesignService.sanitizeDoc (the exact
+ * mirror of the frontend normalizeDoc in components/report-builder/spec.ts,
+ * both driven by src/config/reportWidgetSpec.json). Every write path
+ * sanitizes, and every read path re-sanitizes (idempotent), so a doc saved
+ * under an older widget spec still renders.
+ *
+ * doc shape:
+ *   {
+ *     schemaVersion: 1,
+ *     format: 'a4-portrait' | 'a4-landscape' | 'letter-portrait' | 'slide-16x9',
+ *     theme: { accent: '#RRGGBB' | null,     // null = the agency brand color
+ *              font: 'geist' | 'system' | 'serif' },
+ *     pages: [{ id, name, background,        // color token or '#RRGGBB'
+ *               blocks: [{ id, type, x, y, w, h,   // integer page px
+ *                          locked?: true,          // key present only when true
+ *                          props: { ...per widget type, see the spec } }] }]
+ *   }
+ *   Caps (spec limits): 30 pages, 80 blocks per page, 600 blocks in all,
+ *   400,000 JSON characters per doc, 50 designs per workspace.
+ *
+ * `version` drives optimistic concurrency: every PATCH must send the version
+ * it loaded, and a successful write increments it (a stale tab gets 409).
+ * `isDefault` marks the workspace's "Use for monthly emails" design: the
+ * monthly cron puts its id on the share it emails. At most one per workspace
+ * (reportDesignService.setDefault clears the others).
+ *
+ * `templateKey` records which starter the design was cloned from
+ * ('seo-monthly' | 'ai-visibility' | 'executive-summary' | 'blank'), or null.
+ *
+ * Agency templates (v2): a design created from (or saved as) an
+ * OrgReportTemplate is LINKED to it:
+ *   orgTemplateId          the template, or null (never put it in templateKey)
+ *   orgTemplateDocVersion  the template docVersion this design was last synced to
+ *   orgTemplateDocSig      sha1 of the doc written at that sync; the design has
+ *                          local edits when sha1(doc) differs from it
+ * `applyId` is "<templateId>:<client apply id>" of the bulk "apply to
+ * workspaces" request that created the design (null otherwise), so a reused
+ * client id for another template is a new apply. The partial unique index below makes a
+ * retried or double-submitted apply create at most one design per workspace.
+ * Deleting a template unlinks its designs (the three link fields go null).
+ */
+const reportDesignSchema = new mongoose.Schema(
+  {
+    workspaceId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Workspace',
+      required: true,
+      index: true,
+    },
+    organizationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      default: null,
+      index: true,
+    },
+    name: { type: String, required: true, trim: true },
+    templateKey: { type: String, default: null },
+    doc: { type: mongoose.Schema.Types.Mixed, required: true },
+    isDefault: { type: Boolean, default: false },
+    version: { type: Number, default: 1 },
+    orgTemplateId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'OrgReportTemplate',
+      default: null,
+      index: true,
+    },
+    orgTemplateDocVersion: { type: Number, default: null },
+    orgTemplateDocSig: { type: String, default: null },
+    applyId: { type: String, default: null },
+    createdBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    updatedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+  },
+  // minimize: false keeps the sanitized doc exactly as sent (no empty
+  // objects dropped on save).
+  { timestamps: true, minimize: false }
+);
+
+// Reports home lists a workspace's designs, most recently edited first.
+reportDesignSchema.index({ workspaceId: 1, updatedAt: -1 });
+// One design per workspace per bulk apply. PARTIAL (not sparse): applyId
+// defaults to null, and a sparse unique index would still collide on the
+// nulls (same reasoning as Workspace.clientProvisionedSubId).
+reportDesignSchema.index(
+  { workspaceId: 1, applyId: 1 },
+  { unique: true, partialFilterExpression: { applyId: { $type: 'string' } } }
+);
+
+module.exports = mongoose.model('ReportDesign', reportDesignSchema);

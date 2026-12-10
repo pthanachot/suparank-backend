@@ -1,6 +1,17 @@
 const nodemailer = require('nodemailer');
 
+// Pooled connections with bounded timeouts. nodemailer's defaults (no pool,
+// 2 min connect, 10 min socket) let one slow relay hold a request for minutes.
+const SMTP_TIMEOUTS = {
+  pool: true,
+  maxConnections: 3,
+  connectionTimeout: 10000,
+  greetingTimeout: 10000,
+  socketTimeout: 20000,
+};
+
 const transporter = nodemailer.createTransport({
+  ...SMTP_TIMEOUTS,
   host: process.env.EMAIL_HOST,
   port: parseInt(process.env.EMAIL_PORT) || 587,
   secure: false,
@@ -15,6 +26,7 @@ const transporter = nodemailer.createTransport({
 const supportTransporter =
   process.env.SUPPORT_SMTP_HOST
     ? nodemailer.createTransport({
+        ...SMTP_TIMEOUTS,
         host: process.env.SUPPORT_SMTP_HOST,
         port: parseInt(process.env.SUPPORT_SMTP_PORT) || 587,
         secure: false,
@@ -32,6 +44,27 @@ transporter.verify().then(() => {
   console.error('[email] SMTP connection failed:', err.message);
 });
 
+const SUPPORT_ADDRESS = 'support@suparank.ai';
+
+// One recipient only (D14). nodemailer splits comma/semicolon lists and parses
+// display names, groups and comments, so any of those characters in a
+// user-supplied address would fan one send out to many inboxes.
+function isSingleRecipient(to) {
+  if (typeof to !== 'string') return false;
+  if (to.length === 0 || to.length > 320) return false;
+  if (/[\s,;:<>()"\\[\]]/.test(to)) return false;
+  const at = to.indexOf('@');
+  return at > 0 && at === to.lastIndexOf('@') && at < to.length - 1;
+}
+
+// a***@example.com: enough to correlate a log line, not a mailing list.
+function maskEmail(to) {
+  const s = String(to || '');
+  const at = s.lastIndexOf('@');
+  if (at < 1) return '***';
+  return `${s[0]}***${s.slice(at)}`;
+}
+
 /**
  * Send an email.
  *
@@ -43,6 +76,12 @@ transporter.verify().then(() => {
  * email still goes out.
  */
 const sendEmail = async ({ to, subject, html, text, fromName, replyTo, orgId }) => {
+  if (!isSingleRecipient(to)) {
+    const err = new Error('Refusing to send: recipient must be a single email address');
+    err.code = 'INVALID_RECIPIENT';
+    console.error('[email] refused a send with an invalid recipient');
+    throw err;
+  }
   const defaultFrom = process.env.EMAIL_FROM || 'SupaRank <no-reply@suparank.ai>';
   let from = fromName
     ? `${fromName} <${defaultFrom.match(/<(.+)>/)?.[1] || 'no-reply@suparank.ai'}>`
@@ -56,9 +95,10 @@ const sendEmail = async ({ to, subject, html, text, fromName, replyTo, orgId }) 
     if (identity) from = `${identity.fromName} <${identity.fromEmail}>`;
   }
 
-  // Use privateemail SMTP when sending to support@suparank.ai (SPF workaround)
-  const useSupportTransport =
-    supportTransporter && typeof to === 'string' && to.includes('support@suparank.ai');
+  // Use privateemail SMTP when sending to support@suparank.ai (SPF workaround).
+  // Exact match only: a substring test let any address containing it switch
+  // the sending identity.
+  const useSupportTransport = !!supportTransporter && to.trim().toLowerCase() === SUPPORT_ADDRESS;
 
   // Derive the text/plain alternative unless the caller supplied one. Every
   // email here was HTML-only before this, which is a spam-score penalty on a
@@ -93,10 +133,10 @@ const sendEmail = async ({ to, subject, html, text, fromName, replyTo, orgId }) 
   try {
     const transport = useSupportTransport ? supportTransporter : transporter;
     const info = await transport.sendMail(mailOptions);
-    console.log(`Email sent to ${to}: ${info.messageId}`);
+    console.log(`Email sent to ${maskEmail(to)}: ${info.messageId}`);
     return info;
   } catch (error) {
-    console.error(`Failed to send email to ${to}:`, error.message);
+    console.error(`Failed to send email to ${maskEmail(to)}:`, error.message);
     throw error;
   }
 };
@@ -143,4 +183,11 @@ const sendPasswordResetCodeEmail = async (email, code) => {
   });
 };
 
-module.exports = { sendEmail, sendVerificationCodeEmail, sendPasswordResetCodeEmail };
+module.exports = {
+  sendEmail,
+  sendVerificationCodeEmail,
+  sendPasswordResetCodeEmail,
+  isSingleRecipient,
+  maskEmail,
+  _transporter: transporter,
+};

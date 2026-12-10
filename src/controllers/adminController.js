@@ -114,7 +114,7 @@ const userLookup = async (req, res) => {
       return res.status(403).json({ valid: false, error: 'Admin access required' });
     }
 
-    const user = await User.findById(req.user.userId).select('userId email roles status');
+    const user = await User.findById(req.user.userId).select('userId email roles status verified');
 
     if (!user) {
       return res.status(404).json({ valid: false, error: 'User not found' });
@@ -129,7 +129,7 @@ const userLookup = async (req, res) => {
     // here: before Phase 2 they were, which let a role-holder load the admin
     // shell that then 403'd on every tab. The shell now renders only for
     // accounts the gate will actually admit.
-    if (!isAdminEmail(user.email)) {
+    if (user.verified !== true || !isAdminEmail(user.email)) {
       return res.status(403).json({ valid: false, error: 'Admin access required' });
     }
 

@@ -34,7 +34,7 @@ beforeEach(() => {
   process.env.ADMIN_EMAILS = 'owner@acme.co'; // used only by the "normal token" case
   targetUser = {
     _id: TARGET_ID, email: 'owner@acme.co', roles: ['user'], tokenVersion: 5,
-    status: 'active', updateLastActive: () => Promise.resolve(),
+    status: 'active', verified: true, updateLastActive: () => Promise.resolve(),
   };
   sessionDoc = { _id: SESSION_ID, status: 'active' };
 

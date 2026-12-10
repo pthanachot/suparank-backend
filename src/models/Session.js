@@ -41,7 +41,9 @@ const sessionSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-sessionSchema.index({ userId: 1, status: 1 });
+// Serves the {userId, status} lookups and the Security list sorted by
+// lastActivity (D9). Replaces the old {userId, status} index (a prefix of it).
+sessionSchema.index({ userId: 1, status: 1, lastActivity: -1 });
 
 sessionSchema.methods.end = function () {
   this.status = 'ended';

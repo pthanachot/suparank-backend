@@ -18,8 +18,12 @@ router.post('/verify-reset-code', validateBody(v.verifyResetCodeSchema), authCon
 router.post('/reset-password', validateBody(v.resetPasswordSchema), authController.resetPassword);
 router.get('/validate-reset-token', authController.validateResetToken);
 
+// C3: logout ends the session named by the access token or the refresh token,
+// so it must work with an expired access token too. Always 200.
+// No body schema: the handler type-checks refreshToken itself and never fails.
+router.post('/logout', authController.logout);
+
 // Protected routes
-router.post('/logout', authenticateToken, authController.logout);
 router.get('/verify', authenticateToken, authController.verify);
 router.get('/profile', authenticateToken, authController.getProfile);
 

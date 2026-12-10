@@ -313,8 +313,17 @@ const inviteMember = async (req, res) => {
     }
 
     const targetUser = await User.findOne({ email: email.trim().toLowerCase() });
-    if (!targetUser) {
-      // No account yet — create a pending invite and email the accept link.
+    if (targetUser && targetUser._id.equals(org.ownerId)) {
+      return res.status(400).json({ error: 'Cannot invite the organization owner' });
+    }
+    if (targetUser && (await OrgMember.exists({ organizationId: org._id, userId: targetUser._id }))) {
+      return res.status(409).json({ error: 'This user is already a member' });
+    }
+    // D18: only a verified, active account is added directly. Anyone else
+    // (no account, or an unproven address someone may be squatting) gets the
+    // token invite, which only the real inbox can accept.
+    if (!targetUser || targetUser.verified !== true || targetUser.status !== 'active') {
+      // No usable account yet — create a pending invite and email the accept link.
       const inviter = await User.findById(req.user.userId).select('profile.name email').lean();
       const invite = await inviteService.createInvite({
         org,

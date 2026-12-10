@@ -36,7 +36,7 @@ describe('validateAdmin', () => {
   it('passes a real admin', () => {
     const res = mockRes();
     let nexted = false;
-    validateAdmin({ user: { email: 'boss@x.co', impersonatedBy: null } }, res, () => { nexted = true; });
+    validateAdmin({ user: { email: 'boss@x.co', emailVerified: true, status: 'active', impersonatedBy: null } }, res, () => { nexted = true; });
     assert.equal(nexted, true);
     assert.equal(res.statusCode, 200);
   });
@@ -91,7 +91,7 @@ describe('userLookup — env-only admin (Phase 2)', () => {
   });
 
   it('valid:true for an env admin, with "admin" appended to roles', async () => {
-    stubUser({ _id: 'id1', userId: 1, email: 'boss@x.co', roles: [], status: 'active' });
+    stubUser({ _id: 'id1', userId: 1, email: 'boss@x.co', roles: [], status: 'active', verified: true });
     const res = mockRes();
     await adminController.userLookup({ user: { userId: 'id1' } }, res);
     assert.equal(res.statusCode, 200);
@@ -101,7 +101,7 @@ describe('userLookup — env-only admin (Phase 2)', () => {
 
   it('recognizes an admin in a non-first slot (ADMIN_EMAILS_3)', async () => {
     process.env.ADMIN_EMAILS_3 = 'slot3@x.co';
-    stubUser({ _id: 'id2', userId: 2, email: 'slot3@x.co', roles: [], status: 'active' });
+    stubUser({ _id: 'id2', userId: 2, email: 'slot3@x.co', roles: [], status: 'active', verified: true });
     const res = mockRes();
     await adminController.userLookup({ user: { userId: 'id2' } }, res);
     assert.equal(res.statusCode, 200);
@@ -121,6 +121,14 @@ describe('userLookup — env-only admin (Phase 2)', () => {
     const res = mockRes();
     await adminController.userLookup({ user: { userId: 'id4' } }, res);
     assert.equal(res.statusCode, 403);
+  });
+
+  it('403s an env admin address whose account is not verified (D1)', async () => {
+    stubUser({ _id: 'id5', userId: 5, email: 'boss@x.co', roles: [], status: 'active', verified: false });
+    const res = mockRes();
+    await adminController.userLookup({ user: { userId: 'id5' } }, res);
+    assert.equal(res.statusCode, 403);
+    assert.equal(res.body.valid, false);
   });
 });
 

@@ -1,159 +1,135 @@
-const crypto = require('crypto');
-const Stripe = require('stripe');
-const STRIPE_API_VERSION = require('../config/stripeApiVersion');
 const User = require('../models/User');
 const Session = require('../models/Session');
+const ResetToken = require('../models/ResetToken');
 const Organization = require('../models/Organization');
-const OrgMember = require('../models/OrgMember');
 const Subscription = require('../models/Subscription');
-const Workspace = require('../models/Workspace');
-const { verifyGoogleToken } = require('../middleware/auth');
+const authMiddleware = require('../middleware/auth');
 const { clearTierCache } = require('../services/tierService');
-const { sendEmail } = require('../utils/emailService');
-const { applyCustomTemplate } = require('./emailPortalController');
+const stripeService = require('../services/stripeService');
+const emailService = require('../utils/emailService');
+const { htmlEscape } = require('../utils/htmlEscape');
+const emailChange = require('../services/emailChange');
+const { finalizeAccountDeletion } = require('../services/accountDeletion');
+const { isSingleEmail } = require('../validators/userValidators');
+const { verifyPasswordWithBudget, LOCKED_BODY } = require('../services/passwordAttempts');
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: STRIPE_API_VERSION });
+// Module-level references (not destructured) so tests can stub Stripe and mail.
+const stripeClient = () => stripeService.stripe;
 
-// Minimal HTML escape — guards against malformed user input being injected
-// into outbound notification email bodies. We don't validate email format
-// at the model level, so escape any user-provided string before interpolating.
-const escapeHtml = (s) =>
-  String(s ?? '').replace(/[&<>"']/g, (c) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  }[c]));
+// D9: a session is listed as active only within this window of activity.
+const SESSION_IDLE_MS = 30 * 24 * 60 * 60 * 1000;
+const SESSION_LIST_LIMIT = 50;
+
+/** Fire-and-forget security notice to the account address. */
+function sendNotice(to, subject, heading, lines) {
+  if (!to) return;
+  const body = lines.map((l) => `<p style="color: #555; margin-top: 16px;">${l}</p>`).join('');
+  emailService
+    .sendEmail({
+      to,
+      subject,
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px;">
+          <h2 style="color: #111; margin-bottom: 16px;">${heading}</h2>
+          ${body}
+          <p style="color: #555; margin-top: 16px;">If this was not you, contact <a href="mailto:support@suparank.ai">support@suparank.ai</a> right away.</p>
+        </div>
+      `,
+    })
+    .catch((err) => console.error(`[account] notice "${subject}" failed:`, err.message));
+}
+
+/**
+ * Re-auth for password accounts (D4, D5, change password). Wrong guesses count
+ * against the login lockout (D13): 423 ACCOUNT_LOCKED once it trips. Returns
+ * null when the check passes, else { status, body } for the caller to send.
+ */
+async function checkCurrentPassword(user, currentPassword) {
+  if (!currentPassword) {
+    return { status: 400, body: { error: 'Enter your current password to continue.', code: 'PASSWORD_REQUIRED' } };
+  }
+  const result = await verifyPasswordWithBudget(user, currentPassword);
+  if (result === 'locked') return { status: 423, body: { ...LOCKED_BODY } };
+  if (result === 'wrong') {
+    return { status: 400, body: { error: 'Current password is incorrect', code: 'WRONG_PASSWORD' } };
+  }
+  return null;
+}
 
 // ─── UPDATE PROFILE ────────────────────────────────────────────
+// Body validated by updateProfileSchema (userRoutes).
 
 const updateProfile = async (req, res) => {
   try {
-    const { name, email, timezone, picture, emailNotifications } = req.body;
+    const { name, email, timezone, picture, emailNotifications, currentPassword, cancelEmailChange } = req.body;
     const user = await User.findById(req.user.userId);
 
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    // Update profile fields
+    const wantsEmailChange = email !== undefined && email !== user.email;
+    if ((wantsEmailChange || cancelEmailChange) && req.user?.impersonatedBy) {
+      // Phase 19B: a support session must never touch the login email.
+      return res.status(403).json({ error: 'Cannot change email while impersonating a user' });
+    }
+
+    if (wantsEmailChange) {
+      if (!isSingleEmail(email)) {
+        return res.status(400).json({ error: 'Enter a single valid email address.', code: 'INVALID_EMAIL' });
+      }
+      // D4: Google-only accounts set a password first (that flow proves the inbox).
+      if (!user.hasPassword()) {
+        return res.status(400).json({
+          error: 'Set a password before changing your email.',
+          code: 'SET_PASSWORD_FIRST',
+        });
+      }
+      const reauth = await checkCurrentPassword(user, currentPassword);
+      if (reauth) return res.status(reauth.status).json(reauth.body);
+    }
+
     user.profile = user.profile || {};
     if (name !== undefined) {
       user.profile.name = name;
     }
     if (picture !== undefined) {
-      // Accept either null (removal), an https URL, or a base64 data URL up to ~2MB raw.
-      // Frontend hint says "Max 2MB" — enforce it here so a malformed client can't
-      // bypass the UI guard and bloat the User document or skirt the global 10mb body cap.
-      if (picture === null || picture === '') {
-        user.profile.picture = null;
-      } else if (typeof picture !== 'string') {
-        return res.status(400).json({ error: 'Picture must be a string URL or data URL' });
-      } else if (picture.startsWith('data:image/')) {
-        // base64 payload after the comma; 4 base64 chars = 3 raw bytes
-        const commaIdx = picture.indexOf(',');
-        const b64 = commaIdx >= 0 ? picture.slice(commaIdx + 1) : '';
-        const approxBytes = Math.floor((b64.length * 3) / 4);
-        if (approxBytes > 2 * 1024 * 1024) {
-          return res.status(413).json({ error: 'Picture exceeds 2MB limit' });
-        }
-        user.profile.picture = picture;
-      } else if (/^https:\/\//.test(picture)) {
-        user.profile.picture = picture;
-      } else {
-        return res.status(400).json({ error: 'Picture must be an https URL or image data URL' });
-      }
+      // Shape and size checked by the schema (D11).
+      user.profile.picture = picture === '' ? null : picture;
     }
-
-    // Update timezone
     if (timezone !== undefined) {
       user.preferences = user.preferences || {};
       user.preferences.timezone = timezone;
       user.markModified('preferences');
     }
-
-    // Update email notifications preference
     if (emailNotifications !== undefined) {
       user.preferences = user.preferences || {};
-      user.preferences.emailNotifications = !!emailNotifications;
+      user.preferences.emailNotifications = emailNotifications;
       user.markModified('preferences');
     }
-
-    // Handle email change (requires re-verification)
-    let emailChanged = false;
-    let previousEmail = null;
-    if (email && email.toLowerCase() !== user.email) {
-      // Phase 19B: an impersonation (support) session must never change the login
-      // email — that would let a short-lived token seize the account permanently
-      // via the public password-reset flow.
-      if (req.user?.impersonatedBy) {
-        return res.status(403).json({ error: 'Cannot change email while impersonating a user' });
-      }
-      const existingUser = await User.findOne({ email: email.toLowerCase() });
-      if (existingUser) {
-        return res.status(409).json({ error: 'Email is already in use' });
-      }
-      previousEmail = user.email;
-      user.email = email.toLowerCase();
-      user.verified = false;
-      // Issue a fresh verification token (consumed by POST /api/auth/verify-email)
-      user.verificationToken = crypto.randomBytes(32).toString('hex');
-      user.verificationExpires = Date.now() + 24 * 60 * 60 * 1000;
-      emailChanged = true;
+    // A new request replaces the pending one anyway; clearing first would
+    // skip the request cooldown.
+    if (cancelEmailChange && !wantsEmailChange) {
+      emailChange.clearPendingEmail(user);
     }
 
     user.lastActive = new Date();
-    await user.save();
 
-    // Fire-and-forget email dispatch after save so a transient SMTP error
-    // doesn't roll back the profile update.
-    if (emailChanged) {
-      // Invariant I1 (Phase 10): validated request host, phishing-safe
-      const emailBase = await require('../services/domainService').resolveBaseUrlFromRequest(req);
-      const verifyUrl = `${emailBase}/verify-email?token=${user.verificationToken}`;
-      // Verification email to the NEW address — routed through the trigger
-      // template, falling back to the hardcoded email if resolution fails.
-      // orgId null: the user's active org isn't reliably the sender context yet.
-      const emailOptions = {
-        to: user.email,
-        data: { userName: user.profile?.name || 'there', verifyUrl },
-      };
-      applyCustomTemplate('verify_email_link', emailOptions, null)
-        .then(() =>
-          emailOptions.subject
-            ? sendEmail(emailOptions)
-            : sendEmail({
-                to: user.email,
-                subject: 'SupaRank: Verify your new email',
-                html: `
-                  <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px;">
-                    <h2 style="color: #111; margin-bottom: 16px;">Verify your new email</h2>
-                    <p style="color: #555; margin-bottom: 24px;">You changed your SupaRank email to this address. Click the button below to confirm:</p>
-                    <a href="${verifyUrl}" style="display: inline-block; padding: 14px 32px; background-color: #2B5BE8; color: white; text-decoration: none; border-radius: 12px; font-weight: bold; font-size: 14px;">Verify email</a>
-                    <p style="color: #888; font-size: 14px; margin-top: 24px;">This link expires in 24 hours. If you didn't change your email, contact support@suparank.ai immediately.</p>
-                  </div>
-                `,
-              })
-        )
-        .catch((err) => console.error('Failed to send verify-email to new address:', err.message));
-
-      // Notification to the OLD address so a legit owner can react to unauthorized change
-      if (previousEmail) {
-        sendEmail({
-          to: previousEmail,
-          subject: 'Your SupaRank email was changed',
-          html: `
-            <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px;">
-              <h2 style="color: #111; margin-bottom: 16px;">Email address changed</h2>
-              <p style="color: #555;">The email on your SupaRank account was just changed to <strong>${escapeHtml(user.email)}</strong>.</p>
-              <p style="color: #555; margin-top: 16px;">If this wasn't you, contact <a href="mailto:support@suparank.ai">support@suparank.ai</a> right away.</p>
-            </div>
-          `,
-        }).catch((err) => console.error('Failed to notify old email of change:', err.message));
+    if (wantsEmailChange) {
+      try {
+        // Saves the document (with the fields above) and sends both emails.
+        await emailChange.requestEmailChange(user, email, req);
+      } catch (err) {
+        if (err instanceof emailChange.EmailChangeError) {
+          return res.status(err.status).json({ error: err.message, code: err.code });
+        }
+        throw err;
       }
+    } else {
+      await user.save();
     }
 
+    const pendingEmail = user.pendingEmail || null;
     res.json({
       id: user._id,
       email: user.email,
@@ -162,7 +138,10 @@ const updateProfile = async (req, res) => {
       timezone: user.preferences?.timezone,
       emailNotifications: user.preferences?.emailNotifications ?? true,
       verified: user.verified,
-      emailChanged,
+      // The login email only changes once the new address is confirmed.
+      emailChanged: false,
+      emailChangePending: wantsEmailChange,
+      pendingEmail,
     });
   } catch (error) {
     console.error('Update profile error:', error);
@@ -171,18 +150,11 @@ const updateProfile = async (req, res) => {
 };
 
 // ─── CHANGE PASSWORD ───────────────────────────────────────────
+// Body validated by changePasswordSchema (D12: 8 chars to 72 bytes).
 
 const changePassword = async (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body;
-
-    if (!currentPassword || !newPassword) {
-      return res.status(400).json({ error: 'Current and new password are required' });
-    }
-
-    if (newPassword.length < 8) {
-      return res.status(400).json({ error: 'New password must be at least 8 characters' });
-    }
 
     const user = await User.findById(req.user.userId);
     if (!user) {
@@ -194,12 +166,14 @@ const changePassword = async (req, res) => {
       return res.status(400).json({ error: 'You signed up with OAuth. Set a password first.' });
     }
 
-    const isValid = await user.comparePassword(currentPassword);
-    if (!isValid) {
-      return res.status(400).json({ error: 'Current password is incorrect' });
-    }
+    const reauth = await checkCurrentPassword(user, currentPassword);
+    if (reauth) return res.status(reauth.status).json(reauth.body);
 
     user.password = newPassword; // hashed by pre-save hook
+    user.failedLoginAttempts = 0;
+    user.lockUntil = undefined;
+    // A pending email change dies with the credential that asked for it.
+    emailChange.clearPendingEmail(user);
     await user.invalidateTokens();
 
     // End all sessions (user must re-authenticate with new password)
@@ -207,6 +181,13 @@ const changePassword = async (req, res) => {
       { userId: user._id, status: 'active' },
       { status: 'ended' }
     );
+    // Outstanding reset links would otherwise still set a password.
+    await ResetToken.deleteMany({ userId: user._id });
+
+    sendNotice(user.email, 'Your SupaRank password was changed', 'Password changed', [
+      'The password on your SupaRank account was just changed and every session was signed out.',
+      'If this was not you, reset your password from the sign-in page.',
+    ]);
 
     res.json({ message: 'Password updated successfully' });
   } catch (error) {
@@ -217,14 +198,39 @@ const changePassword = async (req, res) => {
 
 // ─── GET SESSIONS ──────────────────────────────────────────────
 
+/** D9 filter: active, used within 30 days, and not past its expiresAt. */
+function liveSessionFilter(userId, now = new Date()) {
+  return {
+    userId,
+    status: 'active',
+    lastActivity: { $gte: new Date(now.getTime() - SESSION_IDLE_MS) },
+    $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
+  };
+}
+
 const getSessions = async (req, res) => {
   try {
-    const sessions = await Session.find({
+    const now = new Date();
+    const currentSessionId = req.user.sessionId;
+
+    // End stale rows lazily (never the session making this request).
+    const staleFilter = {
       userId: req.user.userId,
       status: 'active',
-    }).sort({ lastActivity: -1 });
+      $or: [
+        { lastActivity: { $lt: new Date(now.getTime() - SESSION_IDLE_MS) } },
+        { lastActivity: null },
+        { expiresAt: { $ne: null, $lte: now } },
+      ],
+    };
+    if (currentSessionId) staleFilter._id = { $ne: currentSessionId };
+    await Session.updateMany(staleFilter, { $set: { status: 'ended' } });
 
-    const currentSessionId = req.user.sessionId;
+    const sessions = await Session.find(liveSessionFilter(req.user.userId, now))
+      .select('userAgent lastActivity createdAt updatedAt impersonatorId')
+      .sort({ lastActivity: -1 })
+      .limit(SESSION_LIST_LIMIT)
+      .lean();
 
     res.json({
       sessions: sessions.map((s) => ({
@@ -233,6 +239,7 @@ const getSessions = async (req, res) => {
         lastActive: s.lastActivity || s.updatedAt,
         isCurrent: s._id.toString() === currentSessionId,
         createdAt: s.createdAt,
+        impersonation: !!s.impersonatorId,
       })),
     });
   } catch (error) {
@@ -288,8 +295,15 @@ const disconnectAccount = async (req, res) => {
       });
     }
 
+    const wasLinked = !!user.socialAccounts?.[provider]?.id;
     user.socialAccounts[provider] = undefined;
     await user.save();
+
+    if (wasLinked) {
+      sendNotice(user.email, 'Google sign-in was removed from your SupaRank account', 'Google sign-in removed', [
+        'Google sign-in was disconnected from your SupaRank account. You can still sign in with your email and password.',
+      ]);
+    }
 
     res.json({ message: `${provider} account disconnected` });
   } catch (error) {
@@ -299,6 +313,7 @@ const disconnectAccount = async (req, res) => {
 };
 
 // ─── CONNECT OAUTH ACCOUNT ────────────────────────────────────
+// Body validated by connectAccountSchema.
 
 const connectAccount = async (req, res) => {
   try {
@@ -309,24 +324,35 @@ const connectAccount = async (req, res) => {
       return res.status(400).json({ error: 'Unsupported provider' });
     }
 
-    if (!credential) {
-      return res.status(400).json({ error: 'Credential is required' });
-    }
-
     const user = await User.findById(req.user.userId);
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    // Verify the Google token
-    const googleData = await verifyGoogleToken(credential);
+    let googleData;
+    try {
+      googleData = await authMiddleware.verifyGoogleToken(credential);
+    } catch (err) {
+      return res.status(400).json({ error: 'Google sign-in could not be verified. Please try again.', code: 'INVALID_CREDENTIAL' });
+    }
+    if (!googleData?.googleId) {
+      return res.status(400).json({ error: 'Google sign-in could not be verified. Please try again.', code: 'INVALID_CREDENTIAL' });
+    }
+
+    // Same rule as Google sign-in (D3): Google must vouch for the address.
+    if (googleData.emailVerified !== true) {
+      return res.status(403).json({
+        error: 'This Google account has no verified email address.',
+        code: 'GOOGLE_EMAIL_UNVERIFIED',
+      });
+    }
 
     // Check if this Google account is linked to another user
-    const existingUser = await User.findOne({
+    const linkedElsewhere = await User.exists({
       'socialAccounts.google.id': googleData.googleId,
       _id: { $ne: user._id },
     });
-    if (existingUser) {
+    if (linkedElsewhere) {
       return res.status(409).json({ error: 'This Google account is already linked to another user' });
     }
 
@@ -346,6 +372,11 @@ const connectAccount = async (req, res) => {
 
     await user.save();
 
+    sendNotice(user.email, 'Google sign-in was added to your SupaRank account', 'Google sign-in added', [
+      `The Google account <strong>${htmlEscape(googleData.email || '')}</strong> can now sign in to your SupaRank account.`,
+      'If this was not you, disconnect it under Settings, Security and change your password.',
+    ]);
+
     res.json({
       message: 'Google account connected',
       connectedProviders: user.getConnectedProviders(),
@@ -357,6 +388,7 @@ const connectAccount = async (req, res) => {
 };
 
 // ─── SAVE ONBOARDING ──────────────────────────────────────────
+// Body validated by onboardingSchema (length and count caps).
 
 const saveOnboarding = async (req, res) => {
   try {
@@ -403,6 +435,9 @@ const saveOnboarding = async (req, res) => {
 };
 
 // ─── DELETE ACCOUNT ───────────────────────────────────────────
+// D5. Body { currentPassword? } validated by deleteAccountSchema.
+
+const isMissingOnStripe = (err) => err?.code === 'resource_missing' || err?.statusCode === 404;
 
 const deleteAccount = async (req, res) => {
   try {
@@ -411,7 +446,8 @@ const deleteAccount = async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    // Guard: cannot delete if owning non-personal organizations
+    // Guard: cannot delete if owning non-personal organizations. Runs before
+    // the password check so a 409 never confirms a guessed password.
     const ownedOrgs = await Organization.find({
       ownerId: user._id,
       isPersonal: { $ne: true },
@@ -425,49 +461,87 @@ const deleteAccount = async (req, res) => {
       });
     }
 
-    // Find personal org for subscription check
+    if (user.hasPassword()) {
+      const reauth = await checkCurrentPassword(user, req.body?.currentPassword);
+      if (reauth) return res.status(reauth.status).json(reauth.body);
+    }
+
     const personalOrg = await Organization.findOne({
       ownerId: user._id,
       isPersonal: true,
     }).lean();
 
-    // Check if user has an active paid subscription
-    if (personalOrg) {
-      const sub = await Subscription.findOne({
-        organizationId: personalOrg._id,
-        status: { $in: ['active', 'trialing'] },
-        stripeSubscriptionId: { $exists: true, $ne: null },
-      });
+    const subs = personalOrg
+      ? await Subscription.find({
+          organizationId: personalOrg._id,
+          status: { $in: ['active', 'trialing', 'past_due', 'incomplete'] },
+          stripeSubscriptionId: { $exists: true, $ne: null },
+        })
+      : [];
+    const paid = subs.find((s) => s.status === 'active' || s.status === 'trialing');
 
-      if (sub) {
-        // Paid user: schedule deletion (will complete when subscription ends via webhook)
-        user.status = 'pending_deletion';
-        await user.save();
-        console.log(`[account] Scheduled deletion for paid user="${user.email}"`);
-        return res.json({ status: 'pending_deletion' });
+    if (paid) {
+      // Paid plan: access until period end, then the subscription.deleted
+      // webhook completes the deletion. The cancel is done here, not by the client.
+      if (!paid.cancelAtPeriodEnd) {
+        const stripe = stripeClient();
+        try {
+          try {
+            const stripeSub = await stripe.subscriptions.retrieve(paid.stripeSubscriptionId);
+            if (stripeSub?.schedule) await stripe.subscriptionSchedules.release(stripeSub.schedule);
+          } catch (err) {
+            console.error('[account] schedule release before deletion cancel failed:', err.message);
+          }
+          await stripe.subscriptions.update(paid.stripeSubscriptionId, { cancel_at_period_end: true });
+        } catch (err) {
+          console.error('[account] Stripe cancel for deletion failed:', err.message);
+          return res.status(503).json({
+            error: 'We could not cancel your subscription with our billing provider. Nothing was changed. Please try again.',
+            code: 'BILLING_UNAVAILABLE',
+          });
+        }
+        paid.cancelAtPeriodEnd = true;
+        paid.canceledAt = new Date();
+        paid.cancelReason = 'account_deletion';
+        await paid.save();
+        clearTierCache();
       }
+
+      await User.updateOne({ _id: user._id }, { $set: { status: 'pending_deletion' } });
+      const endDate = paid.currentPeriodEnd ? new Date(paid.currentPeriodEnd).toDateString() : 'the end of your billing period';
+      sendNotice(user.email, 'Your SupaRank account is scheduled for deletion', 'Account deletion scheduled', [
+        `Your SupaRank account will be deleted on ${htmlEscape(endDate)}, when your current billing period ends. Your plan will not renew.`,
+        'You can cancel the deletion under Settings, Security until then.',
+      ]);
+      console.log(`[account] Scheduled deletion for paid user=${user._id}`);
+      return res.json({ status: 'pending_deletion' });
     }
 
-    // Free user or no active subscription: immediate soft-delete
-    const originalEmail = user.email;
-    user.status = 'deleted';
-    user.email = `deleted_${Date.now()}_${originalEmail}`;
-    user.tokenVersion = (user.tokenVersion || 0) + 1;
-    await user.save();
-
-    // Clean up sessions
-    await Session.deleteMany({ userId: user._id });
-
-    // Remove from all org memberships
-    await OrgMember.deleteMany({ userId: user._id });
-
-    // Cascade-delete personal org and its workspaces
-    if (personalOrg) {
-      await Workspace.deleteMany({ organizationId: personalOrg._id });
-      await Organization.deleteOne({ _id: personalOrg._id });
+    // Unpaid but live on Stripe (past_due, incomplete): stop it now so it
+    // cannot keep charging a deleted account.
+    for (const s of subs) {
+      try {
+        await stripeClient().subscriptions.cancel(s.stripeSubscriptionId);
+      } catch (err) {
+        if (!isMissingOnStripe(err)) {
+          console.error('[account] Stripe cancel of unpaid subscription failed:', err.message);
+          return res.status(503).json({
+            error: 'We could not cancel your subscription with our billing provider. Nothing was changed. Please try again.',
+            code: 'BILLING_UNAVAILABLE',
+          });
+        }
+      }
+      s.status = 'canceled';
+      s.cancelAtPeriodEnd = false;
+      s.canceledAt = new Date();
+      s.cancelReason = 'account_deletion';
+      await s.save();
     }
+    if (subs.length) clearTierCache();
 
-    console.log(`[account] Immediately deleted user="${originalEmail}"`);
+    await finalizeAccountDeletion(user, { personalOrg });
+
+    console.log(`[account] Immediately deleted user=${user._id}`);
     res.json({ status: 'deleted' });
   } catch (error) {
     console.error('Delete account error:', error);
@@ -488,37 +562,57 @@ const cancelDeletion = async (req, res) => {
       return res.status(400).json({ error: 'Account is not scheduled for deletion' });
     }
 
-    // Revert status
-    user.status = 'active';
-    await user.save();
+    const personalOrg = await Organization.findOne({
+      ownerId: user._id,
+      isPersonal: true,
+    }).lean();
 
-    // Try to reactivate subscription
+    // Only undo a cancellation the deletion flow made; a plan the user
+    // cancelled on the Billing page stays cancelled.
     let subscriptionReactivated = false;
-    try {
-      const personalOrg = await Organization.findOne({
-        ownerId: user._id,
-        isPersonal: true,
-      }).lean();
-
-      if (personalOrg) {
-        const sub = await Subscription.findOne({ organizationId: personalOrg._id });
-        if (sub && sub.cancelAtPeriodEnd && sub.stripeSubscriptionId) {
-          await stripe.subscriptions.update(sub.stripeSubscriptionId, {
+    if (personalOrg) {
+      const sub = await Subscription.findOne({
+        organizationId: personalOrg._id,
+        status: { $in: ['active', 'trialing'] },
+        cancelAtPeriodEnd: true,
+        cancelReason: 'account_deletion',
+        stripeSubscriptionId: { $exists: true, $ne: null },
+      });
+      if (sub) {
+        // Stripe first: the account stays pending_deletion if this fails.
+        try {
+          await stripeClient().subscriptions.update(sub.stripeSubscriptionId, {
             cancel_at_period_end: false,
           });
-          sub.cancelAtPeriodEnd = false;
-          sub.canceledAt = undefined;
-          await sub.save();
-          clearTierCache();
-          subscriptionReactivated = true;
+        } catch (err) {
+          console.error('[account] Failed to reactivate subscription:', err.message);
+          return res.status(503).json({
+            error: 'We could not resume your subscription with our billing provider. Your account is still scheduled for deletion. Please try again.',
+            code: 'BILLING_UNAVAILABLE',
+          });
         }
+        sub.cancelAtPeriodEnd = false;
+        sub.canceledAt = undefined;
+        sub.cancelReason = null;
+        await sub.save();
+        clearTierCache();
+        subscriptionReactivated = true;
       }
-    } catch (err) {
-      console.error('[account] Failed to reactivate subscription:', err.message);
     }
 
-    console.log(`[account] Cancelled deletion for user="${user.email}" subscriptionReactivated=${subscriptionReactivated}`);
-    res.json({ status: 'active', subscriptionReactivated });
+    await User.updateOne({ _id: user._id, status: 'pending_deletion' }, { $set: { status: 'active' } });
+
+    // Tell the UI when the plan still ends at period end (cancelled by the user).
+    const subscriptionWillCancel = personalOrg
+      ? !!(await Subscription.exists({
+          organizationId: personalOrg._id,
+          status: { $in: ['active', 'trialing'] },
+          cancelAtPeriodEnd: true,
+        }))
+      : false;
+
+    console.log(`[account] Cancelled deletion for user=${user._id} subscriptionReactivated=${subscriptionReactivated}`);
+    res.json({ status: 'active', subscriptionReactivated, subscriptionWillCancel });
   } catch (error) {
     console.error('Cancel deletion error:', error);
     res.status(500).json({ error: 'Failed to cancel deletion' });
@@ -535,4 +629,5 @@ module.exports = {
   saveOnboarding,
   deleteAccount,
   cancelDeletion,
+  SESSION_IDLE_MS,
 };

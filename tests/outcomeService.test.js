@@ -24,7 +24,7 @@ const originals = {
   coFind: ContentOutcome.find,
   coDistinct: ContentOutcome.distinct,
   wFindById: Workspace.findById,
-  sFindOne: Site.findOne,
+  sFind: Site.find,
   gFindOne: GscConnection.findOne,
   kwStats: gscService.getKeywordStats,
   series: trackerSeries.getScanSeriesForPrompts,
@@ -36,7 +36,7 @@ after(() => {
   ContentOutcome.find = originals.coFind;
   ContentOutcome.distinct = originals.coDistinct;
   Workspace.findById = originals.wFindById;
-  Site.findOne = originals.sFindOne;
+  Site.find = originals.sFind;
   GscConnection.findOne = originals.gFindOne;
   gscService.getKeywordStats = originals.kwStats;
   trackerSeries.getScanSeriesForPrompts = originals.series;
@@ -55,7 +55,7 @@ describe('snapshotContent', () => {
     };
     Workspace.findById = () => ({ select: () => ({ lean: async () => ({ organizationId: 'org1' }) }) });
     GscConnection.findOne = () => ({ select: () => ({ lean: async () => ({ refreshToken: 'tok' }) }) });
-    Site.findOne = () => ({ lean: async () => ({ gscPropertyId: 'sc-domain:x' }) });
+    Site.find = () => ({ sort: () => ({ lean: async () => [{ _id: 's1', gscPropertyId: 'sc-domain:x' }] }) });
     gscService.getKeywordStats = async () => ({ position: 12.5, clicks: 40, impressions: 900 });
     trackerSeries.getScanSeriesForPrompts = async () => ({
       series: [
@@ -66,9 +66,12 @@ describe('snapshotContent', () => {
     });
   });
 
+  // Sites fix W8: GSC numbers are read for the article's own page, so the
+  // fixture is a published article (a draft without a URL gets none).
   const content = () => ({
     _id: 'c1', workspaceId: 'ws1', score: 78,
     targetKeywords: ['best crm software'], trackedPrompts: ['best crm software'],
+    publishedUrl: 'https://x.com/blog/best-crm',
   });
 
   it('full-data path: score + GSC stats + latest AI visibility, day-truncated key', async () => {
@@ -196,7 +199,7 @@ describe('runOutcomeSweep', () => {
     ContentOutcome.findOneAndUpdate = async (filter, update) => { snapshots.push({ filter, update }); return {}; };
     Workspace.findById = () => ({ select: () => ({ lean: async () => ({ organizationId: 'org1' }) }) });
     GscConnection.findOne = () => ({ select: () => ({ lean: async () => ({ refreshToken: 'tok' }) }) });
-    Site.findOne = () => ({ lean: async () => ({ gscPropertyId: 'sc-domain:x' }) });
+    Site.find = () => ({ sort: () => ({ lean: async () => [{ _id: 's1', gscPropertyId: 'sc-domain:x' }] }) });
     gscService.getKeywordStats = async () => ({ position: 10, clicks: 5, impressions: 100 });
   });
 
@@ -324,10 +327,18 @@ describe('getOutcomes endpoint', () => {
       { date: '2026-06-01', overallScore: 60, gscPosition: 14, gscClicks: 10, aiCited: null },
       { date: '2026-07-01', overallScore: 80, gscPosition: 8, gscClicks: 30, aiCited: true },
     ];
+    // Sites fix S10 (round 3): GSC numbers need sites:read; this role has it.
+    const Permission = require('../src/models/Permission');
+    const realPermFindOne = Permission.findOne;
+    let asked = null;
+    Permission.findOne = (q) => { asked = q; return { select: () => ({ lean: async () => ({ allowed: true }) }) }; };
     const r = res();
-    await getOutcomes({ workspace: { _id: 'ws1' }, params: { contentNumber: '5' } }, r);
+    await getOutcomes({ workspace: { _id: 'ws1' }, workspaceRole: 'viewer', params: { contentNumber: '5' } }, r);
     outcomeService.getOutcomeSeries = realSeries;
+    Permission.findOne = realPermFindOne;
 
+    assert.deepEqual(asked, { role: 'viewer', resource: 'sites', action: 'read' }, 'checks sites:read for the request role');
+    assert.equal(r.body.series[0].gscPosition, 14, 'GSC numbers pass through with sites:read');
     assert.equal(r.body.series.length, 2);
     assert.ok(r.body.series[0].date < r.body.series[1].date, 'date-ordered');
     assert.equal(r.body.delta.positionDelta, -6);

@@ -49,9 +49,17 @@ describe('gscService._periodDateRange', () => {
   });
 
   it('previous month stays partial until the lag passes month end (self-heal window)', () => {
-    // Sep 2 minus 3d → Aug 30: the August row misses Aug 31 until Sep 3+
-    const sep2 = new Date('2026-09-02T00:00:00Z');
+    // Sep 2 (Pacific) minus 3d → Aug 30: the August row misses Aug 31 until Sep 3+.
+    // Updated for D13: "today" is the Pacific date, so 12:00Z (05:00 PDT)
+    // is Sep 2; the old 00:00Z input is still Sep 1 in California.
+    const sep2 = new Date('2026-09-02T12:00:00Z');
     const range = gscService._periodDateRange('2026-08', sep2);
+    assert.deepEqual(range, { startDate: '2026-08-01', endDate: '2026-08-30' });
+  });
+
+  it('uses the Pacific date, not the UTC date (D13)', () => {
+    // 03:00 UTC Sep 3 is still Sep 2 in California → latest final day Aug 30
+    const range = gscService._periodDateRange('2026-08', new Date('2026-09-03T03:00:00Z'));
     assert.deepEqual(range, { startDate: '2026-08-01', endDate: '2026-08-30' });
   });
 
@@ -189,7 +197,8 @@ describe('gscService.refreshSiteStats persistData opt-out', () => {
       workspaceId: new ObjectId(),
       gscPropertyId: 'sc-domain:acme.com',
     });
-    GscConnection.findOne = async () => ({ persistData: false });
+    // refreshSiteStats reads the connection with .lean(), so the stub is a query.
+    GscConnection.findOne = () => ({ lean: async () => ({ refreshToken: 'enc', persistData: false }) });
     Site.updateOne = async () => {
       siteWrites++;
       return {};
@@ -199,88 +208,114 @@ describe('gscService.refreshSiteStats persistData opt-out', () => {
       return {};
     };
 
-    await gscService.refreshSiteStats(siteId);
+    const result = await gscService.refreshSiteStats(siteId);
 
+    assert.deepEqual(result, { status: 'skipped', reason: 'persist_off' });
     assert.equal(siteWrites, 0, 'snapshotStats must not be written');
     assert.equal(periodWrites, 0, 'period rows must not be written');
   });
 });
 
 // ─── sweepDueSiteStats (cron fan-out) ────────────────────────────
+// Updated for the Sites/GSC fix pass (L6, L7, L7b, N3): the sweep now reads
+// candidate sites, works out each one's effective frequency from the org's
+// CURRENT plan, skips orgs that cannot sync, and counts real outcomes. The
+// old assertions pinned the Mongo $or window query and `{ due, refreshed }`
+// counting every resolved refresh as a success. Full coverage against an
+// in-memory Mongo lives in tests/sitesFixBeB.test.js.
 
 describe('gscService.sweepDueSiteStats', () => {
+  const tierService = require('../src/services/tierService');
+  const Organization = require('../src/models/Organization');
   const origSiteFind = Site.find;
   const origRefresh = gscService.refreshSiteStats;
+  const origTier = tierService.getOrgTierConfig;
+  const origConnFindOne = GscConnection.findOne;
+  const origOrgFind = Organization.find;
+  let capturedFilter;
+
+  function stubWorld(sites, {
+    conn = { refreshToken: 'enc', persistData: true },
+    config = { sitesSyncFrequency: 'daily', maxSites: null },
+  } = {}) {
+    capturedFilter = null;
+    Site.find = (filter) => {
+      capturedFilter = filter;
+      return { select: () => ({ lean: async () => sites }) };
+    };
+    tierService.getOrgTierConfig = async () => ({ tier: 'professional', config });
+    GscConnection.findOne = () => ({ select: () => ({ lean: async () => conn }) });
+    // Every org exists (the sweep ignores sites of deleted orgs).
+    Organization.find = (filter) => ({
+      select: () => ({ lean: async () => filter._id.$in.map((id) => ({ _id: id })) }),
+    });
+  }
 
   afterEach(() => {
     Site.find = origSiteFind;
     gscService.refreshSiteStats = origRefresh;
+    tierService.getOrgTierConfig = origTier;
+    GscConnection.findOne = origConnFindOne;
+    Organization.find = origOrgFind;
   });
 
   it('refreshes every due site and reports counts', async () => {
+    const org = new ObjectId();
     const a = new ObjectId();
     const b = new ObjectId();
-    let capturedFilter = null;
-    Site.find = (filter) => {
-      capturedFilter = filter;
-      return { select: () => ({ lean: async () => [{ _id: a }, { _id: b }] }) };
-    };
+    stubWorld([
+      { _id: a, organizationId: org, lastSyncAt: null },
+      { _id: b, organizationId: org, lastSyncAt: null },
+    ]);
     const refreshed = [];
     gscService.refreshSiteStats = async (id) => {
       refreshed.push(String(id));
+      return { status: 'refreshed' };
     };
 
-    const now = new Date('2026-08-07T03:00:00Z');
-    const result = await gscService.sweepDueSiteStats({ now });
+    const result = await gscService.sweepDueSiteStats({ now: new Date('2026-08-07T03:00:00Z') });
 
-    assert.deepEqual(result, { due: 2, refreshed: 2 });
+    assert.deepEqual(result, { due: 2, refreshed: 2, failed: 0, skipped: 0 });
     assert.deepEqual(refreshed.sort(), [String(a), String(b)].sort());
-
-    // Due-window query: verified GSC sites only, per-site frequency windows.
-    // Windows carry a 1h tolerance — yesterday's sweep stamps lastSyncAt
-    // minutes AFTER the fixed tick, so a strict 24h/7d window would skip
-    // every other beat ("daily" degrading to every-other-day).
-    const hourMs = 60 * 60 * 1000;
-    const dayMs = 24 * hourMs;
     assert.equal(capturedFilter.verified, true);
     assert.deepEqual(capturedFilter.gscPropertyId, { $ne: null });
-    assert.equal(capturedFilter.$or.length, 3);
-    const [never, weekly, daily] = capturedFilter.$or;
-    assert.deepEqual(never, { lastSyncAt: null });
-    assert.equal(weekly.syncFrequency, 'weekly');
-    assert.equal(
-      weekly.lastSyncAt.$lte.toISOString(),
-      new Date(now.getTime() - (7 * dayMs - hourMs)).toISOString()
-    );
-    assert.deepEqual(daily.syncFrequency, { $ne: 'weekly' });
-    assert.equal(
-      daily.lastSyncAt.$lte.toISOString(),
-      new Date(now.getTime() - (dayMs - hourMs)).toISOString()
-    );
   });
 
-  it('tolerance regression: a site stamped minutes after yesterday\'s tick is due today', () => {
-    // Pure window math: yesterday 03:05 vs today's 03:00 tick. The strict
-    // 24h cutoff (02:00 today... i.e. tick - 24h) would exclude it.
-    const tick = new Date('2026-08-07T03:00:00Z');
-    const stampedYesterday = new Date('2026-08-06T03:05:00Z');
-    const hourMs = 60 * 60 * 1000;
-    const dayMs = 24 * hourMs;
-    const strictCutoff = new Date(tick.getTime() - dayMs);
-    const tolerantCutoff = new Date(tick.getTime() - (dayMs - hourMs));
-    assert.ok(stampedYesterday > strictCutoff, 'strict window would skip the site');
-    assert.ok(stampedYesterday <= tolerantCutoff, 'tolerant window catches it');
+  it('N3: a site added after the tick yesterday is due at today\'s tick', async () => {
+    const org = new ObjectId();
+    const late = new ObjectId();
+    const today = new ObjectId();
+    stubWorld([
+      // Added at 05:18 UTC yesterday: only ~22 h old at the 03:00 tick
+      { _id: late, organizationId: org, lastSyncAt: new Date('2026-08-06T05:18:00Z') },
+      // Synced earlier today: not due again
+      { _id: today, organizationId: org, lastSyncAt: new Date('2026-08-07T00:10:00Z') },
+    ]);
+    const refreshed = [];
+    gscService.refreshSiteStats = async (id) => {
+      refreshed.push(String(id));
+      return { status: 'refreshed' };
+    };
+
+    const result = await gscService.sweepDueSiteStats({ now: new Date('2026-08-07T03:00:00Z') });
+    assert.deepEqual(refreshed, [String(late)]);
+    assert.deepEqual(result, { due: 1, refreshed: 1, failed: 0, skipped: 0 });
   });
 
-  it('a failing per-site refresh does not sink the sweep', async () => {
+  it('a failing per-site refresh does not sink the sweep and counts as failed', async () => {
+    const org = new ObjectId();
     const a = new ObjectId();
     const b = new ObjectId();
-    Site.find = () => ({ select: () => ({ lean: async () => [{ _id: a }, { _id: b }] }) });
+    stubWorld([
+      { _id: a, organizationId: org, lastSyncAt: null },
+      { _id: b, organizationId: org, lastSyncAt: null },
+    ]);
     gscService.refreshSiteStats = async (id) => {
       if (String(id) === String(a)) throw new Error('vendor down');
+      return { status: 'refreshed' };
     };
 
     const result = await gscService.sweepDueSiteStats({ now: new Date() });
-    assert.deepEqual(result, { due: 2, refreshed: 1 });
+    assert.deepEqual(result, { due: 2, refreshed: 1, failed: 1, skipped: 0 });
   });
 });

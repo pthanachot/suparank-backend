@@ -278,6 +278,123 @@ async function findReusableDraft(req, { targetKeywords, targetPageUrl, country, 
   }
 }
 
+/**
+ * The striking-distance snapshot stored on create (Sites fix W9, L10). Keeps
+ * the keyword and page the start position belongs to, and the site's GSC
+ * property read from the workspace's own Site (never trusted from the body),
+ * so the movement check survives a removed and re-added site. undefined when
+ * the body carries no snapshot.
+ */
+// D14: the start position and the movement re-check use the same short
+// window, read on the server (never the client's range average).
+const STRIKING_WINDOW = '7d';
+const STRIKING_SNAPSHOT_TIMEOUT_MS = 10000;
+
+// Plain sentence for each reason a snapshot has no start position.
+const START_POSITION_MESSAGES = {
+  storage_off: 'Search Console storage was off when this article started, so no start position was saved.',
+  not_ranking: 'This page did not rank for the keyword in the 7 days before the start, so there is no start position.',
+  no_site: 'No unlocked Search Console site covered this page when the article started.',
+  not_connected: 'Search Console was not connected when the article started.',
+  needs_reconnect: 'Search Console needed to be reconnected when the article started.',
+  no_keyword: 'The article had no target keyword when it started.',
+  timeout: 'Search Console did not answer in time when the article started, so no start position was saved.',
+  no_start_position: 'No start position was saved for this article.',
+};
+
+function startPositionMessage(reason) {
+  if (START_POSITION_MESSAGES[reason]) return START_POSITION_MESSAGES[reason];
+  if (/^GSC_/.test(String(reason || ''))) {
+    return 'Search Console returned an error when the article started, so no start position was saved.';
+  }
+  return START_POSITION_MESSAGES.no_start_position;
+}
+
+// The Pacific calendar date (GSC's day) of a moment, as YYYY-MM-DD.
+const pacificDateFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+function pacificDate(d) {
+  return pacificDateFormatter.format(d);
+}
+
+// The start position for a striking snapshot: { position, reason }. reason
+// is '' when a position was read, else why not (stored on the snapshot).
+async function readStartPosition({ workspace, site, keyword, page }) {
+  const gscService = require('../services/gscService');
+  const siteResolver = require('../services/gscSiteResolver');
+  const GscConnection = require('../models/GscConnection');
+  if (!keyword) return { position: null, reason: 'no_keyword' };
+  const conn = workspace.organizationId
+    ? await GscConnection.findOne({ organizationId: workspace.organizationId })
+      .select('refreshToken persistData needsReconnect').lean()
+    : null;
+  if (!siteResolver.isGscConnected(conn)) return { position: null, reason: 'not_connected' };
+  if (conn.needsReconnect) return { position: null, reason: 'needs_reconnect' };
+  // Decision 5 (C3): with storage OFF no GSC position is stored.
+  if (conn.persistData === false) return { position: null, reason: 'storage_off' };
+  if (!site || site.locked || !site.gscPropertyId) return { position: null, reason: 'no_site' };
+  let timer;
+  try {
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), STRIKING_SNAPSHOT_TIMEOUT_MS);
+    });
+    const position = await Promise.race([
+      gscService.getKeywordPosition(
+        workspace.organizationId, site.gscPropertyId, siteResolver.gscQueryForm(keyword), STRIKING_WINDOW,
+        { page, pageRegex: page ? siteResolver.pageRegexForUrl(page) : '' },
+      ),
+      timeout,
+    ]);
+    if (position === 'timeout') return { position: null, reason: 'timeout' };
+    if (position == null || !Number.isFinite(Number(position))) return { position: null, reason: 'not_ranking' };
+    return { position: Number(position), reason: '' };
+  } catch (err) {
+    const code = typeof err?.code === 'string' && /^GSC_[A-Z_]+$/.test(err.code) ? err.code : 'GSC_UPSTREAM';
+    console.error('striking snapshot: start position failed:', err?.message);
+    return { position: null, reason: code };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function buildStrikingSnapshot(strikingSnapshot, { workspace, targetKeywords, targetPageUrl }) {
+  if (!strikingSnapshot || typeof strikingSnapshot !== 'object') return undefined;
+  const siteResolver = require('../services/gscSiteResolver');
+  const gscService = require('../services/gscService');
+  const Site = require('../models/Site');
+  const keyword = Array.isArray(targetKeywords) && typeof targetKeywords[0] === 'string' ? targetKeywords[0] : '';
+  const page = typeof targetPageUrl === 'string' ? targetPageUrl : '';
+
+  // The site: the one the body names when it is this workspace's, unlocked
+  // and has a property; else the unlocked site covering the page (decision 20).
+  const bodySiteId = strikingSnapshot.siteId && mongoose.Types.ObjectId.isValid(strikingSnapshot.siteId)
+    ? strikingSnapshot.siteId : null;
+  let site = bodySiteId
+    ? await Site.findOne({ _id: bodySiteId, workspaceId: workspace._id }).select('_id gscPropertyId locked').lean()
+    : null;
+  if (!site || site.locked || !site.gscPropertyId) {
+    site = (await siteResolver.resolveGscSite(workspace._id, { articleUrl: page })) || site;
+  }
+
+  // The client-sent positionAtStart (an average over the range the user had
+  // open, up to 12 months) is ignored: the server reads the last 7 days.
+  const startWindow = gscService.parseDateRange(STRIKING_WINDOW);
+  const { position, reason } = await readStartPosition({ workspace, site, keyword, page });
+  return {
+    positionAtStart: position,
+    siteId: site?._id || bodySiteId,
+    dateRange: STRIKING_WINDOW,
+    windowStart: startWindow.startDate,
+    windowEnd: startWindow.endDate,
+    positionReason: reason,
+    snapshotAt: new Date(),
+    keyword,
+    page,
+    gscPropertyId: site?.gscPropertyId || '',
+  };
+}
+
 const createContent = async (req, res) => {
   try {
     const workspace = req.workspace;
@@ -356,9 +473,7 @@ const createContent = async (req, res) => {
       blocks: cleanBlocks,
       targetKeywords: targetKeywords || [],
       targetPageUrl: targetPageUrl || '',
-      strikingSnapshot: (strikingSnapshot && strikingSnapshot.positionAtStart != null)
-        ? { positionAtStart: strikingSnapshot.positionAtStart, siteId: strikingSnapshot.siteId || null, dateRange: strikingSnapshot.dateRange || '', snapshotAt: new Date() }
-        : undefined,
+      strikingSnapshot: await buildStrikingSnapshot(strikingSnapshot, { workspace, targetKeywords, targetPageUrl }),
       country,
       device,
       ...(language ? { language } : {}),
@@ -2005,34 +2120,75 @@ const getMovement = async (req, res) => {
     if (content.locked) return res.status(403).json({ error: 'This content is locked.', locked: true });
 
     const snap = content.strikingSnapshot;
-    // Guard against a missing/malformed siteId so a bad ref can't throw a
-    // CastError (500) — just report movement as unavailable.
-    if (!snap || snap.positionAtStart == null || !snap.siteId || !mongoose.Types.ObjectId.isValid(snap.siteId)) {
-      return res.json({ available: false });
+    if (!snap || snap.positionAtStart == null) {
+      // Decision 5: a snapshot taken (or purged) while GSC storage was OFF
+      // has no start position, so there is nothing to compare against.
+      // D14: the server could not read one at the start; say why.
+      if (!snap || !snap.snapshotAt) return res.json({ available: false });
+      const reason = snap.positionReason || 'no_start_position';
+      return res.json({ available: false, reason, message: startPositionMessage(reason) });
     }
-    const keyword = (content.targetKeywords || [])[0];
+    const siteResolver = require('../services/gscSiteResolver');
+    const currentKeyword = (content.targetKeywords || [])[0];
+    // W9: the start position belongs to the snapshotted keyword. If the
+    // article's primary keyword changed since, the two are not comparable.
+    if (snap.keyword && siteResolver.gscQueryForm(snap.keyword) !== siteResolver.gscQueryForm(currentKeyword)) {
+      return res.json({ available: false, reason: 'keyword_changed' });
+    }
+    const keyword = snap.keyword || currentKeyword;
     if (!keyword) return res.json({ available: false });
+    const page = snap.page || content.targetPageUrl || '';
 
+    // Site: the snapshotted one; L10: else the workspace's site with the same
+    // property (a removed and re-added site gets a new _id); legacy snapshots
+    // without a property fall back to the unlocked site covering the page.
     const Site = require('../models/Site');
-    const site = await Site.findOne({ _id: snap.siteId, workspaceId: req.workspace._id });
-    if (!site || site.locked) return res.json({ available: false });
-
     const gscService = require('../services/gscService');
-    // Default to the short-lived cache — a 28-day average barely moves between
-    // opens, so an uncached GSC call on every editor open would waste quota.
-    // ?fresh=1 forces a live re-pull for an explicit refresh.
+    let site = null;
+    // A malformed siteId must not throw a CastError (500).
+    if (snap.siteId && mongoose.Types.ObjectId.isValid(snap.siteId)) {
+      site = await Site.findOne({ _id: snap.siteId, workspaceId: req.workspace._id });
+    }
+    if (!site && snap.gscPropertyId) {
+      // Decision 2 identity: the normalised property id (scheme/host case).
+      const wanted = gscService.normalizePropertyId(snap.gscPropertyId);
+      const sites = await siteResolver.listGscSites(req.workspace._id);
+      site = (sites || []).find((s) => gscService.normalizePropertyId(s.gscPropertyId) === wanted) || null;
+    }
+    if (!site && !snap.gscPropertyId && page) {
+      const candidate = await siteResolver.resolveGscSite(req.workspace._id, { articleUrl: page });
+      if (candidate && siteResolver.siteCoversUrl(candidate, page)) site = candidate;
+    }
+    if (!site || site.locked || !site.gscPropertyId) return res.json({ available: false });
+
+    // Default to the short-lived cache; ?fresh=1 forces a live re-pull for an
+    // explicit refresh.
     const fresh = req.query.fresh === '1';
+    // D14: the start was read on the server over the 7 days before the start
+    // (snap.windowStart set), so the current position is the LAST 7 DAYS:
+    // same window length, and a real move shows at full size once the two
+    // windows stop overlapping. A legacy snapshot holds a client-sent
+    // average over its own range, so it is compared over that same range
+    // (never a long average against 7 days, which showed false moves).
+    const legacyWindow = !snap.windowStart;
+    const MOVEMENT_WINDOW = legacyWindow ? gscService.normalizeDateRange(snap.dateRange) : STRIKING_WINDOW;
+    const currentRange = gscService.parseDateRange(MOVEMENT_WINDOW);
     let currentPosition = null;
     try {
       currentPosition = await gscService.getKeywordPosition(
-        req.workspace.organizationId, site.gscPropertyId, keyword, snap.dateRange || '28d',
-        { fresh, page: content.targetPageUrl || '' },
+        req.workspace.organizationId, site.gscPropertyId, siteResolver.gscQueryForm(keyword), MOVEMENT_WINDOW,
+        // W3: the regex (when the page parses) also matches the http/https,
+        // www and trailing-slash forms of a hand-typed target page.
+        { fresh, page, pageRegex: page ? siteResolver.pageRegexForUrl(page) : '' },
       );
     } catch (e) {
       if (e.code === 'GSC_NOT_CONNECTED') return res.json({ available: false, reason: 'gsc_disconnected' });
+      const mapped = siteResolver.gscErrorResponse(e);
+      if (mapped) return res.json({ available: false, reason: mapped.body.code });
       throw e;
     }
 
+    const snapshotAt = snap.snapshotAt ? new Date(snap.snapshotAt) : null;
     res.json({
       available: true,
       keyword,
@@ -2041,6 +2197,15 @@ const getMovement = async (req, res) => {
       // Positive delta = improved (lower position is better).
       delta: currentPosition != null ? +(snap.positionAtStart - currentPosition).toFixed(1) : null,
       snapshotAt: snap.snapshotAt,
+      currentWindow: MOVEMENT_WINDOW,
+      currentRange: { startDate: currentRange.startDate, endDate: currentRange.endDate },
+      ...(snap.windowStart ? { startRange: { startDate: snap.windowStart, endDate: snap.windowEnd } } : {}),
+      ...(legacyWindow ? { legacyWindow: true } : {}),
+      // True while the current window still starts before the start day.
+      // The window ends at Pacific today minus GSC's 3-day lag, so this
+      // stays true until about day 10, not day 7.
+      early: !!snapshotAt && !Number.isNaN(snapshotAt.getTime())
+        && currentRange.startDate < pacificDate(snapshotAt),
     });
   } catch (err) {
     console.error('getMovement error:', err.message);

@@ -8,6 +8,8 @@ const { resolveWorkspaceRole } = require('../middleware/permissions');
 const tierService = require('../services/tierService');
 const creditService = require('../services/creditService');
 const auditService = require('../services/auditService');
+const gscPurge = require('../services/gscPurge');
+const { withLock, LockBusyError } = require('../services/orgLock');
 
 /** Audit shorthand for workspace lifecycle events (fire-and-forget). */
 function auditWorkspace(req, organizationId, workspace, action, extraMeta = {}) {
@@ -339,13 +341,14 @@ const deleteWorkspace = async (req, res) => {
       { model: 'KeywordResearchHistory', filter: { workspaceId } },
       { model: 'BrandVoice',             filter: { workspace: workspaceId } },
       { model: 'Avatar',                 filter: { workspace: workspaceId } },
-      { model: 'Site',                   filter: { workspaceId } },
-      { model: 'GscPeriodStat',          filter: { workspaceId } },
     ];
     for (const { model: name, filter } of cascadeModels) {
       const Model = mongoose.models[name];
       if (Model) await Model.deleteMany(filter);
     }
+    // Search Console rows: Site, GscPeriodStat and the GSC-derived Opportunity
+    // and ContentOutcome rows of this workspace (decision 19).
+    await gscPurge.deleteWorkspaceGscData([workspace._id]);
     // If deleting the default workspace, promote the next oldest in the same org
     if (workspace.isDefault) {
       const filter = workspace.organizationId
@@ -573,8 +576,38 @@ const moveWorkspace = async (req, res) => {
     // its admins need to see that the workspace left, not just the
     // destination org seeing it arrive.
     const sourceOrgId = workspace.organizationId;
-    workspace.organizationId = targetOrg._id;
-    await workspace.save();
+
+    // Sites move with the workspace (decision 19). Under the target org's
+    // sites-create lock so a site added there meanwhile cannot collide: a GSC
+    // property can be attached to only one workspace per org (decision 2).
+    const moved = await withLock(`sites-create:${targetOrg._id}`, async () => {
+      const conflicts = await gscPurge.findMoveConflicts(workspace._id, targetOrg._id);
+      if (conflicts.length) return { conflicts };
+      let siteMove;
+      try {
+        siteMove = await gscPurge.moveWorkspaceSites(workspace._id, targetOrg._id);
+      } catch (err) {
+        if (err.code === 'SITE_EXISTS') return { conflicts: [err] };
+        throw err;
+      }
+      workspace.organizationId = targetOrg._id;
+      try {
+        await workspace.save();
+      } catch (err) {
+        await gscPurge.restoreMovedSites(workspace._id, siteMove.previous, sourceOrgId);
+        throw err;
+      }
+      return { conflicts: [] };
+    });
+    if (moved.conflicts.length) {
+      return res.status(409).json({
+        error: 'A site in this workspace is already added in the target organization. Remove one of them first.',
+        code: 'SITE_EXISTS',
+      });
+    }
+    // Lock moved sites the target org's Google account cannot read (all of them
+    // when it is not connected); purge stored data if it opted out. Never throws.
+    await gscPurge.syncMovedSiteLocks(workspace._id, targetOrg._id);
 
     auditWorkspace(req, sourceOrgId, workspace, 'workspace.move_out', {
       targetOrgId: String(targetOrg._id),
@@ -584,6 +617,9 @@ const moveWorkspace = async (req, res) => {
     });
     res.json({ workspace });
   } catch (error) {
+    if (error instanceof LockBusyError) {
+      return res.status(409).json({ error: 'Another change to this organization is in progress. Try again in a moment.', code: 'BUSY' });
+    }
     console.error('Move workspace error:', error);
     res.status(500).json({ error: 'Failed to move workspace' });
   }

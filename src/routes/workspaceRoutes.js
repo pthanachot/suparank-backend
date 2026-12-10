@@ -192,14 +192,26 @@ router.get('/:workspaceNumber/content/:contentNumber/outcomes', rwr, rf('analysi
 router.get('/:workspaceNumber/site/bot-access', rwr, rf('analysis'), rp('analysis', 'use'), analysisController.getBotAccess);
 
 // GSC Opportunities (Rec 15) — viewing is free (read); apply/dismiss mutate (use).
-router.get('/:workspaceNumber/opportunities', rwr, rf('analysis'), rp('analysis', 'read'), opportunitiesController.getWorkspaceOpportunities);
-router.get('/:workspaceNumber/content/:contentNumber/opportunities', rwr, rf('analysis'), rp('analysis', 'read'), opportunitiesController.getContentOpportunities);
-router.post('/:workspaceNumber/opportunities/:id/apply', rwr, rf('analysis'), rp('analysis', 'use'), opportunitiesController.applyOpportunity);
-router.post('/:workspaceNumber/opportunities/:id/dismiss', rwr, rf('analysis'), rp('analysis', 'use'), opportunitiesController.dismissOpportunity);
+// S10: the GETs return the site's Search Console queries, pages and metrics,
+// so they also need sites:read (the client role is kept out, as on /sites).
+router.get('/:workspaceNumber/opportunities', rwr, rf('analysis'), rp('analysis', 'read'), rp('sites', 'read'), opportunitiesController.getWorkspaceOpportunities);
+router.get('/:workspaceNumber/content/:contentNumber/opportunities', rwr, rf('analysis'), rp('analysis', 'read'), rp('sites', 'read'), opportunitiesController.getContentOpportunities);
+// C3: with GSC storage OFF the GETs return live ids ("live.<base64url>")
+// instead of row ids, so these two routes take :opportunityId (not the
+// ObjectId-only :id) and accept either shape.
+router.param('opportunityId', (req, res, next, value) => (
+  opportunitiesController.isOpportunityIdParam(value)
+    ? next()
+    : res.status(400).json({ error: 'Invalid opportunityId' })
+));
+router.post('/:workspaceNumber/opportunities/:opportunityId/apply', rwr, rf('analysis'), rp('analysis', 'use'), opportunitiesController.applyOpportunity);
+router.post('/:workspaceNumber/opportunities/:opportunityId/dismiss', rwr, rf('analysis'), rp('analysis', 'use'), opportunitiesController.dismissOpportunity);
 
 // Internal-link inventory (same list pushed to the writing engine as brief.availableLinks)
 router.get('/:workspaceNumber/content/:contentNumber/available-links', rwr, rp('content', 'read'), contentController.getAvailableLinks);
-router.get('/:workspaceNumber/content/:contentNumber/movement', rwr, rp('content', 'read'), contentController.getMovement);
+// S10: movement returns a live Search Console position, so sites:read too
+// (the editor hides the banner on any non-OK answer).
+router.get('/:workspaceNumber/content/:contentNumber/movement', rwr, rp('content', 'read'), rp('sites', 'read'), contentController.getMovement);
 // AI Search audit C3: the fallthrough serves a never-analysed article and an
 // available free retry for free; everything else goes through the audit gate,
 // the fast 402 credit pre-check, and reanalyze, which reserves the credits.

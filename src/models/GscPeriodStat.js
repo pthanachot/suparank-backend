@@ -31,6 +31,19 @@ const topQuerySchema = new mongoose.Schema(
   { _id: false }
 );
 
+// One entry per day of the row's range (<= 31), zero-filled for days GSC
+// has no data. Lets the monthly report compare a partial month with the
+// same number of leading days of the previous month (D4). Legacy rows
+// written before this field existed have no `daily` (reader hides the delta).
+const dailyPointSchema = new mongoose.Schema(
+  {
+    date: { type: String, required: true }, // 'YYYY-MM-DD'
+    clicks: { type: Number, default: 0 },
+    impressions: { type: Number, default: 0 },
+  },
+  { _id: false }
+);
+
 const gscPeriodStatSchema = new mongoose.Schema(
   {
     siteId: {
@@ -60,6 +73,8 @@ const gscPeriodStatSchema = new mongoose.Schema(
     ctr: { type: Number, default: 0 }, // percent, 2dp (snapshotStats parity)
     position: { type: Number, default: 0 }, // 1dp
     topQueries: { type: [topQuerySchema], default: [] },
+    // No default: a missing array marks a legacy row (see dailyPointSchema).
+    daily: { type: [dailyPointSchema], default: undefined },
     // The GSC date range this row actually covers (endDate < month end
     // while the month is still in progress — lets readers label partials).
     rangeStart: { type: String, default: null }, // 'YYYY-MM-DD'

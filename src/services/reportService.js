@@ -31,7 +31,9 @@ const AiTrackerPrompt = require('../models/AiTrackerPrompt');
 const AiTrackerScan = require('../models/AiTrackerScan');
 const Site = require('../models/Site');
 const GscPeriodStat = require('../models/GscPeriodStat');
+const GscConnection = require('../models/GscConnection');
 const Opportunity = require('../models/Opportunity');
+const siteResolver = require('./gscSiteResolver');
 const brandService = require('./brandService');
 // Brand/URL matching reused from the scan engine so report numbers dedup
 // and attribute exactly like the AI-tracker dashboard.
@@ -1249,16 +1251,91 @@ async function _aggregateTracker(workspaceId, { start, end }) {
   };
 }
 
-async function _aggregateGsc(workspaceId, period) {
+// ─── Search Console (Sites fix: W5, W6, W7, L11, D4) ────────────
+
+const GSC_SITE_FIELDS = '_id url gscPropertyId gscPropertyType locked snapshotStats';
+// W5: a fallback snapshot counts for a period only when it was taken inside
+// the period or within this many days after it ends.
+const GSC_SNAPSHOT_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** The workspace's sites, read once per report. */
+async function _loadGscSites(workspaceId) {
+  const sites = await Site.find({ workspaceId }).select(GSC_SITE_FIELDS).lean();
+  return Array.isArray(sites) ? sites : [];
+}
+
+/**
+ * The period rows a report may add up.
+ * L11: after a Switch account a locked site stops syncing and its month row
+ * freezes; adding it to the other sites' full month skews the totals and
+ * the "data through" date. A locked site's row is left out when it covers
+ * fewer days than the rows of the sites that still sync. A row it finished
+ * before the lock (an older month) stays. When every site is locked (a full
+ * disconnect) all rows froze on the same day, so they stay.
+ * W7: a property another kept site already covers (sc-domain:x.com and
+ * https://www.x.com/) holds the same traffic, so only the wider one counts.
+ * Rows whose site is unknown (no siteId match) are kept as before.
+ */
+function _usableGscRows(rows, sites) {
+  const list = rows || [];
+  const byId = new Map((sites || []).filter((s) => s && s._id).map((s) => [String(s._id), s]));
+  const siteOf = (r) => (r && r.siteId ? byId.get(String(r.siteId)) || null : null);
+  const live = (r) => !siteOf(r)?.locked;
+  const liveEnd = list.filter(live).reduce((max, r) => (r.rangeEnd && (!max || r.rangeEnd > max) ? r.rangeEnd : max), null);
+  let kept = liveEnd
+    ? list.filter((r) => live(r) || !r.rangeEnd || r.rangeEnd >= liveEnd)
+    : list;
+  const covered = siteResolver.coveredSiteIds(kept.map(siteOf).filter(Boolean));
+  if (covered.size > 0) kept = kept.filter((r) => !(r.siteId && covered.has(String(r.siteId))));
+  return kept;
+}
+
+async function _loadGscRows(workspaceId, period, sites) {
+  const rows = await GscPeriodStat.find({ workspaceId, period }).lean();
+  return _usableGscRows(rows, sites);
+}
+
+/** W7: CTR from the summed totals, position weighted by impressions. */
+function _weightedGscRatios(items) {
+  const clicks = items.reduce((s, x) => s + (x.clicks || 0), 0);
+  const impressions = items.reduce((s, x) => s + (x.impressions || 0), 0);
+  if (impressions <= 0) return { avgCtr: 0, avgPosition: 0 };
+  const posWeighted = items.reduce((s, x) => s + (x.position || 0) * (x.impressions || 0), 0);
+  return {
+    avgCtr: Math.round((clicks / impressions) * 100 * 100) / 100,
+    avgPosition: Math.round((posWeighted / impressions) * 10) / 10,
+  };
+}
+
+/**
+ * W6: why a report has no Search Console numbers, so the page can say so
+ * instead of always "not connected". One of: 'no_site', 'not_connected',
+ * 'needs_reconnect', 'storage_off', 'site_locked', 'not_synced'.
+ */
+async function _gscMissingReason(workspace, sites) {
+  const gscSites = (sites || []).filter((s) => s && s.gscPropertyId);
+  if (gscSites.length === 0) return 'no_site';
+  const orgId = workspace && workspace.organizationId;
+  const conn = orgId
+    ? await GscConnection.findOne({ organizationId: orgId }).select('refreshToken persistData needsReconnect').lean()
+    : null;
+  if (!siteResolver.isGscConnected(conn)) return 'not_connected';
+  if (conn.needsReconnect) return 'needs_reconnect';
+  if (conn.persistData === false) return 'storage_off';
+  if (gscSites.every((s) => s.locked)) return 'site_locked';
+  return 'not_synced';
+}
+
+async function _aggregateGsc(workspaceId, period, { sites } = {}) {
+  const siteList = sites || (await _loadGscSites(workspaceId));
   // Phase 2: prefer the persisted per-calendar-month rows (written by the
   // GSC sync and the daily cron sweep) — the NAMED month's real numbers,
   // stable across regenerations.
-  const rows = await GscPeriodStat.find({ workspaceId, period }).lean();
+  const rows = await _loadGscRows(workspaceId, period, siteList);
   if (rows.length > 0) {
     const clicks = rows.reduce((s, r) => s + (r.clicks || 0), 0);
     const impressions = rows.reduce((s, r) => s + (r.impressions || 0), 0);
-    const avgCtr = Math.round((rows.reduce((s, r) => s + (r.ctr || 0), 0) / rows.length) * 100) / 100;
-    const avgPosition = Math.round((rows.reduce((s, r) => s + (r.position || 0), 0) / rows.length) * 10) / 10;
+    const { avgCtr, avgPosition } = _weightedGscRatios(rows);
     const updatedAt = rows.reduce((latest, r) => {
       const u = r.updatedAt;
       return u && (!latest || u > latest) ? u : latest;
@@ -1297,22 +1374,144 @@ async function _aggregateGsc(workspaceId, period) {
   // Fallback: Site.snapshotStats is a trailing-28d-at-last-sync window —
   // NOT the report period's data. Flagged approximate so the UI can label
   // it honestly instead of presenting current numbers under a past month.
-  const sites = await Site.find({ workspaceId }).select('url snapshotStats').lean();
-  const withStats = (sites || []).filter((s) => s.snapshotStats);
+  // W5: only unlocked sites, and only a snapshot taken inside the period or
+  // up to 7 days after it; a months-old snapshot from a disconnected or
+  // switched-away site never shows under a later month. The sync date is
+  // returned (updatedAt, plus the snapshot's own range when it has one).
+  const bounds = periodBounds(period);
+  const freshUntil = new Date(bounds.end.getTime() + GSC_SNAPSHOT_GRACE_MS);
+  const inWindow = (s) => {
+    const u = s.snapshotStats && s.snapshotStats.updatedAt ? new Date(s.snapshotStats.updatedAt) : null;
+    return !!u && !Number.isNaN(u.getTime()) && u >= bounds.start && u < freshUntil;
+  };
+  let withStats = siteList.filter((s) => s && s.snapshotStats && !s.locked && inWindow(s));
+  const covered = siteResolver.coveredSiteIds(withStats);
+  if (covered.size > 0) withStats = withStats.filter((s) => !(s._id && covered.has(String(s._id))));
   if (withStats.length === 0) return null; // no local GSC data → gsc: null
 
-  const clicks = withStats.reduce((s, x) => s + (x.snapshotStats.clicks || 0), 0);
-  const impressions = withStats.reduce((s, x) => s + (x.snapshotStats.impressions || 0), 0);
-  const avgCtr =
-    Math.round((withStats.reduce((s, x) => s + (x.snapshotStats.ctr || 0), 0) / withStats.length) * 100) / 100;
-  const avgPosition =
-    Math.round((withStats.reduce((s, x) => s + (x.snapshotStats.position || 0), 0) / withStats.length) * 10) / 10;
-  const updatedAt = withStats.reduce((latest, x) => {
-    const u = x.snapshotStats.updatedAt;
+  const stats = withStats.map((x) => x.snapshotStats);
+  const clicks = stats.reduce((s, x) => s + (x.clicks || 0), 0);
+  const impressions = stats.reduce((s, x) => s + (x.impressions || 0), 0);
+  const { avgCtr, avgPosition } = _weightedGscRatios(stats);
+  const updatedAt = stats.reduce((latest, x) => {
+    const u = x.updatedAt;
     return u && (!latest || u > latest) ? u : latest;
   }, null);
+  const range = stats.length === 1 && stats[0].range && stats[0].range.startDate && stats[0].range.endDate
+    ? { startDate: stats[0].range.startDate, endDate: stats[0].range.endDate }
+    : null;
 
-  return { sites: withStats.length, clicks, impressions, avgCtr, avgPosition, updatedAt, approximate: true };
+  return {
+    sites: withStats.length, clicks, impressions, avgCtr, avgPosition, updatedAt, approximate: true,
+    ...(range ? { range } : {}),
+  };
+}
+
+function _monthLength(period) {
+  const [y, m] = period.split('-').map(Number);
+  return new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+
+function _coveredDays(rows, period) {
+  let days = _monthLength(period);
+  for (const r of rows) {
+    if (typeof r.rangeEnd === 'string' && r.rangeEnd.startsWith(`${period}-`)) {
+      const d = Number(r.rangeEnd.slice(8, 10));
+      if (Number.isFinite(d) && d < days) days = d;
+    }
+  }
+  return days;
+}
+
+function _dailyDate(e) {
+  if (!e || e.date == null) return '';
+  if (typeof e.date === 'string') return e.date.slice(0, 10);
+  const d = new Date(e.date);
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10);
+}
+
+function _leadingDaysTotals(rows, period, days) {
+  const last = `${period}-${String(days).padStart(2, '0')}`;
+  let clicks = 0;
+  let impressions = 0;
+  for (const r of rows) {
+    for (const e of r.daily || []) {
+      const date = _dailyDate(e);
+      if (date.startsWith(`${period}-`) && date <= last) {
+        clicks += e.clicks || 0;
+        impressions += e.impressions || 0;
+      }
+    }
+  }
+  return { clicks, impressions };
+}
+
+/**
+ * D4: month-over-month GSC change on like-for-like days. The report runs on
+ * the 1st, when the closing month's rows end a few days early (GSC lag,
+ * weekly sync), so summing raw rows showed fake drops. Full month vs full
+ * month compares totals. Otherwise both months are cut to the same leading
+ * days (1..N, N = the shorter coverage) using each row's `daily` array.
+ * Legacy rows without `daily` cannot be cut: the delta is hidden with a note.
+ * Returns { gsc, comparison } (gsc null when hidden).
+ */
+function _gscMonthComparison(curRows, period, prevRows, prevPeriod) {
+  const d = (current, previous) => ({ current, previous, delta: current - previous });
+  const sum = (rows, key) => rows.reduce((s, r) => s + (r[key] || 0), 0);
+  const curDays = _coveredDays(curRows, period);
+  const prevDays = _coveredDays(prevRows, prevPeriod);
+  if (curDays === _monthLength(period) && prevDays === _monthLength(prevPeriod)) {
+    return {
+      gsc: {
+        clicks: d(sum(curRows, 'clicks'), sum(prevRows, 'clicks')),
+        impressions: d(sum(curRows, 'impressions'), sum(prevRows, 'impressions')),
+      },
+      comparison: { mode: 'full_month' },
+    };
+  }
+  const days = Math.min(curDays, prevDays);
+  const hasDaily = (rows) => rows.every((r) => Array.isArray(r.daily));
+  if (days < 1 || !hasDaily(curRows) || !hasDaily(prevRows)) {
+    return {
+      gsc: null,
+      comparison: {
+        mode: 'hidden',
+        reason: days < 1 ? 'no_overlap' : 'partial_month_no_daily',
+        note: 'No change vs last month is shown, because one of the two months is not complete.',
+      },
+    };
+  }
+  const cur = _leadingDaysTotals(curRows, period, days);
+  const prev = _leadingDaysTotals(prevRows, prevPeriod, days);
+  return {
+    gsc: { clicks: d(cur.clicks, prev.clicks), impressions: d(cur.impressions, prev.impressions) },
+    comparison: {
+      mode: 'like_for_like',
+      days,
+      note: `Change vs last month compares days 1 to ${days} of each month, because one of the two months is not complete.`,
+    },
+  };
+}
+
+/**
+ * L11: the rows of the sites that have a usable row in BOTH months.
+ * _usableGscRows drops a locked site's frozen row from the month it froze
+ * in but keeps its complete earlier month, and a new site has no row last
+ * month; comparing those sets showed false drops and gains. Rows without a
+ * siteId (legacy) are matched as one unknown site. Returns
+ * { curRows, prevRows, excluded } (excluded = sites left out).
+ */
+function _sharedSiteRows(curRows, prevRows) {
+  const keyOf = (r) => (r && r.siteId ? String(r.siteId) : '');
+  const curKeys = new Set((curRows || []).map(keyOf));
+  const prevKeys = new Set((prevRows || []).map(keyOf));
+  const shared = new Set([...curKeys].filter((k) => prevKeys.has(k)));
+  const excluded = new Set([...curKeys, ...prevKeys].filter((k) => !shared.has(k))).size;
+  return {
+    curRows: (curRows || []).filter((r) => shared.has(keyOf(r))),
+    prevRows: (prevRows || []).filter((r) => shared.has(keyOf(r))),
+    excluded,
+  };
 }
 
 /**
@@ -1324,17 +1523,36 @@ async function _aggregateGsc(workspaceId, period) {
  * striking rows dominate it. Display-safe rows only; null when nothing is
  * open (section omitted).
  */
-async function _aggregateOpportunities(workspaceId) {
-  const fetchTop = (source) =>
-    Opportunity.find({ workspaceId, status: 'open', source })
+async function _aggregateOpportunities(workspaceId, { sites = [], since = null } = {}) {
+  const fetchTop = (source, extra = {}) =>
+    Opportunity.find({ workspaceId, status: 'open', source, ...extra })
       .sort({ 'metrics.potentialClicks': -1, _id: 1 }) // _id: deterministic tiebreak
       .limit(3)
       .select('source query page topQuery metrics')
       .lean();
 
+  // W4: Search Console rows only when the last refresh saw them during or
+  // after the report period, on a site that is still live (not locked, not
+  // deleted). Rows that left the band are 'expired' by the refresh itself.
+  // Rows written before W4 have no siteId and no lastSeenAt; they stay
+  // listed while the workspace has a live site (siteId null = the
+  // workspace's site) and when last written (updatedAt, which is at least
+  // createdAt) during or after the period, until a refresh stamps them.
+  const liveSiteIds = (sites || []).filter((s) => s && s._id && !s.locked).map((s) => s._id);
+  const siteIn = liveSiteIds.length > 0 ? [...liveSiteIds, null] : [];
+  const seenScope = since
+    ? {
+      $or: [
+        { lastSeenAt: { $gte: since } },
+        { lastSeenAt: null, $or: [{ updatedAt: { $gte: since } }, { createdAt: { $gte: since } }] },
+      ],
+    }
+    : {};
+  const strikingScope = { siteId: { $in: siteIn }, ...seenScope };
+
   const [gaps, striking] = await Promise.all([
     fetchTop('ai_citation_gap'),
-    fetchTop('gsc_striking'),
+    fetchTop('gsc_striking', strikingScope),
   ]);
   const rows = [...(gaps || []), ...(striking || [])];
   if (rows.length === 0) return null;
@@ -1355,7 +1573,7 @@ async function _aggregateOpportunities(workspaceId) {
  * trailing-28d vs a real month would be a fabricated trend), content always
  * has a previous count. null when no comparison is possible at all.
  */
-async function _computeDeltas(data, workspaceId, period) {
+async function _computeDeltas(data, workspaceId, period, { sites } = {}) {
   const prevPeriod = previousPeriod(periodBounds(period).start);
   const prevBounds = periodBounds(prevPeriod);
   const d = (current, previous) => ({ current, previous, delta: current - previous });
@@ -1372,15 +1590,35 @@ async function _computeDeltas(data, workspaceId, period) {
   }
 
   let gsc = null;
+  let gscComparison = null;
   if (data.gsc && !data.gsc.approximate) {
-    const prevRows = await GscPeriodStat.find({ workspaceId, period: prevPeriod }).lean();
-    if (prevRows.length > 0) {
-      const prevClicks = prevRows.reduce((s, r) => s + (r.clicks || 0), 0);
-      const prevImpressions = prevRows.reduce((s, r) => s + (r.impressions || 0), 0);
-      gsc = {
-        clicks: d(data.gsc.clicks, prevClicks),
-        impressions: d(data.gsc.impressions, prevImpressions),
-      };
+    // Same row rules as the Search section (locked / overlapping sites out).
+    const siteList = sites || (await _loadGscSites(workspaceId));
+    const allPrevRows = await _loadGscRows(workspaceId, prevPeriod, siteList);
+    if (allPrevRows.length > 0) {
+      const allCurRows = await _loadGscRows(workspaceId, period, siteList);
+      // L11: both months over ONE set of sites, so a site left out of one
+      // month (locked, no row yet) is left out of the other too.
+      const shared = _sharedSiteRows(allCurRows, allPrevRows);
+      if (shared.curRows.length === 0) {
+        gscComparison = {
+          mode: 'hidden',
+          reason: 'no_shared_sites',
+          note: 'No change vs last month is shown, because no site has data for both months.',
+        };
+      } else {
+        const cmp = _gscMonthComparison(shared.curRows, period, shared.prevRows, prevPeriod);
+        gsc = cmp.gsc;
+        // D4: the note says how the months were compared, or why not.
+        if (cmp.comparison.mode !== 'full_month') gscComparison = cmp.comparison;
+        if (shared.excluded > 0) {
+          const sitesWord = shared.excluded === 1 ? '1 site was' : `${shared.excluded} sites were`;
+          const note = `Change vs last month counts only sites with data for both months, so ${sitesWord} left out.`;
+          gscComparison = gscComparison
+            ? { ...gscComparison, excludedSites: shared.excluded, note: `${gscComparison.note} ${note}` }
+            : { mode: cmp.comparison.mode, excludedSites: shared.excluded, note };
+        }
+      }
     }
   }
 
@@ -1393,8 +1631,8 @@ async function _computeDeltas(data, workspaceId, period) {
     content = { createdInPeriod: d(data.content.createdInPeriod, previousCreated) };
   }
 
-  if (!tracker && !gsc && !content) return null;
-  return { tracker, gsc, content };
+  if (!tracker && !gsc && !content && !gscComparison) return null;
+  return { tracker, gsc, content, ...(gscComparison ? { gscComparison } : {}) };
 }
 
 // ─── Snapshot generation ────────────────────────────────────────
@@ -1442,8 +1680,14 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
     sourceErrors.push({ source: 'tracker', error: err.message });
   }
   data.reportTitle = reportTitleFor(data.workspaceName, data.tracker);
+  // The workspace's sites, read once for the GSC section, the deltas and
+  // What's Next (null when the read failed: each reader retries on its own).
+  let gscSites = null;
   try {
-    data.gsc = await _aggregateGsc(workspaceId, period);
+    gscSites = await _loadGscSites(workspaceId);
+    data.gsc = await _aggregateGsc(workspaceId, period, { sites: gscSites });
+    // W6: say why there are no numbers (storage off, not synced yet, ...).
+    if (!data.gsc) data.gscReason = await _gscMissingReason(workspace, gscSites);
   } catch (err) {
     sourceErrors.push({ source: 'gsc', error: err.message });
   }
@@ -1460,7 +1704,13 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
   try {
     // QA retest 3 (T11): SEO page rows only when this report has Search
     // Console data (gsc is aggregated above).
-    data.opportunities = _reportOpportunities(await _aggregateOpportunities(workspaceId), data.gsc);
+    data.opportunities = _reportOpportunities(
+      await _aggregateOpportunities(workspaceId, {
+        sites: gscSites || (await _loadGscSites(workspaceId)),
+        since: bounds.start,
+      }),
+      data.gsc,
+    );
   } catch (err) {
     data.opportunities = null;
     sourceErrors.push({ source: 'opportunities', error: err.message });
@@ -1469,7 +1719,7 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
   // the sections above (tracker.latest/baseline, gsc, content) and only
   // queries for the previous-period counterparts.
   try {
-    data.deltas = await _computeDeltas(data, workspaceId, period);
+    data.deltas = await _computeDeltas(data, workspaceId, period, { sites: gscSites || undefined });
   } catch (err) {
     data.deltas = null;
     sourceErrors.push({ source: 'deltas', error: err.message });
@@ -1791,7 +2041,7 @@ async function resolvePublicReport(rawToken) {
   // HERE deliberately (spread-by-default is how internals leak). Keys keep
   // their stored value (including null: the UI renders "not included"
   // cards from null sections).
-  const PUBLIC_REPORT_KEYS = ['content', 'tracker', 'gsc', 'outcomes', 'opportunities', 'deltas'];
+  const PUBLIC_REPORT_KEYS = ['content', 'tracker', 'gsc', 'gscReason', 'outcomes', 'opportunities', 'deltas'];
 
   // QA retest 3 (T11): old snapshots get the cover title and What's Next
   // every other surface shows (presentReportData).
@@ -1870,6 +2120,8 @@ module.exports = {
   reportTitleFor,
   presentReportData,
   // Exposed for unit tests (pure functions).
+  _gscMonthComparison,
+  _usableGscRows,
   _aiVisibilityActions,
   _scanTrendPoint,
   _cleanAnswerText,

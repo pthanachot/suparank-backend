@@ -30,16 +30,26 @@ const opportunitySchema = new mongoose.Schema(
     // new row (and un-dismiss / un-apply the page) every time it changes. Decay
     // identity is the page; this field is refreshed in place for display + goals.
     topQuery: { type: String, default: '' },
+    // 'expired' (Sites fix W4): an open striking row that the latest refresh
+    // no longer returned. It opens again if it comes back.
     status: {
       type: String,
-      enum: ['open', 'applied', 'dismissed', 'recovered'],
+      enum: ['open', 'applied', 'dismissed', 'recovered', 'expired'],
       default: 'open',
       index: true,
     },
     appliedAt: { type: Date, default: null },
     dismissedAt: { type: Date, default: null },
     recoveredAt: { type: Date, default: null },
+    expiredAt: { type: Date, default: null },
+    // W11: when a recovered row fell back past position 10 (status → applied).
+    regressedAt: { type: Date, default: null },
+    // W4: the site the last refresh read (not part of identity) and when.
+    // The client report lists only rows seen recently on a live site.
+    siteId: { type: mongoose.Schema.Types.ObjectId, ref: 'Site', default: null },
+    lastSeenAt: { type: Date, default: null },
     // Snapshot at last refresh (shape mirrors rankStrikingDistance output).
+    // All null while the org's GSC storage is OFF (decision 5, C3).
     metrics: {
       position: { type: Number, default: null },
       impressions: { type: Number, default: null },

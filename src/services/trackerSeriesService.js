@@ -11,8 +11,8 @@
 const AiTracker = require('../models/AiTracker');
 const AiTrackerPrompt = require('../models/AiTrackerPrompt');
 const AiTrackerScan = require('../models/AiTrackerScan');
-const Site = require('../models/Site');
 // Namespace requires (not destructured) so tests can stub them.
+const gscSiteResolver = require('./gscSiteResolver');
 const tierService = require('./tierService');
 const flagService = require('./flagService');
 const { can } = require('../middleware/permissions.policy');
@@ -61,10 +61,14 @@ function domainFromSiteUrl(url) {
   return domain;
 }
 
-/** The workspace site's domain a new tracker would monitor, or null. */
+/**
+ * The workspace site's domain a new tracker would monitor, or null.
+ * Sites fix W1: the oldest UNLOCKED site (a fixed sort, not index order),
+ * else the oldest locked one; DOMAIN sites read from their property.
+ */
 async function resolveSiteDomain(workspaceId) {
-  const site = await Site.findOne({ workspaceId, url: { $nin: [null, ''] } }).select('url').lean();
-  return domainFromSiteUrl(site?.url);
+  const site = await gscSiteResolver.resolveWorkspaceSite(workspaceId);
+  return domainFromSiteUrl(gscSiteResolver.siteHomeUrl(site));
 }
 
 /**

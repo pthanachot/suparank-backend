@@ -12,9 +12,10 @@
 const Content = require('../models/Content');
 const ContentOutcome = require('../models/ContentOutcome');
 const Workspace = require('../models/Workspace');
-const Site = require('../models/Site');
 const GscConnection = require('../models/GscConnection');
 const gscService = require('./gscService');
+const siteResolver = require('./gscSiteResolver');
+const { normalizeUrl } = require('./urlNormalize');
 // Namespace require (not destructured) so tests can stub the series lookup.
 const trackerSeries = require('./trackerSeriesService');
 
@@ -27,20 +28,43 @@ function utcDay(now = new Date()) {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
 }
 
+const CONN_FIELDS = 'refreshToken persistData needsReconnect';
+
+async function loadConnection(orgId) {
+  return GscConnection.findOne({ organizationId: orgId }).select(CONN_FIELDS).lean();
+}
+
 /**
- * Resolve the GSC (orgId, siteUrl) pair for a workspace, or null when GSC is
- * not connected / no property is linked. Mirrors the opportunities
- * controller's resolution.
+ * Resolve the GSC context of a workspace: { orgId, sites } where sites are
+ * its UNLOCKED sites with a property, oldest first (Sites fix W1). null when
+ * GSC is not connected, needs a reconnect, storage is OFF (decision 5: no
+ * GSC metrics are stored, C3) or no usable site exists. The site for one
+ * article is picked per content (siteResolver.pickSite).
  */
 async function resolveGscContext(workspaceId) {
   const ws = await Workspace.findById(workspaceId).select('organizationId').lean();
   const orgId = ws?.organizationId;
   if (!orgId) return null;
-  const conn = await GscConnection.findOne({ organizationId: orgId }).select('refreshToken').lean();
-  if (!conn?.refreshToken) return null;
-  const site = await Site.findOne({ workspaceId, gscPropertyId: { $nin: [null, ''] } }).lean();
-  if (!site?.gscPropertyId) return null;
-  return { orgId, siteUrl: site.gscPropertyId };
+  const conn = await loadConnection(orgId);
+  if (!siteResolver.gscStorageAllowed(conn) || conn.needsReconnect) return null;
+  const sites = await siteResolver.listGscSites(workspaceId);
+  if (!sites || sites.length === 0) return null;
+  return { orgId, sites };
+}
+
+const { gscQueryForm } = siteResolver;
+
+/**
+ * W8: the live page of an article: publishedUrl, else the targetPageUrl a
+ * striking-distance start carries. Callers that loaded only publishedUrl get
+ * targetPageUrl read here.
+ */
+async function articlePageUrl(content) {
+  if (content.publishedUrl) return content.publishedUrl;
+  if (content.targetPageUrl !== undefined) return content.targetPageUrl || '';
+  if (!content._id) return '';
+  const doc = await Content.findById(content._id).select('targetPageUrl').lean().catch(() => null);
+  return doc?.targetPageUrl || '';
 }
 
 /**
@@ -64,16 +88,27 @@ async function snapshotContent(content, { source = 'cron', gscCtx, now = new Dat
     source,
   };
 
-  // GSC stats for the primary keyword — best-effort.
-  const primary = ((content.targetKeywords || [])[0] || '').trim();
+  // GSC stats for the primary keyword ON THIS ARTICLE'S PAGE — best-effort.
+  // W8: an article without a live page (a draft) gets no GSC numbers; site-
+  // wide numbers for the keyword belong to whichever page ranks, not to it.
+  // D10: the keyword is sent in GSC's lowercase query form.
+  const primary = gscQueryForm((content.targetKeywords || [])[0]);
+  let gscOrgId = null;
   if (primary) {
     try {
       const ctx = gscCtx !== undefined ? gscCtx : await resolveGscContext(content.workspaceId);
-      if (ctx) {
-        const stats = await gscService.getKeywordStats(ctx.orgId, ctx.siteUrl, primary, '28d');
+      const pageUrl = ctx ? await articlePageUrl(content) : '';
+      // W1: the article's own site (property covers its URL), never a locked one.
+      const site = pageUrl ? siteResolver.pickSite(ctx.sites, pageUrl) : null;
+      if (site) {
+        const stats = await gscService.getKeywordStats(ctx.orgId, site.gscPropertyId, primary, '28d', {
+          page: normalizeUrl(pageUrl),
+          pageRegex: siteResolver.pageRegexForUrl(pageUrl),
+        });
         fields.gscPosition = stats.position;
         fields.gscClicks = stats.clicks;
         fields.gscImpressions = stats.impressions;
+        gscOrgId = ctx.orgId;
       }
     } catch (err) {
       console.error(`[outcome] GSC stats failed for content ${content._id}:`, err.message);
@@ -99,20 +134,47 @@ async function snapshotContent(content, { source = 'cron', gscCtx, now = new Dat
     }
   }
 
+  // C3: storage may have been turned OFF while this ran (the sweep is long,
+  // and the tracker read above sits between the stats call and the write).
+  // Checked right before the write: no GSC numbers are stored when it is OFF.
+  const hasGsc = () => fields.gscPosition != null || fields.gscClicks != null || fields.gscImpressions != null;
+  if (gscOrgId && hasGsc() && !(await gscStorageStillAllowed(gscOrgId))) {
+    Object.assign(fields, BLANK_GSC_FIELDS);
+  }
+  const wroteGsc = !!gscOrgId && hasGsc();
+
   const filter = { contentId: content._id, date: utcDay(now) };
   const update = { $set: fields };
   const opts = { new: true, upsert: true, setDefaultsOnInsert: true };
+  let doc;
   try {
-    return await ContentOutcome.findOneAndUpdate(filter, update, opts);
+    doc = await ContentOutcome.findOneAndUpdate(filter, update, opts);
   } catch (err) {
     // Concurrent same-day triggers (cron sweep × reanalyze completion, or two
     // backend instances) can both try to insert the same {contentId, day} key
     // → one hits the unique index. The row now exists — retry as an update.
     if (err && err.code === 11000) {
-      return ContentOutcome.findOneAndUpdate(filter, update, opts);
+      doc = await ContentOutcome.findOneAndUpdate(filter, update, opts);
+    } else {
+      throw err;
     }
-    throw err;
   }
+
+  // C3 race: storage turned OFF (and the purge may have run) during the
+  // write. Re-read it after; if OFF, blank the GSC numbers this call wrote.
+  if (wroteGsc && !(await gscStorageStillAllowed(gscOrgId))) {
+    await ContentOutcome.updateOne(filter, { $set: BLANK_GSC_FIELDS });
+    if (doc) Object.assign(doc, BLANK_GSC_FIELDS);
+  }
+  return doc;
+}
+
+const BLANK_GSC_FIELDS = { gscPosition: null, gscClicks: null, gscImpressions: null };
+
+// A failed read counts as OFF: storing nothing is the safe side.
+async function gscStorageStillAllowed(orgId) {
+  const conn = await loadConnection(orgId).catch(() => null);
+  return siteResolver.gscStorageAllowed(conn);
 }
 
 /**
@@ -150,7 +212,7 @@ async function runOutcomeSweep({ batchSize = 100, maxTotal = 1000, now = new Dat
     })
       .sort({ updatedAt: -1 })
       .limit(Math.min(batchSize, maxTotal - seen))
-      .select('score targetKeywords trackedPrompts trackedTrackerId workspaceId publishedUrl');
+      .select('score targetKeywords trackedPrompts trackedTrackerId workspaceId publishedUrl targetPageUrl');
 
     // Belt-and-suspenders: drop anything already attempted even if the query
     // didn't exclude it (guarantees termination regardless of store behavior).
@@ -251,6 +313,7 @@ async function getReportDeltas(workspaceId, { maxRows = 20 } = {}) {
 
 module.exports = {
   snapshotContent,
+  gscQueryForm,
   runOutcomeSweep,
   getOutcomeSeries,
   computeDelta,

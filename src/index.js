@@ -288,10 +288,22 @@ app.use('/api/workspace', keywordRoutes);
 app.use('/api/workspace', brandVoiceRoutes);
 app.use('/api/workspace', sitesRoutes);
 app.use('/api/workspace', sitemapRoutes);
-// Static GSC OAuth callback (Google redirects here — workspace number is in the state param)
+// Static GSC OAuth callback (Google redirects here — workspace number is in the state param).
+// The org comes from the signed state; the controller checks the state's
+// signature, expiry, X-GSC-Nonce, user, and that the caller is still an
+// org-wide manager of that org (SPEC decision 6).
 const { authenticateToken: authForGsc } = require('./middleware/auth');
 const sitesController = require('./controllers/sitesController');
 app.get('/api/gsc/callback', authForGsc, sitesController.handleGscCallback);
+// S13: unauthenticated on purpose (the browser may have no platform session
+// yet). Verifies the state's HMAC and returns only { returnOrigin, workspaceNumber }.
+app.get('/api/gsc/state-origin', sitesController.getStateOrigin);
+// S13: also unauthenticated (called by the platform callback route). Exchanges
+// the code on the platform host and returns a single-use ticket, so only the
+// ticket, never the code, goes to the tenant host. The tenant callback claims
+// it through GET /api/gsc/callback?ticket= with the session and nonce.
+// OFF by default (decision 23 revised): 404 unless GSC_WHITELABEL_TICKET_HOP=1.
+app.post('/api/gsc/hop', sitesController.gscHop);
 app.use('/api/workspace', workspaceRoutes);
 app.use('/api/workspaces', workspaceCrudRoutes);
 app.use('/api/org', orgRoutes);
@@ -505,17 +517,35 @@ cron.schedule(cronSchedule, async () => {
 // Phase 2 (client reports): pre-sweep, gscService.refreshSiteStats ran ONLY
 // on user-triggered Sites-page visits — a workspace nobody opened all month
 // reached the monthly report cron with stale snapshotStats and no
-// GscPeriodStat row for the closing month. Due-ness honors per-site
-// syncFrequency; the persistData opt-out is enforced inside refreshSiteStats.
+// GscPeriodStat row for the closing month. Due-ness uses the site's sync
+// frequency capped by the org's CURRENT plan (SPEC decisions 11 and 17);
+// locked, over-limit, disconnected, needs-reconnect and storage-off sites are
+// skipped, at most 4 run at once, and failures are counted separately.
 const gscServiceForCron = require('./services/gscService');
 cron.schedule(cronSchedule, async () => {
   try {
-    const result = await gscServiceForCron.sweepDueSiteStats();
-    if (result.due > 0) {
-      console.log(`[cron] gsc stats sweep: refreshed ${result.refreshed}/${result.due} due site(s)`);
+    const result = (await gscServiceForCron.sweepDueSiteStats()) || {};
+    if (result.due > 0 || result.failed > 0) {
+      console.log(
+        `[cron] gsc stats sweep: refreshed ${result.refreshed || 0}/${result.due || 0} due site(s), ` +
+        `failed ${result.failed || 0}, skipped ${result.skipped || 0}`
+      );
     }
   } catch (err) {
     console.error('[cron] gsc stats sweep error:', err.message);
+  }
+});
+
+// S13 (decision 23 revised): white-label tickets nobody claimed within 10
+// minutes are discarded every 10 minutes, revoking the grant only when no
+// org's connection uses the same Google account. Cheap when the hop is off
+// (no rows).
+cron.schedule('*/10 * * * *', async () => {
+  try {
+    const n = await sitesController.discardExpiredPendingGrants();
+    if (n > 0) console.log(`[cron] gsc: discarded ${n} unclaimed white-label grant(s)`);
+  } catch (err) {
+    console.error('[cron] gsc pending grant cleanup error:', err.message);
   }
 });
 

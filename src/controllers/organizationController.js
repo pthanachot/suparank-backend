@@ -260,6 +260,10 @@ const deleteOrganization = async (req, res) => {
       });
     }
 
+    // L2: revoke the org's Google Search Console grant and delete its
+    // GscConnection, Sites and period rows. Never throws.
+    await require('../services/gscPurge').deleteOrgGscData(org._id);
+
     // Cascade: members + non-active subscription rows (canceled history)
     await OrgMember.deleteMany({ organizationId: org._id });
     await Subscription.deleteMany({ organizationId: org._id });

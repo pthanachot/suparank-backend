@@ -6,13 +6,13 @@
  * which is not useful to show a CRM client.
  *
  * What the workspace knows about itself, in order: the target keywords of its
- * newest articles, then their titles, then the label or address of its first
- * connected site. With none of these, a neutral topic is used (and `source`
+ * newest articles, then their titles, then the label or address of its oldest
+ * unlocked site (else its oldest site). With none of these, a neutral topic is used (and `source`
  * says 'none', so the page can say so).
  */
 
 const Content = require('../models/Content');
-const Site = require('../models/Site');
+const { resolveWorkspaceSite, siteHomeUrl } = require('./gscSiteResolver');
 
 const FALLBACK_TOPIC = 'choosing the right tools for a small business';
 const MAX_TOPIC_CHARS = 80;
@@ -91,8 +91,9 @@ async function workspaceTopic(workspaceId, hints = {}) {
     console.warn('[brand-voice] could not read the workspace articles for a topic:', err.message);
   }
   try {
-    const site = await Site.findOne({ workspaceId }).select('label url').lean();
-    const label = site ? usable(site.label) || hostOf(site.url || '') : '';
+    // Sites fix W1: the oldest unlocked site (fixed sort), else the oldest one.
+    const site = await resolveWorkspaceSite(workspaceId);
+    const label = site ? usable(site.label) || hostOf(siteHomeUrl(site)) : '';
     if (label) return { topic: label, source: 'site', keywords: [] };
   } catch (err) {
     console.warn('[brand-voice] could not read the workspace site for a topic:', err.message);

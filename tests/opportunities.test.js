@@ -32,6 +32,7 @@ for (const [obj, keys] of [
 }
 const originals = {
   SiteFindOne: Site.findOne,
+  SiteFind: Site.find,
   GscFindOne: GscConnection.findOne,
   CFindByNumber: Content.findByNumber,
   CFindById: Content.findById,
@@ -40,14 +41,21 @@ const originals = {
   OFindOneAndUpdate: Opportunity.findOneAndUpdate,
   OFind: Opportunity.find,
   OUpdateOne: Opportunity.updateOne,
+  OUpdateMany: Opportunity.updateMany,
   gsStriking: gscService.getStrikingDistance,
   gsDeclining: gscService.getDecliningPages,
   gsKwPos: gscService.getKeywordPosition,
   tierCfg: tierService.getOrgTierConfig,
   resync: aiController.resyncBriefIfActive,
 };
+// Sites fix W4: the striking refresh expires rows that left the band
+// (updateMany). Stubbed for every test; sitesFixBeDown.test.js covers it.
+beforeEach(() => {
+  Opportunity.updateMany = async () => ({ modifiedCount: 0 });
+});
 after(() => {
   Site.findOne = originals.SiteFindOne;
+  Site.find = originals.SiteFind;
   GscConnection.findOne = originals.GscFindOne;
   Content.findByNumber = originals.CFindByNumber;
   Content.findById = originals.CFindById;
@@ -56,6 +64,7 @@ after(() => {
   Opportunity.findOneAndUpdate = originals.OFindOneAndUpdate;
   Opportunity.find = originals.OFind;
   Opportunity.updateOne = originals.OUpdateOne;
+  Opportunity.updateMany = originals.OUpdateMany;
   gscService.getStrikingDistance = originals.gsStriking;
   gscService.getDecliningPages = originals.gsDeclining;
   gscService.getKeywordPosition = originals.gsKwPos;
@@ -126,7 +135,7 @@ describe('opportunities — connection states', () => {
   });
   it('connected but no matching site → {connected:true, propertyMatched:false}', async () => {
     GscConnection.findOne = async () => ({ refreshToken: 'tok' });
-    Site.findOne = () => ({ lean: async () => null });
+    Site.find = () => ({ sort: () => ({ lean: async () => [] }) });
     const r = res();
     await opp.getWorkspaceOpportunities({ workspace: { _id: 'ws1', organizationId: 'org1' } }, r);
     assert.deepEqual(r.body, { connected: true, propertyMatched: false });
@@ -137,7 +146,7 @@ describe('opportunities — connection states', () => {
 describe('opportunities — striking lifecycle', () => {
   beforeEach(() => {
     GscConnection.findOne = async () => ({ refreshToken: 'tok' });
-    Site.findOne = () => ({ lean: async () => ({ gscPropertyId: 'sc-domain:x' }) });
+    Site.find = () => ({ sort: () => ({ lean: async () => [{ _id: 's1', gscPropertyId: 'sc-domain:x' }] }) });
     tierService.getOrgTierConfig = async () => ({ tier: 'standard', config: {} });
     Content.findByNumber = async () => ({ _id: 'c1', contentNumber: 5, targetKeywords: ['crm software'], publishedUrl: '' });
     Opportunity.find = () => ({ lean: async () => [] }); // no applied rows by default
@@ -260,7 +269,7 @@ describe('opportunities — decay identity is page-based', () => {
   beforeEach(() => {
     capturedDecay = null;
     GscConnection.findOne = async () => ({ refreshToken: 'tok' });
-    Site.findOne = () => ({ lean: async () => ({ gscPropertyId: 'sc-domain:x' }) });
+    Site.find = () => ({ sort: () => ({ lean: async () => [{ _id: 's1', gscPropertyId: 'sc-domain:x' }] }) });
     tierService.getOrgTierConfig = async () => ({ tier: 'standard', config: {} });
     Content.find = () => ({ select: () => ({ lean: async () => [{ _id: 'c1', contentNumber: 5, publishedUrl: 'https://x.com/blog/a' }] }) });
     Opportunity.find = () => ({ lean: async () => [] });
@@ -287,7 +296,7 @@ describe('opportunities — decay identity is page-based', () => {
 describe('opportunities — upsert retries on E11000', () => {
   beforeEach(() => {
     GscConnection.findOne = async () => ({ refreshToken: 'tok' });
-    Site.findOne = () => ({ lean: async () => ({ gscPropertyId: 'sc-domain:x' }) });
+    Site.find = () => ({ sort: () => ({ lean: async () => [{ _id: 's1', gscPropertyId: 'sc-domain:x' }] }) });
     tierService.getOrgTierConfig = async () => ({ tier: 'standard', config: {} });
     Content.findByNumber = async () => ({ _id: 'c1', contentNumber: 5, targetKeywords: ['crm software'], publishedUrl: '' });
     Opportunity.find = () => ({ lean: async () => [] });
@@ -315,7 +324,7 @@ describe('opportunities — upsert retries on E11000', () => {
 describe('opportunities — content view omits site-wide unmapped decline', () => {
   beforeEach(() => {
     GscConnection.findOne = async () => ({ refreshToken: 'tok' });
-    Site.findOne = () => ({ lean: async () => ({ gscPropertyId: 'sc-domain:x' }) });
+    Site.find = () => ({ sort: () => ({ lean: async () => [{ _id: 's1', gscPropertyId: 'sc-domain:x' }] }) });
     tierService.getOrgTierConfig = async () => ({ tier: 'standard', config: {} });
     Content.findByNumber = async () => ({ _id: 'c1', contentNumber: 5, targetKeywords: ['crm software'], publishedUrl: 'https://x.com/blog/a' });
     Opportunity.find = () => ({ lean: async () => [] });

@@ -8,6 +8,7 @@
  *   content/<num>-<slug>.md | .html | .json
  *   ai-tracker/<name>-<id>/{tracker,prompts,scans}.json
  *   reports/<period>.json
+ *   report-designs/<name>-<id>.json      — Report Builder layouts
  *   keyword-research.json
  *   brand-voices.json
  *
@@ -27,6 +28,7 @@ const AiTrackerScan = require('../models/AiTrackerScan');
 const AiThread = require('../models/AiThread');
 const AiThreadMessage = require('../models/AiThreadMessage');
 const ReportSnapshot = require('../models/ReportSnapshot');
+const ReportDesign = require('../models/ReportDesign');
 const KeywordResearchHistory = require('../models/KeywordResearchHistory');
 const BrandVoice = require('../models/BrandVoice');
 const Workspace = require('../models/Workspace');
@@ -322,6 +324,12 @@ async function serializeWorkspace(workspaceId, prefix = '', opts = {}) {
     entries.push({ name: `${p}reports/${r.period || r._id}.json`, data: json(r) });
   }
 
+  // ── report designs (Report Builder layouts) ──
+  const reportDesigns = await ReportDesign.find({ workspaceId }).lean();
+  for (const d of reportDesigns) {
+    entries.push({ name: `${p}report-designs/${slugify(d.name)}-${d._id}.json`, data: json(d) });
+  }
+
   // ── keyword research history ──
   const keywords = await KeywordResearchHistory.find({ workspaceId }).sort({ searchedAt: 1 }).lean();
   if (keywords.length) {
@@ -349,6 +357,7 @@ async function serializeWorkspace(workspaceId, prefix = '', opts = {}) {
         aiTrackers: trackers.length,
         conversations: threads.filter((t) => t.messageCount).length,
         reports: reports.length,
+        reportDesigns: reportDesigns.length,
         keywordSearches: keywords.length,
         brandVoices: brandVoices.length,
       },

@@ -13,7 +13,9 @@
  *  - Recipients: org owner + active client-role members of the workspace,
  *    deduped. No recipients → mark emailed (nothing to retry forever).
  *  - Share: rotateShare (revoke + create, 90d) preserves the one-live-link
- *    invariant; links use the org's resolved base URL (Invariant I1).
+ *    invariant; links use the org's resolved base URL (Invariant I1). The
+ *    link carries the workspace's default Report Builder design when one is
+ *    set (classic layout otherwise).
  *  - Marker set ONLY when ≥1 email actually sent — a total email outage
  *    leaves it null so the next run retries.
  *  - Failure isolation per workspace and per org; the job never throws.
@@ -29,6 +31,7 @@ const Organization = require('../models/Organization');
 const User = require('../models/User');
 const Workspace = require('../models/Workspace');
 const reportService = require('./reportService');
+const reportDesignService = require('./reportDesignService');
 const domainService = require('./domainService');
 const emailPortalController = require('../controllers/emailPortalController');
 const emailService = require('../utils/emailService');
@@ -117,10 +120,21 @@ async function runMonthlyReports({ period = reportService.previousPeriod() } = {
             continue;
           }
 
+          // Report Builder: the workspace's "Use for monthly emails" design
+          // rides the link, so the client opens that layout. A failed lookup
+          // never blocks the email: the link renders the classic layout.
+          let designId = null;
+          try {
+            designId = await reportDesignService.getDefaultDesignId(ws._id);
+          } catch (designErr) {
+            console.error(`[monthly-reports] default design lookup for ${ws._id} failed:`, designErr.message);
+          }
+
           // rotateShare (revoke + create) preserves the one-live-link-per-
           // report invariant — a bare createShare here would stack links.
           const { rawToken } = await reportService.rotateShare(snapshot._id, {
             ttlDays: SHARE_TTL_DAYS,
+            ...(designId ? { designId } : {}),
           });
           const reportUrl = `${baseUrl}/r/${rawToken}`;
 

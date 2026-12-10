@@ -13,6 +13,7 @@ const contentVoiceController = require('../controllers/contentVoiceController');
 const planController = require('../controllers/planController');
 const contextController = require('../controllers/contextController');
 const reportController = require('../controllers/reportController');
+const reportDesignController = require('../controllers/reportDesignController');
 const exportController = require('../controllers/exportController');
 const erasureController = require('../controllers/erasureController');
 const denyImpersonation = require('../middleware/denyImpersonation');
@@ -230,16 +231,31 @@ router.post('/:workspaceNumber/content/:contentNumber/regenerate-outline', rwr, 
 // sharing EXISTING reports is intentionally NOT feature-gated, for two reasons:
 // (1) it mirrors the downgrade model (existing resources stay readable, not
 // hidden), and (2) it keeps share-REVOKE reachable through the reports UI so a
-// downgraded org can still kill a live public link (gating the list — the only
-// path to ShareModal — would make revoke UI-unreachable). A never-entitled tier
-// simply has no reports to list, since generate is gated. Share create/revoke
-// stay owner/admin via members.manage.
+// downgraded org can still kill a live public link. Since the report builder,
+// ShareModal opens from two places: the editor's Share button and the "Manage
+// link" action beside each shared month in the Client Reports page's Monthly
+// data panel (both need this list; gating it would make revoke UI-unreachable).
+// A never-entitled tier simply has no reports to list, since generate is
+// gated. Share create/revoke stay owner/admin via members.manage.
 router.get('/:workspaceNumber/reports', rwr, rp('analysis', 'read'), reportController.listReports);
 router.post('/:workspaceNumber/reports/generate', rwr, rf('analysis'), rp('analysis', 'use'), reportController.generateReport);
 router.get('/:workspaceNumber/reports/:period', rwr, rp('analysis', 'read'), reportController.getReport);
 router.post('/:workspaceNumber/reports/:period/share', rwr, rp('members', 'manage'), reportController.createShareLink);
 router.delete('/:workspaceNumber/reports/:period/share', rwr, rp('members', 'manage'), reportController.revokeShareLink);
 router.get('/:workspaceNumber/reports/:period/pdf', rwr, rp('analysis', 'read'), reportController.downloadPdf);
+
+// Report Builder designs: /api/workspace/:workspaceNumber/report-designs.
+// A design is a canvas LAYOUT; its numbers come from the monthly snapshot,
+// so no route here spends credits (no rc gate) and none is feature-gated:
+// like viewing reports, designs stay usable after a downgrade. Everyone who
+// reads reports can open a design read-only; editors+ create and edit.
+// Own prefix (not /reports/...) so GET /reports/:period never captures it.
+router.get('/:workspaceNumber/report-designs', rwr, rp('analysis', 'read'), reportDesignController.listDesigns);
+router.post('/:workspaceNumber/report-designs', rwr, rp('analysis', 'use'), reportDesignController.createDesign);
+router.get('/:workspaceNumber/report-designs/:designId', rwr, rp('analysis', 'read'), reportDesignController.getDesign);
+router.patch('/:workspaceNumber/report-designs/:designId', rwr, rp('analysis', 'use'), reportDesignController.updateDesign);
+router.delete('/:workspaceNumber/report-designs/:designId', rwr, rp('analysis', 'use'), reportDesignController.deleteDesign);
+router.post('/:workspaceNumber/report-designs/:designId/duplicate', rwr, rp('analysis', 'use'), reportDesignController.duplicateDesign);
 
 // AI writing under content: /api/workspace/:workspaceNumber/content/:contentNumber/ai/...
 // rejectIfDone (QA gap, server half of B28): no AI work starts on an article

@@ -10,7 +10,7 @@ const express = require('express');
 
 const SECRET = 'test-secret-for-limiter';
 const {
-  rateLimitIdentity, maxFor, makeHandler, skip, buildApiLimiter, USER_DEFAULT_MAX, IP_DEFAULT_MAX,
+  rateLimitIdentity, maxFor, makeHandler, skip, buildApiLimiter, USER_DEFAULT_MAX, IP_DEFAULT_MAX, bucketFor,
 } = require('../src/middleware/apiRateLimit');
 
 const req = (headers = {}, ip = '203.0.113.9') => ({ headers, ip });
@@ -145,4 +145,16 @@ test('N5: /health config status is booleans only and never echoes a value', () =
   } finally {
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
+});
+
+test('report builder: a design autosave (PATCH) uses the protected save bucket; other design calls stay general', () => {
+  const userReq = (method, url) => ({ method, originalUrl: url, headers: {}, ip: '203.0.113.9', _rateLimitIdentity: { key: 'u:x', kind: 'user' } });
+  const id = '0123456789abcdef01234567';
+  assert.equal(bucketFor(userReq('PATCH', `/api/workspace/12/report-designs/${id}`)), 'save');
+  assert.equal(bucketFor(userReq('PATCH', `/api/workspace/12/report-designs/${id}?x=1`)), 'save');
+  assert.equal(bucketFor(userReq('GET', `/api/workspace/12/report-designs/${id}`)), 'general');
+  assert.equal(bucketFor(userReq('POST', `/api/workspace/12/report-designs/${id}/duplicate`)), 'general');
+  assert.equal(bucketFor(userReq('PATCH', '/api/workspace/12/report-designs/not-an-id')), 'general');
+  const anon = { method: 'PATCH', originalUrl: `/api/workspace/12/report-designs/${id}`, headers: {}, ip: '203.0.113.9', _rateLimitIdentity: { key: 'ip:x', kind: 'ip' } };
+  assert.equal(bucketFor(anon), 'general', 'anonymous traffic never gets a protected bucket');
 });

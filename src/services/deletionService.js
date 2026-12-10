@@ -35,6 +35,7 @@ const AgentUsageLog = require('../models/AgentUsageLog');
 const KeywordResearchHistory = require('../models/KeywordResearchHistory');
 const ReportShare = require('../models/ReportShare');
 const ReportSnapshot = require('../models/ReportSnapshot');
+const ReportDesign = require('../models/ReportDesign');
 const WorkspaceUsageTracker = require('../models/WorkspaceUsageTracker');
 const WorkspaceMember = require('../models/WorkspaceMember');
 const ClientSubscription = require('../models/ClientSubscription');
@@ -246,6 +247,7 @@ async function deleteWorkspaceData(workspaceId, counts = {}) {
   await _del(counts, 'keywordResearch', KeywordResearchHistory, { workspaceId });
   await _del(counts, 'reportShares', ReportShare, { workspaceId });
   await _del(counts, 'reportSnapshots', ReportSnapshot, { workspaceId });
+  await _del(counts, 'reportDesigns', ReportDesign, { workspaceId });
   await _del(counts, 'workspaceUsage', WorkspaceUsageTracker, { workspaceId });
   await _del(counts, 'workspaceMembers', WorkspaceMember, { workspaceId });
   await _del(counts, 'clientSubscriptions', ClientSubscription, { workspaceId });
@@ -302,6 +304,7 @@ async function deleteOrgData(orgId, counts = {}) {
   await _del(counts, 'clientSubscriptions', ClientSubscription, { organizationId: orgId });
   await _del(counts, 'reportSnapshots', ReportSnapshot, { organizationId: orgId });
   await _del(counts, 'reportShares', ReportShare, { organizationId: orgId });
+  await _del(counts, 'reportDesigns', ReportDesign, { organizationId: orgId });
   await _del(counts, 'sites', Site, { organizationId: orgId });
   await _del(counts, 'gscPeriodStats', GscPeriodStat, { organizationId: orgId });
   // CrawlPage is scoped by sitemapId, so collect ids BEFORE the org-level Sitemap

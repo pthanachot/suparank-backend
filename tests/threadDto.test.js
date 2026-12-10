@@ -97,9 +97,11 @@ test('workspace export: conversations use the client shape (no engineered prompt
   const Workspace = require('../src/models/Workspace');
   const AiTracker = require('../src/models/AiTracker');
   const ReportSnapshot = require('../src/models/ReportSnapshot');
+  const ReportDesign = require('../src/models/ReportDesign');
   const KeywordResearchHistory = require('../src/models/KeywordResearchHistory');
   const BrandVoice = require('../src/models/BrandVoice');
   const saved = [
+    [ReportDesign, 'find', ReportDesign.find],
     [Workspace, 'findById', Workspace.findById], [Content, 'find', Content.find], [AiThread, 'find', AiThread.find],
     [AiThreadMessage, 'find', AiThreadMessage.find], [AiTracker, 'find', AiTracker.find], [ReportSnapshot, 'find', ReportSnapshot.find],
     [KeywordResearchHistory, 'find', KeywordResearchHistory.find], [BrandVoice, 'find', BrandVoice.find],
@@ -116,7 +118,7 @@ test('workspace export: conversations use the client shape (no engineered prompt
     { seq: 1, kind: 'assistant', text: 'Optimized.', meta: { userId: 'u-other', model: 'google/gemini-2.5-flash', tokensIn: 9000, tokensOut: 300, costUsd: 0.02 } },
     { seq: 2, kind: 'user', text: 'thanks, now shorten it', displayText: '', meta: { userId: 'u-me' } },
   ]);
-  AiTracker.find = () => lean([]); ReportSnapshot.find = () => lean([]);
+  AiTracker.find = () => lean([]); ReportSnapshot.find = () => lean([]); ReportDesign.find = () => lean([]);
   KeywordResearchHistory.find = () => lean([]); BrandVoice.find = () => lean([]);
   try {
     const entries = await exportService.serializeWorkspace('w1', '', { viewerUserId: 'u-me' });

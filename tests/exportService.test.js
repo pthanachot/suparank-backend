@@ -16,6 +16,7 @@ const AiTracker = require('../src/models/AiTracker');
 const AiTrackerPrompt = require('../src/models/AiTrackerPrompt');
 const AiTrackerScan = require('../src/models/AiTrackerScan');
 const ReportSnapshot = require('../src/models/ReportSnapshot');
+const ReportDesign = require('../src/models/ReportDesign');
 const KeywordResearchHistory = require('../src/models/KeywordResearchHistory');
 const BrandVoice = require('../src/models/BrandVoice');
 const Workspace = require('../src/models/Workspace');
@@ -38,6 +39,7 @@ const content = {
 };
 const tracker = { _id: 't1', workspaceId: 'ws1', name: 'Brand Watch', domain: 'acme.com' };
 const report = { _id: 'r1', workspaceId: 'ws1', period: '2026-06', data: { visibility: 42 } };
+const reportDesign = { _id: 'd1', workspaceId: 'ws1', name: 'Monthly SEO', doc: { schemaVersion: 1, pages: [] } };
 const ws = { _id: 'ws1', workspaceNumber: 7, name: 'Acme Client', organizationId: 'org1' };
 const org = { _id: 'org1', name: 'Acme Agency', slug: 'acme', ownerId: 'owner1' };
 
@@ -48,6 +50,8 @@ beforeEach(() => {
   real.bvFind = BrandVoice.find; real.wsFindById = Workspace.findById; real.wsFind = Workspace.find;
   real.orgFindById = Organization.findById; real.planFind = AgencyPlan.find; real.subFind = ClientSubscription.find;
   real.brandFor = brandService.getBrandForOrg;
+  real.designFind = ReportDesign.find;
+  ReportDesign.find = () => q([reportDesign]);
   // Threads P5: conversations ride the bundle now — default empty.
   const AiThread = require('../src/models/AiThread');
   const AiThreadMessage = require('../src/models/AiThreadMessage');
@@ -78,6 +82,7 @@ afterEach(() => {
   BrandVoice.find = real.bvFind; Workspace.findById = real.wsFindById; Workspace.find = real.wsFind;
   Organization.findById = real.orgFindById; AgencyPlan.find = real.planFind; ClientSubscription.find = real.subFind;
   brandService.getBrandForOrg = real.brandFor;
+  ReportDesign.find = real.designFind;
   require('../src/models/AiThread').find = real.threadFind;
   require('../src/models/AiThreadMessage').find = real.threadMsgFind;
 });
@@ -96,6 +101,7 @@ describe('serializeWorkspace', () => {
     assert.ok(n.includes('ai-tracker/brand-watch-t1/prompts.json'));
     assert.ok(n.includes('ai-tracker/brand-watch-t1/scans.json'));
     assert.ok(n.includes('reports/2026-06.json'));
+    assert.ok(n.includes('report-designs/monthly-seo-d1.json'), 'Report Builder designs export');
     assert.ok(n.includes('manifest.json'));
   });
 
@@ -149,6 +155,7 @@ describe('serializeWorkspace', () => {
     assert.equal(m.counts.content, 1);
     assert.equal(m.counts.aiTrackers, 1);
     assert.equal(m.counts.reports, 1);
+    assert.equal(m.counts.reportDesigns, 1);
     assert.equal(m.workspace.name, 'Acme Client');
   });
 

@@ -1789,6 +1789,34 @@ describe('reportService shares', () => {
     assert.equal(resolved.report.sourceErrors, undefined);
     assert.equal(resolved.report.sourcesUnavailable, undefined);
   });
+
+  it('a builder-only source (gsc_history) never reaches sourcesUnavailable: the classic page shows no warning', async () => {
+    seedSnapshot();
+    state.snapshotById.data.gsc = {
+      sites: 1, clicks: 150, impressions: 4000, avgCtr: 3.5, avgPosition: 10, ratesOverRankedSites: true, dataThrough: '2026-06-30',
+    };
+    // The history read failed during the cron run: the snapshot records it.
+    state.snapshotById.data.sourceErrors = [{ source: 'gsc_history', error: 'range read timed out' }];
+    const { rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+
+    const resolved = await reportService.resolvePublicReport(rawToken);
+    assert.equal('sourcesUnavailable' in resolved.report, false);
+    assert.equal(resolved.report.gsc.clicks, 150, 'the Search Console numbers are complete');
+    assert.ok(!JSON.stringify(resolved).includes('gsc_history'));
+    // gsc passes whole: the formula marker is a plain boolean, nothing internal.
+    assert.equal(resolved.report.gsc.ratesOverRankedSites, true);
+
+    // Mixed: the classic sources still show; the builder-only one never does
+    // (object or legacy string form).
+    state.snapshotById.data.sourceErrors = [
+      { source: 'gsc_history', error: 'x' },
+      { source: 'tracker', error: 'y' },
+      'gsc_history',
+      'outcomes',
+    ];
+    const mixed = await reportService.resolvePublicReport(rawToken);
+    assert.deepEqual(mixed.report.sourcesUnavailable, ['tracker', 'outcomes']);
+  });
 });
 
 // ─── Phase 9: worst-case payload budget + bounded query counts ───

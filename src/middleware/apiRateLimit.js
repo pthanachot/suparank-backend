@@ -131,6 +131,9 @@ function limiterPath(req) {
 // login handler (case sensitive routing is off), so a case-variant path must
 // land in the same bucket and not in the larger general one.
 const SAVE_ROUTE_RE = /^\/api\/workspace\/[^/?]+\/content\/\d+\/?(?:\?|$)/i;
+// Report builder autosave (PATCH a design) shares the protected save bucket,
+// so a busy editing session can never lock the user out of the rest of the app.
+const REPORT_DESIGN_SAVE_RE = /^\/api\/workspace\/[^/?]+\/report-designs\/[a-f0-9]{24}\/?(?:\?|$)/i;
 const SESSION_ROUTE_RE = /^\/api\/(?:auth\/(?:verify|profile)|organizations|org\/tier-info)\/?(?:\?|$)/i;
 // Every route that checks a password, a code or a reset token. change-password
 // checks the CURRENT password, so it belongs here too: a stolen session must
@@ -148,6 +151,7 @@ function bucketFor(req) {
   if (CREDENTIAL_ROUTE_RE.test(url)) return 'credential';
   if (rateLimitIdentity(req).kind !== 'user') return 'general';
   if (req.method === 'PUT' && SAVE_ROUTE_RE.test(url)) return 'save';
+  if (req.method === 'PATCH' && REPORT_DESIGN_SAVE_RE.test(url)) return 'save';
   if (req.method === 'GET' && SESSION_ROUTE_RE.test(url)) return 'session';
   return 'general';
 }

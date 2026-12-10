@@ -34,6 +34,7 @@ const DELETE_MODELS = {
   KeywordResearchHistory: require('../src/models/KeywordResearchHistory'),
   ReportShare: require('../src/models/ReportShare'),
   ReportSnapshot: require('../src/models/ReportSnapshot'),
+  ReportDesign: require('../src/models/ReportDesign'),
   WorkspaceUsageTracker: require('../src/models/WorkspaceUsageTracker'),
   WorkspaceMember: require('../src/models/WorkspaceMember'),
   ClientSubscription,
@@ -157,6 +158,7 @@ describe('deleteWorkspaceData', () => {
     const n = deletedNames();
     for (const expected of [
       'Content', 'Plan', 'AgentUsageLog', 'KeywordResearchHistory', 'ReportShare', 'ReportSnapshot',
+      'ReportDesign', // Report Builder layouts
       'WorkspaceUsageTracker', 'WorkspaceMember', 'ClientSubscription', 'Site', 'Sitemap',
       'BrandVoice', 'Avatar', 'AiTracker', 'Invite', 'Workspace',
       'AiThread', // Threads P5
@@ -171,6 +173,7 @@ describe('deleteWorkspaceData', () => {
     // brand assets are scoped by `workspace`, not `workspaceId`
     assert.deepEqual(filterFor('BrandVoice'), { workspace: 'ws1' });
     assert.deepEqual(filterFor('Content'), { workspaceId: 'ws1' });
+    assert.deepEqual(filterFor('ReportDesign'), { workspaceId: 'ws1' });
     // pending invites targeting this workspace (invitee email) are removed
     assert.deepEqual(filterFor('Invite'), { workspaceIds: 'ws1' });
     assert.equal(counts.workspace, 1);
@@ -247,6 +250,9 @@ describe('deleteOrgData', () => {
     }
     // two workspaces erased → Workspace.deleteMany called twice
     assert.equal(deletes.filter((d) => d.name === 'Workspace').length, 2);
+    // Report Builder designs: per workspace, then the org-level remnant sweep
+    assert.ok(deletes.some((d) => d.name === 'ReportDesign' && d.filter.organizationId === 'org1'),
+      'org-level ReportDesign sweep');
     assert.deepEqual(filterFor('Organization'), { _id: 'org1' });
     assert.equal(counts.organization, 1);
   });

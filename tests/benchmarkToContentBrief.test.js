@@ -41,7 +41,8 @@ describe('benchmarkToContentBrief - section allocation (Phase 2 / Task #99)', ()
       },
     };
     const brief = benchmarkToContentBrief(content);
-    assert.equal(brief.nlpTerms.length, 1);
+    // + the target keyword 'k', which every served list tracks (CE10), last
+    assert.equal(brief.nlpTerms.length, 2);
     assert.equal(brief.nlpTerms[0].recommendedSection, '');
   });
 

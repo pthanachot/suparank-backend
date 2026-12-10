@@ -1,0 +1,128 @@
+{
+  "_comment": [
+    "CE10 Critical 1: whether an outline can be written (checkPlanForWriting in",
+    "planValidator.js, CheckPlanForWriting in the engine's plan_writing.go).",
+    "Only 'block' entries stop Write the draft. Each expected entry is rule:level.",
+    "Duplicated at writing-engine/internal/engine/testdata/plan_writing_cases.json:",
+    "edit BOTH copies."
+  ],
+  "brief": { "targetWordCount": 1000 },
+  "cases": [
+    {
+      "name": "no sections blocks",
+      "expected": ["sections.none:block"],
+      "plan": { "sections": [] }
+    },
+    {
+      "name": "a section with no heading blocks, the rest still reported",
+      "expected": ["sections[1].heading.missing:block", "sections.noSource:notice"],
+      "plan": {
+        "targetAudience": "a", "angle": "b", "thesis": "c",
+        "sections": [
+          { "id": "a", "heading": "One", "headingLevel": 2, "wordTarget": 250 },
+          { "id": "b", "heading": "  ", "headingLevel": 2, "wordTarget": 250 },
+          { "id": "c", "heading": "Three", "headingLevel": 2, "wordTarget": 250 },
+          { "id": "d", "heading": "Four", "headingLevel": 2, "wordTarget": 250 }
+        ]
+      }
+    },
+    {
+      "name": "a sourced outline on target with a frame has nothing to report",
+      "expected": [],
+      "plan": {
+        "targetAudience": "a", "angle": "b", "thesis": "c",
+        "sections": [
+          { "id": "a", "heading": "One", "headingLevel": 2, "wordTarget": 250, "keyPoints": [{ "text": "k", "evidence": [{ "path": "/x.md", "quote": "q", "reason": "r" }] }] },
+          { "id": "b", "heading": "Two", "headingLevel": 2, "wordTarget": 250, "keyPoints": [{ "text": "k", "evidence": [{ "path": "/x.md", "quote": "q", "reason": "r" }] }] },
+          { "id": "c", "heading": "Three", "headingLevel": 2, "wordTarget": 250 },
+          { "id": "d", "heading": "FAQ", "headingLevel": 2, "wordTarget": 250 }
+        ],
+        "evidenceMap": {
+          "c": [{ "path": "/y.md", "quote": "q", "reason": "r" }],
+          "d": [{ "path": "/y.md", "quote": "q2", "reason": "r" }]
+        }
+      }
+    },
+    {
+      "name": "the agency report's /plan: 12 sections, 2x the words, FAQ in the middle, one source short: warns, never blocks",
+      "expected": ["wordBudget:warning", "faq.notLast:warning", "sections.noSource:notice"],
+      "plan": {
+        "targetAudience": "a", "angle": "b", "thesis": "c",
+        "sections": [
+          { "id": "s1", "heading": "S1", "headingLevel": 2, "wordTarget": 170, "keyPoints": [{ "text": "k", "evidence": [{ "path": "/x.md", "quote": "q", "reason": "r" }] }] },
+          { "id": "s2", "heading": "S2", "headingLevel": 2, "wordTarget": 170 },
+          { "id": "s3", "heading": "S3", "headingLevel": 2, "wordTarget": 170, "keyPoints": [{ "text": "k", "evidence": [{ "path": "/x.md", "quote": "q", "reason": "r" }] }] },
+          { "id": "s4", "heading": "S4", "headingLevel": 2, "wordTarget": 170, "keyPoints": [{ "text": "k", "evidence": [{ "path": "/x.md", "quote": "q", "reason": "r" }] }] },
+          { "id": "s5", "heading": "คำถามที่พบบ่อย", "headingLevel": 2, "wordTarget": 170, "keyPoints": [{ "text": "k", "evidence": [{ "path": "/x.md", "quote": "q", "reason": "r" }] }] },
+          { "id": "s6", "heading": "S6", "headingLevel": 2, "wordTarget": 170, "keyPoints": [{ "text": "k", "evidence": [{ "path": "/x.md", "quote": "q", "reason": "r" }] }] },
+          { "id": "s7", "heading": "S7", "headingLevel": 2, "wordTarget": 170, "keyPoints": [{ "text": "k", "evidence": [{ "path": "/x.md", "quote": "q", "reason": "r" }] }] },
+          { "id": "s8", "heading": "S8", "headingLevel": 2, "wordTarget": 170, "keyPoints": [{ "text": "k", "evidence": [{ "path": "/x.md", "quote": "q", "reason": "r" }] }] },
+          { "id": "s9", "heading": "S9", "headingLevel": 2, "wordTarget": 170, "keyPoints": [{ "text": "k", "evidence": [{ "path": "/x.md", "quote": "q", "reason": "r" }] }] },
+          { "id": "s10", "heading": "S10", "headingLevel": 2, "wordTarget": 170, "keyPoints": [{ "text": "k", "evidence": [{ "path": "/x.md", "quote": "q", "reason": "r" }] }] },
+          { "id": "s11", "heading": "S11", "headingLevel": 2, "wordTarget": 170, "keyPoints": [{ "text": "k", "evidence": [{ "path": "/x.md", "quote": "q", "reason": "r" }] }] },
+          { "id": "s12", "heading": "S12", "headingLevel": 2, "wordTarget": 170, "keyPoints": [{ "text": "k", "evidence": [{ "path": "/x.md", "quote": "q", "reason": "r" }] }] }
+        ]
+      }
+    },
+    {
+      "name": "FAQ followed only by a closing section is fine",
+      "expected": ["sections.noSource:notice"],
+      "plan": {
+        "targetAudience": "a", "angle": "b", "thesis": "c",
+        "sections": [
+          { "id": "a", "heading": "One", "headingLevel": 2, "wordTarget": 300 },
+          { "id": "b", "heading": "Two", "headingLevel": 2, "wordTarget": 300 },
+          { "id": "c", "heading": "Three", "headingLevel": 2, "wordTarget": 200 },
+          { "id": "d", "heading": "Frequently asked questions", "headingLevel": 2, "wordTarget": 120 },
+          { "id": "e", "heading": "Conclusion", "headingLevel": 2, "wordTarget": 80 }
+        ]
+      }
+    },
+    {
+      "name": "a quick outline with no frame, few sections and a duplicate heading",
+      "expected": [
+        "sections[1].heading.duplicate:warning",
+        "sections.fewerThanSuggested:notice",
+        "sections.noSource:notice",
+        "strategic.targetAudience:notice",
+        "strategic.angle:notice",
+        "strategic.thesis:notice"
+      ],
+      "plan": {
+        "origin": "fast",
+        "sections": [
+          { "id": "a", "heading": "Pricing", "headingLevel": 2, "wordTarget": 500 },
+          { "id": "b", "heading": "pricing ", "headingLevel": 2, "wordTarget": 500 }
+        ]
+      }
+    },
+    {
+      "name": "the writer's limits: over the maximum warns, and the minimum sets the suggestion",
+      "expected": ["sections.max:warning", "sections.noSource:notice"],
+      "plan": {
+        "targetAudience": "a", "angle": "b", "thesis": "c",
+        "constraints": { "maxSections": 3, "targetWords": 900 },
+        "sections": [
+          { "id": "a", "heading": "One", "headingLevel": 2, "wordTarget": 225 },
+          { "id": "b", "heading": "Two", "headingLevel": 2, "wordTarget": 225 },
+          { "id": "c", "heading": "Three", "headingLevel": 2, "wordTarget": 225 },
+          { "id": "d", "heading": "Four", "headingLevel": 2, "wordTarget": 225 }
+        ]
+      }
+    },
+    {
+      "name": "the writer asked for 6 sections and the outline has 4",
+      "expected": ["sections.fewerThanSuggested:notice", "sections.noSource:notice"],
+      "plan": {
+        "targetAudience": "a", "angle": "b", "thesis": "c",
+        "constraints": { "minSections": 6 },
+        "sections": [
+          { "id": "a", "heading": "One", "headingLevel": 2, "wordTarget": 250 },
+          { "id": "b", "heading": "Two", "headingLevel": 2, "wordTarget": 250 },
+          { "id": "c", "heading": "Three", "headingLevel": 2, "wordTarget": 250 },
+          { "id": "d", "heading": "Four", "headingLevel": 2, "wordTarget": 250 }
+        ]
+      }
+    }
+  ]
+}

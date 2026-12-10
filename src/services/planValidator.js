@@ -25,6 +25,7 @@
 
 // The word target rule (300 to 10,000), kept in one place on this side.
 const { isTargetWordCount, MIN_TARGET_WORDS, MAX_TARGET_WORDS } = require('./writerConstraints');
+const { isFaqHeadingText } = require('./faqHeading');
 
 // ─── 1. Completeness ──────────────────────────────────────────────────
 
@@ -176,12 +177,12 @@ function validateCompleteness(plan, brief) {
   }
 
   // Sections
-  // A quick outline is built FROM the subtopics (repeats and the title
-  // dropped), so the one-per-subtopic floor does not apply to it.
-  let minSections = Math.max(
-    3,
-    !quick && Array.isArray(brief && brief.subtopics) ? brief.subtopics.length : 0
-  );
+  // CE10 Critical 1: no one-per-subtopic floor any more. It told the planner
+  // "at least 10 sections" for a 1,241-word article (10 subtopic files), so
+  // the plan came out at 12 sections and twice the length. The section count
+  // follows the word target (checkPlanForWriting's notice); this in-loop
+  // floor is the plain 3. Mirrors plan_completeness.go.
+  let minSections = 3;
   // B66: the writer's explicit limits beat the benchmark floor. Mirrors
   // plan_completeness.go; the parity fixture pins both.
   const constraints = (plan.constraints && typeof plan.constraints === 'object') ? plan.constraints : {};
@@ -334,6 +335,186 @@ function validateCompleteness(plan, brief) {
   return { ok: failures.length === 0, failures };
 }
 
+// ─── 1b. Writing readiness (CE10 Critical 1) ──────────────────────────
+//
+// The agency test (10 Dec 2026) found "Write the draft" refused 2 of 2 plans:
+// every rule of validateCompleteness blocked, so a plan 11% off its word total
+// or one source short could not be written at all. The owner's rule: checks
+// warn, they never block. Only an outline with no sections, or a section with
+// no heading, cannot be written. Everything else is a warning or a notice the
+// writer may write past ("Write anyway (N warnings)").
+//
+// validateCompleteness above stays as it is: it is the planner's in-loop
+// feedback (twin of plan_completeness.go) and still pushes a researched plan
+// toward sources. It no longer gates writing. Twin of CheckPlanForWriting in
+// the engine's plan_writing.go; the fixture tests/fixtures/planCompleteness/
+// writing-cases.json pins both.
+
+// One H2 per about 150 to 250 words (the report's planning flow). A shorter
+// outline than target/250 gets a notice, never a block.
+const WORDS_PER_SECTION_MAX = 250;
+
+// A closing section that may follow the FAQ ("FAQ last, before any closing
+// call to action"). Twin of closingHeadingRE in plan_writing.go.
+const CLOSING_HEADING_RE = /^(conclusion|in conclusion|final thoughts|wrapping up|wrap up|summary|next steps?|get started|getting started|start (now|today|free)|try\b|ready to\b|call to action|take the next step)|บทสรุป|สรุป/i;
+
+function isClosingHeading(heading) {
+  return CLOSING_HEADING_RE.test(String(heading || '').trim());
+}
+
+/** The number of sections suggested for a word target, or 0 for no target. */
+function suggestedSectionCount(targetWords) {
+  const t = Number(targetWords) || 0;
+  if (t <= 0) return 0;
+  return Math.max(1, Math.floor(t / WORDS_PER_SECTION_MAX));
+}
+
+/**
+ * Whether an outline can be written, and what the writer should know first.
+ *
+ * @returns {{ok: boolean, blockers: Array<{rule, message}>,
+ *            warnings: Array<{rule, message, level: 'warning'|'notice', action?: string}>}}
+ */
+function checkPlanForWriting(plan, brief) {
+  if (!plan || typeof plan !== 'object') {
+    return { ok: false, blockers: [{ rule: 'shape', message: 'There is no outline to write from yet.' }], warnings: [] };
+  }
+  const sections = Array.isArray(plan.sections) ? plan.sections : [];
+  const blockers = [];
+  const warnings = [];
+  if (sections.length === 0) {
+    blockers.push({ rule: 'sections.none', message: 'The outline has no sections yet. Add a section first.' });
+    return { ok: false, blockers, warnings };
+  }
+  sections.forEach((s, i) => {
+    if (!s || !String(s.heading || '').trim()) {
+      blockers.push({ rule: `sections[${i}].heading.missing`, message: `Section ${i + 1} has no heading. Give it a heading first.` });
+    }
+  });
+
+  const constraints = (plan.constraints && typeof plan.constraints === 'object') ? plan.constraints : {};
+  const posInt = (v) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
+  const cMin = posInt(constraints.minSections);
+  const cMax = posInt(constraints.maxSections);
+  const cWords = posInt(constraints.targetWords);
+  const target = cWords > 0 ? cWords : posInt(brief && brief.targetWordCount);
+
+  // Warnings
+  if (target > 0) {
+    const sum = sections.reduce((n, s) => n + (Number(s && s.wordTarget) || 0), 0);
+    if (Math.abs(sum - target) > target * 0.1) {
+      warnings.push({
+        rule: 'wordBudget',
+        level: 'warning',
+        action: 'resize',
+        message: `The sections add up to ${fmtWords(sum)} words. The target is ${fmtWords(target)} words.`,
+        ops: resizeOps(sections, target),
+      });
+    }
+  }
+  const faq = sections.findIndex((s) => s && isFaqHeadingText(s.heading));
+  if (faq !== -1) {
+    const after = sections.slice(faq + 1);
+    const onlyClosing = after.length === 0 || (after.length === 1 && isClosingHeading(after[0].heading));
+    if (!onlyClosing) {
+      // One click: the FAQ goes last, or just before a closing section.
+      const last = sections[sections.length - 1];
+      const to = isClosingHeading(last && last.heading) ? `/sections/${sections.length - 2}` : '/sections/-';
+      warnings.push({
+        rule: 'faq.notLast',
+        level: 'warning',
+        action: 'moveFaq',
+        message: 'The FAQ is not the last section. It reads best at the end.',
+        ops: [{ op: 'move', from: `/sections/${faq}`, path: to }],
+      });
+    }
+  }
+  const seen = new Set();
+  sections.forEach((s, i) => {
+    const key = String((s && s.heading) || '').trim().toLowerCase();
+    if (!key) return;
+    if (seen.has(key)) {
+      warnings.push({
+        rule: `sections[${i}].heading.duplicate`,
+        level: 'warning',
+        message: `Two sections are called "${s.heading}".`,
+      });
+    }
+    seen.add(key);
+  });
+  if (cMax > 0 && sections.length > cMax) {
+    warnings.push({
+      rule: 'sections.max',
+      level: 'warning',
+      message: `You asked for at most ${cMax} sections. The outline has ${sections.length}.`,
+    });
+  }
+
+  // Notices
+  let suggested = cMin > 0 ? cMin : suggestedSectionCount(target);
+  if (cMax > 0 && suggested > cMax) suggested = cMax;
+  if (suggested > 0 && sections.length < suggested) {
+    warnings.push({
+      rule: 'sections.fewerThanSuggested',
+      level: 'notice',
+      action: 'suggestSection',
+      message: `The outline has ${sections.length} section${sections.length === 1 ? '' : 's'}. About ${suggested} suit${suggested === 1 ? 's' : ''} this length.`,
+    });
+  }
+  const unsourced = sections.filter((s) => s && countSectionRefs(plan, s) === 0).length;
+  if (unsourced > 0) {
+    warnings.push({
+      rule: 'sections.noSource',
+      level: 'notice',
+      action: 'research',
+      message: unsourced === sections.length
+        ? 'No section has a source yet.'
+        : `${unsourced} section${unsourced === 1 ? ' has' : 's have'} no source yet.`,
+    });
+  }
+  for (const field of ['targetAudience', 'angle', 'thesis']) {
+    if (!String(plan[field] || '').trim()) {
+      warnings.push({ rule: `strategic.${field}`, level: 'notice', message: STRATEGIC_NOTICES[field] });
+    }
+  }
+
+  return { ok: blockers.length === 0, blockers, warnings };
+}
+
+/**
+ * The one-click "Resize to target" fix: each section keeps its share of the
+ * outline, scaled so the total is the target (rounded to 10 words, at least
+ * 40 each, the rounding left on the largest section). Even shares when no
+ * section has a target yet.
+ */
+function resizeOps(sections, target) {
+  const wt = (s) => Math.max(0, Number(s && s.wordTarget) || 0);
+  const sum = sections.reduce((n, s) => n + wt(s), 0);
+  // CE10 review: a short target over many sections (300 words, 9+ sections)
+  // came out at 40 each, above the target, so the fix left its own warning.
+  // The floor and the rounding step shrink with the share, and the remainder
+  // is spread from the largest section down, so the total is the target.
+  const share = target / sections.length;
+  const step = share >= 40 ? 10 : 1;
+  const minEach = Math.min(40, Math.max(1, Math.floor(share)));
+  const next = sections.map((s) => Math.max(minEach, Math.round((sum > 0 ? (wt(s) * target) / sum : share) / step) * step));
+  let diff = target - next.reduce((a, b) => a + b, 0);
+  const order = next.map((n, i) => i).sort((a, b) => next[b] - next[a]);
+  for (const i of order) {
+    if (diff === 0) break;
+    const d = diff > 0 ? diff : -Math.min(next[i] - minEach, -diff);
+    next[i] += d;
+    diff -= d;
+  }
+  return next.map((value, i) => ({ op: 'replace', path: `/sections/${i}/wordTarget`, value }));
+}
+
+const STRATEGIC_NOTICES = {
+  targetAudience: 'The outline does not say who the article is for.',
+  angle: 'The outline has no angle.',
+  thesis: 'The outline does not state its main point.',
+};
+
 // ─── 2. JSON Patch op whitelist ───────────────────────────────────────
 
 // Path-pattern whitelist. Each pattern matches an exact path or a path with
@@ -405,6 +586,51 @@ const PATCH_ALLOWED_PATHS = [
 
 const PATCH_ALLOWED_OPS = new Set(['add', 'replace', 'remove']);
 
+// "move" (CE10): only within /sections, or within one section's keyPoints.
+const MOVE_PATHS = [/^\/sections\/(\d+|-)$/, /^\/sections\/\d+\/keyPoints\/(\d+|-)$/];
+const listOf = (p) => String(p).replace(/\/(\d+|-)$/, '');
+
+/**
+ * CE10 Critical 1: a section the planner (or the writer) adds with only a
+ * heading and a word target is a section. The agency test found the AI could
+ * delete a section but not add one: a section without an id or heading level,
+ * or a citation without a reason, failed the Plan model's validation and the
+ * whole patch was refused. Fills the missing fields; returns a new array.
+ */
+function normalizeSections(sections) {
+  if (!Array.isArray(sections)) return sections;
+  const used = new Set(sections.map((s) => s && s.id).filter(Boolean));
+  return sections.map((s, i) => {
+    if (!s || typeof s !== 'object') return s;
+    const out = { ...s };
+    if (typeof out.heading === 'string') out.heading = out.heading.trim();
+    if (!out.id || !/^[A-Za-z0-9_-]+$/.test(out.id)) {
+      const base = String(out.heading || '').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || `section-${i + 1}`;
+      let id = base;
+      for (let n = 2; used.has(id); n++) id = `${base}-${n}`;
+      used.add(id);
+      out.id = id;
+    }
+    if (!Number.isInteger(out.headingLevel) || out.headingLevel < 1 || out.headingLevel > 6) out.headingLevel = 2;
+    if (out.wordTarget != null && !Number.isFinite(Number(out.wordTarget))) out.wordTarget = 0;
+    if (Array.isArray(out.keyPoints)) {
+      out.keyPoints = out.keyPoints
+        // CE10 review: a point sent as a plain string is a point, not junk.
+        .map((kp) => (typeof kp === 'string' ? { text: kp.trim() } : kp))
+        .filter((kp) => kp && typeof kp === 'object' && String(kp.text || '').trim())
+        .map((kp) => ({
+          ...kp,
+          evidence: Array.isArray(kp.evidence)
+            ? kp.evidence.filter((r) => r && r.path).map((r) => ({ ...r, reason: r.reason || 'Supports this point.' }))
+            : [],
+        }));
+    } else {
+      out.keyPoints = [];
+    }
+    return out;
+  });
+}
+
 /**
  * Validate a JSON Patch op array. Rejects unknown ops and unknown paths.
  * Does NOT apply the patch — apply happens in the controller after validation.
@@ -422,8 +648,18 @@ function validateOps(ops) {
       failures.push({ op, message: 'op must be an object' });
       continue;
     }
+    if (op.op === 'move') {
+      // CE10 Critical 1: reorder sections (or a section's key points).
+      const fromOk = typeof op.from === 'string' && MOVE_PATHS.some((re) => re.test(op.from));
+      const toOk = typeof op.path === 'string' && MOVE_PATHS.some((re) => re.test(op.path));
+      const sameList = fromOk && toOk && listOf(op.from) === listOf(op.path);
+      if (!sameList) {
+        failures.push({ op, message: 'move only reorders items inside /sections (or one section\'s keyPoints): {"op":"move","from":"/sections/4","path":"/sections/-"}' });
+      }
+      continue;
+    }
     if (!PATCH_ALLOWED_OPS.has(op.op)) {
-      failures.push({ op, message: `op.op "${op.op}" is not allowed (use add/replace/remove)` });
+      failures.push({ op, message: `op.op "${op.op}" is not allowed (use add/replace/remove, or move to reorder sections)` });
       continue;
     }
     if (typeof op.path !== 'string' || !op.path.startsWith('/')) {
@@ -550,8 +786,34 @@ function resolveRef(ref, file) {
   return { ok: false, reason: 'neither anchor nor quote resolved' };
 }
 
+/**
+ * CE10 stale-outline guard. True when `stored` is the outline the editor
+ * edited (`expected`): same section ids, headings, levels and word budgets,
+ * in the same order. Mirrors sameOutline in the editor's outlineEdits.ts.
+ */
+function sameOutline(expected, stored) {
+  const a = Array.isArray(expected) ? expected : [];
+  const b = Array.isArray(stored) ? stored : [];
+  if (a.length !== b.length) return false;
+  const key = (s) => {
+    const sec = s && typeof s === 'object' ? s : {};
+    return [
+      String(sec.id == null ? '' : sec.id),
+      String(sec.heading == null ? '' : sec.heading).trim(),
+      Number(sec.headingLevel) || 2,
+      Number(sec.wordTarget) || 0,
+    ].join('\u0000');
+  };
+  return a.every((s, i) => key(s) === key(b[i]));
+}
+
 module.exports = {
   validateCompleteness,
+  checkPlanForWriting,
+  sameOutline,
+  normalizeSections,
+  suggestedSectionCount,
+  isClosingHeading,
   validateOps,
   matchQuote,
   matchAnchor,

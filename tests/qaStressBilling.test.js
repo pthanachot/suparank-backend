@@ -285,10 +285,14 @@ test('chat: exactly 8K single-turn input is still the small price', async () => 
   assert.equal(charged(ledger), 1);
 });
 
-test('chat: in-band engine error AFTER a write keeps the charge; BEFORE any write is free', async () => {
+// ce10 Major 5 (owner rule): a run that could not finish is free, also after a write.
+test('chat: in-band engine error AFTER a write could not finish: free; BEFORE any write is free', async () => {
   const after = await go('chat', { script: [U(100), DIFF, { type: 'error', code: 'api_error', error: 'x' }] });
   assertLedgerInvariants(after.ledger);
-  assert.equal(charged(after.ledger), 1);
+  assert.equal(charged(after.ledger), 0);
+  const turnLimit = await go('chat', { script: [U(100), DIFF, { type: 'complete', completion: { stopReason: 'max_turns' } }] });
+  assertLedgerInvariants(turnLimit.ledger);
+  assert.equal(charged(turnLimit.ledger), 0);
   const before = await go('chat', { script: [U(100), { type: 'error', code: 'api_error', error: 'x' }] });
   assertLedgerInvariants(before.ledger);
   assert.equal(charged(before.ledger), 0);
@@ -418,10 +422,11 @@ test('agent: a run that wrote settles at the flat reservation', async () => {
   assert.equal(charged(ledger), 10);
 });
 
-test('agent: in-band error after a write keeps the charge; before any write → 0', async () => {
+// ce10 Major 5 (owner rule): a run that could not finish is free, also after a write.
+test('agent: in-band error after a write could not finish: free; before any write → 0', async () => {
   const after = await go('agent', { script: [U(100), DIFF, { type: 'error', code: 'token_budget', error: 'cap' }] });
   assertLedgerInvariants(after.ledger);
-  assert.equal(charged(after.ledger), 10);
+  assert.equal(charged(after.ledger), 0);
   const before = await go('agent', { script: [U(100), { type: 'error', code: 'api_error', error: 'x' }] });
   assertLedgerInvariants(before.ledger);
   assert.equal(charged(before.ledger), 0);
@@ -1156,7 +1161,8 @@ test('R6 F2: edits that netted out before the error: 0, and the free event', asy
   });
 });
 
-test('R6 F2 unchanged: a truncation (the editor applies the edits) keeps the price; a typed run that applied live keeps it too', async () => {
+// ce10 Major 5: a typed run that applied live and then could not finish is free now (owner rule).
+test('R6 F2 unchanged: a truncation (the editor applies the edits) is not undelivered; a typed run that applied live and could not finish is free (ce10)', async () => {
   await withRunLedger(async (store, box) => {
     const cut = await go('agent', { ...REVIEW, script: [U(100), DIFF, { type: 'complete', completion: { stopReason: 'max_iterations' } }, { type: 'error', code: 'max_iterations', error: 'cap' }] });
     box.ledger = cut.ledger;
@@ -1165,13 +1171,13 @@ test('R6 F2 unchanged: a truncation (the editor applies the edits) keeps the pri
   });
   const typed = await go('agent', { script: [U(100), DIFF, STUCK, STUCK_DONE] });
   assertLedgerInvariants(typed.ledger);
-  assert.equal(charged(typed.ledger), 10, 'freeform edits were applied live: full price');
+  assert.equal(charged(typed.ledger), 0, 'freeform edits were applied live, but the run could not finish: free (ce10)');
   assert.match(sseEvents(typed.res).find((e) => e.type === 'error').error, /Edits already made are kept\./);
 });
 
-test('R6 F2 old editor (no outcomeAck): settled at stream end as before', async () => {
+test('R6 F2 old editor (no outcomeAck): settled at stream end as before (free: it could not finish, ce10)', async () => {
   const { ledger } = await go('agent', { ...REVIEW, body: { ...REVIEW.body, outcomeAck: undefined }, script: [U(100), DIFF, STUCK, STUCK_DONE] });
-  assert.equal(charged(ledger), 25);
+  assert.equal(charged(ledger), 0);
 });
 
 // ═══ QA R9 4 (N22, N23): an editor that reads the run's last message (runEndAck) ═══
@@ -1188,26 +1194,25 @@ const discardStop = () => ({
   },
 });
 
-test('R9 4: an engine error after a write is not forwarded; the run is held and ends partial with one message, stored as shown', async () => {
+// ce10 Major 5: the run could not finish, so it is free and settled at stream end (not held).
+test('R9 4: an engine error after a write is not forwarded; the run is free (ce10) and ends partial with one message, stored as shown', async () => {
   await withRunLedger(async (store, box) => {
     const { ledger, res, captured } = await go('agent', { ...RUN_END, script: [U(100), DIFF, STUCK, STUCK_DONE] });
     box.ledger = ledger;
     assert.equal(sseEvents(res).some((e) => e.type === 'error'), false, 'the engine error is absorbed: run_end says it');
     const end = runEndOf(res);
     assert.equal(end.state, 'partial');
-    assert.equal(end.text, "Rewrite to sound natural: the AI made 1 edit. Its edits kept failing the command's checks. You were charged 25 credits. Run the command again to finish.");
-    assert.deepEqual({ held: end.held, ifApplied: end.ifApplied, ifNotReceived: end.ifNotReceived, charged: end.charged }, { held: true, ifApplied: 25, ifNotReceived: 0, charged: null });
-    assert.equal(closesOf(ledger).length, 0, 'held until the editor says what happened');
+    assert.equal(end.text, "Rewrite to sound natural: the AI made 1 edit. Its edits kept failing the command's checks. You were not charged. Run the command again to finish.");
+    assert.deepEqual({ held: end.held, charged: end.charged }, { held: false, charged: 0 });
     const run = store.rows.find((r) => r.runId === runIdOf(res));
     assert.equal(run.outcome, '', 'not marked undelivered: the editor applies it');
-    assert.deepEqual({ fee: run.holdFee, capFee: run.holdCapFee }, { fee: 0, capFee: 2 });
     const row = captured.appended.find((m) => m.kind === 'assistant');
     assert.equal(row.text, end.text, 'the stored row is the message the chat showed');
     assert.equal(row.meta.runEnd.state, 'partial');
     assert.equal(row.meta.runState, 'pending');
     assert.equal(row.meta.docWrites, 1);
-    const r = await report(store, runIdOf(res), 'applied');
-    assert.equal(r.charged, 25, 'partial work, applied: the class price, stated');
+    await report(store, runIdOf(res), 'applied');
+    assert.equal(charged(ledger), 0, 'partial work that could not finish: free (ce10)');
   });
 });
 
@@ -1394,7 +1399,8 @@ const clientPresenter = require('../src/services/clientPresenter');
 const GRAMMAR_RUN_END = { ...GRAMMAR, body: { ...GRAMMAR.body, outcomeAck: true, runEndAck: true } };
 const GRAMMAR_OLD_EDITOR = { ...GRAMMAR, body: { ...GRAMMAR.body, outcomeAck: true } };
 
-test('R9 3: a /grammar fix that landed before the provider failed reaches the editor as a truncation, is held at its price and says what happened', async () => {
+// ce10 Major 5: the run could not finish, so it is free and settled at stream end (not held).
+test('R9 3: a /grammar fix that landed before the provider failed reaches the editor as a truncation, is free (ce10: could not finish) and says what happened', async () => {
   await withRunLedger(async (store, box) => {
     const { ledger, res, captured } = await go('agent', { ...GRAMMAR_RUN_END, script: [U(100), DIFF, KEPT_COMPLETE, KEPT_ERROR] });
     box.ledger = ledger;
@@ -1403,15 +1409,14 @@ test('R9 3: a /grammar fix that landed before the provider failed reaches the ed
     assert.doesNotMatch(err.error, /Nothing from this run was applied/);
     const end = runEndOf(res);
     assert.equal(end.state, 'partial');
-    assert.equal(end.text, 'Fix grammar: the AI made 1 edit. The AI service stopped responding. You were charged 2 credits. Try again in a minute.');
-    assert.deepEqual({ held: end.held, ifApplied: end.ifApplied }, { held: true, ifApplied: 2 });
-    assert.equal(closesOf(ledger).length, 0, 'held until the editor reports');
+    assert.equal(end.text, 'Fix grammar: the AI made 1 edit. The AI service stopped responding. You were not charged. Try again in a minute.');
+    assert.deepEqual({ held: end.held, charged: end.charged }, { held: false, charged: 0 });
     assert.equal(store.rows.find((r) => r.runId === runIdOf(res)).outcome, '', 'not marked undelivered');
     const row = captured.appended.find((m) => m.kind === 'assistant');
     assert.equal(row.text, end.text, 'the stored row is the message the chat showed');
     assert.equal(row.meta.docWrites, 1);
-    const r = await report(store, runIdOf(res), 'applied');
-    assert.equal(r.charged, 2);
+    await report(store, runIdOf(res), 'applied');
+    assert.equal(charged(ledger), 0, 'a later report changes nothing');
   });
 });
 
@@ -1447,4 +1452,61 @@ test('R9 3 (N23): an older editor\'s /grammar that wrote and then ended on api_e
     assert.equal(charged(ledger), 0);
     assert.deepEqual(sseEvents(res).filter((e) => e.type === 'run_settled'), [{ type: 'run_settled', charged: 0, full: 2, reason: 'free' }]);
   });
+});
+
+// ═══ ce10 B-fee (lead decision): a big run cut by a limit pays the small chat fee ═══
+const LIMIT_COMPLETE = (stop) => ({ type: 'complete', completion: { stopReason: stop } });
+const LIMIT_ERROR = (stop) => ({ type: 'error', code: stop, error: 'cap' });
+
+test('ce10 B-fee: a 25-credit command that wrote and hit max_iterations settles at the fee 2, says so, and is not held', async () => {
+  await withRunLedger(async (store, box) => {
+    const { ledger, res, captured } = await go('agent', { ...RUN_END, script: [U(100), DIFF, LIMIT_COMPLETE('max_iterations'), LIMIT_ERROR('max_iterations')] });
+    box.ledger = ledger;
+    assertLedgerInvariants(ledger, 'limit fee');
+    assert.equal(charged(ledger), 2, 'the small fee, not 25 and not 0');
+    const events = sseEvents(res);
+    assert.deepEqual(events.filter((e) => e.type === 'run_settled'), [{ type: 'run_settled', charged: 2, full: 25, reason: 'unfinished_fee' }]);
+    const end = runEndOf(res);
+    assert.deepEqual({ held: end.held, charged: end.charged }, { held: false, charged: 2 });
+    assert.match(end.text, /You were charged a small fee of 2 credits, not 25, because the run could not finish\./);
+    assert.doesNotMatch(end.text, /not charged/);
+    assert.equal(store.rows.find((r) => r.runId === runIdOf(res)).holdState, '', 'settled at stream end, not held');
+    const row = captured.appended.find((m) => m.kind === 'assistant');
+    assert.equal(row.meta.charged, 2);
+    assert.equal(row.meta.chargeWhy, 'unfinished_fee');
+    assert.equal(row.meta.chargedFull, 25);
+  });
+});
+
+test('ce10 B-fee: the same command on a provider error is 0', async () => {
+  await withRunLedger(async (store, box) => {
+    const API_ERROR = { type: 'error', code: 'api_error', error: 'The AI service is temporarily unavailable. Please try again.' };
+    const { ledger, res } = await go('agent', { ...RUN_END, script: [U(100), DIFF, API_ERROR] });
+    box.ledger = ledger;
+    assert.equal(charged(ledger), 0);
+    assert.equal(sseEvents(res).some((e) => e.reason === 'unfinished_fee'), false);
+  });
+});
+
+test('ce10 B-fee: an Auto-write run that wrote and hit max_turns settles at the fee 2 and tells the editor', async () => {
+  const { ledger, res, captured } = await go('agent', {
+    body: { goal: 'Write the article', mode: 'freeform', intent: 'auto-write' },
+    creditContext: { estimatedCredits: 100 },
+    script: [U(100), DIFF, LIMIT_COMPLETE('max_turns'), LIMIT_ERROR('max_turns')],
+  });
+  assertLedgerInvariants(ledger, 'auto-write limit fee');
+  assert.equal(charged(ledger), 2);
+  assert.deepEqual(sseEvents(res).filter((e) => e.type === 'run_settled'), [{ type: 'run_settled', charged: 2, full: 100, reason: 'unfinished_fee' }]);
+  const row = captured.appended.find((m) => m.kind === 'assistant');
+  assert.equal(row.meta.chargeWhy, 'unfinished_fee');
+});
+
+test('ce10 B-fee: a typed run that wrote and hit max_turns stays free and says so', async () => {
+  const { ledger, res, captured } = await go('agent', {
+    creditContext: { estimatedCredits: 2 },
+    script: [U(100), DIFF, LIMIT_COMPLETE('max_turns'), LIMIT_ERROR('max_turns')],
+  });
+  assert.equal(charged(ledger), 0);
+  assert.deepEqual(sseEvents(res).filter((e) => e.type === 'run_settled'), [{ type: 'run_settled', charged: 0, full: 2, reason: 'free' }]);
+  assert.equal(captured.appended.find((m) => m.kind === 'assistant').meta.chargeWhy, undefined);
 });

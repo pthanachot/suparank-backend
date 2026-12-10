@@ -126,6 +126,28 @@ function literalBlockStart(line) {
   return null;
 }
 
+const HTML_WRAPPER_LINE_RE = /^(?:<\/?(?:p|div|section|article|ul|ol|blockquote)(?:\s[^<>]*)?>\s*)+$/i;
+const HTML_HEADING_LINE_RE = /^<h([1-6])(?:\s[^<>]*)?>(\S(?:.*\S)?)<\/h\1\s*>$/i;
+const HTML_PARA_LINE_RE = /^<p(?:\s[^<>]*)?>(\S(?:.*\S)?)<\/p\s*>$/i;
+const HTML_ITEM_LINE_RE = /^<li(?:\s[^<>]*)?>(\S(?:.*\S)?)<\/li\s*>$/i;
+
+/**
+ * A whole line of HTML block markup (CE10 Critical 2): the block it stands
+ * for ({type, text}), {} for a line of wrapper tags only, or null.
+ * @param {string} line trimmed line
+ */
+function htmlBlockLine(line) {
+  if (!line.startsWith('<')) return null;
+  if (HTML_WRAPPER_LINE_RE.test(line)) return {};
+  let m = HTML_HEADING_LINE_RE.exec(line);
+  if (m) return { type: 'h' + m[1], text: stripHtml(m[2]).trim() };
+  m = HTML_PARA_LINE_RE.exec(line);
+  if (m && !/<\/?(?:p|h[1-6])\b/i.test(m[1])) return { type: 'p', text: m[1] };
+  m = HTML_ITEM_LINE_RE.exec(line);
+  if (m) return { type: 'li', text: m[1] };
+  return null;
+}
+
 /**
  * Parse a markdown string into an array of editor blocks.
  *
@@ -158,6 +180,19 @@ function markdownToBlocks(markdown, opts) {
     // paragraph would add its JSON tokens to a section's word count and skew
     // drift checks. Zero words is the honest value for an anchor: skip it.
     if (/^<!--\s*sr:\/?(toc|cta|faq)\b.*-->\s*$/.test(trimmed)) {
+      i++;
+      continue;
+    }
+
+    // CE10 Critical 2: a whole line of HTML block markup the model wrote
+    // ("<h2>Title</h2>", "<p>Text</p>", "<li>Item</li>") is that block, in
+    // every language. A line that is only wrapper tags ("<ul>", "</div>")
+    // holds nothing. The engine converts such markup before it stores the
+    // document (internal/mdhtml); this keeps the section word counts right
+    // for a document that still has it.
+    const htmlBlock = htmlBlockLine(trimmed);
+    if (htmlBlock) {
+      if (htmlBlock.type) blocks.push({ id: nextId(), type: htmlBlock.type, text: mdInlineToHtml(htmlBlock.text) });
       i++;
       continue;
     }
@@ -338,6 +373,7 @@ function markdownToBlocks(markdown, opts) {
     while (
       i < lines.length &&
       lines[i].trimEnd() !== '' &&
+      !(paraLines.length > 0 && htmlBlockLine(lines[i].trim())) &&
       !lines[i].trimEnd().match(/^#{1,6}\s/) &&
       !lines[i].trimEnd().match(/^\s*[-*+]\s+/) &&
       !literalBlockStart(lines[i].trimEnd()) &&

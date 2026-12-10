@@ -433,6 +433,17 @@ const patch = async (req, res) => {
       });
     }
 
+    // CE10 stale-outline guard: hand edits address sections by position, so
+    // the editor may send the outline it edited (`expectSections`). When the
+    // stored outline differs (another tab, an AI run), nothing is applied.
+    if (Array.isArray(req.body && req.body.expectSections)
+        && !planValidator.sameOutline(req.body.expectSections, plan.toObject().sections)) {
+      return res.status(409).json({
+        error: 'The outline changed since this card was shown. Nothing was saved. Check it and try again.',
+        code: 'PLAN_CHANGED',
+      });
+    }
+
     // Apply patch to a plain object copy, then assign back. Mongoose Mixed
     // fields (evidenceMap) need markModified to persist.
     const pojo = plan.toObject();
@@ -450,6 +461,9 @@ const patch = async (req, res) => {
     } catch (patchErr) {
       return res.status(400).json({ error: patchErr.message });
     }
+
+    // CE10 Critical 1: a section added with only a heading is a section.
+    pojo.sections = planValidator.normalizeSections(pojo.sections);
 
     // B66: refuse a change that adds a repeated section or the title as a section.
     const headingFailures = introducedHeadingProblems(plan.toObject().sections, pojo.sections, content.title);
@@ -495,15 +509,17 @@ const approve = async (req, res) => {
       return res.status(404).json({ error: 'No plan to approve' });
     }
 
-    // Final completeness check — refuse to approve incomplete plans.
+    // CE10 Critical 1: checks warn, they never block. Only an outline with no
+    // sections, or a section with no heading, is refused; the rest (word
+    // total, FAQ place, sources, section count) comes back as `warnings`.
     // Brief must be built from Content's real fields, NOT content.contentBrief
     // (that's a different shape from the analysis pipeline). See Bug #3.
     const brief = buildValidatorBrief(content);
-    const check = planValidator.validateCompleteness(plan.toObject(), brief);
+    const check = planValidator.checkPlanForWriting(plan.toObject(), brief);
     if (!check.ok) {
       return res.status(400).json({
-        error: 'Plan is not complete',
-        failures: check.failures,
+        error: 'The outline cannot be written yet',
+        failures: check.blockers,
       });
     }
 
@@ -537,6 +553,7 @@ const approve = async (req, res) => {
     res.json({
       plan: approved,
       mode: 'execute',
+      warnings: check.warnings,
       event: {
         type: 'plan_approved',
         planId: approved._id,
@@ -632,12 +649,14 @@ const approvable = async (req, res) => {
     if (!content) return;
     let plan = await Plan.findProposed(content._id);
     if (!plan) plan = await Plan.findDraft(content._id);
-    if (!plan) return res.json({ ok: false, failures: [{ rule: 'no_plan', message: 'There is no plan to write from yet.' }] });
-    const check = planValidator.validateCompleteness(
+    if (!plan) return res.json({ ok: false, failures: [{ rule: 'no_plan', message: 'There is no plan to write from yet.' }], warnings: [] });
+    // CE10 Critical 1: `failures` are the blockers only; `warnings` never stop
+    // "Write anyway (N warnings)".
+    const check = planValidator.checkPlanForWriting(
       typeof plan.toObject === 'function' ? plan.toObject() : plan,
       buildValidatorBrief(content)
     );
-    res.json({ ok: check.ok, failures: check.failures || [] });
+    res.json({ ok: check.ok, failures: check.blockers || [], warnings: check.warnings || [] });
   } catch (err) {
     console.error('plan/approvable error:', err);
     res.status(500).json({ error: 'Failed to check the plan' });
@@ -928,9 +947,24 @@ const fast = async (req, res) => {
     const brief = benchmarkToContentBrief(content);
     let generated = null;
     let generatorFailed = false;
+    // CE10: the article's voice rules travel with the brief, so the outline's
+    // headings follow its habits (questions as headings). Resolved the way
+    // every editor AI path resolves them; a lookup failure only drops the
+    // rules (the outline is still made, as before).
+    let voiceRules = null;
+    try {
+      const { loadSessionVoice } = require('./aiController');
+      const sessionVoice = require('../services/sessionVoice');
+      const avatarId = typeof req.body?.avatarId === 'string' ? req.body.avatarId : null;
+      const sources = await loadSessionVoice(content, avatarId);
+      const payload = sessionVoice.sessionVoicePayload(sources.brandVoice, sources.avatar);
+      voiceRules = (payload && payload.rules) || null;
+    } catch (voiceErr) {
+      console.warn('[plan/fast] voice lookup failed, outline made without voice rules:', voiceErr.message);
+    }
     try {
       const sessionId = await writingEngine.createSession();
-      const resp = await writingEngine.generateFastPlan(sessionId, { brief });
+      const resp = await writingEngine.generateFastPlan(sessionId, { brief, rules: voiceRules });
       generated = resp && resp.plan;
     } catch (err) {
       generatorFailed = true;

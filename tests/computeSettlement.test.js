@@ -42,14 +42,29 @@ test('chat that wrote: priced on the largest single turn, 1 at or under 8K, 2 ab
   assert.equal(big.credits, 2);
 });
 
-test('errored run that wrote keeps the charge its class would have had', () => {
+test('ce10 Major 5: an errored run that wrote could not finish, so it is free (rule 2e)', () => {
   const chat = computeSettlement({ kind: 'chat', reserved: 2, wrote: true, tokens: 100, stopReason: 'api_error' });
-  assert.equal(chat.credits, 1);
+  assert.equal(chat.credits, 0);
   assert.equal(chat.errored, true);
-  assert.equal(chat.reason, 'chat_errored');
+  assert.equal(chat.reason, 'unfinished_errored');
   const agent = computeSettlement({ kind: 'agent', billingClass: 'fullDocPass', reserved: 25, wrote: true, stopReason: 'token_budget' });
-  assert.equal(agent.credits, 25);
-  assert.equal(agent.reason, 'reserved_errored');
+  assert.equal(agent.credits, 0);
+  assert.equal(agent.reason, 'unfinished_errored');
+  // A command whose outcome says it delivered all it was asked keeps its price.
+  const delivered = computeSettlement({ kind: 'agent', billingClass: 'fullDocPass', reserved: 25, wrote: true, stopReason: 'token_budget', deliveredInFull: true });
+  assert.equal(delivered.credits, 25);
+  assert.equal(delivered.reason, 'reserved_errored');
+});
+
+test('ce10 B-fee: a 25-credit command or a draft cut by a limit pays the small chat fee; typed runs stay 0', () => {
+  const cmd = computeSettlement({ kind: 'agent', billingClass: 'fullDocPass', reserved: 25, wrote: true, stopReason: 'max_iterations', tier: 'professional' });
+  assert.deepEqual(cmd, { credits: 2, reason: 'unfinished_fee', errored: false });
+  const draft = computeSettlement({ kind: 'agent', billingClass: 'articleGenerate', reserved: 100, wrote: true, stopReason: 'max_turns', tier: 'professional' });
+  assert.equal(draft.credits, 2);
+  // The same runs on a provider error: 0.
+  assert.equal(computeSettlement({ kind: 'agent', billingClass: 'articleGenerate', reserved: 100, wrote: true, stopReason: 'api_error' }).credits, 0);
+  // A typed run cut by a limit: 0.
+  assert.equal(computeSettlement({ kind: 'agent', billingClass: 'inlineAction', reserved: 2, wrote: true, stopReason: 'max_turns' }).credits, 0);
 });
 
 test('agent classes: flat reservation, image count, revert floor', () => {

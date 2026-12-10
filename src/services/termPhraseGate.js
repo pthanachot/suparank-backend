@@ -130,14 +130,110 @@ function danglingParticiple(w) {
   return Buffer.byteLength(w, 'utf8') >= 7 && /(ized|ised)$/.test(w);
 }
 
+// CE10 Major 4: words that join two parts of a phrase. A term that starts
+// or ends on one is a cut ("ai flashcards vs", "vs traditional", "with ai"),
+// even when it is a run of the keyword's words. Particles that open or close
+// real terms ("to do list", "on page seo", "log in", "vitamin a") are not
+// in the lists. Twins of engine phrase_gate.go phraseGateLeadConnectors and
+// phraseGateTailConnectors: keep the lists in sync.
+const LEAD_CONNECTORS = new Set([
+  'vs', 'versus', 'and', 'or', 'of', 'with', 'than', 'as', 'but', 'for', 'the', 'via',
+]);
+const TAIL_CONNECTORS = new Set([...DANGLING_TAIL, 'vs', 'versus', 'via']);
+const COMPARISON_WORDS = new Set(['vs', 'versus']);
+// CE10 T-lows: a term that opens on one of these is a cut even when a
+// target keyword starts or ends with it ("vs traditional flashcards", "and
+// pepper", "of meditation"). Other lead connectors pass on a real keyword
+// edge ("the ordinary" for "the ordinary niacinamide", "for sale" for "homes
+// for sale"). Twin of phrase_gate.go phraseGateHardLeadConnectors.
+const HARD_LEAD_CONNECTORS = new Set(['vs', 'versus', 'and', 'or', 'of']);
+
+/** The words are a real prefix or suffix of the keyword's words. */
+function keywordEdgeRun(words, keyword) {
+  const kw = gateWords(keyword);
+  const n = words.length;
+  if (n === 0 || n >= kw.length) return false;
+  const same = (off) => words.every((w, i) => kw[off + i] === w);
+  return same(0) || same(kw.length - n);
+}
+
+/** Every non-empty target keyword: the primary, then the secondaries. */
+function gateKeywords(keyword, secondaries) {
+  return [keyword, ...(Array.isArray(secondaries) ? secondaries : [])].filter((k) => k && String(k).trim());
+}
+
+// CE10 Major 4: page furniture and calls to action lifted from competitor
+// landing pages ("paste text", "start free", "free account", "user
+// testimonials"). Never words an article should aim for. "Log in" and
+// "sign up" stay: software articles explain them. Twin of engine
+// phrase_gate.go ctaPhrases / ctaLeads: keep the lists in sync.
+const CTA_PHRASES = new Set([
+  'paste text', 'paste your text', 'start free', 'start for free', 'free account',
+  'create account', 'create an account', 'create free account', 'create a free account',
+  'sign up free', 'sign up for free', 'get started', 'get started free', 'get started for free', 'start now', 'try free',
+  'try now', 'try it now', 'learn more', 'read more', 'click here', 'free trial',
+  'start free trial', 'no credit card', 'credit card required', 'no credit card required',
+  'cancel anytime', 'book a demo', 'request a demo', 'contact us', 'privacy policy',
+  'terms of service', 'terms of use', 'cookie policy', 'all rights reserved',
+  'download now', 'buy now', 'join free', 'free forever', 'money back guarantee',
+  // CE10 review: "customer reviews" and "user reviews" are not here. Review
+  // and "best X" articles cite them as sources, so they are real terms.
+  'testimonials', 'user testimonials', 'customer testimonials',
+  'what our users say', 'what our customers say',
+]);
+const CTA_WORDS = new Set(['testimonial', 'testimonials']);
+
+/**
+ * CE10 Major 4: why a term is a cut phrase or a call to action, or ''.
+ * Runs before the keyword exemption: "ai flashcards vs" is a run of the
+ * keyword "ai flashcards vs traditional flashcards" and still a fragment. The
+ * whole keyword always passes, and a call to action the keyword names
+ * ("free trial" for "free trial software") passes. CE10 T-lows: every target
+ * keyword counts (primary and secondaries), and a lead connector other than
+ * vs/versus/and/or/of passes on a real keyword edge ("the ordinary").
+ */
+function fragmentOrCtaReason(words, keyword, secondaries) {
+  const keywords = gateKeywords(keyword, secondaries);
+  const joined = words.join(' ');
+  if (keywords.some((k) => joined === gateWords(k).join(' '))) return '';
+  if (LEAD_CONNECTORS.has(words[0])
+    && (HARD_LEAD_CONNECTORS.has(words[0]) || !keywords.some((k) => keywordEdgeRun(words, k)))) return 'connector_edge';
+  if (TAIL_CONNECTORS.has(words[words.length - 1]) && !QUESTION_WORDS.has(words[0])) return 'connector_edge';
+  if (keyword && words.some((w) => COMPARISON_WORDS.has(w)) && isKeywordSubPhrase(joined, keyword)) return 'partial_comparison';
+  if (ctaTerm(words, keywords)) return 'call_to_action';
+  return '';
+}
+
+/**
+ * CE10: a call to action or page-furniture term no target keyword names.
+ * CE10 review: an article about testimonials ("customer testimonial
+ * examples") keeps its testimonial terms, the single word included.
+ * `keywords` is every target keyword (CE10 T-lows: secondaries too).
+ */
+function ctaTerm(words, keywords) {
+  const joined = words.join(' ');
+  const hasCtaWord = words.some((w) => CTA_WORDS.has(w));
+  if (!CTA_PHRASES.has(joined) && !hasCtaWord) return false;
+  for (const k of keywords) {
+    if (String(k).toLowerCase().includes(joined)) return false;
+    if (hasCtaWord && gateWords(k).some((w) => CTA_WORDS.has(w))) return false;
+  }
+  return true;
+}
+
 /**
  * Why a term is not a recommendable phrase, or '' when it passes.
  * English only: every other language (Thai, Korean, ...) always passes.
+ * `secondaries` (optional) are the other target keywords: they exempt a
+ * call to action they name and a connector-led keyword edge (CE10 T-lows).
  */
-function phraseShapeReason(term, lang, keyword) {
+function phraseShapeReason(term, lang, keyword, secondaries) {
   if (!englishRulesApply(lang, term)) return '';
   const words = gateWords(term);
+  if (words.length === 1 && ctaTerm(words, gateKeywords(keyword, secondaries))) return 'call_to_action';
   if (words.length < 2) return '';
+  const cut = fragmentOrCtaReason(words, keyword, secondaries);
+  if (cut) return cut;
   if (keyword && isKeywordSubPhrase(term, keyword)) return '';
   const last = words.length - 1;
   if (LEADING_JUNK.has(words[0]) || TRAILING_JUNK.has(words[last])) return 'junk_edge';
@@ -163,8 +259,8 @@ function phraseShapeReason(term, lang, keyword) {
   return '';
 }
 
-function isPhraseShaped(term, lang, keyword) {
-  return phraseShapeReason(term, lang, keyword) === '';
+function isPhraseShaped(term, lang, keyword, secondaries) {
+  return phraseShapeReason(term, lang, keyword, secondaries) === '';
 }
 
 // QA R12: "store customer", "use crm". A generic verb followed by one bare
@@ -665,7 +761,9 @@ function targetKeywordList(content) {
  */
 function hiddenTermReason(term, lang, keyword, targets, allTerms) {
   if (targets.set.has(String(term).trim().toLowerCase())) return '';
-  const shape = phraseShapeReason(term, lang, keyword);
+  // CE10 T-lows: every target keyword exempts a call to action it names and
+  // a connector-led keyword edge, not only the primary.
+  const shape = phraseShapeReason(term, lang, keyword, targets.list);
   if (shape) return shape;
   if (hasPageTextModifier(term, lang, targets.list)) return 'search_modifier';
   // QA R12: judged against the whole served list plus the target keywords.
@@ -684,6 +782,58 @@ function termStrings(terms, targets) {
 function targetSet(content) {
   const list = targetKeywordList(content);
   return { list, set: new Set(list.map((k) => k.toLowerCase())) };
+}
+
+// CE10 Thai: languages written in a non-Latin script. A Latin-only term
+// ("quiz generator", "artificial intelligence") in such an article is a word
+// the writer cannot use naturally, unless every competitor page uses it (a
+// brand or product name) or a target keyword holds it.
+const NON_LATIN_LANGS = new Set([
+  'th', 'lo', 'km', 'my', 'zh', 'ja', 'ko', 'ru', 'uk', 'bg', 'sr', 'mk', 'be',
+  'ar', 'he', 'fa', 'ur', 'hi', 'bn', 'ta', 'te', 'mr', 'gu', 'kn', 'ml', 'pa',
+  'si', 'ne', 'el', 'ka', 'hy', 'am',
+]);
+const LATIN_ONLY_RE = /^[\p{Script=Latin}\p{Nd}\s\-'’.&+/]+$/u;
+const HAS_LATIN_RE = /\p{Script=Latin}/u;
+
+/** True when a Latin-only term is foreign to a non-Latin-script article. */
+function foreignScriptTerm(t, lang, targets, pageCount) {
+  const l = String(lang || '').trim().toLowerCase().slice(0, 2);
+  if (!NON_LATIN_LANGS.has(l)) return false;
+  const term = String(t.term || '').trim();
+  if (!HAS_LATIN_RE.test(term) || !LATIN_ONLY_RE.test(term)) return false;
+  const lower = term.toLowerCase();
+  if (targets.list.some((k) => k.toLowerCase().includes(lower))) return false;
+  const pages = Number(pageCount) || 0;
+  const df = Number(t.docFrequency) || 0;
+  // CE10 review: one Latin word in a Thai or Japanese article is mostly a
+  // brand, product or acronym written in Latin letters ("canva", "pdf",
+  // "chatgpt"). Half of the pages using it is enough. A Latin phrase
+  // ("quiz generator") still needs every page.
+  if (gateWords(term).length === 1) return !(pages >= 2 && df >= Math.max(2, Math.ceil(pages / 2)));
+  return !(pages >= 2 && df >= pages);
+}
+
+/**
+ * CE10: every target keyword is a tracked term. The engine can drop the
+ * keyword from its term list (the Thai primary keyword "ai สร้างข้อสอบ" was
+ * not tracked though the draft used it 17 times), so the served list adds
+ * each target keyword it lacks, with a range of 1 to the topic-term ceiling.
+ */
+function keywordTerm(keyword, benchmark, wordTarget) {
+  const max = topicTermCeiling(wordTarget, gateWords(keyword).length);
+  const density = Number(benchmark.avgKeywordDensity) || 0;
+  const recommended = Math.min(max, Math.max(1, Math.round((density * (wordTarget || 1500)) / 100)));
+  return {
+    term: keyword,
+    category: 'nlp',
+    count: 0,
+    docFrequency: Number(benchmark.pageCount) || 0,
+    prominence: 'heading',
+    usageRange: { min: 1, recommended, max },
+    topic: true,
+    targetKeyword: true,
+  };
 }
 
 /**
@@ -713,7 +863,8 @@ function servedBenchmark(content) {
     benchmark.topNlpTerms = benchmark.topNlpTerms.map((raw) => {
       const t = raw && typeof raw.toObject === 'function' ? raw.toObject() : { ...raw };
       if (!t.term) return t;
-      if (hiddenTermReason(t.term, lang, keyword, targets, allTerms) !== '') {
+      if (hiddenTermReason(t.term, lang, keyword, targets, allTerms) !== ''
+        || (!targets.set.has(String(t.term).trim().toLowerCase()) && foreignScriptTerm(t, lang, targets, benchmark.pageCount))) {
         t.hidden = true;
         return t;
       }
@@ -732,6 +883,21 @@ function servedBenchmark(content) {
     const visible = benchmark.topNlpTerms.filter((t) => !(t && t.hidden));
     benchmark.hiddenTermCount = benchmark.topNlpTerms.length - visible.length;
     benchmark.topNlpTerms = visible;
+  }
+  // CE10: every target keyword is a tracked term (keywordTerm).
+  if (Array.isArray(benchmark.topNlpTerms) && benchmark.topNlpTerms.length > 0) {
+    // CE10 T-lows: compared on stems, so a near-duplicate ("ai quiz
+    // generators" listed, keyword "ai quiz generator") is not added twice.
+    const stemKey = (s) => gateWords(s).map(stem).join(' ');
+    const have = new Set(benchmark.topNlpTerms.map((t) => stemKey((t && t.term) || '')));
+    const missing = [];
+    for (const k of targets.list) {
+      const key = stemKey(k);
+      if (!key || have.has(key)) continue;
+      have.add(key);
+      missing.push(k);
+    }
+    benchmark.topNlpTerms = [...benchmark.topNlpTerms, ...missing.map((k) => keywordTerm(k, benchmark, wordTarget))];
   }
 
   Object.assign(benchmark, clampHeadingTargets(benchmark.avgH2Count, benchmark.avgH3Count, Number(benchmark.avgWordCount) || wordTarget));
@@ -761,6 +927,8 @@ function servedContentBrief(content) {
   brief.terms = brief.terms.map((raw) => {
     const t = raw && typeof raw.toObject === 'function' ? raw.toObject() : { ...raw };
     if (t.term && hiddenTermReason(t.term, lang, keyword, targets, allTerms) !== '') t.hidden = true;
+    const pageCount = content.benchmark && content.benchmark.pageCount;
+    if (t.term && !targets.set.has(String(t.term).trim().toLowerCase()) && foreignScriptTerm(t, lang, targets, pageCount)) t.hidden = true;
     return t;
   });
   return brief;
@@ -927,6 +1095,7 @@ module.exports = {
   cleanEngineStatuses,
   phraseShapeReason,
   isPhraseShaped,
+  foreignScriptTerm,
   clippedVerbObject,
   isKeywordSubPhrase,
   hasPageTextModifier,

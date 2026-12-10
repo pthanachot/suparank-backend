@@ -454,7 +454,9 @@ test('Follow-up 3: the test prompts no longer force always-use words in (M5 "hea
     const p = buildTestSystemPrompt(content, mode, rules);
     assert.doesNotMatch(p, /at least once/);
     assert.doesNotMatch(p, /Work each of these/);
-    assert.match(p, /Use them where they fit what the text says\. Never add a sentence or a claim just to fit one in\./);
+    // ce10: optional, at most once each, plain words.
+    assert.match(p, /Use one only where the text already talks about that thing, at most once each/);
+    assert.match(p, /Never add a sentence, a feature or a claim just to fit one in\./);
   }
 });
 

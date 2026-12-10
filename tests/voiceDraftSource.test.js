@@ -78,7 +78,7 @@ test('fetchReadableText refuses loopback, private and metadata addresses before 
   for (const url of ['http://127.0.0.1/', 'http://169.254.169.254/latest/meta-data', 'http://localhost:4001/', 'http://10.0.0.5/', 'http://[::1]/']) {
     await assert.rejects(fetchReadableText(url, { httpRequest: http, resolver: PUBLIC }), NOT_PUBLIC);
   }
-  await assert.rejects(fetchReadableText('ftp://example.com/', { httpRequest: http, resolver: PUBLIC }), /full web address/);
+  await assert.rejects(fetchReadableText('ftp://example.com/', { httpRequest: http, resolver: PUBLIC }), /Enter a web address/);
   assert.strictEqual(http.log.length, 0);
 });
 
@@ -183,8 +183,10 @@ test('fetchReadableText refuses pages with too little text and non-HTML files', 
 
 test('checkUrl needs no network and refuses what is not a full address', () => {
   assert.strictEqual(checkUrl(' https://example.com/a '), 'https://example.com/a');
-  assert.throws(() => checkUrl('example.com'), /full web address/);
-  assert.throws(() => checkUrl('javascript:alert(1)'), /full web address/);
+  // CE10: a bare domain gets https:// (tests/ce10BrandVoiceL5.test.js).
+  assert.strictEqual(checkUrl('example.com'), 'https://example.com/');
+  assert.throws(() => checkUrl('example'), /Enter a web address/);
+  assert.throws(() => checkUrl('javascript:alert(1)'), /Enter a web address/);
 });
 
 /* ── ssrfGuard additions (D2) ─────────────────────────────────────────── */

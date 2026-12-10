@@ -143,6 +143,7 @@ async function runApprove(stub, { content, quota, draft, workspace = { _id: 'w1'
   stub(Plan, 'findProposed', async () => null);
   stub(Plan, 'findDraft', async () => draft);
   stub(planValidator, 'validateCompleteness', () => ({ ok: true, failures: [] }));
+  stub(planValidator, 'checkPlanForWriting', () => ({ ok: true, blockers: [], warnings: [] })); // CE10: the approve gate
   stub(Plan, 'approveAndReconcile', async () => { calls.approved++; return { ...draft, status: 'approved' }; });
   stub(Content, 'updateOne', async () => { calls.contentWrites++; return {}; });
   stubQuota(stub, quota, calls);
@@ -189,6 +190,7 @@ test('B91: approve answers 503 and changes nothing when the allowance cannot be 
   stub(Plan, 'findProposed', async () => null);
   stub(Plan, 'findDraft', async () => draftV2());
   stub(planValidator, 'validateCompleteness', () => ({ ok: true, failures: [] }));
+  stub(planValidator, 'checkPlanForWriting', () => ({ ok: true, blockers: [], warnings: [] })); // CE10: the approve gate
   let approved = 0;
   stub(Plan, 'approveAndReconcile', async () => { approved++; return {}; });
   stub(tierService, 'getOrgTierConfig', async () => { throw new Error('tier store down'); });
@@ -814,8 +816,11 @@ const ENGINE_ENDINGS = [
 ];
 const ERROR_CODES = ['api_error', 'token_budget', 'output_limit', 'busy', 'repeated_tool_failure', 'a_new_engine_error'];
 
-test('E11 follow-up: no stop reason changes a charge (the number never reads the stop reason)', () => {
-  const { isErrorStop } = require('../src/services/billing/computeSettlement');
+// ce10 Major 5: a stop that means the run could not finish (couldNotFinish)
+// now settles a run that wrote at 0 (rule 2e, owner rule). Every other stop
+// still never changes the number.
+test('E11 follow-up: no stop reason changes a charge (the number never reads the stop reason) except could-not-finish', () => {
+  const { isErrorStop, couldNotFinish, paysUnfinishedFee, unfinishedFee, staleDraft } = require('../src/services/billing/computeSettlement');
   const scenarios = [];
   for (const kind of ['agent', 'chat']) {
     for (const billingClass of ['fullDocPass', 'inlineAction', 'articleGenerate', 'imageGenerate']) {
@@ -830,10 +835,29 @@ test('E11 follow-up: no stop reason changes a charge (the number never reads the
     const control = computeSettlement({ ...sc, stopReason: 'done' });
     for (const stopReason of [...ENGINE_ENDINGS, ...ERROR_CODES]) {
       const got = computeSettlement({ ...sc, stopReason });
+      assert.equal(got.errored, isErrorStop(stopReason));
+      if (couldNotFinish(stopReason) && control.credits > 0 && sc.billingClass !== 'imageGenerate' && !(sc.images > 0)) {
+        // ce10 B-fee: a 25-credit command or a draft cut by a limit pays the
+        // small chat fee, never more than its price.
+        if (paysUnfinishedFee({ ...sc, stopReason })) {
+          assert.equal(got.credits, Math.min(unfinishedFee(sc.tier), sc.reserved), `${JSON.stringify(sc)} ${stopReason} limit fee`);
+          assert.equal(got.reason, 'unfinished_fee');
+          continue;
+        }
+        assert.equal(got.credits, 0, `${JSON.stringify(sc)} ${stopReason} could not finish`);
+        assert.equal(got.reason.replace(/_errored$/, ''), 'unfinished');
+        continue;
+      }
+      // ce10 integration: a draft that went stale with sections open pays the
+      // same small fee as a draft cut at the turn limit.
+      if (staleDraft({ ...sc, stopReason }) && control.credits > 0 && !sc.reverted && !(sc.images > 0)) {
+        assert.equal(got.credits, Math.min(unfinishedFee(sc.tier), sc.reserved), `${JSON.stringify(sc)} stale draft fee`);
+        assert.equal(got.reason, 'unfinished_fee');
+        continue;
+      }
       assert.equal(got.credits, control.credits, `${JSON.stringify(sc)} ${stopReason}`);
       // Only the label follows the stop reason.
-      assert.equal(got.reason.replace(/_errored$/, ''), control.reason, `${JSON.stringify(sc)} ${stopReason}`);
-      assert.equal(got.errored, isErrorStop(stopReason));
+      if (!couldNotFinish(stopReason)) assert.equal(got.reason.replace(/_errored$/, ''), control.reason, `${JSON.stringify(sc)} ${stopReason}`);
     }
   }
   for (const stop of ENGINE_ENDINGS) assert.equal(isErrorStop(stop), false, `${stop} is a clean ending`);

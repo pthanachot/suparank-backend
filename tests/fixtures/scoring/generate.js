@@ -154,14 +154,43 @@ function renderText(sections) {
 
 // ─── Prose helpers ──────────────────────────────────────────────────────────
 
+// CE10 Major 4: every filler sentence is distinct within a draft. The
+// scorers now penalise repeated sentences, and the old five-sentence cycle
+// made balanced-long repeat itself (it read as pasted text, not a guide).
 const FILLER = [
   'Marketing teams keep asking how to reach subscribers at the right moment without manual effort.',
   'A well designed sequence delivers the right message while the team focuses on strategy.',
   'Measuring engagement over several weeks reveals which messages resonate with each audience segment.',
   'Consistent testing separates guesswork from evidence and compounds small wins into real growth.',
   'The best programs start simple, prove value quickly, and expand coverage step by step.',
+  'Clear goals help every stakeholder judge progress without endless meetings.',
+  'Short subject lines often outperform long ones on small phone screens.',
+  'Personal touches such as a first name lift replies more than flashy design.',
+  'Simple text messages sometimes beat heavy templates for business readers.',
+  'Sending at a steady rhythm builds trust with the people on your list.',
+  'Every message should offer one obvious next step for the reader.',
+  'Old contacts who never open anything hurt sender reputation over time.',
+  'A tidy list costs less to run and produces cleaner reports.',
+  'Legal rules differ by country, so check consent before you send.',
+  'Sales and marketing should share one definition of a qualified lead.',
+  'Seasonal offers work best when they arrive before the rush begins.',
+  'Readers skim, so put the most useful sentence near the top.',
+  'Buttons with specific verbs get more clicks than vague labels.',
+  'A monthly review of results keeps the program honest and focused.',
+  'Small businesses can start with three messages and grow from there.',
+  'Customer stories persuade better than lists of product features.',
+  'Mobile previews catch broken layouts before thousands of people see them.',
+  'Too many messages in one week push readers toward the exit.',
+  'Thank you notes after a purchase cost little and build loyalty.',
+  'Reports should track revenue per message, not only clicks.',
+  'Writers who know their readers produce copy that feels personal.',
+  'Images need descriptive text for readers who cannot see them.',
+  'A preference page lets people choose topics instead of leaving.',
+  'Benchmarks from your own history matter more than industry averages.',
+  'Documenting each test result stops the team from repeating old mistakes.',
 ];
-const filler = (n) => Array.from({ length: n }, (_, i) => FILLER[i % FILLER.length]).join(' ');
+let fillerIndex = 0; // runs on across drafts: no draft uses 30 sentences, so none repeats within one
+const filler = (n) => Array.from({ length: n }, () => FILLER[fillerIndex++ % FILLER.length]).join(' ');
 
 // ─── The 10 drafts ──────────────────────────────────────────────────────────
 

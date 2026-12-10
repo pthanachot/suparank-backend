@@ -26,6 +26,7 @@ const aiRunLock = require('../services/aiRunLock');
 const { taskMarker } = require('../services/blocksToMarkdown');
 const clientPresenter = require('../services/clientPresenter');
 const { canonicalKeyword } = require('../services/keywordService');
+const contentVoice = require('../services/contentVoice');
 
 /** A src the save path would rehost (data URI or temporary engine URL). */
 const pendingRehost = (src) => typeof src === 'string'
@@ -340,6 +341,11 @@ const createContent = async (req, res) => {
     const cleanBlocks = sanitizeBlocks(blocks || []).blocks;
     retainedVersions = sanitizeVersions(retainedVersions).versions;
 
+    // CE10 Major 8: a new article starts with the writer switched on in
+    // Brand Voice (contentVoice.initialVoiceChoice). None switched on: no
+    // stored choice, as before. Choice only, no credits involved.
+    const voiceChoice = await contentVoice.initialVoiceChoice(workspace._id);
+
     const content = await Content.create({
       userId: req.user.userId,
       workspaceId: workspace._id,
@@ -370,6 +376,7 @@ const createContent = async (req, res) => {
         ? { articleQuotaState: 'pending', articleQuotaCtx }
         : { articleQuotaState: 'exempt' }),
       createdVia, // createdViaOf: enum-guarded (client-supplied)
+      ...(voiceChoice ? { voiceChoice } : {}),
     });
 
     // KR trust fix (decision 3): analysis starts at create ONLY when the caller
@@ -1441,6 +1448,17 @@ const AUDIT_FIRST_BYTE_TIMEOUT_MS = 45000;
 // Time allowed between two chunks once the stream has started. A stream that
 // stalled after its first byte used to hang until the edge cut it.
 const AUDIT_IDLE_TIMEOUT_MS = 30000;
+// ce10 Major 6 (HTTP 524 after about 2 min): the edge in front of the app
+// (Cloudflare, ~100 s) cuts a response that sends no byte for that long.
+// res.writeHead alone sends nothing: Node holds the headers until the first
+// body write, and the first write used to be the first COMPLETE criterion.
+// Writing Quality's JSON opens with the score and the summary, so on a slow
+// provider no byte left the server for over 100 s and the browser got a 524.
+// Now the headers go out at once with an SSE comment, and a comment follows
+// every AUDIT_KEEPALIVE_MS until the stream ends. Comments are ignored by
+// every SSE reader (the panel reads only `data:` lines), so the contract is
+// unchanged.
+const AUDIT_KEEPALIVE_MS = 15000;
 
 /**
  * Answer an audit failure that happened before the stream started. 503, not
@@ -1457,7 +1475,7 @@ function answerAuditFailure(res, code) {
 // through streamAudit's `availability` option for tests.
 const reviewAvailability = require('../services/reviewAvailability');
 
-async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, errorPrefix, tierQuota, idleTimeoutMs = AUDIT_IDLE_TIMEOUT_MS, availability = reviewAvailability }) {
+async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, errorPrefix, tierQuota, idleTimeoutMs = AUDIT_IDLE_TIMEOUT_MS, keepaliveMs = AUDIT_KEEPALIVE_MS, availability = reviewAvailability }) {
   const apiKey = openRouterKey();
   if (!apiKey) {
     console.error(`[${dbField}] ${errorPrefix}: no usable OPENROUTER_API_KEY on the backend, the provider was not called code=llm_auth cause=${keyDefect()}`);
@@ -1544,6 +1562,22 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
     'Connection': 'keep-alive',
     'X-Accel-Buffering': 'no',
   });
+  // ce10 Major 6: send the headers and a first byte now, then keep the line
+  // warm (see AUDIT_KEEPALIVE_MS). The timer stops itself once the response
+  // has ended or the client left, and every exit below stops it at once.
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  const writeKeepalive = () => {
+    if (clientDisconnected || res.writableEnded) return false;
+    try { res.write(': keepalive\n\n'); } catch { return false; }
+    return true;
+  };
+  writeKeepalive();
+  let keepaliveTimer = null;
+  const stopKeepalive = () => { clearInterval(keepaliveTimer); keepaliveTimer = null; };
+  if (keepaliveMs > 0) {
+    keepaliveTimer = setInterval(() => { if (!writeKeepalive()) stopKeepalive(); }, keepaliveMs);
+    if (typeof keepaliveTimer.unref === 'function') keepaliveTimer.unref();
+  }
 
   const reader = orRes.body.getReader();
   const decoder = new TextDecoder();
@@ -1605,6 +1639,7 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
   // charged (the credit deduction only happens after a completed audit) and
   // gets the coded error. The reason goes to the log only.
   const failStream = (reason) => {
+    stopKeepalive();
     console.error(`[${dbField}] ${errorPrefix}: ${reason}`);
     recordAuditCost();
     if (clientDisconnected) return;
@@ -1655,6 +1690,7 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
     }
   } catch (e) {
     clearTimeout(idleTimer);
+    stopKeepalive();
     // Stalled mid-response.
     if (idleTimedOut && !clientDisconnected) return failStream(`stream idle for ${idleTimeoutMs}ms mid-response model=${answeredModel}, stopped`);
     if (clientDisconnected || abortCtrl.signal.aborted) {
@@ -1667,6 +1703,8 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
   }
 
   clearTimeout(idleTimer);
+  // The model is done; parsing, the save and the charge are quick.
+  stopKeepalive();
   // The provider reports a failure after the 200 as a chunk with a top-level
   // `error`. It used to be skipped, so the audit ended as "AI returned invalid
   // response." with only a JSON parse error in the log.

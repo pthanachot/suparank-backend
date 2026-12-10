@@ -115,7 +115,8 @@ test('the test prompt keeps facts, works in always-use words, and makes humor an
   const p = buildTestSystemPrompt('# Brand Voice Guide', 'rewrite', rules);
   assert.match(p, /Keep every fact/);
   assert.match(p, /costs less than most competitors/);
-  assert.match(p, /"folks", "heads-up"/);
+  // ce10: always-use words are listed plain (a quoted list was copied with its quotes).
+  assert.match(p, /folks, heads-up/);
   assert.match(p, /at least as long as the user's text/);
   assert.match(p, /witty line/);
   assert.match(p, /"synergy"/);

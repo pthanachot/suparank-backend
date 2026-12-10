@@ -538,11 +538,16 @@ async function pushCFSConfig(sessionId, { baseUrl, apiKey, workspaceNumber, cont
  * brief + outline + index summary. Returns the generated skeleton —
  * caller is responsible for persisting it as a Plan in Mongo.
  */
-async function generateFastPlan(sessionId, { brief, outline, indexSummary }) {
+async function generateFastPlan(sessionId, { brief, outline, indexSummary, rules }) {
+  // CE10: `rules` (the article's voice rules, sessionVoicePayload().rules)
+  // lets the outline's headings follow the voice's habits. Omitted when null:
+  // an engine from before CE10 ignores unknown fields anyway.
+  const body = { brief, outline, indexSummary };
+  if (rules) body.rules = rules;
   const res = await fetch(`${WRITING_ENGINE_URL}/api/session/${sessionId}/fast-plan`, {
     method: 'POST',
     headers: engineHeaders(),
-    body: JSON.stringify({ brief, outline, indexSummary }),
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(ENGINE_FAST_PLAN_TIMEOUT_MS),
   });
   if (!res.ok) {

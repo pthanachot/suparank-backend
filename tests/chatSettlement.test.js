@@ -123,7 +123,10 @@ test('chat that edits with an oversized single turn costs 2', async () => {
   assert.deepEqual(captured.settle, { txId: 'tx1', actual: 2 });
 });
 
-test('chat that wrote then hit an engine error keeps its charge', async () => {
+// CE10 (Major 5): a run that could not finish is not charged. A provider
+// error is never the writer's doing, so a chat that wrote and then hit one
+// settles at 0, the way a chat that wrote nothing does.
+test('chat that wrote then hit an engine error is not charged (CE10)', async () => {
   const { captured } = await runChat({
     events: [
       { type: 'usage', usage: { input_tokens: 100, output_tokens: 100 } },
@@ -131,7 +134,8 @@ test('chat that wrote then hit an engine error keeps its charge', async () => {
       { type: 'error', code: 'api_error', error: 'provider failed' },
     ],
   });
-  assert.deepEqual(captured.settle, { txId: 'tx1', actual: 1 });
+  assert.equal(captured.settle, null);
+  assert.equal(captured.refunded, 1);
 });
 
 test('replyOnly: forwarded to the engine, and bills 0 even if a diff slips through', async () => {

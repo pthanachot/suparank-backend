@@ -121,8 +121,39 @@ function applyOp(target, op) {
  * should validate ops first via planValidator.validateOps to avoid this.
  */
 function applyPatch(target, ops) {
-  for (const op of ops) applyOp(target, op);
+  for (const op of ops) {
+    if (op && op.op === 'move') applyMove(target, op);
+    else applyOp(target, op);
+  }
   return target;
 }
 
-module.exports = { applyPatch, applyOp, parsePointer };
+/**
+ * CE10 Critical 1: RFC 6902 "move" within one array, so the planner can
+ * reorder sections ("move the FAQ to the end"). The agency test found the AI
+ * could delete a section but not reorder one. planValidator.validateOps
+ * allows it only from one /sections/N (or keyPoints index) to another.
+ */
+function applyMove(target, op) {
+  if (typeof op.from !== 'string') throw new Error('move needs a "from" path');
+  const from = parsePointer(op.from);
+  let parent = target;
+  for (let i = 0; i < from.length - 1; i++) {
+    parent = parent == null ? parent : parent[Array.isArray(parent) ? Number(from[i]) : from[i]];
+  }
+  const idx = Number(from[from.length - 1]);
+  if (!Array.isArray(parent) || !Number.isInteger(idx) || idx < 0 || idx >= parent.length) {
+    throw new Error(`move source out of bounds: ${op.from}`);
+  }
+  const value = parent[idx];
+  applyOp(target, { op: 'remove', path: op.from });
+  try {
+    applyOp(target, { op: 'add', path: op.path, value });
+  } catch (err) {
+    parent.splice(idx, 0, value); // put it back: the move changed nothing
+    throw err;
+  }
+  return target;
+}
+
+module.exports = { applyPatch, applyOp, applyMove, parsePointer };

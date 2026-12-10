@@ -61,6 +61,8 @@ async function finalizeAccountDeletion(user, { personalOrg, notify = true } = {}
     // Search Console first (Sites fix, decision 19): revoke the Google grant
     // (shared-account rule) and delete the connection, sites, period rows and
     // GSC-derived rows while the workspace ids are still known. Never throws.
+    // GA4 / Bing / IndexNow first, for the same reason (ints SPEC decision 12).
+    await require('./integrationsPurge').deleteOrgIntegrations(org._id);
     await require('./gscPurge').deleteOrgGscData(org._id);
     // Members of the deleted personal org would otherwise keep a dangling
     // membership that blocks their own org self-heal.

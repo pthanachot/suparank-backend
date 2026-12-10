@@ -1726,6 +1726,10 @@ async function cascadeDeleteWorkspaces(workspaceIds) {
     await SitemapRunSnapshot.deleteMany({ sitemapId: { $in: sitemapIds } });
   }
 
+  // GA4 / Bing links and IndexNow rows of their sites, while the sites still
+  // exist (ints SPEC decision 12). Never throws.
+  await require('../services/integrationsPurge').deleteWorkspaceIntegrations(workspaceIds);
+
   // Delete workspace-level data. Search Console rows (Site, GscPeriodStat,
   // Opportunity, ContentOutcome) go through gscPurge, which never throws.
   await Promise.all([
@@ -1765,6 +1769,9 @@ async function cascadeDeleteOrganization(orgId) {
   // Search Console: revoke the Google grant (shared-account rule), then delete
   // the connection, sites, period rows and GSC-derived rows. Runs before the
   // workspaces go because Opportunity/ContentOutcome are found by workspace.
+  // GA4 / Bing connections and links, IndexNow rows first (ints SPEC decision 12).
+  const intCounts = await require('../services/integrationsPurge').deleteOrgIntegrations(orgId);
+  counts.ga4GrantRevoked = !!intCounts.ga4GrantRevoked;
   const gscCounts = await gscPurge.deleteOrgGscData(orgId);
   counts.gscConnections = gscCounts.gscConnections || 0;
   counts.gscGrantRevoked = !!gscCounts.gscGrantRevoked;

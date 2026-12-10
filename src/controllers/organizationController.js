@@ -260,6 +260,8 @@ const deleteOrganization = async (req, res) => {
       });
     }
 
+    // GA4 / Bing connections and links, IndexNow rows (ints SPEC decision 12). Never throws.
+    await require('../services/integrationsPurge').deleteOrgIntegrations(org._id);
     // L2: revoke the org's Google Search Console grant and delete its
     // GscConnection, Sites and period rows. Never throws.
     await require('../services/gscPurge').deleteOrgGscData(org._id);

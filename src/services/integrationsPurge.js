@@ -1,0 +1,259 @@
+/**
+ * Deletion helpers for the GA4, Bing Webmaster Tools and IndexNow integrations
+ * (ints/SPEC.md decision 12).
+ *
+ *   deleteSiteIntegrations(siteId)            a site was deleted: its Ga4SiteLink,
+ *                                             BingSiteLink, IndexNowConfig and
+ *                                             IndexNowSubmission rows go
+ *   deleteWorkspaceIntegrations(workspaceIds) the same for every site of the
+ *                                             workspace(s) (one id or an array),
+ *                                             plus their IndexNowClaim rows
+ *   deleteOrgIntegrations(orgId)              account / org deletion: every row
+ *                                             above for the org, plus the org's
+ *                                             Ga4Connection (Google grant revoked
+ *                                             first, shared-account rule) and
+ *                                             BingConnection (encrypted API key)
+ *
+ * None of them throws: a deletion must not stop half way because one
+ * collection failed. Errors are logged and returned in counts.errors; a re-run
+ * finishes the rest. Call them BEFORE the sites / workspaces are deleted when
+ * you can (rows are also matched by workspaceId and organizationId, so a later
+ * call still finds them).
+ *
+ * The GA4 and IndexNow models belong to other groups and are loaded lazily, so
+ * this module works whichever of them exist (a missing model is skipped).
+ */
+
+const mongoose = require('mongoose');
+
+// ─── model loading ────────────────────────────────────────────────────────
+
+const MODEL_PATHS = {
+  Ga4SiteLink: '../models/Ga4SiteLink',
+  BingSiteLink: '../models/BingSiteLink',
+  IndexNowConfig: '../models/IndexNowConfig',
+  IndexNowSubmission: '../models/IndexNowSubmission',
+  IndexNowClaim: '../models/IndexNowClaim',
+  Ga4Connection: '../models/Ga4Connection',
+  BingConnection: '../models/BingConnection',
+};
+
+/** The mongoose model `name`, or null when it is not defined in this build. */
+function _model(name) {
+  if (mongoose.models[name]) return mongoose.models[name];
+  try {
+    const m = require(MODEL_PATHS[name]);
+    if (m && typeof m.deleteMany === 'function') return m;
+  } catch (err) {
+    if (err && err.code !== 'MODULE_NOT_FOUND') {
+      console.error(`[integrationsPurge] loading ${name} failed:`, err.message);
+    }
+  }
+  return mongoose.models[name] || null;
+}
+
+// Per-site rows. Link rows depend on the org's own GA4 / Bing account; the
+// IndexNow rows only on the site.
+const LINK_MODELS = ['Ga4SiteLink', 'BingSiteLink'];
+const INDEXNOW_MODELS = ['IndexNowConfig', 'IndexNowSubmission'];
+const SITE_MODELS = [...LINK_MODELS, ...INDEXNOW_MODELS];
+// IndexNow's short-lived send claims (URL hashes, 24 h TTL) are keyed by
+// workspace + host, not by site: a sibling Site on the same host still relies
+// on them, so they go with the workspace or org only, never with one site.
+const CLAIM_MODELS = ['IndexNowClaim'];
+
+// counts keys, one per collection.
+const COUNT_KEYS = {
+  Ga4SiteLink: 'ga4SiteLinks',
+  BingSiteLink: 'bingSiteLinks',
+  IndexNowConfig: 'indexNowConfigs',
+  IndexNowSubmission: 'indexNowSubmissions',
+  IndexNowClaim: 'indexNowClaims',
+  Ga4Connection: 'ga4Connections',
+  BingConnection: 'bingConnections',
+};
+
+// ─── helpers ──────────────────────────────────────────────────────────────
+
+/** Run one write; add its count, or record the error, under `label`. */
+async function _step(counts, label, fn) {
+  try {
+    const res = await fn();
+    const n = res?.deletedCount ?? 0;
+    counts[label] = (counts[label] || 0) + n;
+  } catch (err) {
+    console.error(`[integrationsPurge] ${label} failed:`, err.message);
+    counts.errors = counts.errors || {};
+    counts.errors[label] = err.message;
+  }
+}
+
+/** Valid, de-duplicated ObjectIds (strings and ObjectIds accepted). */
+function _ids(list) {
+  const out = new Map();
+  for (const id of Array.isArray(list) ? list : [list]) {
+    if (id == null) continue;
+    const key = String(id);
+    if (!mongoose.Types.ObjectId.isValid(key) || out.has(key)) continue;
+    out.set(key, new mongoose.Types.ObjectId(key));
+  }
+  return [...out.values()];
+}
+
+async function _lookup(counts, label, fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    console.error(`[integrationsPurge] ${label} failed:`, err.message);
+    counts.errors = counts.errors || {};
+    counts.errors[label] = err.message;
+    return [];
+  }
+}
+
+async function _deleteRows(counts, names, filter) {
+  for (const name of names) {
+    const Model = _model(name);
+    if (!Model) continue;
+    await _step(counts, COUNT_KEYS[name], () => Model.deleteMany(filter));
+  }
+}
+
+/** Drop cached GA4 / Bing responses of the org (best effort). */
+function _invalidateCaches(orgId) {
+  for (const path of ['./bingService', './ga4Service']) {
+    try {
+      const svc = require(path);
+      if (svc && typeof svc.invalidateOrgCache === 'function') svc.invalidateOrgCache(orgId);
+    } catch { /* a missing service has no cache */ }
+  }
+}
+
+/**
+ * Revoke the org's GA4 Google grant through ga4Service.revokeConnectionGrant
+ * (which applies the shared-account rule: GA4 and Search Console use one
+ * Google OAuth client, so Google revokes the whole user + app grant). Leaves
+ * the row for the caller to delete. Never throws.
+ * @returns {Promise<boolean>} true when nothing is left to revoke (revoked,
+ *   no token, or another connection still uses the Google account)
+ */
+async function revokeGa4Grant(orgId) {
+  const Ga4Connection = _model('Ga4Connection');
+  if (!orgId || !Ga4Connection) return true;
+  try {
+    const conn = await Ga4Connection.findOne({ organizationId: orgId }).lean();
+    if (!conn || !conn.refreshToken) return true;
+    let ga4 = null;
+    try {
+      ga4 = require('./ga4Service');
+    } catch (err) {
+      console.error('[integrationsPurge] ga4Service could not be loaded:', err.message);
+    }
+    if (!ga4 || typeof ga4.revokeConnectionGrant !== 'function') {
+      console.error(`[integrationsPurge] org ${orgId}: GA4 grant not revoked (ga4Service.revokeConnectionGrant missing)`);
+      return false;
+    }
+    const result = await ga4.revokeConnectionGrant(orgId, conn);
+    if (result && result.reason === 'shared') {
+      console.log(`[integrationsPurge] org ${orgId}: GA4 Google grant kept, another connection uses the same Google account`);
+    }
+    return !(result && result.reason === 'error');
+  } catch (err) {
+    console.error(`[integrationsPurge] revoking the GA4 grant of org ${orgId} failed:`, err.message);
+    return false;
+  }
+}
+
+// ─── public API ───────────────────────────────────────────────────────────
+
+/** A site was deleted: remove its GA4 / Bing links and IndexNow rows. Never throws. */
+async function deleteSiteIntegrations(siteId, counts = {}) {
+  const [id] = _ids([siteId]);
+  if (!id) return counts;
+  await _deleteRows(counts, SITE_MODELS, { siteId: id });
+  return counts;
+}
+
+/**
+ * Workspaces are being deleted: remove the integration rows of their sites.
+ * Matches by workspaceId and, while the sites still exist, by siteId too.
+ * Never throws.
+ */
+async function deleteWorkspaceIntegrations(workspaceIds, counts = {}) {
+  const wsIds = _ids(workspaceIds);
+  if (!wsIds.length) return counts;
+  const Site = require('../models/Site');
+  const siteIds = await _lookup(counts, 'siteLookup', async () =>
+    (await Site.find({ workspaceId: { $in: wsIds } }).select('_id').lean()).map((s) => s._id));
+  const or = [{ workspaceId: { $in: wsIds } }];
+  if (siteIds.length) or.push({ siteId: { $in: siteIds } });
+  await _deleteRows(counts, SITE_MODELS, { $or: or });
+  await _deleteRows(counts, CLAIM_MODELS, { workspaceId: { $in: wsIds } });
+  return counts;
+}
+
+/**
+ * Account or org deletion. Removes, for the org:
+ *   - the GA4 and Bing site links (they use the org's own accounts, so links of
+ *     a workspace that moved to another org go too),
+ *   - the IndexNow config and log of the org's workspaces and sites (rows of a
+ *     workspace that now belongs to another org stay with it), and the
+ *     IndexNow send claims of the org's current workspaces,
+ *   - the Ga4Connection (Google grant revoked first) and the BingConnection.
+ * counts.ga4GrantRevoked is revokeGa4Grant's result. Never throws.
+ */
+async function deleteOrgIntegrations(orgId, counts = {}) {
+  const [org] = _ids([orgId]);
+  if (!org) return counts;
+  const Workspace = require('../models/Workspace');
+  const Site = require('../models/Site');
+
+  const wsIds = await _lookup(counts, 'workspaceLookup', async () =>
+    (await Workspace.find({ organizationId: org }).select('_id').lean()).map((w) => w._id));
+  const sites = await _lookup(counts, 'siteLookup', async () => {
+    const or = [{ organizationId: org }];
+    if (wsIds.length) or.push({ workspaceId: { $in: wsIds } });
+    return Site.find({ $or: or }).select('_id workspaceId').lean();
+  });
+
+  const ownRows = [{ organizationId: org }];
+  if (wsIds.length) ownRows.push({ workspaceId: { $in: wsIds } });
+  if (sites.length) ownRows.push({ siteId: { $in: sites.map((s) => s._id) } });
+  await _deleteRows(counts, LINK_MODELS, { $or: ownRows });
+
+  // IndexNow rows (and sites) still marked with this org whose workspace now
+  // belongs to another org (moved) are that org's now: keep them.
+  const movedAway = await _lookup(counts, 'movedLookup', async () => {
+    const rowWs = [...sites.map((s) => s.workspaceId)];
+    for (const name of INDEXNOW_MODELS) {
+      const Model = _model(name);
+      if (Model) rowWs.push(...(await Model.distinct('workspaceId', { organizationId: org })));
+    }
+    const ids = _ids(rowWs);
+    if (!ids.length) return [];
+    return (await Workspace.find({ _id: { $in: ids }, organizationId: { $nin: [null, org] } })
+      .select('_id').lean()).map((w) => w._id);
+  });
+  const moved = new Set(movedAway.map(String));
+  const ownSiteIds = sites.filter((s) => !moved.has(String(s.workspaceId))).map((s) => s._id);
+  const indexNowRows = [
+    movedAway.length ? { organizationId: org, workspaceId: { $nin: movedAway } } : { organizationId: org },
+  ];
+  if (wsIds.length) indexNowRows.push({ workspaceId: { $in: wsIds } });
+  if (ownSiteIds.length) indexNowRows.push({ siteId: { $in: ownSiteIds } });
+  await _deleteRows(counts, INDEXNOW_MODELS, { $or: indexNowRows });
+  if (wsIds.length) await _deleteRows(counts, CLAIM_MODELS, { workspaceId: { $in: wsIds } });
+
+  counts.ga4GrantRevoked = await revokeGa4Grant(org);
+  await _deleteRows(counts, ['Ga4Connection', 'BingConnection'], { organizationId: org });
+  _invalidateCaches(org);
+  if (counts.errors) console.error(`[integrationsPurge] cleanup of org ${org} was incomplete:`, counts.errors);
+  return counts;
+}
+
+module.exports = {
+  deleteSiteIntegrations,
+  deleteWorkspaceIntegrations,
+  deleteOrgIntegrations,
+  revokeGa4Grant,
+};

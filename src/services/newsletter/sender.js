@@ -6,7 +6,10 @@
  *   1. starts due `scheduled` campaigns (re-running the sendable checks; a
  *      campaign that fails them goes back to `draft` with pauseReason = code),
  *   2. materializes the recipient rows of every `sending` campaign that has
- *      none yet (idempotent: unique (campaignId, subscriberId) index),
+ *      none yet (idempotent: unique (campaignId, subscriberId) index); one
+ *      whose audience cannot be resolved (segment deleted, broken rules) is
+ *      paused with that code as pauseReason. One bad campaign never stops
+ *      the tick for the others (setAside),
  *   3. pauses everything with pauseReason 'email_disabled' when the global
  *      email kill switch is off (or 'missing_postal_address' when the footer
  *      address was cleared), and stops,
@@ -83,7 +86,7 @@ async function insertChunk(docs) {
  * duplicates are rejected by the unique index and ignored here.
  */
 async function materialize(campaign, clock) {
-  const query = campaignService.audienceQuery(campaign.audience);
+  const query = await campaignService.resolveAudience(campaign.audience);
   const cursor = NewsletterSubscriber.find(query).select('_id email').sort({ _id: 1 }).lean().cursor({ batchSize: CHUNK });
   let batch = [];
   for await (const s of cursor) {
@@ -106,39 +109,101 @@ async function materialize(campaign, clock) {
   }
 }
 
-async function startDueCampaigns(ctx) {
+/**
+ * One campaign failed inside a tick. A 4xx NewsletterError (its saved segment
+ * was deleted, its rules are broken or too large) is about THAT campaign: it
+ * is moved out of the way with the code as pauseReason, so the admin sees why
+ * and the next tick does not trip on it again (scheduled -> draft, sending ->
+ * paused). Anything else (an outage) is logged; the tick goes on with the
+ * other campaigns either way.
+ */
+async function setAside(campaign, status, err, clock) {
+  const id = String(campaign && campaign._id);
+  try {
+    if (campaignService.isClientError(err)) {
+      const reason = err.code || 'invalid_audience';
+      if (status === 'scheduled') {
+        // On the version that failed: an edit since then (a new audience) wins.
+        await NewsletterCampaign.updateOne(
+          { _id: campaign._id, status: 'scheduled', ...(campaign.version != null && { version: campaign.version }) },
+          { $set: { status: 'draft', scheduledAt: null, pauseReason: reason } }
+        );
+      } else if (status === 'sending') {
+        // Nothing was sent yet (audience never resolved): back to draft so the
+        // admin can pick another audience. A paused campaign cannot be edited.
+        const back = await NewsletterCampaign.updateOne(
+          { _id: campaign._id, status: 'sending', materializedAt: null, kind: { $ne: 'automation' } },
+          { $set: { status: 'draft', startedAt: null, pauseReason: reason } }
+        );
+        if (!back.modifiedCount) {
+          await NewsletterCampaign.updateOne(
+            { _id: campaign._id, status: 'sending' },
+            { $set: { status: 'paused', pausedAt: clock(), pauseReason: reason } }
+          );
+        }
+      }
+      console.warn(`[newsletter] campaign ${id} set aside (${reason}): ${err.message}`);
+      return;
+    }
+    console.error(`[newsletter] campaign ${id} failed in the send tick:`, err && err.message);
+  } catch (inner) {
+    console.error(`[newsletter] could not set campaign ${id} aside:`, inner && inner.message);
+  }
+}
+
+async function startDue(c, ctx) {
   const { clock, settings, result } = ctx;
   const at = clock();
-  const due = await NewsletterCampaign.find({ status: 'scheduled', scheduledAt: { $lte: at } })
+  const problem = await campaignService.checkSendable(c, { settings });
+  if (problem) {
+    // Back to draft so the admin sees why it did not go out.
+    await NewsletterCampaign.updateOne(
+      { _id: c._id, status: 'scheduled', version: c.version },
+      { $set: { status: 'draft', scheduledAt: null, pauseReason: problem.code } }
+    );
+    return;
+  }
+  const r = await NewsletterCampaign.updateOne(
+    { _id: c._id, status: 'scheduled', version: c.version, scheduledAt: { $lte: at } },
+    {
+      $set: {
+        status: 'sending',
+        startedAt: clock(),
+        pausedAt: null,
+        pauseReason: '',
+        failureStreak: 0,
+        rejectStreak: 0,
+        sentFromName: settings.fromName || '',
+        sentFromEmail: settingsService.resolveFromEmail(settings),
+      },
+    }
+  );
+  if (r.modifiedCount === 1) result.started += 1;
+}
+
+async function startDueCampaigns(ctx) {
+  const { clock } = ctx;
+  const due = await NewsletterCampaign.find({ status: 'scheduled', scheduledAt: { $lte: clock() } })
     .sort({ scheduledAt: 1, _id: 1 })
     .limit(50)
     .lean();
   for (const c of due) {
-    const problem = await campaignService.checkSendable(c, { settings });
-    if (problem) {
-      // Back to draft so the admin sees why it did not go out.
-      await NewsletterCampaign.updateOne(
-        { _id: c._id, status: 'scheduled', version: c.version },
-        { $set: { status: 'draft', scheduledAt: null, pauseReason: problem.code } }
-      );
-      continue;
+    try {
+      await startDue(c, ctx);
+    } catch (err) {
+      await setAside(c, 'scheduled', err, clock);
     }
-    const r = await NewsletterCampaign.updateOne(
-      { _id: c._id, status: 'scheduled', version: c.version, scheduledAt: { $lte: at } },
-      {
-        $set: {
-          status: 'sending',
-          startedAt: clock(),
-          pausedAt: null,
-          pauseReason: '',
-          failureStreak: 0,
-          rejectStreak: 0,
-          sentFromName: settings.fromName || '',
-          sentFromEmail: settingsService.resolveFromEmail(settings),
-        },
-      }
-    );
-    if (r.modifiedCount === 1) result.started += 1;
+  }
+}
+
+/** materialize() for one `sending` campaign; false when it was set aside instead. */
+async function materializeSafely(c, clock) {
+  try {
+    await materialize(c, clock);
+    return true;
+  } catch (err) {
+    await setAside(c, 'sending', err, clock);
+    return false;
   }
 }
 
@@ -235,7 +300,11 @@ async function deliver(row, campaign, ctx) {
       content: campaign.content,
       settings,
       subscriber: sub,
-      links: { unsubscribeUrl: links.unsubscribePageUrl(sub.unsubToken, sendId) },
+      links: {
+        unsubscribeUrl: links.unsubscribePageUrl(sub.unsubToken, sendId),
+        // "View in browser" (archive feature: render.js prints it when set).
+        webVersionUrl: links.webVersionUrl(sendId),
+      },
       tracking: {
         openPixelUrl: campaign.trackOpens !== false ? links.openPixelUrl(sendId) : null,
         rewriteLink: campaign.trackClicks !== false ? (u) => links.clickUrl(sendId, u) : null,
@@ -400,8 +469,11 @@ async function sendCampaign(campaign, ctx) {
 
 /** sending -> sent once every row is final. Returns true when this call did it. */
 async function maybeFinish(campaignId, clock) {
-  const cur = await NewsletterCampaign.findById(campaignId).select('status materializedAt').lean();
+  const cur = await NewsletterCampaign.findById(campaignId).select('status materializedAt kind').lean();
   if (!cur || cur.status !== 'sending' || !cur.materializedAt) return false;
+  // An automation step keeps receiving rows from automationService: it is
+  // never finished by running out of queued rows.
+  if (cur.kind === 'automation') return false;
   const left = await NewsletterSend.exists({ campaignId, status: { $in: ['queued', 'sending'] } });
   if (left) return false;
   const recipientCount = await NewsletterSend.countDocuments({ campaignId });
@@ -419,7 +491,8 @@ async function runTick({ now } = {}) {
   const settings = await settingsService.getSettings();
   const ctx = { clock, settings, result };
 
-  // 1. Due scheduled campaigns.
+  // 1. Due scheduled campaigns. One bad campaign never blocks the tick: each
+  // is isolated (setAside) here, in materialize and in the send loop below.
   await startDueCampaigns(ctx);
 
   // 2. Materialize.
@@ -427,7 +500,7 @@ async function runTick({ now } = {}) {
     .select('_id audience')
     .sort({ startedAt: 1, _id: 1 })
     .lean();
-  for (const c of pending) await materialize(c, clock);
+  for (const c of pending) await materializeSafely(c, clock);
 
   // 3. Global kill switch.
   if (emailDisabled()) {
@@ -473,12 +546,17 @@ async function runTick({ now } = {}) {
     if (!c) break;
     visited.push(c._id);
     if (!c.materializedAt) {
-      await materialize(c, clock);
+      if (!(await materializeSafely(c, clock))) continue;
       c = await NewsletterCampaign.findById(c._id).lean();
       if (!c || c.status !== 'sending') continue;
     }
-    if (sendCtx.budget.left > 0) await sendCampaign(c, sendCtx);
-    if (await maybeFinish(c._id, clock)) result.finished += 1;
+    try {
+      if (sendCtx.budget.left > 0) await sendCampaign(c, sendCtx);
+      if (await maybeFinish(c._id, clock)) result.finished += 1;
+    } catch (err) {
+      // Rows are claimed one at a time: nothing is lost, the next tick goes on.
+      console.error(`[newsletter] sending campaign ${c._id} failed:`, err && err.message);
+    }
   }
   return result;
 }

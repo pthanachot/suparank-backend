@@ -19,6 +19,7 @@ const NewsletterSend = require('../../models/NewsletterSend');
 const NewsletterLinkClick = require('../../models/NewsletterLinkClick');
 const NewsletterCampaign = require('../../models/NewsletterCampaign');
 const NewsletterSuppression = require('../../models/NewsletterSuppression');
+const NewsletterAutomationEnrollment = require('../../models/NewsletterAutomationEnrollment');
 const { STATUSES, SUPPRESSED } = NewsletterSubscriber;
 const { hashEmail } = NewsletterSuppression;
 const settingsService = require('./settingsService');
@@ -212,6 +213,27 @@ async function sendWelcomeEmail(sub, settings) {
   }
 }
 
+// Lazy: automationService requires campaignService; resolved per call so
+// require.cache fakes (tests) apply.
+const automationService = () => require('./automationService');
+
+/**
+ * A person just became `subscribed` through the site (confirm, or signup with
+ * double opt-in off). While the welcome series is on they join it and the
+ * single welcome email from settings is NOT sent (the series replaces it).
+ * Otherwise the single welcome email goes out as before. Never throws.
+ */
+async function welcomeNewSubscriber(sub, settings) {
+  let seriesOn = false;
+  try {
+    ({ seriesOn } = await automationService().enroll(sub));
+  } catch (err) {
+    console.error('[newsletter] welcome series enroll failed:', err && err.message);
+  }
+  if (seriesOn) return false;
+  return sendWelcomeEmail(sub, settings);
+}
+
 /**
  * Public paths do not await mail (the response time must not reveal whether
  * an email went out). The promises are tracked so tests can wait for them.
@@ -321,7 +343,7 @@ async function subscribe({ email, name, source = 'site', sourceDetail = '', ip =
       throw err;
     }
     if (pending) inBackground(() => deliverConfirmation(created, settings));
-    else inBackground(() => sendWelcomeEmail(created, settings));
+    else inBackground(() => welcomeNewSubscriber(created, settings));
     return result;
   }
 
@@ -394,7 +416,7 @@ async function confirm(token) {
   // no longer applies.
   await NewsletterSuppression.deleteOne({ emailHash: hashEmail(updated.email) });
   const settings = await settingsService.getSettings();
-  inBackground(() => sendWelcomeEmail(updated, settings));
+  inBackground(() => welcomeNewSubscriber(updated, settings));
   return { status: 'confirmed', email: updated.email };
 }
 
@@ -681,10 +703,17 @@ async function remove(id) {
   const sub = await NewsletterSubscriber.findById(id).select('_id email status').lean();
   if (!sub) return null;
   await writeTombstone(sub.email, SUPPRESSED.includes(sub.status) ? sub.status : 'erased');
+  // Welcome series progress first (ids only, but it is still about this
+  // person): a welcome tick that already loaded them can then no longer
+  // advance them, and takes back any row it queues (automationService.tick).
+  await NewsletterAutomationEnrollment.deleteMany({ subscriberId: sub._id });
   const sendIds = await NewsletterSend.find({ subscriberId: sub._id }).distinct('_id');
   if (sendIds.length) await NewsletterLinkClick.deleteMany({ sendId: { $in: sendIds } });
   await NewsletterSend.deleteMany({ subscriberId: sub._id });
   await NewsletterSubscriber.deleteOne({ _id: sub._id });
+  // Once more: a row a racing welcome tick inserted after the first pass
+  // would keep the erased address.
+  await NewsletterSend.deleteMany({ subscriberId: sub._id });
   return { email: sub.email };
 }
 

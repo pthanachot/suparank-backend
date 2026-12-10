@@ -63,6 +63,12 @@ const ADMIN_AUDIT_ACTIONS = Object.freeze({
   NEWSLETTER_CAMPAIGN_PAUSE: 'admin.newsletter.campaign_pause',
   NEWSLETTER_CAMPAIGN_CANCEL: 'admin.newsletter.campaign_cancel',
   NEWSLETTER_TEST_SEND: 'admin.newsletter.test_send',
+  NEWSLETTER_SEGMENT_SAVE: 'admin.newsletter.segment_save',
+  NEWSLETTER_SEGMENT_DELETE: 'admin.newsletter.segment_delete',
+  NEWSLETTER_AUTOMATION_UPDATE: 'admin.newsletter.automation_update',
+  NEWSLETTER_ARCHIVE_PUBLISH: 'admin.newsletter.archive_publish',
+  NEWSLETTER_IMAGE_UPLOAD: 'admin.newsletter.image_upload',
+  NEWSLETTER_IMAGE_DELETE: 'admin.newsletter.image_delete',
 });
 
 module.exports = ADMIN_AUDIT_ACTIONS;

@@ -30,8 +30,27 @@ const newsletterCampaignSchema = new mongoose.Schema(
 
     audience: {
       // all: every subscribed person. tags: subscribed AND has any of `tags`.
-      type: { type: String, enum: ['all', 'tags'], default: 'all' },
+      // segment: a saved NewsletterSegment (segmentId). rules: an inline rule
+      // set with the same shape as NewsletterSegment.rules (e.g. "resend to
+      // non-openers"). Resolved by campaignService.resolveAudience (async).
+      type: { type: String, enum: ['all', 'tags', 'segment', 'rules'], default: 'all' },
       tags: { type: [String], default: [] },
+      segmentId: { type: mongoose.Schema.Types.ObjectId, ref: 'NewsletterSegment', default: null },
+      rules: { type: mongoose.Schema.Types.Mixed, default: null },
+    },
+
+    // 'campaign' = a normal issue. 'automation' = one step of an automation
+    // (welcome series): it stays `sending` while the automation is on, rows
+    // are added over time by automationService (never materialized from the
+    // audience), it never auto-finishes, and it is hidden from campaign lists.
+    kind: { type: String, enum: ['campaign', 'automation'], default: 'campaign', index: true },
+
+    // Public archive / web version (archiveService). `published` puts a SENT
+    // campaign on /newsletter/archive at /newsletter/issues/<slug>.
+    archive: {
+      published: { type: Boolean, default: false },
+      slug: { type: String, default: null },
+      publishedAt: { type: Date, default: null },
     },
 
     trackOpens: { type: Boolean, default: true },
@@ -75,6 +94,8 @@ const newsletterCampaignSchema = new mongoose.Schema(
 
 newsletterCampaignSchema.index({ status: 1, scheduledAt: 1 });
 newsletterCampaignSchema.index({ createdAt: -1 });
+newsletterCampaignSchema.index({ 'archive.slug': 1 }, { unique: true, partialFilterExpression: { 'archive.slug': { $type: 'string' } } });
+newsletterCampaignSchema.index({ 'archive.published': 1, completedAt: -1 });
 
 module.exports = mongoose.model('NewsletterCampaign', newsletterCampaignSchema);
 module.exports.STATUSES = STATUSES;

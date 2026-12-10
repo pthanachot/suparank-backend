@@ -95,11 +95,14 @@ describe('GET /info', () => {
     const res = await fetch(`${base}/info`);
     assert.equal(res.status, 200);
     assert.match(res.headers.get('cache-control'), /max-age=300/);
-    assert.deepEqual(await res.json(), {
+    // promo (growth feature: pop-up and inline block config) is covered in growth.test.js.
+    const { promo, ...identity } = await res.json();
+    assert.deepEqual(identity, {
       name: 'The SupaRank Newsletter',
       description: 'Practical SEO and AI search tips from the SupaRank team. Unsubscribe anytime.',
       doubleOptIn: true,
     });
+    assert.ok(promo && typeof promo === 'object' && !Array.isArray(promo));
   });
 });
 

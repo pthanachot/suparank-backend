@@ -275,9 +275,10 @@ function skip(req) {
     // link scanners and the relay hit these in bursts right after a send, often
     // through one proxy IP. Each is cheap and signature- or token-gated; the
     // pixel and the click have their own generous per-IP limiter
-    // (buildNewsletterTrackingLimiter). Signup (/subscribe) is NOT skipped: it
-    // stays on the per-IP bucket.
-    /^\/api\/public\/newsletter\/(?:o\/|c\/|unsubscribe|webhooks\/)/.test(url) ||
+    // (buildNewsletterTrackingLimiter). "View in browser" (/view/:sendId) is
+    // signed per send and is one indexed read. Signup (/subscribe) is NOT
+    // skipped: it stays on the per-IP bucket.
+    /^\/api\/public\/newsletter\/(?:o\/|c\/|view\/|unsubscribe|webhooks\/)/.test(url) ||
     // Ghost-text autocomplete fires on every typing pause; own limiter
     // (workspaceRoutes autocompleteLimiter).
     /\/ai\/autocomplete(?:\?|$)/.test(url) ||

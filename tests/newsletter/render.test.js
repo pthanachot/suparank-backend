@@ -24,7 +24,7 @@ const settings = (o = {}) => ({
  * that merely LOOKS like markup (escaped &lt;script&gt;) is fine.
  */
 const ALLOWED_TAGS = new Set(['p', 'br', 'strong', 'em', 'code', 'a', 'img', 'h1', 'h2', 'h3', 'ul', 'ol', 'li', 'blockquote', 'hr', 'table', 'tr', 'td']);
-const ALLOWED_ATTRS = new Set(['href', 'src', 'alt', 'style', 'target', 'role', 'align', 'cellpadding', 'cellspacing', 'border', 'bgcolor', 'start']);
+const ALLOWED_ATTRS = new Set(['href', 'src', 'alt', 'style', 'target', 'role', 'align', 'cellpadding', 'cellspacing', 'border', 'bgcolor', 'start', 'width']);
 const assertOnlySafeTags = (html) => {
   for (const m of html.matchAll(/<\/?([a-zA-Z][a-zA-Z0-9]*)([^>]*)>/g)) {
     const [, tag, rest] = m;
@@ -33,6 +33,7 @@ const assertOnlySafeTags = (html) => {
     const stripped = attrs.replace(/\s+([a-z-]+)="([^"]*)"/g, (_w, name, value) => {
       assert.ok(ALLOWED_ATTRS.has(name), `unexpected attribute ${name} on <${tag}>`);
       if (name === 'href' || name === 'src') assert.match(value, /^(https?:\/\/|mailto:)/i, `unsafe ${name}: ${value}`);
+      if (name === 'width') assert.match(value, /^\d+$/, `width must be a number: ${value}`);
       return '';
     });
     assert.equal(stripped.trim(), '', `malformed attributes on <${tag}>: ${attrs}`);
@@ -91,9 +92,20 @@ describe('renderMarkdown: blocks', () => {
     for (const d of ['---', '***', '___', '- - -']) assert.match(md(d), /^<hr style="[^"]*" \/>$/);
   });
 
-  it('block image with escaped alt, max-width 100%', () => {
+  it('block image with escaped alt, fluid up to the content width', () => {
     const out = md('![A "quoted" <alt>](https://img.example.com/a.png?x=1&y=2)');
-    assert.match(out, /^<img src="https:\/\/img\.example\.com\/a\.png\?x=1&amp;y=2" alt="A &quot;quoted&quot; &lt;alt&gt;" style="[^"]*max-width:100%[^"]*" \/>$/);
+    // width="536" is for Outlook (it ignores max-width); everywhere else the
+    // style keeps the image fluid and never wider than the content column.
+    assert.match(
+      out,
+      /^<img src="https:\/\/img\.example\.com\/a\.png\?x=1&amp;y=2" alt="A &quot;quoted&quot; &lt;alt&gt;" width="536" style="[^"]*width:100%;max-width:536px;height:auto[^"]*" \/>$/
+    );
+  });
+
+  it('inline images keep their natural size (no width attribute)', () => {
+    const out = md('Logo ![x](https://img.com/l.png) here');
+    assert.match(out, /<img src="https:\/\/img\.com\/l\.png" alt="x" style="[^"]*max-width:100%[^"]*" \/>/);
+    assert.doesNotMatch(out, /width="/);
   });
 
   it('button block: Outlook-safe table cell in the accent color', () => {
@@ -416,6 +428,19 @@ describe('checkContent', () => {
     assert.ok(checkContent({ ...ok, content: '[button: Go](http://a.com)' }).includes('http_links'));
     assert.ok(checkContent({ ...ok, content: 'see http://a.com' }).includes('http_links'));
     assert.ok(!checkContent({ ...ok, content: '[m](mailto:a@b.co)' }).includes('unsafe_links'));
+  });
+
+  it('an image still uploading -> pending_upload (not also unsafe_links)', () => {
+    const content = 'Intro\n\n![Uploading q3-chart.png...]()\n\n![Uploading q3-chart.png (2)...]()';
+    assert.deepEqual(checkContent({ ...ok, content }), ['pending_upload']);
+    // A real unsafe link next to it is still reported.
+    assert.deepEqual(checkContent({ ...ok, content: `${content}\n\n[x](javascript:alert(1))` }), ['pending_upload', 'unsafe_links']);
+    // Finished uploads and look-alikes are fine.
+    assert.deepEqual(checkContent({ ...ok, content: '![q3-chart.png](https://cdn.x.co/a.png)' }), []);
+    assert.ok(!checkContent({ ...ok, content: 'Uploading a.png...' }).includes('pending_upload'));
+    assert.equal(render.hasPendingUpload('a ![Uploading image...]() b'), true);
+    assert.equal(render.hasPendingUpload('![Uploading a.png...](https://x.co/a.png)'), false);
+    assert.equal(render.hasPendingUpload(null), false);
   });
 });
 

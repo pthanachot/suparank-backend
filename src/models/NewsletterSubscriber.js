@@ -75,6 +75,8 @@ const newsletterSubscriberSchema = new mongoose.Schema(
 
 newsletterSubscriberSchema.index({ status: 1, createdAt: -1 });
 newsletterSubscriberSchema.index({ confirmToken: 1 }, { sparse: true });
+// Growth analytics: signups per source over a date range.
+newsletterSubscriberSchema.index({ source: 1, createdAt: -1 });
 
 module.exports = mongoose.model('NewsletterSubscriber', newsletterSubscriberSchema);
 module.exports.STATUSES = STATUSES;

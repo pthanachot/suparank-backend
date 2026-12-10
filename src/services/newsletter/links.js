@@ -56,6 +56,24 @@ function brevoWebhookUrl() {
   return `${API()}/webhooks/brevo/${webhookKey()}`;
 }
 
+/**
+ * "View in browser" for one send (archive feature). Signed per send, so the
+ * web version can show that recipient's email without exposing other sends.
+ * Served by the frontend page /newsletter/view/<sendId>?s=<sig>.
+ */
+function webVersionUrl(sendId) {
+  const id = String(sendId);
+  return `${appUrl()}/newsletter/view/${id}?s=${sign('v', id)}`;
+}
+
+/** Public archive index and one archived issue. */
+function archiveUrl() {
+  return `${appUrl()}/newsletter/archive`;
+}
+function issueUrl(slug) {
+  return `${appUrl()}/newsletter/issues/${encodeURIComponent(slug)}`;
+}
+
 /** Public landing page with the signup form. */
 function landingUrl() {
   return `${appUrl()}/newsletter`;
@@ -70,4 +88,7 @@ module.exports = {
   clickUrl,
   brevoWebhookUrl,
   landingUrl,
+  webVersionUrl,
+  archiveUrl,
+  issueUrl,
 };

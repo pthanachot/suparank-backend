@@ -116,6 +116,48 @@ async function updateSettings(input, { by = '' } = {}) {
       set['welcome.content'] = v;
     }
   }
+  if (body.promo && typeof body.promo === 'object') {
+    const pr = body.promo;
+    for (const k of ['popupEnabled', 'inlineEnabled']) if (k in pr) set[`promo.${k}`] = Boolean(pr[k]);
+    if ('popupStyle' in pr) {
+      if (!['slide', 'modal'].includes(pr.popupStyle)) bad('promo.popupStyle must be slide or modal');
+      set['promo.popupStyle'] = pr.popupStyle;
+    }
+    const int = (k, min, max) => {
+      if (!(k in pr)) return;
+      const n = Number(pr[k]);
+      if (!Number.isInteger(n) || n < min || n > max) bad(`promo.${k} must be a whole number from ${min} to ${max}`);
+      set[`promo.${k}`] = n;
+    };
+    int('popupDelaySeconds', 0, 600);
+    int('popupScrollPercent', 0, 100);
+    int('popupFrequencyDays', 1, 365);
+    const line = (k, max, required) => {
+      if (!(k in pr)) return;
+      const v = String(pr[k] ?? '').trim();
+      if (required && !v) bad(`promo.${k} cannot be empty`);
+      if (v.length > max || /[\r\n]/.test(v)) bad(`promo.${k} must be one line of ${max} characters or less`);
+      set[`promo.${k}`] = v;
+    };
+    line('popupTitle', 80, true);
+    line('popupBody', 200, false);
+    line('popupButton', 30, true);
+    if ('popupPaths' in pr) {
+      if (!Array.isArray(pr.popupPaths)) bad('promo.popupPaths must be a list of paths');
+      const paths = [];
+      for (const raw of pr.popupPaths) {
+        const v = String(raw || '').trim();
+        if (!v) continue;
+        if (!/^\/[A-Za-z0-9/_-]*$/.test(v) || v.length > 100) bad(`promo.popupPaths: "${v.slice(0, 40)}" is not a site path like /pricing`);
+        if (!paths.includes(v)) paths.push(v);
+      }
+      if (paths.length > 20) bad('promo.popupPaths can list at most 20 paths');
+      set['promo.popupPaths'] = paths;
+    }
+  }
+  if (body.archive && typeof body.archive === 'object' && 'enabled' in body.archive) {
+    set['archive.enabled'] = Boolean(body.archive.enabled);
+  }
   set.updatedBy = by;
   await getSettings({ fresh: true }); // ensure the document exists
   await NewsletterSettings.updateOne({ key: 'global' }, { $set: set });

@@ -44,11 +44,25 @@ describe('connectDB syncs the newsletter indexes', () => {
     assert.ok(idx.some((i) => i.key.sentAt === -1 && i.partial && i.partial.status === 'sent'), 'partial sentAt');
   });
 
-  it('NewsletterSubscriber: unique email and unsubToken', async () => {
+  it('NewsletterSubscriber: unique email and unsubToken, signups by source', async () => {
     const Sub = require(path.join(SRC, 'models/NewsletterSubscriber.js'));
     const idx = await keysOf(Sub);
     assert.ok(idx.some((i) => i.unique && i.key.email === 1));
     assert.ok(idx.some((i) => i.unique && i.key.unsubToken === 1));
+    assert.ok(idx.some((i) => i.key.source === 1 && i.key.createdAt === -1), 'growth: source + createdAt');
+  });
+
+  it('phase 2: unique segment names, one enrollment per person, asset and series indexes', async () => {
+    const Segment = require(path.join(SRC, 'models/NewsletterSegment.js'));
+    const Enrollment = require(path.join(SRC, 'models/NewsletterAutomationEnrollment.js'));
+    const Automation = require(path.join(SRC, 'models/NewsletterAutomation.js'));
+    const Asset = require(path.join(SRC, 'models/NewsletterAsset.js'));
+    assert.ok((await keysOf(Segment)).some((i) => i.unique && i.key.nameKey === 1), 'unique segment nameKey');
+    const enr = await keysOf(Enrollment);
+    assert.ok(enr.some((i) => i.unique && i.key.automationId === 1 && i.key.subscriberId === 1), 'unique enrollment');
+    assert.ok(enr.some((i) => i.key.automationId === 1 && i.key.status === 1 && i.key.nextAt === 1), 'due enrollments');
+    assert.ok((await keysOf(Automation)).some((i) => i.unique && i.key.key === 1), 'one series per key');
+    assert.ok((await keysOf(Asset)).some((i) => i.key.createdAt === -1), 'assets by date');
   });
 
   it('NewsletterSuppression: unique emailHash', async () => {

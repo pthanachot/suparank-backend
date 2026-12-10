@@ -26,6 +26,21 @@ const { FONT_STACK, TRACKING_BODY, EMAIL_WIDTH } = require('../../utils/emailThe
 const DEFAULT_ACCENT = '#2B5BE8';
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;
 const SUBJECT_MAX = 90;
+// Width of the card's content column (the card is EMAIL_WIDTH with 32px
+// padding each side). Block images carry it as an attribute for Outlook,
+// whose Word engine ignores max-width and shows an image at its natural size.
+const BODY_IMG_WIDTH = EMAIL_WIDTH - 64;
+
+// The editor's placeholder for an image upload that has not finished:
+// `![Uploading name...]()`. Same pattern as the admin editor's
+// UPLOAD_PLACEHOLDER_RE (components/newsletter/imageUtils.js).
+const PENDING_UPLOAD_RE = /!\[Uploading [^\]\n]*\.\.\.\]\(\)/;
+const PENDING_UPLOAD_RE_G = new RegExp(PENDING_UPLOAD_RE.source, 'g');
+
+/** True when `md` still holds an upload placeholder (sending it would show "Uploading name..." to readers). */
+function hasPendingUpload(md) {
+  return typeof md === 'string' && PENDING_UPLOAD_RE.test(md);
+}
 
 // Characters a backslash can escape (CommonMark's ASCII punctuation subset we use).
 const ESCAPABLE = '\\`*_{}[]()#+-.!>|:~<"\'';
@@ -47,7 +62,7 @@ const S = {
   li: `${F}margin:0 0 6px 0;font-size:16px;line-height:1.6;color:#374151;`,
   quote: `margin:0 0 16px 0;padding:4px 0 4px 16px;border-left:3px solid #E5E7EB;color:#4B5563;`,
   hr: 'border:0;border-top:1px solid #E5E7EB;height:0;margin:24px 0;',
-  img: 'display:block;max-width:100%;height:auto;border:0;outline:none;text-decoration:none;margin:0 0 16px 0;',
+  img: `display:block;width:100%;max-width:${BODY_IMG_WIDTH}px;height:auto;border:0;outline:none;text-decoration:none;margin:0 0 16px 0;`,
   inlineImg: 'max-width:100%;height:auto;border:0;outline:none;text-decoration:none;vertical-align:middle;',
   code: 'font-family:Menlo,Consolas,\'Courier New\',monospace;font-size:14px;background-color:#F3F4F6;color:#111827;padding:2px 4px;border-radius:4px;',
   link: (accent) => `color:${accent};text-decoration:underline;`,
@@ -324,8 +339,10 @@ function renderImage(alt, url, ctx, block) {
     return altText ? htmlEscape(altText) : '';
   }
   if (kind === 'http') ctx.stats.http++;
-  const style = block ? S.img : S.inlineImg;
-  return `<img src="${htmlEscape(url)}" alt="${htmlEscape(altText)}" style="${style}" />`;
+  if (block) {
+    return `<img src="${htmlEscape(url)}" alt="${htmlEscape(altText)}" width="${BODY_IMG_WIDTH}" style="${S.img}" />`;
+  }
+  return `<img src="${htmlEscape(url)}" alt="${htmlEscape(altText)}" style="${S.inlineImg}" />`;
 }
 
 /**
@@ -573,12 +590,22 @@ function logoUrl() {
  * The 600px Outlook-safe document every newsletter email uses: preheader,
  * header (SupaRank mark + newsletter name), white card with `bodyHtml`, a
  * muted footer under the card, and an optional open pixel last.
- * All arguments except bodyHtml/footerHtml are plain text and escaped here.
+ * All arguments except bodyHtml/footerHtml/topHtml are plain text and escaped
+ * here. `topHtml` (optional) is a small muted line above the card ("View in
+ * browser").
  */
-function renderShell({ title, preheader, newsletterName, bodyHtml, footerHtml, openPixelUrl }) {
+function renderShell({ title, preheader, newsletterName, bodyHtml, footerHtml, openPixelUrl, topHtml }) {
   const name = htmlEscape(newsletterName || 'SupaRank');
   const pixel = openPixelUrl
     ? `\n<img src="${htmlEscape(openPixelUrl)}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;outline:none;" />`
+    : '';
+  const top = topHtml
+    ? `<table role="presentation" width="${EMAIL_WIDTH}" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:${EMAIL_WIDTH}px;">
+        <tr>
+          <td align="right" style="padding:0 4px 8px 4px;${F}font-size:12px;line-height:1.5;color:#6B7280;">${topHtml}</td>
+        </tr>
+      </table>
+      `
     : '';
   return `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" lang="en">
@@ -606,7 +633,7 @@ function renderShell({ title, preheader, newsletterName, bodyHtml, footerHtml, o
   <tr>
     <td align="center" style="padding:24px 12px;">
       <!--[if mso]><table role="presentation" width="${EMAIL_WIDTH}" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
-      <table role="presentation" class="sr-card" width="${EMAIL_WIDTH}" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:${EMAIL_WIDTH}px;background-color:#FFFFFF;border:1px solid #E5E7EB;border-radius:12px;">
+      ${top}<table role="presentation" class="sr-card" width="${EMAIL_WIDTH}" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:${EMAIL_WIDTH}px;background-color:#FFFFFF;border:1px solid #E5E7EB;border-radius:12px;">
         <tr>
           <td class="sr-pad" style="padding:32px;${F}font-size:16px;letter-spacing:${TRACKING_BODY};color:#111827;">
 <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;margin:0 0 28px 0;">
@@ -667,7 +694,10 @@ function rewriteAnchors(html, rewriteLink) {
 
 /**
  * Render one newsletter email for one subscriber.
- * links    = { unsubscribeUrl }   footer link (never click-tracked)
+ * links    = { unsubscribeUrl, webVersionUrl? }  footer link and the optional
+ *            "View in browser" line at the top (neither is click-tracked).
+ *            Previews and test sends pass no webVersionUrl, so they never
+ *            show it; the web version itself does not pass one either.
  * tracking = { openPixelUrl: string|null, rewriteLink: ((url) => string)|null }
  * Returns { subject, html, text }.
  */
@@ -696,6 +726,11 @@ function renderEmail({ subject, preheader, content, settings, subscriber, links,
     .filter(Boolean)
     .join('\n');
 
+  const webVersionUrl = links && isHttpUrl(links.webVersionUrl) ? links.webVersionUrl : null;
+  const topHtml = webVersionUrl
+    ? `<a href="${htmlEscape(webVersionUrl)}" target="_blank" style="color:#6B7280;text-decoration:underline;">View in browser</a>`
+    : '';
+
   const html = renderShell({
     title: outSubject,
     preheader: outPreheader,
@@ -703,9 +738,13 @@ function renderEmail({ subject, preheader, content, settings, subscriber, links,
     bodyHtml: body,
     footerHtml,
     openPixelUrl: tracking && tracking.openPixelUrl ? tracking.openPixelUrl : null,
+    topHtml,
   });
 
   let text = htmlToText(html);
+  // The text part opens with the web version link (htmlToText may render it
+  // as "View in browser (url)" already; never twice).
+  if (webVersionUrl && !text.includes(webVersionUrl)) text = `View in browser: ${webVersionUrl}\n\n${text}`;
   // htmlToText drops "#" and mailto hrefs; the text part must still carry the
   // unsubscribe URL (and the address) for plain-text readers.
   if (unsubscribeUrl !== '#' && !text.includes(unsubscribeUrl)) text += `\n\nUnsubscribe: ${unsubscribeUrl}`;
@@ -719,9 +758,33 @@ function renderEmail({ subject, preheader, content, settings, subscriber, links,
 }
 
 /**
+ * The body of an issue for a web page (public archive): the Markdown body
+ * only, with no email shell, no footer and no tracking. `subscriber` defaults
+ * to an anonymous reader ({}), so every tag falls back ({{name|there}} ->
+ * "there", {{email}} -> ""). bodyHtml comes from the same renderer as the
+ * email (every text run escaped, http(s)/mailto links only), so a page may
+ * embed it as HTML.
+ * Returns { subject, preheader, bodyHtml }.
+ */
+function renderWeb({ subject, preheader, content, settings, subscriber } = {}) {
+  const st = settings || {};
+  const sub = subscriber || {};
+  const md = String(content ?? '');
+  const bodyHtml = md.includes('{{')
+    ? renderMarkdown(personalize(md, sub, { markdown: true }), { accentColor: st.accentColor })
+    : renderMarkdownCached(md, st.accentColor);
+  return {
+    subject: headerSafe(personalize(subject, sub)),
+    preheader: headerSafe(personalize(preheader, sub)),
+    bodyHtml,
+  };
+}
+
+/**
  * Warning codes shown before sending:
  * missing_subject, subject_too_long, empty_content, missing_postal_address,
- * unsafe_links (non-http(s)/mailto links dropped), http_links (plain http://).
+ * unsafe_links (non-http(s)/mailto links dropped), http_links (plain http://),
+ * pending_upload (an image upload placeholder is still in the content).
  */
 function checkContent({ subject, content, settings } = {}) {
   const warnings = [];
@@ -731,8 +794,13 @@ function checkContent({ subject, content, settings } = {}) {
   const md = String(content ?? '');
   if (!md.trim()) warnings.push('empty_content');
   if (!String((settings && settings.postalAddress) || '').trim()) warnings.push('missing_postal_address');
+  const pending = hasPendingUpload(md);
+  if (pending) warnings.push('pending_upload');
   if (md.trim()) {
-    const { stats } = renderWithStats(md, { accentColor: settings && settings.accentColor });
+    // A placeholder has an empty URL: it is reported as pending_upload, not
+    // also as an unsafe link.
+    const checked = pending ? md.replace(PENDING_UPLOAD_RE_G, '') : md;
+    const { stats } = renderWithStats(checked, { accentColor: settings && settings.accentColor });
     if (stats.unsafe > 0) warnings.push('unsafe_links');
     if (stats.http > 0) warnings.push('http_links');
   }
@@ -743,8 +811,12 @@ module.exports = {
   renderMarkdown,
   personalize,
   renderEmail,
+  renderWeb,
   sampleSubscriber,
   checkContent,
+  hasPendingUpload,
+  PENDING_UPLOAD_RE,
+  BODY_IMG_WIDTH,
   // Shared with subscriberService (confirmation email) and tests.
   renderShell,
   postalHtml,

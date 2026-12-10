@@ -38,11 +38,39 @@ function noStore(res) {
 
 // ─── GET /info ───────────────────────────────────────────────
 
+/**
+ * The public promo config (GROWTH feature): the signup pop-up and the inline
+ * block read it from /info. Only these known keys, with the model defaults
+ * filled in, so nothing else in the settings document can leak.
+ */
+function publicPromo(s) {
+  const p = (s && s.promo) || {};
+  const int = (v, d) => (Number.isInteger(v) ? v : d);
+  const line = (v, d) => (typeof v === 'string' ? v : d);
+  return {
+    popupEnabled: Boolean(p.popupEnabled),
+    popupStyle: p.popupStyle === 'modal' ? 'modal' : 'slide',
+    popupDelaySeconds: int(p.popupDelaySeconds, 20),
+    popupScrollPercent: int(p.popupScrollPercent, 50),
+    popupFrequencyDays: int(p.popupFrequencyDays, 14),
+    popupPaths: Array.isArray(p.popupPaths) ? p.popupPaths.filter((x) => typeof x === 'string') : ['/'],
+    popupTitle: line(p.popupTitle, 'Get practical SEO and AI search tips'),
+    popupBody: line(p.popupBody, 'Join the SupaRank newsletter. Unsubscribe anytime.'),
+    popupButton: line(p.popupButton, 'Subscribe'),
+    inlineEnabled: p.inlineEnabled !== false,
+  };
+}
+
 const info = async (req, res) => {
   try {
     const s = await settingsService.getSettings();
     res.set('Cache-Control', 'public, max-age=300');
-    return res.json({ name: s.name, description: s.description, doubleOptIn: Boolean(s.doubleOptIn) });
+    return res.json({
+      name: s.name,
+      description: s.description,
+      doubleOptIn: Boolean(s.doubleOptIn),
+      promo: publicPromo(s),
+    });
   } catch (err) {
     console.error('[newsletter] info failed:', err.message);
     return res.status(500).json({ error: 'Something went wrong. Try again.' });

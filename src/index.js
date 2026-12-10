@@ -463,6 +463,14 @@ cron.schedule('* * * * *', async () => {
   if (newsletterTickRunning || require('mongoose').connection.readyState !== 1) return;
   newsletterTickRunning = true;
   try {
+    // Automations first: they queue rows on their step campaigns, which the
+    // sender then delivers within the same throttle budget.
+    try {
+      const a = await require('./services/newsletter/automationService').tick();
+      if (a && a.queued > 0) console.log(`[cron] newsletter automations: queued ${a.queued}`);
+    } catch (e) {
+      console.error('[cron] newsletter automation tick failed:', e.message);
+    }
     const r = await require('./services/newsletter/sender').tick();
     if (r && r.sent > 0) console.log(`[cron] newsletter: sent ${r.sent}, failed ${r.failed || 0}`);
   } catch (e) {

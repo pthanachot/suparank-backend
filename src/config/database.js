@@ -67,6 +67,16 @@ const connectDB = async () => {
     await NewsletterSubscriber.syncIndexes();
     const NewsletterSuppression = require('../models/NewsletterSuppression');
     await NewsletterSuppression.syncIndexes();
+    // Phase 2: unique segment names, one welcome series, one enrollment per
+    // person (the welcome series' no-double-email guarantee), image assets.
+    const NewsletterSegment = require('../models/NewsletterSegment');
+    await NewsletterSegment.syncIndexes();
+    const NewsletterAutomation = require('../models/NewsletterAutomation');
+    await NewsletterAutomation.syncIndexes();
+    const NewsletterAutomationEnrollment = require('../models/NewsletterAutomationEnrollment');
+    await NewsletterAutomationEnrollment.syncIndexes();
+    const NewsletterAsset = require('../models/NewsletterAsset');
+    await NewsletterAsset.syncIndexes();
     console.log('[db] Newsletter indexes synced');
 
     return conn;

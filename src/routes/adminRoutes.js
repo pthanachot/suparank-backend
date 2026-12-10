@@ -162,4 +162,44 @@ router.get('/newsletter/campaigns/:id/report', adminMiddleware, newsletterAdmin.
 router.get('/newsletter/campaigns/:id/recipients', adminMiddleware, newsletterAdmin.campaignRecipients);
 // END BLOCK B
 
+// ─── Newsletter: segments (controllers/newsletterSegmentController) ──
+// BLOCK C (segments CRUD, segment preview count, resend to non-openers)
+const newsletterSegments = require('../controllers/newsletterSegmentController');
+router.get('/newsletter/segments', adminMiddleware, newsletterSegments.listSegments);
+router.post('/newsletter/segments', adminMiddleware, newsletterSegments.createSegment);
+router.post('/newsletter/segments/preview', adminMiddleware, newsletterSegments.previewSegment);
+router.patch('/newsletter/segments/:id', adminMiddleware, newsletterSegments.updateSegment);
+router.delete('/newsletter/segments/:id', adminMiddleware, newsletterSegments.deleteSegment);
+router.post('/newsletter/campaigns/:id/resend-non-openers', adminMiddleware, newsletterSegments.resendNonOpeners);
+// END BLOCK C
+
+// ─── Newsletter: automations / welcome series (controllers/newsletterAutomationController) ──
+// BLOCK D
+const newsletterAutomations = require('../controllers/newsletterAutomationController');
+router.get('/newsletter/automations/welcome', adminMiddleware, newsletterAutomations.getWelcome);
+router.put('/newsletter/automations/welcome', adminMiddleware, newsletterAutomations.updateWelcome);
+router.post('/newsletter/automations/welcome/steps/:id/test', adminMiddleware, newsletterAutomations.testStep);
+router.post('/newsletter/automations/welcome/steps/:id/resume', adminMiddleware, newsletterAutomations.resumeStep);
+// END BLOCK D
+
+// ─── Newsletter: public archive (controllers/newsletterArchiveController) ──
+// BLOCK E (publish / unpublish a sent campaign)
+const newsletterArchive = require('../controllers/newsletterArchiveController');
+router.post('/newsletter/campaigns/:id/archive', adminMiddleware, newsletterArchive.publishCampaign);
+// END BLOCK E
+
+// ─── Newsletter: growth (controllers/newsletterGrowthController) ──
+// BLOCK F (signup source analytics)
+const newsletterGrowth = require('../controllers/newsletterGrowthController');
+router.get('/newsletter/growth', adminMiddleware, newsletterGrowth.getGrowth);
+// END BLOCK F
+
+// ─── Newsletter: images (controllers/newsletterImageController) ──
+// BLOCK G (upload, list recent uploads, delete)
+const newsletterImages = require('../controllers/newsletterImageController');
+router.get('/newsletter/images', adminMiddleware, newsletterImages.listImages);
+router.post('/newsletter/images', adminMiddleware, newsletterImages.uploadImage);
+router.delete('/newsletter/images/:id', adminMiddleware, newsletterImages.deleteImage);
+// END BLOCK G
+
 module.exports = router;

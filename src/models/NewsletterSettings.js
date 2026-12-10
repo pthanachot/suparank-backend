@@ -44,6 +44,35 @@ const newsletterSettingsSchema = new mongoose.Schema(
       },
     },
 
+    // Site promotion (GROWTH feature): the signup pop-up / slide-in on
+    // marketing pages and the inline signup block. Read publicly through
+    // GET /api/public/newsletter/info (promo key).
+    promo: {
+      popupEnabled: { type: Boolean, default: false },
+      // 'slide' = small card bottom-right; 'modal' = centered dialog.
+      popupStyle: { type: String, enum: ['slide', 'modal'], default: 'slide' },
+      // Show after this many seconds OR after this much of the page is
+      // scrolled, whichever comes first. 0 disables that trigger.
+      popupDelaySeconds: { type: Number, default: 20, min: 0, max: 600 },
+      popupScrollPercent: { type: Number, default: 50, min: 0, max: 100 },
+      // After a dismiss, stay hidden for this many days (per browser).
+      popupFrequencyDays: { type: Number, default: 14, min: 1, max: 365 },
+      // Path prefixes where the pop-up may show ("/" = everywhere on the
+      // marketing site). Never on /newsletter pages, the app or admin.
+      popupPaths: { type: [String], default: ['/'] },
+      popupTitle: { type: String, default: 'Get practical SEO and AI search tips', maxlength: 80 },
+      popupBody: { type: String, default: 'Join the SupaRank newsletter. Unsubscribe anytime.', maxlength: 200 },
+      popupButton: { type: String, default: 'Subscribe', maxlength: 30 },
+      // The inline signup block on feature and pricing pages.
+      inlineEnabled: { type: Boolean, default: true },
+    },
+
+    // Public archive (ARCHIVE feature). Off = /newsletter/archive is a 404
+    // and "view in browser" still works for recipients.
+    archive: {
+      enabled: { type: Boolean, default: true },
+    },
+
     // Throttle for the send worker (emails per minute). Keep under the SMTP
     // plan's limit.
     sendRatePerMinute: { type: Number, default: 60, min: 1, max: 1000 },

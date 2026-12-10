@@ -30,4 +30,15 @@ router.get('/o/:sendId/:sig.gif', trackingLimiter, c.openPixel);
 router.get('/c/:sendId', trackingLimiter, c.click);
 router.post('/webhooks/brevo/:key', c.brevoWebhook);
 
+// ─── ARCHIVE feature (controllers/newsletterArchiveController.js) ──────────
+// Web version of one send (/view/:sendId?s=), archive list, one issue by slug.
+const archive = require('../controllers/newsletterArchiveController');
+router.get('/view/:sendId', archive.viewSend);
+router.get('/archive', archive.listArchive);
+router.get('/issues/:slug', archive.getIssue);
+// END ARCHIVE
+
+// ─── GROWTH feature (signup source tracking etc., if it needs public routes) ─
+// END GROWTH
+
 module.exports = router;

@@ -36,13 +36,31 @@ class NewsletterError extends Error {
   }
 }
 
+/** A NewsletterError the admin can act on (4xx), as opposed to an outage. */
+function isClientError(err) {
+  return err instanceof NewsletterError && err.status >= 400 && err.status < 500;
+}
+
 const SENDABLE_MESSAGES = Object.freeze({
   missing_subject: 'Add a subject line first.',
   empty_content: 'Write the email content first.',
+  pending_upload: 'An image is still uploading. Wait for it to finish, then try again.',
   missing_postal_address: 'Add your postal address in newsletter settings. Every email footer must include it.',
   empty_audience: 'No subscribers match this audience.',
   email_disabled: 'Email sending is turned off in system settings. Turn it on to send.',
 });
+
+const AUTOMATION_STEP_MSG = 'Welcome series emails are managed in the Welcome series tab.';
+
+/**
+ * Welcome series steps are campaigns too (kind 'automation'), but they are
+ * sent, paused, resumed and removed by automationService only. The regular
+ * campaign actions refuse them, so a click there can never email a step to
+ * the whole list or break the series order.
+ */
+function automationStep() {
+  return new NewsletterError(409, AUTOMATION_STEP_MSG, 'automation_step');
+}
 
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
@@ -106,13 +124,27 @@ function cleanInput(input) {
     if (body.content.length > 200000) bad('Content must be 200,000 characters or less.');
     set.content = body.content;
   }
+  // SEGMENTS FEATURE (audience branch): all | tags | segment (a saved
+  // NewsletterSegment) | rules (inline rule set, validated by segmentService).
   if ('audience' in body && body.audience != null) {
     const a = body.audience;
     if (typeof a !== 'object' || Array.isArray(a)) bad('Audience is not valid.');
     const type = a.type || 'all';
-    if (type !== 'all' && type !== 'tags') bad('Audience must be all subscribers or tags.');
-    const tags = type === 'tags' ? settingsService.cleanTags(Array.isArray(a.tags) ? a.tags : []) : [];
-    set.audience = { type, tags };
+    if (!['all', 'tags', 'segment', 'rules'].includes(type)) {
+      bad('Audience must be all subscribers, tags, a saved segment or rules.');
+    }
+    if (type === 'segment') {
+      const segmentId = a.segmentId == null ? '' : String(a.segmentId);
+      if (!/^[a-f0-9]{24}$/i.test(segmentId)) bad('Pick a saved segment.');
+      set.audience = { type, tags: [], segmentId, rules: null };
+    } else if (type === 'rules') {
+      // Lazy: segmentService requires this module at load time.
+      const rules = require('./segmentService').cleanRules(a.rules);
+      set.audience = { type, tags: [], segmentId: null, rules };
+    } else {
+      const tags = type === 'tags' ? settingsService.cleanTags(Array.isArray(a.tags) ? a.tags : []) : [];
+      set.audience = { type, tags, segmentId: null, rules: null };
+    }
   }
   for (const k of ['trackOpens', 'trackClicks']) {
     if (k in body && body[k] != null) {
@@ -134,7 +166,18 @@ function serialize(c) {
     preheader: c.preheader || '',
     content: c.content || '',
     status: c.status,
-    audience: { type: c.audience?.type || 'all', tags: [...(c.audience?.tags || [])] },
+    audience: {
+      type: c.audience?.type || 'all',
+      tags: [...(c.audience?.tags || [])],
+      segmentId: c.audience?.segmentId ? String(c.audience.segmentId) : null,
+      rules: c.audience?.rules || null,
+    },
+    kind: c.kind || 'campaign',
+    archive: {
+      published: Boolean(c.archive?.published),
+      slug: c.archive?.slug || null,
+      publishedAt: iso(c.archive?.publishedAt),
+    },
     trackOpens: c.trackOpens !== false,
     trackClicks: c.trackClicks !== false,
     scheduledAt: iso(c.scheduledAt),
@@ -254,8 +297,25 @@ function audienceQuery(audience) {
   return { status: 'subscribed' };
 }
 
+/**
+ * Async audience resolver: the Mongo filter for any audience type. 'all' and
+ * 'tags' come from audienceQuery; 'segment' and 'rules' are resolved by
+ * segmentService (they may need lookups, e.g. "did not open campaign X").
+ * Always returns a filter that includes status 'subscribed'.
+ * Used by the worker's materialize, audienceCount and checkSendable.
+ */
+async function resolveAudience(audience) {
+  const a = audience || {};
+  if (a.type === 'segment' || a.type === 'rules') {
+    // SEGMENTS FEATURE: segmentService.audienceFilter(audience) -> filter.
+    const segmentService = require('./segmentService');
+    return segmentService.audienceFilter(a);
+  }
+  return audienceQuery(a);
+}
+
 async function audienceCount(audience) {
-  return NewsletterSubscriber.countDocuments(audienceQuery(audience));
+  return NewsletterSubscriber.countDocuments(await resolveAudience(audience));
 }
 
 // ─── sendable checks ────────────────────────────────────────────────────────
@@ -270,8 +330,20 @@ async function checkSendable(campaign, { settings } = {}) {
   const fail = (code) => ({ code, error: SENDABLE_MESSAGES[code] });
   if (!String(campaign.subject || '').trim()) return fail('missing_subject');
   if (!String(campaign.content || '').trim()) return fail('empty_content');
+  // An `![Uploading name...]()` placeholder would reach readers as text.
+  if (render().hasPendingUpload(campaign.content)) return fail('pending_upload');
   if (!String(s.postalAddress || '').trim()) return fail('missing_postal_address');
-  if ((await audienceCount(campaign.audience)) === 0) return fail('empty_audience');
+  let count;
+  try {
+    count = await audienceCount(campaign.audience);
+  } catch (err) {
+    // The audience cannot be resolved (segment_missing, invalid_rules,
+    // audience_too_large): a reason not to send, never a crash of the caller
+    // (the worker checks every due campaign in one pass).
+    if (isClientError(err)) return { code: err.code || 'invalid_audience', error: err.message };
+    throw err;
+  }
+  if (count === 0) return fail('empty_audience');
   if (emailDisabled()) return fail('email_disabled');
   return null;
 }
@@ -295,7 +367,9 @@ async function warningsFor(campaign, settings) {
 // ─── CRUD ───────────────────────────────────────────────────────────────────
 
 async function list({ status, page, limit } = {}) {
-  const filter = {};
+  // Automation steps (welcome series) are campaigns too, but they live in
+  // the Automations tab, never in the campaign list.
+  const filter = { kind: { $ne: 'automation' } };
   if (status) {
     const wanted = String(status)
       .split(',')
@@ -328,9 +402,21 @@ async function get(id) {
   return c;
 }
 
+/**
+ * Async half of the audience check (cleanInput is sync): a saved segment must
+ * still exist, and inline rules must not ask about opens or clicks a campaign
+ * did not track. Lazy: segmentService requires this module at load time.
+ */
+async function assertAudience(set) {
+  if (!set.audience) return;
+  const segmentService = require('./segmentService');
+  if (typeof segmentService.assertAudience === 'function') await segmentService.assertAudience(set.audience);
+}
+
 async function create(input, { by = '', settings } = {}) {
   const s = settings || (await settingsService.getSettings());
   const set = cleanInput(input);
+  await assertAudience(set);
   const doc = await NewsletterCampaign.create({
     trackOpens: s.defaultTrackOpens !== false,
     trackClicks: s.defaultTrackClicks !== false,
@@ -342,10 +428,14 @@ async function create(input, { by = '', settings } = {}) {
   return doc.toObject();
 }
 
-/** Explain why a conditional update matched nothing. Always throws. */
-async function explainMiss(id, { allowed, expectedVersion, message }) {
-  const cur = await NewsletterCampaign.findById(id).select('status version').lean();
+/**
+ * Explain why a conditional update matched nothing. Always throws.
+ * `regularOnly`: the update was filtered on kind != 'automation'.
+ */
+async function explainMiss(id, { allowed, expectedVersion, message, regularOnly = false }) {
+  const cur = await NewsletterCampaign.findById(id).select('status version kind').lean();
   if (!cur) throw notFound();
+  if (regularOnly && cur.kind === 'automation') throw automationStep();
   if (!allowed.includes(cur.status)) {
     throw new NewsletterError(409, message, 'not_editable', { status: cur.status, version: cur.version });
   }
@@ -371,7 +461,12 @@ async function update(id, input, { by = '' } = {}) {
     if (!Number.isInteger(version)) throw new NewsletterError(400, 'version must be a whole number.', 'invalid_input');
   }
   const set = cleanInput(body);
-  const filter = { _id, status: { $in: EDITABLE } };
+  await assertAudience(set);
+  // Normal campaigns freeze once they leave draft/scheduled. Welcome series
+  // steps are edited only through automationService.saveWelcome (PUT
+  // automations/welcome), which runs the series checks; this generic PATCH
+  // refuses them (409 automation_step).
+  const filter = { _id, status: { $in: EDITABLE }, kind: { $ne: 'automation' } };
   if (version != null) filter.version = version;
   // Read the pre-image with the update (new: false) so `changed` lists only
   // fields whose value really changed: the editor autosaves every field.
@@ -381,7 +476,7 @@ async function update(id, input, { by = '' } = {}) {
     { $set: { ...set, updatedBy: by, pauseReason: '' }, $inc: { version: 1 } },
     { new: false }
   ).lean();
-  if (!before) await explainMiss(_id, { allowed: EDITABLE, expectedVersion: version, message: NOT_EDITABLE_MSG });
+  if (!before) await explainMiss(_id, { allowed: EDITABLE, expectedVersion: version, message: NOT_EDITABLE_MSG, regularOnly: true });
   const doc = await NewsletterCampaign.findById(_id).lean();
   const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
   const changed = Object.keys(set).filter((k) => !same(before[k], set[k]));
@@ -390,10 +485,11 @@ async function update(id, input, { by = '' } = {}) {
 
 async function remove(id) {
   const _id = toObjectId(id);
-  const r = await NewsletterCampaign.deleteOne({ _id, status: { $in: ['draft', 'canceled'] } });
+  const r = await NewsletterCampaign.deleteOne({ _id, status: { $in: ['draft', 'canceled'] }, kind: { $ne: 'automation' } });
   if (r.deletedCount !== 1) {
-    const cur = await NewsletterCampaign.findById(_id).select('status').lean();
+    const cur = await NewsletterCampaign.findById(_id).select('status kind').lean();
     if (!cur) throw notFound();
+    if (cur.kind === 'automation') throw automationStep();
     throw new NewsletterError(409, 'Only drafts and canceled campaigns can be deleted.', 'not_deletable', {
       status: cur.status,
     });
@@ -404,13 +500,22 @@ async function remove(id) {
 
 async function duplicate(id, { by = '' } = {}) {
   const src = await get(id);
+  if (src.kind === 'automation') throw automationStep();
   const label = src.name || src.subject || 'Untitled campaign';
+  // The whole audience, whatever its type: a copy of a segment or rules
+  // campaign goes to the same people, never to the whole list.
+  const a = src.audience || {};
   const doc = await NewsletterCampaign.create({
     name: `Copy of ${label}`.slice(0, 200),
     subject: src.subject,
     preheader: src.preheader,
     content: src.content,
-    audience: { type: src.audience?.type || 'all', tags: [...(src.audience?.tags || [])] },
+    audience: {
+      type: a.type || 'all',
+      tags: [...(a.tags || [])],
+      segmentId: a.segmentId || null,
+      rules: a.rules || null,
+    },
     trackOpens: src.trackOpens,
     trackClicks: src.trackClicks,
     status: 'draft',
@@ -432,18 +537,19 @@ async function claimEditable(id, { check, buildSet, message }) {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const cur = await NewsletterCampaign.findById(_id).lean();
     if (!cur) throw notFound();
+    if (cur.kind === 'automation') throw automationStep();
     if (!EDITABLE.includes(cur.status)) {
       throw new NewsletterError(409, message, 'not_editable', { status: cur.status, version: cur.version });
     }
     if (check) await check(cur);
     const doc = await NewsletterCampaign.findOneAndUpdate(
-      { _id, status: { $in: EDITABLE }, version: cur.version },
+      { _id, status: { $in: EDITABLE }, version: cur.version, kind: { $ne: 'automation' } },
       { $set: buildSet(cur) },
       { new: true }
     ).lean();
     if (doc) return doc;
   }
-  return explainMiss(_id, { allowed: EDITABLE, message });
+  return explainMiss(_id, { allowed: EDITABLE, message, regularOnly: true });
 }
 
 function parseScheduledAt(value, now) {
@@ -471,11 +577,11 @@ async function schedule(id, scheduledAt, { by = '', now = new Date() } = {}) {
 async function unschedule(id, { by = '' } = {}) {
   const _id = toObjectId(id);
   const doc = await NewsletterCampaign.findOneAndUpdate(
-    { _id, status: 'scheduled' },
+    { _id, status: 'scheduled', kind: { $ne: 'automation' } },
     { $set: { status: 'draft', scheduledAt: null, pauseReason: '', updatedBy: by } },
     { new: true }
   ).lean();
-  if (!doc) await explainMiss(_id, { allowed: ['scheduled'], message: 'This campaign is not scheduled.' });
+  if (!doc) await explainMiss(_id, { allowed: ['scheduled'], message: 'This campaign is not scheduled.', regularOnly: true });
   return doc;
 }
 
@@ -519,11 +625,13 @@ async function sendNow(id, { by = '', kick = true } = {}) {
 async function pause(id, { by = '' } = {}) {
   const _id = toObjectId(id);
   const doc = await NewsletterCampaign.findOneAndUpdate(
-    { _id, status: 'sending' },
+    { _id, status: 'sending', kind: { $ne: 'automation' } },
     { $set: { status: 'paused', pausedAt: new Date(), pauseReason: '', updatedBy: by } },
     { new: true }
   ).lean();
-  if (!doc) await explainMiss(_id, { allowed: ['sending'], message: 'Only a campaign that is sending can be paused.' });
+  if (!doc) {
+    await explainMiss(_id, { allowed: ['sending'], message: 'Only a campaign that is sending can be paused.', regularOnly: true });
+  }
   return doc;
 }
 
@@ -535,12 +643,12 @@ async function resume(id, { by = '', kick = true } = {}) {
     throw new NewsletterError(400, SENDABLE_MESSAGES.missing_postal_address, 'missing_postal_address');
   }
   const doc = await NewsletterCampaign.findOneAndUpdate(
-    { _id, status: 'paused' },
+    { _id, status: 'paused', kind: { $ne: 'automation' } },
     // The admin looked at the breaker's pause and chose to go on: new streak.
     { $set: { status: 'sending', pausedAt: null, pauseReason: '', failureStreak: 0, rejectStreak: 0, updatedBy: by } },
     { new: true }
   ).lean();
-  if (!doc) await explainMiss(_id, { allowed: ['paused'], message: 'Only a paused campaign can be resumed.' });
+  if (!doc) await explainMiss(_id, { allowed: ['paused'], message: 'Only a paused campaign can be resumed.', regularOnly: true });
   if (kick) kickSender();
   return doc;
 }
@@ -548,7 +656,7 @@ async function resume(id, { by = '', kick = true } = {}) {
 async function cancel(id, { by = '' } = {}) {
   const _id = toObjectId(id);
   const doc = await NewsletterCampaign.findOneAndUpdate(
-    { _id, status: { $in: ['scheduled', 'sending', 'paused'] } },
+    { _id, status: { $in: ['scheduled', 'sending', 'paused'] }, kind: { $ne: 'automation' } },
     { $set: { status: 'canceled', canceledAt: new Date(), updatedBy: by } },
     { new: true }
   ).lean();
@@ -556,6 +664,7 @@ async function cancel(id, { by = '' } = {}) {
     await explainMiss(_id, {
       allowed: ['scheduled', 'sending', 'paused'],
       message: 'Only a scheduled, sending or paused campaign can be canceled.',
+      regularOnly: true,
     });
   }
   // Rows already claimed by the worker finish; everything still queued is dropped.
@@ -665,9 +774,9 @@ async function recipients(id, { status, q, page, limit, filter } = {}) {
 /** Campaign blocks of the admin overview. */
 async function overviewCampaigns() {
   const [recent, lastSent, live] = await Promise.all([
-    NewsletterCampaign.find({}).select('-content').sort({ createdAt: -1, _id: -1 }).limit(5).lean(),
-    NewsletterCampaign.find({ status: 'sent' }).select('-content').sort({ completedAt: -1, _id: -1 }).limit(5).lean(),
-    NewsletterCampaign.find({ status: { $in: ['sending', 'paused'] } })
+    NewsletterCampaign.find({ kind: { $ne: 'automation' } }).select('-content').sort({ createdAt: -1, _id: -1 }).limit(5).lean(),
+    NewsletterCampaign.find({ status: 'sent', kind: { $ne: 'automation' } }).select('-content').sort({ completedAt: -1, _id: -1 }).limit(5).lean(),
+    NewsletterCampaign.find({ status: { $in: ['sending', 'paused'] }, kind: { $ne: 'automation' } })
       .select('-content')
       .sort({ startedAt: 1, _id: 1 })
       .lean(),
@@ -813,8 +922,11 @@ async function testSend(source, emails, { overrides } = {}) {
 }
 
 module.exports = {
+  resolveAudience,
   NewsletterError,
+  isClientError,
   SENDABLE_MESSAGES,
+  AUTOMATION_STEP_MSG,
   // CRUD
   list,
   get,

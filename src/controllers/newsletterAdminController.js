@@ -170,8 +170,11 @@ const previewCampaign = wrap(async (req, res) => {
 
 const getCampaign = wrap(async (req, res) => {
   const c = await campaignService.get(req.params.id);
+  // An audience that cannot be counted (its saved segment was deleted, a rule
+  // set over the size limit) must not keep the editor from opening: the count
+  // is null and the editor lets the admin pick another audience.
   const [audienceCount, warnings] = await Promise.all([
-    campaignService.audienceCount(c.audience),
+    campaignService.audienceCount(c.audience).catch(() => null),
     campaignService.warningsFor(c),
   ]);
   res.json({ campaign: ser(c), audienceCount, warnings });
@@ -241,7 +244,8 @@ const sendCampaign = wrap(async (req, res) => {
     throw new NewsletterError(400, 'Confirm the send first.', 'confirm_required');
   }
   const c = await campaignService.sendNow(req.params.id, { by: by(req) });
-  const audienceCount = await campaignService.audienceCount(c.audience);
+  // The send has started: a failed count only leaves it out of the audit meta.
+  const audienceCount = await campaignService.audienceCount(c.audience).catch(() => null);
   audit(req, AUDIT.NEWSLETTER_CAMPAIGN_SEND, c._id, { audienceCount });
   res.json({ campaign: ser(c) });
 });

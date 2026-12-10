@@ -88,6 +88,27 @@ test('skip list: internal, notifications, observe, autocomplete, and (QA R9 item
   assert.equal(skip({ originalUrl: '/api/workspace/1/content/2' }), false);
 });
 
+test('skip list: newsletter tracking, web version, unsubscribe and webhook; never signup or the archive', () => {
+  for (const url of [
+    '/api/public/newsletter/o/507f191e810c19729de860ea/sig.gif',
+    '/api/public/newsletter/c/507f191e810c19729de860ea?u=x&s=y',
+    '/api/public/newsletter/view/507f191e810c19729de860ea?s=sig',
+    '/api/public/newsletter/unsubscribe',
+    '/api/public/newsletter/webhooks/brevo/key',
+  ]) {
+    assert.equal(skip({ originalUrl: url }), true, url);
+  }
+  for (const url of [
+    '/api/public/newsletter/subscribe',
+    '/api/public/newsletter/confirm',
+    '/api/public/newsletter/archive',
+    '/api/public/newsletter/issues/hello',
+    '/api/public/newsletter/viewer',
+  ]) {
+    assert.equal(skip({ originalUrl: url }), false, url);
+  }
+});
+
 test('end to end: a user bucket fills independently of another user on the same IP', async () => {
   const saved = process.env.ACCESS_TOKEN_SECRET;
   process.env.ACCESS_TOKEN_SECRET = SECRET;

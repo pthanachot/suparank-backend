@@ -1,0 +1,742 @@
+{
+  "schemaVersion": 1,
+  "formats": {
+    "a4-portrait": {
+      "width": 794,
+      "height": 1123,
+      "label": "A4 portrait"
+    },
+    "a4-landscape": {
+      "width": 1123,
+      "height": 794,
+      "label": "A4 landscape"
+    },
+    "letter-portrait": {
+      "width": 816,
+      "height": 1056,
+      "label": "US Letter portrait"
+    },
+    "slide-16x9": {
+      "width": 1280,
+      "height": 720,
+      "label": "Slides 16:9"
+    }
+  },
+  "defaultFormat": "a4-portrait",
+  "limits": {
+    "maxPages": 30,
+    "maxBlocksPerPage": 80,
+    "maxBlocksTotal": 600,
+    "maxDocBytes": 400000,
+    "maxDesignsPerWorkspace": 50,
+    "nameMax": 120,
+    "pageNameMax": 60,
+    "idPattern": "^[A-Za-z0-9_-]{1,40}$"
+  },
+  "colorPattern": "^(accent|accent-soft|ink|muted|line|subtle|white|transparent|#[0-9A-Fa-f]{6})$",
+  "fonts": [
+    "geist",
+    "system",
+    "serif"
+  ],
+  "defaultFont": "geist",
+  "metrics": [
+    "gsc.clicks",
+    "gsc.impressions",
+    "gsc.ctr",
+    "gsc.position",
+    "ai.visibility",
+    "ai.mentionRate",
+    "ai.shareOfVoice",
+    "ai.citationRate",
+    "ai.prompts",
+    "ai.mentions",
+    "ai.citations",
+    "ai.scans",
+    "content.total",
+    "content.created",
+    "content.avgScore"
+  ],
+  "widgets": {
+    "heading": {
+      "defaultW": 480,
+      "defaultH": 48,
+      "minW": 40,
+      "minH": 16,
+      "props": {
+        "text": {
+          "kind": "string",
+          "max": 200,
+          "default": "Section title"
+        },
+        "level": {
+          "kind": "enum",
+          "values": [
+            "display",
+            "h1",
+            "h2",
+            "h3",
+            "eyebrow"
+          ],
+          "default": "h2"
+        },
+        "align": {
+          "kind": "enum",
+          "values": [
+            "left",
+            "center",
+            "right"
+          ],
+          "default": "left"
+        },
+        "color": {
+          "kind": "color",
+          "default": "ink"
+        }
+      }
+    },
+    "text": {
+      "defaultW": 480,
+      "defaultH": 96,
+      "minW": 40,
+      "minH": 16,
+      "props": {
+        "text": {
+          "kind": "text",
+          "max": 4000,
+          "default": "Write a short note for your client."
+        },
+        "size": {
+          "kind": "enum",
+          "values": [
+            "sm",
+            "md",
+            "lg"
+          ],
+          "default": "md"
+        },
+        "align": {
+          "kind": "enum",
+          "values": [
+            "left",
+            "center",
+            "right"
+          ],
+          "default": "left"
+        },
+        "color": {
+          "kind": "color",
+          "default": "ink"
+        }
+      }
+    },
+    "commentary": {
+      "defaultW": 640,
+      "defaultH": 160,
+      "minW": 160,
+      "minH": 64,
+      "props": {
+        "title": {
+          "kind": "string",
+          "max": 80,
+          "default": "Summary"
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "variant": {
+          "kind": "enum",
+          "values": [
+            "plain",
+            "card",
+            "quote"
+          ],
+          "default": "quote"
+        }
+      }
+    },
+    "image": {
+      "defaultW": 160,
+      "defaultH": 48,
+      "minW": 16,
+      "minH": 16,
+      "props": {
+        "source": {
+          "kind": "enum",
+          "values": [
+            "brandLogo",
+            "url"
+          ],
+          "default": "brandLogo"
+        },
+        "url": {
+          "kind": "url",
+          "max": 2048,
+          "default": ""
+        },
+        "fit": {
+          "kind": "enum",
+          "values": [
+            "contain",
+            "cover"
+          ],
+          "default": "contain"
+        },
+        "align": {
+          "kind": "enum",
+          "values": [
+            "left",
+            "center",
+            "right"
+          ],
+          "default": "left"
+        },
+        "radius": {
+          "kind": "int",
+          "min": 0,
+          "max": 48,
+          "default": 0
+        }
+      }
+    },
+    "shape": {
+      "defaultW": 240,
+      "defaultH": 160,
+      "minW": 8,
+      "minH": 8,
+      "props": {
+        "fill": {
+          "kind": "color",
+          "default": "accent-soft"
+        },
+        "radius": {
+          "kind": "int",
+          "min": 0,
+          "max": 400,
+          "default": 12
+        },
+        "opacity": {
+          "kind": "int",
+          "min": 0,
+          "max": 100,
+          "default": 100
+        }
+      }
+    },
+    "divider": {
+      "defaultW": 640,
+      "defaultH": 16,
+      "minW": 8,
+      "minH": 8,
+      "props": {
+        "color": {
+          "kind": "color",
+          "default": "line"
+        },
+        "thickness": {
+          "kind": "int",
+          "min": 1,
+          "max": 12,
+          "default": 1
+        },
+        "orientation": {
+          "kind": "enum",
+          "values": [
+            "horizontal",
+            "vertical"
+          ],
+          "default": "horizontal"
+        }
+      }
+    },
+    "footer": {
+      "defaultW": 698,
+      "defaultH": 24,
+      "minW": 120,
+      "minH": 16,
+      "props": {
+        "text": {
+          "kind": "string",
+          "max": 200,
+          "default": "{{agency}} · {{client}} · {{period}}"
+        },
+        "showPageNumber": {
+          "kind": "bool",
+          "default": true
+        },
+        "color": {
+          "kind": "color",
+          "default": "muted"
+        }
+      }
+    },
+    "kpi": {
+      "defaultW": 216,
+      "defaultH": 128,
+      "minW": 120,
+      "minH": 72,
+      "props": {
+        "metric": {
+          "kind": "enum",
+          "valuesFrom": "metrics",
+          "default": "gsc.clicks"
+        },
+        "label": {
+          "kind": "string",
+          "max": 60,
+          "default": ""
+        },
+        "showDelta": {
+          "kind": "bool",
+          "default": true
+        },
+        "showComparison": {
+          "kind": "bool",
+          "default": true
+        },
+        "showSparkline": {
+          "kind": "bool",
+          "default": true
+        },
+        "variant": {
+          "kind": "enum",
+          "values": [
+            "card",
+            "plain",
+            "accent"
+          ],
+          "default": "card"
+        },
+        "align": {
+          "kind": "enum",
+          "values": [
+            "left",
+            "center"
+          ],
+          "default": "left"
+        }
+      }
+    },
+    "scorecard": {
+      "defaultW": 698,
+      "defaultH": 112,
+      "minW": 200,
+      "minH": 72,
+      "props": {
+        "metrics": {
+          "kind": "enumArray",
+          "valuesFrom": "metrics",
+          "min": 1,
+          "max": 6,
+          "default": [
+            "gsc.clicks",
+            "gsc.impressions",
+            "gsc.ctr",
+            "gsc.position"
+          ]
+        },
+        "showDelta": {
+          "kind": "bool",
+          "default": true
+        },
+        "showComparison": {
+          "kind": "bool",
+          "default": false
+        },
+        "variant": {
+          "kind": "enum",
+          "values": [
+            "card",
+            "plain",
+            "divided"
+          ],
+          "default": "divided"
+        }
+      }
+    },
+    "lineChart": {
+      "defaultW": 698,
+      "defaultH": 280,
+      "minW": 200,
+      "minH": 120,
+      "props": {
+        "series": {
+          "kind": "enum",
+          "values": [
+            "ai.visibility",
+            "ai.mentionRate",
+            "ai.shareOfVoice",
+            "ai.citationRate",
+            "gsc.clicks",
+            "gsc.impressions",
+            "gsc.ctr",
+            "gsc.position"
+          ],
+          "default": "ai.visibility"
+        },
+        "title": {
+          "kind": "string",
+          "max": 80,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "showArea": {
+          "kind": "bool",
+          "default": true
+        },
+        "showLegend": {
+          "kind": "bool",
+          "default": true
+        },
+        "showPoints": {
+          "kind": "bool",
+          "default": false
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "barChart": {
+      "defaultW": 698,
+      "defaultH": 280,
+      "minW": 200,
+      "minH": 120,
+      "props": {
+        "dataset": {
+          "kind": "enum",
+          "values": [
+            "ai.engineVisibility",
+            "ai.competitorMentions",
+            "ai.competitorVisibility",
+            "ai.citedDomains",
+            "gsc.queryClicks",
+            "gsc.monthlyClicks",
+            "gsc.monthlyImpressions"
+          ],
+          "default": "ai.engineVisibility"
+        },
+        "orientation": {
+          "kind": "enum",
+          "values": [
+            "horizontal",
+            "vertical"
+          ],
+          "default": "horizontal"
+        },
+        "limit": {
+          "kind": "int",
+          "min": 1,
+          "max": 20,
+          "default": 8
+        },
+        "title": {
+          "kind": "string",
+          "max": 80,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "showValues": {
+          "kind": "bool",
+          "default": true
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "donut": {
+      "defaultW": 336,
+      "defaultH": 240,
+      "minW": 160,
+      "minH": 120,
+      "props": {
+        "dataset": {
+          "kind": "enum",
+          "values": [
+            "ai.shareOfVoice",
+            "ai.citationsByEngine",
+            "ai.mentionsByEngine"
+          ],
+          "default": "ai.shareOfVoice"
+        },
+        "title": {
+          "kind": "string",
+          "max": 80,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "showLegend": {
+          "kind": "bool",
+          "default": true
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "funnel": {
+      "defaultW": 336,
+      "defaultH": 200,
+      "minW": 160,
+      "minH": 120,
+      "props": {
+        "title": {
+          "kind": "string",
+          "max": 80,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "table": {
+      "defaultW": 698,
+      "defaultH": 320,
+      "minW": 200,
+      "minH": 96,
+      "props": {
+        "dataset": {
+          "kind": "enum",
+          "values": [
+            "gsc.topQueries",
+            "ai.prompts",
+            "ai.competitors",
+            "ai.citations",
+            "ai.sources",
+            "content.top",
+            "content.outcomes",
+            "opportunities"
+          ],
+          "default": "gsc.topQueries"
+        },
+        "columns": {
+          "kind": "enumArray",
+          "values": [
+            "query",
+            "clicks",
+            "impressions",
+            "ctr",
+            "position",
+            "prompt",
+            "visibility",
+            "engines",
+            "brand",
+            "mentions",
+            "citations",
+            "url",
+            "engine",
+            "domain",
+            "answers",
+            "title",
+            "score",
+            "words",
+            "type",
+            "page",
+            "potential"
+          ],
+          "min": 0,
+          "max": 8,
+          "default": []
+        },
+        "limit": {
+          "kind": "int",
+          "min": 1,
+          "max": 50,
+          "default": 10
+        },
+        "title": {
+          "kind": "string",
+          "max": 80,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "density": {
+          "kind": "enum",
+          "values": [
+            "compact",
+            "comfortable"
+          ],
+          "default": "comfortable"
+        },
+        "showRank": {
+          "kind": "bool",
+          "default": false
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "highlights": {
+      "defaultW": 698,
+      "defaultH": 280,
+      "minW": 200,
+      "minH": 96,
+      "props": {
+        "kinds": {
+          "kind": "enumArray",
+          "values": [
+            "win",
+            "competitor",
+            "absence"
+          ],
+          "min": 1,
+          "max": 3,
+          "default": [
+            "win",
+            "competitor",
+            "absence"
+          ]
+        },
+        "limit": {
+          "kind": "int",
+          "min": 1,
+          "max": 6,
+          "default": 3
+        },
+        "title": {
+          "kind": "string",
+          "max": 80,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "nextSteps": {
+      "defaultW": 698,
+      "defaultH": 240,
+      "minW": 200,
+      "minH": 96,
+      "props": {
+        "include": {
+          "kind": "enumArray",
+          "values": [
+            "ai",
+            "seo"
+          ],
+          "min": 1,
+          "max": 2,
+          "default": [
+            "ai",
+            "seo"
+          ]
+        },
+        "limit": {
+          "kind": "int",
+          "min": 1,
+          "max": 10,
+          "default": 5
+        },
+        "title": {
+          "kind": "string",
+          "max": 80,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "engineGrid": {
+      "defaultW": 698,
+      "defaultH": 152,
+      "minW": 200,
+      "minH": 96,
+      "props": {
+        "showCounts": {
+          "kind": "bool",
+          "default": true
+        },
+        "title": {
+          "kind": "string",
+          "max": 80,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    }
+  }
+}

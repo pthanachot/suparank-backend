@@ -77,7 +77,10 @@ describe('writer limits beat the benchmark floors at the approve gate', () => {
 
   it('without constraints the 6 x 250 plan is refused (the bug)', () => {
     const rules = planValidator.validateCompleteness(six, brief).failures.map((f) => f.rule);
-    assert.deepEqual(rules.sort(), ['sections.min', 'wordBudget']);
+    // CE10: no subtopic floor any more, and the word total only warns at
+    // the approve gate (checkPlanForWriting).
+    assert.deepEqual(rules.sort(), ['wordBudget']);
+    assert.equal(planValidator.checkPlanForWriting(six, brief).ok, true);
   });
 
   it('with the parsed constraints it is approvable', () => {

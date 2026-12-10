@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-05T12:34:12Z",
+  "generatedAt": "2026-12-10T07:07:07Z",
   "runner": "writing-engine/seo.Score",
   "drafts": [
     {
@@ -11,8 +11,8 @@
     },
     {
       "name": "balanced-long",
-      "overallScore": 51,
-      "nlpScore": 98,
+      "overallScore": 50,
+      "nlpScore": 95,
       "keywordScore": 100,
       "signals": {
         "FAQ": 100,
@@ -24,37 +24,37 @@
         "Keyword in H1": 100,
         "Keyword in H2": 100,
         "Lists": 100,
-        "NLP Term Coverage": 98,
+        "NLP Term Coverage": 95,
         "Paragraphs": 100,
         "Readability": 100,
         "Subtopic Coverage": 0,
         "Tables": 50,
         "Topic Coverage": 0,
-        "Word Count": 62
+        "Word Count": 50
       }
     },
     {
       "name": "inflected-forms",
       "overallScore": 20,
-      "nlpScore": 40,
+      "nlpScore": 39,
       "keywordScore": 0,
       "signals": {
         "FAQ": 100,
         "H2 Headings": 47,
         "H3 Headings": 0,
         "Images": 0,
-        "Keyword Density": 93,
+        "Keyword Density": 100,
         "Keyword in First 100": 100,
         "Keyword in H1": 0,
         "Keyword in H2": 60,
         "Lists": 0,
-        "NLP Term Coverage": 40,
+        "NLP Term Coverage": 39,
         "Paragraphs": 15,
         "Readability": 100,
         "Subtopic Coverage": 0,
         "Tables": 100,
         "Topic Coverage": 0,
-        "Word Count": 12
+        "Word Count": 11
       }
     },
     {
@@ -78,12 +78,12 @@
         "Subtopic Coverage": 0,
         "Tables": 100,
         "Topic Coverage": 0,
-        "Word Count": 13
+        "Word Count": 12
       }
     },
     {
       "name": "unicode-headings",
-      "overallScore": 40,
+      "overallScore": 42,
       "nlpScore": 63,
       "keywordScore": 100,
       "signals": {
@@ -91,7 +91,7 @@
         "H2 Headings": 47,
         "H3 Headings": 0,
         "Images": 0,
-        "Keyword Density": 100,
+        "Keyword Density": 52,
         "Keyword in First 100": 100,
         "Keyword in H1": 100,
         "Keyword in H2": 60,
@@ -102,13 +102,13 @@
         "Subtopic Coverage": 0,
         "Tables": 100,
         "Topic Coverage": 0,
-        "Word Count": 11
+        "Word Count": 10
       }
     },
     {
       "name": "tables-heavy",
-      "overallScore": 36,
-      "nlpScore": 71,
+      "overallScore": 43,
+      "nlpScore": 75,
       "keywordScore": 100,
       "signals": {
         "FAQ": 100,
@@ -120,13 +120,13 @@
         "Keyword in H1": 100,
         "Keyword in H2": 60,
         "Lists": 0,
-        "NLP Term Coverage": 71,
+        "NLP Term Coverage": 75,
         "Paragraphs": 15,
         "Readability": 100,
         "Subtopic Coverage": 0,
         "Tables": 50,
         "Topic Coverage": 0,
-        "Word Count": 12
+        "Word Count": 11
       }
     },
     {
@@ -156,7 +156,7 @@
     {
       "name": "keyword-stuffed",
       "overallScore": 20,
-      "nlpScore": 22,
+      "nlpScore": 20,
       "keywordScore": 100,
       "signals": {
         "FAQ": 100,
@@ -168,13 +168,13 @@
         "Keyword in H1": 100,
         "Keyword in H2": 100,
         "Lists": 0,
-        "NLP Term Coverage": 22,
+        "NLP Term Coverage": 20,
         "Paragraphs": 10,
         "Readability": 100,
         "Subtopic Coverage": 0,
         "Tables": 100,
         "Topic Coverage": 0,
-        "Word Count": 7
+        "Word Count": 6
       }
     },
     {
@@ -198,13 +198,13 @@
         "Subtopic Coverage": 0,
         "Tables": 100,
         "Topic Coverage": 0,
-        "Word Count": 9
+        "Word Count": 7
       }
     },
     {
       "name": "links-images",
-      "overallScore": 20,
-      "nlpScore": 53,
+      "overallScore": 36,
+      "nlpScore": 56,
       "keywordScore": 100,
       "signals": {
         "FAQ": 100,
@@ -216,7 +216,7 @@
         "Keyword in H1": 100,
         "Keyword in H2": 60,
         "Lists": 0,
-        "NLP Term Coverage": 53,
+        "NLP Term Coverage": 56,
         "Paragraphs": 50,
         "Readability": 100,
         "Subtopic Coverage": 0,

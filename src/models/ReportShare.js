@@ -11,6 +11,10 @@ const mongoose = require('mongoose');
  * reportPdfService so headless Chrome can load the public report page —
  * they are excluded from user-facing "is this report shared?" queries and
  * from revocation, and are deleted right after the PDF renders.
+ *
+ * `designId` (Report Builder) binds the link to one ReportDesign, so the
+ * public page and the PDF render that layout. The id never leaves the
+ * server: the public payload carries only the design's { name, doc }.
  */
 const reportShareSchema = new mongoose.Schema(
   {
@@ -46,6 +50,14 @@ const reportShareSchema = new mongoose.Schema(
       default: null,
     },
     internal: { type: Boolean, default: false },
+    // Report Builder: the design (layout) this link renders. null = the
+    // classic layout. resolvePublicReport loads it only from the share's own
+    // workspace; a design deleted later falls back to the classic layout.
+    designId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ReportDesign',
+      default: null,
+    },
   },
   { timestamps: true }
 );

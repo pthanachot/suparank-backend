@@ -2604,6 +2604,18 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
     } else if (prevComparable && (stats.newUrls > 0 || stats.removedUrls > 0 || stats.errors > prevErrors)) {
       await notifyCrawlOutcome(sitemap, { kind: 'changes', trigger, stats, rows: crawlPages });
     }
+    // IndexNow (ints/SPEC.md decision 11b): same baseline rule as the alerts.
+    // F3: a "new" row is new content only when the previous crawl saw the
+    // whole site with the same page cap (so the same sitemap budget). After a
+    // cap change, or when the previous crawl was cut by its cap or skipped
+    // sitemap files, a "new" row may be an old page checked for the first
+    // time: then only pages whose lastmod is later than the previous crawl go.
+    if (!crawlBlocked && prevComparable) {
+      const sameReach = prevRun.stats.maxPages === maxPages
+        && prevRun.stats.truncated === false
+        && prevRun.stats.totalDiscoveredIsExact !== false;
+      notifyIndexNow(sitemap, crawlPages, previousPages, keyOf, { newIsNew: sameReach, prevCrawledAt: prevRun.crawledAt || null });
+    }
     return stats;
   } catch (err) {
     if (err && err.lostRun) {
@@ -2631,6 +2643,55 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
       await notifyCrawlOutcome(sitemap, { kind: 'failed', trigger, reason: 'The crawl stopped because of an unexpected problem on our side.' });
     }
     return null;
+  }
+}
+
+// ─── IndexNow hand-off (ints/SPEC.md decision 11b) ──────────────────────────
+
+const INDEXNOW_MAX_URLS_PER_CRAWL = 1000;
+
+/** True when sitemap lastmod `now` is a later moment than `before`. */
+function lastmodMovedForward(now, before) {
+  if (!now || !before) return false;
+  const a = Date.parse(now);
+  const b = Date.parse(before);
+  return Number.isFinite(a) && Number.isFinite(b) && a > b;
+}
+
+/**
+ * Hand the new and changed (lastmod moved forward) live pages of a finished
+ * crawl to indexNowService, which checks the workspace's opt-in. At most
+ * 1,000 URLs, new ones first. Fire-and-forget: never throws, never waits.
+ *
+ * F3: `newIsNew` false (the two crawls did not reach the same pages) sends a
+ * "new" row only when its sitemap lastmod is later than `prevCrawledAt`;
+ * an old, unchanged page seen for the first time is never sent.
+ */
+function notifyIndexNow(sitemap, crawlPages, previousPages, keyOf, { newIsNew = true, prevCrawledAt = null } = {}) {
+  try {
+    const before = new Map(previousPages.map((p) => [keyOf(p.url), p.lastmod || null]));
+    const live = crawlPages.filter((p) => p.fetchStatus === 'ok' && !p.noindex);
+    const prevAt = prevCrawledAt ? new Date(prevCrawledAt).toISOString() : null;
+    const newUrls = live.filter((p) => p.diffStatus === 'new')
+      .filter((p) => newIsNew || lastmodMovedForward(p.lastmod, prevAt))
+      .slice(0, INDEXNOW_MAX_URLS_PER_CRAWL)
+      .map((p) => p.url);
+    const changedUrls = live
+      .filter((p) => p.diffStatus === 'unchanged' && lastmodMovedForward(p.lastmod, before.get(keyOf(p.url))))
+      .slice(0, INDEXNOW_MAX_URLS_PER_CRAWL - newUrls.length)
+      .map((p) => p.url);
+    if (!newUrls.length && !changedUrls.length) return;
+    // Most workspaces never turn on sitemap auto-submit: one indexed lookup
+    // first, and the IndexNow service (with its models) is only touched when
+    // a site of this workspace asked for it.
+    const IndexNowConfig = require('../models/IndexNowConfig');
+    IndexNowConfig.exists({ workspaceId: sitemap.workspaceId, 'autoSubmit.sitemap': true })
+      .then((hit) => (hit
+        ? require('./indexNowService').onSitemapChanges({ workspaceId: sitemap.workspaceId, sitemapId: sitemap._id, newUrls, changedUrls })
+        : null))
+      .catch(() => {});
+  } catch (err) {
+    console.error('[sitemap-crawler] IndexNow hand-off failed (non-fatal):', err.message);
   }
 }
 
@@ -3023,6 +3084,7 @@ module.exports = {
     backoffNextCrawl, countActiveCrawls, MAX_SITEMAP_DOCS, MAX_SITEMAP_DEPTH, MAX_SITEMAP_SEEDS,
     readBodyLimited, readBodyText, gunzipLimited, isTransientSitemapFailure, detectChallengeHeaders,
     sitemapUrlBudget, MAX_SITEMAP_BYTES, MAX_HTML_BYTES, MAX_ROBOTS_BYTES, MAX_INDEX_CHILDREN, MAX_URL_CHARS,
+    notifyIndexNow, lastmodMovedForward,
   },
   __setTestDeps,
   __resetTestDeps,

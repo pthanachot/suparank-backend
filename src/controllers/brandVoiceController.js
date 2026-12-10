@@ -45,7 +45,7 @@ function enforcedVoice(found) {
 // lists, perspective and sentence style, and repaired once when a banned word
 // survives. The samples and the test box use the workspace's own topic.
 const {
-  checkVoiceOutput, buildRepairPrompt, pronounBan, ownWordsKeptLine,
+  checkVoiceOutput, buildRepairPrompt, pronounBan, ownWordsKeptLine, tidyVocabulary,
 } = require('../services/voiceOutputCheck');
 const { workspaceTopic, genericTextFor, sampleRequestFor } = require('../services/workspaceTopic');
 // Round 4 (M5, M8): the client's facts a test rewrite must keep.
@@ -461,7 +461,11 @@ function validateAvatarInput(body) {
 // fact to fit one in. A test must show every always-use word (round 3 trace,
 // N5): its prompt asks for each one at least once and never says "leave it
 // out" (the two lines used to contradict each other).
-const USE_WHERE_THEY_FIT = 'Use the always-use words where they fit what the text says. Never add a sentence or a claim just to fit one in.';
+// ce10 (agency report, Dec 10): both test rewrites packed all 9 always-use
+// words into three paragraphs and added features the source never named
+// ("study guides", "spaced repetition"). The words are optional now: at most
+// once each, only for something the text already talks about, plain words.
+const USE_WHERE_THEY_FIT = 'Always-use words are optional. Use one only where the text already talks about that thing, at most once each, as a plain word (never in quotation marks). Leaving most of them out is fine. Never add a sentence, a feature or a claim just to fit one in.';
 
 function sharedVoiceRules({ mustUse }) {
   return [
@@ -487,6 +491,8 @@ function rulesFromSettings(settings) {
     humor: s.humor,
     useWords: normalizeWordList(s.useWords),
     avoidWords: normalizeWordList(s.avoidWords),
+    // ce10: the habits a short sample can show (questions as headings, short paragraphs).
+    habits: Array.isArray(s.formattingHabits) ? [...s.formattingHabits] : [],
   };
 }
 
@@ -531,7 +537,8 @@ function wordListRules(rules, { mustUse }) {
   }
   if (use.length && mustUse) {
     // Round 4 (M5): no longer "work each of these in at least once".
-    lines.push(`Always-use words: ${use.map((w) => `"${w}"`).join(', ')}. Use them where they fit what the text says. Never add a sentence or a claim just to fit one in.`);
+    // ce10: listed as plain words (a quoted list was copied with its quotes).
+    lines.push(`Optional always-use words: ${use.join(', ')}. Use one only where the text already talks about that thing, at most once each, never in quotation marks. Never add a sentence, a feature or a claim just to fit one in.`);
   }
   return lines;
 }
@@ -572,6 +579,7 @@ RULES:
 - ${task}
 - ${sharedVoiceRules({ mustUse: true }).join('\n- ')}
 - Keep every fact the user's text states, and add none. No new features, prices, comparisons, offers or claims, not even softer ones (if the text says "costs less than most competitors", do not turn it into "better value" or "superior").
+- Keep every concrete subject, name, example and number the user's text gives (if it lists "calculus, organic chemistry and physics", all three stay). Mention no feature, method, product or subject the user's text does not mention.
 - Follow the tone, perspective, sentence style and formatting habits exactly.
 - Use Markdown only for formatting the voice asks for (bold, headings, numbered lists). Separate paragraphs with a blank line.
 - Keep it under ${MAX_TEST_WORDS + 50} words.${extra.length ? `\n- ${extra.join('\n- ')}` : ''}
@@ -894,9 +902,14 @@ async function checkAndRepair({ text, guide, rules, inputWords, input, signal, c
   const withFacts = (check, out) => ({
     ...check, facts: { total, missing: input ? missingFacts(input, out) : [] }, repairedWords: [], repairedFacts: [],
   });
-  const check = withFacts(checkVoiceOutput(text, rules, { inputWords }), text);
+  // ce10: brand words never in quotation marks, never twice in a row
+  // (deterministic, before the check; the page gets the tidied text).
+  const tidy = tidyVocabulary(text, rules?.useWords, input);
+  const tidied = tidy.text !== text;
+  text = tidy.text;
+  const check = withFacts(checkVoiceOutput(text, rules, { inputWords, input }), text);
   if (check.bannedFound.length === 0 && check.facts.missing.length === 0) {
-    return { text, check, repaired: false, repairFailed: false };
+    return { text, check, repaired: false, repairFailed: false, tidied };
   }
   if (onRepairStart) onRepairStart(check.bannedFound, check.facts.missing);
   let fixed = '';
@@ -907,8 +920,9 @@ async function checkAndRepair({ text, guide, rules, inputWords, input, signal, c
   } catch (err) {
     console.error('[brand-voice] repair pass failed:', err.message);
   }
-  if (!fixed) return { text, check, repaired: false, repairFailed: true };
-  const fixedCheck = withFacts(checkVoiceOutput(fixed, rules, { inputWords }), fixed);
+  if (!fixed) return { text, check, repaired: false, repairFailed: true, tidied };
+  fixed = tidyVocabulary(fixed, rules?.useWords, input).text;
+  const fixedCheck = withFacts(checkVoiceOutput(fixed, rules, { inputWords, input }), fixed);
   const tooShort = fixedCheck.sentences.words < Math.floor(check.sentences.words * 0.6);
   const banned0 = bannedHits(check);
   const banned1 = bannedHits(fixedCheck);
@@ -917,7 +931,7 @@ async function checkAndRepair({ text, guide, rules, inputWords, input, signal, c
   const notWorse = banned1 <= banned0 && lost1 <= lost0;
   const better = banned1 < banned0 || lost1 < lost0;
   if (tooShort || !notWorse || !better) {
-    return { text, check, repaired: false, repairFailed: true };
+    return { text, check, repaired: false, repairFailed: true, tidied };
   }
   const stillBanned = new Set(fixedCheck.bannedFound.map((b) => b.word));
   const stillLost = new Set(fixedCheck.facts.missing);
@@ -1118,7 +1132,7 @@ async function storeSampleRun(avatar, workspaceId) {
  */
 async function writeSamplesInBackground(avatar, plan, workspaceId) {
   try {
-    const { topic, source: topicSource } = await workspaceTopic(workspaceId);
+    const { topic, source: topicSource } = await workspaceTopic(workspaceId, { avatar });
     const result = await generateAvatarPreviews(avatar, plan.context, { rules: plan.rules, topic, topicSource, voice: plan.voice });
     if (result === 'success') avatar.previewSourceHash = plan.contextHash;
   } catch (err) {
@@ -1554,7 +1568,7 @@ async function runVoiceTest(req, res, { systemPrompt, input, metadata, rules = n
           },
           onRepairStart: (banned, lostFacts) => send({ type: 'repairing', words: banned.map((b) => b.word), facts: lostFacts || [] }),
         });
-        if (outcome.repaired) send({ type: 'replace', text: outcome.text });
+        if (outcome.repaired || outcome.tidied) send({ type: 'replace', text: outcome.text });
         send({ type: 'voice_check', check: outcome.check, repaired: outcome.repaired, repairFailed: outcome.repairFailed });
       } catch (err) {
         console.error('[brand-voice] voice check failed:', err.message);
@@ -2206,7 +2220,10 @@ const toggleAvatar = async (req, res) => {
     // Tracer fix: the switch sends the state it shows ({ active }), so a stale
     // tab can't flip a writer back (as the voice toggle). No body: flip, for
     // older clients.
+    const wasOn = avatar.active === true;
     avatar.active = typeof req.body?.active === 'boolean' ? req.body.active : !avatar.active;
+    // CE10 Major 8: the writer switched on last is the one new articles get.
+    if (avatar.active && !wasOn) avatar.activatedAt = new Date();
     await avatar.save();
     res.json({ avatar });
   } catch (err) {

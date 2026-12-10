@@ -86,6 +86,12 @@ connectDB()
       if (n > 0) console.log(`[startup] recovered ${n} interrupted sitemap crawl(s)`);
     });
 
+    // IndexNow: URLs queued during a 429 pause (or held at the daily cap)
+    // live in the DB; set their send timers again after a restart. Never throws.
+    require('./services/indexNowService').resumePendingFlushes().then((n) => {
+      if (n > 0) console.log(`[startup] rescheduled queued IndexNow addresses for ${n} site(s)`);
+    });
+
     // Recover analyses stranded mid-run by a restart. A content doc sits at
     // 'analyzing' for the minutes the engine pipeline takes, and every re-run
     // route 409s while it reads that way — so without this sweep an interrupted
@@ -112,6 +118,21 @@ connectDB()
       if (n > 0) console.log(`[startup] citabilityAtDone backfilled on ${n} done article(s)`);
     } catch (e) {
       console.error('[startup] citabilityAtDone backfill failed:', e.message);
+    }
+
+    // D2: the {email,type} index on VerificationCode became unique (it makes
+    // the resend throttle atomic). Dedupe old rows and rebuild it.
+    try {
+      const removed = await require('./models/VerificationCode').ensureUniqueIndex();
+      if (removed > 0) console.log(`[startup] removed ${removed} duplicate verification code row(s)`);
+    } catch (e) {
+      console.error('[startup] VerificationCode index sync failed:', e.message);
+    }
+    // V-BA-3: the daily code budget relies on its unique {email,type} index.
+    try {
+      await require('./models/CodeAttemptBudget').syncIndexes();
+    } catch (e) {
+      console.error('[startup] CodeAttemptBudget index sync failed:', e.message);
     }
 
     // F4-13: refund orphaned pending CreditTransactions. When a scan crashes
@@ -181,7 +202,13 @@ if (!process.env.STRIPE_CONNECT_WEBHOOK_SECRET) {
 // off. Stripe webhooks are mounted above this middleware and bypass it entirely.
 app.use(require('./middleware/maintenanceGate'));
 
-// Body parsing
+// Body parsing. D10: small limits on prefixes that never need big bodies,
+// mounted first; body-parser skips a body that is already parsed (req._body),
+// so the global 10mb parser below does not re-read them.
+app.use(['/api/auth', '/api/invites'], express.json({ limit: '32kb' }));
+app.use(['/api/auth', '/api/invites'], express.urlencoded({ extended: true, limit: '32kb' }));
+// /api/users carries avatar data URLs (D11 caps new ones at 300 KB decoded).
+app.use('/api/users', express.json({ limit: '3mb' }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
@@ -205,7 +232,8 @@ app.use((req, res, next) => {
     const ms = Date.now() - t0;
     if (ms >= REQUEST_TIMING_MIN_MS) {
       const db = req._srTiming ? ` db=${req._srTiming.dbMs.toFixed(0)}ms/${req._srTiming.dbOps}q` : '';
-      console.log(`[timing] ${req.method} ${req.originalUrl} ${res.statusCode} ${ms}ms${db}`);
+      // Path only: the query string can carry a reset token.
+      console.log(`[timing] ${req.method} ${String(req.originalUrl || '').split('?')[0]} ${res.statusCode} ${ms}ms${db}`);
     }
   });
   next();
@@ -265,11 +293,32 @@ app.use('/api/workspace', aiTrackerRoutes);
 app.use('/api/workspace', keywordRoutes);
 app.use('/api/workspace', brandVoiceRoutes);
 app.use('/api/workspace', sitesRoutes);
+// GA4, Bing Webmaster Tools and IndexNow (Sites integrations, see ints/SPEC.md)
+app.use('/api/workspace', require('./routes/ga4Routes'));
+app.use('/api/workspace', require('./routes/bingRoutes'));
+app.use('/api/workspace', require('./routes/indexNowRoutes'));
 app.use('/api/workspace', sitemapRoutes);
-// Static GSC OAuth callback (Google redirects here — workspace number is in the state param)
+// Static GSC OAuth callback (Google redirects here — workspace number is in the state param).
+// The org comes from the signed state; the controller checks the state's
+// signature, expiry, X-GSC-Nonce, user, and that the caller is still an
+// org-wide manager of that org (SPEC decision 6).
 const { authenticateToken: authForGsc } = require('./middleware/auth');
 const sitesController = require('./controllers/sitesController');
 app.get('/api/gsc/callback', authForGsc, sitesController.handleGscCallback);
+// Bing Webmaster Tools OAuth callback (Microsoft redirects to the Next route
+// /api/bing/callback, which forwards here with the session and X-Bing-Nonce).
+// Same checks as GSC: signed state (product 'bing'), nonce, same user, still
+// an org-wide manager of the state's org.
+app.get('/api/bing/callback', authForGsc, require('./controllers/bingController').handleOAuthCallback);
+// S13: unauthenticated on purpose (the browser may have no platform session
+// yet). Verifies the state's HMAC and returns only { returnOrigin, workspaceNumber }.
+app.get('/api/gsc/state-origin', sitesController.getStateOrigin);
+// S13: also unauthenticated (called by the platform callback route). Exchanges
+// the code on the platform host and returns a single-use ticket, so only the
+// ticket, never the code, goes to the tenant host. The tenant callback claims
+// it through GET /api/gsc/callback?ticket= with the session and nonce.
+// OFF by default (decision 23 revised): 404 unless GSC_WHITELABEL_TICKET_HOP=1.
+app.post('/api/gsc/hop', sitesController.gscHop);
 app.use('/api/workspace', workspaceRoutes);
 app.use('/api/workspaces', workspaceCrudRoutes);
 app.use('/api/org', orgRoutes);
@@ -516,17 +565,35 @@ cron.schedule(cronSchedule, async () => {
 // Phase 2 (client reports): pre-sweep, gscService.refreshSiteStats ran ONLY
 // on user-triggered Sites-page visits — a workspace nobody opened all month
 // reached the monthly report cron with stale snapshotStats and no
-// GscPeriodStat row for the closing month. Due-ness honors per-site
-// syncFrequency; the persistData opt-out is enforced inside refreshSiteStats.
+// GscPeriodStat row for the closing month. Due-ness uses the site's sync
+// frequency capped by the org's CURRENT plan (SPEC decisions 11 and 17);
+// locked, over-limit, disconnected, needs-reconnect and storage-off sites are
+// skipped, at most 4 run at once, and failures are counted separately.
 const gscServiceForCron = require('./services/gscService');
 cron.schedule(cronSchedule, async () => {
   try {
-    const result = await gscServiceForCron.sweepDueSiteStats();
-    if (result.due > 0) {
-      console.log(`[cron] gsc stats sweep: refreshed ${result.refreshed}/${result.due} due site(s)`);
+    const result = (await gscServiceForCron.sweepDueSiteStats()) || {};
+    if (result.due > 0 || result.failed > 0) {
+      console.log(
+        `[cron] gsc stats sweep: refreshed ${result.refreshed || 0}/${result.due || 0} due site(s), ` +
+        `failed ${result.failed || 0}, skipped ${result.skipped || 0}`
+      );
     }
   } catch (err) {
     console.error('[cron] gsc stats sweep error:', err.message);
+  }
+});
+
+// S13 (decision 23 revised): white-label tickets nobody claimed within 10
+// minutes are discarded every 10 minutes, revoking the grant only when no
+// org's connection uses the same Google account. Cheap when the hop is off
+// (no rows).
+cron.schedule('*/10 * * * *', async () => {
+  try {
+    const n = await sitesController.discardExpiredPendingGrants();
+    if (n > 0) console.log(`[cron] gsc: discarded ${n} unclaimed white-label grant(s)`);
+  } catch (err) {
+    console.error('[cron] gsc pending grant cleanup error:', err.message);
   }
 });
 
@@ -596,35 +663,36 @@ cron.schedule(cronSchedule, async () => {
   }
 });
 
-// ─── Monthly workspace reports (Phase 14) ───────────────────────────────────
-// 1st of each month at 03:30 UTC: for every org on a PAID tier
-// (active/trialing Subscription), generate the previous month's snapshot for
-// each workspace (if missing) and email the org owner + client-role workspace
-// members a fresh 90-day share link. Dedupe marker: reportEmailedAt on the
-// snapshot — emails go out whenever it is null (manual generation must not
-// suppress the monthly email; a crash between generate and email retries on
-// the next run), and re-runs (deploy/restart on the 1st) never double-send.
-// Phase 9: the job body lives in services/monthlyReportService so the full
-// chain (generate → share → email → dedupe marker) is unit-tested.
+// ─── Monthly report email (Report Builder v2) — hourly tick ─────────────────
+// Replaces the 1st-of-month 03:30 job. Every hour at :20 UTC (after the
+// 03:00 sweeps), monthlyReportService.tick() prepares each paid workspace's
+// report the day before its send day (default the 4th at 13:00 UTC, so the
+// Search Console month is complete), emails the agency a review digest,
+// then sends on the day. Hourly gives catch-up after downtime. Every step is
+// a compare-and-set on ReportDelivery, so two instances overlapping during a
+// deploy never send twice; the flag below only stops one instance from
+// stacking its own ticks.
+// timezone MUST be UTC: the period and send-time math is UTC.
 const monthlyReportServiceForCron = require('./services/monthlyReportService');
-
-// timezone MUST be UTC: previousPeriod() is UTC month math. If this job
-// fired in server-local time on a UTC+N box, midnight-local on the 1st is
-// still the PREVIOUS month in UTC — previousPeriod() would compute the wrong
-// month, collide with the already-emailed snapshot, and silently skip every
-// workspace forever.
-cron.schedule('30 3 1 * *', async () => {
+let reportEmailTickRunning = false;
+cron.schedule('20 * * * *', async () => {
+  if (reportEmailTickRunning || require('mongoose').connection.readyState !== 1) return;
+  reportEmailTickRunning = true;
   try {
-    const r = await monthlyReportServiceForCron.runMonthlyReports();
-    if (r.orgs > 0) {
+    const r = await monthlyReportServiceForCron.tick({ now: new Date() });
+    const busy = r.created + r.legacy + r.prepared + r.digests + r.emailed + r.emailFailures + r.expired + r.failures;
+    if (busy > 0) {
       console.log(
-        `[cron] monthly reports (${r.period}): ${r.emailed} email(s) sent, ` +
-          `${r.generated} generated, ${r.skippedAlreadyEmailed} already emailed, ` +
-          `${r.failures} failure(s) across ${r.orgs} paid org(s)`
+        `[cron] report email (${r.period}): ${r.created} created, ${r.legacy} already sent, ` +
+          `${r.prepared} prepared (${r.readyForReview} to review), ${r.digests} digest(s), ` +
+          `${r.emailed} email(s) sent, ${r.emailFailures} failed, ${r.uncertain} uncertain, ` +
+          `${r.blocked} held for approval, ${r.expired} expired, ${r.failures} failure(s)`
       );
     }
   } catch (err) {
-    console.error('[cron] monthly report scheduler error:', err.message);
+    console.error('[cron] report email tick error:', err.message);
+  } finally {
+    reportEmailTickRunning = false;
   }
 }, { timezone: 'Etc/UTC' });
 
@@ -831,6 +899,10 @@ app.use((err, req, res, _next) => {
     });
   }
 
+  // body-parser: over the per-prefix limit (D10).
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request body too large', code: 'PAYLOAD_TOO_LARGE' });
+  }
   console.error('Error:', err.message);
   res.status(err.status || 500).json({
     status: 'error',

@@ -187,6 +187,7 @@ describe('call-to-action colour', () => {
     'member_invite',
     'topup_requested',
     'monthly_report',
+    'report_review_ready',
     'scan_completed',
   ];
 

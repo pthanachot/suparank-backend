@@ -58,7 +58,9 @@ async function grantOrgFreeCredits(userId, orgId) {
  * @throws if it cannot complete after BOOTSTRAP_MAX_RETRIES.
  */
 async function bootstrapNewUser(userId, displayName) {
-  const orgName = displayName ? `${displayName}'s Organization` : 'My Organization';
+  // Organization.name maxlength is 100; "'s Organization" adds 15 (V-PF-8).
+  const base = String(displayName || '').trim().slice(0, 85);
+  const orgName = base ? `${base}'s Organization` : 'My Organization';
 
   let result = null;
   let lastErr = null;

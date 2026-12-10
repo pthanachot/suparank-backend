@@ -38,11 +38,13 @@ const ID_PARAMS = [
   'avatarId',
   'brandVoiceId',
   'competitorId',
+  'designId', // ReportDesign (Report Builder)
   'historyId',
   'monitorId',
   'promptId',
   'siteId',
   'sitemapId',
+  'templateId', // OrgReportTemplate (Report Builder agency templates)
   'uploadId',
   // Org / user / admin
   'domainId',

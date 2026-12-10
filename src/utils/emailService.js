@@ -1,6 +1,17 @@
 const nodemailer = require('nodemailer');
 
+// Pooled connections with bounded timeouts. nodemailer's defaults (no pool,
+// 2 min connect, 10 min socket) let one slow relay hold a request for minutes.
+const SMTP_TIMEOUTS = {
+  pool: true,
+  maxConnections: 3,
+  connectionTimeout: 10000,
+  greetingTimeout: 10000,
+  socketTimeout: 20000,
+};
+
 const transporter = nodemailer.createTransport({
+  ...SMTP_TIMEOUTS,
   host: process.env.EMAIL_HOST,
   port: parseInt(process.env.EMAIL_PORT) || 587,
   secure: false,
@@ -15,6 +26,7 @@ const transporter = nodemailer.createTransport({
 const supportTransporter =
   process.env.SUPPORT_SMTP_HOST
     ? nodemailer.createTransport({
+        ...SMTP_TIMEOUTS,
         host: process.env.SUPPORT_SMTP_HOST,
         port: parseInt(process.env.SUPPORT_SMTP_PORT) || 587,
         secure: false,
@@ -32,27 +44,25 @@ transporter.verify().then(() => {
   console.error('[email] SMTP connection failed:', err.message);
 });
 
-/**
- * Send an email.
- *
- * `orgId` (optional) makes the FROM identity tenant-aware (Phase 11):
- * a white-label org with a verified sender domain sends as
- * "Their Name <no-reply@their-domain>"; a custom from-name without a
- * verified domain sends as "Their Name <platform address>". Resolution is
- * fail-open — identity problems fall back to the platform default and the
- * email still goes out.
- */
 const SUPPORT_ADDRESS = 'support@suparank.ai';
 
-/**
- * The bare address of a single `to` ("a@b.co" or "Name <a@b.co>"),
- * lowercased; '' for anything else (arrays, lists).
- */
-function bareAddress(to) {
-  if (typeof to !== 'string') return '';
-  const v = to.trim();
-  const m = /<([^<>]*)>\s*$/.exec(v);
-  return (m ? m[1] : v).trim().toLowerCase();
+// One recipient only (D14). nodemailer splits comma/semicolon lists and parses
+// display names, groups and comments, so any of those characters in a
+// user-supplied address would fan one send out to many inboxes.
+function isSingleRecipient(to) {
+  if (typeof to !== 'string') return false;
+  if (to.length === 0 || to.length > 320) return false;
+  if (/[\s,;:<>()"\\[\]]/.test(to)) return false;
+  const at = to.indexOf('@');
+  return at > 0 && at === to.lastIndexOf('@') && at < to.length - 1;
+}
+
+// a***@example.com: enough to correlate a log line, not a mailing list.
+function maskEmail(to) {
+  const s = String(to || '');
+  const at = s.lastIndexOf('@');
+  if (at < 1) return '***';
+  return `${s[0]}***${s.slice(at)}`;
 }
 
 /**
@@ -72,7 +82,32 @@ function buildFrom(fromName, fromEmail) {
   return { name: String(name).replace(/[\r\n]+/g, ' ').trim(), address: String(address).trim() };
 }
 
+/**
+ * Send an email.
+ *
+ * `orgId` (optional) makes the FROM identity tenant-aware (Phase 11):
+ * a white-label org with a verified sender domain sends as
+ * "Their Name <no-reply@their-domain>"; a custom from-name without a
+ * verified domain sends as "Their Name <platform address>". Resolution is
+ * fail-open — identity problems fall back to the platform default and the
+ * email still goes out.
+ *
+ * `headers` (optional) adds extra mail headers, e.g. List-Unsubscribe and
+ * List-Unsubscribe-Post for the monthly report email (RFC 8058). String
+ * values only, CR/LF stripped (no header injection); they never replace
+ * X-Mailin-track.
+ *
+ * `fromEmail` (optional, the newsletter's sender) overrides the address;
+ * `messageId` (optional) sets the Message-ID so Brevo webhook events can be
+ * matched back to the newsletter send.
+ */
 const sendEmail = async ({ to, subject, html, text, fromName, fromEmail, replyTo, orgId, headers, messageId }) => {
+  if (!isSingleRecipient(to)) {
+    const err = new Error('Refusing to send: recipient must be a single email address');
+    err.code = 'INVALID_RECIPIENT';
+    console.error('[email] refused a send with an invalid recipient');
+    throw err;
+  }
   let from = buildFrom(fromName, fromEmail);
 
   if (orgId) {
@@ -84,9 +119,9 @@ const sendEmail = async ({ to, subject, html, text, fromName, fromEmail, replyTo
   }
 
   // Use privateemail SMTP when sending to support@suparank.ai (SPF workaround).
-  // Exact address match: a substring test let a public signup such as
-  // "support@suparank.ai.example.com" route newsletter mail through it.
-  const useSupportTransport = Boolean(supportTransporter) && bareAddress(to) === SUPPORT_ADDRESS;
+  // Exact match only: a substring test let any address containing it switch
+  // the sending identity.
+  const useSupportTransport = !!supportTransporter && to.trim().toLowerCase() === SUPPORT_ADDRESS;
 
   // Derive the text/plain alternative unless the caller supplied one. Every
   // email here was HTML-only before this, which is a spam-score penalty on a
@@ -101,6 +136,21 @@ const sendEmail = async ({ to, subject, html, text, fromName, fromEmail, replyTo
       console.error('[email] text/plain derivation failed:', err.message);
     }
   }
+
+  const extraHeaders = {};
+  if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
+    for (const [name, value] of Object.entries(headers)) {
+      if (typeof value !== 'string' || !/^[A-Za-z0-9-]+$/.test(name)) continue;
+      if (name.toLowerCase() === 'x-mailin-track') continue;
+      extraHeaders[name] = value.replace(/[\r\n]+/g, ' ').trim();
+    }
+  }
+  const allHeaders = {
+    ...extraHeaders,
+    // Brevo adds an open-tracking pixel and rewrites every link through
+    // sendibt3.com unless told otherwise (see below).
+    ...(!useSupportTransport && { 'X-Mailin-track': '0' }),
+  };
 
   const mailOptions = {
     from: useSupportTransport ? `SupaRank <${process.env.SUPPORT_SMTP_USER}>` : from,
@@ -117,26 +167,17 @@ const sendEmail = async ({ to, subject, html, text, fromName, fromEmail, replyTo
     // redirect domain inside security mail, two alt-less images, and ~1.3
     // SpamAssassin points (measured on mail-tester, 2026-08-11). Brevo-specific
     // header, so it is left off the privateemail support transport.
-    //
-    // Caller `headers` (the newsletter's List-Unsubscribe pair) are merged
-    // in, but cannot turn Brevo tracking back on: the newsletter does its own
-    // open/click tracking through signed SupaRank URLs.
-    ...((headers || !useSupportTransport) && {
-      headers: {
-        ...(headers || {}),
-        ...(!useSupportTransport && { 'X-Mailin-track': '0' }),
-      },
-    }),
+    ...(Object.keys(allHeaders).length > 0 && { headers: allHeaders }),
     ...(messageId && { messageId }),
   };
 
   try {
     const transport = useSupportTransport ? supportTransporter : transporter;
     const info = await transport.sendMail(mailOptions);
-    console.log(`Email sent to ${to}: ${info.messageId}`);
+    console.log(`Email sent to ${maskEmail(to)}: ${info.messageId}`);
     return info;
   } catch (error) {
-    console.error(`Failed to send email to ${to}:`, error.message);
+    console.error(`Failed to send email to ${maskEmail(to)}:`, error.message);
     throw error;
   }
 };
@@ -183,4 +224,12 @@ const sendPasswordResetCodeEmail = async (email, code) => {
   });
 };
 
-module.exports = { sendEmail, sendVerificationCodeEmail, sendPasswordResetCodeEmail, buildFrom, bareAddress };
+module.exports = {
+  sendEmail,
+  sendVerificationCodeEmail,
+  sendPasswordResetCodeEmail,
+  isSingleRecipient,
+  maskEmail,
+  buildFrom,
+  _transporter: transporter,
+};

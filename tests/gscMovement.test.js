@@ -27,11 +27,16 @@ const orig = {};
 test.beforeEach(() => {
   orig.findByNumber = Content.findByNumber;
   orig.siteFindOne = Site.findOne;
+  orig.siteFind = Site.find;
   orig.getKeywordPosition = gscService.getKeywordPosition;
+  // Sites fix L10: a legacy snapshot whose site is gone falls back to the
+  // workspace's unlocked sites (gscSiteResolver). None by default.
+  Site.find = () => ({ sort: () => ({ lean: async () => [] }) });
 });
 test.afterEach(() => {
   Content.findByNumber = orig.findByNumber;
   Site.findOne = orig.siteFindOne;
+  Site.find = orig.siteFind;
   gscService.getKeywordPosition = orig.getKeywordPosition;
 });
 

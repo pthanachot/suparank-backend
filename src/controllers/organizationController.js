@@ -260,9 +260,17 @@ const deleteOrganization = async (req, res) => {
       });
     }
 
+    // GA4 / Bing connections and links, IndexNow rows (ints SPEC decision 12). Never throws.
+    await require('../services/integrationsPurge').deleteOrgIntegrations(org._id);
+    // L2: revoke the org's Google Search Console grant and delete its
+    // GscConnection, Sites and period rows. Never throws.
+    await require('../services/gscPurge').deleteOrgGscData(org._id);
+
     // Cascade: members + non-active subscription rows (canceled history)
     await OrgMember.deleteMany({ organizationId: org._id });
     await Subscription.deleteMany({ organizationId: org._id });
+    // Report Builder agency templates are org-scoped (no workspace left to hold them).
+    await require('../models/OrgReportTemplate').deleteMany({ organizationId: org._id });
     await org.deleteOne();
 
     // Phase 10: record the deletion AFTER the cascade succeeds (only on the

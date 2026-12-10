@@ -35,11 +35,19 @@ const AgentUsageLog = require('../models/AgentUsageLog');
 const KeywordResearchHistory = require('../models/KeywordResearchHistory');
 const ReportShare = require('../models/ReportShare');
 const ReportSnapshot = require('../models/ReportSnapshot');
+const ReportDesign = require('../models/ReportDesign');
+// Report Builder v2 monthly email: schedule (holds contact emails), the
+// per-month deliveries (recipient emails), and unsubscribe suppressions.
+const ReportSchedule = require('../models/ReportSchedule');
+const ReportDelivery = require('../models/ReportDelivery');
+const ReportEmailSuppression = require('../models/ReportEmailSuppression');
 const WorkspaceUsageTracker = require('../models/WorkspaceUsageTracker');
 const WorkspaceMember = require('../models/WorkspaceMember');
 const ClientSubscription = require('../models/ClientSubscription');
 const Site = require('../models/Site');
 const GscPeriodStat = require('../models/GscPeriodStat');
+const Opportunity = require('../models/Opportunity');
+const ContentOutcome = require('../models/ContentOutcome');
 const Sitemap = require('../models/Sitemap');
 const CrawlPage = require('../models/CrawlPage');
 const SitemapRunSnapshot = require('../models/SitemapRunSnapshot');
@@ -55,6 +63,7 @@ const AiCostLedger = require('../models/AiCostLedger');
 
 // org-scoped models
 const AgencyPlan = require('../models/AgencyPlan');
+const OrgReportTemplate = require('../models/OrgReportTemplate'); // Report Builder agency templates
 const BrandConfig = require('../models/BrandConfig');
 const Credit = require('../models/Credit');
 const CreditTransaction = require('../models/CreditTransaction');
@@ -70,6 +79,8 @@ const flagService = require('./flagService');
 const auditService = require('./auditService');
 const stripeService = require('./stripeService');
 const cloudflareService = require('./cloudflareService');
+const gscPurge = require('./gscPurge');
+const integrationsPurge = require('./integrationsPurge');
 
 const LIVE_SUB_STATUSES = ['active', 'trialing', 'past_due', 'incomplete', 'paused'];
 const MAX_PURGES_PER_RUN = 25; // bound one cron pass; overdue tail defers to following nights
@@ -246,11 +257,21 @@ async function deleteWorkspaceData(workspaceId, counts = {}) {
   await _del(counts, 'keywordResearch', KeywordResearchHistory, { workspaceId });
   await _del(counts, 'reportShares', ReportShare, { workspaceId });
   await _del(counts, 'reportSnapshots', ReportSnapshot, { workspaceId });
+  await _del(counts, 'reportDesigns', ReportDesign, { workspaceId });
+  await _del(counts, 'reportSchedules', ReportSchedule, { workspaceId });
+  await _del(counts, 'reportDeliveries', ReportDelivery, { workspaceId });
+  await _del(counts, 'reportEmailSuppressions', ReportEmailSuppression, { workspaceId });
   await _del(counts, 'workspaceUsage', WorkspaceUsageTracker, { workspaceId });
   await _del(counts, 'workspaceMembers', WorkspaceMember, { workspaceId });
   await _del(counts, 'clientSubscriptions', ClientSubscription, { workspaceId });
+  // GA4 / Bing links and IndexNow rows of the workspace's sites, before the
+  // sites go (ints SPEC decision 12). Never throws.
+  await integrationsPurge.deleteWorkspaceIntegrations(workspaceId, counts);
   await _del(counts, 'sites', Site, { workspaceId });
   await _del(counts, 'gscPeriodStats', GscPeriodStat, { workspaceId });
+  // GSC-derived rows (queries, positions, clicks) keyed by workspace.
+  await _del(counts, 'opportunities', Opportunity, { workspaceId });
+  await _del(counts, 'contentOutcomes', ContentOutcome, { workspaceId });
   // BrandVoice & Avatar are scoped by `workspace`, NOT `workspaceId`.
   await _del(counts, 'brandVoices', BrandVoice, { workspace: workspaceId });
   await _del(counts, 'avatars', Avatar, { workspace: workspaceId });
@@ -288,10 +309,17 @@ async function deleteOrgData(orgId, counts = {}) {
 
   await _del(counts, 'agencyPlans', AgencyPlan, { organizationId: orgId });
   await _del(counts, 'brandConfigs', BrandConfig, { organizationId: orgId });
+  await _del(counts, 'reportTemplates', OrgReportTemplate, { organizationId: orgId });
   await _del(counts, 'credits', Credit, { organizationId: orgId });
   await _del(counts, 'creditTransactions', CreditTransaction, { organizationId: orgId });
   await _del(counts, 'domains', Domain, { organizationId: orgId });
+  // Revoke the Google grant before the token row goes (decision 19; skipped at
+  // Google when another org's connection shares the account). Never throws.
+  counts.gscGrantRevoked = await gscPurge.revokeOrgGrant(orgId);
   await _del(counts, 'gscConnections', GscConnection, { organizationId: orgId });
+  // GA4 (Google grant revoked first) and Bing connections, plus any link or
+  // IndexNow row still marked with the org (ints SPEC decision 12). Never throws.
+  await integrationsPurge.deleteOrgIntegrations(orgId, counts);
   await _del(counts, 'invites', Invite, { organizationId: orgId });
   await _del(counts, 'orgMembers', OrgMember, { organizationId: orgId });
   await _del(counts, 'subscriptions', Subscription, { organizationId: orgId });
@@ -302,8 +330,13 @@ async function deleteOrgData(orgId, counts = {}) {
   await _del(counts, 'clientSubscriptions', ClientSubscription, { organizationId: orgId });
   await _del(counts, 'reportSnapshots', ReportSnapshot, { organizationId: orgId });
   await _del(counts, 'reportShares', ReportShare, { organizationId: orgId });
-  await _del(counts, 'sites', Site, { organizationId: orgId });
-  await _del(counts, 'gscPeriodStats', GscPeriodStat, { organizationId: orgId });
+  await _del(counts, 'reportDesigns', ReportDesign, { organizationId: orgId });
+  await _del(counts, 'reportSchedules', ReportSchedule, { organizationId: orgId });
+  await _del(counts, 'reportDeliveries', ReportDelivery, { organizationId: orgId });
+  await _del(counts, 'reportEmailSuppressions', ReportEmailSuppression, { organizationId: orgId });
+  // Sites and period rows still marked with this org: a workspace moved to
+  // another org before the N2 fix keeps its rows (re-homed to that org).
+  await gscPurge.deleteOrgSites(orgId, counts);
   // CrawlPage is scoped by sitemapId, so collect ids BEFORE the org-level Sitemap
   // sweep — any sitemap reached here (rather than by the per-workspace pass, e.g.
   // one whose workspaceId no longer maps to a live workspace) would otherwise

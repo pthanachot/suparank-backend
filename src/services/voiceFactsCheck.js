@@ -69,6 +69,30 @@ function numberKey(n) {
   return String(n).replace(/,(?=\d{3}(?!\d))/g, '');
 }
 
+// A list of two or more items ending in "and" or "or": "calculus, organic
+// chemistry and physics". Each item is one to three words.
+const ITEM = "[A-Za-z][A-Za-z0-9'+#-]*(?:\\s+[A-Za-z][A-Za-z0-9'+#-]*){0,2}";
+const LIST_RE = new RegExp(`(${ITEM})((?:\\s*,\\s*${ITEM})*),?\\s+(?:and|or)\\s+(${ITEM})`, 'g');
+const LIST_STOP = new Set([...STOP, 'and', 'or', 'like', 'such', 'as', 'for', 'in', 'on', 'with', 'to', 'from', 'by', 'at', 'is', 'are', 'it', 'we', 'you', 'they', 'this', 'that', 'more', 'less']);
+
+/** The items of comma lists in text (only lists with a comma: "a, b and c"). */
+function listItems(text) {
+  const out = [];
+  for (const m of text.matchAll(LIST_RE)) {
+    if (!m[2]) continue; // "x and y" alone is too often a verb phrase
+    const items = [m[1], ...m[2].split(',').map((s) => s.trim()).filter(Boolean), m[3]];
+    for (const raw of items) {
+      // The first item may carry the words before it ("subjects like calculus"):
+      // only its last word counts then.
+      const words = raw.trim().split(/\s+/);
+      const item = raw === m[1] && words.length > 1 && LIST_STOP.has(words[words.length - 2].toLowerCase())
+        ? words[words.length - 1] : raw.trim();
+      if (headWord(item) && !LIST_STOP.has(item.toLowerCase())) out.push(item);
+    }
+  }
+  return out;
+}
+
 /**
  * The facts of `input` a rewrite must keep.
  * @returns {{ kind: 'comparison'|'free'|'number', text: string, test: (out: string) => boolean }[]}
@@ -89,6 +113,16 @@ function factsOf(input) {
   }
   if (FREE_RE.test(text.replace(NOT_A_FREE_OFFER_RE, ''))) {
     out.push({ kind: 'free', text: 'free', test: (o) => FREE_RE.test(String(o).replace(NOT_A_FREE_OFFER_RE, '')) });
+  }
+  // ce10 (agency report, Dec 10): the rewrite dropped the source's subjects
+  // ("calculus, organic chemistry, physics"). Each item of a list in the
+  // user's text must stay (its head word: "chemistry" for "organic chemistry").
+  for (const item of listItems(text)) {
+    const head = headWord(item);
+    if (!head || seen.has(`s:${head}`)) continue;
+    seen.add(`s:${head}`);
+    const re = wordRe(head);
+    out.push({ kind: 'subject', text: item, test: (o) => re.test(o) });
   }
   for (const m of text.matchAll(NUMBER_RE)) {
     if (OUTPUT_COUNT_RE.test(text.slice(m.index + m[0].length))) continue;

@@ -26,6 +26,7 @@ const aiRunLock = require('../services/aiRunLock');
 const { taskMarker } = require('../services/blocksToMarkdown');
 const clientPresenter = require('../services/clientPresenter');
 const { canonicalKeyword } = require('../services/keywordService');
+const contentVoice = require('../services/contentVoice');
 
 /** A src the save path would rehost (data URI or temporary engine URL). */
 const pendingRehost = (src) => typeof src === 'string'
@@ -277,6 +278,123 @@ async function findReusableDraft(req, { targetKeywords, targetPageUrl, country, 
   }
 }
 
+/**
+ * The striking-distance snapshot stored on create (Sites fix W9, L10). Keeps
+ * the keyword and page the start position belongs to, and the site's GSC
+ * property read from the workspace's own Site (never trusted from the body),
+ * so the movement check survives a removed and re-added site. undefined when
+ * the body carries no snapshot.
+ */
+// D14: the start position and the movement re-check use the same short
+// window, read on the server (never the client's range average).
+const STRIKING_WINDOW = '7d';
+const STRIKING_SNAPSHOT_TIMEOUT_MS = 10000;
+
+// Plain sentence for each reason a snapshot has no start position.
+const START_POSITION_MESSAGES = {
+  storage_off: 'Search Console storage was off when this article started, so no start position was saved.',
+  not_ranking: 'This page did not rank for the keyword in the 7 days before the start, so there is no start position.',
+  no_site: 'No unlocked Search Console site covered this page when the article started.',
+  not_connected: 'Search Console was not connected when the article started.',
+  needs_reconnect: 'Search Console needed to be reconnected when the article started.',
+  no_keyword: 'The article had no target keyword when it started.',
+  timeout: 'Search Console did not answer in time when the article started, so no start position was saved.',
+  no_start_position: 'No start position was saved for this article.',
+};
+
+function startPositionMessage(reason) {
+  if (START_POSITION_MESSAGES[reason]) return START_POSITION_MESSAGES[reason];
+  if (/^GSC_/.test(String(reason || ''))) {
+    return 'Search Console returned an error when the article started, so no start position was saved.';
+  }
+  return START_POSITION_MESSAGES.no_start_position;
+}
+
+// The Pacific calendar date (GSC's day) of a moment, as YYYY-MM-DD.
+const pacificDateFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+function pacificDate(d) {
+  return pacificDateFormatter.format(d);
+}
+
+// The start position for a striking snapshot: { position, reason }. reason
+// is '' when a position was read, else why not (stored on the snapshot).
+async function readStartPosition({ workspace, site, keyword, page }) {
+  const gscService = require('../services/gscService');
+  const siteResolver = require('../services/gscSiteResolver');
+  const GscConnection = require('../models/GscConnection');
+  if (!keyword) return { position: null, reason: 'no_keyword' };
+  const conn = workspace.organizationId
+    ? await GscConnection.findOne({ organizationId: workspace.organizationId })
+      .select('refreshToken persistData needsReconnect').lean()
+    : null;
+  if (!siteResolver.isGscConnected(conn)) return { position: null, reason: 'not_connected' };
+  if (conn.needsReconnect) return { position: null, reason: 'needs_reconnect' };
+  // Decision 5 (C3): with storage OFF no GSC position is stored.
+  if (conn.persistData === false) return { position: null, reason: 'storage_off' };
+  if (!site || site.locked || !site.gscPropertyId) return { position: null, reason: 'no_site' };
+  let timer;
+  try {
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), STRIKING_SNAPSHOT_TIMEOUT_MS);
+    });
+    const position = await Promise.race([
+      gscService.getKeywordPosition(
+        workspace.organizationId, site.gscPropertyId, siteResolver.gscQueryForm(keyword), STRIKING_WINDOW,
+        { page, pageRegex: page ? siteResolver.pageRegexForUrl(page) : '' },
+      ),
+      timeout,
+    ]);
+    if (position === 'timeout') return { position: null, reason: 'timeout' };
+    if (position == null || !Number.isFinite(Number(position))) return { position: null, reason: 'not_ranking' };
+    return { position: Number(position), reason: '' };
+  } catch (err) {
+    const code = typeof err?.code === 'string' && /^GSC_[A-Z_]+$/.test(err.code) ? err.code : 'GSC_UPSTREAM';
+    console.error('striking snapshot: start position failed:', err?.message);
+    return { position: null, reason: code };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function buildStrikingSnapshot(strikingSnapshot, { workspace, targetKeywords, targetPageUrl }) {
+  if (!strikingSnapshot || typeof strikingSnapshot !== 'object') return undefined;
+  const siteResolver = require('../services/gscSiteResolver');
+  const gscService = require('../services/gscService');
+  const Site = require('../models/Site');
+  const keyword = Array.isArray(targetKeywords) && typeof targetKeywords[0] === 'string' ? targetKeywords[0] : '';
+  const page = typeof targetPageUrl === 'string' ? targetPageUrl : '';
+
+  // The site: the one the body names when it is this workspace's, unlocked
+  // and has a property; else the unlocked site covering the page (decision 20).
+  const bodySiteId = strikingSnapshot.siteId && mongoose.Types.ObjectId.isValid(strikingSnapshot.siteId)
+    ? strikingSnapshot.siteId : null;
+  let site = bodySiteId
+    ? await Site.findOne({ _id: bodySiteId, workspaceId: workspace._id }).select('_id gscPropertyId locked').lean()
+    : null;
+  if (!site || site.locked || !site.gscPropertyId) {
+    site = (await siteResolver.resolveGscSite(workspace._id, { articleUrl: page })) || site;
+  }
+
+  // The client-sent positionAtStart (an average over the range the user had
+  // open, up to 12 months) is ignored: the server reads the last 7 days.
+  const startWindow = gscService.parseDateRange(STRIKING_WINDOW);
+  const { position, reason } = await readStartPosition({ workspace, site, keyword, page });
+  return {
+    positionAtStart: position,
+    siteId: site?._id || bodySiteId,
+    dateRange: STRIKING_WINDOW,
+    windowStart: startWindow.startDate,
+    windowEnd: startWindow.endDate,
+    positionReason: reason,
+    snapshotAt: new Date(),
+    keyword,
+    page,
+    gscPropertyId: site?.gscPropertyId || '',
+  };
+}
+
 const createContent = async (req, res) => {
   try {
     const workspace = req.workspace;
@@ -340,6 +458,11 @@ const createContent = async (req, res) => {
     const cleanBlocks = sanitizeBlocks(blocks || []).blocks;
     retainedVersions = sanitizeVersions(retainedVersions).versions;
 
+    // CE10 Major 8: a new article starts with the writer switched on in
+    // Brand Voice (contentVoice.initialVoiceChoice). None switched on: no
+    // stored choice, as before. Choice only, no credits involved.
+    const voiceChoice = await contentVoice.initialVoiceChoice(workspace._id);
+
     const content = await Content.create({
       userId: req.user.userId,
       workspaceId: workspace._id,
@@ -350,9 +473,7 @@ const createContent = async (req, res) => {
       blocks: cleanBlocks,
       targetKeywords: targetKeywords || [],
       targetPageUrl: targetPageUrl || '',
-      strikingSnapshot: (strikingSnapshot && strikingSnapshot.positionAtStart != null)
-        ? { positionAtStart: strikingSnapshot.positionAtStart, siteId: strikingSnapshot.siteId || null, dateRange: strikingSnapshot.dateRange || '', snapshotAt: new Date() }
-        : undefined,
+      strikingSnapshot: await buildStrikingSnapshot(strikingSnapshot, { workspace, targetKeywords, targetPageUrl }),
       country,
       device,
       ...(language ? { language } : {}),
@@ -370,6 +491,7 @@ const createContent = async (req, res) => {
         ? { articleQuotaState: 'pending', articleQuotaCtx }
         : { articleQuotaState: 'exempt' }),
       createdVia, // createdViaOf: enum-guarded (client-supplied)
+      ...(voiceChoice ? { voiceChoice } : {}),
     });
 
     // KR trust fix (decision 3): analysis starts at create ONLY when the caller
@@ -845,6 +967,24 @@ const updateContent = async (req, res) => {
           content.analysisRunId = runId;
           startAnalysis(content._id, { runId });
         }
+      }
+    }
+
+    // IndexNow (ints/SPEC.md decision 11a): the published URL was set or
+    // changed, or an article that has one was marked published / done.
+    // Fire-and-forget: the service checks the site's opt-in and repeats,
+    // never throws, and never holds this response.
+    // SEC-2 (accepted by design): this route needs only content:update, so an
+    // editor's publish can send a URL. It does so only after a sites:manage
+    // user turned autoSubmit.published on for a verified site, and the 24 h
+    // repeat guard, the per-site daily cap and the 429 pause still apply.
+    if (content.publishedUrl && (updates.publishedUrl !== undefined || updates.status === 'published' || updates.status === 'done')) {
+      try {
+        require('../services/indexNowService')
+          .onContentPublished({ workspaceId: workspace._id, url: content.publishedUrl, contentId: content._id })
+          .catch(() => {});
+      } catch (err) {
+        console.error('[indexnow] publish hook failed (non-fatal):', err.message);
       }
     }
 
@@ -1441,6 +1581,17 @@ const AUDIT_FIRST_BYTE_TIMEOUT_MS = 45000;
 // Time allowed between two chunks once the stream has started. A stream that
 // stalled after its first byte used to hang until the edge cut it.
 const AUDIT_IDLE_TIMEOUT_MS = 30000;
+// ce10 Major 6 (HTTP 524 after about 2 min): the edge in front of the app
+// (Cloudflare, ~100 s) cuts a response that sends no byte for that long.
+// res.writeHead alone sends nothing: Node holds the headers until the first
+// body write, and the first write used to be the first COMPLETE criterion.
+// Writing Quality's JSON opens with the score and the summary, so on a slow
+// provider no byte left the server for over 100 s and the browser got a 524.
+// Now the headers go out at once with an SSE comment, and a comment follows
+// every AUDIT_KEEPALIVE_MS until the stream ends. Comments are ignored by
+// every SSE reader (the panel reads only `data:` lines), so the contract is
+// unchanged.
+const AUDIT_KEEPALIVE_MS = 15000;
 
 /**
  * Answer an audit failure that happened before the stream started. 503, not
@@ -1457,7 +1608,7 @@ function answerAuditFailure(res, code) {
 // through streamAudit's `availability` option for tests.
 const reviewAvailability = require('../services/reviewAvailability');
 
-async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, errorPrefix, tierQuota, idleTimeoutMs = AUDIT_IDLE_TIMEOUT_MS, availability = reviewAvailability }) {
+async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, errorPrefix, tierQuota, idleTimeoutMs = AUDIT_IDLE_TIMEOUT_MS, keepaliveMs = AUDIT_KEEPALIVE_MS, availability = reviewAvailability }) {
   const apiKey = openRouterKey();
   if (!apiKey) {
     console.error(`[${dbField}] ${errorPrefix}: no usable OPENROUTER_API_KEY on the backend, the provider was not called code=llm_auth cause=${keyDefect()}`);
@@ -1544,6 +1695,22 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
     'Connection': 'keep-alive',
     'X-Accel-Buffering': 'no',
   });
+  // ce10 Major 6: send the headers and a first byte now, then keep the line
+  // warm (see AUDIT_KEEPALIVE_MS). The timer stops itself once the response
+  // has ended or the client left, and every exit below stops it at once.
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  const writeKeepalive = () => {
+    if (clientDisconnected || res.writableEnded) return false;
+    try { res.write(': keepalive\n\n'); } catch { return false; }
+    return true;
+  };
+  writeKeepalive();
+  let keepaliveTimer = null;
+  const stopKeepalive = () => { clearInterval(keepaliveTimer); keepaliveTimer = null; };
+  if (keepaliveMs > 0) {
+    keepaliveTimer = setInterval(() => { if (!writeKeepalive()) stopKeepalive(); }, keepaliveMs);
+    if (typeof keepaliveTimer.unref === 'function') keepaliveTimer.unref();
+  }
 
   const reader = orRes.body.getReader();
   const decoder = new TextDecoder();
@@ -1605,6 +1772,7 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
   // charged (the credit deduction only happens after a completed audit) and
   // gets the coded error. The reason goes to the log only.
   const failStream = (reason) => {
+    stopKeepalive();
     console.error(`[${dbField}] ${errorPrefix}: ${reason}`);
     recordAuditCost();
     if (clientDisconnected) return;
@@ -1655,6 +1823,7 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
     }
   } catch (e) {
     clearTimeout(idleTimer);
+    stopKeepalive();
     // Stalled mid-response.
     if (idleTimedOut && !clientDisconnected) return failStream(`stream idle for ${idleTimeoutMs}ms mid-response model=${answeredModel}, stopped`);
     if (clientDisconnected || abortCtrl.signal.aborted) {
@@ -1667,6 +1836,8 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
   }
 
   clearTimeout(idleTimer);
+  // The model is done; parsing, the save and the charge are quick.
+  stopKeepalive();
   // The provider reports a failure after the 200 as a chunk with a top-level
   // `error`. It used to be skipped, so the audit ended as "AI returned invalid
   // response." with only a JSON parse error in the log.
@@ -1967,34 +2138,75 @@ const getMovement = async (req, res) => {
     if (content.locked) return res.status(403).json({ error: 'This content is locked.', locked: true });
 
     const snap = content.strikingSnapshot;
-    // Guard against a missing/malformed siteId so a bad ref can't throw a
-    // CastError (500) — just report movement as unavailable.
-    if (!snap || snap.positionAtStart == null || !snap.siteId || !mongoose.Types.ObjectId.isValid(snap.siteId)) {
-      return res.json({ available: false });
+    if (!snap || snap.positionAtStart == null) {
+      // Decision 5: a snapshot taken (or purged) while GSC storage was OFF
+      // has no start position, so there is nothing to compare against.
+      // D14: the server could not read one at the start; say why.
+      if (!snap || !snap.snapshotAt) return res.json({ available: false });
+      const reason = snap.positionReason || 'no_start_position';
+      return res.json({ available: false, reason, message: startPositionMessage(reason) });
     }
-    const keyword = (content.targetKeywords || [])[0];
+    const siteResolver = require('../services/gscSiteResolver');
+    const currentKeyword = (content.targetKeywords || [])[0];
+    // W9: the start position belongs to the snapshotted keyword. If the
+    // article's primary keyword changed since, the two are not comparable.
+    if (snap.keyword && siteResolver.gscQueryForm(snap.keyword) !== siteResolver.gscQueryForm(currentKeyword)) {
+      return res.json({ available: false, reason: 'keyword_changed' });
+    }
+    const keyword = snap.keyword || currentKeyword;
     if (!keyword) return res.json({ available: false });
+    const page = snap.page || content.targetPageUrl || '';
 
+    // Site: the snapshotted one; L10: else the workspace's site with the same
+    // property (a removed and re-added site gets a new _id); legacy snapshots
+    // without a property fall back to the unlocked site covering the page.
     const Site = require('../models/Site');
-    const site = await Site.findOne({ _id: snap.siteId, workspaceId: req.workspace._id });
-    if (!site || site.locked) return res.json({ available: false });
-
     const gscService = require('../services/gscService');
-    // Default to the short-lived cache — a 28-day average barely moves between
-    // opens, so an uncached GSC call on every editor open would waste quota.
-    // ?fresh=1 forces a live re-pull for an explicit refresh.
+    let site = null;
+    // A malformed siteId must not throw a CastError (500).
+    if (snap.siteId && mongoose.Types.ObjectId.isValid(snap.siteId)) {
+      site = await Site.findOne({ _id: snap.siteId, workspaceId: req.workspace._id });
+    }
+    if (!site && snap.gscPropertyId) {
+      // Decision 2 identity: the normalised property id (scheme/host case).
+      const wanted = gscService.normalizePropertyId(snap.gscPropertyId);
+      const sites = await siteResolver.listGscSites(req.workspace._id);
+      site = (sites || []).find((s) => gscService.normalizePropertyId(s.gscPropertyId) === wanted) || null;
+    }
+    if (!site && !snap.gscPropertyId && page) {
+      const candidate = await siteResolver.resolveGscSite(req.workspace._id, { articleUrl: page });
+      if (candidate && siteResolver.siteCoversUrl(candidate, page)) site = candidate;
+    }
+    if (!site || site.locked || !site.gscPropertyId) return res.json({ available: false });
+
+    // Default to the short-lived cache; ?fresh=1 forces a live re-pull for an
+    // explicit refresh.
     const fresh = req.query.fresh === '1';
+    // D14: the start was read on the server over the 7 days before the start
+    // (snap.windowStart set), so the current position is the LAST 7 DAYS:
+    // same window length, and a real move shows at full size once the two
+    // windows stop overlapping. A legacy snapshot holds a client-sent
+    // average over its own range, so it is compared over that same range
+    // (never a long average against 7 days, which showed false moves).
+    const legacyWindow = !snap.windowStart;
+    const MOVEMENT_WINDOW = legacyWindow ? gscService.normalizeDateRange(snap.dateRange) : STRIKING_WINDOW;
+    const currentRange = gscService.parseDateRange(MOVEMENT_WINDOW);
     let currentPosition = null;
     try {
       currentPosition = await gscService.getKeywordPosition(
-        req.workspace.organizationId, site.gscPropertyId, keyword, snap.dateRange || '28d',
-        { fresh, page: content.targetPageUrl || '' },
+        req.workspace.organizationId, site.gscPropertyId, siteResolver.gscQueryForm(keyword), MOVEMENT_WINDOW,
+        // W3: the regex (when the page parses) also matches the http/https,
+        // www and trailing-slash forms of a hand-typed target page.
+        { fresh, page, pageRegex: page ? siteResolver.pageRegexForUrl(page) : '' },
       );
     } catch (e) {
       if (e.code === 'GSC_NOT_CONNECTED') return res.json({ available: false, reason: 'gsc_disconnected' });
+      const mapped = siteResolver.gscErrorResponse(e);
+      if (mapped) return res.json({ available: false, reason: mapped.body.code });
       throw e;
     }
 
+    const snapshotAt = snap.snapshotAt ? new Date(snap.snapshotAt) : null;
     res.json({
       available: true,
       keyword,
@@ -2003,6 +2215,15 @@ const getMovement = async (req, res) => {
       // Positive delta = improved (lower position is better).
       delta: currentPosition != null ? +(snap.positionAtStart - currentPosition).toFixed(1) : null,
       snapshotAt: snap.snapshotAt,
+      currentWindow: MOVEMENT_WINDOW,
+      currentRange: { startDate: currentRange.startDate, endDate: currentRange.endDate },
+      ...(snap.windowStart ? { startRange: { startDate: snap.windowStart, endDate: snap.windowEnd } } : {}),
+      ...(legacyWindow ? { legacyWindow: true } : {}),
+      // True while the current window still starts before the start day.
+      // The window ends at Pacific today minus GSC's 3-day lag, so this
+      // stays true until about day 10, not day 7.
+      early: !!snapshotAt && !Number.isNaN(snapshotAt.getTime())
+        && currentRange.startDate < pacificDate(snapshotAt),
     });
   } catch (err) {
     console.error('getMovement error:', err.message);

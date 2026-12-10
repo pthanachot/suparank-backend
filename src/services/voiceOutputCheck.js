@@ -69,6 +69,9 @@ const SENTENCE_RANGES = {
 
 const MAX_TEXT_CHARS = 20_000;
 
+// ce10: how many "we" forms a "you" voice allows (the brand speaking once).
+const YOU_VOICE_MAX_WE = 1;
+
 function escapeRegExp(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -161,6 +164,12 @@ function findWords(text, list, opts = {}) {
     const key = entry.trim().toLowerCase();
     if (!key || seen.has(key)) continue;
     seen.add(key);
+    // ce10: a Thai entry has no word boundaries to test.
+    if (isThai(entry)) {
+      const n = thaiFind(t, entry);
+      if (n) out.push({ word: entry.trim(), matches: [entry.trim()], count: n });
+      continue;
+    }
     const re = entryRegex(entry, opts);
     if (!re) continue;
     // Round 4: "US" in capitals is the country, never the pronoun "us" (the
@@ -174,7 +183,111 @@ function findWords(text, list, opts = {}) {
   return out;
 }
 
-/** How often the text speaks in each person. */
+/* ── Thai (ce10 agency report, Dec 10) ──────────────────────────────────────
+ * Thai is written without spaces between words: the perspective and sentence
+ * checks "returned nothing useful for Thai", and a Thai draft's เรา ("we")
+ * went unseen. Words come from the runtime's Thai word breaker
+ * (Intl.Segmenter), so คุณภาพ ("quality") is one word and never "you".
+ * A space in Thai ends a sentence or a clause, so Thai sentences split there. */
+const THAI_RE = /[฀-๿]/;
+const THAI_PERSON = {
+  you: new Set(['คุณ', 'ท่าน']),
+  we: new Set(['เรา', 'พวกเรา']),
+  they: new Set(['พวกเขา']),
+};
+let thaiSegmenter = null;
+function thaiWords(text) {
+  try {
+    if (!thaiSegmenter) thaiSegmenter = new Intl.Segmenter('th', { granularity: 'word' });
+    return [...thaiSegmenter.segment(text)].filter((s) => s.isWordLike).map((s) => s.segment);
+  } catch {
+    return String(text).split(/\s+/).filter(Boolean);
+  }
+}
+const isThai = (text) => THAI_RE.test(String(text || ''));
+
+/** Thai word segments with their offsets (the space split when the runtime has no Thai word breaker). */
+function thaiWordSegments(text) {
+  const t = String(text);
+  try {
+    if (!thaiSegmenter) thaiSegmenter = new Intl.Segmenter('th', { granularity: 'word' });
+    return [...thaiSegmenter.segment(t)].filter((s) => s.isWordLike).map((s) => ({ segment: s.segment, index: s.index }));
+  } catch {
+    const out = [];
+    const re = /\S+/g;
+    let m;
+    while ((m = re.exec(t))) out.push({ segment: m[0], index: m.index });
+    return out;
+  }
+}
+
+// ce10 E-lows: คุณ as a title before a family word or a role is not "you":
+// คุณแม่ (mother), คุณครู (teacher), คุณหมอ (doctor), คุณผู้หญิง (madam),
+// คุณพระ ("oh my"). The word breaker splits some of them (คุณ + แม่) and joins
+// others (คุณครู), and once split คุณหมอบอก as คุณ + หมอบ, so the text right
+// after คุณ is read, as the engine does. Same list as the engine's
+// voice.ThaiKhunTitles (person.go): keep the two identical.
+const THAI_KHUN_TITLES = [
+  'แม่', 'พ่อ', 'ครู', 'หมอ', 'ป้า', 'ลุง', 'น้า', 'ปู่', 'ย่า', 'ยาย', 'ตา',
+  'นาย', 'ผู้หญิง', 'ผู้ชาย', 'หญิง', 'ชาย', 'พยาบาล', 'พระ',
+];
+// A title followed by one of these letters is a verb: คุณตาม ("you follow").
+const THAI_TITLE_NOT_BEFORE = { 'ตา': 'มยกร' };
+
+function khunIsTitle(after) {
+  for (const t of THAI_KHUN_TITLES) {
+    if (!after.startsWith(t)) continue;
+    const guard = THAI_TITLE_NOT_BEFORE[t];
+    const next = after.slice(t.length, t.length + 1);
+    if (guard && next && guard.includes(next)) continue;
+    return true;
+  }
+  return false;
+}
+
+// Built-in Thai forms of common never-use buzzwords (same table as the
+// engine's voice.TranslatedBans): a voice that never says "unlock" got
+// ปลดล็อก in a Thai plan.
+// ce10 E-lows: ยกระดับ, ภูมิทัศน์ and ดำดิ่ง are everyday Thai, so they are
+// out (the engine's table is the same, keep them identical).
+const THAI_BANS = {
+  unlock: ['ปลดล็อก', 'ปลดล็อค'],
+  delve: ['เจาะลึก'],
+  'deep dive': ['เจาะลึก'],
+  'game-changer': ['เปลี่ยนเกม', 'พลิกเกม'],
+  'game changer': ['เปลี่ยนเกม', 'พลิกเกม'],
+  revolutionize: ['ปฏิวัติวงการ', 'พลิกโฉม'],
+  revolutionise: ['ปฏิวัติวงการ', 'พลิกโฉม'],
+  revolutionary: ['ปฏิวัติวงการ'],
+  seamless: ['ไร้รอยต่อ'],
+  seamlessly: ['ไร้รอยต่อ'],
+  unleash: ['ปลดปล่อยพลัง', 'ปลดปล่อยศักยภาพ'],
+  empower: ['เสริมพลัง'],
+  'cutting-edge': ['ล้ำสมัย', 'ล้ำยุค'],
+  'cutting edge': ['ล้ำสมัย', 'ล้ำยุค'],
+  supercharge: ['ติดเทอร์โบ'],
+};
+
+/** The Thai forms of never-use words from the built-in table, each once. */
+function translatedBans(list) {
+  const out = [];
+  for (const w of Array.isArray(list) ? list : []) {
+    for (const t of THAI_BANS[String(w || '').trim().toLowerCase()] || []) {
+      if (!out.includes(t)) out.push(t);
+    }
+  }
+  return out;
+}
+
+/** Thai text: how many times a list entry appears (no word boundaries in Thai). */
+function thaiFind(text, entry) {
+  const t = String(text || '');
+  const e = String(entry || '').trim();
+  if (!e || !isThai(e)) return 0;
+  return t.split(e).length - 1;
+}
+
+/** How often the text speaks in each person, English and Thai pronouns. */
 function personCounts(text) {
   const t = normalizeText(text);
   const counts = { you: 0, we: 0, they: 0 };
@@ -183,22 +296,191 @@ function personCounts(text) {
     // Round 4: "US" in capitals is the country, not "us".
     counts[person] = (t.match(re) || []).filter((m) => m !== 'US').length;
   }
+  if (isThai(t)) {
+    for (const { segment: w, index } of thaiWordSegments(t)) {
+      if (w === 'คุณ' && khunIsTitle(t.slice(index + w.length))) continue;
+      for (const [person, set] of Object.entries(THAI_PERSON)) {
+        if (set.has(w)) counts[person] += 1;
+      }
+    }
+  }
   return counts;
+}
+
+/** Markdown marks and list bullets out. */
+function plainText(text) {
+  return normalizeText(text)
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s*(?:[-*+]|\d+[.)])\s+/gm, '')
+    .replace(/[*_`>]/g, '');
+}
+
+/** The sentences of plain text. Thai: a space ends a sentence or a clause. */
+function splitSentences(plain) {
+  return plain
+    .split(/(?<=[.!?])\s+|\n{2,}|\n(?=\s*\S)|(?<=[฀-๿])[ \t]+(?=[฀-๿])/)
+    .map((s) => s.trim())
+    .filter((s) => /[\p{L}\p{N}]/u.test(s));
+}
+
+/** Words of a piece of text: Thai through the word breaker, else by spaces. */
+function countWordsIn(s) {
+  if (isThai(s)) return thaiWords(s).length;
+  return s.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
 }
 
 /** Words and sentences in the text (Markdown marks and list bullets ignored). */
 function sentenceStats(text) {
-  const plain = normalizeText(text)
-    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
-    .replace(/^\s*(?:[-*+]|\d+[.)])\s+/gm, '')
-    .replace(/[*_`>]/g, '');
-  const words = plain.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
-  const sentences = plain
-    .split(/(?<=[.!?])\s+|\n{2,}|\n(?=\s*\S)/)
-    .map((s) => s.trim())
-    .filter((s) => /[\p{L}\p{N}]/u.test(s)).length;
+  const plain = plainText(text);
+  const sentenceList = splitSentences(plain);
+  const words = isThai(plain)
+    ? sentenceList.reduce((n, s) => n + countWordsIn(s), 0)
+    : countWordsIn(plain);
+  const sentences = sentenceList.length;
   const avgWords = sentences > 0 ? Math.round((words / sentences) * 10) / 10 : 0;
   return { words, sentences, avgWords };
+}
+
+/* ── Formatting habits (ce10: "Questions as headings" followed 1 of 2) ───── */
+
+const QUESTION_END_RE = /[?？]\s*[*_"'”’)\]]*\s*$/;
+const THAI_QUESTION_WORDS = ['ไหม', 'หรือไม่', 'หรือเปล่า', 'อย่างไร', 'ยังไง', 'ทำไม', 'อะไร', 'เท่าไร', 'เท่าไหร่', 'ที่ไหน', 'ใคร', 'เมื่อไร', 'เมื่อไหร่'];
+const LABEL_HEADING_RE = /^(?:faqs?|frequently asked questions|table of contents|contents|sources|references|key takeaways|takeaways|summary|tl;?dr|คำถามที่พบบ่อย|สารบัญ|อ้างอิง)$/i;
+
+function isQuestionHeading(h) {
+  const t = String(h || '').trim();
+  if (QUESTION_END_RE.test(t)) return true;
+  return THAI_QUESTION_WORDS.some((w) => t.includes(w));
+}
+
+/** The H2-H6 headings of Markdown text, and a heading-like bold line. */
+function headingsOf(text) {
+  const out = [];
+  for (const line of normalizeText(text).split('\n')) {
+    const m = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+    if (m && m[1].length >= 2) out.push(m[2].replace(/[*_`]/g, '').trim());
+  }
+  return out.filter((h) => h && !LABEL_HEADING_RE.test(h.replace(/[.:!]+$/, '')));
+}
+
+/** Paragraphs over 3 sentences (the "short-paragraphs" habit). */
+function longParagraphs(text) {
+  return normalizeText(text)
+    .split(/\n\s*\n/)
+    .map((p) => p.trim())
+    .filter((p) => p && !/^\s{0,3}#{1,6}\s/.test(p) && !/^\s*(?:[-*+]|\d+[.)])\s/.test(p))
+    .filter((p) => splitSentences(plainText(p)).length > 3);
+}
+
+/**
+ * The habits a short sample can show: questions as headings (only when the
+ * text or the input has headings) and short paragraphs.
+ * @returns {{ questionHeadings?: { total: number, notQuestions: string[], ok: boolean }, shortParagraphs?: { long: number, ok: boolean } }}
+ */
+function habitChecks(text, habits, { inputHasHeadings = false } = {}) {
+  const out = {};
+  const list = Array.isArray(habits) ? habits : [];
+  if (list.includes('questions-as-headings')) {
+    const hs = headingsOf(text);
+    if (hs.length > 0 || inputHasHeadings) {
+      const notQuestions = hs.filter((h) => !isQuestionHeading(h));
+      out.questionHeadings = {
+        total: hs.length,
+        notQuestions,
+        // A sample whose input had headings must keep them, as questions.
+        ok: hs.length > 0 && notQuestions.length === 0,
+      };
+    }
+  }
+  if (list.includes('short-paragraphs')) {
+    const long = longParagraphs(text).length;
+    out.shortParagraphs = { long, ok: long === 0 };
+  }
+  return out;
+}
+
+/* ── Always-use words as plain, optional words (ce10) ───────────────────────
+ * Both test rewrites packed all 9 always-use words into three paragraphs, and
+ * editor drafts printed them in quotation marks. They are optional: unused is
+ * fine, more than once is too many in a short sample, and quotation marks
+ * around one are removed (tidyVocabulary). */
+
+const MENTION_BEFORE_RE = /\b(?:word|words|term|terms|phrase|phrases|called|named|label(?:l)?ed|means|meaning|say|says|said|saying|keyword|keywords|tagline|slogan|label|button|reads)\s*[:,]?\s*$/i;
+// ce10 E-lows: a quoted line of speech keeps its marks (`"Practice," she
+// said.`, `"Practice!" said the coach.`). Same pattern as the engine's
+// speechAfterRe (vocab.go): keep the two identical. Verb first only with
+// verbs that are never nouns.
+const SPEECH_AFTER_RE = /^[ \t]*(?:(?:[Hh]e|[Ss]he|[Tt]hey|I|[Ww]e|[Yy]ou|[Ii]t|\p{Lu}[\p{L}'’\-]*(?:[ \t]+\p{Lu}[\p{L}'’\-]*)?|(?:[Tt]he|[Mm]y|[Oo]ur|[Hh]is|[Hh]er|[Tt]heir|[Aa])[ \t]+\p{L}+)[ \t]+(?:said|says|asked|asks|replied|replies|told|tells|shouted|shouts|yelled|yells|whispered|whispers|added|adds|explained|explains|answered|answers|wrote|writes|cried|exclaimed|insisted|insists|noted|notes|recalled|recalls|laughed|smiled)|(?:said|asked|replied|shouted|yelled|whispered|exclaimed|cried))\b/u;
+const QUOTE_PAIRS = { '"': '"', '“': '”', '”': '”', '‘': '’', "'": "'", '«': '»' };
+
+function termPattern(word) {
+  const parts = String(word || '').replace(/["“”]/g, '').trim().split(/[\s\-‐‑]+/).filter(Boolean);
+  if (!parts.length) return '';
+  return parts.map(escapeRegExp).join('[\\s\\-‐‑]+');
+}
+
+/**
+ * Remove quotation marks around an always-use word and write a word repeated
+ * back to back ("start free and start free") once. A quote that talks about
+ * the word as a word ('the word "practice"') stays.
+ * @returns {{ text: string, unquoted: string[], collapsed: string[] }}
+ */
+function tidyVocabulary(text, useWords, source = '') {
+  let out = String(text || '');
+  const own = String(source || '');
+  const unquoted = [];
+  const collapsed = [];
+  for (const w of Array.isArray(useWords) ? useWords : []) {
+    const pat = termPattern(w);
+    if (!pat) continue;
+    // ce10 review: no space inside the marks (`"Learn more" practice "(free)"`
+    // holds the marks of two other strings), as the engine's TidyVocabulary.
+    const quoteRe = new RegExp(`(["“”‘'«])(${pat})([.,!?;:]?)(["”’'»])`, 'giu');
+    out = out.replace(quoteRe, (whole, open, term, punct, close, offset, str) => {
+      if (QUOTE_PAIRS[open] !== close) return whole;
+      // The user's own text had the word quoted: the quotes stay.
+      if (own && own.includes(whole)) return whole;
+      if (MENTION_BEFORE_RE.test(str.slice(Math.max(0, offset - 40), offset))) return whole;
+      if (SPEECH_AFTER_RE.test(str.slice(offset + whole.length, offset + whole.length + 80))) return whole;
+      const before = str[offset - 1] || '';
+      const after = str[offset + whole.length] || '';
+      if ((open === "'" || open === '‘') && /[\p{L}\p{N}]/u.test(before)) return whole;
+      if (/[\p{L}\p{N}]/u.test(after)) return whole;
+      if (!unquoted.includes(w)) unquoted.push(w);
+      return `${term}${punct}`;
+    });
+    // ce10 review: whole words in every script (Thai เรียน is not cut out of
+    // "นักเรียน เรียนรู้"), and never across a line break (a heading over a
+    // paragraph that starts with the same word).
+    const edge = '(?<![\\p{L}\\p{N}\\p{M}])';
+    const edgeEnd = '(?![\\p{L}\\p{N}\\p{M}])';
+    const repeatRe = new RegExp(`${edge}(${pat})(?:[ \\t\\u00A0]*,[ \\t\\u00A0]*|[ \\t\\u00A0]+(?:and|or|&)[ \\t\\u00A0]+|[ \\t\\u00A0]+)(?:${pat})${edgeEnd}`, 'giu');
+    out = out.replace(repeatRe, (whole, first, offset, str) => {
+      if (own && own.toLowerCase().includes(whole.toLowerCase())) return whole;
+      if (!collapsed.includes(w)) collapsed.push(w);
+      return first;
+    });
+  }
+  return { text: out, unquoted, collapsed };
+}
+
+/** The always-use words a short sample uses more than once. */
+function overusedWords(text, useWords) {
+  return findWords(text, useWords).filter((h) => h.count > 1).map((h) => ({ word: h.word, count: h.count }));
+}
+
+/**
+ * Always-use words of several words (they name a feature, a method or a
+ * subject: "spaced repetition", "study guides") that the output uses and the
+ * user's text never mentions (ce10 meaning drift: the rewrite added "study
+ * guides" and "spaced repetition", which the source never mentioned).
+ */
+function addedTerms(text, useWords, input) {
+  if (!input) return [];
+  const multi = (Array.isArray(useWords) ? useWords : []).filter((w) => String(w).trim().split(/\s+/).length > 1);
+  if (!multi.length) return [];
+  const inInput = new Set(findWords(input, multi).map((h) => h.word.toLowerCase()));
+  return findWords(text, multi).map((h) => h.word).filter((w) => !inInput.has(w.toLowerCase()));
 }
 
 /**
@@ -208,27 +490,32 @@ function sentenceStats(text) {
  * @param {object} [opts]
  * @param {number} [opts.inputWords] the input's word count, for "as long as the input"
  */
-function checkVoiceOutput(text, rules, { inputWords } = {}) {
+function checkVoiceOutput(text, rules, { inputWords, input } = {}) {
   const r = rules && typeof rules === 'object' ? rules : {};
   const avoidWords = Array.isArray(r.avoidWords) ? r.avoidWords : [];
   const useWords = Array.isArray(r.useWords) ? r.useWords : [];
   const expected = ['you', 'we', 'they'].includes(r.perspective) ? r.perspective : null;
   // D1: a banned "let's" in a "we" voice is "let's" only, never "we" or "our".
-  const banned = findWords(text, avoidWords, { perspective: expected });
+  // ce10: and the built-in Thai forms of the never-use words (ปลดล็อก).
+  const banned = findWords(text, [...avoidWords, ...translatedBans(avoidWords)], { perspective: expected });
   const usedHits = findWords(text, useWords);
   const usedKeys = new Set(usedHits.map((h) => h.word.toLowerCase()));
   const stats = sentenceStats(text);
   const counts = personCounts(text);
 
-  // The other persons that show up. "we" in a "you" voice is the brand
-  // speaking, which a you-voice allows now and then; only "you" in a "we" or
-  // "they" voice, and "we" in a "they" voice, break the perspective.
+  // The other persons that show up. ce10 (agency report, Dec 10): "Writes as
+  // you" passed with four uses of "we/our". A "you" voice may let the brand
+  // say "we" once; twice or more breaks it. "you" in a "they" voice, and "we"
+  // in a "they" voice, and "you" in a "we" voice (as before), break it at once.
   const offPerspective = [];
+  if (expected === 'you' && counts.we >= YOU_VOICE_MAX_WE + 1) offPerspective.push('we');
   if (expected === 'we' && counts.you > 0) offPerspective.push('you');
   if (expected === 'they') {
     if (counts.you > 0) offPerspective.push('you');
     if (counts.we > 0) offPerspective.push('we');
   }
+  const habits = Array.isArray(r.habits) ? r.habits : (Array.isArray(r.formattingHabits) ? r.formattingHabits : []);
+  const habitResult = habitChecks(text, habits, { inputHasHeadings: input ? headingsOf(input).length > 0 : false });
 
   const range = SENTENCE_RANGES[r.sentenceStyle] || null;
   const sentenceOk = !range || stats.sentences === 0
@@ -239,7 +526,11 @@ function checkVoiceOutput(text, rules, { inputWords } = {}) {
   return {
     bannedFound: banned.map((b) => ({ word: b.word, matches: b.matches, count: b.count })),
     useWordsUsed: useWords.filter((w) => usedKeys.has(String(w).trim().toLowerCase())),
+    // ce10: informational only ("Not used here"); always-use words are optional.
     useWordsMissing: useWords.filter((w) => !usedKeys.has(String(w).trim().toLowerCase())),
+    useWordsOverused: overusedWords(text, useWords),
+    useWordsAdded: addedTerms(text, useWords, input),
+    ...habitResult,
     perspective: { expected, counts, offPerspective, ok: offPerspective.length === 0 },
     sentences: {
       style: r.sentenceStyle || null,
@@ -322,4 +613,9 @@ module.exports = {
   sentenceStats,
   checkVoiceOutput,
   buildRepairPrompt,
+  tidyVocabulary,
+  translatedBans,
+  habitChecks,
+  isQuestionHeading,
+  YOU_VOICE_MAX_WE,
 };

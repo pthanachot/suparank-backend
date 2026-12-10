@@ -2,27 +2,46 @@
  * Zod schemas for the auth endpoints (Phase 20 input-validation rollout).
  *
  * Every schema uses `.passthrough()`: it validates the fields the handler reads
- * (type + required + length caps) but never strips unknown keys, so it cannot
- * accidentally drop a field a controller depends on. Operator-injection keys are
- * already removed upstream by the global mongoSanitize middleware, so passthrough
- * is safe here.
+ * but never strips unknown keys, so it cannot accidentally drop a field a
+ * controller depends on. Operator-injection keys are already removed upstream
+ * by the global mongoSanitize middleware, so passthrough is safe here.
  *
- * These deliberately enforce TYPE + REQUIRED + MAX-LENGTH only (no new format or
- * min-length rules) so they reject malformed/oversized/injection-shaped input
- * (e.g. `email` arriving as an object or array) without changing which valid
- * string inputs the controllers already accept.
+ * Emails are trimmed, lowercased and must be ONE address (D14): a comma or
+ * semicolon list would make nodemailer fan one request out to many inboxes.
+ * New passwords follow the server policy (D12): at least 8 characters and at
+ * most 72 bytes (bcrypt ignores the rest). Login keeps the lenient rule so
+ * existing passwords still work.
  */
 const { z } = require('zod');
 
+// One address: a single '@', no list separators, whitespace, angle brackets,
+// quotes, parentheses or group syntax, and a dot in the domain.
+const SINGLE_EMAIL_RE = /^[^\s@,;:<>()"\\[\]]+@[^\s@,;:<>()"\\[\]]+\.[^\s@,;:<>()"\\[\].]+$/;
+
+function isSingleEmailAddress(value) {
+  return typeof value === 'string' && value.length <= 320 && SINGLE_EMAIL_RE.test(value);
+}
+
 const email = z
   .string({ required_error: 'email is required', invalid_type_error: 'email must be a string' })
+  .trim()
+  .toLowerCase()
   .min(1, 'email is required')
-  .max(320, 'email too long');
+  .max(320, 'email too long')
+  .refine(isSingleEmailAddress, 'Enter a valid email address');
 
+// Login only: any existing password.
 const password = z
   .string({ required_error: 'password is required', invalid_type_error: 'password must be a string' })
   .min(1, 'password is required')
   .max(200, 'password too long');
+
+// Signup, reset and change: the server password policy (D12).
+const PASSWORD_MAX_BYTES = 72;
+const newPassword = z
+  .string({ required_error: 'password is required', invalid_type_error: 'password must be a string' })
+  .min(8, 'Password must be at least 8 characters')
+  .refine((s) => Buffer.byteLength(s, 'utf8') <= PASSWORD_MAX_BYTES, 'Password is too long (72 bytes at most)');
 
 const optToken = z.string().max(1000).optional();
 
@@ -46,15 +65,18 @@ const attribution = z
   .optional()
   .catch(undefined);
 
+// Display name cap, shared with updateProfileSchema and Google sign-up.
+const NAME_MAX = 100;
+
 // POST /email-signup — { name, email, password, verificationCode?, inviteToken?, attribution? }
+// The handler requires a code or a matching invite (D2).
 const emailSignupSchema = z
   .object({
-    // Optional: the handler falls back to the email local-part when name is absent
-    // (authController emailSignup: `name || email.split('@')[0]`).
-    name: z.string({ invalid_type_error: 'name must be a string' }).max(200, 'name too long').optional(),
+    // Same cap as PUT /api/users/profile, so a new name never blocks a Settings save.
+    name: z.string({ invalid_type_error: 'name must be a string' }).trim().max(NAME_MAX, 'Name must be 100 characters or fewer').optional(),
     email,
-    password,
-    verificationCode: z.string().max(20).optional(),
+    password: newPassword,
+    verificationCode: z.string().trim().max(20).optional(),
     inviteToken: optToken,
     attribution,
   })
@@ -83,18 +105,21 @@ const verifyEmailSchema = z
   .passthrough();
 
 const resetPasswordSchema = z
-  .object({ token: z.string({ required_error: 'token is required', invalid_type_error: 'token must be a string' }).min(1).max(500), password })
+  .object({ token: z.string({ required_error: 'token is required', invalid_type_error: 'token must be a string' }).min(1).max(500), password: newPassword })
   .passthrough();
 
 // Email-only endpoints — /resend-verification, /forgot-password
 const emailOnlySchema = z.object({ email }).passthrough();
 
-// POST /send-verification-code — { email, purpose? }
-const sendVerificationCodeSchema = z.object({ email, purpose: z.string().max(50).optional() }).passthrough();
+// POST /send-verification-code — { email, purpose? }. Only signup codes are
+// sent here; reset codes go through /forgot-password (D14).
+const sendVerificationCodeSchema = z
+  .object({ email, purpose: z.enum(['signup'], { errorMap: () => ({ message: 'purpose must be "signup"' }) }).optional() })
+  .passthrough();
 
 // POST /verify-reset-code — { email, code }
 const verifyResetCodeSchema = z
-  .object({ email, code: z.string({ required_error: 'code is required', invalid_type_error: 'code must be a string' }).min(1).max(20) })
+  .object({ email, code: z.string({ required_error: 'code is required', invalid_type_error: 'code must be a string' }).trim().min(1).max(20) })
   .passthrough();
 
 module.exports = {
@@ -107,4 +132,10 @@ module.exports = {
   emailOnlySchema,
   sendVerificationCodeSchema,
   verifyResetCodeSchema,
+  // Shared with other routers (change password, email change).
+  email,
+  newPassword,
+  isSingleEmailAddress,
+  PASSWORD_MAX_BYTES,
+  NAME_MAX,
 };

@@ -45,6 +45,9 @@ const subscriptionSchema = new mongoose.Schema(
     currentPeriodEnd: Date,
     cancelAtPeriodEnd: { type: Boolean, default: false },
     canceledAt: Date,
+    // 'account_deletion' when DELETE /api/users/me set the cancel; cancel-deletion
+    // only reverses that one (V-BS-16).
+    cancelReason: { type: String, default: null },
     purchasedExtraSeats: { type: Number, default: 0 },
     stripeExtraSeatItemId: { type: String, default: null },
     extraSeatsUpdatedAt: { type: Date, default: null },

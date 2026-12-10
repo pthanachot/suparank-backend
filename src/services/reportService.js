@@ -31,7 +31,9 @@ const AiTrackerPrompt = require('../models/AiTrackerPrompt');
 const AiTrackerScan = require('../models/AiTrackerScan');
 const Site = require('../models/Site');
 const GscPeriodStat = require('../models/GscPeriodStat');
+const GscConnection = require('../models/GscConnection');
 const Opportunity = require('../models/Opportunity');
+const siteResolver = require('./gscSiteResolver');
 const brandService = require('./brandService');
 // Brand/URL matching reused from the scan engine so report numbers dedup
 // and attribute exactly like the AI-tracker dashboard.
@@ -699,6 +701,163 @@ function _aiVisibilityActions(scored) {
   return out;
 }
 
+// ─── Report builder: the domains AI answers cite (tracker.sources) ───
+//
+// Read from the same answers as the rest of the enrichment: each active
+// prompt's latest delivered answer per engine. The view reads keep
+// citedUrls (VIEW_SCAN_PROJECTION drops only answer text and fan-out
+// queries). Hostnames only: never a URL, never answer text.
+
+const SOURCES_CAP = 10;
+// A brand's own hosts (its site, blog or docs) that fall outside the top
+// rows follow them, at most this many, so the client always finds its own
+// site in the table.
+const SOURCES_OWN_EXTRA_CAP = 3;
+
+/** A cited URL's host, lower case, without a leading "www."; null unless http(s). */
+function _sourceHost(url) {
+  if (typeof url !== 'string' || !url) return null;
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return u.hostname.toLowerCase().replace(/^www\./, '').replace(/\.$/, '') || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Engine ids in the report's engine order: ChatGPT, Gemini, Claude, Perplexity, then A to Z. */
+function _compareEngineIds(a, b) {
+  return _engineSort({ platformId: a }, { platformId: b }) || (a < b ? -1 : a > b ? 1 : 0);
+}
+
+/**
+ * tracker.sources: which domains the AI answers cite, and how often.
+ *  - Per successful answer (one prompt on one engine; errored answers are
+ *    already out of `entries`): the hosts of its cited URLs, each counted
+ *    once however many of its pages the answer links. A URL that does not
+ *    parse is skipped.
+ *  - isOwn: citationsWon's matcher (urlMatchesDomain against the answer's
+ *    monitor domain), so a host is own exactly when citationsWon would
+ *    list its pages.
+ *  - rows: answers desc, then domain A to Z. The top SOURCES_CAP, then the
+ *    own hosts that fall outside them.
+ * Returns null when no answer cited anything (the key stays absent).
+ */
+function _trackerSources(entries) {
+  let totalAnswers = 0;
+  let answersWithSources = 0;
+  const byHost = new Map(); // host -> { answers, prompts: Set, engines: Set, isOwn }
+  entries.forEach((e, promptIndex) => {
+    for (const p of e.platforms || []) {
+      totalAnswers += 1;
+      const hosts = new Map(); // host -> on the monitor's own domain
+      for (const url of Array.isArray(p.citedUrls) ? p.citedUrls : []) {
+        const host = _sourceHost(url);
+        if (host) hosts.set(host, hosts.get(host) || urlMatchesDomain(url, e.domain));
+      }
+      if (hosts.size === 0) continue;
+      answersWithSources += 1;
+      for (const [host, own] of hosts) {
+        let row = byHost.get(host);
+        if (!row) {
+          row = { answers: 0, prompts: new Set(), engines: new Set(), isOwn: false };
+          byHost.set(host, row);
+        }
+        row.answers += 1;
+        row.prompts.add(promptIndex);
+        if (typeof p.platformId === 'string') row.engines.add(p.platformId);
+        if (own) row.isOwn = true;
+      }
+    }
+  });
+  if (answersWithSources === 0) return null;
+
+  const ranked = [...byHost]
+    .map(([domain, r]) => ({
+      domain,
+      answers: r.answers,
+      prompts: r.prompts.size,
+      engines: [...r.engines].sort(_compareEngineIds),
+      isOwn: r.isOwn,
+    }))
+    .sort((a, b) => b.answers - a.answers || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0));
+  const rows = ranked.slice(0, SOURCES_CAP);
+  rows.push(...ranked.slice(SOURCES_CAP).filter((r) => r.isOwn).slice(0, SOURCES_OWN_EXTRA_CAP));
+  return { answersWithSources, totalAnswers, rows };
+}
+
+/**
+ * Report Builder v2: per-engine counts of a (merged) view, the way
+ * _trackerEnrichment counts tracker.engines for the current view: one row
+ * per engine, `prompts` = the answers it gave, errored answers left out
+ * (an outage is not "not named"), sorted by ENGINE_ORDER then id. The caller
+ * passes results already filtered to the monitor's active prompts.
+ * Display-safe (ids and counts only): it ships to the public payload.
+ */
+function _baselineEngines(scan) {
+  const byEngine = new Map();
+  for (const r of (scan && scan.results) || []) {
+    for (const p of (r && r.platforms) || []) {
+      if (!p || p.error || typeof p.platformId !== 'string' || !p.platformId) continue;
+      let row = byEngine.get(p.platformId);
+      if (!row) {
+        row = { platformId: p.platformId, prompts: 0, mentioned: 0, cited: 0 };
+        byEngine.set(p.platformId, row);
+      }
+      row.prompts += 1;
+      if (p.mentioned) row.mentioned += 1;
+      if (p.cited) row.cited += 1;
+    }
+  }
+  const rank = (id) => {
+    const i = ENGINE_ORDER.indexOf(id);
+    return i === -1 ? ENGINE_ORDER.length : i;
+  };
+  return [...byEngine.values()].sort((a, b) => rank(a.platformId) - rank(b.platformId) || a.platformId.localeCompare(b.platformId));
+}
+
+/**
+ * Per engine, the questions it answered (errored answers out) in a list of
+ * views, one per monitor: "<monitor index>:<promptId>" keys, sorted.
+ */
+function _engineQuestions(views) {
+  const byEngine = new Map();
+  views.forEach((v, i) => {
+    for (const r of (v && v.results) || []) {
+      const pid = r && r.promptId != null ? String(r.promptId) : '';
+      for (const p of (r && r.platforms) || []) {
+        if (!p || p.error || typeof p.platformId !== 'string' || !p.platformId) continue;
+        if (!byEngine.has(p.platformId)) byEngine.set(p.platformId, []);
+        byEngine.get(p.platformId).push(`${i}:${pid}`);
+      }
+    }
+  });
+  for (const keys of byEngine.values()) keys.sort();
+  return byEngine;
+}
+
+/**
+ * Report Builder v2 (review #22): tracker.baseline.engines, comparable with
+ * tracker.engines question for question. `views` and `baseViews` are
+ * index-aligned, one per monitor: the current view and the view right after
+ * the monitor's baseline scan (null when it has none). An engine's baseline
+ * row is kept only when that engine answered exactly the same questions
+ * then as now. So "now names you" never sets 6 of 24 questions against 0 of
+ * 4 (a cron scan that asked only the due prompts), nor counts a question or
+ * a monitor added this month, nor one an engine failed to answer on one
+ * side. Null when no engine compares exactly: the key then stays absent
+ * and the builder skips the rule.
+ */
+function _comparableBaselineEngines(views, baseViews) {
+  const now = _engineQuestions(views);
+  const then = _engineQuestions(baseViews);
+  const same = (a, b) => !!a && !!b && a.length === b.length && a.every((k, i) => k === b[i]);
+  const rows = _baselineEngines({ results: baseViews.flatMap((v) => (v && v.results) || []) })
+    .filter((row) => same(now.get(row.platformId), then.get(row.platformId)));
+  return rows.length > 0 ? rows : null;
+}
+
 /**
  * Build the enriched tracker sections from each monitor's current view
  * (each active prompt's latest delivered answer, hidden competitors left
@@ -812,6 +971,13 @@ function _trackerEnrichment(perMonitor) {
   }
   rivals.sort((a, b) => b.mentions - a.mentions || a.name.localeCompare(b.name));
   const competitors = [own, ...rivals.slice(0, COMPETITORS_CAP)];
+  // Report builder: the brands cut by the cap, as one aggregate, so a share
+  // chart can show "Other brands" instead of overstating every listed share.
+  const cutRivals = rivals.slice(COMPETITORS_CAP);
+  const competitorsOther =
+    cutRivals.length > 0
+      ? { brands: cutRivals.length, mentions: cutRivals.reduce((s, r) => s + (r.mentions || 0), 0) }
+      : null;
 
   // ── Citations won: the client's OWN pages the AI actually linked ──
   const citationsWon = [];
@@ -914,14 +1080,19 @@ function _trackerEnrichment(perMonitor) {
   // keeps its old name so old snapshots and clients render unchanged.
   const promptSuggestions = _aiVisibilityActions(scored);
 
+  // ── Sources: the domains the answers cite (report builder) ──
+  const sources = _trackerSources(entries);
+
   return {
     engines,
     funnel,
     competitors,
+    ...(competitorsOther ? { competitorsOther } : {}),
     citationsWon: citationsWon.slice(0, CITATIONS_CAP),
     highlights,
     promptsDetail: { totalTracked: entries.length, rows },
     ...(promptSuggestions.length > 0 ? { promptSuggestions } : {}),
+    ...(sources ? { sources } : {}),
   };
 }
 
@@ -940,6 +1111,12 @@ const VIEW_SCANS_CAP = 500; // defensive: dev time-scale can flood a window
 const VIEW_PROMPTS_CAP = 500;
 const VIEW_SCAN_PROJECTION = { 'results.platforms.aiResponse': 0, 'results.platforms.fanoutQueries': 0 };
 const VIEW_ANSWERS_PROJECTION = 'results.promptId results.platforms.platformId results.platforms.aiResponse';
+// The view at the baseline scan feeds engine counts only
+// (_comparableBaselineEngines): which prompt, which engine, and whether it
+// answered, named or cited the brand. Nothing else is read for it.
+const VIEW_BASELINE_PROJECTION =
+  'completedAt results.promptId results.platforms.platformId results.platforms.mentioned ' +
+  'results.platforms.cited results.platforms.error';
 
 /**
  * Ids of the scans holding each active prompt's latest delivered result
@@ -963,9 +1140,19 @@ function _viewScanIds(scansDesc, activeIds) {
  * The monitor's view as of the period end: { results, competitorResults }
  * from buildEffectiveScan, plus the active prompt ids (null when the
  * monitor has no ready scan at all, so no extra reads are made).
+ *
+ * Report Builder v2 (review #22): with `baselineAt` (the monitor's baseline
+ * scan time), also `baseView`, the view right after that scan: each active
+ * prompt's latest delivered answer at or before it, the carry-forward the AI
+ * Tracker draws for a past scan (computeTrendData). It feeds
+ * tracker.baseline.engines only. Regression review (finding 14): the window
+ * read covers the current view's own window again (the baseline once
+ * widened it to ~120 days of full scans), and the 90 days before the
+ * baseline scan come from one slim read (VIEW_BASELINE_PROJECTION), made
+ * only when the monitor has a baseline. The current view is unchanged.
  */
-async function _loadMonitorView(tracker, latestScan, hidden, { end }) {
-  if (!latestScan) return { view: null, activeIds: null };
+async function _loadMonitorView(tracker, latestScan, hidden, { end, baselineAt = null }) {
+  if (!latestScan) return { view: null, activeIds: null, baseView: null };
   const prompts = await AiTrackerPrompt.find({
     trackerId: tracker._id,
     active: { $ne: false },
@@ -989,18 +1176,25 @@ async function _loadMonitorView(tracker, latestScan, hidden, { end }) {
   let windowStart = oldest && oldest < end ? oldest : floor;
   if (windowStart < floor) windowStart = floor;
 
-  const base = { trackerId: tracker._id, status: 'ready' };
-  const [windowScans, recentScans] = await Promise.all([
-    AiTrackerScan.find({ ...base, completedAt: { $gte: windowStart, $lt: end } })
+  // Review #22: the view at the baseline scan needs the 90 days before it,
+  // the scan itself included ($lte, as atOrBefore). Refreshes count, as in
+  // the current view. Newest first and capped like the window.
+  const baseAt = baselineAt ? new Date(baselineAt) : null;
+  const hasBase = !!baseAt && !Number.isNaN(baseAt.getTime()) && baseAt < end;
+
+  // Ready scans of this monitor in `completedAt`, newest first.
+  const scansIn = (completedAt, limit, projection) =>
+    AiTrackerScan.find({ trackerId: tracker._id, status: 'ready', completedAt })
       .sort({ completedAt: -1 })
-      .limit(VIEW_SCANS_CAP)
-      .select(VIEW_SCAN_PROJECTION)
-      .lean(),
-    AiTrackerScan.find({ ...base, completedAt: { $lt: end } })
-      .sort({ completedAt: -1 })
-      .limit(VIEW_RECENT_SCANS)
-      .select(VIEW_SCAN_PROJECTION)
-      .lean(),
+      .limit(limit)
+      .select(projection)
+      .lean();
+  const [windowScans, recentScans, baseScans] = await Promise.all([
+    scansIn({ $gte: windowStart, $lt: end }, VIEW_SCANS_CAP, VIEW_SCAN_PROJECTION),
+    scansIn({ $lt: end }, VIEW_RECENT_SCANS, VIEW_SCAN_PROJECTION),
+    hasBase
+      ? scansIn({ $gte: new Date(baseAt.getTime() - VIEW_WINDOW_MS), $lte: baseAt }, VIEW_SCANS_CAP, VIEW_BASELINE_PROJECTION)
+      : null,
   ]);
   const byId = new Map();
   for (const s of [...(windowScans || []), ...(recentScans || [])]) {
@@ -1043,7 +1237,26 @@ async function _loadMonitorView(tracker, latestScan, hidden, { end }) {
   const view = buildEffectiveScan(carryScans, activeIds, ownBrand, hidden, {
     legacyCompetitors: latestScan.competitorResults || null,
   });
-  return { view, activeIds };
+
+  // The view at the baseline scan: the slim baseline read, plus the scans
+  // the current view already holds (no extra read; the 12 most recent can
+  // carry a slow prompt's older answer, as they do for the current view).
+  // Only engine counts read it, and read-time names never change
+  // `mentioned`, `cited` or `error`, so the slim scans are not normalized.
+  // Null when no active prompt had an answer by then.
+  let baseView = null;
+  if (hasBase) {
+    const history = new Map(byId);
+    for (const s of baseScans || []) {
+      const key = s._id ? s._id.toString() : s;
+      if (!history.has(key)) history.set(key, s);
+    }
+    const historyDesc = [...history.values()].sort(
+      (a, b) => new Date(b.completedAt || 0) - new Date(a.completedAt || 0)
+    );
+    baseView = buildEffectiveScan(historyDesc, activeIds, ownBrand, hidden, { atOrBefore: baseAt });
+  }
+  return { view, activeIds, baseView };
 }
 
 async function _aggregateTracker(workspaceId, { start, end }) {
@@ -1136,7 +1349,12 @@ async function _aggregateTracker(workspaceId, { start, end }) {
       const hidden = (Array.isArray(t.dismissedCompetitors) ? t.dismissedCompetitors : [])
         .filter((h) => typeof h === 'string' && h.trim());
       const isHidden = hidden.length > 0 ? (name) => hidden.some((h) => isSameBrand(h, name || '')) : null;
-      const { view, activeIds } = await _loadMonitorView(t, latestScan, hidden, { start, end });
+      // Report Builder v2 (review #22): also the view at the baseline scan,
+      // for tracker.baseline.engines (a refresh-only monitor's baseline run
+      // too).
+      const { view, activeIds, baseView } = await _loadMonitorView(t, latestScan, hidden, {
+        start, end, baselineAt: baselineScan ? baselineScan.completedAt : null,
+      });
       const brandName = brandDisplayName(view ? view.results : [], t.domain);
       // Low fix (L5): trend points and the baseline count the competitor
       // totals the dashboard counts (review sites and integration partners
@@ -1145,7 +1363,7 @@ async function _aggregateTracker(workspaceId, { start, end }) {
       const metricScans = [baselineScan, ...(trendScans || [])].filter(Boolean);
       if (ownBrand) normalizeScansInPlace(metricScans, ownBrand);
       for (const s of metricScans) s.competitorResults = _cleanCompetitorRows(s, ownBrand);
-      return { tracker: t, scansInPeriod, latestScan, baselineScan, trendScans, view, activeIds, hidden, isHidden, brandName, allRuns };
+      return { tracker: t, scansInPeriod, latestScan, baselineScan, trendScans, view, baseView, activeIds, hidden, isHidden, brandName, allRuns };
     })
   );
 
@@ -1235,7 +1453,15 @@ async function _aggregateTracker(workspaceId, { start, end }) {
       const c = m.baselineScan.completedAt;
       return c && (!max || c > max) ? c : max;
     }, null);
-    baseline = { ..._computeScanMetrics(merged), scannedAt };
+    // Report Builder v2: per-engine counts at the baseline, so the builder
+    // can say which engines name the client now and did not then. Review
+    // #22: counted over each monitor's carry-forward view at its baseline
+    // scan (not the raw scan, which may have asked only the due prompts), and
+    // kept per engine only when it answered the same questions as now.
+    // Absent when no engine compares; older snapshots lack it too, and the
+    // builder then skips that rule.
+    const engines = _comparableBaselineEngines(perMonitor.map((m) => m.view), perMonitor.map((m) => m.baseView));
+    baseline = { ..._computeScanMetrics(merged), scannedAt, ...(engines ? { engines } : {}) };
   }
 
   return {
@@ -1249,26 +1475,120 @@ async function _aggregateTracker(workspaceId, { start, end }) {
   };
 }
 
-async function _aggregateGsc(workspaceId, period) {
+// ─── Search Console (Sites fix: W5, W6, W7, L11, D4) ────────────
+
+const GSC_SITE_FIELDS = '_id url gscPropertyId gscPropertyType locked snapshotStats';
+// W5: a fallback snapshot counts for a period only when it was taken inside
+// the period or within this many days after it ends.
+const GSC_SNAPSHOT_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** The workspace's sites, read once per report. */
+async function _loadGscSites(workspaceId) {
+  const sites = await Site.find({ workspaceId }).select(GSC_SITE_FIELDS).lean();
+  return Array.isArray(sites) ? sites : [];
+}
+
+/**
+ * The period rows a report may add up.
+ * L11: after a Switch account a locked site stops syncing and its month row
+ * freezes; adding it to the other sites' full month skews the totals and
+ * the "data through" date. A locked site's row is left out when it covers
+ * fewer days than the rows of the sites that still sync. A row it finished
+ * before the lock (an older month) stays. When every site is locked (a full
+ * disconnect) all rows froze on the same day, so they stay.
+ * W7: a property another kept site already covers (sc-domain:x.com and
+ * https://www.x.com/) holds the same traffic, so only the wider one counts.
+ * Rows whose site is unknown (no siteId match) are kept as before.
+ */
+function _usableGscRows(rows, sites) {
+  const list = rows || [];
+  const byId = new Map((sites || []).filter((s) => s && s._id).map((s) => [String(s._id), s]));
+  const siteOf = (r) => (r && r.siteId ? byId.get(String(r.siteId)) || null : null);
+  const live = (r) => !siteOf(r)?.locked;
+  const liveEnd = list.filter(live).reduce((max, r) => (r.rangeEnd && (!max || r.rangeEnd > max) ? r.rangeEnd : max), null);
+  let kept = liveEnd
+    ? list.filter((r) => live(r) || !r.rangeEnd || r.rangeEnd >= liveEnd)
+    : list;
+  const covered = siteResolver.coveredSiteIds(kept.map(siteOf).filter(Boolean));
+  if (covered.size > 0) kept = kept.filter((r) => !(r.siteId && covered.has(String(r.siteId))));
+  return kept;
+}
+
+async function _loadGscRows(workspaceId, period, sites) {
+  const rows = await GscPeriodStat.find({ workspaceId, period }).lean();
+  return _usableGscRows(rows, sites);
+}
+
+/** W7: CTR from the summed totals, position weighted by impressions. */
+function _weightedGscRatios(items) {
+  const clicks = items.reduce((s, x) => s + (x.clicks || 0), 0);
+  const impressions = items.reduce((s, x) => s + (x.impressions || 0), 0);
+  if (impressions <= 0) return { avgCtr: 0, avgPosition: 0 };
+  const posWeighted = items.reduce((s, x) => s + (x.position || 0) * (x.impressions || 0), 0);
+  return {
+    avgCtr: Math.round((clicks / impressions) * 100 * 100) / 100,
+    avgPosition: Math.round((posWeighted / impressions) * 10) / 10,
+  };
+}
+
+/**
+ * W6: why a report has no Search Console numbers, so the page can say so
+ * instead of always "not connected". One of: 'no_site', 'not_connected',
+ * 'needs_reconnect', 'storage_off', 'site_locked', 'not_synced'.
+ */
+async function _gscMissingReason(workspace, sites) {
+  const gscSites = (sites || []).filter((s) => s && s.gscPropertyId);
+  if (gscSites.length === 0) return 'no_site';
+  const orgId = workspace && workspace.organizationId;
+  const conn = orgId
+    ? await GscConnection.findOne({ organizationId: orgId }).select('refreshToken persistData needsReconnect').lean()
+    : null;
+  if (!siteResolver.isGscConnected(conn)) return 'not_connected';
+  if (conn.needsReconnect) return 'needs_reconnect';
+  if (conn.persistData === false) return 'storage_off';
+  if (gscSites.every((s) => s.locked)) return 'site_locked';
+  return 'not_synced';
+}
+
+/**
+ * One month's Search Console totals from its rows, one row per site:
+ * clicks and impressions summed; CTR and position weighted by impressions
+ * (W7, _weightedGscRatios); dataThrough the date through which EVERY
+ * site's numbers are complete (min rangeEnd, null when no row has one).
+ * The headline and gsc.history both reduce through here, so a month reads
+ * the same in both. `rows` is never empty.
+ */
+function _reduceGscRows(rows) {
+  const total = (field) => rows.reduce((s, r) => s + (r[field] || 0), 0);
+  // A site with no impressions weighs nothing, so its 0 row never pulls the
+  // averages down; no impressions at all keeps the "no data" value 0.
+  const { avgCtr, avgPosition } = _weightedGscRatios(rows);
+  return {
+    sites: rows.length,
+    clicks: total('clicks'),
+    impressions: total('impressions'),
+    ctr: avgCtr,
+    position: avgPosition,
+    dataThrough: rows.reduce((min, r) => {
+      const e = r.rangeEnd;
+      return e && (!min || e < min) ? e : min;
+    }, null),
+  };
+}
+
+async function _aggregateGsc(workspaceId, period, { sites } = {}) {
+  const siteList = sites || (await _loadGscSites(workspaceId));
   // Phase 2: prefer the persisted per-calendar-month rows (written by the
   // GSC sync and the daily cron sweep) — the NAMED month's real numbers,
   // stable across regenerations.
-  const rows = await GscPeriodStat.find({ workspaceId, period }).lean();
+  const rows = await _loadGscRows(workspaceId, period, siteList);
   if (rows.length > 0) {
-    const clicks = rows.reduce((s, r) => s + (r.clicks || 0), 0);
-    const impressions = rows.reduce((s, r) => s + (r.impressions || 0), 0);
-    const avgCtr = Math.round((rows.reduce((s, r) => s + (r.ctr || 0), 0) / rows.length) * 100) / 100;
-    const avgPosition = Math.round((rows.reduce((s, r) => s + (r.position || 0), 0) / rows.length) * 10) / 10;
+    // Coverage (dataThrough) lets the UI label an in-progress month
+    // honestly ("data through Aug 28") instead of implying a full month.
+    const month = _reduceGscRows(rows);
     const updatedAt = rows.reduce((latest, r) => {
       const u = r.updatedAt;
       return u && (!latest || u > latest) ? u : latest;
-    }, null);
-    // Coverage: the date through which EVERY site's numbers are complete
-    // (min rangeEnd). Lets the UI label an in-progress month honestly —
-    // "data through Aug 28" — instead of implying a full month.
-    const dataThrough = rows.reduce((min, r) => {
-      const e = r.rangeEnd;
-      return e && (!min || e < min) ? e : min;
     }, null);
     // Merged top queries across sites, by clicks. Display-safe scalars only.
     const topQueries = rows
@@ -1283,13 +1603,17 @@ async function _aggregateGsc(workspaceId, period) {
         position: q.position || 0,
       }));
     return {
-      sites: rows.length,
-      clicks,
-      impressions,
-      avgCtr,
-      avgPosition,
+      sites: month.sites,
+      clicks: month.clicks,
+      impressions: month.impressions,
+      avgCtr: month.ctr,
+      avgPosition: month.position,
+      // avgCtr / avgPosition are weighted by impressions (_reduceGscRows).
+      // Older reports averaged every site; gsc.history reads this marker to
+      // tell the two apart.
+      ratesWeighted: true,
       updatedAt,
-      ...(dataThrough ? { dataThrough } : {}),
+      ...(month.dataThrough ? { dataThrough: month.dataThrough } : {}),
       ...(topQueries.length > 0 ? { topQueries } : {}),
     };
   }
@@ -1297,22 +1621,309 @@ async function _aggregateGsc(workspaceId, period) {
   // Fallback: Site.snapshotStats is a trailing-28d-at-last-sync window —
   // NOT the report period's data. Flagged approximate so the UI can label
   // it honestly instead of presenting current numbers under a past month.
-  const sites = await Site.find({ workspaceId }).select('url snapshotStats').lean();
-  const withStats = (sites || []).filter((s) => s.snapshotStats);
+  // W5: only unlocked sites, and only a snapshot taken inside the period or
+  // up to 7 days after it; a months-old snapshot from a disconnected or
+  // switched-away site never shows under a later month. The sync date is
+  // returned (updatedAt, plus the snapshot's own range when it has one).
+  const bounds = periodBounds(period);
+  const freshUntil = new Date(bounds.end.getTime() + GSC_SNAPSHOT_GRACE_MS);
+  const inWindow = (s) => {
+    const u = s.snapshotStats && s.snapshotStats.updatedAt ? new Date(s.snapshotStats.updatedAt) : null;
+    return !!u && !Number.isNaN(u.getTime()) && u >= bounds.start && u < freshUntil;
+  };
+  let withStats = siteList.filter((s) => s && s.snapshotStats && !s.locked && inWindow(s));
+  const covered = siteResolver.coveredSiteIds(withStats);
+  if (covered.size > 0) withStats = withStats.filter((s) => !(s._id && covered.has(String(s._id))));
   if (withStats.length === 0) return null; // no local GSC data → gsc: null
 
-  const clicks = withStats.reduce((s, x) => s + (x.snapshotStats.clicks || 0), 0);
-  const impressions = withStats.reduce((s, x) => s + (x.snapshotStats.impressions || 0), 0);
-  const avgCtr =
-    Math.round((withStats.reduce((s, x) => s + (x.snapshotStats.ctr || 0), 0) / withStats.length) * 100) / 100;
-  const avgPosition =
-    Math.round((withStats.reduce((s, x) => s + (x.snapshotStats.position || 0), 0) / withStats.length) * 10) / 10;
-  const updatedAt = withStats.reduce((latest, x) => {
-    const u = x.snapshotStats.updatedAt;
+  const stats = withStats.map((x) => x.snapshotStats);
+  const clicks = stats.reduce((s, x) => s + (x.clicks || 0), 0);
+  const impressions = stats.reduce((s, x) => s + (x.impressions || 0), 0);
+  const { avgCtr, avgPosition } = _weightedGscRatios(stats);
+  const updatedAt = stats.reduce((latest, x) => {
+    const u = x.updatedAt;
     return u && (!latest || u > latest) ? u : latest;
   }, null);
+  const range = stats.length === 1 && stats[0].range && stats[0].range.startDate && stats[0].range.endDate
+    ? { startDate: stats[0].range.startDate, endDate: stats[0].range.endDate }
+    : null;
 
-  return { sites: withStats.length, clicks, impressions, avgCtr, avgPosition, updatedAt, approximate: true };
+  return {
+    sites: withStats.length, clicks, impressions, avgCtr, avgPosition, updatedAt, approximate: true,
+    ratesWeighted: true,
+    ...(range ? { range } : {}),
+  };
+}
+
+function _monthLength(period) {
+  const [y, m] = period.split('-').map(Number);
+  return new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+
+function _coveredDays(rows, period) {
+  let days = _monthLength(period);
+  for (const r of rows) {
+    if (typeof r.rangeEnd === 'string' && r.rangeEnd.startsWith(`${period}-`)) {
+      const d = Number(r.rangeEnd.slice(8, 10));
+      if (Number.isFinite(d) && d < days) days = d;
+    }
+  }
+  return days;
+}
+
+function _dailyDate(e) {
+  if (!e || e.date == null) return '';
+  if (typeof e.date === 'string') return e.date.slice(0, 10);
+  const d = new Date(e.date);
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10);
+}
+
+function _leadingDaysTotals(rows, period, days) {
+  const last = `${period}-${String(days).padStart(2, '0')}`;
+  let clicks = 0;
+  let impressions = 0;
+  for (const r of rows) {
+    for (const e of r.daily || []) {
+      const date = _dailyDate(e);
+      if (date.startsWith(`${period}-`) && date <= last) {
+        clicks += e.clicks || 0;
+        impressions += e.impressions || 0;
+      }
+    }
+  }
+  return { clicks, impressions };
+}
+
+/**
+ * D4: month-over-month GSC change on like-for-like days. The report runs on
+ * the 1st, when the closing month's rows end a few days early (GSC lag,
+ * weekly sync), so summing raw rows showed fake drops. Full month vs full
+ * month compares totals. Otherwise both months are cut to the same leading
+ * days (1..N, N = the shorter coverage) using each row's `daily` array.
+ * Legacy rows without `daily` cannot be cut: the delta is hidden with a note.
+ * Returns { gsc, comparison } (gsc null when hidden).
+ */
+function _gscMonthComparison(curRows, period, prevRows, prevPeriod) {
+  const d = (current, previous) => ({ current, previous, delta: current - previous });
+  const sum = (rows, key) => rows.reduce((s, r) => s + (r[key] || 0), 0);
+  const curDays = _coveredDays(curRows, period);
+  const prevDays = _coveredDays(prevRows, prevPeriod);
+  if (curDays === _monthLength(period) && prevDays === _monthLength(prevPeriod)) {
+    return {
+      gsc: {
+        clicks: d(sum(curRows, 'clicks'), sum(prevRows, 'clicks')),
+        impressions: d(sum(curRows, 'impressions'), sum(prevRows, 'impressions')),
+      },
+      comparison: { mode: 'full_month' },
+    };
+  }
+  const days = Math.min(curDays, prevDays);
+  const hasDaily = (rows) => rows.every((r) => Array.isArray(r.daily));
+  if (days < 1 || !hasDaily(curRows) || !hasDaily(prevRows)) {
+    return {
+      gsc: null,
+      comparison: {
+        mode: 'hidden',
+        reason: days < 1 ? 'no_overlap' : 'partial_month_no_daily',
+        note: 'No change vs last month is shown, because one of the two months is not complete.',
+      },
+    };
+  }
+  const cur = _leadingDaysTotals(curRows, period, days);
+  const prev = _leadingDaysTotals(prevRows, prevPeriod, days);
+  return {
+    gsc: { clicks: d(cur.clicks, prev.clicks), impressions: d(cur.impressions, prev.impressions) },
+    comparison: {
+      mode: 'like_for_like',
+      days,
+      note: `Change vs last month compares days 1 to ${days} of each month, because one of the two months is not complete.`,
+    },
+  };
+}
+
+/**
+ * L11: the rows of the sites that have a usable row in BOTH months.
+ * _usableGscRows drops a locked site's frozen row from the month it froze
+ * in but keeps its complete earlier month, and a new site has no row last
+ * month; comparing those sets showed false drops and gains. Rows without a
+ * siteId (legacy) are matched as one unknown site. Returns
+ * { curRows, prevRows, excluded } (excluded = sites left out).
+ */
+function _sharedSiteRows(curRows, prevRows) {
+  const keyOf = (r) => (r && r.siteId ? String(r.siteId) : '');
+  const curKeys = new Set((curRows || []).map(keyOf));
+  const prevKeys = new Set((prevRows || []).map(keyOf));
+  const shared = new Set([...curKeys].filter((k) => prevKeys.has(k)));
+  const excluded = new Set([...curKeys, ...prevKeys].filter((k) => !shared.has(k))).size;
+  return {
+    curRows: (curRows || []).filter((r) => shared.has(keyOf(r))),
+    prevRows: (prevRows || []).filter((r) => shared.has(keyOf(r))),
+    excluded,
+  };
+}
+
+// ─── Report builder: Search Console month by month (gsc.history) ───
+
+const GSC_HISTORY_MONTHS = 12;
+// One row per site per month: only what a point needs.
+const GSC_HISTORY_FIELDS = 'siteId period clicks impressions ctr position rangeEnd';
+// An earlier report's own month, for the months whose rows are gone or
+// cover fewer sites than that report did. `sites` and the formula marker
+// decide which months it fills and whether its CTR and position are used.
+const GSC_REPORT_FIELDS =
+  'period data.gsc.sites data.gsc.clicks data.gsc.impressions data.gsc.avgCtr data.gsc.avgPosition ' +
+  'data.gsc.ratesWeighted data.gsc.dataThrough';
+
+/** 'YYYY-MM' moved by n calendar months (n may be negative). */
+function _shiftPeriod(period, n) {
+  const [year, month] = period.split('-').map(Number);
+  const index = year * 12 + (month - 1) + n;
+  const y = Math.floor(index / 12);
+  return `${String(y).padStart(4, '0')}-${String(index - y * 12 + 1).padStart(2, '0')}`;
+}
+
+/**
+ * True when a month's data ends before its last day (the month is in
+ * progress, or a site's sync lagged), or when its coverage is unknown.
+ */
+function _isPartialMonth(period, dataThrough) {
+  if (typeof dataThrough !== 'string' || !dataThrough) return true;
+  const [year, month] = period.split('-').map(Number);
+  const days = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return dataThrough < `${period}-${String(days).padStart(2, '0')}`;
+}
+
+function _gscHistoryPoint(period, { clicks, impressions, ctr, position, dataThrough }) {
+  return {
+    period,
+    clicks,
+    impressions,
+    ctr,
+    position,
+    ...(_isPartialMonth(period, dataThrough) ? { partial: true } : {}),
+  };
+}
+
+/**
+ * A month's point from that month's own earlier report (`g` is its
+ * data.gsc). Clicks and impressions are sums: the same under either
+ * formula, always kept. CTR and position are kept only when the report
+ * weighted them by impressions, like every point built from rows: it
+ * carries ratesWeighted, or it had one site (the formulas agree there).
+ * Otherwise they are null (no data), so one series never mixes the old
+ * all-sites mean with the weighted one.
+ */
+function _storedGscPoint(period, g) {
+  const sameRates = g.ratesWeighted === true || g.sites === 1;
+  const rate = (v) => (sameRates && Number.isFinite(v) ? v : null);
+  return _gscHistoryPoint(period, {
+    clicks: g.clicks,
+    impressions: g.impressions,
+    ctr: rate(g.avgCtr),
+    position: rate(g.avgPosition),
+    dataThrough: g.dataThrough,
+  });
+}
+
+/**
+ * gsc.history: Search Console totals month by month, up to 12 months
+ * ending at the report month, ascending. Called only for a headline built
+ * from period rows (never the approximate fallback); `gsc` is that headline.
+ *  - One read of the window's GscPeriodStat rows. Each month keeps the
+ *    rows the headline would keep (_usableGscRows: locked and overlapping
+ *    sites out, given the workspace's `sites`) and reduces them exactly like
+ *    the headline (_reduceGscRows).
+ *  - The report month's point IS the headline: the same numbers even when
+ *    a sync lands between the two reads.
+ *  - One read of the earlier months' own reports, when they were baked
+ *    from period rows. A month's report is used when the month has no rows
+ *    (they go when Search Console storage is switched off or a site is
+ *    removed, and nothing rebuilds them), and when it counted more sites
+ *    than the month has rows now: removing a site deletes its rows for
+ *    every month, and a re-added site only gets the last two months back,
+ *    so the rows left would undercount that month. Otherwise the rows win.
+ *    A report point keeps CTR and position only when they use the same
+ *    formula as the rows (_storedGscPoint), else they are null.
+ *  - A month with neither is absent: a gap, never a zero.
+ *  - partial: true marks a month whose data ends before its last day.
+ * Returns null when there is nothing to chart.
+ */
+async function _aggregateGscHistory(workspaceId, period, gsc, { sites } = {}) {
+  const first = _shiftPeriod(period, 1 - GSC_HISTORY_MONTHS);
+  const rows = await GscPeriodStat.find(
+    { workspaceId, period: { $gte: first, $lte: period } },
+    GSC_HISTORY_FIELDS
+  ).lean();
+  const byMonth = new Map();
+  for (const r of rows || []) {
+    if (!r || typeof r.period !== 'string' || r.period < first || r.period > period) continue;
+    if (!byMonth.has(r.period)) byMonth.set(r.period, []);
+    byMonth.get(r.period).push(r);
+  }
+  // Same row rules as the headline, month by month.
+  for (const [month, list] of byMonth) {
+    const usable = _usableGscRows(list, sites || []);
+    if (usable.length > 0) byMonth.set(month, usable);
+    else byMonth.delete(month);
+  }
+  // The headline has just read the report month. A read that no longer
+  // sees it raced a delete (storage switched off, a site removed): no
+  // series is built from rows that are going away.
+  if (!byMonth.has(period)) return null;
+
+  // Every month of the window before the report month. Only reports baked
+  // from period rows: the approximate fallback is not that month's data,
+  // and reports made before 7 Aug 2026 stored the trailing 28 days with no
+  // flag: they have no dataThrough, which only period rows set.
+  const earlier = Array.from({ length: GSC_HISTORY_MONTHS - 1 }, (_, i) => _shiftPeriod(first, i));
+  const reports = await ReportSnapshot.find(
+    {
+      workspaceId,
+      period: { $in: earlier },
+      'data.gsc.approximate': { $ne: true },
+      'data.gsc.clicks': { $type: 'number' },
+      'data.gsc.dataThrough': { $type: 'string' },
+    },
+    GSC_REPORT_FIELDS
+  ).lean();
+  const stored = new Map();
+  for (const report of reports || []) {
+    const g = report && report.data && report.data.gsc;
+    if (!g || !earlier.includes(report.period) || stored.has(report.period)) continue;
+    if (!Number.isFinite(g.clicks) || !Number.isFinite(g.impressions)) continue;
+    stored.set(report.period, g);
+  }
+
+  const points = new Map();
+  for (const month of earlier) {
+    const monthRows = byMonth.get(month);
+    const report = stored.get(month);
+    // The month's own report counted more sites than the month has rows
+    // now: some sites' rows are gone, and the report holds the full totals.
+    const rowsUndercount = Boolean(
+      monthRows && report && Number.isFinite(report.sites) && report.sites > monthRows.length
+    );
+    if (monthRows && !rowsUndercount) {
+      points.set(month, _gscHistoryPoint(month, _reduceGscRows(monthRows)));
+    } else if (report) {
+      points.set(month, _storedGscPoint(month, report));
+    }
+  }
+  points.set(
+    period,
+    _gscHistoryPoint(period, {
+      clicks: gsc.clicks,
+      impressions: gsc.impressions,
+      ctr: gsc.avgCtr,
+      position: gsc.avgPosition,
+      dataThrough: gsc.dataThrough,
+    })
+  );
+
+  const history = [...points.values()]
+    .sort((a, b) => (a.period < b.period ? -1 : a.period > b.period ? 1 : 0))
+    .slice(-GSC_HISTORY_MONTHS);
+  return history.length > 0 ? history : null;
 }
 
 /**
@@ -1324,17 +1935,36 @@ async function _aggregateGsc(workspaceId, period) {
  * striking rows dominate it. Display-safe rows only; null when nothing is
  * open (section omitted).
  */
-async function _aggregateOpportunities(workspaceId) {
-  const fetchTop = (source) =>
-    Opportunity.find({ workspaceId, status: 'open', source })
+async function _aggregateOpportunities(workspaceId, { sites = [], since = null } = {}) {
+  const fetchTop = (source, extra = {}) =>
+    Opportunity.find({ workspaceId, status: 'open', source, ...extra })
       .sort({ 'metrics.potentialClicks': -1, _id: 1 }) // _id: deterministic tiebreak
       .limit(3)
       .select('source query page topQuery metrics')
       .lean();
 
+  // W4: Search Console rows only when the last refresh saw them during or
+  // after the report period, on a site that is still live (not locked, not
+  // deleted). Rows that left the band are 'expired' by the refresh itself.
+  // Rows written before W4 have no siteId and no lastSeenAt; they stay
+  // listed while the workspace has a live site (siteId null = the
+  // workspace's site) and when last written (updatedAt, which is at least
+  // createdAt) during or after the period, until a refresh stamps them.
+  const liveSiteIds = (sites || []).filter((s) => s && s._id && !s.locked).map((s) => s._id);
+  const siteIn = liveSiteIds.length > 0 ? [...liveSiteIds, null] : [];
+  const seenScope = since
+    ? {
+      $or: [
+        { lastSeenAt: { $gte: since } },
+        { lastSeenAt: null, $or: [{ updatedAt: { $gte: since } }, { createdAt: { $gte: since } }] },
+      ],
+    }
+    : {};
+  const strikingScope = { siteId: { $in: siteIn }, ...seenScope };
+
   const [gaps, striking] = await Promise.all([
     fetchTop('ai_citation_gap'),
-    fetchTop('gsc_striking'),
+    fetchTop('gsc_striking', strikingScope),
   ]);
   const rows = [...(gaps || []), ...(striking || [])];
   if (rows.length === 0) return null;
@@ -1355,7 +1985,7 @@ async function _aggregateOpportunities(workspaceId) {
  * trailing-28d vs a real month would be a fabricated trend), content always
  * has a previous count. null when no comparison is possible at all.
  */
-async function _computeDeltas(data, workspaceId, period) {
+async function _computeDeltas(data, workspaceId, period, { sites } = {}) {
   const prevPeriod = previousPeriod(periodBounds(period).start);
   const prevBounds = periodBounds(prevPeriod);
   const d = (current, previous) => ({ current, previous, delta: current - previous });
@@ -1372,15 +2002,35 @@ async function _computeDeltas(data, workspaceId, period) {
   }
 
   let gsc = null;
+  let gscComparison = null;
   if (data.gsc && !data.gsc.approximate) {
-    const prevRows = await GscPeriodStat.find({ workspaceId, period: prevPeriod }).lean();
-    if (prevRows.length > 0) {
-      const prevClicks = prevRows.reduce((s, r) => s + (r.clicks || 0), 0);
-      const prevImpressions = prevRows.reduce((s, r) => s + (r.impressions || 0), 0);
-      gsc = {
-        clicks: d(data.gsc.clicks, prevClicks),
-        impressions: d(data.gsc.impressions, prevImpressions),
-      };
+    // Same row rules as the Search section (locked / overlapping sites out).
+    const siteList = sites || (await _loadGscSites(workspaceId));
+    const allPrevRows = await _loadGscRows(workspaceId, prevPeriod, siteList);
+    if (allPrevRows.length > 0) {
+      const allCurRows = await _loadGscRows(workspaceId, period, siteList);
+      // L11: both months over ONE set of sites, so a site left out of one
+      // month (locked, no row yet) is left out of the other too.
+      const shared = _sharedSiteRows(allCurRows, allPrevRows);
+      if (shared.curRows.length === 0) {
+        gscComparison = {
+          mode: 'hidden',
+          reason: 'no_shared_sites',
+          note: 'No change vs last month is shown, because no site has data for both months.',
+        };
+      } else {
+        const cmp = _gscMonthComparison(shared.curRows, period, shared.prevRows, prevPeriod);
+        gsc = cmp.gsc;
+        // D4: the note says how the months were compared, or why not.
+        if (cmp.comparison.mode !== 'full_month') gscComparison = cmp.comparison;
+        if (shared.excluded > 0) {
+          const sitesWord = shared.excluded === 1 ? '1 site was' : `${shared.excluded} sites were`;
+          const note = `Change vs last month counts only sites with data for both months, so ${sitesWord} left out.`;
+          gscComparison = gscComparison
+            ? { ...gscComparison, excludedSites: shared.excluded, note: `${gscComparison.note} ${note}` }
+            : { mode: cmp.comparison.mode, excludedSites: shared.excluded, note };
+        }
+      }
     }
   }
 
@@ -1393,8 +2043,8 @@ async function _computeDeltas(data, workspaceId, period) {
     content = { createdInPeriod: d(data.content.createdInPeriod, previousCreated) };
   }
 
-  if (!tracker && !gsc && !content) return null;
-  return { tracker, gsc, content };
+  if (!tracker && !gsc && !content && !gscComparison) return null;
+  return { tracker, gsc, content, ...(gscComparison ? { gscComparison } : {}) };
 }
 
 // ─── Snapshot generation ────────────────────────────────────────
@@ -1442,10 +2092,27 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
     sourceErrors.push({ source: 'tracker', error: err.message });
   }
   data.reportTitle = reportTitleFor(data.workspaceName, data.tracker);
+  // The workspace's sites, read once for the GSC section, the deltas and
+  // What's Next (null when the read failed: each reader retries on its own).
+  let gscSites = null;
   try {
-    data.gsc = await _aggregateGsc(workspaceId, period);
+    gscSites = await _loadGscSites(workspaceId);
+    data.gsc = await _aggregateGsc(workspaceId, period, { sites: gscSites });
+    // W6: say why there are no numbers (storage off, not synced yet, ...).
+    if (!data.gsc) data.gscReason = await _gscMissingReason(workspace, gscSites);
   } catch (err) {
     sourceErrors.push({ source: 'gsc', error: err.message });
+  }
+  // Report builder: Search Console month by month, on real period numbers
+  // only (never the approximate fallback). Its own source: a failure here
+  // keeps the headline numbers above.
+  if (data.gsc && !data.gsc.approximate) {
+    try {
+      const history = await _aggregateGscHistory(workspaceId, period, data.gsc, { sites: gscSites || [] });
+      if (history) data.gsc.history = history;
+    } catch (err) {
+      sourceErrors.push({ source: 'gsc_history', error: err.message });
+    }
   }
   // Rec 14: per-content before/after deltas for contents with ≥2 outcome
   // snapshots ≥14 days apart (namespace require so tests can stub it).
@@ -1460,7 +2127,13 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
   try {
     // QA retest 3 (T11): SEO page rows only when this report has Search
     // Console data (gsc is aggregated above).
-    data.opportunities = _reportOpportunities(await _aggregateOpportunities(workspaceId), data.gsc);
+    data.opportunities = _reportOpportunities(
+      await _aggregateOpportunities(workspaceId, {
+        sites: gscSites || (await _loadGscSites(workspaceId)),
+        since: bounds.start,
+      }),
+      data.gsc,
+    );
   } catch (err) {
     data.opportunities = null;
     sourceErrors.push({ source: 'opportunities', error: err.message });
@@ -1469,7 +2142,7 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
   // the sections above (tracker.latest/baseline, gsc, content) and only
   // queries for the previous-period counterparts.
   try {
-    data.deltas = await _computeDeltas(data, workspaceId, period);
+    data.deltas = await _computeDeltas(data, workspaceId, period, { sites: gscSites || undefined });
   } catch (err) {
     data.deltas = null;
     sourceErrors.push({ source: 'deltas', error: err.message });
@@ -1718,9 +2391,14 @@ function getSnapshots(workspaceId) {
 /**
  * Mint a share token for a report. Only the hash is stored — the raw token
  * exists solely in the returned URL. `ttlDays` may be fractional (the PDF
- * renderer mints 15-minute internal tokens).
+ * renderer mints 15-minute internal tokens). `designId` (Report Builder)
+ * binds the link to a ReportDesign layout; callers validate that it belongs
+ * to the report's workspace, and resolvePublicReport re-checks the tenant.
  */
-async function createShare(reportId, { ttlDays = DEFAULT_SHARE_TTL_DAYS, internal = false, createdBy = null } = {}) {
+async function createShare(
+  reportId,
+  { ttlDays = DEFAULT_SHARE_TTL_DAYS, internal = false, createdBy = null, designId = null } = {}
+) {
   const report = await ReportSnapshot.findById(reportId).select('workspaceId organizationId').lean();
   if (!report) {
     const err = new Error('Report not found');
@@ -1737,16 +2415,26 @@ async function createShare(reportId, { ttlDays = DEFAULT_SHARE_TTL_DAYS, interna
     expiresAt: new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000),
     createdBy,
     internal,
+    designId: designId || null,
   });
 
   return { share, rawToken };
 }
 
 /**
+ * sourceErrors entries only the Report Builder reads: gsc.history feeds its
+ * charts and sparklines, never the classic layout. resolvePublicReport keeps
+ * them out of sourcesUnavailable; the snapshot still records them.
+ */
+const BUILDER_ONLY_SOURCES = new Set(['gsc_history']);
+
+/**
  * Resolve a raw share token into the PUBLIC report payload — display-safe
  * only: no ObjectIds, no token hashes, no org internals. Brand comes from
  * brandService so white-label tenants' clients see the agency identity.
- * Returns null for invalid/expired tokens (controller maps to 404).
+ * Returns { report, brand, design? } (design { doc } only for a share bound
+ * to a live Report Builder design), or null for invalid/expired tokens
+ * (controller maps to 404).
  */
 async function resolvePublicReport(rawToken) {
   if (!rawToken || typeof rawToken !== 'string') return null;
@@ -1791,7 +2479,7 @@ async function resolvePublicReport(rawToken) {
   // HERE deliberately (spread-by-default is how internals leak). Keys keep
   // their stored value (including null: the UI renders "not included"
   // cards from null sections).
-  const PUBLIC_REPORT_KEYS = ['content', 'tracker', 'gsc', 'outcomes', 'opportunities', 'deltas'];
+  const PUBLIC_REPORT_KEYS = ['content', 'tracker', 'gsc', 'gscReason', 'outcomes', 'opportunities', 'deltas'];
 
   // QA retest 3 (T11): old snapshots get the cover title and What's Next
   // every other surface shows (presentReportData).
@@ -1812,14 +2500,35 @@ async function resolvePublicReport(rawToken) {
 
   // sourceErrors carries raw err.message text (stack-adjacent internals) —
   // the public page only needs to know WHICH sources were unavailable.
+  // Builder-only sources are left out (review fix): the classic layout never
+  // reads them, so their failure would put a false "Some data sources were
+  // unavailable" box above complete numbers, and a design never lists
+  // sources at all.
   const sourcesUnavailable = Array.isArray(data.sourceErrors)
     ? data.sourceErrors
         .map((e) => (typeof e === 'string' ? e : e && e.source))
-        .filter(Boolean)
+        .filter((source) => source && !BUILDER_ONLY_SOURCES.has(source))
     : [];
   if (sourcesUnavailable.length > 0) report.sourcesUnavailable = sourcesUnavailable;
 
-  return { report, brand };
+  // Report Builder: a link minted for a design renders that layout. Tenant
+  // check: the design must live in the share's own workspace. Explicit
+  // allowlist { doc } (no design name, no ids, no authors); getDesignForShare
+  // re-sanitizes the doc on the way out and blanks every page name (editor
+  // labels the page never renders). A deleted design, or a failed lookup,
+  // leaves the key off and the page renders the classic layout.
+  let design = null;
+  if (share.designId) {
+    try {
+      const reportDesignService = require('./reportDesignService');
+      const found = await reportDesignService.getDesignForShare(share.designId, share.workspaceId);
+      if (found) design = { doc: found.doc };
+    } catch (err) {
+      console.error('[reports] design lookup failed for public report:', err.message);
+    }
+  }
+
+  return design ? { report, brand, design } : { report, brand };
 }
 
 /** Revoke every user-facing share for a report (internal PDF rows survive). */
@@ -1831,7 +2540,8 @@ function revokeShares(reportId) {
  * Invariant: ONE live public link per report. Revokes all non-internal
  * shares, then mints a fresh one — every caller that creates a user-facing
  * share (controller re-share, monthly cron) must go through this so DELETE
- * /share reliably kills all access.
+ * /share reliably kills all access. `opts` pass through to createShare
+ * unchanged, including the Report Builder `designId`.
  */
 async function rotateShare(reportId, opts = {}) {
   await revokeShares(reportId);
@@ -1870,8 +2580,19 @@ module.exports = {
   reportTitleFor,
   presentReportData,
   // Exposed for unit tests (pure functions).
+  _gscMonthComparison,
+  _usableGscRows,
   _aiVisibilityActions,
   _scanTrendPoint,
   _cleanAnswerText,
   SCAN_METRICS_PROJECTION,
+  // Report builder data (gsc.history, tracker.sources), for unit tests.
+  _reduceGscRows,
+  _aggregateGscHistory,
+  _shiftPeriod,
+  _isPartialMonth,
+  _trackerSources,
+  _sourceHost,
+  // Report Builder v2: per-engine baseline counts, for unit tests.
+  _baselineEngines,
 };

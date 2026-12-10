@@ -71,10 +71,15 @@ describe('servedBenchmark', () => {
     assert.equal(content.benchmark.avgH2Count, 12);
   });
 
-  it('keeps every term of a Thai analysis', () => {
+  it('keeps every term of a Thai analysis that all its competitor pages use', () => {
+    // CE10: the English fragment rules never run on Thai. A Latin-only term
+    // is kept in a Thai article only when every competitor page uses it.
     const content = storedContent();
     content.contentBrief.language = 'th';
-    assert.equal(servedBenchmark(content).topNlpTerms.length, content.benchmark.topNlpTerms.length);
+    content.benchmark.pageCount = 3;
+    for (const t of content.benchmark.topNlpTerms) t.docFrequency = 3;
+    // + the target keyword, which every served list tracks (CE10)
+    assert.equal(servedBenchmark(content).topNlpTerms.length, content.benchmark.topNlpTerms.length + 1);
   });
 
   it('B77: 29 uses of the topic phrase in a 1,900-word article is not over the ceiling', () => {
@@ -132,7 +137,8 @@ describe('benchmarkToContentBrief (B49)', () => {
       { term: 'search intent', validated: false, usageRange: { min: 1, max: 3 } },
       { term: 'brand voice', validated: true, usageRange: { min: 1, max: 3 } },
     ];
-    assert.deepEqual(benchmarkToContentBrief(content).nlpTerms.map((t) => t.term), ['target audience', 'brand voice']);
+    // CE10: the target keyword is always a tracked term, added last.
+    assert.deepEqual(benchmarkToContentBrief(content).nlpTerms.map((t) => t.term), ['target audience', 'brand voice', KW]);
   });
 
   it('an empty benchmark.keywords falls through to targetKeywords', () => {
@@ -195,9 +201,9 @@ describe('phrase gate parity fixture (shared with the Go gate)', () => {
   it('agrees with every row', () => {
     const wrong = [];
     for (const c of cases) {
-      const got = isPhraseShaped(c.term, c.lang, c.keyword);
+      const got = isPhraseShaped(c.term, c.lang, c.keyword, c.secondary);
       if (got !== c.keep) {
-        wrong.push(`[${c.topic}] "${c.term}" lang "${c.lang}": got ${got} (${phraseShapeReason(c.term, c.lang, c.keyword)}), want ${c.keep}`);
+        wrong.push(`[${c.topic}] "${c.term}" lang "${c.lang}": got ${got} (${phraseShapeReason(c.term, c.lang, c.keyword, c.secondary)}), want ${c.keep}`);
       }
     }
     assert.deepEqual(wrong, []);
@@ -246,7 +252,11 @@ describe('servedBenchmark language fallback', () => {
     for (const country of ['TH', 'DE']) {
       const content = storedContent({ country });
       delete content.contentBrief.language;
-      assert.equal(servedBenchmark(content).topNlpTerms.length, content.benchmark.topNlpTerms.length, country);
+      // CE10: Latin terms in a Thai article need every competitor page.
+      content.benchmark.pageCount = 3;
+      for (const t of content.benchmark.topNlpTerms) t.docFrequency = 3;
+      // + the target keyword (CE10)
+      assert.equal(servedBenchmark(content).topNlpTerms.length, content.benchmark.topNlpTerms.length + 1, country);
     }
   });
   it('no language and no country: ASCII terms get the English rules, Thai terms are kept', () => {

@@ -2554,7 +2554,13 @@ function curateBotAccess(report) {
 
 const getBotAccess = async (req, res) => {
   try {
-    const site = await Site.findOne({ workspaceId: req.workspace._id, url: { $nin: [null, ''] } });
+    // Sites fix W1: the oldest UNLOCKED site with a fixed sort (not index
+    // order), else the oldest locked one (the robots check needs only its
+    // address). A full document: the report is saved back on it.
+    const { SITE_SORT, siteHomeUrl } = require('../services/gscSiteResolver');
+    const siteFilter = { workspaceId: req.workspace._id, url: { $nin: [null, ''] } };
+    const site = (await Site.findOne({ ...siteFilter, locked: { $ne: true } }, null, { sort: SITE_SORT }))
+      || (await Site.findOne(siteFilter, null, { sort: SITE_SORT }));
     if (!site) return res.status(404).json({ error: 'No site configured for this workspace' });
 
     const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
@@ -2564,7 +2570,7 @@ const getBotAccess = async (req, res) => {
     }
 
     const engineRes = await engineFetch('/api/bot-access', {
-      body: { url: site.url },
+      body: { url: siteHomeUrl(site) || site.url },
       timeoutMs: 25000, // engine worst case ≈20s (robots 10s + parallel probes 10s) + headroom
     });
     if (!engineRes.ok) {
@@ -2606,7 +2612,25 @@ const getOutcomes = async (req, res) => {
 
     const outcomeService = require('../services/outcomeService');
     const series = await outcomeService.getOutcomeSeries(content._id, 180);
-    res.json({ series, delta: outcomeService.computeDelta(series) });
+    const delta = outcomeService.computeDelta(series);
+    // S10: Search Console numbers need sites:read (the client role has
+    // analysis:read but not sites:read). The route stays open; only the GSC
+    // fields are stripped, so the score and AI visibility still show.
+    const { roleHasPermission } = require('../middleware/orgWideManage');
+    const canReadSites = await roleHasPermission(req.workspaceRole, 'sites', 'read').catch(() => false);
+    if (!canReadSites) {
+      const GSC_SERIES = ['gscPosition', 'gscClicks', 'gscImpressions'];
+      const GSC_DELTA = ['positionDelta', 'positionFirst', 'positionLast', 'clicksDelta'];
+      const stripped = (series || []).map((row) => {
+        const out = { ...row };
+        for (const k of GSC_SERIES) out[k] = null;
+        return out;
+      });
+      const outDelta = { ...delta };
+      for (const k of GSC_DELTA) outDelta[k] = null;
+      return res.json({ series: stripped, delta: outDelta, gscHidden: true });
+    }
+    res.json({ series, delta });
   } catch (err) {
     console.error('getOutcomes error:', err.message);
     res.status(500).json({ error: 'Failed to fetch outcomes' });

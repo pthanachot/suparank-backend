@@ -154,11 +154,22 @@ const SYSTEM_TRIGGERS = [
   // Reports
   {
     id: 'monthly_report',
-    preheader: 'Your {{period}} performance report for {{workspaceName}}.',
+    preheader: 'Your {{period}} report for {{workspaceName}} is ready.',
     name: 'Monthly Workspace Report',
-    description: "Sent on the 1st of each month with a link to the previous month's workspace report",
+    description:
+      "Sent on the day you choose each month with a link to the previous month's report. Keep the unsubscribe link in the footer: people outside your team get it.",
     category: 'reports',
-    variables: ['workspaceName', 'period', 'reportUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
+    variables: ['workspaceName', 'period', 'reportUrl', 'unsubscribeUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
+    triggerCount: 0,
+  },
+  {
+    id: 'report_review_ready',
+    preheader: '{{intro}}',
+    name: 'Client Reports Ready to Review',
+    description:
+      'Sent to the agency owner and admins before monthly client reports go out: reports to review, the send-day reminder, and reports that changed after approval',
+    category: 'reports',
+    variables: ['headline', 'intro', 'reportRows', 'reviewUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
     triggerCount: 0,
   },
   // AI Tracker
@@ -199,8 +210,10 @@ const SYSTEM_TRIGGERS = [
  *
  * 2026-08-08 — brand logo, design tokens, Outlook shell + dark mode,
  * Inter/CTA typography, preheader (the four-phase alignment work).
+ * 2026-12-10 — monthly_report: new copy and the {{unsubscribeUrl}} footer
+ * (it now reaches contacts outside the workspace); new report_review_ready.
  */
-const DEFAULTS_REVISED_AT = new Date('2026-08-08T00:00:00.000Z');
+const DEFAULTS_REVISED_AT = new Date('2026-12-10T00:00:00.000Z');
 
 /**
  * True when an override row was last saved before the current defaults.
@@ -590,16 +603,33 @@ const ORIGINAL_DEFAULT_TEMPLATES = {
     ],
   },
   monthly_report: {
-    subject: 'Your {{period}} report for {{workspaceName}} is ready',
+    subject: '{{workspaceName}}: your {{period}} report',
     html: wrapTemplate(`
   ${BRAND_HEADER}
-  <h1 style="color:#111827;font-size:24px;margin-bottom:16px;">Your monthly report is ready</h1>
-  <p style="color:#4B5563;font-size:16px;line-height:1.6;">The <strong>{{period}}</strong> performance report for <strong>{{workspaceName}}</strong> has been generated.</p>
-  <p style="color:#4B5563;font-size:16px;line-height:1.6;">It covers content production, on-page scores, AI visibility and search performance for the month.</p>
-  ${ctaButton('{{reportUrl}}', 'View Report')}
-  <p style="color:#9CA3AF;font-size:14px;">This link expires in 90 days. You're receiving this because you're part of this workspace on {{brandName}}.</p>
+  <h1 style="color:#111827;font-size:24px;margin-bottom:16px;">Your {{period}} report is ready</h1>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;">The <strong>{{period}}</strong> report for <strong>{{workspaceName}}</strong> is ready to view.</p>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;">It covers search performance, AI visibility and content for the month.</p>
+  ${ctaButton('{{reportUrl}}', 'View report')}
+  <p style="color:#9CA3AF;font-size:14px;line-height:1.6;">This link works for 90 days. Sent by {{brandName}}. <a href="{{unsubscribeUrl}}" style="color:#6B7280;text-decoration:underline;">Unsubscribe</a></p>
 `),
-    variables: ['workspaceName', 'period', 'reportUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
+    variables: ['workspaceName', 'period', 'reportUrl', 'unsubscribeUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
+  },
+  // Report Builder v2: the agency's digest. {{reportRows}} is <tr> markup
+  // built (and escaped) by reportEmailService.buildDigest, like the scan
+  // email's rows. Approve and Pause live in the app, never as a GET link.
+  report_review_ready: {
+    subject: '{{headline}}',
+    html: wrapTemplate(`
+  ${BRAND_HEADER}
+  <h1 style="color:#111827;font-size:24px;margin-bottom:16px;">{{headline}}</h1>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;margin:0 0 20px 0;">{{intro}}</p>
+  <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;border:1px solid #E5E7EB;">
+    <tbody>{{reportRows}}</tbody>
+  </table>
+  ${ctaButton('{{reviewUrl}}', 'Review reports')}
+  <p style="color:#9CA3AF;font-size:14px;line-height:1.6;">Approve and Pause are in the app. You get this because you manage client reports on {{brandName}}.</p>
+`),
+    variables: ['headline', 'intro', 'reportRows', 'reviewUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
   },
   scan_completed: {
     subject: 'AI Scan Complete – {{trackerName}}',

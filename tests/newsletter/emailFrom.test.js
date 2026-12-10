@@ -95,8 +95,8 @@ describe('sendEmail From header', () => {
 });
 
 describe('support transport (exact address)', () => {
-  it('support@suparank.ai (any case, "Name <addr>" form) uses the support relay', async () => {
-    for (const to of ['support@suparank.ai', 'Support@SupaRank.ai', 'SupaRank Support <support@suparank.ai>', ' support@suparank.ai ']) {
+  it('support@suparank.ai in any case uses the support relay', async () => {
+    for (const to of ['support@suparank.ai', 'Support@SupaRank.ai']) {
       sentVia.length = 0;
       await emailService.sendEmail({ to, subject: 's', html: '<p>x</p>' });
       assert.equal(sentVia[0].host, 'smtp.support.test', to);
@@ -105,17 +105,24 @@ describe('support transport (exact address)', () => {
   });
 
   it('look-alike addresses use the main relay', async () => {
-    for (const to of [
-      'support@suparank.ai.example.com',
-      'xsupport@suparank.ai',
-      'support@suparank.ai.evil',
-      'Name <support@suparank.ai.example.com>',
-      'a@b.co, support@suparank.ai',
-    ]) {
+    for (const to of ['support@suparank.ai.example.com', 'xsupport@suparank.ai', 'support@suparank.ai.evil']) {
       sentVia.length = 0;
       await emailService.sendEmail({ to, subject: 's', html: '<p>x</p>', fromName: 'News', fromEmail: 'news@suparank.ai' });
       assert.equal(sentVia[0].host, 'smtp.main.test', to);
       assert.deepEqual(sentVia[0].opts.from, { name: 'News', address: 'news@suparank.ai' });
+    }
+  });
+
+  it('anything but one bare address is refused before any relay (D14)', async () => {
+    for (const to of [
+      'SupaRank Support <support@suparank.ai>',
+      ' support@suparank.ai ',
+      'Name <support@suparank.ai.example.com>',
+      'a@b.co, support@suparank.ai',
+    ]) {
+      sentVia.length = 0;
+      await assert.rejects(emailService.sendEmail({ to, subject: 's', html: '<p>x</p>' }), (e) => e.code === 'INVALID_RECIPIENT', to);
+      assert.equal(sentVia.length, 0, to);
     }
   });
 });

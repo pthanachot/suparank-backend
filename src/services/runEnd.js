@@ -173,10 +173,25 @@ const NO_WORD_CHANGE_LINE = 'It changed only formatting, not words. You were not
 const NO_WORD_CHANGE_USED_LINE = 'It changed only formatting, not words. No credits were charged.';
 
 /**
+ * ce10 B-fee: a 25-credit command or a draft that wrote and then hit its
+ * turn, edit or iteration limit pays the small fee, not its price. TWIN: the
+ * editor's unfinishedFeeLine (runOutcome.ts), same words.
+ */
+function unfinishedFeeLine(charged, full) {
+  const n = Math.floor(Number(charged) || 0);
+  const f = Math.floor(Number(full) || 0);
+  const credits = `${n} ${plural(n, 'credit')}`;
+  return f > n
+    ? `You were charged a small fee of ${credits}, not ${f}, because the run could not finish.`
+    : `You were charged a small fee of ${credits}, because the run could not finish.`;
+}
+
+/**
  * The charge, in one sentence. charge = {charged, full, why, articleUsed}
  *   charged  credits the run costs (null: not known, nothing is said)
  *   why      'below_deliverable' | 'daily_limit_fee' | 'save_landed_fee' |
- *            'reverted' | 'no_word_change' | '' (the price, or 0)
+ *            'reverted' | 'no_word_change' | 'unfinished_fee' (ce10 B-fee) |
+ *            '' (the price, or 0)
  */
 function chargeLine({ charged, full, why, articleUsed } = {}, commandName) {
   const used = articleUsedSentence(articleUsed);
@@ -194,6 +209,9 @@ function chargeLine({ charged, full, why, articleUsed } = {}, commandName) {
     line = `You were charged a small fee of ${credits}, because this run's edits were already saved to the article.`;
   } else if (why === 'reverted') {
     line = `You were charged a small fee of ${credits} for a run you stopped and reverted.`;
+  } else if (why === 'unfinished_fee') {
+    // ce10 B-fee: the run hit its limit before it finished (computeSettlement 2e).
+    line = unfinishedFeeLine(n, full);
   } else {
     line = `You were charged ${credits}.`;
   }
@@ -393,7 +411,7 @@ function runEndEvent(runEnd, { runId, charged, held, ifApplied, runState } = {})
 }
 
 module.exports = {
-  buildRunEnd, sanitizeOutcome, chargeLine, composeText, withCharge, notAppliedRunEnd,
+  buildRunEnd, sanitizeOutcome, chargeLine, unfinishedFeeLine, composeText, withCharge, notAppliedRunEnd,
   storedRunEnd, runEndEvent, initialRunState, askedLine, reasonLine, nextLine,
   RUN_END_STATES, RUN_STATES, SAVE_FAILED_NEXT, DISCARDED_LINE, REASON_TEXT,
 };

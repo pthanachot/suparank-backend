@@ -91,6 +91,7 @@ describe('one CTA spec', () => {
     'topup_requested',
     'analysis_ready',
     'monthly_report',
+    'report_review_ready',
     'scan_completed',
     'sitemap_changes',
   ];

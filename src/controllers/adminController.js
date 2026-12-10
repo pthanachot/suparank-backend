@@ -22,7 +22,6 @@ const AiTrackerPrompt = require('../models/AiTrackerPrompt');
 const AiTrackerScan = require('../models/AiTrackerScan');
 const AgentUsageLog = require('../models/AgentUsageLog');
 const KeywordResearchHistory = require('../models/KeywordResearchHistory');
-const Site = require('../models/Site');
 const Sitemap = require('../models/Sitemap');
 const CrawlPage = require('../models/CrawlPage');
 const SitemapRunSnapshot = require('../models/SitemapRunSnapshot');
@@ -32,6 +31,7 @@ const BrandVoiceTestLog = require('../models/BrandVoiceTestLog');
 const Avatar = require('../models/Avatar');
 const BrandVoice = require('../models/BrandVoice');
 const creditService = require('../services/creditService');
+const gscPurge = require('../services/gscPurge');
 const tierService = require('../services/tierService');
 const Stripe = require('stripe');
 const STRIPE_API_VERSION = require('../config/stripeApiVersion');
@@ -114,7 +114,7 @@ const userLookup = async (req, res) => {
       return res.status(403).json({ valid: false, error: 'Admin access required' });
     }
 
-    const user = await User.findById(req.user.userId).select('userId email roles status');
+    const user = await User.findById(req.user.userId).select('userId email roles status verified');
 
     if (!user) {
       return res.status(404).json({ valid: false, error: 'User not found' });
@@ -129,7 +129,7 @@ const userLookup = async (req, res) => {
     // here: before Phase 2 they were, which let a role-holder load the admin
     // shell that then 403'd on every tab. The shell now renders only for
     // accounts the gate will actually admit.
-    if (!isAdminEmail(user.email)) {
+    if (user.verified !== true || !isAdminEmail(user.email)) {
       return res.status(403).json({ valid: false, error: 'Admin access required' });
     }
 
@@ -1726,13 +1726,18 @@ async function cascadeDeleteWorkspaces(workspaceIds) {
     await SitemapRunSnapshot.deleteMany({ sitemapId: { $in: sitemapIds } });
   }
 
-  // Delete workspace-level data
+  // GA4 / Bing links and IndexNow rows of their sites, while the sites still
+  // exist (ints SPEC decision 12). Never throws.
+  await require('../services/integrationsPurge').deleteWorkspaceIntegrations(workspaceIds);
+
+  // Delete workspace-level data. Search Console rows (Site, GscPeriodStat,
+  // Opportunity, ContentOutcome) go through gscPurge, which never throws.
   await Promise.all([
     AiTracker.deleteMany({ workspaceId: { $in: workspaceIds } }),
     Content.deleteMany({ workspaceId: { $in: workspaceIds } }),
     AgentUsageLog.deleteMany({ workspaceId: { $in: workspaceIds } }),
     KeywordResearchHistory.deleteMany({ workspaceId: { $in: workspaceIds } }),
-    Site.deleteMany({ workspaceId: { $in: workspaceIds } }),
+    gscPurge.deleteWorkspaceGscData(workspaceIds),
     Sitemap.deleteMany({ workspaceId: { $in: workspaceIds } }),
   ]);
 
@@ -1761,6 +1766,16 @@ async function cascadeDeleteOrganization(orgId) {
     else console.log(`[admin] Stripe subscription ${sub.stripeSubscriptionId} canceled for org ${orgId}`);
   }
 
+  // Search Console: revoke the Google grant (shared-account rule), then delete
+  // the connection, sites, period rows and GSC-derived rows. Runs before the
+  // workspaces go because Opportunity/ContentOutcome are found by workspace.
+  // GA4 / Bing connections and links, IndexNow rows first (ints SPEC decision 12).
+  const intCounts = await require('../services/integrationsPurge').deleteOrgIntegrations(orgId);
+  counts.ga4GrantRevoked = !!intCounts.ga4GrantRevoked;
+  const gscCounts = await gscPurge.deleteOrgGscData(orgId);
+  counts.gscConnections = gscCounts.gscConnections || 0;
+  counts.gscGrantRevoked = !!gscCounts.gscGrantRevoked;
+
   // Cascade-delete workspaces
   const workspaces = await Workspace.find({ organizationId: orgId }).select('_id').lean();
   const wsIds = workspaces.map((w) => w._id);
@@ -1774,7 +1789,11 @@ async function cascadeDeleteOrganization(orgId) {
     Credit.deleteMany({ organizationId: orgId }),
     CreditTransaction.deleteMany({ organizationId: orgId }),
     UsageTracker.deleteMany({ organizationId: orgId }),
-    Site.deleteMany({ organizationId: orgId }),
+    // No Site.deleteMany by org id here: deleteOrgGscData above already
+    // deleted the org's sites and re-homed (or kept) the sites of workspaces
+    // moved to another org before the N2 fix.
+    // Report Builder agency templates (org-scoped)
+    require('../models/OrgReportTemplate').deleteMany({ organizationId: orgId }),
   ]);
   counts.members = membersResult.deletedCount;
 

@@ -4,9 +4,6 @@ const User = require('../models/User');
 const Organization = require('../models/Organization');
 const Subscription = require('../models/Subscription');
 const UsageTracker = require('../models/UsageTracker');
-const Session = require('../models/Session');
-const OrgMember = require('../models/OrgMember');
-const Workspace = require('../models/Workspace');
 const CreditTransaction = require('../models/CreditTransaction');
 const { clearTierCache, getOrgTierConfig, getTierConfig } = require('../services/tierService');
 const { applyLocksForOrg } = require('../services/downgradeService');
@@ -374,6 +371,9 @@ async function handleSubscriptionUpdated(stripeSub) {
     sub.canceledAt = new Date();
   } else if (!stripeSub.cancel_at_period_end) {
     sub.canceledAt = undefined;
+    // Resumed (Billing page or Stripe portal): no cancel left to attribute,
+    // so cancel-deletion must not resume a later cancel (V-BS-16).
+    sub.cancelReason = null;
   }
 
   // Update payment method if available
@@ -557,23 +557,9 @@ async function handleSubscriptionDeleted(stripeSub) {
     if (org?.ownerId) {
       const owner = await User.findById(org.ownerId);
       if (owner && owner.status === 'pending_deletion') {
-        const originalEmail = owner.email;
-        // Soft-delete user
-        owner.status = 'deleted';
-        owner.email = `deleted_${Date.now()}_${originalEmail}`;
-        owner.tokenVersion = (owner.tokenVersion || 0) + 1;
-        await owner.save();
-        // Clean up sessions
-        await Session.deleteMany({ userId: owner._id });
-        // Remove from all org memberships
-        await OrgMember.deleteMany({ userId: owner._id });
-        // Cascade-delete personal org and its workspaces
-        const personalOrg = await Organization.findOne({ ownerId: owner._id, isPersonal: true });
-        if (personalOrg) {
-          await Workspace.deleteMany({ organizationId: personalOrg._id });
-          await Organization.deleteOne({ _id: personalOrg._id });
-        }
-        console.log(`[auto-delete] Account deleted for pending_deletion user="${originalEmail}" org=${sub.organizationId}`);
+        // Same scrub as an immediate self-service deletion (D5, V-BS-11).
+        await require('../services/accountDeletion').finalizeAccountDeletion(owner);
+        console.log(`[auto-delete] Account deleted for pending_deletion user=${owner._id} org=${sub.organizationId}`);
       }
     }
   } catch (err) {

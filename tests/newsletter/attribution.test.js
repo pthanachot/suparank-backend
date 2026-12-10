@@ -54,7 +54,7 @@ fake('services/tierService.js', { getTierConfig: async () => ({}) });
 fake('services/orgBootstrapService.js', { bootstrapNewUser: async () => null, ensureUserHasOrg: async () => null });
 fake('services/inviteService.js', { findValidInvite: async () => null, acceptInvite: async () => null });
 fake('services/domainService.js', { resolveBaseUrlFromRequest: async () => 'https://app.test' });
-let googleUser = { email: 'g@example.com', name: 'G', picture: '', googleId: 'gid-1' };
+let googleUser = { email: 'g@example.com', name: 'G', picture: '', googleId: 'gid-1', emailVerified: true };
 fake('middleware/auth.js', {
   authenticateToken: (req, res, next) => next(),
   verifyGoogleToken: async () => googleUser,
@@ -99,7 +99,7 @@ beforeEach(async () => {
   await db.clear();
   sent.length = 0;
   process.env.APP_URL = 'https://app.test';
-  googleUser = { email: 'g@example.com', name: 'G', picture: '', googleId: 'gid-1' };
+  googleUser = { email: 'g@example.com', name: 'G', picture: '', googleId: 'gid-1', emailVerified: true };
 });
 
 const postJson = (p, body) =>
@@ -111,6 +111,20 @@ const postJson = (p, body) =>
   });
 
 const ID = '507f1f77bcf86cd799439011';
+
+// Signup needs proof of the inbox (security pass D2): seed a valid code the way
+// tests/authSecurity.test.js does, then send it with the signup.
+const VerificationCode = require(path.join(SRC, 'models/VerificationCode.js'));
+async function signupWithCode(body) {
+  await VerificationCode.create({
+    email: String(body.email).toLowerCase(),
+    type: 'signup',
+    code: '123456',
+    expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+    lastSentAt: new Date(),
+  });
+  return postJson('/api/auth/email-signup', { ...body, verificationCode: '123456' });
+}
 
 /* ──────────────────────────────────────────────────────────────────
    1. the service
@@ -333,7 +347,7 @@ describe('the signup schemas drop a bad attribution instead of rejecting', () =>
 
 describe('POST /api/auth/email-signup stores the acquisition', () => {
   const signup = (extra) =>
-    postJson('/api/auth/email-signup', {
+    signupWithCode({
       name: 'A',
       email: `u-${Math.random().toString(16).slice(2)}@example.com`,
       password: 'Passw0rd!',
@@ -393,7 +407,7 @@ describe('POST /api/auth/email-signup stores the acquisition', () => {
 
 describe('POST /api/auth/google-auth stores it only on a new account', () => {
   it('a new Google account keeps the attribution', async () => {
-    googleUser = { email: 'new@example.com', name: 'N', picture: '', googleId: 'gid-new' };
+    googleUser = { email: 'new@example.com', name: 'N', picture: '', googleId: 'gid-new', emailVerified: true };
     const res = await postJson('/api/auth/google-auth', {
       credential: 'tok',
       attribution: { source: 'newsletter', campaignId: ID },
@@ -405,7 +419,7 @@ describe('POST /api/auth/google-auth stores it only on a new account', () => {
   });
 
   it('an existing account is NOT re-attributed by a later login', async () => {
-    googleUser = { email: 'old@example.com', name: 'O', picture: '', googleId: 'gid-old' };
+    googleUser = { email: 'old@example.com', name: 'O', picture: '', googleId: 'gid-old', emailVerified: true };
     await postJson('/api/auth/google-auth', { credential: 'tok' });
     const before = await User.findOne({ email: 'old@example.com' }).lean();
     assert.equal(before.acquisition, null);
@@ -428,7 +442,7 @@ describe('the User index', () => {
   });
 
   it('unattributed accounts stay out of it: acquisition.campaignId is absent, not null', async () => {
-    await postJson('/api/auth/email-signup', { name: 'A', email: 'plain@example.com', password: 'Passw0rd!' });
+    await signupWithCode({ name: 'A', email: 'plain@example.com', password: 'Passw0rd!' });
     const raw = await User.collection.findOne({ email: 'plain@example.com' });
     assert.equal(raw.acquisition, null);
     assert.equal(Object.prototype.hasOwnProperty.call(raw, 'acquisition.campaignId'), false);
@@ -533,7 +547,7 @@ describe('the two lists are never joined', () => {
   it('an account attributed to an issue holds no subscriber identity', async () => {
     const c = await Campaign.create({ subject: 'Issue 1' });
     const sub = await Sub.create({ email: 'reader@example.com', status: 'subscribed', unsubToken: randomToken() });
-    const res = await postJson('/api/auth/email-signup', {
+    const res = await signupWithCode({
       name: 'Reader',
       email: 'someone-else@example.com',
       password: 'Passw0rd!',

@@ -50,6 +50,16 @@ const userSchema = new mongoose.Schema(
     verified: { type: Boolean, default: false },
     verificationToken: String,
     verificationExpires: Date,
+
+    // Pending email change (Settings > Profile). The login email stays
+    // `email` until the new address is confirmed through the emailed link
+    // (services/emailChange.js). Only the sha256 of the link token is stored.
+    pendingEmail: { type: String, trim: true, lowercase: true, default: undefined },
+    pendingEmailTokenHash: { type: String, default: undefined },
+    pendingEmailExpires: { type: Date, default: undefined },
+    // tokenVersion when the change was requested. A password reset, password
+    // change or revoke-all bumps tokenVersion, which voids the link.
+    pendingEmailTokenVersion: { type: Number, default: undefined },
     status: {
       type: String,
       enum: ['active', 'suspended', 'deleted', 'pending_deletion'],
@@ -109,6 +119,13 @@ const userSchema = new mongoose.Schema(
 // Indexes
 userSchema.index({ 'socialAccounts.google.email': 1 });
 userSchema.index({ stripeCustomerId: 1 }, { sparse: true });
+// Google sign-in looks up by the stable subject first (D3). Not unique: older
+// rows may hold duplicates from the email-keyed linking.
+userSchema.index({ 'socialAccounts.google.id': 1 }, { sparse: true });
+// Public POST /api/auth/verify-email looks up by this token.
+userSchema.index({ verificationToken: 1 }, { sparse: true });
+// ...and, when that misses, by the pending email change token (C1).
+userSchema.index({ pendingEmailTokenHash: 1 }, { sparse: true });
 // "How many accounts did this issue bring?" (newsletter campaign report and
 // the growth tab). Sparse: attributed accounts are a small minority.
 userSchema.index({ 'acquisition.campaignId': 1 }, { sparse: true });
@@ -216,6 +233,9 @@ userSchema.set('toJSON', {
     delete ret.password;
     delete ret.verificationToken;
     delete ret.verificationExpires;
+    delete ret.pendingEmailTokenHash;
+    delete ret.pendingEmailExpires;
+    delete ret.pendingEmailTokenVersion;
     delete ret.tokenVersion;
     delete ret.failedLoginAttempts;
     delete ret.lockUntil;

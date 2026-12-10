@@ -76,6 +76,8 @@ const CALLER_DATA_KEYS = {
   feedback_submitted: ['feature', 'rating', 'stars', 'comment', 'userEmail', 'submittedAt'], // feedbackController
   contact_submitted: ['userName', 'userEmail', 'subject', 'category', 'message', 'submittedAt'], // contactController
   analysis_ready: ['userName', 'contentTitle', 'workspaceName', 'editorUrl'], // analysisController.notifyAnalysisOutcome
+  monthly_report: ['workspaceName', 'period', 'reportUrl', 'unsubscribeUrl'], // reportEmailService.sendReportEmail
+  report_review_ready: ['headline', 'intro', 'reportRows', 'reviewUrl'], // reportEmailService.sendReviewDigest
   // scan_completed's rich payload is asserted structurally below, not key-by-key
 };
 

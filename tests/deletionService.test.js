@@ -18,6 +18,7 @@ const flagService = require('../src/services/flagService');
 const auditService = require('../src/services/auditService');
 const stripeService = require('../src/services/stripeService');
 const cloudflareService = require('../src/services/cloudflareService');
+const gscPurge = require('../src/services/gscPurge');
 
 const Organization = require('../src/models/Organization');
 const Workspace = require('../src/models/Workspace');
@@ -34,10 +35,18 @@ const DELETE_MODELS = {
   KeywordResearchHistory: require('../src/models/KeywordResearchHistory'),
   ReportShare: require('../src/models/ReportShare'),
   ReportSnapshot: require('../src/models/ReportSnapshot'),
+  ReportDesign: require('../src/models/ReportDesign'),
+  // Report Builder v2 monthly email
+  ReportSchedule: require('../src/models/ReportSchedule'),
+  ReportDelivery: require('../src/models/ReportDelivery'),
+  ReportEmailSuppression: require('../src/models/ReportEmailSuppression'),
   WorkspaceUsageTracker: require('../src/models/WorkspaceUsageTracker'),
   WorkspaceMember: require('../src/models/WorkspaceMember'),
   ClientSubscription,
   Site: require('../src/models/Site'),
+  // Sites fix pass 2026-12-10 (decision 19): GSC-derived rows per workspace
+  Opportunity: require('../src/models/Opportunity'),
+  ContentOutcome: require('../src/models/ContentOutcome'),
   Sitemap,
   CrawlPage: require('../src/models/CrawlPage'),
   BrandVoice: require('../src/models/BrandVoice'),
@@ -52,6 +61,7 @@ const DELETE_MODELS = {
   Workspace,
   Organization,
   AgencyPlan: require('../src/models/AgencyPlan'),
+  OrgReportTemplate: require('../src/models/OrgReportTemplate'), // Report Builder agency templates
   BrandConfig: require('../src/models/BrandConfig'),
   Credit: require('../src/models/Credit'),
   CreditTransaction: require('../src/models/CreditTransaction'),
@@ -131,6 +141,10 @@ beforeEach(() => {
   stripeService.stripe = { subscriptions: { cancel: async (id, opts) => { calls.stripeCancels.push({ id, connected: !!opts }); } } };
   cloudflareService.isConfigured = () => true;
   cloudflareService.deleteCustomHostname = async (id) => { calls.cfDeletes.push(id); };
+
+  // Google grant revoke (decision 19): recorded in the same order list as the deletes
+  origs.revokeOrgGrant = gscPurge.revokeOrgGrant;
+  gscPurge.revokeOrgGrant = async (orgId) => { deletes.push({ name: 'revokeOrgGrant', filter: orgId }); return true; };
 });
 
 afterEach(() => {
@@ -146,6 +160,7 @@ afterEach(() => {
   flagService.isFlagLive = origs.flag; auditService.record = origs.audit;
   stripeService.connectedAccountOptions = origs.connOpts; stripeService.stripe = origs.stripe;
   cloudflareService.isConfigured = origs.cfConfigured; cloudflareService.deleteCustomHostname = origs.cfDelete;
+  gscPurge.revokeOrgGrant = origs.revokeOrgGrant;
 });
 
 const deletedNames = () => deletes.map((d) => d.name);
@@ -157,9 +172,11 @@ describe('deleteWorkspaceData', () => {
     const n = deletedNames();
     for (const expected of [
       'Content', 'Plan', 'AgentUsageLog', 'KeywordResearchHistory', 'ReportShare', 'ReportSnapshot',
+      'ReportDesign', // Report Builder layouts
       'WorkspaceUsageTracker', 'WorkspaceMember', 'ClientSubscription', 'Site', 'Sitemap',
       'BrandVoice', 'Avatar', 'AiTracker', 'Invite', 'Workspace',
       'AiThread', // Threads P5
+      'Opportunity', 'ContentOutcome', // Sites fix 2026-12-10: GSC-derived rows
     ]) {
       assert.ok(n.includes(expected), `expected ${expected} to be deleted`);
     }
@@ -171,9 +188,16 @@ describe('deleteWorkspaceData', () => {
     // brand assets are scoped by `workspace`, not `workspaceId`
     assert.deepEqual(filterFor('BrandVoice'), { workspace: 'ws1' });
     assert.deepEqual(filterFor('Content'), { workspaceId: 'ws1' });
+    assert.deepEqual(filterFor('ReportDesign'), { workspaceId: 'ws1' });
+    // Report Builder v2 monthly email: contacts, sends and unsubscribes go too
+    for (const name of ['ReportSchedule', 'ReportDelivery', 'ReportEmailSuppression']) {
+      assert.deepEqual(filterFor(name), { workspaceId: 'ws1' }, `${name} erased with the workspace`);
+    }
     // pending invites targeting this workspace (invitee email) are removed
     assert.deepEqual(filterFor('Invite'), { workspaceIds: 'ws1' });
     assert.equal(counts.workspace, 1);
+    // agency templates belong to the org, not to one client workspace
+    assert.ok(!n.includes('OrgReportTemplate'), 'a workspace erasure keeps the org templates');
   });
 
   it('deletes AI-tracker children (by trackerId) BEFORE the trackers', async () => {
@@ -247,8 +271,22 @@ describe('deleteOrgData', () => {
     }
     // two workspaces erased → Workspace.deleteMany called twice
     assert.equal(deletes.filter((d) => d.name === 'Workspace').length, 2);
+    // Report Builder designs: per workspace, then the org-level remnant sweep
+    assert.ok(deletes.some((d) => d.name === 'ReportDesign' && d.filter.organizationId === 'org1'),
+      'org-level ReportDesign sweep');
+    // Report Builder v2 monthly email: per workspace, then the org-level sweep
+    for (const name of ['ReportSchedule', 'ReportDelivery', 'ReportEmailSuppression']) {
+      assert.ok(deletes.some((d) => d.name === name && d.filter.organizationId === 'org1'), `org-level ${name} sweep`);
+    }
+    // Report Builder agency templates are org-scoped
+    assert.deepEqual(filterFor('OrgReportTemplate'), { organizationId: 'org1' });
+    assert.equal(counts.reportTemplates, 1);
     assert.deepEqual(filterFor('Organization'), { _id: 'org1' });
     assert.equal(counts.organization, 1);
+    // Sites fix 2026-12-10 (L2): the Google grant is revoked BEFORE the token row goes
+    assert.equal(filterFor('revokeOrgGrant'), 'org1');
+    assert.ok(n.indexOf('revokeOrgGrant') < n.indexOf('GscConnection'), 'revoke before the token row is deleted');
+    assert.equal(counts.gscGrantRevoked, true);
   });
 
   it('removes Cloudflare hostnames before deleting Domain records', async () => {

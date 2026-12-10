@@ -20,19 +20,42 @@
 // stack, and cycle-guarded (WeakSet) as belt-and-suspenders — JSON bodies never
 // contain cycles, but req.body isn't always JSON-sourced. Removes MongoDB operator
 // keys ('$...') and prototype-pollution keys ('__proto__'/'constructor'/'prototype').
+//
+// D10: the walk visits at most NODE_BUDGET objects/arrays. A 10 MB body of
+// millions of empty objects used to block the event loop for ~20 s (the
+// WeakSet grew super-linearly); past the budget the request gets a 413.
+const NODE_BUDGET = 20000;
+
+class SanitizeBudgetError extends Error {
+  constructor() {
+    super('Request body has too many nested values');
+    this.code = 'SANITIZE_BUDGET';
+    this.status = 413;
+  }
+}
+
 function isForbidden(key) {
   return key.charCodeAt(0) === 36 /* '$' */ || key === '__proto__' || key === 'constructor' || key === 'prototype';
 }
 
-function strip(root) {
+function strip(root, budget = NODE_BUDGET) {
   if (root === null || typeof root !== 'object') return root;
   const seen = new WeakSet([root]);
   const stack = [root];
+  // Counted when a node is queued, so neither the WeakSet nor the stack can
+  // grow past the budget.
+  let queued = 1;
+  const enqueue = (v) => {
+    if (seen.has(v)) return;
+    if (++queued > budget) throw new SanitizeBudgetError();
+    seen.add(v);
+    stack.push(v);
+  };
   while (stack.length) {
     const obj = stack.pop();
     if (Array.isArray(obj)) {
       for (const item of obj) {
-        if (item && typeof item === 'object' && !seen.has(item)) { seen.add(item); stack.push(item); }
+        if (item && typeof item === 'object') enqueue(item);
       }
       continue;
     }
@@ -41,14 +64,26 @@ function strip(root) {
         delete obj[key];
       } else {
         const v = obj[key];
-        if (v && typeof v === 'object' && !seen.has(v)) { seen.add(v); stack.push(v); }
+        if (v && typeof v === 'object') enqueue(v);
       }
     }
   }
   return root;
 }
 
-function mongoSanitize(req, _res, next) {
+function mongoSanitize(req, res, next) {
+  try {
+    sanitizeRequest(req);
+  } catch (err) {
+    if (err instanceof SanitizeBudgetError) {
+      return res.status(413).json({ error: 'Request body too large', code: 'PAYLOAD_TOO_LARGE' });
+    }
+    return next(err);
+  }
+  next();
+}
+
+function sanitizeRequest(req) {
   if (req.body && typeof req.body === 'object') strip(req.body);
   if (req.params && typeof req.params === 'object') strip(req.params);
   // Express 4's req.query is a getter that RE-PARSES on each access, so mutating
@@ -63,8 +98,9 @@ function mongoSanitize(req, _res, next) {
       enumerable: true,
     });
   }
-  next();
 }
 
 module.exports = mongoSanitize;
 module.exports._strip = strip; // exported for unit tests
+module.exports.NODE_BUDGET = NODE_BUDGET;
+module.exports.SanitizeBudgetError = SanitizeBudgetError;

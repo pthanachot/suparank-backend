@@ -13,5 +13,7 @@ const resetTokenSchema = new mongoose.Schema({
 
 resetTokenSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 resetTokenSchema.index({ hashedToken: 1 });
+// deleteMany({ userId }) runs on reset, password change and Google claim.
+resetTokenSchema.index({ userId: 1 });
 
 module.exports = mongoose.model('ResetToken', resetTokenSchema);

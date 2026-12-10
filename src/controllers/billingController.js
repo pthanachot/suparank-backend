@@ -511,6 +511,8 @@ const cancelSubscription = async (req, res) => {
     });
     sub.cancelAtPeriodEnd = true;
     sub.canceledAt = new Date();
+    // The user's own cancel: cancel-deletion must not resume it (V-BS-16).
+    sub.cancelReason = null;
     await sub.save();
 
     clearTierCache();
@@ -557,6 +559,7 @@ const reactivateSubscription = async (req, res) => {
 
     sub.cancelAtPeriodEnd = false;
     sub.canceledAt = undefined;
+    sub.cancelReason = null;
     await sub.save();
 
     clearTierCache();

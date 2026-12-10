@@ -88,6 +88,19 @@ test('skip list: internal, notifications, observe, autocomplete, and (QA R9 item
   assert.equal(skip({ originalUrl: '/api/workspace/1/content/2' }), false);
 });
 
+test('re-auth routes count in the credential bucket: DELETE /me, and PUT /profile only with currentPassword', () => {
+  const { bucketFor } = require('../src/middleware/apiRateLimit');
+  const r = (method, originalUrl, body) => ({ method, originalUrl, headers: {}, ip: '203.0.113.9', body });
+  assert.equal(bucketFor(r('POST', '/api/users/change-password')), 'credential');
+  assert.equal(bucketFor(r('DELETE', '/api/users/me', { currentPassword: 'x' })), 'credential');
+  assert.equal(bucketFor(r('DELETE', '/api/users/me')), 'credential');
+  assert.equal(bucketFor(r('PUT', '/api/users/profile', { email: 'a@b.co', currentPassword: 'x' })), 'credential');
+  assert.equal(bucketFor(r('PUT', '/API/Users/Profile/?x=1', { currentPassword: 'x' })), 'credential');
+  assert.equal(bucketFor(r('PUT', '/api/users/profile', { name: 'A', timezone: 'UTC' })), 'general');
+  assert.equal(bucketFor(r('GET', '/api/users/me')), 'general');
+  assert.equal(bucketFor(r('POST', '/api/users/me/cancel-deletion')), 'general');
+});
+
 test('end to end: a user bucket fills independently of another user on the same IP', async () => {
   const saved = process.env.ACCESS_TOKEN_SECRET;
   process.env.ACCESS_TOKEN_SECRET = SECRET;

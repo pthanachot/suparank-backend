@@ -114,6 +114,21 @@ connectDB()
       console.error('[startup] citabilityAtDone backfill failed:', e.message);
     }
 
+    // D2: the {email,type} index on VerificationCode became unique (it makes
+    // the resend throttle atomic). Dedupe old rows and rebuild it.
+    try {
+      const removed = await require('./models/VerificationCode').ensureUniqueIndex();
+      if (removed > 0) console.log(`[startup] removed ${removed} duplicate verification code row(s)`);
+    } catch (e) {
+      console.error('[startup] VerificationCode index sync failed:', e.message);
+    }
+    // V-BA-3: the daily code budget relies on its unique {email,type} index.
+    try {
+      await require('./models/CodeAttemptBudget').syncIndexes();
+    } catch (e) {
+      console.error('[startup] CodeAttemptBudget index sync failed:', e.message);
+    }
+
     // F4-13: refund orphaned pending CreditTransactions. When a scan crashes
     // between preDeduct and settle (process kill, OOM, server restart), the
     // pre-deducted credits stay locked in `pending` state forever. The sweep
@@ -181,7 +196,13 @@ if (!process.env.STRIPE_CONNECT_WEBHOOK_SECRET) {
 // off. Stripe webhooks are mounted above this middleware and bypass it entirely.
 app.use(require('./middleware/maintenanceGate'));
 
-// Body parsing
+// Body parsing. D10: small limits on prefixes that never need big bodies,
+// mounted first; body-parser skips a body that is already parsed (req._body),
+// so the global 10mb parser below does not re-read them.
+app.use(['/api/auth', '/api/invites'], express.json({ limit: '32kb' }));
+app.use(['/api/auth', '/api/invites'], express.urlencoded({ extended: true, limit: '32kb' }));
+// /api/users carries avatar data URLs (D11 caps new ones at 300 KB decoded).
+app.use('/api/users', express.json({ limit: '3mb' }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
@@ -205,7 +226,8 @@ app.use((req, res, next) => {
     const ms = Date.now() - t0;
     if (ms >= REQUEST_TIMING_MIN_MS) {
       const db = req._srTiming ? ` db=${req._srTiming.dbMs.toFixed(0)}ms/${req._srTiming.dbOps}q` : '';
-      console.log(`[timing] ${req.method} ${req.originalUrl} ${res.statusCode} ${ms}ms${db}`);
+      // Path only: the query string can carry a reset token.
+      console.log(`[timing] ${req.method} ${String(req.originalUrl || '').split('?')[0]} ${res.statusCode} ${ms}ms${db}`);
     }
   });
   next();
@@ -798,6 +820,10 @@ app.use((err, req, res, _next) => {
     });
   }
 
+  // body-parser: over the per-prefix limit (D10).
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request body too large', code: 'PAYLOAD_TOO_LARGE' });
+  }
   console.error('Error:', err.message);
   res.status(err.status || 500).json({
     status: 'error',

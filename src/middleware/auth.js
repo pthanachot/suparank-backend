@@ -6,6 +6,26 @@ const Session = require('../models/Session');
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
+// The user doc read on every authenticated request leaves out the avatar (a
+// data URL can be megabytes) and onboarding answers. /verify and /profile read
+// those two separately.
+const AUTH_USER_PROJECTION = '-profile.picture -onboarding';
+const AUTH_SESSION_PROJECTION = 'status lastActivity';
+
+// Session.lastActivity is written at most once per 5 minutes per session (D9).
+const SESSION_ACTIVITY_THROTTLE_MS = 5 * 60 * 1000;
+
+function touchSessionActivity(session) {
+  if (!session?._id) return;
+  const prev = session.lastActivity instanceof Date ? session.lastActivity.getTime() : null;
+  if (prev === null) return;
+  const now = Date.now();
+  if (now - prev < SESSION_ACTIVITY_THROTTLE_MS) return;
+  Promise.resolve()
+    .then(() => Session.updateOne({ _id: session._id }, { $set: { lastActivity: new Date(now) } }).exec())
+    .catch(() => {});
+}
+
 /**
  * Protect routes - verifies JWT and attaches req.user
  */
@@ -37,8 +57,10 @@ const authenticateToken = (req, res, next) => {
       // parallel (one database round trip instead of two on every request).
       // The checks below are applied in the same order as before.
       const [user, session] = await Promise.all([
-        User.findById(decoded.userId),
-        decoded.sessionId ? Session.findById(decoded.sessionId) : Promise.resolve(null),
+        User.findById(decoded.userId, AUTH_USER_PROJECTION),
+        decoded.sessionId
+          ? Session.findById(decoded.sessionId, AUTH_SESSION_PROJECTION, { lean: true })
+          : Promise.resolve(null),
       ]);
       if (!user) {
         return res.status(401).json({ error: 'User not found' });
@@ -61,7 +83,11 @@ const authenticateToken = (req, res, next) => {
 
       req.user = {
         userId: new mongoose.Types.ObjectId(decoded.userId),
-        email: decoded.email,
+        // Identity comes from the DB, never the token's email claim (D1): the
+        // claim is whatever user.email held when the token was minted.
+        email: user.email,
+        emailVerified: user.verified === true,
+        status: user.status,
         roles: decoded.roles,
         sessionId: decoded.sessionId,
         tokenVersion: decoded.tokenVersion,
@@ -69,9 +95,15 @@ const authenticateToken = (req, res, next) => {
         // validateAdmin can hard-block impersonated sessions from admin routes.
         impersonatedBy: decoded.impersonatedBy || null,
       };
+      // The loaded doc (no picture, no onboarding), reused by /verify and
+      // /profile instead of a second full read.
+      req._authUserDoc = user;
 
       // Fire-and-forget last active update (throttled in the model)
-      user.updateLastActive().catch(() => {});
+      Promise.resolve()
+        .then(() => user.updateLastActive())
+        .catch(() => {});
+      touchSessionActivity(session);
 
       req._authenticatedToken = token;
       next();
@@ -127,6 +159,11 @@ const optionalAuth = (req, res, next) => {
  * Verify Google ID token
  */
 const verifyGoogleToken = async (idToken) => {
+  // The library skips the audience check when it is undefined, so an unset
+  // GOOGLE_CLIENT_ID would accept ID tokens minted for any app.
+  if (!process.env.GOOGLE_CLIENT_ID) {
+    throw new Error('GOOGLE_CLIENT_ID is not configured');
+  }
   const ticket = await googleClient.verifyIdToken({
     idToken,
     audience: process.env.GOOGLE_CLIENT_ID,
@@ -135,9 +172,16 @@ const verifyGoogleToken = async (idToken) => {
   return {
     name: payload.name,
     email: payload.email,
+    emailVerified: payload.email_verified === true,
     picture: payload.picture,
     googleId: payload.sub,
   };
 };
 
-module.exports = { authenticateToken, optionalAuth, verifyGoogleToken };
+module.exports = {
+  authenticateToken,
+  optionalAuth,
+  verifyGoogleToken,
+  AUTH_USER_PROJECTION,
+  SESSION_ACTIVITY_THROTTLE_MS,
+};

@@ -136,6 +136,22 @@ const SESSION_ROUTE_RE = /^\/api\/(?:auth\/(?:verify|profile)|organizations|org\
 // checks the CURRENT password, so it belongs here too: a stolen session must
 // not be able to guess it at the general per-user rate.
 const CREDENTIAL_ROUTE_RE = /^\/api\/(?:auth\/(?:email-signup|email-login|google-auth|verify-email|resend-verification|send-verification-code|forgot-password|verify-reset-code|reset-password|validate-reset-token)|users\/change-password)\/?(?:\?|$)/i;
+// Settings routes that check the current password (D4 email change, D5 delete
+// account). PUT /profile only when it carries one, so ordinary profile saves
+// do not use up the login allowance of the address. Needs the parsed body
+// (index.js mounts the body parsers before this limiter).
+const PROFILE_ROUTE_RE = /^\/api\/users\/profile\/?$/i;
+const DELETE_ME_ROUTE_RE = /^\/api\/users\/me\/?$/i;
+
+function isReauthRequest(req, url) {
+  const method = String(req.method || '').toUpperCase();
+  if (method === 'DELETE' && DELETE_ME_ROUTE_RE.test(url)) return true;
+  if (method === 'PUT' && PROFILE_ROUTE_RE.test(url)) {
+    const body = req.body;
+    return !!body && typeof body === 'object' && Object.prototype.hasOwnProperty.call(body, 'currentPassword');
+  }
+  return false;
+}
 
 /**
  * Which bucket a request counts against. A request with no valid token never
@@ -145,7 +161,7 @@ const CREDENTIAL_ROUTE_RE = /^\/api\/(?:auth\/(?:email-signup|email-login|google
  */
 function bucketFor(req) {
   const url = limiterPath(req);
-  if (CREDENTIAL_ROUTE_RE.test(url)) return 'credential';
+  if (CREDENTIAL_ROUTE_RE.test(url) || isReauthRequest(req, url)) return 'credential';
   if (rateLimitIdentity(req).kind !== 'user') return 'general';
   if (req.method === 'PUT' && SAVE_ROUTE_RE.test(url)) return 'save';
   if (req.method === 'GET' && SESSION_ROUTE_RE.test(url)) return 'session';

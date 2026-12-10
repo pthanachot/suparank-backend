@@ -26,7 +26,27 @@ const password = z
 
 const optToken = z.string().max(1000).optional();
 
-// POST /email-signup — { name, email, password, verificationCode?, inviteToken? }
+/**
+ * Anonymous newsletter attribution the browser reports back at signup
+ * (frontend lib/attribution.ts -> backend services/newsletter/attribution.js).
+ *
+ * `.catch(undefined)` is the whole point: the shape is strict, but a value that
+ * does not fit is DROPPED rather than rejected. Signing up must never fail,
+ * slow down or 400 because of an analytics extra, and validateBody turns any
+ * schema failure into a 400 for the whole request. The controller normalizes
+ * again before storing, so nothing here is the only guard.
+ */
+const attribution = z
+  .object({
+    source: z.string().max(40),
+    campaignId: z.string().max(64).optional(),
+    landingPath: z.string().max(300).optional(),
+    at: z.string().max(40).optional(),
+  })
+  .optional()
+  .catch(undefined);
+
+// POST /email-signup — { name, email, password, verificationCode?, inviteToken?, attribution? }
 const emailSignupSchema = z
   .object({
     // Optional: the handler falls back to the email local-part when name is absent
@@ -36,17 +56,19 @@ const emailSignupSchema = z
     password,
     verificationCode: z.string().max(20).optional(),
     inviteToken: optToken,
+    attribution,
   })
   .passthrough();
 
 // POST /email-login — { email, password }
 const emailLoginSchema = z.object({ email, password }).passthrough();
 
-// POST /google-auth — { credential, inviteToken? }
+// POST /google-auth — { credential, inviteToken?, attribution? }
 const googleAuthSchema = z
   .object({
     credential: z.string({ required_error: 'credential is required', invalid_type_error: 'credential must be a string' }).min(1, 'credential is required').max(5000, 'credential too long'),
     inviteToken: optToken,
+    attribution,
   })
   .passthrough();
 

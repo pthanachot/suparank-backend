@@ -17,6 +17,15 @@ const creditService = require('../services/creditService');
 const tierService = require('../services/tierService');
 const { bootstrapNewUser, ensureUserHasOrg } = require('../services/orgBootstrapService');
 const inviteService = require('../services/inviteService');
+const newsletterAttribution = require('../services/newsletter/attribution');
+
+/**
+ * Anonymous newsletter attribution reported by the browser, as `User.acquisition`
+ * or null. Best effort by contract: acquisitionFrom() has no error path, and a
+ * null result simply means we do not know which issue brought this account.
+ * Signing up never gets slower, harder or more fragile because of it.
+ */
+const acquisitionOf = (body) => newsletterAttribution.acquisitionFrom(body && body.attribution);
 
 // Helper: is onboarding considered done (completed, skipped, or pre-existing user)?
 // Mongoose applies defaults for inline subdocs, so user.onboarding always exists in memory.
@@ -143,6 +152,9 @@ const emailSignup = async (req, res) => {
       password,
       profile: { name: name || email.split('@')[0] },
       verified: !!verificationCode || !!invite, // code or invite link proves the email
+      // Which newsletter issue brought this account, when the browser knows.
+      // Part of the same insert: no extra round trip, no extra failure mode.
+      acquisition: acquisitionOf(req.body),
     });
 
     // If neither a verification code nor an invite proved the email,
@@ -718,6 +730,10 @@ const googleAuth = async (req, res) => {
           google: { id: googleId, email, connected: new Date() },
         },
         verified: true,
+        // Only on the account that is being CREATED. An existing user signing
+        // in from a newsletter click keeps the first touch they were created
+        // with; a login is not an acquisition.
+        acquisition: acquisitionOf(req.body),
       });
 
       // New Google accounts are verified at creation — welcome them

@@ -11,7 +11,8 @@
  *     clients POST `List-Unsubscribe=One-Click` with the token in the query);
  *   - the open pixel ALWAYS returns the gif; the click redirect only follows a
  *     signed http(s) target, anything else lands on the newsletter page (never
- *     an open redirect);
+ *     an open redirect). A verified target on one of OUR hosts also carries the
+ *     campaign tag out (services/newsletter/attribution.js);
  *   - the Brevo webhook is keyed by an HMAC path segment and always answers 200.
  */
 const crypto = require('crypto');
@@ -20,6 +21,7 @@ const settingsService = require('../services/newsletter/settingsService');
 const subscriberService = require('../services/newsletter/subscriberService');
 const tracking = require('../services/newsletter/tracking');
 const links = require('../services/newsletter/links');
+const attribution = require('../services/newsletter/attribution');
 const { verify, webhookKey, isTokenShape } = require('../services/newsletter/tokens');
 const { isHttpUrl } = require('../services/newsletter/render');
 
@@ -251,6 +253,15 @@ const click = async (req, res) => {
   // never rejects; not awaited (see openPixel). Over the per-IP tracking
   // limit the reader still gets the link, the click is just not recorded.
   if (!req.newsletterTrackingLimited) tracking.recordClick(sendId, target);
+  // ATTRIBUTION: the signature covers the ORIGINAL url, so it is verified
+  // above and only then decorated. A target on one of our own hosts gets the
+  // campaign tag (utm_* + nl_c) so a later signup can say which issue brought
+  // it; any other host redirects byte identical, exactly as before. Both the
+  // campaign lookup and the rewrite swallow their own errors, so the reader
+  // always gets the link.
+  if (attribution.isOwnUrl(target)) {
+    target = attribution.decorateTarget(target, await attribution.campaignIdForSend(sendId));
+  }
   return res.redirect(302, target);
 };
 

@@ -65,8 +65,16 @@ function bareAddress(to) {
 function buildFrom(fromName, fromEmail) {
   const defaultFrom = process.env.EMAIL_FROM || 'SupaRank <no-reply@suparank.ai>';
   if (!fromName && !fromEmail) return defaultFrom;
-  // `fromEmail` (newsletter settings) overrides the address. It must be a
-  // verified Brevo sender or the relay rejects the message.
+  // `fromEmail` (newsletter settings, else NEWSLETTER_EMAIL_FROM) overrides the
+  // address. It must be a verified Brevo sender or the relay rejects the
+  // message.
+  //
+  // ONE RELAY, on purpose. The newsletter sending on its own domain
+  // (newsletter.suparank.ai) needs no second transport: Brevo signs each
+  // message with the DKIM key of the verified sender domain in the From
+  // header, so the same SMTP relay carries both domains and keeps their
+  // reputations apart. The only second transport here is the privateemail one,
+  // which exists for an SPF quirk on mail TO support@suparank.ai.
   const address = fromEmail || defaultFrom.match(/<(.+)>/)?.[1] || 'no-reply@suparank.ai';
   const name = fromName || defaultFrom.replace(/\s*<.+>\s*$/, '').trim() || 'SupaRank';
   return { name: String(name).replace(/[\r\n]+/g, ' ').trim(), address: String(address).trim() };

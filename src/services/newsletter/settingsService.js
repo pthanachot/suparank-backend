@@ -165,11 +165,99 @@ async function updateSettings(input, { by = '' } = {}) {
   return { settings };
 }
 
-/** The address mail actually goes out from (fromEmail or the EMAIL_FROM address). */
+const PLATFORM_FROM = 'SupaRank <no-reply@suparank.ai>';
+
+/** The bare address of 'a@b.co' or 'Name <a@b.co>', trimmed. */
+function bareAddress(value) {
+  const v = String(value || '').trim();
+  return (v.match(/<([^<>]+)>\s*$/)?.[1] || v).trim();
+}
+
+/** The domain of an address or 'Name <address>', lowercased; '' when there is none. */
+function domainOf(value) {
+  const addr = bareAddress(value);
+  const at = addr.lastIndexOf('@');
+  return at > 0 ? addr.slice(at + 1).toLowerCase() : '';
+}
+
+/** Exactly one `Name <address>`: one bracket pair, nothing after it. */
+const ONE_ANGLE_ADDRESS_RE = /^[^<>]*<([^<>]+)>$/;
+
+let warnedBadEnvFrom = false;
+
+/**
+ * `NEWSLETTER_EMAIL_FROM` as a bare address, '' when it is unset or unusable.
+ *
+ * Accepts `a@b.co` and `SupaRank <hello@newsletter.suparank.ai>`, so the owner
+ * can paste either form from the setup steps; only the address is used,
+ * because the display name comes from the `fromName` setting. Anything else is
+ * refused and logged once. This value ends up in a From header, so a comma, a
+ * line break or a second bracketed address must never be read as an address:
+ * `Name <a@b.co> <c@d.co>` is a mistake, and picking one of the two silently
+ * would be worse than ignoring the var.
+ *
+ * UNSET IS THE PRODUCTION STATE TODAY. While it is unset resolveFromEmail
+ * returns exactly what it returned before this existed.
+ */
+function newsletterEnvFromEmail() {
+  const raw = String(process.env.NEWSLETTER_EMAIL_FROM || '').trim();
+  if (!raw) return '';
+  const addr = (ONE_ANGLE_ADDRESS_RE.exec(raw)?.[1] || raw).trim();
+  if (EMAIL_RE.test(addr)) return addr;
+  if (!warnedBadEnvFrom) {
+    warnedBadEnvFrom = true;
+    console.warn(
+      `[newsletter] NEWSLETTER_EMAIL_FROM is not one email address (got "${raw}"); ` +
+        'the newsletter keeps sending from the platform address.'
+    );
+  }
+  return '';
+}
+
+/**
+ * The address mail actually goes out from: the `fromEmail` setting, else
+ * `NEWSLETTER_EMAIL_FROM`, else the `EMAIL_FROM` address (the platform one,
+ * shared with password resets and receipts).
+ */
 function resolveFromEmail(settings) {
   if (settings && settings.fromEmail) return settings.fromEmail;
-  const def = process.env.EMAIL_FROM || 'SupaRank <no-reply@suparank.ai>';
+  const own = newsletterEnvFromEmail();
+  if (own) return own;
+  const def = process.env.EMAIL_FROM || PLATFORM_FROM;
   return def.match(/<(.+)>/)?.[1] || def.trim() || 'no-reply@suparank.ai';
+}
+
+/**
+ * Where the newsletter's sending identity stands, for the admin setup panel
+ * (controllers/newsletterAdminController.js `setup.sendingDomain`).
+ *
+ * `separate` is the one that matters. While it is false the newsletter sends
+ * from the same domain as account email, so a spam complaint on an issue is a
+ * complaint against the domain that carries password resets and verification
+ * codes, and people who cannot receive a reset cannot sign in. Nothing here
+ * ever blocks a send: the owner has to be able to publish while the domain
+ * move is pending.
+ *
+ * A subdomain counts as separate on purpose. Brevo authenticates
+ * `newsletter.suparank.ai` with its own DKIM, and mailbox providers score its
+ * reputation on its own, which is the whole point of the move.
+ */
+function resolveSendingDomain(settings) {
+  const fromEmail = resolveFromEmail(settings);
+  const domain = domainOf(fromEmail);
+  const transactionalDomain = domainOf(process.env.EMAIL_FROM || PLATFORM_FROM);
+  const envFromEmail = newsletterEnvFromEmail();
+  return {
+    fromEmail,
+    domain,
+    transactionalDomain,
+    separate: Boolean(domain && transactionalDomain && domain !== transactionalDomain),
+    // An address was chosen for the newsletter, rather than falling through to
+    // the platform one.
+    configured: Boolean((settings && settings.fromEmail) || envFromEmail),
+    // Whether that choice came from the env var (the setup panel ticks it off).
+    envFromEmailSet: Boolean(envFromEmail),
+  };
 }
 
 /** Test hook. */
@@ -178,4 +266,12 @@ function _resetCache() {
   cacheAt = 0;
 }
 
-module.exports = { getSettings, updateSettings, resolveFromEmail, normalizeTag, cleanTags, _resetCache };
+module.exports = {
+  getSettings,
+  updateSettings,
+  resolveFromEmail,
+  resolveSendingDomain,
+  normalizeTag,
+  cleanTags,
+  _resetCache,
+};

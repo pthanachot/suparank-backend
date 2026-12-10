@@ -13,6 +13,35 @@ const socialAccountSchema = new mongoose.Schema(
   { _id: false }
 );
 
+/**
+ * Anonymous first-touch acquisition, written once at signup and never again.
+ *
+ * It answers one question for the owner: which newsletter issue brought this
+ * account. It holds NO subscriber identity: no email, no subscriber id, no
+ * token. A newsletter subscriber and a user stay separate records that are
+ * never joined (see services/newsletter/attribution.js).
+ *
+ * `null` means "we do not know", which is the normal case: the browser only
+ * remembers the campaign when the reader accepted analytics cookies, so counts
+ * built on this are a floor, never a total.
+ *
+ * NOT the same thing as `onboarding.referralSources`, which is the person's own
+ * answer to "how did you hear about us".
+ *
+ * No `required` and no `enum` on purpose: a surprise value must never be able
+ * to fail validation and take a signup down with it. The values are normalized
+ * by attribution.acquisitionFrom() before they get here.
+ */
+const acquisitionSchema = new mongoose.Schema(
+  {
+    source: String,
+    campaignId: mongoose.Schema.Types.ObjectId,
+    landingPath: String,
+    at: Date,
+  },
+  { _id: false }
+);
+
 const userSchema = new mongoose.Schema(
   {
     userId: { type: Number, required: true, unique: true },
@@ -68,6 +97,11 @@ const userSchema = new mongoose.Schema(
       interests: [String],
       referralSources: [String],
     },
+
+    // See acquisitionSchema above. Stored as null when nothing is known, so
+    // `acquisition.campaignId` is simply absent and the sparse index below
+    // only ever holds the accounts we can actually attribute.
+    acquisition: { type: acquisitionSchema, default: null },
   },
   { timestamps: true }
 );
@@ -75,6 +109,9 @@ const userSchema = new mongoose.Schema(
 // Indexes
 userSchema.index({ 'socialAccounts.google.email': 1 });
 userSchema.index({ stripeCustomerId: 1 }, { sparse: true });
+// "How many accounts did this issue bring?" (newsletter campaign report and
+// the growth tab). Sparse: attributed accounts are a small minority.
+userSchema.index({ 'acquisition.campaignId': 1 }, { sparse: true });
 
 // Hash password before save
 userSchema.pre('save', async function (next) {

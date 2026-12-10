@@ -170,7 +170,16 @@ describe('settings', () => {
     assert.equal(g.body.settings.name, 'The SupaRank Newsletter');
     assert.equal(g.body.settings._id, undefined);
     assert.equal(g.body.settings.key, undefined);
-    assert.deepEqual(Object.keys(g.body.setup).sort(), ['emailEnabled', 'fromAddress', 'postalAddress', 'smtpConfigured', 'webhookUrl']);
+    // sendingDomain: own-domain state for the Settings panel (its own shape is
+    // pinned in tests/newsletter/sendingDomain.test.js).
+    assert.deepEqual(Object.keys(g.body.setup).sort(), [
+      'emailEnabled',
+      'fromAddress',
+      'postalAddress',
+      'sendingDomain',
+      'smtpConfigured',
+      'webhookUrl',
+    ]);
     assert.equal(g.body.setup.postalAddress, false);
     assert.equal(g.body.setup.smtpConfigured, true);
     assert.equal(g.body.setup.emailEnabled, true);

@@ -14,6 +14,10 @@
  * confirmed and later left still counts as confirmed, and also counts in
  * `unsubscribedSince`.
  *
+ * It also reports the SupaRank accounts the newsletter brought in over the same
+ * window (`accounts`), counted from the anonymous campaign tag on the account
+ * and never by matching a subscriber to a user. See accountStats below.
+ *
  * Read-only. Admin route: GET /api/admin/newsletter/growth?days=7|30|90.
  */
 const NewsletterSubscriber = require('../../models/NewsletterSubscriber');
@@ -21,6 +25,7 @@ const NewsletterSubscriber = require('../../models/NewsletterSubscriber');
 const ALLOWED_DAYS = [7, 30, 90];
 const DEFAULT_DAYS = 30;
 const TOP_PAGES = 15;
+const TOP_ACCOUNT_CAMPAIGNS = 5;
 const DAY_MS = 86400000;
 const PATH_MAX = 200;
 // The forms the site actually renders (frontend `placement` props). The label
@@ -163,10 +168,68 @@ function windowStart(days, now = new Date()) {
 }
 
 /**
+ * SupaRank accounts the newsletter brought in, in the same window.
+ *
+ * Counted from `User.acquisition`, the anonymous campaign tag a click carried
+ * into the browser (services/newsletter/attribution.js). The two lists are
+ * never joined: no email ever moves between a subscriber and a user, and this
+ * reads only the campaign id on the account.
+ *
+ * It is a FLOOR, not a total. The browser only remembers the campaign when the
+ * reader accepted analytics cookies, so every refusal is an account we cannot
+ * see. The Growth tab says so in those words.
+ *
+ * -> { total, topCampaigns: [{ campaignId, subject, accounts }] }, or
+ *    { total: null, topCampaigns: [] } when the count is unavailable, so the UI
+ *    can show "no data" instead of a zero nobody measured. Never throws.
+ *
+ * One window query over users. The sparse `acquisition.campaignId` index serves
+ * the per-campaign count on the campaign report; this one filters on
+ * `acquisition.source` and a date, which is an admin-only read a few times a
+ * day. Index `{ 'acquisition.source': 1, createdAt: -1 }` if that ever changes.
+ */
+async function accountStats(start) {
+  try {
+    const User = require('../../models/User');
+    const NewsletterCampaign = require('../../models/NewsletterCampaign');
+    const rows = await User.aggregate([
+      { $match: { 'acquisition.source': 'newsletter', createdAt: { $gte: start } } },
+      { $group: { _id: { $ifNull: ['$acquisition.campaignId', null] }, accounts: { $sum: 1 } } },
+      { $sort: { accounts: -1, _id: 1 } },
+    ]);
+    const total = rows.reduce((sum, r) => sum + r.accounts, 0);
+    // Rows with no campaign id (the tag reached the browser without an issue)
+    // count in the total but name no issue, so they are not listed.
+    const named = rows.filter((r) => r._id).slice(0, TOP_ACCOUNT_CAMPAIGNS);
+    const campaigns = named.length
+      ? await NewsletterCampaign.find({ _id: { $in: named.map((r) => r._id) } })
+          .select('subject name')
+          .lean()
+      : [];
+    const byId = new Map(campaigns.map((c) => [String(c._id), c]));
+    return {
+      total,
+      topCampaigns: named.map((r) => {
+        const c = byId.get(String(r._id));
+        return {
+          campaignId: String(r._id),
+          subject: (c && (c.subject || c.name)) || '',
+          accounts: r.accounts,
+        };
+      }),
+    };
+  } catch (err) {
+    console.error('[newsletter growth] accounts count failed:', err && err.message);
+    return { total: null, topCampaigns: [] };
+  }
+}
+
+/**
  * -> { days, since, totals: { signups, confirmed, confirmRate, pending, unsubscribedSince },
  *      daily: [{ date, signups, confirmed }] (zero-filled, oldest first),
  *      byPlacement: [{ placement, signups, confirmed, confirmRate }] (most signups first),
- *      byPage: [{ path, signups, confirmed }] (top 15) }
+ *      byPage: [{ path, signups, confirmed }] (top 15),
+ *      accounts: { total, topCampaigns: [{ campaignId, subject, accounts }] } }
  */
 async function signupStats({ days = DEFAULT_DAYS, now = new Date() } = {}) {
   const n = parseDays(days);
@@ -185,6 +248,7 @@ async function signupStats({ days = DEFAULT_DAYS, now = new Date() } = {}) {
   };
   const statusIs = (s) => ({ $cond: [{ $eq: ['$status', s] }, 1, 0] });
 
+  const accountsPromise = accountStats(start);
   const [facet] = await NewsletterSubscriber.aggregate([
     { $match: { source: 'site', createdAt: { $gte: start } } },
     ...labelStages(),
@@ -248,7 +312,17 @@ async function signupStats({ days = DEFAULT_DAYS, now = new Date() } = {}) {
   // Already sorted and capped in Mongo.
   const byPage = ((facet && facet.byPage) || []).map((r) => ({ path: r._id, signups: r.signups, confirmed: r.confirmed }));
 
-  return { days: n, since: start.toISOString(), totals, daily, byPlacement, byPage };
+  return { days: n, since: start.toISOString(), totals, daily, byPlacement, byPage, accounts: await accountsPromise };
 }
 
-module.exports = { signupStats, parseDays, parseSourceDetail, ALLOWED_DAYS, TOP_PAGES, KNOWN_PLACEMENTS };
+module.exports = {
+  signupStats,
+  accountStats,
+  parseDays,
+  parseSourceDetail,
+  windowStart,
+  ALLOWED_DAYS,
+  TOP_PAGES,
+  TOP_ACCOUNT_CAMPAIGNS,
+  KNOWN_PLACEMENTS,
+};

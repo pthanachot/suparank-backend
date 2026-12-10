@@ -713,10 +713,36 @@ async function timeline(campaign, now = new Date()) {
   }));
 }
 
+/**
+ * SupaRank accounts created by a reader who clicked this issue (the anonymous
+ * campaign tag the click carried, stored on User.acquisition; see
+ * services/newsletter/attribution.js). Never a join on email: the count is
+ * `User.acquisition.campaignId === this campaign`, served by a sparse index.
+ *
+ * It is a FLOOR, not a total: the browser only remembers the campaign when the
+ * reader accepted analytics cookies. The admin UI carries that caveat.
+ * Never throws: a failure reports null, which the UI shows as "no data"
+ * rather than as a measured zero.
+ */
+async function accountsForCampaign(campaignId) {
+  try {
+    const User = require('../../models/User');
+    return await User.countDocuments({ 'acquisition.campaignId': toObjectId(campaignId) });
+  } catch (err) {
+    console.error('[newsletter] accounts count failed:', err && err.message);
+    return null;
+  }
+}
+
 async function report(id, { now = new Date() } = {}) {
   const c = await get(id);
-  const [map, linksTop, tl] = await Promise.all([statsByCampaign([c._id]), topLinks(c._id), timeline(c, now)]);
-  return { campaign: c, stats: map.get(String(c._id)) || emptyStats(), links: linksTop, timeline: tl };
+  const [map, linksTop, tl, accounts] = await Promise.all([
+    statsByCampaign([c._id]),
+    topLinks(c._id),
+    timeline(c, now),
+    accountsForCampaign(c._id),
+  ]);
+  return { campaign: c, stats: map.get(String(c._id)) || emptyStats(), links: linksTop, timeline: tl, accounts };
 }
 
 const RECIPIENT_FILTERS = {
@@ -951,6 +977,7 @@ module.exports = {
   stats,
   statsByCampaign,
   emptyStats,
+  accountsForCampaign,
   report,
   recipients,
   overviewCampaigns,

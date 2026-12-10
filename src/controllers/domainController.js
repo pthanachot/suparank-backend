@@ -44,7 +44,10 @@ function _serialize(domain) {
     // status 'suspended' = paused by offboarding (no Verify).
     consecutiveFailures: Number(d.consecutiveFailures) || 0,
     failureThreshold: domainService.DEMOTE_AFTER_FAILURES,
+    // R4-8: failureReason is a code ('dns' | 'legal' | ''), failureMessage
+    // the matching sentence to show as is ('' when there is none).
     failureReason: d.failureReason || '',
+    failureMessage: domainService.failureMessage(d),
     demotedAt: d.demotedAt || null,
     recoveredAt: d.recoveredAt || null,
     createdAt: d.createdAt,

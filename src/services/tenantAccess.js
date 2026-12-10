@@ -21,7 +21,6 @@ const Invite = require('../models/Invite');
 const AuditLog = require('../models/AuditLog');
 const User = require('../models/User');
 const domainService = require('./domainService');
-const flagService = require('./flagService');
 const brandService = require('./brandService');
 const orgBootstrapService = require('./orgBootstrapService');
 const { appUrl } = require('../config/appUrl');
@@ -50,10 +49,13 @@ async function resolveTenant(req) {
  * use it to answer 503 TENANT_LOOKUP_FAILED rather than mint an unpinned
  * session on an agency's domain.
  *
- * C3 (resolveTenantFromRequest) swallows its own errors and returns null. So a
- * null for a request that names a host is re-checked with the uncached-on-error
- * resolveOrgByHost: a database error there is a failure, a clean null is "no
- * tenant". No header (every platform-host request) costs nothing extra.
+ * C3 in strict mode (R1-6): resolveTenantFromRequest(req, { strict: true })
+ * throws a TenantLookupError for every lookup error (flag, database AND
+ * entitlement). The lenient form reads an entitlement error as "no tenant",
+ * which would mint an unpinned session on the agency's domain. One lookup, so
+ * an error that clears between two calls cannot read as "no tenant" either.
+ * Any other throw is also a failure (fail closed). No header (every
+ * platform-host request) costs nothing.
  *
  * @returns {Promise<{ tenant: { hostname: string, orgId: string } | null, failed: boolean }>}
  *   never throws
@@ -63,16 +65,10 @@ async function resolveTenantStrict(req) {
   if (Array.isArray(raw)) raw = raw[0];
   if (!String(raw || '').trim()) return { tenant: null, failed: false };
   try {
-    const tenant = await domainService.resolveTenantFromRequest(req);
+    const tenant = await domainService.resolveTenantFromRequest(req, { strict: true });
     if (tenant && tenant.orgId) {
       return { tenant: { hostname: String(tenant.hostname || ''), orgId: idOf(tenant.orgId) }, failed: false };
     }
-    const hostname = domainService.normalizeHostInput(raw);
-    if (!hostname) return { tenant: null, failed: false };
-    // A flag read that failed with no last good value reads as "off" in C3.
-    await flagService.isFlagLive('customDomains', { strict: true });
-    // Cached on success, so this is a cache hit unless C3's lookup errored.
-    await domainService.resolveOrgByHost(hostname);
     return { tenant: null, failed: false };
   } catch (err) {
     console.error('[tenantAccess] tenant lookup failed:', err.message);

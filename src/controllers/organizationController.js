@@ -8,8 +8,12 @@ const orgBootstrap = require('../services/orgBootstrapService');
 const tenantAccess = require('../services/tenantAccess');
 const orgLock = require('../services/orgLock');
 const orgTeardown = require('../services/orgTeardown');
+const tierService = require('../services/tierService');
 const { ORG_CONFIG } = require('../scripts/configOrganization');
 const { isOutsideTenant, TENANT_SCOPE_BODY } = require('../middleware/permissions');
+
+// Statuses billingController.cancelSubscription accepts (R1-3).
+const CANCELABLE_STATUSES = ['active', 'trialing', 'past_due'];
 
 function tenantOf(req) {
   return req.user?.tenantOrgId || null;
@@ -71,10 +75,16 @@ const listOrganizations = async (req, res) => {
     // audit-inferred for older accounts). Those get an empty list and the
     // frontend offers "Create my own workspace".
     if (ownedOrgs.length === 0 && memberships.length === 0) {
-      const tenant = tenantOrgId
-        ? { hostname: '', orgId: String(tenantOrgId) }
-        : await tenantAccess.resolveTenant(req);
+      // Strict read (review R1-6): a tenant lookup ERROR must not read as
+      // "platform host" and bootstrap a SupaRank org on an agency's domain.
+      let tenant = tenantOrgId ? { hostname: '', orgId: String(tenantOrgId) } : null;
+      let lookupFailed = false;
       if (!tenant) {
+        const strict = await tenantAccess.resolveTenantStrict(req);
+        tenant = strict.tenant;
+        lookupFailed = strict.failed;
+      }
+      if (!tenant && !lookupFailed) {
         const userDoc = await User.findById(userId).select('email profile joinedViaInvite').lean();
         if (userDoc) {
           await tenantAccess.healOrgOnLogin({ ...userDoc, _id: userId }, { tenant });
@@ -353,14 +363,21 @@ const deleteOrganization = async (req, res) => {
 
     // Active subscriptions tied to this org would be orphaned (continued
     // Stripe billing with no UI to manage). Force the owner to cancel first.
+    // R1-3: every Stripe status that is still open blocks (D31 now stores
+    // unpaid, paused and incomplete). The cancel endpoint takes only active,
+    // trialing and past_due, so the other open statuses point to the portal.
+    const liveStatuses = tierService.LIVE_STATUSES || CANCELABLE_STATUSES.concat(['unpaid', 'paused', 'incomplete']);
     const activeSub = await Subscription.findOne({
       organizationId: org._id,
-      status: { $in: ['active', 'trialing', 'past_due'] },
+      status: { $in: liveStatuses },
       stripeSubscriptionId: { $exists: true, $ne: null },
-    }).select('_id planId').lean();
+    }).select('_id planId status').lean();
     if (activeSub) {
+      const cancelable = !activeSub.status || CANCELABLE_STATUSES.includes(activeSub.status);
       return res.status(400).json({
-        error: 'Cancel your subscription before deleting this organization.',
+        error: cancelable
+          ? 'Cancel your subscription before deleting this organization.'
+          : 'Your subscription is still open. Cancel it in the billing portal before deleting this organization.',
         code: 'ACTIVE_SUBSCRIPTION',
         planId: activeSub.planId,
       });

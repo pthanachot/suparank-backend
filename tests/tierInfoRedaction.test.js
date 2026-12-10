@@ -116,10 +116,45 @@ describe('tier-info redaction (BIL-7 / C12)', () => {
     assertRedacted(r.body);
   });
 
-  it("an 'assigned' editor gets the redacted payload", async () => {
+  it("D35: an 'assigned' editor keeps the spendable balance and quotas, not prices or plan name", async () => {
     member = { role: 'editor', status: 'active', accessScope: 'assigned' };
     const r = res();
     await tierController.getTierInfo(reqFor('assignedEditor'), r);
+    assert.equal(r.statusCode, 200);
+    assert.equal(r.body.redacted, undefined, 'not the C12 client payload');
+    // The editor pre-flight reads creditBalance.total: it must be the org
+    // pools plus the user's own pool, not the user's pool alone (R3-1).
+    assert.equal(r.body.creditBalance.subscription, 2500);
+    assert.equal(r.body.creditBalance.general, 100);
+    assert.equal(r.body.creditBalance.total, 2800);
+    assert.equal(r.body.usage.creditsUsed.used, 24800, 'quota numbers stay');
+    for (const k of ['monthlyPrice', 'yearlyPrice', 'extraSeatPrice', 'displayName', 'stripePriceIds']) {
+      assert.equal(k in r.body.config, false, `config.${k} must not reach an assigned editor`);
+    }
+    assert.equal(r.body.config.creditsPerMonth, 30000);
+  });
+
+  it("D35: an 'assigned' admin gets the same spend view", async () => {
+    member = { role: 'admin', status: 'active', accessScope: 'assigned' };
+    const r = res();
+    await tierController.getTierInfo(reqFor('assignedAdmin'), r);
+    assert.equal(r.body.redacted, undefined);
+    assert.equal(r.body.creditBalance.total, 2800);
+    assert.equal('monthlyPrice' in r.body.config, false);
+  });
+
+  it("D35: an 'assigned' viewer stays redacted", async () => {
+    member = { role: 'viewer', status: 'active', accessScope: 'assigned' };
+    const r = res();
+    await tierController.getTierInfo(reqFor('assignedViewer'), r);
+    assertRedacted(r.body);
+    assert.equal(r.body.creditBalance.total, 200);
+  });
+
+  it("D35: a locked 'assigned' editor stays redacted", async () => {
+    member = { role: 'editor', status: 'active', accessScope: 'assigned', locked: true };
+    const r = res();
+    await tierController.getTierInfo(reqFor('lockedAssigned'), r);
     assertRedacted(r.body);
   });
 
@@ -162,5 +197,53 @@ describe('tier-info redaction (BIL-7 / C12)', () => {
     assert.equal(f({}), true);
     assert.equal(f({ role: 'admin', status: 'active' }), false);
     assert.equal(f({ role: 'owner', status: 'active' }), true, 'unknown roles are redacted');
+    assert.equal(f({ role: 'editor', status: 'active', accessScope: 'assigned' }), false, 'D35');
+    assert.equal(f({ role: 'viewer', status: 'active', accessScope: 'assigned' }), true);
+    assert.equal(f({ role: 'client', status: 'active', accessScope: 'assigned' }), true);
+  });
+});
+
+describe('tier-info honors the D11 tenant pin (D36)', () => {
+  const PIN = 'a'.repeat(24);
+  const OTHER = 'b'.repeat(24);
+  let lookedUp;
+  beforeEach(() => {
+    lookedUp = [];
+    Organization.findById = (id) => { lookedUp.push(String(id)); return lean({ _id: id, ownerId: { equals: (x) => x === OWNER } }); };
+  });
+
+  it('refuses another org the user owns with 403 TENANT_SCOPE before any lookup', async () => {
+    const r = res();
+    await tierController.getTierInfo({ user: { userId: OWNER, tenantOrgId: PIN }, query: { orgId: OTHER } }, r);
+    assert.equal(r.statusCode, 403);
+    assert.equal(r.body.code, 'TENANT_SCOPE');
+    assert.deepEqual(lookedUp, []);
+  });
+
+  it('defaults a missing orgId to the pinned org, not the personal org', async () => {
+    const realFindOne = Organization.findOne;
+    Organization.findOne = () => { throw new Error('personal-org fallback must not run when pinned'); };
+    try {
+      const r = res();
+      await tierController.getTierInfo({ user: { userId: OWNER, tenantOrgId: PIN }, query: {} }, r);
+      assert.equal(r.statusCode, 200);
+      assert.deepEqual(lookedUp, [PIN]);
+    } finally {
+      Organization.findOne = realFindOne;
+    }
+  });
+
+  it('the pinned org itself is served', async () => {
+    const r = res();
+    await tierController.getTierInfo({ user: { userId: OWNER, tenantOrgId: PIN }, query: { orgId: PIN } }, r);
+    assert.equal(r.statusCode, 200);
+    assert.equal(r.body.config.monthlyPrice, 299);
+  });
+
+  it('an unpinned session is unchanged', async () => {
+    const r = res();
+    await tierController.getTierInfo({ user: { userId: OWNER }, query: { orgId: OTHER } }, r);
+    assert.equal(r.statusCode, 200);
+    assert.deepEqual(lookedUp, [OTHER]);
   });
 });

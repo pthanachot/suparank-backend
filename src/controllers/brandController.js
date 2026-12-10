@@ -24,14 +24,23 @@ const { resolveOrgWithAccess } = require('./orgMemberController');
  * every member's browser send cookie-carrying requests to the app API, and
  * legal pages there redirect to /login. Needs a Domain lookup, so it runs
  * here rather than in the sync validator. Fails closed.
+ *
+ * R4-5 / D24: only hosts that actually route count. That is a row in a
+ * claimed status (any org), or any row of this org. Another org's pending,
+ * unverified claim never blocks this org's links.
  * Returns null, or { status, error }.
  */
-async function _customDomainUrlError(patch) {
+async function _customDomainUrlError(patch, organizationId) {
   const hosts = brandService.urlHostnames(patch);
   if (hosts.size === 0) return null;
   try {
     const Domain = require('../models/Domain');
-    const rows = await Domain.find({ hostname: { $in: [...hosts] } }).select('hostname').lean();
+    const claimed = Array.isArray(Domain.CLAIMED_STATUSES)
+      ? Domain.CLAIMED_STATUSES
+      : ['pending_ssl', 'active', 'failed', 'suspended', 'removing'];
+    const scope = [{ status: { $in: claimed } }];
+    if (organizationId) scope.push({ organizationId });
+    const rows = await Domain.find({ hostname: { $in: [...hosts] }, $or: scope }).select('hostname').lean();
     const tenantHosts = new Set((rows || []).map((r) => String(r.hostname || '').toLowerCase()).filter(Boolean));
     const error = brandService.checkUrlsAgainstHosts(patch, tenantHosts);
     return error ? { status: 400, error } : null;
@@ -102,7 +111,7 @@ const updateOrgBrand = async (req, res) => {
       return res.status(400).json({ error: validated.error });
     }
 
-    const urlError = await _customDomainUrlError(validated.patch);
+    const urlError = await _customDomainUrlError(validated.patch, org._id);
     if (urlError) return res.status(urlError.status).json({ error: urlError.error });
 
     // Phase 10 legal invariant + D6, enforced at the WRITE site: while any
@@ -170,21 +179,30 @@ const getTenantBrand = async (req, res) => {
 // orgId is display-safe (it's in every org-scoped URL already).
 
 const resolveTenant = async (req, res) => {
+  const domainService = require('../services/domainService');
   try {
     const host = String(req.query.host || req.headers.host || '');
-    const domainService = require('../services/domainService');
-    let orgId = await domainService.resolveOrgByHost(host);
+    // Strict lookups (review R5-3): a lookup ERROR must never read as "no
+    // tenant", or a DB blip shows a live agency domain the hard D5 "not
+    // available" page and caches it.
+    let orgId = await domainService.resolveOrgByHost(host, { strict: true });
     // D5: a custom domain resolves only while its org is white-label
     // entitled (tier or winding_down grace). Otherwise the host is
     // unresolved and the frontend shows its neutral "not available" page.
-    if (orgId && !(await brandService.isWhiteLabelEntitled(orgId))) orgId = null;
+    if (orgId && !(await brandService.isWhiteLabelEntitled(orgId, { strict: true }))) orgId = null;
     const brand = orgId
       ? (await brandService.getBrandForOrg(orgId)).brand
       : await brandService.getPlatformBrand();
     res.set('Cache-Control', 'public, max-age=300');
     res.json({ orgId: orgId ? String(orgId) : null, brand });
   } catch (error) {
-    console.error('Tenant resolve error:', error);
+    const lookupFailed = domainService.isTenantLookupError(error) || error instanceof brandService.BrandLookupError;
+    console.error('Tenant resolve error:', error.message);
+    res.set('Cache-Control', 'no-store');
+    if (lookupFailed) {
+      res.set('Retry-After', '5');
+      return res.status(503).json({ error: 'We could not check this address. Try again.', code: 'TENANT_LOOKUP_FAILED' });
+    }
     res.status(500).json({ error: 'Failed to resolve tenant' });
   }
 };
@@ -233,7 +251,7 @@ const adminUpdateBrandConfig = async (req, res) => {
       return res.status(400).json({ error: validated.error });
     }
     if (organizationId) {
-      const urlError = await _customDomainUrlError(validated.patch);
+      const urlError = await _customDomainUrlError(validated.patch, organizationId);
       if (urlError) return res.status(urlError.status).json({ error: urlError.error });
     }
 
@@ -260,7 +278,10 @@ const adminUpdateBrandConfig = async (req, res) => {
     let applied = true;
     if (organizationId) {
       try {
-        applied = Boolean((await brandService.getBrandForOrg(organizationId, { strict: true })).applied);
+        const resolved = await brandService.getBrandForOrg(organizationId, { strict: true });
+        // A degraded strict answer is certain about the brand, not about
+        // whether the overrides apply (R4-3): report unknown.
+        applied = resolved.degraded ? null : Boolean(resolved.applied);
       } catch (err) {
         console.error('Admin brand applied check failed:', err.message);
         applied = null;

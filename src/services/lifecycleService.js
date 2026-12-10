@@ -559,8 +559,10 @@ async function _lockClientWorkspaces(orgId) {
  *
  * D5 (BE-DOM): the Cloudflare hostname is KEPT. The host must keep its SSL
  * certificate to show the neutral "This address is not available" page, and
- * restore re-activates the same hostname without a new TXT proof. The purge
- * (C6 teardown, C3 removeAllForOrg) is what deletes it.
+ * restore re-activates the same hostname without a new TXT proof. The
+ * retention purge keeps it as well (R2-11: it erases client data only and
+ * restore works after it). Only a full org deletion (C6 teardownOrganization,
+ * C3 removeAllForOrg) deletes it.
  *
  * Only verified rows (pending_ssl, active, failed) become 'suspended'. A
  * pending_dns row never resolved and cannot verify while unentitled; it is

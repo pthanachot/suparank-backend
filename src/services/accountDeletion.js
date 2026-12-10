@@ -56,13 +56,15 @@ async function findAccountDeletionBlockers(userId) {
   const owned = await Organization.find({ ownerId: userId }).select('_id name isPersonal').lean();
   const now = new Date();
   const orgs = [];
-  const { orgScopedFilter } = require('./orgTeardown');
   for (const o of owned) {
-    // LIFE-4: grants of a workspace that moved to another org are not this org's.
-    const wmFilter = await orgScopedFilter(o._id, WorkspaceMember);
-    const [members, workspaceGrants, invites, domains, clientSubs] = await Promise.all([
+    // R2-3: only active OrgMember rows count as people who use the org (D19).
+    // A per-workspace grant gives access only together with an active
+    // OrgMember row (permissions.resolveWorkspaceAccess), so a grant without
+    // one is a dead leftover (for example of a user an admin deleted before
+    // this pass). It must not block, since nobody can remove it from the
+    // Members page. A live grant's user is already counted here.
+    const [members, invites, domains, clientSubs] = await Promise.all([
       OrgMember.countDocuments({ organizationId: o._id, userId: { $ne: userId }, status: 'active' }),
-      WorkspaceMember.countDocuments({ ...wmFilter, userId: { $ne: userId } }),
       Invite.countDocuments({ organizationId: o._id, expiresAt: { $gt: now } }),
       Domain.countDocuments({ organizationId: o._id, status: 'active' }),
       ClientSubscription.countDocuments({ organizationId: o._id, status: { $in: LIVE_CLIENT_SUB } }),
@@ -71,7 +73,7 @@ async function findAccountDeletionBlockers(userId) {
     // Existing rule: only the personal org is removed with the account, so a
     // team org always needs a transfer or a delete first.
     if (o.isPersonal !== true) reasons.push('team_org');
-    if (members + workspaceGrants > 0) reasons.push('members');
+    if (members > 0) reasons.push('members');
     if (invites > 0) reasons.push('pending_invites');
     if (domains > 0) reasons.push('custom_domain');
     if (clientSubs > 0) reasons.push('client_subscriptions');
@@ -81,7 +83,7 @@ async function findAccountDeletionBlockers(userId) {
         name: o.name,
         isPersonal: o.isPersonal === true,
         reasons,
-        counts: { members: members + workspaceGrants, invites, domains, clientSubscriptions: clientSubs },
+        counts: { members, invites, domains, clientSubscriptions: clientSubs },
       });
     }
   }

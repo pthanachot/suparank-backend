@@ -246,6 +246,29 @@ describe('findAccountDeletionBlockers (D19)', () => {
     assert.equal(r.orgs[0].isPersonal, true);
   });
 
+  it('R2-3: a dead workspace grant (no active OrgMember row) does not block', async () => {
+    const t = await seedOrg();
+    // Left by base adminDeleteUser, which removed OrgMember rows but not grants.
+    await WorkspaceMember.collection.insertOne({ workspaceId: t.wsId, organizationId: t.orgId, userId: new ObjectId(), email: 'gone@x.test', role: 'client' });
+    // A pending (not active) member row plus a grant: still nobody who uses the org.
+    const removedId = new ObjectId();
+    await OrgMember.collection.insertOne({ organizationId: t.orgId, ownerId: t.ownerId, userId: removedId, role: 'client', status: 'pending', accessScope: 'assigned' });
+    await WorkspaceMember.collection.insertOne({ workspaceId: t.wsId, organizationId: t.orgId, userId: removedId, email: 'pending@x.test', role: 'client' });
+    const r = await accountDeletion.findAccountDeletionBlockers(t.ownerId);
+    assert.equal(r.blocked, false);
+  });
+
+  it('R2-3: a live client (active OrgMember plus grant) still blocks and counts once', async () => {
+    const t = await seedOrg();
+    const clientId = new ObjectId();
+    await OrgMember.collection.insertOne({ organizationId: t.orgId, ownerId: t.ownerId, userId: clientId, role: 'client', status: 'active', accessScope: 'assigned' });
+    await WorkspaceMember.collection.insertOne({ workspaceId: t.wsId, organizationId: t.orgId, userId: clientId, email: 'c@x.test', role: 'client' });
+    const r = await accountDeletion.findAccountDeletionBlockers(t.ownerId);
+    assert.equal(r.blocked, true);
+    assert.deepEqual(r.orgs[0].reasons, ['members']);
+    assert.equal(r.orgs[0].counts.members, 1);
+  });
+
   it('an expired invite does not block, a team org always does', async () => {
     const t = await seedOrg({ personal: false });
     await Invite.collection.insertOne({ email: 'old@x.test', organizationId: t.orgId, role: 'viewer', accessScope: 'all', workspaceIds: [], tokenHash: 'iold', invitedBy: t.ownerId, expiresAt: new Date(Date.now() - 1000) });

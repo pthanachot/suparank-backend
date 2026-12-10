@@ -10,6 +10,7 @@ const TriggerableEmailTemplate = require('../models/TriggerableEmailTemplate');
 const { sendEmail } = require('../utils/emailService');
 const { htmlEscape } = require('../utils/htmlEscape');
 const { sanitizeEmailHtml } = require('../utils/sanitizeEmailHtml');
+const { stripLogoImage, stripSupportLines, stripHtmlComments } = require('../utils/emailTemplateStrip');
 const { FONT_STACK, TRACKING_BODY, EMAIL_WIDTH } = require('../utils/emailTheme');
 const adminAudit = require('../services/adminAuditService');
 const AUDIT = require('../services/adminAuditActions');
@@ -893,10 +894,14 @@ const SEND_TIME_REPAIRED = Object.freeze({ monthly_report: ['unsubscribeUrl'] })
 const isTenantTemplateTrigger = (triggerId) =>
   Object.prototype.hasOwnProperty.call(TENANT_TEMPLATE_TRIGGERS, triggerId);
 
-/** Required placeholders missing from a subject + html pair. */
+/**
+ * Required placeholders missing from a subject + html pair. A placeholder
+ * inside an HTML comment does not count (R4-4): it is never rendered, so
+ * the email would ship without its link.
+ */
 const missingRequiredPlaceholders = (triggerId, html, subject = '') => {
   const required = REQUIRED_PLACEHOLDERS[triggerId] || [];
-  const text = `${subject || ''}\n${html || ''}`;
+  const text = `${subject || ''}\n${stripHtmlComments(html || '')}`;
   return required.filter((key) => !text.includes(`{{${key}}}`));
 };
 
@@ -915,15 +920,9 @@ const fillPlaceholders = (template, data, escapeKeys = null) =>
     return String(value ?? '');
   });
 
-/** Text header (D6/D7/EML-11): remove the logo image cell when there is no logo. */
-const stripLogoImage = (html) =>
-  String(html)
-    .replace(/<td\b[^>]*>\s*<img\b[^>]*\{\{logoUrl\}\}[^>]*>\s*<\/td>/gi, '')
-    .replace(/<img\b[^>]*\{\{logoUrl\}\}[^>]*>/gi, '');
-
-/** D6: no support address means no "contact support" line at all. */
-const stripSupportLines = (html) =>
-  String(html).replace(/<p\b[^>]*>(?:(?!<\/p>)[\s\S])*?\{\{supportEmail\}\}(?:(?!<\/p>)[\s\S])*?<\/p>/gi, '');
+// stripLogoImage / stripSupportLines (D6/D7/EML-11) live in
+// src/utils/emailTemplateStrip.js: linear-time scanners (R4-1), the old
+// regexes here were quadratic on tenant HTML.
 
 // ─── Template resolution helpers ────────────────────────────
 

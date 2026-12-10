@@ -438,13 +438,23 @@ const deletePlan = async (req, res) => {
   try {
     const org = await _gate(req, res, { ownerOnly: true, allowWindDown: true });
     if (!org) return;
-    if (_refuseIfNotConnectReady(org, res)) return;
 
     const plan = await AgencyPlan.findOne({
       _id: req.params.planId,
       organizationId: org._id,
     });
     if (!plan || plan.deletedAt) return res.status(404).json({ error: 'Plan not found' });
+
+    // R3-7: a plan whose price lives on an earlier connected account (or with
+    // no account linked now) has nothing to archive here: disconnect already
+    // archived it, and the current account never had it. Only a price on the
+    // CURRENT account is archived, and only that needs Connect to be ready.
+    const archiveHere = Boolean(
+      plan.stripePriceId
+      && org.stripeConnectAccountId
+      && (!plan.connectedAccountId || plan.connectedAccountId === org.stripeConnectAccountId)
+    );
+    if (archiveHere && _refuseIfNotConnectReady(org, res)) return;
 
     // Refuse while any client is live on this plan — including past_due, which
     // is still billing (Stripe mid-retry): deleting would archive the price out
@@ -460,13 +470,16 @@ const deletePlan = async (req, res) => {
       });
     }
 
-    if (plan.stripePriceId) {
+    if (archiveHere) {
       const opts = stripeService.connectedAccountOptions(org.stripeConnectAccountId);
       try {
         await stripeService.stripe.prices.update(plan.stripePriceId, { active: false }, opts);
       } catch (err) {
-        console.error('[agencyPlan] Stripe price archive failed:', err.message);
-        return res.status(503).json({ error: `Stripe error: ${err.message}` });
+        // A price that is not on this account is already unsellable here.
+        if (!(err?.code === 'resource_missing' || err?.statusCode === 404)) {
+          console.error('[agencyPlan] Stripe price archive failed:', err.message);
+          return res.status(503).json({ error: `Stripe error: ${err.message}` });
+        }
       }
     }
 

@@ -128,6 +128,37 @@ async function _optional(label, readErrors, fn) {
   }
 }
 
+/**
+ * LIFE-14: bundle one uploaded image into the archive and return the block
+ * pointing at the bundled copy (or the block unchanged when it is not an
+ * uploaded image of this workspace, or could not be bundled). Callers await
+ * it one block at a time (R2-1: the tar writer is not re-entrant).
+ */
+async function _bundleImageBlock(b, { p, workspaceId, media, emit }) {
+  if (b.type !== 'img' || !b.src) return b;
+  const key = _mediaKey(b.src, workspaceId);
+  if (!key) return b;
+  const archived = `${p}media/${key}`;
+  if (!media.seen.has(archived)) {
+    if (media.bytes >= MEDIA_MAX_TOTAL) { media.skipped.push({ key, reason: 'archive_media_cap' }); return b; }
+    let buf;
+    try {
+      buf = await imageStorage.getObjectBuffer(key, MEDIA_MAX_FILE);
+    } catch (err) {
+      media.skipped.push({ key, reason: err.message === 'object too large' ? 'file_too_large' : 'unavailable' });
+      return b;
+    }
+    if (media.bytes + buf.length > MEDIA_MAX_TOTAL) { media.skipped.push({ key, reason: 'archive_media_cap' }); return b; }
+    media.seen.add(archived);
+    media.bytes += buf.length;
+    media.files++;
+    // A write failure means the archive stream itself broke: let it abort
+    // the export instead of reporting the image as unavailable.
+    await emit(archived, buf);
+  }
+  return { ...b, src: `../media/${key}` };
+}
+
 /** B2 keys of uploaded images in this workspace's articles. */
 function _mediaKey(src, workspaceId) {
   if (!imageStorage.isB2Path(src)) return null;
@@ -351,28 +382,16 @@ async function emitWorkspace(workspaceId, prefix, opts, emit) {
     const base = `${p}content/${c.contentNumber}-${slugify(c.title || c.slug)}`;
     if (c.locked) lockedIncluded++;
     // LIFE-14: bundle uploaded images and point the article at the copy.
+    // R2-1: strictly one image at a time. The streaming tar writer is not
+    // re-entrant (header, body and padding are separate awaited writes), so
+    // two concurrent emits interleave and corrupt every later entry. The
+    // sequential loop also makes the seen check and the media budget exact.
     if (bundle) {
-      blocks = await Promise.all(blocks.map(async (b) => {
-        if (b.type !== 'img' || !b.src) return b;
-        const key = _mediaKey(b.src, workspaceId);
-        if (!key) return b;
-        const archived = `${p}media/${key}`;
-        if (!media.seen.has(archived)) {
-          if (media.bytes >= MEDIA_MAX_TOTAL) { media.skipped.push({ key, reason: 'archive_media_cap' }); return b; }
-          try {
-            const buf = await imageStorage.getObjectBuffer(key, MEDIA_MAX_FILE);
-            if (media.bytes + buf.length > MEDIA_MAX_TOTAL) { media.skipped.push({ key, reason: 'archive_media_cap' }); return b; }
-            await emit(archived, buf);
-            media.seen.add(archived);
-            media.bytes += buf.length;
-            media.files++;
-          } catch (err) {
-            media.skipped.push({ key, reason: err.message === 'object too large' ? 'file_too_large' : 'unavailable' });
-            return b;
-          }
-        }
-        return { ...b, src: `../media/${key}` };
-      }));
+      const rewritten = [];
+      for (const b of blocks) {
+        rewritten.push(await _bundleImageBlock(b, { p, workspaceId, media, emit }));
+      }
+      blocks = rewritten;
     }
     await emit(`${base}.md`, `# ${c.title || 'Untitled'}\n\n${blocksToMarkdown(blocks, { audience: 'export' })}`);
     await emit(`${base}.html`, contentToHtmlDoc(c, blocks));

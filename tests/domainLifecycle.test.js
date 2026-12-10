@@ -281,9 +281,10 @@ describe('dnsInstructions (D24)', () => {
     assert.equal(ins.cname.target, ORIGIN);
     assert.equal(ins.txt.name, '_wl-verify.app.acme.co.uk');
     assert.equal(ins.txt.host, '_wl-verify.app');
-    assert.equal(ins.txt.legacyName, '_suparank-verify.app.acme.co.uk');
     assert.equal(ins.txt.value, 'abc');
-    assert.doesNotMatch(JSON.stringify({ name: ins.txt.name, host: ins.txt.host }), /suparank/);
+    // Rig finding: the legacy name is accepted on verify but never returned.
+    assert.equal('legacyName' in ins.txt, false);
+    assert.doesNotMatch(JSON.stringify(ins), /suparank/);
   });
 });
 
@@ -946,6 +947,50 @@ describe('recheckDomains (C3 cron entry)', () => {
     assert.equal(summary.checked, 0);
   });
 
+  it('R4-10: with customDomains dark the cron keeps housekeeping but never emails owners', async () => {
+    state.flag = { enabled: false, implemented: true };
+    const now = new Date('2026-12-11T03:00:00Z');
+    const live = makeDoc({ status: 'active', consecutiveFailures: 2, hostname: 'a.acme-agency.com' });
+    const demoted = makeDoc({
+      status: 'failed', failureReason: 'dns', demotedAt: new Date('2026-12-01'), hostname: 'b.acme-agency.com',
+    });
+    Domain.find = async (filter) => (filter.status === 'removing' ? [] : [live, demoted]);
+    domainService._setDnsResolver(
+      resolverFrom({ cname: { [live.hostname]: dnsErr('ENOTFOUND'), [demoted.hostname]: [ORIGIN] } })
+    );
+    state.findOneAndUpdateResult = { consecutiveFailures: 3 };
+
+    // Through the real cron wiring (tenantDailyJobs), sender re-check stubbed.
+    const emailIdentityService = require('../src/services/emailIdentityService');
+    const realRecheckEmail = emailIdentityService.recheckEmailDomains;
+    emailIdentityService.recheckEmailDomains = async () => ({ checked: 0 });
+    try {
+      const { runDomainRechecks } = require('../src/services/tenantDailyJobs');
+      const quiet = { log() {}, error() {}, warn() {} };
+      const { domains } = await runDomainRechecks({ log: quiet });
+      assert.equal(domains.ok, true);
+      assert.equal(calls.deleteMany.length, 1, 'stale claims are still purged');
+      assert.equal(domains.value.demoted, 1, 'state stays accurate for a re-enable');
+      assert.equal(domains.value.recovered, 1);
+    } finally {
+      emailIdentityService.recheckEmailDomains = realRecheckEmail;
+    }
+    assert.equal(calls.emails.length, 0, 'no owner email for a feature that is off');
+
+    // Same run with the flag live emails both owners (behavior unchanged).
+    state.flag = { enabled: true, implemented: true };
+    flagService.clearFlagCache();
+    domainService.clearDomainCache();
+    calls.emails.length = 0;
+    const live2 = makeDoc({ status: 'active', consecutiveFailures: 2, hostname: 'a.acme-agency.com' });
+    const demoted2 = makeDoc({
+      status: 'failed', failureReason: 'dns', demotedAt: new Date('2026-12-01'), hostname: 'b.acme-agency.com',
+    });
+    Domain.find = async (filter) => (filter.status === 'removing' ? [] : [live2, demoted2]);
+    await domainService.recheckDomains({ now });
+    assert.equal(calls.emails.length, 2);
+  });
+
   it('never throws when the database is down', async () => {
     Domain.deleteMany = async () => { throw new Error('db down'); };
     Domain.find = async () => { throw new Error('db down'); };
@@ -1050,6 +1095,31 @@ describe('domainController', () => {
     assert.equal(b.status, 'suspended');
     assert.equal(b.consecutiveFailures, 0);
     assert.equal(b.recoveredAt, null);
+  });
+
+  it('R4-8: failureReason stays a code and failureMessage is a ready sentence', async () => {
+    orgMemberController.resolveOrgWithAccess = async () => ({ org, callerRole: 'owner', accessScope: 'all' });
+    const controller = loadController();
+    const rows = [
+      makeDoc({ organizationId: org._id, status: 'failed', failureReason: 'dns', hostname: 'a.acme-agency.com' }),
+      makeDoc({ organizationId: org._id, status: 'failed', failureReason: 'legal', hostname: 'b.acme-agency.com' }),
+      makeDoc({ organizationId: org._id, status: 'active', hostname: 'c.acme-agency.com' }),
+    ];
+    Domain.find = () => ({ sort: () => ({ lean: async () => rows }) });
+    const r = res();
+    await controller.listDomains(req(), r);
+    const [dnsRow, legalRow, okRow] = r.body.domains;
+    assert.equal(dnsRow.failureReason, 'dns');
+    assert.match(dnsRow.failureMessage, /DNS/);
+    assert.match(dnsRow.failureMessage, new RegExp(ORIGIN.replace(/\./g, '\\.')));
+    assert.equal(legalRow.failureReason, 'legal');
+    assert.match(legalRow.failureMessage, /Branding/);
+    assert.doesNotMatch(legalRow.failureMessage, /DNS/);
+    assert.equal(okRow.failureReason, '');
+    assert.equal(okRow.failureMessage, '');
+    for (const m of [dnsRow.failureMessage, legalRow.failureMessage]) {
+      assert.doesNotMatch(m, /[—;]|suparank/i);
+    }
   });
 
   it('verify refuses a suspended domain', async () => {

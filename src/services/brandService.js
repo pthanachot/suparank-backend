@@ -260,13 +260,33 @@ function isAbsoluteHttpsUrl(value) {
   return _parseHttps(typeof value === 'string' ? value.trim() : value) !== null;
 }
 
-/** An app API path other than the public image proxy (BRD-8). */
+/**
+ * An app API path other than the public image proxy (BRD-8). The path is
+ * normalized the way the app's router would before the check (R4-2):
+ * decoded, runs of slashes and backslashes collapsed to one slash (Next
+ * 308-redirects '//api/...' and '/\api/...' to '/api/...'), and dot
+ * segments resolved.
+ */
 function _isAppApiPath(pathname) {
   let p = String(pathname || '').toLowerCase();
+  // Decode up to three times so '%252f' style double encoding cannot hide
+  // a separator. Stop when a pass changes nothing or the value is malformed.
+  for (let i = 0; i < 3; i += 1) {
+    let next;
+    try {
+      next = decodeURIComponent(p);
+    } catch {
+      break; // keep the last good value
+    }
+    if (next === p) break;
+    p = next;
+  }
+  p = p.replace(/[\\/]+/g, '/');
+  if (!p.startsWith('/')) p = '/' + p;
   try {
-    p = decodeURIComponent(p);
+    p = new URL(p, 'https://normalize.invalid').pathname;
   } catch {
-    // keep the raw path
+    // keep the collapsed path
   }
   if (p.startsWith('/api/b2-image/')) return false;
   return p === '/api' || p.startsWith('/api/');
@@ -305,7 +325,11 @@ function _platformUrlError(field, value) {
     }
     return null;
   }
-  if (!_parseHttps(value)) return `${label} must be a full https:// link or a path that starts with /.`;
+  const u = _parseHttps(value);
+  if (!u) return `${label} must be a full https:// link or a path that starts with /.`;
+  if (IMAGE_URL_FIELDS.has(field) && platformHostnames().has(u.hostname.toLowerCase()) && _isAppApiPath(u.pathname)) {
+    return `${label} must be a link to an image file.`;
+  }
   return null;
 }
 
@@ -406,7 +430,9 @@ function _customBrand(platformBrand, doc, orgName) {
  *   applied  entitled AND the whiteLabel flag is live (overrides in effect)
  *   config   raw stored overrides (unsanitized), for the settings form
  *   degraded true when a lookup failed and the default mode fell back
- * Options: { strict: true } throws BrandLookupError on any lookup failure.
+ * Options: { strict: true } throws BrandLookupError on a lookup failure
+ * that could change the brand. When the reads that worked already prove the
+ * answer is the platform brand, it returns that with degraded: true (R4-3).
  */
 async function getBrandForOrg(organizationId, { strict = false } = {}) {
   if (!organizationId) {
@@ -415,38 +441,75 @@ async function getBrandForOrg(organizationId, { strict = false } = {}) {
   }
 
   let degraded = false;
-  const wrap = async (fn, label) => {
-    try {
-      return await fn();
-    } catch (err) {
-      if (strict) throw err instanceof BrandLookupError ? err : new BrandLookupError(`${label} failed`, err);
-      throw err;
-    }
-  };
+  const toLookupError = (err, label) =>
+    err instanceof BrandLookupError ? err : new BrandLookupError(`${label} failed`, err);
+  const settle = (fn) =>
+    Promise.resolve()
+      .then(fn)
+      .then(
+        (value) => ({ ok: true, value }),
+        (error) => ({ ok: false, error })
+      );
 
-  const [platformBrand, doc, entitled, flagLive] = await Promise.all([
-    wrap(() => getPlatformBrand(), 'Platform brand lookup'),
-    wrap(() => _getDoc(BrandConfig.scopeKeyFor(organizationId)), 'Brand config lookup'),
-    (async () => {
-      try {
-        return await isWhiteLabelEntitled(organizationId, { strict: true });
-      } catch (err) {
-        if (strict) throw err;
-        console.error('[brand] entitlement lookup failed:', err.message);
-        degraded = true;
-        return false;
-      }
-    })(),
-    (async () => {
-      try {
-        return await flagService.isFlagLive('whiteLabel', { strict: true });
-      } catch (err) {
-        if (strict) throw new BrandLookupError('whiteLabel flag lookup failed', err);
-        degraded = true;
-        return false;
-      }
-    })(),
+  const [platformRes, docRes, entRes, flagRes] = await Promise.all([
+    settle(() => getPlatformBrand()),
+    settle(() => _getDoc(BrandConfig.scopeKeyFor(organizationId))),
+    settle(() => isWhiteLabelEntitled(organizationId, { strict: true })),
+    settle(() => flagService.isFlagLive('whiteLabel', { strict: true })),
   ]);
+
+  // Without the platform brand nothing can render (both modes throw).
+  if (!platformRes.ok) {
+    if (strict) throw toLookupError(platformRes.error, 'Platform brand lookup');
+    throw platformRes.error;
+  }
+  const platformBrand = platformRes.value;
+
+  if (strict) {
+    // R4-3: strict mode exists so a custom brand never silently falls back
+    // to the platform brand. Throw only when a failed read could change the
+    // outcome. When a read that did succeed already proves the answer is
+    // the platform brand (no custom identity saved, not entitled, or the
+    // whiteLabel flag off), answer it and report degraded.
+    const failures = [
+      [docRes, 'Brand config lookup'],
+      [entRes, 'White-label entitlement lookup'],
+      [flagRes, 'whiteLabel flag lookup'],
+    ].filter(([r]) => !r.ok);
+    if (failures.length > 0) {
+      const platformCertain =
+        (docRes.ok && !_hasCustomIdentity(_sanitizeOrgDoc(docRes.value))) ||
+        (entRes.ok && !entRes.value) ||
+        (flagRes.ok && !flagRes.value);
+      if (!platformCertain) {
+        const [first, label] = failures[0];
+        throw toLookupError(first.error, label);
+      }
+      for (const [r, label] of failures) console.error(`[brand] ${label} failed (platform brand is certain):`, r.error?.message);
+      const entitledKnown = entRes.ok ? Boolean(entRes.value) : false;
+      return {
+        brand: platformBrand,
+        entitled: entitledKnown,
+        applied: Boolean(entRes.ok && entRes.value && flagRes.ok && flagRes.value),
+        hasConfig: docRes.ok ? Boolean(docRes.value) : false,
+        config: docRes.ok ? docRes.value : null,
+        degraded: true,
+      };
+    }
+  } else {
+    // Default mode: a BrandConfig read error still throws (it is never
+    // cached); entitlement and flag errors fail closed to the platform brand.
+    if (!docRes.ok) throw docRes.error;
+    if (!entRes.ok) {
+      console.error('[brand] entitlement lookup failed:', entRes.error?.message);
+      degraded = true;
+    }
+    if (!flagRes.ok) degraded = true;
+  }
+
+  const doc = docRes.value;
+  const entitled = entRes.ok ? entRes.value : false;
+  const flagLive = flagRes.ok ? flagRes.value : false;
 
   const clean = _sanitizeOrgDoc(doc);
   let brand = platformBrand;

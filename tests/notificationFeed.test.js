@@ -105,6 +105,22 @@ describe('getFeed — white-label isolation (the linchpin)', () => {
     assert.equal(captured.authorScope, 'platform');
     assert.equal(captured.authorOrgId, undefined);
   });
+
+  it('a tenant-PINNED session (tenantOrgId is a string) scopes to exactly that org', async () => {
+    // wl-fix lead fix: auth.js sets tenantOrgId as a 24-hex STRING. Reading
+    // `_id` off the string gave authorOrgId undefined, which Mongoose drops,
+    // so the query matched EVERY org's announcements (cross-tenant leak).
+    const pinnedOrg = new ObjectId();
+    domainService.resolveOrgByHost = async () => { throw new Error('must not be consulted for a pinned session'); };
+    let captured = null;
+    Announcement.find = (filter) => { captured = filter; return q([]); };
+
+    await controller.getFeed({ user: { userId, tenantOrgId: String(pinnedOrg) }, headers: {} }, mockRes());
+
+    assert.equal(captured.authorScope, 'org');
+    assert.ok(captured.authorOrgId, 'authorOrgId must be set, never undefined');
+    assert.equal(String(captured.authorOrgId), String(pinnedOrg));
+  });
 });
 
 describe('getFeed — the live-window query (scheduled/expired excluded)', () => {

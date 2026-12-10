@@ -96,13 +96,40 @@ function _isAlreadyDone(err) {
     || (err?.type === 'StripeInvalidRequestError' && /already (been )?(canceled|cancelled|refunded)/.test(msg));
 }
 
-/** Stripe refused because the platform lost access to the connected account. */
+/**
+ * Stripe refused because the platform lost access to the connected account.
+ * Only an EXPLICIT loss-of-access signal counts (R3-6): code account_invalid
+ * or Stripe's "does not have access to account" / "application access may
+ * have been revoked" message. A StripeAuthenticationError (401: the platform
+ * key is invalid, rolled or expired), a StripePermissionError or a bare 403
+ * (a restricted platform key) is the PLATFORM failing for every org at once,
+ * never one agency revoking access.
+ */
 function isAccountAccessError(err) {
   if (!err) return false;
-  if (err.type === 'StripePermissionError' || err.type === 'StripeAuthenticationError') return true;
-  if (err.code === 'account_invalid' || err.code === 'platform_account_required') return true;
+  if (err.code === 'account_invalid') return true;
   const msg = String(err.message || '').toLowerCase();
-  return err.statusCode === 403 || /does not have access to account|no longer has access|application access may have been revoked/.test(msg);
+  return /does not have access to account|application access may have been revoked/.test(msg);
+}
+
+/**
+ * R3-6: confirm a loss of access before a DESTRUCTIVE reset
+ * (handleAccountDeauthorized). True only when `err` is an explicit
+ * loss-of-access error AND the platform key itself still works (a cheap
+ * platform call without Stripe-Account). Never throws: when the platform key
+ * check fails the account stays linked, ops are alerted and the caller
+ * answers as a transient error.
+ */
+async function confirmAccountLost(err) {
+  if (!isAccountAccessError(err)) return false;
+  try {
+    await stripeService.stripe.balance.retrieve();
+    return true;
+  } catch (probeErr) {
+    console.error('[clientBilling] platform key check failed, connected account kept linked:', probeErr?.message);
+    alertOps('platform_key_check_failed', String(probeErr?.message || 'unknown').slice(0, 300));
+    return false;
+  }
 }
 
 /**
@@ -367,7 +394,11 @@ async function teardownOrg(orgId, { reason = 'org_teardown' } = {}) {
   if (!orgId) return;
   let subsSettled = false;
   try {
-    const subs = await ClientSubscription.find({ organizationId: orgId, status: { $ne: 'detached' } }).lean();
+    // A sub of a workspace that moved to another org is not this org's to end
+    // (LIFE-4, same rule as orgTeardown's live-sub check). Lazy require: the
+    // teardown module requires this one.
+    const scope = await require('./orgTeardown').orgScopedFilter(orgId, ClientSubscription);
+    const subs = await ClientSubscription.find({ ...scope, status: { $ne: 'detached' } }).lean();
     subsSettled = true;
     if (subs && subs.length) {
       const { errors } = await _endSubs(subs, { reason, nextStatus: 'detached' });
@@ -509,6 +540,7 @@ module.exports = {
   priceSnapshot,
   subscriptionPriceId,
   isAccountAccessError,
+  confirmAccountLost,
   cancelStripeSubscription,
   refundInvoice,
   notifyAgencyOwner,

@@ -41,11 +41,17 @@ async function whiteLabelClientIds(users, deps = {}) {
     if (!byUser.has(k)) byUser.set(k, []);
     byUser.get(k).push(m);
   };
-  for (const m of orgRows) add(m.userId, { orgId: String(m.organizationId), client: isClientSeat(m) });
+  // R2-9: one Set of user+org keys, so each grant is an O(1) lookup (the
+  // nested scan was rows x rows of synchronous CPU on every admin send).
+  const orgRowKeys = new Set();
+  for (const m of orgRows) {
+    add(m.userId, { orgId: String(m.organizationId), client: isClientSeat(m) });
+    orgRowKeys.add(`${String(m.userId)}:${String(m.organizationId)}`);
+  }
   for (const w of wsRows) {
     // A workspace grant only counts on its own when there is no org row for
     // that org (legacy); otherwise the org row already decides.
-    const hasOrgRow = orgRows.some((m) => String(m.userId) === String(w.userId) && String(m.organizationId) === String(w.organizationId));
+    const hasOrgRow = orgRowKeys.has(`${String(w.userId)}:${String(w.organizationId)}`);
     if (!hasOrgRow && w.organizationId) add(w.userId, { orgId: String(w.organizationId), client: w.role === 'client' });
   }
 

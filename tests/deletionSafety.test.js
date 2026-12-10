@@ -191,6 +191,27 @@ describe('LIFE-13: a failed Stripe cancel is an error', () => {
   });
 });
 
+describe('R2-11: the retention purge keeps the agency\'s domains', () => {
+  it('a complete purge erases client data but never calls removeAllForOrg or deletes Domain rows', async () => {
+    const Domain = require('../src/models/Domain');
+    const due = new Date(Date.now() - 1000);
+    const a = await seedOrg({ lifecycleStatus: 'suspended', purgeAt: due });
+    await Workspace.updateOne({ _id: a.wsId }, { $set: { clientProvisionedSubId: 'cs_1' } });
+    await seedRows(a.wsId, a.orgId);
+    await Domain.collection.insertOne({ organizationId: a.orgId, hostname: 'reports.client.test', status: 'suspended', cloudflareId: 'cf_1' });
+    let removeAllCalls = 0;
+    domainService.removeAllForOrg = async () => { removeAllCalls++; return { removed: 0, errors: [] }; };
+
+    const r = await deletion.runDuePurges(new Date());
+    assert.equal(r.purged, 1);
+    assert.equal(await Workspace.countDocuments({ _id: a.wsId }), 0, 'client workspace erased');
+    assert.ok((await Organization.findById(a.orgId).lean()).purgedAt);
+    // Restore after a purge re-activates these (D5), so the purge keeps them.
+    assert.equal(removeAllCalls, 0);
+    assert.equal(await Domain.countDocuments({ organizationId: a.orgId }), 1);
+  });
+});
+
 describe('LIFE-16: manual erasure removes stored files', () => {
   it('deletes the workspace image and brand-voice prefixes when asked', async () => {
     const a = await seedOrg();

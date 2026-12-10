@@ -97,12 +97,12 @@ async function _restoreDomains(orgId, report) {
 }
 
 /** Collect the client subs THIS suspension cancelled — they cannot be un-cancelled
- *  on Stripe, so each client must re-subscribe. Scoped to canceledAt >= suspendedAt
- *  so long-departed clients aren't listed for re-subscription. Surfaced for
- *  manual outreach. */
-async function _collectCanceledSubs(orgId, suspendedAt, report) {
+ *  on Stripe, so each client must re-subscribe. Scoped to canceledAt >= the
+ *  wind-down start (R2-12) so long-departed clients aren't listed for
+ *  re-subscription. Surfaced for manual outreach. */
+async function _collectCanceledSubs(orgId, since, report) {
   const filter = { organizationId: orgId, status: 'canceled' };
-  if (suspendedAt) filter.canceledAt = { $gte: suspendedAt };
+  if (since) filter.canceledAt = { $gte: since };
   const subs = await ClientSubscription.find(filter).select('clientEmail workspaceId').lean();
   report.clientSubsNeedingResubscribe = subs.map((s) => ({
     clientEmail: s.clientEmail || null,
@@ -167,8 +167,12 @@ async function restoreSuspendedOrg(orgId, { allowSuspending = false } = {}) {
   if (!purged) {
     // Data is intact. Client workspaces stay LOCKED (subs cancelled) — clients
     // unlock them by re-subscribing. Collect those subs for manual outreach.
-    // An interrupted suspension has no suspendedAt: collect from the deadline.
-    const since = claimed.suspendedAt || claimed.suspendAt || claimed.windDownStartedAt || null;
+    // R2-12: suspend() cancels the client subs BEFORE it stamps suspendedAt
+    // (and the LIFE-5 parked and retry-exhausted paths stamp it even later),
+    // so suspendedAt as the lower bound missed every sub this suspension
+    // cancelled. The wind-down start precedes every cancel of this
+    // suspension, the same bound _notifySuspended uses.
+    const since = claimed.windDownStartedAt || claimed.suspendAt || claimed.suspendedAt || null;
     await _step('collect cancelled client subs', () => _collectCanceledSubs(orgId, since, report));
   }
   // (purged: client workspaces + subs are gone — nothing to collect.)

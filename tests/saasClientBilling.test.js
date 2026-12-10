@@ -23,7 +23,7 @@ const assert = require('node:assert/strict');
 
 const stripeState = {};
 function resetStripe() {
-  Object.assign(stripeState, { cancels: [], cancelErr: null, priceUpdates: [], payments: [], refunds: [], refundErr: null });
+  Object.assign(stripeState, { cancels: [], cancelErr: null, priceUpdates: [], payments: [], refunds: [], refundErr: null, balanceErr: null });
 }
 resetStripe();
 class FakeStripe {
@@ -37,6 +37,7 @@ class FakeStripe {
     };
     this.prices = { update: async (id, p, o) => { stripeState.priceUpdates.push({ id, p, o }); return { id }; } };
     this.invoicePayments = { list: async () => ({ data: stripeState.payments }) };
+    this.balance = { retrieve: async () => { if (stripeState.balanceErr) throw stripeState.balanceErr; return { object: 'balance' }; } };
     this.refunds = {
       create: async (p, o) => {
         if (stripeState.refundErr) throw stripeState.refundErr;
@@ -273,6 +274,49 @@ describe('C5 teardownOrg', () => {
     assert.equal(plans[0].active, false);
     assert.ok(plans[0].deletedAt instanceof Date);
     assert.ok(subs.every((s) => s.status === 'detached'));
+  });
+
+  it('never touches a client sub of a workspace that moved to another org', async () => {
+    workspaces = [
+      { _id: 'ws1', organizationId: 'org1' },
+      { _id: 'wsMoved', organizationId: 'org-OTHER' },
+    ];
+    subs = [
+      { _id: 's1', workspaceId: 'ws1', organizationId: 'org1', status: 'active', stripeSubscriptionId: 'sub_1', connectedAccountId: 'acct_1' },
+      { _id: 'sM', workspaceId: 'wsMoved', organizationId: 'org1', status: 'active', stripeSubscriptionId: 'sub_M', connectedAccountId: 'acct_1' },
+    ];
+    await clientBilling.teardownOrg('org1');
+    assert.deepEqual(stripeState.cancels.map((c) => c.id), ['sub_1']);
+    assert.equal(subs[0].status, 'detached');
+    assert.equal(subs[1].status, 'active', 'the moved workspace sub is left alone');
+  });
+});
+
+// ─── R3-6: loss of access vs a platform key failure ─────────────
+
+describe('isAccountAccessError / confirmAccountLost (R3-6)', () => {
+  const err = (props) => Object.assign(new Error(props.message || 'x'), props);
+
+  it('an explicit loss-of-access signal counts', () => {
+    assert.equal(clientBilling.isAccountAccessError(err({ code: 'account_invalid', statusCode: 403 })), true);
+    assert.equal(clientBilling.isAccountAccessError(err({ message: "The provided key 'sk_live_x' does not have access to account 'acct_1' (or that account does not exist). Application access may have been revoked.", type: 'StripePermissionError', statusCode: 403 })), true);
+  });
+
+  it('a platform key failure never counts', () => {
+    assert.equal(clientBilling.isAccountAccessError(err({ message: 'Invalid API Key provided: sk_live_****', type: 'StripeAuthenticationError', statusCode: 401 })), false);
+    assert.equal(clientBilling.isAccountAccessError(err({ message: 'Expired API Key provided', type: 'StripeAuthenticationError', statusCode: 401 })), false);
+    assert.equal(clientBilling.isAccountAccessError(err({ message: "The provided key 'rk_live_x' does not have the required permissions for this endpoint on account 'acct_1'.", type: 'StripePermissionError', statusCode: 403 })), false);
+    assert.equal(clientBilling.isAccountAccessError(err({ message: 'Forbidden', statusCode: 403 })), false);
+    assert.equal(clientBilling.isAccountAccessError(null), false);
+  });
+
+  it('confirmAccountLost needs the platform key to work', async () => {
+    const lost = err({ code: 'account_invalid', statusCode: 403 });
+    assert.equal(await clientBilling.confirmAccountLost(lost), true);
+    stripeState.balanceErr = err({ message: 'Invalid API Key provided', type: 'StripeAuthenticationError', statusCode: 401 });
+    assert.equal(await clientBilling.confirmAccountLost(lost), false);
+    assert.equal(alerts.length, 1, 'ops alerted about the platform key');
+    assert.equal(await clientBilling.confirmAccountLost(err({ type: 'StripeAuthenticationError', statusCode: 401 })), false);
   });
 });
 

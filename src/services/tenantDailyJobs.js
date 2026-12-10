@@ -12,8 +12,13 @@
  *                         then runPrePurgeNotices (LIFE-12).
  *
  * Every step runs in its own try: one failing step never starves the next.
- * Each service self-gates on its flags (customDomains, whiteLabelEmail,
- * saasMode, dataErasure), so with the flags dark these are quiet no-ops.
+ * Flags dark (R4-10): the domain re-check still runs its housekeeping and
+ * status checks on whatever rows exist (stale-claim purge, Cloudflare delete
+ * retries, orphan cleanup, strikes and recovery) so state is accurate when
+ * customDomains is turned back on, but it emails no owner while the flag is
+ * dark. The sender-domain re-check runs whenever Brevo is configured. With
+ * the flags dark no Domain or sender-domain rows can be created, so both
+ * scan empty collections in production. The lifecycle steps self-gate.
  * Services are reached through their module objects so tests can stub them.
  */
 

@@ -404,7 +404,23 @@ function inviteBody(invite) {
   };
 }
 
+/**
+ * R2-6: the send failed while the earlier email's link still works, so the
+ * service kept that invite exactly as it was (old token, old role, old
+ * workspaces). Nothing was saved, so this is not a success: a 409 with its
+ * own code. The members page shows `error` and leaves the row as it is.
+ */
+function inviteUnchangedBody(invite) {
+  return {
+    error: `The email could not be sent. The earlier ${invite.role} invite still works and was not changed. Try again in a moment.`,
+    code: 'INVITE_EMAIL_FAILED_UNCHANGED',
+    invite: inviteBody(invite),
+    emailSent: false,
+  };
+}
+
 function sendInviteResponse(res, status, invite) {
+  if (invite.unchanged) return res.status(409).json(inviteUnchangedBody(invite));
   const emailSent = invite.emailSent !== false;
   return res.status(status).json({
     invite: inviteBody(invite),
@@ -521,10 +537,12 @@ const inviteMember = async (req, res) => {
     }
     auditOrg(req, org, invite.replaced ? 'invite.resend' : 'invite.send', invite._id, {
       email: invite.email,
-      role,
-      accessScope,
+      // R2-6: an unchanged invite kept its earlier role, so record that one.
+      role: invite.unchanged ? invite.role : role,
+      accessScope: invite.unchanged ? invite.accessScope : accessScope,
       workspaceCount: (invite.workspaceIds || []).length,
       emailSent: invite.emailSent !== false,
+      ...(invite.unchanged && { unchanged: true }),
     });
     return sendInviteResponse(res, 201, invite);
   } catch (error) {
@@ -1235,15 +1253,27 @@ function oneLine(s) {
   return String(s ?? '').replace(/[\r\n]+/g, ' ').trim();
 }
 
+/** R2-5: a duplicate key on the Organization { ownerId, name } unique index. */
+function isOrgNameTaken(error) {
+  if (error?.code !== 11000) return false;
+  if (error.keyPattern && typeof error.keyPattern === 'object') {
+    return 'name' in error.keyPattern && 'ownerId' in error.keyPattern;
+  }
+  return /ownerId_1_name_1/.test(String(error.message || ''));
+}
+
 async function runTransferWrites({ org, callerId, successor, oldOwnerEmail, oldOwnerRole, oldOwnerLocked }) {
   const session = await mongoose.startSession();
   try {
     await session.withTransaction(async () => {
       // D18c: `stripeConnectAccountId: null` also matches a missing field, so a
       // Connect link made after the pre-check stops the swap here.
+      // D18e / R2-4: a transferred personal org becomes a regular org in the
+      // same write. The new owner keeps exactly one personal org, and this one
+      // follows the normal rules (deletable, erasable).
       const moved = await Organization.updateOne(
         { _id: org._id, ownerId: callerId, stripeConnectAccountId: null },
-        { $set: { ownerId: successor.userId } },
+        { $set: { ownerId: successor.userId, isPersonal: false } },
         { session }
       );
       if (!moved?.matchedCount) {
@@ -1486,6 +1516,15 @@ const transferOwnership = async (req, res) => {
         code: 'TRANSFER_CONFLICT',
       });
     }
+    // R2-5: Organization has a unique { ownerId, name } index, so the swap
+    // fails when the new owner already owns an org with this exact name. The
+    // transaction rolled back, so nothing changed.
+    if (isOrgNameTaken(error)) {
+      return res.status(409).json({
+        error: 'The new owner already has an organization with this name. Rename this organization first, then try again.',
+        code: 'ORG_NAME_TAKEN',
+      });
+    }
     console.error('Transfer ownership error:', error);
     res.status(500).json({ error: 'Failed to transfer ownership' });
   }
@@ -1558,4 +1597,6 @@ module.exports = {
   listFeatureFlags,
   transferOwnership,
   leaveOrganization,
+  // R2-7: inviteService.acceptInvite re-checks capacity for a sendFailed invite.
+  checkCapacityForRole,
 };

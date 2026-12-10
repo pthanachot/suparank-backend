@@ -18,12 +18,20 @@
  *
  * Parsing uses cheerio (parse5, the browser's HTML algorithm), never a regex.
  * When nothing is disallowed the ORIGINAL string is returned untouched, so
- * saving our own default template is byte-identical.
+ * saving our own default template is byte-identical. "Nothing" is checked
+ * twice: on the parsed tree, and on the raw tokens (htmlparser2, no tree
+ * rules), because the tree builder silently drops some tokens (R4-4). When
+ * either finds something, the sanitized tree is returned instead.
  *
  * Returns { html, changed }.
  */
 
 const cheerio = require('cheerio');
+// htmlparser2 is cheerio's own tokenizer (a cheerio dependency): resolve it
+// the way cheerio does, so the version always matches the installed cheerio.
+const htmlparser2 = require(
+  require.resolve('htmlparser2', { paths: [require('node:path').dirname(require.resolve('cheerio'))] })
+);
 
 const ALLOWED_TAGS = new Set([
   'html', 'head', 'body', 'title', 'meta', 'style',
@@ -87,6 +95,55 @@ function safeUrl(attr, value) {
   return scheme && IMAGE_SCHEMES.has(scheme[1]) ? value : null;
 }
 
+/** The allowlist rule for one attribute. Returns the value to keep, or null. */
+function attrVerdict(tag, name, value) {
+  if (!(GLOBAL_ATTRS.has(name) || /^aria-[a-z-]+$/.test(name) || (TAG_ATTRS[tag] && TAG_ATTRS[tag].has(name)))) {
+    return null;
+  }
+  if (URL_ATTRS.has(name)) return safeUrl(name, value);
+  if (name === 'style') return DANGEROUS_CSS.test(String(value)) ? null : value;
+  if (name === 'http-equiv') return /^\s*(content-type|x-ua-compatible)\s*$/i.test(String(value)) ? value : null;
+  if (name === 'target') return /^_(blank|self|parent|top)$/i.test(String(value)) ? value : null;
+  return value;
+}
+
+/**
+ * R4-4: a token-level audit of the RAW string, without the HTML tree rules.
+ * The tree builder silently drops some tokens: <body onload>, <head>,
+ * <frameset>/<frame> in a fragment, a <tr> after text, a repeated attribute.
+ * visit() never sees those, so the original string must not be returned as
+ * "clean" when the raw tokens hold anything the allowlist would remove.
+ * True when the raw markup has a disallowed tag, attribute or conditional
+ * comment, or a repeated attribute.
+ */
+function rawMarkupUnsafe(original) {
+  let unsafe = false;
+  let tag = '';
+  let seen = new Set();
+  const parser = new htmlparser2.Parser(
+    {
+      onopentagname(name) {
+        tag = String(name).toLowerCase();
+        seen = new Set();
+        if (DROP_WHOLE.has(tag) || !ALLOWED_TAGS.has(tag)) unsafe = true;
+      },
+      onattribute(rawName, value) {
+        const name = String(rawName).toLowerCase();
+        if (seen.has(name)) unsafe = true;
+        seen.add(name);
+        if (attrVerdict(tag, name, value) === null) unsafe = true;
+      },
+      oncomment(data) {
+        const text = String(data || '');
+        if (/^\s*\[if/i.test(text) && DANGEROUS_IN_COMMENT.test(text)) unsafe = true;
+      },
+    },
+    { decodeEntities: true, lowerCaseTags: true, lowerCaseAttributeNames: true }
+  );
+  parser.end(original);
+  return unsafe;
+}
+
 function sanitizeEmailHtml(input) {
   const original = String(input ?? '');
   if (!original.trim()) return { html: original, changed: false };
@@ -97,15 +154,7 @@ function sanitizeEmailHtml(input) {
   const filterAttrs = (el) => {
     const tag = String(el.name || '').toLowerCase();
     for (const [rawName, value] of Object.entries(el.attribs || {})) {
-      const name = rawName.toLowerCase();
-      let keep = null;
-      if (GLOBAL_ATTRS.has(name) || /^aria-[a-z-]+$/.test(name) || (TAG_ATTRS[tag] && TAG_ATTRS[tag].has(name))) {
-        keep = value;
-        if (URL_ATTRS.has(name)) keep = safeUrl(name, value);
-        else if (name === 'style') keep = DANGEROUS_CSS.test(String(value)) ? null : value;
-        else if (name === 'http-equiv') keep = /^\s*(content-type|x-ua-compatible)\s*$/i.test(String(value)) ? value : null;
-        else if (name === 'target') keep = /^_(blank|self|parent|top)$/i.test(String(value)) ? value : null;
-      }
+      const keep = attrVerdict(tag, rawName.toLowerCase(), value);
       if (keep === null) {
         delete el.attribs[rawName];
         changed = true;
@@ -156,7 +205,10 @@ function sanitizeEmailHtml(input) {
   };
 
   visit($.root()[0]);
-  if (!changed) return { html: original, changed: false };
+  // The original string is returned only when the parsed tree needed no
+  // change AND the raw tokens hold nothing the tree builder dropped (R4-4).
+  // Otherwise the sanitized tree is serialized: only what was visited ships.
+  if (!changed && !rawMarkupUnsafe(original)) return { html: original, changed: false };
   return { html: isDocument ? $.html() : $.root().html(), changed: true };
 }
 

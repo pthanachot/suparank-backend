@@ -309,3 +309,54 @@ describe('D18 transferOwnership', () => {
     assert.equal(String(sub.userId), String(b._id));
   });
 });
+
+describe('final review: D18e / R2-4 and R2-5', () => {
+  test('D18e: a transferred personal org becomes a regular org, the new owner keeps one personal org', async () => {
+    const a = await makeUser();
+    const personal = await makeOrg(a, { name: "A's Organization", isPersonal: true });
+    const b = await makeUser();
+    await makeOrg(b, { name: "B's Organization", isPersonal: true });
+    const bRow = await addMember(personal, b);
+
+    const r = await transfer(a, personal, bRow._id);
+    assert.equal(r.statusCode, 200, JSON.stringify(r.body));
+    const after = await Organization.findById(personal._id).lean();
+    assert.equal(String(after.ownerId), String(b._id));
+    assert.equal(after.isPersonal, false, 'no longer personal');
+    assert.equal(await Organization.countDocuments({ ownerId: b._id, isPersonal: true }), 1, 'exactly one personal org');
+    const aRow = await OrgMember.findOne({ organizationId: personal._id, userId: a._id }).lean();
+    assert.equal(aRow.role, 'admin', 'the old owner keeps a membership');
+  });
+
+  test('D18e: a refused transfer leaves isPersonal unchanged', async () => {
+    const a = await makeUser();
+    const personal = await makeOrg(a, { name: 'Mine', isPersonal: true, stripeConnectAccountId: 'acct_x' });
+    const b = await makeUser();
+    const bRow = await addMember(personal, b);
+    const r = await transfer(a, personal, bRow._id);
+    assert.equal(r.statusCode, 409);
+    assert.equal((await Organization.findById(personal._id).lean()).isPersonal, true);
+  });
+
+  test('R2-5: a successor who owns an org with the same name gets 409 ORG_NAME_TAKEN, nothing changes', async () => {
+    const a = await makeUser();
+    const org = await makeOrg(a, { name: 'My Organization', isPersonal: true });
+    const b = await makeUser();
+    await makeOrg(b, { name: 'My Organization', isPersonal: true });
+    const bRow = await addMember(org, b);
+    await Subscription.create({ organizationId: org._id, userId: a._id, planId: 'agency-monthly', status: 'active' });
+
+    const r = await transfer(a, org, bRow._id);
+    assert.equal(r.statusCode, 409, JSON.stringify(r.body));
+    assert.equal(r.body.code, 'ORG_NAME_TAKEN');
+    assert.match(r.body.error, /Rename this organization/);
+    assert.ok(!/[;—]/.test(r.body.error));
+
+    const after = await Organization.findById(org._id).lean();
+    assert.equal(String(after.ownerId), String(a._id), 'rolled back');
+    assert.equal(after.isPersonal, true);
+    assert.equal(await OrgMember.countDocuments({ organizationId: org._id, userId: b._id }), 1);
+    assert.equal(String((await Subscription.findOne({ organizationId: org._id }).lean()).userId), String(a._id));
+    assert.equal(stripeCalls.length, 0);
+  });
+});

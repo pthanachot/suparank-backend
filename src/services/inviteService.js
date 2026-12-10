@@ -36,9 +36,12 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const INVITE_EMAILS_PER_ORG_PER_DAY = 100;
 const MAX_RESENDS_PER_DAY = 3; // per address, on top of the first send
 
-// One address, no display names or lists (mirrors authValidators' rule; kept
-// local so this service has no zod dependency).
-const SINGLE_EMAIL_RE = /^[^\s@,;<>"'()]+@[^\s@,;<>"'()]+\.[^\s@,;<>"'()]+$/;
+// One address, no display names or lists. Same rule as signup and login
+// (validators/authValidators isSingleEmailAddress, R2-2): an address that can
+// hold an account can always be invited, apostrophes included (o'neil@corp).
+// Every value that reaches an email body or href is htmlEscape'd, so the
+// apostrophe is safe there.
+const { isSingleEmailAddress } = require('../validators/authValidators');
 
 class InviteError extends Error {
   constructor(status, code, message, extra = {}) {
@@ -54,7 +57,7 @@ function normalizeEmail(email) {
 }
 
 function isValidInviteEmail(email) {
-  return typeof email === 'string' && email.length <= 320 && SINGLE_EMAIL_RE.test(email);
+  return isSingleEmailAddress(email);
 }
 
 /**
@@ -181,7 +184,9 @@ function toResult(row, overrides = {}) {
  * replacing its list.
  *
  * Throws InviteError (status + code) for an invalid address or a throttle hit.
- * Resolves to a plain invite object with `sendFailed` and `emailSent`.
+ * Resolves to a plain invite object with `sendFailed` and `emailSent`, plus
+ * `unchanged: true` when the send failed and the earlier, still working
+ * invite was kept exactly as it was (the new details were not saved).
  */
 async function createInvite({
   org,
@@ -272,7 +277,14 @@ async function createInvite({
     );
   }
   // The earlier email's link still works: leave that invite exactly as it was.
-  return toResult(existing.toObject ? existing.toObject() : existing, { sendFailed: false, emailSent: false, replaced: true });
+  // R2-6: `unchanged` tells the caller that nothing was saved (the requested
+  // role and workspaces were NOT applied), so it must not say "saved".
+  return toResult(existing.toObject ? existing.toObject() : existing, {
+    sendFailed: false,
+    emailSent: false,
+    replaced: true,
+    unchanged: true,
+  });
 }
 
 /**
@@ -338,6 +350,28 @@ function findPendingInviteForEmail(inviteId, email) {
 }
 
 /**
+ * R2-7: a sendFailed invite holds no seat or viewer slot (seatService skips
+ * it), but its link can still arrive: a transport error after the provider
+ * accepted the message is recorded as a failure. Before such an invite turns
+ * into a membership, check that its class still fits the plan. A person who is
+ * already a member and does not move into the seat class takes nothing new.
+ * Throws an Error with code INVITE_NO_CAPACITY when the org is full.
+ */
+async function assertCapacityForUndeliveredInvite(invite, org, user) {
+  if (!invite.sendFailed) return;
+  const seatService = require('./seatService');
+  const member = await OrgMember.findOne({ organizationId: org._id, userId: user._id }).select('role').lean();
+  if (member && (!seatService.roleConsumesSeat(invite.role) || seatService.roleConsumesSeat(member.role))) return;
+  // Lazy: the controller requires this service at load time.
+  const { checkCapacityForRole } = require('../controllers/orgMemberController');
+  const capacity = await checkCapacityForRole(org._id, invite.role, { excludeInviteId: invite._id });
+  if (!capacity) return;
+  const err = new Error('This organization is full right now. Ask the person who invited you to free a place and send the invite again.');
+  err.code = 'INVITE_NO_CAPACITY';
+  throw err;
+}
+
+/**
  * Convert an invite into a membership for `user`.
  * Caller must have verified that invite.email matches the user's email.
  *
@@ -362,6 +396,8 @@ async function acceptInvite(invite, user) {
     await Invite.deleteOne({ _id: invite._id });
     return { org, alreadyMember: true, workspace: null };
   }
+
+  await assertCapacityForUndeliveredInvite(invite, org, user);
 
   let alreadyMember = false;
   try {

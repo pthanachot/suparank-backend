@@ -614,7 +614,11 @@ const publicUnsubscribeInfo = async (req, res) => {
     if (!target) return res.status(404).json({ error: INVALID_LINK });
     const { workspace, email } = target;
 
-    let brandName = 'SupaRank';
+    // Neutral until the brand resolves (review R4-9): a failed lookup must not
+    // show an agency's client the platform name. The page renders an empty
+    // brandName as "this sender" with no logo. A platform org still gets its
+    // own productName from a successful lookup.
+    let brandName = '';
     let logoUrl = null;
     try {
       const { brand } = await brandService.getBrandForOrg(workspace.organizationId || null);

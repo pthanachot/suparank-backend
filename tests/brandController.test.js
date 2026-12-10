@@ -243,6 +243,27 @@ describe('resolveTenant (D5)', () => {
     assert.equal(res.body.orgId, null);
     assert.equal(res.body.brand.isCustom, false);
   });
+
+  it('a tenant lookup ERROR answers 503 TENANT_LOOKUP_FAILED, never a cached "no tenant" (review R5-3)', async () => {
+    domainService.resolveOrgByHost = async () => { throw new domainService.TenantLookupError('db blip'); };
+    const res = await call();
+    assert.equal(res.statusCode, 503);
+    assert.equal(res.body.code, 'TENANT_LOOKUP_FAILED');
+    assert.equal(res.body.orgId, undefined);
+  });
+
+  it('an entitlement lookup ERROR answers 503 too (review R5-3)', async () => {
+    domainService.resolveOrgByHost = async () => orgId;
+    const savedEntitled = brandService.isWhiteLabelEntitled;
+    brandService.isWhiteLabelEntitled = async () => { throw new brandService.BrandLookupError('tier read failed'); };
+    try {
+      const res = await call();
+      assert.equal(res.statusCode, 503);
+      assert.equal(res.body.code, 'TENANT_LOOKUP_FAILED');
+    } finally {
+      brandService.isWhiteLabelEntitled = savedEntitled;
+    }
+  });
 });
 
 describe('getOrgBrand canEdit (FE-WLSET read-only Branding)', () => {

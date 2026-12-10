@@ -201,6 +201,33 @@ describe('BIL-18: plan override and reset re-evaluate', () => {
     assert.equal(res.body.subscription.status, 'canceled');
   });
 
+  it('override, reset and a manual sub update drop the entitlement caches of that org', async () => {
+    const real = tierService.invalidateOrgEntitlement;
+    const seen = [];
+    tierService.invalidateOrgEntitlement = (id) => { seen.push(String(id)); };
+    try {
+      const o = await user('ent@t.test');
+      const org = await Organization.create({ name: 'Ent', slug: `e-${n}`, ownerId: o._id, isPersonal: true });
+      const res1 = fakeRes();
+      await adminController.overrideOrgPlan({ params: { orgId: String(org._id) }, body: { planId: 'agency-monthly' }, user: admin }, res1);
+      assert.equal(res1.statusCode, 200, JSON.stringify(res1.body));
+      assert.deepEqual(seen, [String(org._id)]);
+
+      const sub = await Subscription.findOne({ organizationId: org._id }).lean();
+      const res2 = fakeRes();
+      await adminController.updateSubscription({ params: { subId: String(sub._id) }, body: { action: 'cancel_immediately' }, user: admin }, res2);
+      assert.equal(res2.statusCode, 200, JSON.stringify(res2.body));
+      assert.deepEqual(seen, [String(org._id), String(org._id)]);
+
+      const res3 = fakeRes();
+      await adminController.resetOrgToFree({ params: { orgId: String(org._id) }, user: admin }, res3);
+      assert.equal(res3.statusCode, 200, JSON.stringify(res3.body));
+      assert.deepEqual(seen, [String(org._id), String(org._id), String(org._id)]);
+    } finally {
+      tierService.invalidateOrgEntitlement = real;
+    }
+  });
+
   it('a failing step never fails the override', async () => {
     downgradeService.applyLocksForOrg = async () => { throw new Error('boom'); };
     const o = await user('x@t.test');

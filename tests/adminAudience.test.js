@@ -84,6 +84,35 @@ describe('platformAudience.filterEmails', () => {
   });
 });
 
+describe('R2-9: audience rule scales linearly', () => {
+  it('5,000 members with an org row and a grant each are matched fast and correctly', async () => {
+    const N = 5000;
+    const agency = new ObjectId();
+    const users = Array.from({ length: N }, () => ({ _id: new ObjectId() }));
+    // Every user: an assigned viewer row plus a grant in the same org. The
+    // last user has only a legacy client grant in another org.
+    const legacyOrg = new ObjectId();
+    const orgRows = users.slice(0, N - 1).map((u) => ({ userId: u._id, organizationId: agency, role: 'viewer', accessScope: 'assigned' }));
+    const wsRows = users.slice(0, N - 1).map((u) => ({ userId: u._id, organizationId: agency, role: 'editor' }));
+    wsRows.push({ userId: users[N - 1]._id, organizationId: legacyOrg, role: 'client' });
+    const q = (rows) => () => ({ select: () => ({ lean: async () => rows }) });
+    const real = { o: Organization.find, m: OrgMember.find, w: WorkspaceMember.find };
+    Organization.find = q([]); OrgMember.find = q(orgRows); WorkspaceMember.find = q(wsRows);
+    try {
+      const started = Date.now();
+      const out = await platformAudience.whiteLabelClientIds(users, { isEntitled: async () => true });
+      const elapsed = Date.now() - started;
+      // The org row decides (assigned viewer = client seat), so the editor
+      // grant never makes them staff. The legacy grant counts on its own.
+      assert.equal(out.size, N);
+      // Rows x rows took seconds here. A Set lookup takes a few ms.
+      assert.ok(elapsed < 1000, `took ${elapsed} ms`);
+    } finally {
+      Organization.find = real.o; OrgMember.find = real.m; WorkspaceMember.find = real.w;
+    }
+  });
+});
+
 function mockRes() {
   const res = { statusCode: 200, body: null };
   res.status = (c) => { res.statusCode = c; return res; };

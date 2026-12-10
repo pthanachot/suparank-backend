@@ -191,15 +191,34 @@ describe('platform-sender fallback (EML-6)', () => {
     brandResult.config = { productName: 'Acme', emailDomain: { domain: 'mail.acme.com', status: 'verified' } };
   };
 
-  it('retries once from the platform sender on a 5xx at MAIL FROM', async () => {
+  it('retries once from the platform address on a 5xx at MAIL FROM, keeping the tenant name (R4-6)', async () => {
     verifiedBrand();
     const err = Object.assign(new Error('Sender not allowed'), { responseCode: 550, command: 'MAIL FROM' });
     failPlan = [err];
+    // Invite-style call: no fromName from the caller.
     const info = await emailService.sendEmail({ to: 'c@client.co', subject: 's', html: '<p>x</p>', orgId: ORG });
     assert.equal(info.messageId, '<x@test>');
     assert.equal(sent.length, 2);
     assert.equal(sent[0].from.address, 'no-reply@mail.acme.com');
-    assert.equal(sent[1].from, 'SupaRank <no-reply@suparank.ai>');
+    // Rung 2: the agency name on the platform's verified address, never
+    // "SupaRank <no-reply@suparank.ai>" on mail to the agency's client.
+    assert.deepEqual(sent[1].from, { name: 'Acme', address: 'no-reply@suparank.ai' });
+    const c = await compiled(sent[1]);
+    assert.equal(c.envelope.from, 'no-reply@suparank.ai');
+    assert.doesNotMatch(c.from, /SupaRank/);
+  });
+
+  it('the retry keeps a sanitized tenant name, never the raw stored value (R4-6)', async () => {
+    brandResult.config = {
+      emailFromName: 'Acme <Reports>',
+      emailDomain: { domain: 'mail.acme.com', status: 'verified' },
+    };
+    failPlan = [Object.assign(new Error('Sender not allowed'), { responseCode: 550, command: 'MAIL FROM' })];
+    await emailService.sendEmail({ to: 'c@client.co', subject: 's', html: '<p>x</p>', orgId: ORG });
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].from.address, 'no-reply@suparank.ai');
+    assert.equal(sent[1].from.name, sent[0].from.name);
+    assert.doesNotMatch(sent[1].from.name, /[<>@]/);
   });
 
   it('never retries a timeout or an error at DATA', async () => {

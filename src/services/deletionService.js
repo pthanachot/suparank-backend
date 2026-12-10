@@ -19,7 +19,14 @@
  * subscription on Stripe (workspace), and the shared org teardown removes custom
  * hostnames from Cloudflare (C3 removeAllForOrg), so erasing an ACTIVE tenant
  * does not strand external state. suspend() keeps the hostnames (D5: the host
- * shows a neutral page), so on the purge path the teardown is what removes them.
+ * shows a neutral page). R2-11: the retention purge (runDuePurges) keeps them
+ * too, on purpose. It erases client workspace data only, the agency org stays,
+ * and restore re-activates the agency's own domains and brand after a purge
+ * (restoreService, D5 "Config is kept"). Only deleteOrgData (full org
+ * teardown) removes the Cloudflare hostnames and Domain rows. A purged org
+ * that never returns keeps its 'suspended' Domain rows and Cloudflare
+ * hostnames until an admin deletes the org. Another org can still claim the
+ * hostname with its own TXT proof (domainService._claimHostname).
  *
  * wl-fix (D20/D21, LIFE-4, LIFE-13, LIFE-16):
  *  - Both entry points run the shared teardown first (orgTeardown, contract

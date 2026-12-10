@@ -355,12 +355,30 @@ function dnsInstructions(domain) {
       name: txtName,
       host: relative(txtName),
       value: domain.verificationToken,
-      legacyName: `${LEGACY_TXT_PREFIX}.${hostname}`,
+      // The legacy _suparank-verify name is still ACCEPTED by verify
+      // (_readTxtValues) but never published: the payload stays neutral.
       keep: true,
     },
     // Cloudflare DNS users: set the CNAME to "DNS only" (grey cloud).
     dnsOnly: true,
   };
+}
+
+/**
+ * R4-8: a ready sentence for Domain.failureReason, which is a code
+ * ('dns' = demoted by the daily check, 'legal' = turned off by the
+ * Branding gate). The API sends both so the Domains page never guesses.
+ * '' when there is no failure reason or the code is unknown.
+ */
+function failureMessage(domain) {
+  const reason = String(domain?.failureReason || '');
+  if (reason === 'dns') {
+    return `This domain failed ${DEMOTE_AFTER_FAILURES} daily checks in a row. Check that its DNS record points to ${_fallbackOrigin()}. It turns back on by itself once it works.`;
+  }
+  if (reason === 'legal') {
+    return 'This domain is off because Branding is missing your product name or your Terms of Service and Privacy Policy URLs. Add them in Branding settings, then verify the domain again.';
+  }
+  return '';
 }
 
 // ─── DNS checks ─────────────────────────────────────────────────
@@ -1142,11 +1160,17 @@ const NOTICE_COPY = {
  * Email the org owner about a domain state change. Uses the org brand
  * (platform brand when not entitled) and the org sender. Best effort:
  * never throws.
+ *
+ * R4-10: while customDomains is dark the daily re-check still keeps domain
+ * state accurate (so a re-enable needs no catch-up), but owners are never
+ * emailed about a feature they cannot use or see. Fails closed: a flag
+ * lookup error sends nothing.
  */
 async function _notifyOwner(domain, kind) {
   try {
     const copy = NOTICE_COPY[kind];
     if (!copy) return false;
+    if (!(await isCustomDomainsEnabled())) return false;
     const Organization = require('../models/Organization');
     const User = require('../models/User');
     const { sendEmail } = require('../utils/emailService');
@@ -1458,6 +1482,7 @@ module.exports = {
   normalizeHostInput,
   createDomain,
   dnsInstructions,
+  failureMessage,
   verifyDomain,
   refreshDomainStatus,
   resolveOrgByHost,

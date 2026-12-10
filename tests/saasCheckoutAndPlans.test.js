@@ -41,7 +41,7 @@ function resetStripe() {
     sessionArgs: null, sessionErr: null, expires: [], expireErr: null, retrievedSession: { status: 'expired' },
     priceCreates: [], productCreates: [], priceUpdates: [], priceRetrieve: { active: true }, priceRetrieveErr: null,
     account: { id: 'acct_1', country: 'US', charges_enabled: true }, accountErr: null, countrySpec: { supported_payment_currencies: ['usd', 'eur'] },
-    links: [],
+    links: [], linkErr: null, priceUpdateErr: null, balanceErr: null, balanceCalls: 0,
   });
 }
 resetStripe();
@@ -57,7 +57,7 @@ class FakeStripe {
     this.products = { create: async (p, o) => { S.productCreates.push({ p, o }); return { id: `prod_${S.productCreates.length}` }; } };
     this.prices = {
       create: async (p, o) => { S.priceCreates.push({ p, o }); return { id: `price_new${S.priceCreates.length}` }; },
-      update: async (id, p, o) => { S.priceUpdates.push({ id, p, o }); return { id }; },
+      update: async (id, p, o) => { if (S.priceUpdateErr) throw S.priceUpdateErr; S.priceUpdates.push({ id, p, o }); return { id }; },
       retrieve: async (id) => { if (S.priceRetrieveErr) throw S.priceRetrieveErr; return { id, ...S.priceRetrieve }; },
     };
     this.accounts = {
@@ -65,7 +65,9 @@ class FakeStripe {
       create: async (p) => ({ id: 'acct_new', ...p }),
     };
     this.countrySpecs = { retrieve: async () => S.countrySpec };
-    this.accountLinks = { create: async (p) => { S.links.push(p); return { url: 'https://connect.stripe/onboard' }; } };
+    this.accountLinks = { create: async (p) => { if (S.linkErr) throw S.linkErr; S.links.push(p); return { url: 'https://connect.stripe/onboard' }; } };
+    // Platform call without Stripe-Account (R3-6 platform key check).
+    this.balance = { retrieve: async () => { S.balanceCalls++; if (S.balanceErr) throw S.balanceErr; return { object: 'balance' }; } };
   }
 }
 require.cache[require.resolve('stripe')] = { exports: FakeStripe };
@@ -398,6 +400,57 @@ describe('agency plans (SAAS-9, SAAS-15, SAAS-17, ISO-11, BIL-15)', () => {
     assert.ok(planDoc.deletedAt instanceof Date);
     assert.equal(planDoc.active, false);
   });
+
+  // R3-7: a plan whose price lives on an earlier connected account.
+  it('deletePlan deletes a plan of an earlier account without touching Stripe', async () => {
+    patch(ClientSubscription, 'findOne', async () => null);
+    planDoc.connectedAccountId = 'acct_OLD';
+    // The current account would not know the price.
+    S.priceUpdateErr = Object.assign(new Error('No such price'), { code: 'resource_missing', statusCode: 404 });
+    const r = res();
+    await agencyPlan.deletePlan(reqFor(), r);
+    assert.equal(r.statusCode, 200);
+    assert.equal(r.body.success, true);
+    assert.ok(planDoc.deletedAt instanceof Date);
+    assert.equal(S.priceUpdates.length, 0, 'no archive call on the current account');
+  });
+
+  it('deletePlan works with no account linked when the plan is from an earlier account', async () => {
+    patch(ClientSubscription, 'findOne', async () => null);
+    patch(orgMemberController, 'resolveOrgWithAccess', async () => ({ org: { _id: 'org-1', stripeConnectAccountId: null, connectChargesEnabled: false }, callerRole: 'owner', accessScope: 'all' }));
+    planDoc.connectedAccountId = 'acct_OLD';
+    const r = res();
+    await agencyPlan.deletePlan(reqFor(), r);
+    assert.equal(r.statusCode, 200);
+    assert.ok(planDoc.deletedAt instanceof Date);
+  });
+
+  it('deletePlan treats a price missing on the current account as archived', async () => {
+    patch(ClientSubscription, 'findOne', async () => null);
+    S.priceUpdateErr = Object.assign(new Error('No such price'), { code: 'resource_missing', statusCode: 404 });
+    const r = res();
+    await agencyPlan.deletePlan(reqFor(), r);
+    assert.equal(r.statusCode, 200);
+    assert.ok(planDoc.deletedAt instanceof Date);
+  });
+
+  it('deletePlan still answers 503 on a transient archive error and keeps the plan', async () => {
+    patch(ClientSubscription, 'findOne', async () => null);
+    S.priceUpdateErr = Object.assign(new Error('boom'), { statusCode: 500 });
+    const r = res();
+    await agencyPlan.deletePlan(reqFor(), r);
+    assert.equal(r.statusCode, 503);
+    assert.equal(planDoc.deletedAt, null);
+  });
+
+  it('deletePlan of a plan on the current account still needs Connect ready', async () => {
+    patch(ClientSubscription, 'findOne', async () => null);
+    patch(orgMemberController, 'resolveOrgWithAccess', async () => ({ org: { _id: 'org-1', stripeConnectAccountId: 'acct_1', connectChargesEnabled: false }, callerRole: 'owner', accessScope: 'all' }));
+    const r = res();
+    await agencyPlan.deletePlan(reqFor(), r);
+    assert.equal(r.statusCode, 409);
+    assert.equal(planDoc.deletedAt, null);
+  });
 });
 
 // ─── Connect controller ─────────────────────────────────────────
@@ -467,6 +520,53 @@ describe('Connect controller (SAAS-12, ISO-11, SAAS-18, SAAS-10, SAAS-9)', () =>
     await connectController.getConnectStatus(reqFor(), r);
     assert.deepEqual(r.body, { connected: false, reset: true });
     assert.deepEqual(deauth, ['status']);
+    assert.equal(S.balanceCalls, 1, 'the platform key was confirmed first');
+  });
+
+  // R3-6: a platform key failure is never treated as the agency revoking access.
+  it('a rolled or invalid platform key (401) is a 503 and never resets the connection', async () => {
+    S.accountErr = Object.assign(new Error('Invalid API Key provided: sk_live_****'), { type: 'StripeAuthenticationError', statusCode: 401 });
+    const r = res();
+    await connectController.getConnectStatus(reqFor(), r);
+    assert.equal(r.statusCode, 503);
+    assert.deepEqual(deauth, []);
+  });
+
+  it('a restricted platform key (403 permission error) is a 503 and never resets the connection', async () => {
+    S.accountErr = Object.assign(
+      new Error("The provided key 'rk_live_x' does not have the required permissions for this endpoint on account 'acct_1'."),
+      { type: 'StripePermissionError', statusCode: 403 }
+    );
+    const r = res();
+    await connectController.getConnectStatus(reqFor(), r);
+    assert.equal(r.statusCode, 503);
+    assert.deepEqual(deauth, []);
+  });
+
+  it('an access error while the platform key itself fails is a 503 and never resets', async () => {
+    S.accountErr = Object.assign(new Error('The provided key does not have access to account acct_1'), { code: 'account_invalid', statusCode: 403 });
+    S.balanceErr = Object.assign(new Error('Expired API Key provided'), { type: 'StripeAuthenticationError', statusCode: 401 });
+    const r = res();
+    await connectController.getConnectStatus(reqFor(), r);
+    assert.equal(r.statusCode, 503);
+    assert.deepEqual(deauth, []);
+  });
+
+  it('onboarding with a bad platform key is a 503 and never resets the connection', async () => {
+    S.linkErr = Object.assign(new Error('Invalid API Key provided'), { type: 'StripeAuthenticationError', statusCode: 401 });
+    const r = res();
+    await connectController.startConnectOnboarding(reqFor(), r);
+    assert.equal(r.statusCode, 503);
+    assert.deepEqual(deauth, []);
+  });
+
+  it('onboarding resets the connection on a confirmed loss of access', async () => {
+    S.linkErr = Object.assign(new Error('Application access may have been revoked.'), { code: 'account_invalid', statusCode: 403 });
+    const r = res();
+    await connectController.startConnectOnboarding(reqFor(), r);
+    assert.equal(r.statusCode, 409);
+    assert.equal(r.body.code, 'CONNECT_RESET');
+    assert.deepEqual(deauth, ['onboard']);
   });
 
   it('a transient status error is a 503 without Stripe internals', async () => {

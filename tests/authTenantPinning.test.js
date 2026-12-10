@@ -44,27 +44,33 @@ emailPortal.applyCustomTemplate = async (triggerId, opts, orgId = null) => {
 
 const domainService = require('../src/services/domainService');
 const tenants = new Map(); // hostname -> orgId string
-// D11b: C3 swallows its own errors (null); the strict path re-checks with
-// resolveOrgByHost, which throws on a database error.
+// D11b / R1-6: models C3 in both modes. Lenient: every lookup error
+// (database, flag, entitlement) reads as null. Strict: it throws a
+// TenantLookupError. `lookupFails` is a database or entitlement error;
+// `flagFails` is a customDomains flag read with no last good value.
+// strictLookups counts strict lookups for a request that names a host.
 let lookupFails = false;
-let orgByHostCalls = 0;
-domainService.resolveTenantFromRequest = async (req) => {
-  if (lookupFails) return null;
-  const host = String(req.headers['x-tenant-host'] || '').trim().toLowerCase();
-  return tenants.has(host) ? { hostname: host, orgId: tenants.get(host) } : null;
-};
-const realResolveOrgByHost = domainService.resolveOrgByHost;
-domainService.resolveOrgByHost = async (host) => {
-  orgByHostCalls += 1;
-  if (lookupFails) throw new Error('db down');
-  return tenants.get(host) || null;
-};
+let strictLookups = 0;
 const flagService = require('../src/services/flagService');
 const realIsFlagLive = flagService.isFlagLive;
 let flagFails = false;
 flagService.isFlagLive = async (key, opts) => {
   if (flagFails && opts && opts.strict) throw new Error('flag lookup failed');
   return realIsFlagLive(key, opts);
+};
+const realResolveTenantFromRequest = domainService.resolveTenantFromRequest;
+domainService.resolveTenantFromRequest = async (req, { strict = false } = {}) => {
+  const host = String((req && req.headers && req.headers['x-tenant-host']) || '').trim().toLowerCase();
+  if (!host) return null;
+  if (strict) strictLookups += 1;
+  try {
+    await flagService.isFlagLive('customDomains', { strict });
+    if (lookupFails) throw new Error('db down');
+  } catch (err) {
+    if (strict) throw new domainService.TenantLookupError('Tenant lookup failed', err);
+    return null;
+  }
+  return tenants.has(host) ? { hostname: host, orgId: tenants.get(host) } : null;
 };
 domainService.resolveBaseUrl = async (orgId) => {
   for (const [host, id] of tenants) if (id === String(orgId)) return `https://${host}`;
@@ -135,7 +141,7 @@ after(async () => {
   orgBootstrapService.ensureUserHasOrg = realEnsure;
   Object.assign(brandService, realBrand);
   impersonationDenylist.isDeniedForImpersonation = realDenied;
-  domainService.resolveOrgByHost = realResolveOrgByHost;
+  domainService.resolveTenantFromRequest = realResolveTenantFromRequest;
   flagService.isFlagLive = realIsFlagLive;
   emailPortal.applyCustomTemplate = templateStub;
   server && server.close();
@@ -153,7 +159,7 @@ beforeEach(async () => {
   impersonationDenylist.isDeniedForImpersonation = realDenied;
   lookupFails = false;
   flagFails = false;
-  orgByHostCalls = 0;
+  strictLookups = 0;
   emailPortal.applyCustomTemplate = templateStub;
 });
 
@@ -771,6 +777,28 @@ describe('a failed tenant lookup mints nothing (D11b)', () => {
     assert.equal((await User.findById(u._id).lean()).lastLogin, undefined);
   });
 
+  it('R1-6: an error the lenient C3 reads as "no tenant" (entitlement) still mints nothing for a member', async () => {
+    const owner = await makeUser();
+    const org = await makeOrg(owner, { host: HOST });
+    const member = await makeUser();
+    await addMember(org, member);
+    const plain = await Session.create({ userId: member._id });
+    lookupFails = true;
+    // The lenient form a self-heal or email path uses says "platform".
+    assert.equal(await tenantAccess.resolveTenant({ headers: { 'x-tenant-host': HOST } }), null);
+
+    const login = await call('POST', '/api/auth/email-login', { host: HOST, body: { email: member.email, password: 'Passw0rd!x' } });
+    assert.equal(login.status, 503);
+    assert.equal(login.body.code, FAILED);
+    assert.equal(login.body.accessToken, undefined);
+
+    const refresh = await call('POST', '/api/auth/refresh-token', { host: HOST, body: { refreshToken: generateRefreshToken(member, plain._id) } });
+    assert.equal(refresh.status, 503);
+    assert.equal(refresh.body.code, FAILED);
+    assert.equal(await Session.countDocuments({ userId: member._id }), 1, 'only the pre-existing session');
+    assert.equal(healCalls.length, 0);
+  });
+
   it('a failed flag read (no last good value) counts as a failed lookup', async () => {
     const u = await makeUser();
     flagFails = true;
@@ -822,11 +850,11 @@ describe('a failed tenant lookup mints nothing (D11b)', () => {
     const r = await call('POST', '/api/auth/email-login', { host: 'app.unknown.test', body: { email: u.email, password: 'Passw0rd!x' } });
     assert.equal(r.status, 200);
     assert.equal(decode(r.body.accessToken).tid, undefined);
-    assert.equal(orgByHostCalls, 1);
+    assert.equal(strictLookups, 1);
     lookupFails = true;
     const platform = await call('POST', '/api/auth/email-login', { body: { email: u.email, password: 'Passw0rd!x' } });
     assert.equal(platform.status, 200);
-    assert.equal(orgByHostCalls, 1);
+    assert.equal(strictLookups, 1);
   });
 
   it('resolveTenantStrict never throws', async () => {

@@ -17,7 +17,8 @@
  * Connect, domains, sender domains, export/erasure) plus the persistence and
  * money routes the audit found next to them (brand, tenant email templates,
  * agency plans, workspace delete/move/members, report share links and
- * monthly report recipients, client checkout).
+ * monthly report email settings, recipients and delivery actions, client
+ * checkout).
  */
 
 const MUTATING = ['POST', 'PUT', 'PATCH', 'DELETE'];
@@ -75,8 +76,10 @@ const RULES = [
   [MUTATING, `${WS_CRUD}/members(/.*)?`],
   // ── Publishing client data to outsiders ──
   [['POST', 'PUT', 'PATCH'], `${WS_NUM}/reports/[^/]+/share`],
-  [MUTATING, `${WS_NUM}/report-email`],
-  [MUTATING, `${WS_NUM}/report-email/contacts(/.*)?`],
+  // Monthly report email: settings, contacts, and (R2-10) the delivery
+  // actions approve, pause, resume and resend, which release a report to
+  // the client's recipients in the agency's name.
+  [MUTATING, `${WS_NUM}/report-email(/.*)?`],
 ].map(([methods, src]) => ({ methods: new Set(methods), re: new RegExp(`^${src}$`, 'i') }));
 
 /** Strip the query, collapse repeated slashes, drop trailing slashes. Returns

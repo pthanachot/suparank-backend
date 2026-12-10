@@ -118,7 +118,10 @@ const planReevaluation = {
   async run(orgId) {
     const out = { tierCacheCleared: false, locksApplied: false, lifecycleReconciled: false, errors: [] };
     try {
-      tierService.clearTierCache();
+      // Tier cache plus the caches derived from it (tenant host -> org +
+      // entitlement, brand), so a tenant host and the brand follow the
+      // admin's plan change at once (D5). Never throws.
+      tierService.invalidateOrgEntitlement(orgId || null);
       out.tierCacheCleared = true;
     } catch (err) {
       out.errors.push(`tier cache: ${err.message}`);

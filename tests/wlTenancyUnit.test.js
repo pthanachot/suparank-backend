@@ -965,7 +965,7 @@ describe('listOrganizations: accessScope, lifecycle fields and the shared self-h
     const heals = [];
     stub(tenantAccess, 'healOrgOnLogin', async (u, opts) => { heals.push([String(u._id), opts.tenant]); return null; });
 
-    stub(tenantAccess, 'resolveTenant', async () => ({ hostname: 'app.agency.test', orgId: String(orgA) }));
+    stub(tenantAccess, 'resolveTenantStrict', async () => ({ tenant: { hostname: 'app.agency.test', orgId: String(orgA) }, failed: false }));
     const r1 = mockRes();
     await organizationController.listOrganizations({ user: { userId: other }, headers: {} }, r1);
     assert.deepEqual(r1.body.organizations, []);
@@ -975,7 +975,13 @@ describe('listOrganizations: accessScope, lifecycle fields and the shared self-h
     await organizationController.listOrganizations({ user: { userId: other, tenantOrgId: String(orgA) } }, r2);
     assert.equal(heals.length, 0, 'no heal on a pinned session');
 
-    stub(tenantAccess, 'resolveTenant', async () => null);
+    // Review R1-6: a tenant lookup ERROR is not "platform host": no heal.
+    stub(tenantAccess, 'resolveTenantStrict', async () => ({ tenant: null, failed: true }));
+    const r2b = mockRes();
+    await organizationController.listOrganizations({ user: { userId: other }, headers: { 'x-tenant-host': 'app.agency.test' } }, r2b);
+    assert.equal(heals.length, 0, 'no heal when the tenant lookup failed');
+
+    stub(tenantAccess, 'resolveTenantStrict', async () => ({ tenant: null, failed: false }));
     const r3 = mockRes();
     await organizationController.listOrganizations({ user: { userId: other }, headers: {} }, r3);
     assert.deepEqual(heals, [[String(other), null]]);

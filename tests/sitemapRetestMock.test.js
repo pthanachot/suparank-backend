@@ -847,7 +847,9 @@ test('S14 retest: a scheduled re-crawl with a new, a removed and a broken URL al
   assert.equal(notes[0].type, 'sitemap.changes');
   assert.match(notes[0].body, /1 new URL, 1 removed URL, 1 broken URL/);
   assert.equal(notes[0].link, `/workspace/${tn.wn}/sitemap/${id}`);
-  for (let i = 0; i < 50 && emails.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+  // Up to 5 s: the recipient lookup (owner + workspace roles, CRT-1) runs a
+  // few DB reads before the send, which a loaded machine can stretch past 1 s.
+  for (let i = 0; i < 250 && emails.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
   assert.equal(emails.length, 1, 'one email for the scheduled crawl');
   assert.match(emails[0].subject, /suparank\.ai/);
   assert.ok(emails[0].html && emails[0].html.includes('https://suparank.ai/alternatives/jasper'), 'the new URL is in the email');

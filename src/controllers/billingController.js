@@ -10,6 +10,7 @@ const { applyLocksForOrg } = require('../services/downgradeService');
 const { getPlanFromPriceId, PRICE_TO_PLAN, EXTRA_SEAT_PRICES } = require('../config/stripePrices');
 const { CREDIT_PACKS, getPackById } = require('../config/creditPacks');
 const auditService = require('../services/auditService');
+const { pinnedOrgId, refuseOutsidePin } = require('../utils/orgPin');
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: STRIPE_API_VERSION });
 
@@ -65,6 +66,46 @@ function subscriptionExists(res, existing = null) {
 }
 
 /**
+ * R3-3: the Stripe status of a tracked subscription, or null when Stripe
+ * could not be asked. A subscription Stripe no longer has reads as
+ * 'canceled'. `prefetched` skips the call when the caller already has it.
+ */
+async function stripeStatusOf(stripeSubscriptionId, prefetched = undefined) {
+  if (prefetched !== undefined) return prefetched?.status || null;
+  try {
+    const s = await stripe.subscriptions.retrieve(stripeSubscriptionId);
+    return s?.status || null;
+  } catch (err) {
+    if (err?.code === 'resource_missing' || err?.statusCode === 404) return 'canceled';
+    console.error(`[billing] could not re-read sub=${stripeSubscriptionId}:`, err.message);
+    return null;
+  }
+}
+
+/**
+ * R3-3: a local row in a LIVE status that Stripe has already ended (an
+ * incomplete sub Stripe expired, or a past_due row whose update the old enum
+ * could not save) used to block checkout forever with SUBSCRIPTION_EXISTS.
+ * When Stripe says the subscription is over, store that status here (the
+ * save hook clears pastDueSince), re-read the tier and apply the Free locks.
+ * Returns true when the row was ended. Any doubt (Stripe unreachable, a live
+ * status) leaves the row alone.
+ */
+async function endIfGoneInStripe(sub, prefetched = undefined) {
+  if (!sub?.stripeSubscriptionId) return false;
+  const status = await stripeStatusOf(sub.stripeSubscriptionId, prefetched);
+  if (!status || !TERMINAL_STATUSES.includes(status)) return false;
+  sub.status = status;
+  await sub.save();
+  console.log(`[billing] stale local row ended: org=${sub.organizationId} sub=${sub.stripeSubscriptionId} status=${status}`);
+  invalidateOrgEntitlement(sub.organizationId);
+  applyLocksForOrg(sub.organizationId).catch((err) =>
+    console.error(`[downgradeService] stale row lock error for org=${sub.organizationId}:`, err.message)
+  );
+  return true;
+}
+
+/**
  * D18d: true while the billing contact changed (an ownership transfer set
  * billingContactChangedAt) and the current owner has not dismissed the
  * notice since. A second transfer shows it again.
@@ -90,6 +131,28 @@ function parseStripeDate(ts) {
   return isNaN(date.getTime()) ? undefined : date;
 }
 
+// "December 31, 2026" (UTC), the date style of the billing emails.
+function formatEmailDate(d) {
+  return new Date(d).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' });
+}
+
+/**
+ * R6-3: whether the plan can buy extra seats (a seat price exists for its
+ * billing interval). When it cannot, the code updateExtraSeats answers with,
+ * so the billing page can hide the seat card before the owner tries.
+ * Yearly plans have no seat price until the owner creates one
+ * (stripePrices.js, STRIPE-LIVE-CUTOVER.md).
+ */
+function seatPurchaseInfo(planId) {
+  if (planId && EXTRA_SEAT_PRICES[planId]) {
+    return { extraSeatsPurchasable: true, extraSeatsUnavailableCode: null };
+  }
+  return {
+    extraSeatsPurchasable: false,
+    extraSeatsUnavailableCode: String(planId || '').endsWith('-yearly') ? 'SEATS_YEARLY_UNAVAILABLE' : 'SEATS_NOT_CONFIGURED',
+  };
+}
+
 // Plan metadata (prices filled in after Stripe Dashboard setup)
 const PLAN_INFO = {
   free: { name: 'Free', optimizations: 1, aiModel: 'Basic' },
@@ -113,6 +176,9 @@ async function validateOrgOwner(req, res, orgId) {
     res.status(400).json({ error: 'orgId is required' });
     return null;
   }
+
+  // D36: a tenant-pinned session (D11) manages only the pinned org's billing.
+  if (refuseOutsidePin(req, res, orgId)) return null;
 
   const org = await Organization.findById(orgId).lean();
   if (!org) {
@@ -165,7 +231,7 @@ async function getOrCreateStripeCustomer(org, user, orgId) {
 
 const getSubscription = async (req, res) => {
   try {
-    const orgId = req.query.orgId;
+    const orgId = pinnedOrgId(req, req.query.orgId);
     const org = await validateOrgOwner(req, res, orgId);
     if (!org) return;
 
@@ -256,25 +322,33 @@ const getSubscription = async (req, res) => {
     // D18d: one Subscription row per org, so the live row (or the ended one)
     // carries the billing-contact notice state. Owner only (validateOrgOwner).
     const billingContactChanged = billingContactNoticeDue(sub || existingSub);
+    const freeAnswer = () => res.json({
+      subscription: null,
+      plan: PLAN_INFO.free,
+      planId: 'free',
+      status: 'active',
+      billingContactChanged,
+    });
 
-    if (!sub) {
-      return res.json({
-        subscription: null,
-        plan: PLAN_INFO.free,
-        planId: 'free',
-        status: 'active',
-        billingContactChanged,
-      });
-    }
+    if (!sub) return freeAnswer();
 
     const planInfo = PLAN_INFO[sub.planId] || PLAN_INFO.free;
 
     // Fetch live subscription from Stripe for price info and schedule checks
     let pendingPlanChange = null;
     let billing = null;
+    let stripeSub;
     try {
-      const stripeSub = await stripe.subscriptions.retrieve(sub.stripeSubscriptionId);
-
+      stripeSub = await stripe.subscriptions.retrieve(sub.stripeSubscriptionId);
+    } catch (err) {
+      // R3-3: a subscription Stripe no longer has is over (stripeStatusOf).
+      if (err?.code === 'resource_missing' || err?.statusCode === 404) stripeSub = { status: 'canceled' };
+      else console.error('Failed to check subscription schedule:', err.message);
+    }
+    // R3-3: a stale local row (Stripe already ended it) is written back, so
+    // the page shows Free and checkout is offered again.
+    if (stripeSub && await endIfGoneInStripe(sub, stripeSub)) return freeAnswer();
+    if (stripeSub) try {
       // Extract actual price from Stripe
       const subItem = planItem(stripeSub);
       if (subItem?.price) {
@@ -349,6 +423,9 @@ const getSubscription = async (req, res) => {
       paidAccess: tierService.isPaidSubscription(sub),
       latestInvoiceUrl,
       extraSeats: sub.purchasedExtraSeats || 0,
+      // R6-3: false on plans that cannot buy seats (yearly today), with the
+      // code POST /billing/extra-seats would answer.
+      ...seatPurchaseInfo(sub.planId),
       billing,
       pendingPlanChange,
       billingContactChanged,
@@ -368,7 +445,7 @@ const getSubscription = async (req, res) => {
  */
 const markBillingContactNoticeSeen = async (req, res) => {
   try {
-    const { orgId } = req.body || {};
+    const orgId = pinnedOrgId(req, req.body?.orgId);
     const org = await validateOrgOwner(req, res, orgId);
     if (!org) return;
 
@@ -388,7 +465,8 @@ const markBillingContactNoticeSeen = async (req, res) => {
 
 const createCheckoutSession = async (req, res) => {
   try {
-    const { priceId, orgId } = req.body;
+    const { priceId } = req.body;
+    const orgId = pinnedOrgId(req, req.body?.orgId);
 
     if (!priceId) {
       return res.status(400).json({ error: 'Price ID is required' });
@@ -415,7 +493,9 @@ const createCheckoutSession = async (req, res) => {
       stripeSubscriptionId: { $exists: true, $ne: null },
     });
 
-    if (liveSub) {
+    // R3-3: unless Stripe says that subscription is already over (a stale
+    // local row), in which case the row is ended and checkout goes on.
+    if (liveSub && !(await endIfGoneInStripe(liveSub))) {
       return subscriptionExists(res, { planId: liveSub.planId, status: liveSub.status });
     }
 
@@ -495,7 +575,8 @@ const createCheckoutSession = async (req, res) => {
 
 const createCustomerPortal = async (req, res) => {
   try {
-    const { flow, orgId } = req.body || {};
+    const { flow } = req.body || {};
+    const orgId = pinnedOrgId(req, req.body?.orgId);
 
     const org = await validateOrgOwner(req, res, orgId);
     if (!org) return;
@@ -557,7 +638,7 @@ const createCustomerPortal = async (req, res) => {
 
 const revokeScheduledChange = async (req, res) => {
   try {
-    const { orgId } = req.body || {};
+    const orgId = pinnedOrgId(req, req.body?.orgId);
     const org = await validateOrgOwner(req, res, orgId);
     if (!org) return;
 
@@ -591,7 +672,7 @@ const revokeScheduledChange = async (req, res) => {
 
 const cancelSubscription = async (req, res) => {
   try {
-    const { orgId } = req.body || {};
+    const orgId = pinnedOrgId(req, req.body?.orgId);
     const org = await validateOrgOwner(req, res, orgId);
     if (!org) return;
 
@@ -606,8 +687,11 @@ const cancelSubscription = async (req, res) => {
     }
 
     // If there's a pending schedule (e.g. downgrade), release it first
+    let stripePeriodEnd = null;
     try {
       const stripeSub = await stripe.subscriptions.retrieve(sub.stripeSubscriptionId);
+      const item = planItem(stripeSub);
+      stripePeriodEnd = parseStripeDate(item?.current_period_end || stripeSub?.current_period_end) || null;
       if (stripeSub.schedule) {
         await stripe.subscriptionSchedules.release(stripeSub.schedule);
         console.log(`Released schedule ${stripeSub.schedule} before cancellation`);
@@ -629,6 +713,21 @@ const cancelSubscription = async (req, res) => {
     clearTierCache();
 
     auditBilling(req, org, 'billing.subscription_canceled', { cancelAtPeriodEnd: true });
+
+    // BIL-19 / R4-7: tell the owner what ends and when. SupaRank's own
+    // billing mail (D14): platform brand and sender, platform billing link.
+    // Best effort: notifyOwner never throws.
+    const endsAt = sub.currentPeriodEnd || stripePeriodEnd;
+    if (endsAt) {
+      await notifyOwner(orgId, 'subscription_cancel_scheduled', {
+        planName: (PLAN_INFO[sub.planId] || {}).name || 'paid',
+        endDate: formatEmailDate(endsAt),
+        billingUrl: `${APP_URL}/settings/billing`,
+      });
+    } else {
+      console.error(`[email] subscription_cancel_scheduled skipped for org=${orgId}: no period end`);
+    }
+
     res.json({ message: 'Subscription will cancel at end of billing period' });
   } catch (error) {
     console.error('Cancel subscription error:', error);
@@ -647,7 +746,7 @@ const cancelSubscription = async (req, res) => {
  */
 const getCancelPreview = async (req, res) => {
   try {
-    const orgId = req.query.orgId;
+    const orgId = pinnedOrgId(req, req.query.orgId);
     const org = await validateOrgOwner(req, res, orgId);
     if (!org) return;
 
@@ -723,7 +822,7 @@ const getCancelPreview = async (req, res) => {
 
 const reactivateSubscription = async (req, res) => {
   try {
-    const { orgId } = req.body || {};
+    const orgId = pinnedOrgId(req, req.body?.orgId);
     const org = await validateOrgOwner(req, res, orgId);
     if (!org) return;
 
@@ -774,7 +873,7 @@ const reactivateSubscription = async (req, res) => {
 
 const getInvoices = async (req, res) => {
   try {
-    const orgId = req.query.orgId;
+    const orgId = pinnedOrgId(req, req.query.orgId);
     const org = await validateOrgOwner(req, res, orgId);
     if (!org) return;
 
@@ -841,7 +940,8 @@ const getInvoices = async (req, res) => {
 
 const updateExtraSeats = async (req, res) => {
   try {
-    const { orgId, quantity } = req.body;
+    const { quantity } = req.body;
+    const orgId = pinnedOrgId(req, req.body?.orgId);
 
     const org = await validateOrgOwner(req, res, orgId);
     if (!org) return;
@@ -876,12 +976,12 @@ const updateExtraSeats = async (req, res) => {
     // Get the correct extra seat price ID for this plan's billing interval
     const seatPriceId = EXTRA_SEAT_PRICES[sub.planId];
     if (!seatPriceId && !removingAll) {
-      const yearly = String(sub.planId || '').endsWith('-yearly');
+      const { extraSeatsUnavailableCode: code } = seatPurchaseInfo(sub.planId);
       return res.status(400).json({
-        error: yearly
+        error: code === 'SEATS_YEARLY_UNAVAILABLE'
           ? 'Extra seats are not available on yearly plans yet. Contact support to add seats.'
           : 'Extra seat pricing is not configured for this plan. Please contact support.',
-        code: yearly ? 'SEATS_YEARLY_UNAVAILABLE' : 'SEATS_NOT_CONFIGURED',
+        code,
       });
     }
 
@@ -1035,7 +1135,8 @@ const getCreditPacks = async (_req, res) => {
  */
 const createCreditPackCheckout = async (req, res) => {
   try {
-    const { orgId, packId } = req.body;
+    const { packId } = req.body;
+    const orgId = pinnedOrgId(req, req.body?.orgId);
 
     if (!packId) {
       return res.status(400).json({ error: 'packId is required' });
@@ -1167,8 +1268,11 @@ async function topupCooldownRemainingMs(orgId, userId, now = Date.now()) {
  */
 const requestTopup = async (req, res) => {
   try {
-    const { orgId, amount, note } = req.body;
+    const { amount, note } = req.body;
+    const orgId = pinnedOrgId(req, req.body?.orgId);
     if (!orgId) return res.status(400).json({ error: 'orgId is required' });
+    // D36: a tenant-pinned session asks only within the pinned org.
+    if (refuseOutsidePin(req, res, orgId)) return;
 
     const org = await Organization.findById(orgId).lean();
     if (!org) return res.status(404).json({ error: 'Organization not found' });

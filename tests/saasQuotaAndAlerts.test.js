@@ -350,6 +350,8 @@ describe('C5 teardownOrg unlinks the Connect account', () => {
     patch(Organization, 'findByIdAndUpdate', async (id, u) => { orgUpdates.push(u); return {}; });
     patch(AgencyPlan, 'find', () => q([]));
     patch(AgencyPlan, 'updateMany', async () => ({}));
+    // orgTeardown.orgScopedFilter (moved-away workspaces): none here.
+    patch(ClientSubscription, 'distinct', async () => []);
   });
 
   it('unlinks once every sub ended', async () => {

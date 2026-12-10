@@ -1321,6 +1321,45 @@ function billingCycle(anchor, now = new Date()) {
   };
 }
 
+function _validDate(value) {
+  if (!value) return null;
+  const d = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/**
+ * R3-2: the anchor whose monthly anniversaries are the real Stripe cycle
+ * starts, from the subscription's CURRENT period. Stripe clamps an anchor on
+ * the 29th to 31st in short months, so a period that starts Apr 30 may stand
+ * for the 31st (Stripe renews May 31). Using that clamped start as the anchor
+ * opened a cycle on May 30 and the renewal on May 31 granted a second one.
+ *
+ * Every pair of consecutive months holds a 31-day month, so for a one-month
+ * period the larger day of its start and end is the true anchor day. When the
+ * start was clamped, the previous month (always 31 days long) holds that day.
+ * The candidate is used only when its anniversaries reproduce the period
+ * exactly. Anything else (yearly periods, trials, odd data) keeps the period
+ * start, as before.
+ *
+ * @returns {Date|null}
+ */
+function resolveBillingAnchor(periodStart, periodEnd = null) {
+  const start = _validDate(periodStart);
+  if (!start) return null;
+  const end = _validDate(periodEnd);
+  if (!end) return start;
+  const day = end.getUTCDate();
+  if (day <= start.getUTCDate()) return start;
+  const candidate = new Date(Date.UTC(
+    start.getUTCFullYear(), start.getUTCMonth() - 1, day,
+    start.getUTCHours(), start.getUTCMinutes(), start.getUTCSeconds(), start.getUTCMilliseconds(),
+  ));
+  if (candidate.getUTCDate() !== day) return start;
+  if (_anniversary(candidate, 1).getTime() !== start.getTime()) return start;
+  if (_anniversary(candidate, 2).getTime() !== end.getTime()) return start;
+  return candidate;
+}
+
 // The billing anchor of the org's platform subscription, or null. Used when a
 // caller (the daily cron) does not pass one. Never throws: no anchor means the
 // legacy calendar-month grant.
@@ -1329,9 +1368,9 @@ async function _lookupAnchor(orgId) {
     if (mongoose.connection.readyState !== 1) return null;
     const Subscription = require('../models/Subscription');
     const sub = await Subscription.findOne({ organizationId: orgId })
-      .select('currentPeriodStart')
+      .select('currentPeriodStart currentPeriodEnd')
       .lean();
-    return sub?.currentPeriodStart || null;
+    return resolveBillingAnchor(sub?.currentPeriodStart, sub?.currentPeriodEnd);
   } catch {
     return null;
   }
@@ -1827,6 +1866,7 @@ module.exports = {
   grantSubscriptionCredits,
   grantMonthlyCreditsIfDue,
   billingCycle,
+  resolveBillingAnchor,
   grantGeneralCredits,
   grantGeneralCreditsIdempotent,
   expireSubscriptionCredits,

@@ -53,6 +53,13 @@ describe('isDeniedForImpersonation: D29 routes are denied', () => {
     ['POST', '/api/workspaces/w1/members'],
     ['POST', '/api/workspace/12/reports/2026-11/share'],
     ['POST', '/api/workspace/12/report-email/contacts'],
+    // R2-10: monthly report delivery actions publish to the client's recipients.
+    ['PUT', '/api/workspace/12/report-email'],
+    ['DELETE', '/api/workspace/12/report-email/contacts/a@b.test'],
+    ['POST', '/api/workspace/12/report-email/deliveries/2026-11/approve'],
+    ['POST', '/api/workspace/12/report-email/deliveries/2026-11/pause'],
+    ['POST', '/api/workspace/12/report-email/deliveries/2026-11/resume'],
+    ['POST', '/api/workspace/12/report-email/deliveries/2026-11/recipients/resend'],
     // Integration round: the new invite routes and the agency console.
     ['POST', '/api/invites/mine/65a1b2c3d4e5f60718293a4c/accept'],
     ['POST', '/api/invites/mine/65a1b2c3d4e5f60718293a4c/decline'],
@@ -78,6 +85,7 @@ describe('isDeniedForImpersonation: support work stays open', () => {
     ['GET', '/api/invites/lookup?token=abc'],
     ['GET', '/api/invites/mine'],
     ['GET', `${ORG}/console/overview`],
+    ['GET', '/api/workspace/12/report-email'],
   ];
   for (const [m, p] of open) {
     it(`${m} ${p}`, () => assert.equal(isDeniedForImpersonation(m, p), false));

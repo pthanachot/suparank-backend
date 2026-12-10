@@ -299,8 +299,11 @@ describe('D17 resend endpoint', () => {
     const before = await Invite.findOne({ email: 'c@client.com' }).lean();
     mailFail = true;
     const r = await call(orgMember.resendInvite, req(owner, { orgId: String(org._id), inviteId: String(before._id) }));
-    assert.equal(r.statusCode, 200);
+    // R2-6: nothing was saved, so this is a 409 with its own code, not "saved".
+    assert.equal(r.statusCode, 409);
+    assert.equal(r.body.code, 'INVITE_EMAIL_FAILED_UNCHANGED');
     assert.equal(r.body.emailSent, false);
+    assert.equal(r.body.invite.sendFailed, false);
     const afterRow = await Invite.findById(before._id).lean();
     assert.equal(afterRow.tokenHash, before.tokenHash);
     assert.equal(afterRow.sendFailed, false);
@@ -1153,5 +1156,258 @@ describe('integration: MEM-16 a pending admin invite is owner-managed', () => {
 
     const ok = await call(orgMember.inviteMember, req(admin, { orgId: String(org._id) }, { email: 'staff@x.com', role: 'editor' }));
     assert.equal(ok.statusCode, 201, 'other invites still work for the admin');
+  });
+});
+
+// ─── Final review round (R2-2, R2-6, R2-7, R5-4, R2-8) ─────────────────────
+
+describe('final review: R2-2 apostrophe addresses can be invited', () => {
+  test("an address signup accepts (john.o'neil@company.com) can be invited", async () => {
+    const { isSingleEmailAddress } = require('../src/validators/authValidators');
+    assert.equal(isSingleEmailAddress("john.o'neil@company.com"), true, 'signup accepts it');
+    assert.equal(inviteService.isValidInviteEmail("john.o'neil@company.com"), true);
+
+    const owner = await makeUser();
+    const org = await makeOrg(owner);
+    const r = await call(orgMember.inviteMember, req(owner, { orgId: String(org._id) }, { email: "John.O'Neil@Company.com", role: 'viewer' }));
+    assert.equal(r.statusCode, 201, JSON.stringify(r.body));
+    assert.equal(r.body.invite.email, "john.o'neil@company.com");
+    assert.ok(sent.some((m) => m.to === "john.o'neil@company.com"));
+  });
+
+  test('lists, display names and broken addresses are still refused', () => {
+    for (const bad of ['a@x.com,b@y.com', 'a@x.com;b@y.com', '"A" <a@x.com>', 'a b@x.com', 'nope', 'a@b', `${'a'.repeat(320)}@x.com`]) {
+      assert.equal(inviteService.isValidInviteEmail(bad), false, bad);
+    }
+  });
+});
+
+describe('final review: R2-6 a failed re-invite that kept the earlier invite says so', () => {
+  test('changing a live viewer invite to admin with a mail failure answers 409 and keeps the viewer invite', async () => {
+    const owner = await makeUser();
+    const org = await makeOrg(owner);
+    const first = await call(orgMember.inviteMember, req(owner, { orgId: String(org._id) }, { email: 'alice@x.com', role: 'viewer' }));
+    assert.equal(first.statusCode, 201);
+    const before = await Invite.findOne({ email: 'alice@x.com' }).lean();
+
+    mailFail = true;
+    const r = await call(orgMember.inviteMember, req(owner, { orgId: String(org._id) }, { email: 'alice@x.com', role: 'admin' }));
+    assert.equal(r.statusCode, 409, JSON.stringify(r.body));
+    assert.equal(r.body.code, 'INVITE_EMAIL_FAILED_UNCHANGED');
+    assert.equal(r.body.emailSent, false);
+    assert.equal(r.body.invite.role, 'viewer', 'the body shows the invite that is really kept');
+    assert.equal(r.body.invite.sendFailed, false, 'the earlier link still works');
+    assert.match(r.body.error, /viewer invite still works/);
+    assert.ok(!/saved/i.test(r.body.error), 'never claims the change was saved');
+    assert.ok(!/[;—]/.test(r.body.error), 'no semicolons or em dashes');
+
+    const row = await Invite.findById(before._id).lean();
+    assert.equal(row.role, 'viewer');
+    assert.equal(row.tokenHash, before.tokenHash);
+    assert.equal(row.sendFailed, false);
+
+    await flush();
+    const audit = await AuditLog.findOne({ organizationId: org._id, action: 'invite.resend' }).lean();
+    assert.ok(audit, 'the failed attempt is audited');
+    assert.equal(audit.meta.role, 'viewer', 'audit records the role that was kept');
+    assert.equal(audit.meta.unchanged, true);
+  });
+
+  test('a failed re-invite with no working link still answers 201 with the saved warning', async () => {
+    const owner = await makeUser();
+    const org = await makeOrg(owner);
+    mailFail = true;
+    await call(orgMember.inviteMember, req(owner, { orgId: String(org._id) }, { email: 'bob@x.com', role: 'viewer' }));
+    const r = await call(orgMember.inviteMember, req(owner, { orgId: String(org._id) }, { email: 'bob@x.com', role: 'editor' }));
+    assert.equal(r.statusCode, 201);
+    assert.equal(r.body.code, 'INVITE_EMAIL_FAILED');
+    assert.equal(r.body.invite.role, 'editor');
+    assert.equal((await Invite.findOne({ email: 'bob@x.com' }).lean()).role, 'editor');
+  });
+});
+
+describe('final review: R2-7 accepting an undelivered (sendFailed) invite re-checks capacity', () => {
+  async function seedFailed(org, owner, email, role = 'editor') {
+    const raw = require('crypto').randomBytes(32).toString('hex');
+    await Invite.create({ email, organizationId: org._id, role, accessScope: 'all', tokenHash: Invite.hashToken(raw), invitedBy: owner._id, expiresAt: new Date(Date.now() + 86400000), sendFailed: true });
+    return raw;
+  }
+
+  test('a full org refuses the token with 409 INVITE_NO_CAPACITY and adds nobody', async () => {
+    config = { displayName: 'Standard', maxSeats: 2, clientViewers: 3 };
+    const owner = await makeUser();
+    const org = await makeOrg(owner);
+    const raw = await seedFailed(org, owner, 'late@x.com');
+    // The free seat went to someone else meanwhile.
+    await addMember(org, await makeUser(), { role: 'editor' });
+
+    const me = await makeUser({ email: 'late@x.com' });
+    const r = await call(inviteController.acceptInvite, req(me, {}, { token: raw }));
+    assert.equal(r.statusCode, 409, JSON.stringify(r.body));
+    assert.equal(r.body.code, 'INVITE_NO_CAPACITY');
+    assert.ok(!/[;—]/.test(r.body.error));
+    assert.equal(await OrgMember.countDocuments({ organizationId: org._id, userId: me._id }), 0);
+    assert.equal(await Invite.countDocuments({ email: 'late@x.com' }), 1, 'the invite stays for a later resend');
+  });
+
+  test('the signup path (inviteService.acceptInvite) refuses the same way', async () => {
+    config = { displayName: 'Standard', maxSeats: 1, clientViewers: 3 };
+    const owner = await makeUser();
+    const org = await makeOrg(owner);
+    const raw = await seedFailed(org, owner, 'new@x.com');
+    const me = await makeUser({ email: 'new@x.com' });
+    const invite = await inviteService.findValidInvite(raw);
+    await assert.rejects(inviteService.acceptInvite(invite, me), (err) => err.code === 'INVITE_NO_CAPACITY');
+    assert.equal(await OrgMember.countDocuments({ organizationId: org._id }), 0);
+  });
+
+  test('with room the undelivered invite is accepted, and delivered invites are never re-checked', async () => {
+    config = { displayName: 'Standard', maxSeats: 2, clientViewers: 3 };
+    const owner = await makeUser();
+    const org = await makeOrg(owner);
+    const raw = await seedFailed(org, owner, 'fits@x.com');
+    const me = await makeUser({ email: 'fits@x.com' });
+    const r = await call(inviteController.acceptInvite, req(me, {}, { token: raw }));
+    assert.equal(r.statusCode, 200, JSON.stringify(r.body));
+    assert.equal(await OrgMember.countDocuments({ organizationId: org._id, userId: me._id }), 1);
+
+    // A delivered invite already holds its seat: accepted even at the cap.
+    const raw2 = require('crypto').randomBytes(32).toString('hex');
+    await Invite.create({ email: 'held@x.com', organizationId: org._id, role: 'viewer', accessScope: 'all', tokenHash: Invite.hashToken(raw2), invitedBy: owner._id, expiresAt: new Date(Date.now() + 86400000) });
+    config = { displayName: 'Standard', maxSeats: 2, clientViewers: 1 };
+    const held = await makeUser({ email: 'held@x.com' });
+    const r2 = await call(inviteController.acceptInvite, req(held, {}, { token: raw2 }));
+    assert.equal(r2.statusCode, 200);
+  });
+
+  test('an existing member who stays in the same class is not re-checked', async () => {
+    config = { displayName: 'Standard', maxSeats: 2, clientViewers: 1 };
+    const owner = await makeUser();
+    const org = await makeOrg(owner);
+    const me = await makeUser({ email: 'viewer@x.com' });
+    await addMember(org, me, { role: 'viewer' }); // viewers full
+    const raw = await seedFailed(org, owner, 'viewer@x.com', 'viewer');
+    const r = await call(inviteController.acceptInvite, req(me, {}, { token: raw }));
+    assert.equal(r.statusCode, 200, JSON.stringify(r.body));
+    assert.equal(r.body.alreadyMember, true);
+  });
+});
+
+describe('final review: R5-4 invite lookup on a tenant host', () => {
+  const realResolveTenant = domainService.resolveTenantFromRequest;
+  let tenantAnswer = null;
+  before(() => {
+    domainService.resolveTenantFromRequest = async (r, opts) => {
+      if (tenantAnswer instanceof Error) {
+        if (opts?.strict) throw tenantAnswer;
+        return null;
+      }
+      return tenantAnswer;
+    };
+  });
+  after(() => { domainService.resolveTenantFromRequest = realResolveTenant; });
+  beforeEach(() => { tenantAnswer = null; });
+
+  async function seed(name) {
+    const owner = await makeUser();
+    const org = await makeOrg(owner, { name });
+    const raw = require('crypto').randomBytes(32).toString('hex');
+    await Invite.create({ email: `c${seq}@shop.com`, organizationId: org._id, role: 'viewer', accessScope: 'all', tokenHash: Invite.hashToken(raw), invitedBy: owner._id, expiresAt: new Date(Date.now() + 86400000) });
+    return { org, raw };
+  }
+  const lookup = async (raw, host) => {
+    const out = res();
+    await inviteController.lookupInvite({ query: { token: raw }, headers: host ? { 'x-tenant-host': host } : {} }, out);
+    return out;
+  };
+
+  test("another org's invite on a tenant host answers 404 exactly like an unknown token", async () => {
+    const { org: acme } = await seed('Acme');
+    const { raw: otherRaw } = await seed('Other Agency');
+    tenantAnswer = { hostname: 'app.acme.test', orgId: String(acme._id) };
+    const r = await lookup(otherRaw, 'app.acme.test');
+    const unknown = await lookup('f'.repeat(64), 'app.acme.test');
+    assert.equal(r.statusCode, 404);
+    assert.deepEqual(r.body, unknown.body);
+    assert.ok(!JSON.stringify(r.body).includes('Other Agency'));
+  });
+
+  test("the tenant's own invite is answered with its appUrl", async () => {
+    const { org: acme, raw } = await seed('Acme');
+    tenantAnswer = { hostname: 'app.acme.test', orgId: String(acme._id) };
+    domainService.resolveBaseUrl = async (id) => (String(id) === String(acme._id) ? 'https://app.acme.test' : 'https://app.test');
+    try {
+      const r = await lookup(raw, 'app.acme.test');
+      assert.equal(r.statusCode, 200);
+      assert.equal(r.body.orgName, 'Acme');
+      assert.equal(r.body.appUrl, 'https://app.acme.test');
+    } finally {
+      domainService.resolveBaseUrl = async () => 'https://app.test';
+    }
+  });
+
+  test('on the platform host any valid invite is answered, with the inviting org appUrl to move to', async () => {
+    const { org, raw } = await seed('Acme');
+    domainService.resolveBaseUrl = async (id) => (String(id) === String(org._id) ? 'https://app.acme.test' : 'https://app.test');
+    try {
+      const r = await lookup(raw, '');
+      assert.equal(r.statusCode, 200);
+      assert.equal(r.body.appUrl, 'https://app.acme.test');
+    } finally {
+      domainService.resolveBaseUrl = async () => 'https://app.test';
+    }
+  });
+
+  test('a failed tenant lookup is a 503, not a guess (D11b)', async () => {
+    const { raw } = await seed('Acme');
+    tenantAnswer = Object.assign(new Error('db down'), { code: 'TENANT_LOOKUP_FAILED' });
+    const r = await lookup(raw, 'app.acme.test');
+    assert.equal(r.statusCode, 503);
+    assert.equal(r.body.code, 'TENANT_LOOKUP_FAILED');
+  });
+});
+
+describe('final review: R2-8 /api/invites/mine is tenant-pinned', () => {
+  test("a tenant-pinned session cannot decline another org's invite, and its own is declined", async () => {
+    const ownerA = await makeUser();
+    const orgA = await makeOrg(ownerA, { name: 'A' });
+    const ownerB = await makeUser();
+    const orgB = await makeOrg(ownerB, { name: 'B' });
+    const me = await makeUser({ email: 'pinned@x.com' });
+    const base = { email: 'pinned@x.com', role: 'viewer', accessScope: 'all', expiresAt: new Date(Date.now() + 86400000) };
+    const invA = await Invite.create({ ...base, organizationId: orgA._id, invitedBy: ownerA._id, tokenHash: '6'.repeat(64) });
+    const invB = await Invite.create({ ...base, organizationId: orgB._id, invitedBy: ownerB._id, tokenHash: '7'.repeat(64) });
+    const pin = { tenantOrgId: String(orgB._id) };
+
+    const refused = await call(inviteController.declineMyInvite, req(me, { inviteId: String(invA._id) }, {}, pin));
+    assert.equal(refused.statusCode, 403);
+    assert.equal(refused.body.code, 'TENANT_SCOPE');
+    assert.equal(await Invite.countDocuments({ _id: invA._id }), 1, 'untouched');
+
+    const acceptRefused = await call(inviteController.acceptMyInvite, req(me, { inviteId: String(invA._id) }, {}, pin));
+    assert.equal(acceptRefused.statusCode, 403);
+    assert.equal(acceptRefused.body.code, 'TENANT_SCOPE');
+
+    const list = await call(inviteController.listMyInvites, req(me, {}, {}, pin));
+    assert.deepEqual(list.body.invites.map((i) => i.orgName), ['B']);
+
+    const ok = await call(inviteController.declineMyInvite, req(me, { inviteId: String(invB._id) }, {}, pin));
+    assert.equal(ok.statusCode, 200);
+    assert.equal(await Invite.countDocuments({ _id: invB._id }), 0);
+  });
+
+  test('the in-app routes require a login and refuse impersonation on accept and decline', () => {
+    const router = require('../src/routes/inviteRoutes');
+    const find = (method, path) => router.stack.find((l) => l.route && l.route.path === path && l.route.methods[method]);
+    const names = (layer) => layer.route.stack.map((s) => s.name || s.handle.name);
+    const list = find('get', '/mine');
+    const accept = find('post', '/mine/:inviteId/accept');
+    const decline = find('post', '/mine/:inviteId/decline');
+    assert.ok(list && accept && decline, 'routes exist');
+    assert.ok(names(list).includes('authenticateToken'));
+    for (const layer of [accept, decline]) {
+      assert.ok(names(layer).includes('authenticateToken'));
+      assert.ok(layer.route.stack.length >= 3, 'auth + denyImpersonation + handler');
+    }
   });
 });

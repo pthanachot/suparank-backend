@@ -404,7 +404,12 @@ function requireFeature(featureKey) {
           // No workspace context (e.g. billing routes).
           // If 'owner' is in allowedRoles, verify the user owns at least one org.
           if (conditions.allowedRoles.includes('owner')) {
-            const ownsOrg = await Organization.exists({ ownerId: req.user.userId });
+            // D11/D36: a tenant-pinned session counts only the pinned org.
+            const tenantOrgId = req.user?.tenantOrgId;
+            const ownsOrg = await Organization.exists({
+              ownerId: req.user.userId,
+              ...(tenantOrgId && { _id: tenantOrgId }),
+            });
             if (!ownsOrg) {
               return res
                 .status(403)

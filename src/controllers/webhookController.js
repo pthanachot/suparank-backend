@@ -328,14 +328,13 @@ async function handleCheckoutCompleted(session, event = null) {
   const pastDueFields = checkoutStatus === 'past_due'
     ? { pastDueSince: new Date() }
     : { pastDueSince: null };
-  const at = eventTime(event);
-
-  // The ordering mark belongs to the tracked subscription: reset it when the
-  // row switches to a new subscription, else never move it backwards (D31).
+  // D31 / R3-4: the ordering mark compares customer.subscription.* events of
+  // the tracked subscription only. Checkout reads live state, so it never
+  // advances the mark (a later-processed, earlier subscription event would be
+  // skipped with its side effects). It resets the mark when the row switches
+  // to a new subscription.
   const switching = Boolean(existing?.stripeSubscriptionId && existing.stripeSubscriptionId !== subscriptionId);
-  const orderingUpdate = switching
-    ? { lastStripeEventAt: at || null }
-    : null;
+  const orderingUpdate = switching ? { lastStripeEventAt: null } : null;
 
   await Subscription.findOneAndUpdate(
     { organizationId },
@@ -361,7 +360,6 @@ async function handleCheckoutCompleted(session, event = null) {
             }
           : undefined,
       },
-      ...(!orderingUpdate && at ? { $max: { lastStripeEventAt: at } } : {}),
     },
     { upsert: true, new: true }
   );
@@ -373,6 +371,14 @@ async function handleCheckoutCompleted(session, event = null) {
   applyLocksForOrg(organizationId).catch((err) =>
     console.error(`[downgradeService] checkout lock error for org=${organizationId}:`, err.message)
   );
+  // R3-4: re-arm trackers the Free scan gate unscheduled as soon as the paid
+  // plan is active, whatever order the subscription events arrive in.
+  // Idempotent and fire-and-forget, like the subscription.updated path.
+  if (checkoutStatus === 'active' || checkoutStatus === 'trialing') {
+    trackerScheduleService.rearmTrackersForOrg(organizationId).catch((err) =>
+      console.error(`[tracker] re-arm error for org=${organizationId}:`, err.message)
+    );
+  }
 
   // Grant subscription credits for the new plan. Phase 7: use the idempotent
   // monthly grant (rollover 0 for a brand-new subscriber) so the expiry is the
@@ -383,7 +389,10 @@ async function handleCheckoutCompleted(session, event = null) {
     if (config?.creditsPerMonth) {
       // BIL-12: the grant period follows the billing anchor, not the
       // calendar month, so the 1st-of-month cron does not grant again.
-      const anchor = parseStripeDate(subItem?.current_period_start || stripeSub.current_period_start) || null;
+      const anchor = creditService.resolveBillingAnchor(
+        parseStripeDate(subItem?.current_period_start || stripeSub.current_period_start),
+        parseStripeDate(subItem?.current_period_end || stripeSub.current_period_end),
+      );
       const r = await creditService.grantMonthlyCreditsIfDue(organizationId, config.creditsPerMonth, { anchor });
       console.log(`[credits] Checkout grant org=${organizationId}: ${r.granted ? r.amount : r.reason}`);
     }
@@ -679,7 +688,7 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
           // (a year on yearly plans), and stamp that cycle so the monthly
           // grant does not add a second allocation days later.
           const now = new Date();
-          const cycle = creditService.billingCycle(periodStart, now);
+          const cycle = creditService.billingCycle(creditService.resolveBillingAnchor(periodStart, periodEnd), now);
           const totalMs = Math.max(1, cycle.end - cycle.start);
           const remainingMs = Math.max(0, cycle.end - now);
           const proRatedCredits = Math.ceil(newConfig.creditsPerMonth * (remainingMs / totalMs));
@@ -851,7 +860,7 @@ async function handlePaymentSucceeded(invoice) {
         const r = await creditService.grantMonthlyCreditsIfDue(
           sub.organizationId,
           config.creditsPerMonth,
-          { anchor: sub.currentPeriodStart || null },
+          { anchor: creditService.resolveBillingAnchor(sub.currentPeriodStart, sub.currentPeriodEnd) },
         );
         console.log(`[credits] Renewal grant org=${sub.organizationId}: ${r.granted ? `${r.amount} (+${r.rolledOver} rollover)` : r.reason}`);
       }
@@ -901,7 +910,8 @@ async function handlePaymentFailed(invoice, event = null) {
   if (liveStatus && !(TERMINAL_STATUSES.includes(sub.status) && !TERMINAL_STATUSES.includes(liveStatus))) {
     sub.status = liveStatus;
   }
-  markEventApplied(sub, event);
+  // R3-4: an invoice event never advances the D31 ordering mark (only
+  // customer.subscription.* events compare against it).
 
   // Save failed invoice to history
   const exists = sub.paymentHistory.some((p) => p.invoiceId === invoice.id);

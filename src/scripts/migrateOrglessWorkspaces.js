@@ -8,9 +8,11 @@
  *    personal org first, else the oldest org they own). This is what
  *    bootstrapNewUser and createOrganization already do for orphans.
  *  - The creator owns no org (an invite signup, or a former owner after a
- *    transfer): the workspace is LOCKED (downgrade lock, only DELETE passes)
- *    and reported. It is never adopted into the inviting agency, which did
- *    not create it.
+ *    transfer): the workspace is LEFT org-less and reported. It is never
+ *    adopted into the inviting agency, which did not create it. It is not
+ *    locked either (R1-7): the gates already refuse it (ORG_REQUIRED) and the
+ *    app hides it, and a lock would follow it into the org the user creates
+ *    later (self-heal or "Create my own workspace" adopt it as is).
  *
  * Dry run by default. Idempotent.
  *
@@ -24,7 +26,7 @@ const Organization = require('../models/Organization');
 
 async function migrateOrglessWorkspaces({ apply = false, log = console.log } = {}) {
   const rows = [];
-  const counts = { total: 0, adopted: 0, locked: 0 };
+  const counts = { total: 0, adopted: 0, left: 0 };
   const orphans = await Workspace.find({ organizationId: null }).lean();
   counts.total = orphans.length;
   const homeByUser = new Map();
@@ -44,17 +46,15 @@ async function migrateOrglessWorkspaces({ apply = false, log = console.log } = {
         await Workspace.updateOne({ _id: ws._id, organizationId: null }, { $set: { organizationId: home, isDefault: false } });
       }
     } else {
-      rows.push({ workspaceNumber: ws.workspaceNumber, userId: key, action: 'lock (creator owns no org)' });
-      counts.locked++;
-      if (apply) {
-        await Workspace.updateOne({ _id: ws._id, organizationId: null }, { $set: { locked: true } });
-      }
+      // No write: adopted later if the creator makes an org.
+      rows.push({ workspaceNumber: ws.workspaceNumber, userId: key, action: 'left org-less (creator owns no org)' });
+      counts.left++;
     }
   }
 
   log(`\nOrg-less workspaces${apply ? '' : ' (DRY RUN, no writes)'}`);
   for (const r of rows) log(`  ws #${r.workspaceNumber} creator=${r.userId}  ->  ${r.action}`);
-  log(`Total: ${counts.total}, adopted: ${counts.adopted}, locked: ${counts.locked}`);
+  log(`Total: ${counts.total}, adopted: ${counts.adopted}, left org-less: ${counts.left}`);
   return { rows, counts };
 }
 

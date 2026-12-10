@@ -901,6 +901,19 @@ describe('public unsubscribe (handlers)', () => {
     });
   });
 
+  it('a failed brand lookup shows a neutral sender, never the platform name (review R4-9)', async () => {
+    const saved = brandService.getBrandForOrg;
+    brandService.getBrandForOrg = async () => { throw new Error('db blip'); };
+    try {
+      const r = await info(reportEmailService.signUnsubscribeToken(ws._id, 'jane@client.co'));
+      assert.equal(r.statusCode, 200);
+      assert.equal(r.body.brandName, '');
+      assert.equal(r.body.logoUrl, null);
+    } finally {
+      brandService.getBrandForOrg = saved;
+    }
+  });
+
   it('POST suppresses, marks the contact, audits once and is idempotent', async () => {
     await addContact({ email: 'jane@client.co', consent: true });
     const token = reportEmailService.signUnsubscribeToken(ws._id, 'jane@client.co');

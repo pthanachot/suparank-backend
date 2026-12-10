@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Notification = require('../models/Notification');
 const Announcement = require('../models/Announcement');
 const User = require('../models/User');
@@ -101,7 +102,13 @@ const getFeed = async (req, res) => {
     // isolates tenant traffic unchanged. Isolation is exactly as strong as
     // resolveOrgByHost — never assume it is unconditional.
     // A tenant-pinned session (wl-fix D11) carries the verified tenant org.
-    const hostOrg = req.user?.tenantOrgId || await domainService.resolveOrgByHost(
+    // tenantOrgId is a 24-hex STRING (auth.js); resolveOrgByHost returns an
+    // ObjectId. Normalize to an ObjectId: `.toString()`/`_id` on a raw string
+    // would drop the authorOrgId filter and match every org's announcements.
+    const pinned = req.user?.tenantOrgId && mongoose.Types.ObjectId.isValid(String(req.user.tenantOrgId))
+      ? new mongoose.Types.ObjectId(String(req.user.tenantOrgId))
+      : null;
+    const hostOrg = pinned || await domainService.resolveOrgByHost(
       req.headers['x-tenant-host'] || req.headers.host || ''
     );
 

@@ -56,8 +56,10 @@ const inviteSchema = new mongoose.Schema(
     },
     // D17: the row is created before the email goes out. When the send fails
     // the row stays (so the admin sees it and can Resend) but it does NOT hold
-    // a seat or a client-viewer slot (seatService skips sendFailed rows), and
-    // its token was never delivered, so nobody can accept it.
+    // a seat or a client-viewer slot (seatService skips sendFailed rows). The
+    // link may still arrive (a transport error after the provider took the
+    // message), so accepting one re-checks capacity first (R2-7,
+    // inviteService.acceptInvite).
     sendFailed: { type: Boolean, default: false },
     lastSentAt: { type: Date, default: null },
     sendCount: { type: Number, default: 0 },

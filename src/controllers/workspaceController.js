@@ -6,6 +6,7 @@ const OrgMember = require('../models/OrgMember');
 const WorkspaceMember = require('../models/WorkspaceMember');
 const {
   resolveWorkspaceRole,
+  resolveWorkspaceAccess,
   isOutsideTenant,
   TENANT_SCOPE_BODY,
 } = require('../middleware/permissions');
@@ -558,19 +559,24 @@ const setActiveWorkspace = async (req, res) => {
 // wl-fix D2: answers from the real membership model (OrgMember 'all'-scope
 // members plus this workspace's WorkspaceMember grants), never members[].
 // MEM-17: needs members.view (clients and viewers are refused).
+// R1-2: the roster is org-wide data. An 'assigned' member (per-workspace
+// grant) is refused, exactly like orgMemberController.listMembers.
 const getMembers = async (req, res) => {
   try {
     const { workspaceId } = req.params;
     const workspace = await Workspace.findById(workspaceId);
     // 404 (not 403) on no-access preserves the IDOR contract.
-    const role = workspace
-      ? await resolveWorkspaceRole(workspace, req.user.userId, { tenantOrgId: tenantOf(req) })
-      : null;
+    const { role, orgWide } = workspace
+      ? await resolveWorkspaceAccess(workspace, req.user.userId, { tenantOrgId: tenantOf(req) })
+      : { role: null, orgWide: false };
     if (!role) {
       return res.status(404).json({ error: 'Workspace not found' });
     }
     if (!can(role, 'members.view')) {
       return res.status(403).json({ error: 'You do not have permission to view members' });
+    }
+    if (!orgWide) {
+      return res.status(403).json({ error: 'You do not have access to the member list' });
     }
     // For org workspaces, the real owner is Organization.ownerId (not
     // workspace.userId, which is the creator).

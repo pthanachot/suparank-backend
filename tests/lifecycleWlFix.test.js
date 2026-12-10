@@ -169,6 +169,25 @@ describe('LIFE-6: suspension can never wedge', () => {
   });
 });
 
+describe('R2-12: restore lists the client subs this suspension cancelled', () => {
+  it('a sub cancelled just before suspendedAt is listed, one cancelled before the wind-down is not', async () => {
+    restoreService.restoreSuspendedOrg = orig.restore;
+    const t = await seed({ status: 'suspended', suspendAt: null });
+    const suspendedAt = new Date();
+    await Organization.updateOne({ _id: t.orgId }, { $set: { suspendedAt, purgeAt: new Date(Date.now() + 90 * DAY) } });
+    // suspend() cancels the subs, then stamps suspendedAt a moment later.
+    await ClientSubscription.updateOne({ organizationId: t.orgId }, { $set: { status: 'canceled', canceledAt: new Date(suspendedAt.getTime() - 15) } });
+    // A client who left long before the wind-down started.
+    await ClientSubscription.collection.insertOne({
+      organizationId: t.orgId, workspaceId: new ObjectId(), agencyPlanId: new ObjectId(), status: 'canceled',
+      stripeSubscriptionId: 'sub_old', connectedAccountId: 'acct_1', clientEmail: 'left@client.test', canceledAt: new Date(Date.now() - 60 * DAY),
+    });
+    const r = await restoreService.restoreSuspendedOrg(t.orgId);
+    assert.equal(r.restored, true);
+    assert.deepEqual(r.clientSubsNeedingResubscribe.map((s) => s.clientEmail), [`payer${n}@client.test`]);
+  });
+});
+
 describe('LIFE-12: wind-down notices', () => {
   it('clients get the agency name and its support Reply-To, the owner gets a platform notice', async () => {
     const t = await seed({ status: 'active', suspendAt: null });

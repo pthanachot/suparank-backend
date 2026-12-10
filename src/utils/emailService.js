@@ -93,7 +93,8 @@ function buildFrom(fromName, fromEmail) {
  * email still goes out. The tenant From is an address object (EML-1/BRD-7):
  * a name like 'Smith, Jones & Co' or 'X <a@b.c> (' can never become the
  * sender address. When the relay refuses the tenant sender at MAIL FROM
- * (SMTP 5xx), the email is sent once more from the platform sender (EML-6).
+ * (SMTP 5xx), the email is sent once more from the platform address with the
+ * tenant's display name kept (EML-6, R4-6).
  *
  * `orgId` also adds Reply-To = the org's brand support email when the org's
  * custom brand applies and `replyTo` is not given (D15).
@@ -122,6 +123,11 @@ const sendEmail = async ({ to, subject, html, text, fromName, fromEmail, replyTo
   const platformFrom = buildFrom(fromName, fromEmail);
   let from = platformFrom;
   let tenantSender = false;
+  // EML-6 / R4-6: the From for a retry after the relay refuses the tenant
+  // sender. The tenant's name on the platform's verified address (rung 2 of
+  // the identity ladder): deliverable without their DNS, and never
+  // "SupaRank" on mail to an agency's client (D6).
+  let retryFrom = platformFrom;
   let effectiveReplyTo = replyTo;
 
   if (orgId) {
@@ -142,6 +148,7 @@ const sendEmail = async ({ to, subject, html, text, fromName, fromEmail, replyTo
     if (ctx.identity && ctx.identity.fromEmail) {
       const name = identityService.sanitizeDisplayName(ctx.identity.fromName) || 'Notifications';
       from = buildFrom(name, ctx.identity.fromEmail);
+      retryFrom = buildFrom(name, identityService.platformFromAddress());
       tenantSender = true;
     }
     if (!effectiveReplyTo && ctx.replyTo) effectiveReplyTo = ctx.replyTo;
@@ -214,10 +221,11 @@ const sendEmail = async ({ to, subject, html, text, fromName, fromEmail, replyTo
       if (identityService.isSenderRejection(error)) {
         // EML-6: the relay refused the tenant sender (de-authenticated
         // domain, unregistered sender). Nothing was accepted, so one retry
-        // from the platform sender cannot duplicate the email.
-        console.error(`[email] tenant sender refused (${error.responseCode}); retrying from the platform sender`);
+        // from the platform address cannot duplicate the email. The tenant
+        // display name stays (retryFrom).
+        console.error(`[email] tenant sender refused (${error.responseCode}); retrying from the platform address`);
         try {
-          const info = await transport.sendMail({ ...mailOptions, from: platformFrom });
+          const info = await transport.sendMail({ ...mailOptions, from: retryFrom });
           console.log(`Email sent to ${maskEmail(to)} from the platform sender: ${info.messageId}`);
           return info;
         } catch (retryError) {

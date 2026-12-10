@@ -153,3 +153,59 @@ describe('streamOrgArchive', () => {
     assert.ok(String(ws._id));
   });
 });
+
+// R2-1: several uploaded images in one article. Each is over gzip's 16 KB
+// high-water mark and the downloads resolve on separate timer ticks (like
+// real B2 fetches), which made concurrent tar entries interleave.
+describe('R2-1: several large images in one article', () => {
+  async function seedImages() {
+    const ownerId = new ObjectId();
+    await User.create({ _id: ownerId, userId: 1, email: 'owner@acme.test', password: 'x', status: 'active', tokenVersion: 0 });
+    const org = await Organization.create({ name: 'Acme', slug: 'acme', ownerId, isPersonal: true });
+    const ws = await Workspace.create({ workspaceNumber: 3, userId: ownerId, organizationId: org._id, name: 'Client A' });
+    const src = (f) => `/api/b2-image/images/${ws._id}/1/${f}`;
+    await Content.collection.insertOne({
+      workspaceId: ws._id, userId: ownerId, contentNumber: 1, title: 'Gallery',
+      blocks: [
+        { type: 'img', src: src('a.png') },
+        { type: 'img', src: src('b.png') },
+        { type: 'p', text: 'between' },
+        { type: 'img', src: src('c.png') },
+        { type: 'img', src: src('a.png') }, // same image again
+      ],
+    });
+    const sizes = { 'a.png': 300 * 1024 + 7, 'b.png': 200 * 1024 + 3, 'c.png': 40 * 1024 + 1 };
+    const delays = { 'a.png': 6, 'b.png': 2, 'c.png': 4 };
+    const fetched = [];
+    imageStorage.getObjectBuffer = (key) => {
+      fetched.push(key);
+      const f = key.split('/').pop();
+      return new Promise((r) => setTimeout(() => r(Buffer.alloc(sizes[f], f.charCodeAt(0))), delays[f]));
+    };
+    return { org, ws, sizes, fetched };
+  }
+
+  it('workspace archive: every image and the manifest are readable', async () => {
+    const { ws, sizes, fetched } = await seedImages();
+    const { files } = await collect((out) => exportService.streamWorkspaceArchive(ws._id, out, {}));
+    for (const [f, size] of Object.entries(sizes)) {
+      const entry = files.get(`media/images/${ws._id}/1/${f}`);
+      assert.ok(entry, `${f} is in the archive`);
+      assert.equal(entry.length, size);
+      assert.ok(entry.every((byte) => byte === f.charCodeAt(0)), `${f} body is intact`);
+    }
+    assert.ok(files.has('content/1-gallery.html'), 'article after the images is readable');
+    assert.equal(JSON.parse(files.get('manifest.json')).counts.content, 1, 'the manifest is readable');
+    assert.equal(fetched.length, 3, 'a repeated image is fetched once');
+    const html = files.get('content/1-gallery.html').toString();
+    assert.ok(!html.includes('/api/b2-image/'), 'every link points at the bundled copy');
+  });
+
+  it('org archive: members.json and the org manifest stay reachable', async () => {
+    const { org } = await seedImages();
+    const { files } = await collect((out) => exportService.streamOrgArchive(org._id, out, { includeLocked: true }));
+    assert.ok(files.has('members.json'));
+    const m = JSON.parse(files.get('manifest.json'));
+    assert.equal(m.counts.mediaFiles, 3, 'a repeated image is bundled once');
+  });
+});

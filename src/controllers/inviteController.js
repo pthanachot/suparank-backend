@@ -84,11 +84,29 @@ async function markJoinedViaInvite(userId) {
 // GET /api/invites/lookup?token=...   (public — the token IS the auth)
 // Powers the /accept-invite page before the user is logged in.
 
+const INVITE_NOT_FOUND_BODY = Object.freeze({ error: 'This invite is invalid or has expired' });
+
 const lookupInvite = async (req, res) => {
   try {
-    const invite = await inviteService.findValidInvite(req.query.token);
+    const invite = await inviteService.findValidInvite(req.query?.token);
     if (!invite) {
-      return res.status(404).json({ error: 'This invite is invalid or has expired' });
+      return res.status(404).json({ ...INVITE_NOT_FOUND_BODY });
+    }
+
+    // R5-4 / D11: on a verified tenant host (the x-tenant-host header the Next
+    // proxy sets from the validated host, contract C8) only that tenant's
+    // invites exist. Another org's invite answers exactly like an unknown
+    // token, so its name and brand are never painted on the agency's domain.
+    // A failed tenant lookup is a 503, never a guess (D11b).
+    const { tenant, failed } = await require('../services/tenantAccess').resolveTenantStrict(req);
+    if (failed) {
+      return res.status(503).json({
+        error: 'We could not check this address. Try again in a moment.',
+        code: 'TENANT_LOOKUP_FAILED',
+      });
+    }
+    if (tenant && String(tenant.orgId) !== String(invite.organizationId)) {
+      return res.status(404).json({ ...INVITE_NOT_FOUND_BODY });
     }
 
     const org = await Organization.findById(invite.organizationId).select('name').lean();
@@ -123,6 +141,11 @@ const lookupInvite = async (req, res) => {
 function acceptErrorResponse(res, error) {
   if (error.code === 'INVITE_ORG_GONE') {
     res.status(410).json({ error: error.message, code: 'INVITE_ORG_GONE' });
+    return true;
+  }
+  // R2-7: an undelivered (sendFailed) invite whose seat was taken meanwhile.
+  if (error.code === 'INVITE_NO_CAPACITY') {
+    res.status(409).json({ error: error.message, code: 'INVITE_NO_CAPACITY' });
     return true;
   }
   return false;
@@ -230,7 +253,17 @@ const declineMyInvite = async (req, res) => {
   try {
     const user = await loadVerifiedCaller(req, res);
     if (!user) return;
-    const invite = await Invite.findOneAndDelete({ _id: req.params.inviteId, email: user.email });
+    // R2-8 / D11: a tenant-pinned session sees only the tenant's invites
+    // (listMyInvites filters, acceptMyInvite refuses), so it cannot decline
+    // another org's invite either.
+    const found = await Invite.findOne({ _id: req.params.inviteId, email: user.email }).select('organizationId').lean();
+    if (!found) {
+      return res.status(404).json({ error: 'This invite is invalid or has expired' });
+    }
+    if (outsideTenant(req, found.organizationId)) {
+      return res.status(403).json({ ...TENANT_SCOPE_BODY });
+    }
+    const invite = await Invite.findOneAndDelete({ _id: found._id, email: user.email, organizationId: found.organizationId });
     if (!invite) {
       return res.status(404).json({ error: 'This invite is invalid or has expired' });
     }

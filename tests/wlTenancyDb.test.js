@@ -9,7 +9,8 @@
  *            promotes a new default in the source org.
  *  D21       delete runs the teardown and clears every user's active pointer.
  *  D2        scripts/migrateLegacyWorkspaceMembers.js (dry run, --apply).
- *  D3        scripts/migrateOrglessWorkspaces.js (adopt or lock).
+ *  D3        scripts/migrateOrglessWorkspaces.js (adopt, else leave org-less, R1-7).
+ *  R1-4      a user on several workspaces of one org keeps every grant.
  *  LIFE-4    a move keeps the grants of target-org members; scripts/
  *            migrateMovedWorkspaceRows.js repairs rows left on the old org.
  *
@@ -248,6 +249,41 @@ describe('scripts/migrateLegacyWorkspaceMembers.js (D2)', () => {
   });
 });
 
+describe('scripts/migrateLegacyWorkspaceMembers.js: one user on several workspaces of one org (R1-4)', () => {
+  test('every workspace keeps its grant; the dry run reports the same', async () => {
+    const o = await user('owner');
+    const e = await user('editor');
+    const a = await org(o._id, 'agency');
+    const w1 = await ws(a._id, o._id, 'Client one', { members: [{ userId: e._id, email: e.email }] });
+    const w2 = await ws(a._id, o._id, 'Client two', { members: [{ userId: e._id, email: e.email }, { userId: e._id, email: e.email }] });
+
+    const dry = await migrateLegacyWorkspaceMembers({ log: () => {} });
+    assert.deepEqual(dry.entries.map((r) => r.action), ['convert:assigned editor', 'convert:grant', 'skip:duplicate entry']);
+    assert.equal(dry.counts.converted, 1);
+    assert.equal(dry.counts.granted, 1);
+    assert.equal(dry.counts.alreadyMember, 0);
+
+    const applied = await migrateLegacyWorkspaceMembers({ apply: true, log: () => {} });
+    assert.deepEqual(applied.entries.map((r) => r.action), dry.entries.map((r) => r.action), 'apply does what the dry run said');
+    assert.equal(await OrgMember.countDocuments({ organizationId: a._id, userId: e._id }), 1);
+    const grants = await WorkspaceMember.find({ userId: e._id }).lean();
+    assert.deepEqual(grants.map((g) => String(g.workspaceId)).sort(), [String(w1._id), String(w2._id)].sort());
+    assert.equal((await Workspace.findById(w2._id).lean()).members.length, 0);
+  });
+
+  test('a membership that existed before the run is still skipped', async () => {
+    const o = await user('owner');
+    const e = await user('existing');
+    const a = await org(o._id, 'agency');
+    await member(a, e, 'editor', 'assigned');
+    await ws(a._id, o._id, 'Client one', { members: [{ userId: e._id, email: e.email }] });
+    await ws(a._id, o._id, 'Client two', { members: [{ userId: e._id, email: e.email }] });
+    const applied = await migrateLegacyWorkspaceMembers({ apply: true, log: () => {} });
+    assert.equal(applied.counts.alreadyMember, 2);
+    assert.equal(await WorkspaceMember.countDocuments({ userId: e._id }), 0);
+  });
+});
+
 describe('scripts/migrateMovedWorkspaceRows.js (LIFE-4)', () => {
   test('dry run reports; --apply re-homes stale rows and grants, reports live client subs, is idempotent', async () => {
     const o = await user('owner');
@@ -292,7 +328,7 @@ describe('scripts/migrateMovedWorkspaceRows.js (LIFE-4)', () => {
 });
 
 describe('scripts/migrateOrglessWorkspaces.js (D3)', () => {
-  test('adopts into the creator\'s own org, locks when the creator owns none', async () => {
+  test('adopts into the creator\'s own org, leaves it org-less and unlocked when the creator owns none (R1-7)', async () => {
     const o = await user('owner');
     const invited = await user('invited');
     const home = await org(o._id, 'home', { isPersonal: true });
@@ -300,14 +336,14 @@ describe('scripts/migrateOrglessWorkspaces.js (D3)', () => {
     const w2 = await ws(null, invited._id, 'Invitee made');
 
     const dry = await migrateOrglessWorkspaces({ log: () => {} });
-    assert.deepEqual([dry.counts.adopted, dry.counts.locked], [1, 1]);
+    assert.deepEqual([dry.counts.adopted, dry.counts.left], [1, 1]);
     assert.equal((await Workspace.findById(w1._id).lean()).organizationId, null, 'dry run writes nothing');
 
     await migrateOrglessWorkspaces({ apply: true, log: () => {} });
     assert.equal(String((await Workspace.findById(w1._id).lean()).organizationId), String(home._id));
-    const locked = await Workspace.findById(w2._id).lean();
-    assert.equal(locked.organizationId, null);
-    assert.equal(locked.locked, true);
+    const left = await Workspace.findById(w2._id).lean();
+    assert.equal(left.organizationId, null);
+    assert.notEqual(left.locked, true, 'not locked: a later org adopts it usable');
   });
 });
 

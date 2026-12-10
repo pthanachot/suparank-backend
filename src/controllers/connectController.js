@@ -145,7 +145,9 @@ const startConnectOnboarding = async (req, res) => {
       return res.json({ url: link.url });
     } catch (err) {
       console.error('[connect] onboarding link failed:', err.message);
-      if (org.stripeConnectAccountId && clientBilling.isAccountAccessError(err)) {
+      // R3-6: only a confirmed loss of access (explicit Stripe signal AND a
+      // working platform key) resets the link. A bad platform key is a 503.
+      if (org.stripeConnectAccountId && (await clientBilling.confirmAccountLost(err))) {
         // SAAS-10: the agency removed the platform from this account. Reset the
         // link so the next click starts a fresh onboarding.
         await clientBilling.handleAccountDeauthorized(org, { source: 'onboard' });
@@ -175,9 +177,11 @@ const getConnectStatus = async (req, res) => {
       account = await stripeService.stripe.accounts.retrieve(org.stripeConnectAccountId);
     } catch (err) {
       console.error('[connect] account retrieve failed:', err.message);
-      if (clientBilling.isAccountAccessError(err)) {
+      if (await clientBilling.confirmAccountLost(err)) {
         // SAAS-10: we lost access (the agency removed the platform). Reset
         // locally so the page offers a fresh connect instead of a dead end.
+        // R3-6: a platform key failure (401, restricted key 403) never gets
+        // here: confirmAccountLost needs an explicit signal and a working key.
         await clientBilling.handleAccountDeauthorized(org, { source: 'status' });
         return res.json({ connected: false, reset: true });
       }

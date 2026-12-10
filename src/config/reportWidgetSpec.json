@@ -1,5 +1,6 @@
 {
   "schemaVersion": 1,
+  "editorSchema": 2,
   "formats": {
     "a4-portrait": {
       "width": 794,
@@ -31,7 +32,9 @@
     "maxDesignsPerWorkspace": 50,
     "nameMax": 120,
     "pageNameMax": 60,
-    "idPattern": "^[A-Za-z0-9_-]{1,40}$"
+    "idPattern": "^[A-Za-z0-9_-]{1,40}$",
+    "blockNameMax": 60,
+    "maxGuidesPerPage": 20
   },
   "colorPattern": "^(accent|accent-soft|ink|muted|line|subtle|white|transparent|#[0-9A-Fa-f]{6})$",
   "fonts": [
@@ -111,7 +114,8 @@
           "values": [
             "sm",
             "md",
-            "lg"
+            "lg",
+            "xl"
           ],
           "default": "md"
         },
@@ -127,6 +131,16 @@
         "color": {
           "kind": "color",
           "default": "ink"
+        },
+        "weight": {
+          "kind": "enum",
+          "values": [
+            "regular",
+            "medium",
+            "semibold",
+            "bold"
+          ],
+          "default": "regular"
         }
       }
     },
@@ -197,6 +211,12 @@
           "min": 0,
           "max": 48,
           "default": 0
+        },
+        "opacity": {
+          "kind": "int",
+          "min": 0,
+          "max": 100,
+          "default": 100
         }
       }
     },
@@ -221,6 +241,34 @@
           "min": 0,
           "max": 100,
           "default": 100
+        },
+        "kind": {
+          "kind": "enum",
+          "values": [
+            "rect",
+            "ellipse"
+          ],
+          "default": "rect"
+        },
+        "stroke": {
+          "kind": "color",
+          "default": "line"
+        },
+        "strokeWidth": {
+          "kind": "int",
+          "min": 0,
+          "max": 16,
+          "default": 0
+        },
+        "shadow": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "sm",
+            "md",
+            "lg"
+          ],
+          "default": "none"
         }
       }
     },
@@ -247,6 +295,25 @@
             "vertical"
           ],
           "default": "horizontal"
+        },
+        "lineStyle": {
+          "kind": "enum",
+          "values": [
+            "solid",
+            "dashed",
+            "dotted"
+          ],
+          "default": "solid"
+        },
+        "arrow": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "end",
+            "start",
+            "both"
+          ],
+          "default": "none"
         }
       }
     },
@@ -735,6 +802,82 @@
             "filled"
           ],
           "default": "none"
+        }
+      }
+    },
+    "icon": {
+      "defaultW": 48,
+      "defaultH": 48,
+      "minW": 12,
+      "minH": 12,
+      "props": {
+        "glyph": {
+          "kind": "enum",
+          "values": [
+            "trending-up",
+            "trending-down",
+            "arrow-up-right",
+            "arrow-down-right",
+            "arrow-right",
+            "check-circle",
+            "x-circle",
+            "alert-triangle",
+            "info",
+            "star",
+            "trophy",
+            "target",
+            "zap",
+            "rocket",
+            "lightbulb",
+            "flag",
+            "search",
+            "globe",
+            "link",
+            "mail",
+            "calendar",
+            "clock",
+            "users",
+            "user",
+            "bar-chart",
+            "line-chart",
+            "pie-chart",
+            "sparkles",
+            "bot",
+            "message-square",
+            "file-text",
+            "eye",
+            "mouse-pointer",
+            "shield-check",
+            "thumbs-up",
+            "heart"
+          ],
+          "default": "trending-up"
+        },
+        "color": {
+          "kind": "color",
+          "default": "accent"
+        },
+        "weight": {
+          "kind": "enum",
+          "values": [
+            "light",
+            "regular",
+            "bold"
+          ],
+          "default": "regular"
+        },
+        "container": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "circle",
+            "rounded"
+          ],
+          "default": "none"
+        },
+        "containerColor": {
+          "kind": "color",
+          "default": "accent-soft"
         }
       }
     }

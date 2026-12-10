@@ -221,14 +221,23 @@ function _time(d) {
   return d ? new Date(d).getTime() : null;
 }
 
-/** Same snapshot, same note, same design at the same version. */
+/**
+ * Same snapshot, same note, same design showing the same pages. When both
+ * bindings carry `designSig` (the design's public signature) it decides, so
+ * an edit no client can see (a guide, a layer name, a group, a lock) keeps
+ * an approval. Otherwise the design version must match: the reviewed binding
+ * from approveDelivery (the page sends a version) and approvals stamped
+ * before designSig existed.
+ */
 function bindingMatches(a, b) {
   if (!a || !b) return false;
   return (
     _time(a.snapshotGeneratedAt) === _time(b.snapshotGeneratedAt) &&
     (a.commentaryHash || null) === (b.commentaryHash || null) &&
     String(a.designId || '') === String(b.designId || '') &&
-    (a.designVersion ?? null) === (b.designVersion ?? null)
+    (typeof a.designSig === 'string' && typeof b.designSig === 'string'
+      ? a.designSig === b.designSig
+      : (a.designVersion ?? null) === (b.designVersion ?? null))
   );
 }
 
@@ -306,23 +315,27 @@ async function _orgIsPaid(orgId) {
 
 /**
  * What a send would deliver right now: the snapshot's generatedAt, its
- * note's hash, and the workspace's default design (id + version). A failed
- * design lookup throws: the phase retries rather than binding the wrong
- * layout.
+ * note's hash, and the workspace's default design (id, version and public
+ * signature, see bindingMatches). A failed design lookup throws: the phase
+ * retries rather than binding the wrong layout.
  */
 async function currentBinding(workspaceId, snapshot) {
   let designId = await reportDesignService.getDefaultDesignId(workspaceId);
   let designVersion = null;
+  let designSig = null;
   if (designId) {
-    const design = await ReportDesign.findOne({ _id: designId, workspaceId }).select('version').lean();
-    if (design) designVersion = typeof design.version === 'number' ? design.version : 1;
-    else designId = null;
+    const design = await ReportDesign.findOne({ _id: designId, workspaceId }).select('version doc').lean();
+    if (design) {
+      designVersion = typeof design.version === 'number' ? design.version : 1;
+      designSig = reportDesignService.publicSignature(design.doc);
+    } else designId = null;
   }
   return {
     snapshotGeneratedAt: snapshot.generatedAt,
     commentaryHash: reportEmailService.commentaryHash(snapshot.data && snapshot.data.commentary),
     designId: designId || null,
     designVersion,
+    designSig,
   };
 }
 

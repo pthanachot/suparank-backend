@@ -38,18 +38,21 @@ const str = (v) => (typeof v === 'string' ? v : '');
  * campaign leaking into a third party's analytics, and the signature only ever
  * covered the original URL.
  *
- * NEWSLETTER_URL is phase 3's own newsletter origin (unset today, which is why
- * this reads it per call rather than at require time). FRONTEND_URL is the
- * legacy name appUrl() already falls back to; both are listed because either
- * may name the site while the other names nothing.
+ * The site is APP_URL (via appUrl()) and FRONTEND_URL, the legacy name
+ * appUrl() falls back to; both are listed because either may name the site
+ * while the other names nothing. Each host also counts with and without
+ * `www.`, because authors paste either form and both reach the same site.
+ * Read per call, not at require time, so the env is always current.
  */
 function ourHostnames() {
   const out = new Set();
-  for (const raw of [appUrl(), process.env.NEWSLETTER_URL, process.env.FRONTEND_URL]) {
+  for (const raw of [appUrl(), process.env.FRONTEND_URL]) {
     const v = str(raw).trim();
     if (!v) continue;
     try {
-      out.add(new URL(v).hostname.toLowerCase());
+      const host = new URL(v).hostname.toLowerCase();
+      out.add(host);
+      out.add(host.startsWith('www.') ? host.slice(4) : `www.${host}`);
     } catch {
       // A misconfigured env var must not make every click redirect fail.
     }

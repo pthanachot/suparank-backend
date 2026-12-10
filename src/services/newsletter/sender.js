@@ -48,7 +48,8 @@ const BUDGET_WINDOW_MS = 60 * 1000;
 const STALE_MS = 10 * 60 * 1000;
 const CHUNK = 1000;
 const STATUS_RECHECK_MS = 1000;
-const MESSAGE_ID_DOMAIN = 'newsletter.suparank.ai';
+// Same domain as the From address (newsletter@suparank.ai).
+const MESSAGE_ID_DOMAIN = 'suparank.ai';
 const STALE_ERROR = 'Interrupted. Not retried to avoid a duplicate email.';
 
 let running = false;

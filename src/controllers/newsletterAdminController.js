@@ -62,33 +62,6 @@ function serializeSettings(s) {
   return out;
 }
 
-/**
- * Where the newsletter's own sending domain stands, for the Settings panel and
- * the Overview checklist. Reported, never enforced: sending is not blocked on
- * it. `newsletterUrl` is the origin emailed links are built on, which moves
- * only when NEWSLETTER_URL names a different host. The Brevo webhook URL is
- * NOT part of this: it stays on the app origin for good (see links.js).
- */
-function sendingDomainSetup(settings) {
-  const s = settingsService.resolveSendingDomain(settings);
-  return {
-    fromEmail: s.fromEmail,
-    domain: s.domain,
-    transactionalDomain: s.transactionalDomain,
-    separate: s.separate,
-    configured: s.configured,
-    newsletterUrl: links.newsletterOrigin(),
-    linksOnOwnDomain: links.linksOnOwnDomain(),
-    // Which backend env vars of the setup steps are already in place. The
-    // frontend one (NEXT_PUBLIC_NEWSLETTER_HOST) is inlined at build time, so
-    // only the frontend can report on it.
-    envSet: {
-      newsletterUrl: links.newsletterUrlConfigured(),
-      emailFrom: s.envFromEmailSet,
-    },
-  };
-}
-
 function buildSetup(settings) {
   let webhookUrl = null;
   try {
@@ -103,7 +76,6 @@ function buildSetup(settings) {
     emailEnabled: system.emailNotificationsEnabled !== false,
     webhookUrl,
     fromAddress: settingsService.resolveFromEmail(settings),
-    sendingDomain: sendingDomainSetup(settings),
   };
 }
 

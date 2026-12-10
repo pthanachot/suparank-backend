@@ -170,16 +170,7 @@ describe('settings', () => {
     assert.equal(g.body.settings.name, 'The SupaRank Newsletter');
     assert.equal(g.body.settings._id, undefined);
     assert.equal(g.body.settings.key, undefined);
-    // sendingDomain: own-domain state for the Settings panel (its own shape is
-    // pinned in tests/newsletter/sendingDomain.test.js).
-    assert.deepEqual(Object.keys(g.body.setup).sort(), [
-      'emailEnabled',
-      'fromAddress',
-      'postalAddress',
-      'sendingDomain',
-      'smtpConfigured',
-      'webhookUrl',
-    ]);
+    assert.deepEqual(Object.keys(g.body.setup).sort(), ['emailEnabled', 'fromAddress', 'postalAddress', 'smtpConfigured', 'webhookUrl']);
     assert.equal(g.body.setup.postalAddress, false);
     assert.equal(g.body.setup.smtpConfigured, true);
     assert.equal(g.body.setup.emailEnabled, true);
@@ -290,7 +281,7 @@ describe('campaign flow end to end', () => {
     await waitFor(async () => (await NewsletterCampaign.findById(id).lean()).status === 'sent');
     assert.equal(outbox.length, 3);
     assert.deepEqual(outbox.map((m) => m.to).sort(), subs.map((s) => s.email).sort());
-    assert.ok(outbox.every((m) => m.headers['List-Unsubscribe'] && /^<[a-f0-9]{24}@newsletter\.suparank\.ai>$/.test(m.messageId)));
+    assert.ok(outbox.every((m) => m.headers['List-Unsubscribe'] && /^<[a-f0-9]{24}@suparank\.ai>$/.test(m.messageId)));
 
     // Real tracking (BE-A) feeding the report: a click (implies an open), an
     // open, and a Brevo hard bounce matched by the Message-ID we sent.

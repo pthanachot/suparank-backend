@@ -98,7 +98,6 @@ after(async () => {
 beforeEach(async () => {
   await db.clear();
   sent.length = 0;
-  delete process.env.NEWSLETTER_URL;
   process.env.APP_URL = 'https://app.test';
   googleUser = { email: 'g@example.com', name: 'G', picture: '', googleId: 'gid-1' };
 });
@@ -118,26 +117,36 @@ const ID = '507f1f77bcf86cd799439011';
    ────────────────────────────────────────────────────────────────── */
 
 describe('attribution service: which hosts we may decorate', () => {
-  it('our own hosts come from APP_URL, NEWSLETTER_URL and FRONTEND_URL', () => {
-    process.env.NEWSLETTER_URL = 'https://newsletter.suparank.ai';
+  it('our own hosts come from APP_URL, with and without www', () => {
     const hosts = attribution.ourHostnames();
     assert.ok(hosts.has('app.test'));
-    assert.ok(hosts.has('newsletter.suparank.ai'));
+    assert.ok(hosts.has('www.app.test'));
     assert.ok(attribution.isOwnUrl('https://app.test/pricing'));
-    assert.ok(attribution.isOwnUrl('https://newsletter.suparank.ai/issues/x'));
+    assert.ok(attribution.isOwnUrl('https://www.app.test/pricing'));
     assert.equal(attribution.isOwnUrl('https://example.com/'), false);
+    assert.equal(attribution.isOwnUrl('https://sub.app.test/'), false);
   });
 
-  it('unset NEWSLETTER_URL changes nothing (phase 3 is dark until configured)', () => {
-    delete process.env.NEWSLETTER_URL;
-    assert.deepEqual([...attribution.ourHostnames()], ['app.test']);
-    assert.equal(attribution.isOwnUrl('https://newsletter.suparank.ai/'), false);
+  it('a www APP_URL also covers the bare domain', () => {
+    process.env.APP_URL = 'https://www.site.test';
+    try {
+      assert.ok(attribution.isOwnUrl('https://site.test/x'));
+      assert.ok(attribution.isOwnUrl('https://www.site.test/x'));
+    } finally {
+      process.env.APP_URL = 'https://app.test';
+    }
   });
 
-  it('a malformed env var is ignored instead of breaking every click', () => {
-    process.env.NEWSLETTER_URL = 'not a url';
-    assert.ok(attribution.ourHostnames().has('app.test'));
-    assert.ok(attribution.isOwnUrl('https://app.test/x'));
+  it('a malformed FRONTEND_URL is ignored instead of breaking every click', () => {
+    const prev = process.env.FRONTEND_URL;
+    process.env.FRONTEND_URL = 'not a url';
+    try {
+      assert.ok(attribution.ourHostnames().has('app.test'));
+      assert.ok(attribution.isOwnUrl('https://app.test/x'));
+    } finally {
+      if (prev === undefined) delete process.env.FRONTEND_URL;
+      else process.env.FRONTEND_URL = prev;
+    }
   });
 
   it('non http(s) and unparseable targets are never ours', () => {
@@ -263,10 +272,9 @@ describe('click redirect carries the campaign tag', () => {
     assert.equal(loc.searchParams.get('utm_medium'), 'email');
   });
 
-  it('the newsletter host counts as ours once NEWSLETTER_URL is set', async () => {
-    process.env.NEWSLETTER_URL = 'https://newsletter.suparank.ai';
+  it('a www link to our own site is tagged too', async () => {
     const { camp, send } = await seed();
-    const target = 'https://newsletter.suparank.ai/issues/hello';
+    const target = 'https://www.app.test/pricing';
     const res = await fetch(`${base}${clickPath(String(send._id), target)}`, { redirect: 'manual' });
     assert.equal(new URL(res.headers.get('location')).searchParams.get('nl_c'), String(camp._id));
   });

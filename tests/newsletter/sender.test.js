@@ -142,7 +142,7 @@ describe('sender.tick: end to end', () => {
       const sendId = String(row._id);
       assert.equal(row.status, 'sent');
       assert.ok(row.sentAt instanceof Date);
-      assert.equal(row.messageId, `<${sendId}@newsletter.suparank.ai>`);
+      assert.equal(row.messageId, `<${sendId}@suparank.ai>`);
       assert.equal(mail.messageId, row.messageId);
       assert.equal(mail.fromName, 'SupaRank News');
       assert.equal(mail.fromEmail, 'news@suparank.ai');

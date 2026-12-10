@@ -22,7 +22,6 @@ const AiTrackerPrompt = require('../models/AiTrackerPrompt');
 const AiTrackerScan = require('../models/AiTrackerScan');
 const AgentUsageLog = require('../models/AgentUsageLog');
 const KeywordResearchHistory = require('../models/KeywordResearchHistory');
-const Site = require('../models/Site');
 const Sitemap = require('../models/Sitemap');
 const CrawlPage = require('../models/CrawlPage');
 const SitemapRunSnapshot = require('../models/SitemapRunSnapshot');
@@ -32,6 +31,7 @@ const BrandVoiceTestLog = require('../models/BrandVoiceTestLog');
 const Avatar = require('../models/Avatar');
 const BrandVoice = require('../models/BrandVoice');
 const creditService = require('../services/creditService');
+const gscPurge = require('../services/gscPurge');
 const tierService = require('../services/tierService');
 const Stripe = require('stripe');
 const STRIPE_API_VERSION = require('../config/stripeApiVersion');
@@ -1726,13 +1726,14 @@ async function cascadeDeleteWorkspaces(workspaceIds) {
     await SitemapRunSnapshot.deleteMany({ sitemapId: { $in: sitemapIds } });
   }
 
-  // Delete workspace-level data
+  // Delete workspace-level data. Search Console rows (Site, GscPeriodStat,
+  // Opportunity, ContentOutcome) go through gscPurge, which never throws.
   await Promise.all([
     AiTracker.deleteMany({ workspaceId: { $in: workspaceIds } }),
     Content.deleteMany({ workspaceId: { $in: workspaceIds } }),
     AgentUsageLog.deleteMany({ workspaceId: { $in: workspaceIds } }),
     KeywordResearchHistory.deleteMany({ workspaceId: { $in: workspaceIds } }),
-    Site.deleteMany({ workspaceId: { $in: workspaceIds } }),
+    gscPurge.deleteWorkspaceGscData(workspaceIds),
     Sitemap.deleteMany({ workspaceId: { $in: workspaceIds } }),
   ]);
 
@@ -1761,6 +1762,13 @@ async function cascadeDeleteOrganization(orgId) {
     else console.log(`[admin] Stripe subscription ${sub.stripeSubscriptionId} canceled for org ${orgId}`);
   }
 
+  // Search Console: revoke the Google grant (shared-account rule), then delete
+  // the connection, sites, period rows and GSC-derived rows. Runs before the
+  // workspaces go because Opportunity/ContentOutcome are found by workspace.
+  const gscCounts = await gscPurge.deleteOrgGscData(orgId);
+  counts.gscConnections = gscCounts.gscConnections || 0;
+  counts.gscGrantRevoked = !!gscCounts.gscGrantRevoked;
+
   // Cascade-delete workspaces
   const workspaces = await Workspace.find({ organizationId: orgId }).select('_id').lean();
   const wsIds = workspaces.map((w) => w._id);
@@ -1774,7 +1782,9 @@ async function cascadeDeleteOrganization(orgId) {
     Credit.deleteMany({ organizationId: orgId }),
     CreditTransaction.deleteMany({ organizationId: orgId }),
     UsageTracker.deleteMany({ organizationId: orgId }),
-    Site.deleteMany({ organizationId: orgId }),
+    // No Site.deleteMany by org id here: deleteOrgGscData above already
+    // deleted the org's sites and re-homed (or kept) the sites of workspaces
+    // moved to another org before the N2 fix.
   ]);
   counts.members = membersResult.deletedCount;
 

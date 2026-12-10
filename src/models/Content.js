@@ -224,6 +224,23 @@ const contentSchema = new mongoose.Schema(
       siteId: { type: mongoose.Schema.Types.ObjectId, ref: 'Site', default: null },
       dateRange: { type: String, default: '' },
       snapshotAt: { type: Date, default: null },
+      // Sites fix W9: the query and page the start position belongs to, so
+      // the movement check never compares two different keywords.
+      keyword: { type: String, default: '' },
+      page: { type: String, default: '' },
+      // Sites fix L10: the property, so a removed and re-added site (new
+      // _id) still resolves.
+      gscPropertyId: { type: String, default: '' },
+      // Sites fix D14: positionAtStart is read by the SERVER at snapshot
+      // time over the same 7-day window the movement check uses (dateRange
+      // '7d'); these are that window's dates (YYYY-MM-DD). Empty on legacy
+      // snapshots, whose start was a client-sent average over dateRange.
+      windowStart: { type: String, default: '' },
+      windowEnd: { type: String, default: '' },
+      // Why positionAtStart is null ('' when it is set): 'storage_off',
+      // 'no_site', 'not_connected', 'needs_reconnect', 'not_ranking',
+      // 'no_keyword', 'timeout' or a decision-8 GSC code.
+      positionReason: { type: String, default: '' },
     },
     // The live URL where this content is published (set at export or in content
     // settings). Enables GSC "decay" opportunities (Rec 15): declining Search

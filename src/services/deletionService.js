@@ -40,6 +40,8 @@ const WorkspaceMember = require('../models/WorkspaceMember');
 const ClientSubscription = require('../models/ClientSubscription');
 const Site = require('../models/Site');
 const GscPeriodStat = require('../models/GscPeriodStat');
+const Opportunity = require('../models/Opportunity');
+const ContentOutcome = require('../models/ContentOutcome');
 const Sitemap = require('../models/Sitemap');
 const CrawlPage = require('../models/CrawlPage');
 const SitemapRunSnapshot = require('../models/SitemapRunSnapshot');
@@ -70,6 +72,7 @@ const flagService = require('./flagService');
 const auditService = require('./auditService');
 const stripeService = require('./stripeService');
 const cloudflareService = require('./cloudflareService');
+const gscPurge = require('./gscPurge');
 
 const LIVE_SUB_STATUSES = ['active', 'trialing', 'past_due', 'incomplete', 'paused'];
 const MAX_PURGES_PER_RUN = 25; // bound one cron pass; overdue tail defers to following nights
@@ -251,6 +254,9 @@ async function deleteWorkspaceData(workspaceId, counts = {}) {
   await _del(counts, 'clientSubscriptions', ClientSubscription, { workspaceId });
   await _del(counts, 'sites', Site, { workspaceId });
   await _del(counts, 'gscPeriodStats', GscPeriodStat, { workspaceId });
+  // GSC-derived rows (queries, positions, clicks) keyed by workspace.
+  await _del(counts, 'opportunities', Opportunity, { workspaceId });
+  await _del(counts, 'contentOutcomes', ContentOutcome, { workspaceId });
   // BrandVoice & Avatar are scoped by `workspace`, NOT `workspaceId`.
   await _del(counts, 'brandVoices', BrandVoice, { workspace: workspaceId });
   await _del(counts, 'avatars', Avatar, { workspace: workspaceId });
@@ -291,6 +297,9 @@ async function deleteOrgData(orgId, counts = {}) {
   await _del(counts, 'credits', Credit, { organizationId: orgId });
   await _del(counts, 'creditTransactions', CreditTransaction, { organizationId: orgId });
   await _del(counts, 'domains', Domain, { organizationId: orgId });
+  // Revoke the Google grant before the token row goes (decision 19; skipped at
+  // Google when another org's connection shares the account). Never throws.
+  counts.gscGrantRevoked = await gscPurge.revokeOrgGrant(orgId);
   await _del(counts, 'gscConnections', GscConnection, { organizationId: orgId });
   await _del(counts, 'invites', Invite, { organizationId: orgId });
   await _del(counts, 'orgMembers', OrgMember, { organizationId: orgId });
@@ -302,8 +311,9 @@ async function deleteOrgData(orgId, counts = {}) {
   await _del(counts, 'clientSubscriptions', ClientSubscription, { organizationId: orgId });
   await _del(counts, 'reportSnapshots', ReportSnapshot, { organizationId: orgId });
   await _del(counts, 'reportShares', ReportShare, { organizationId: orgId });
-  await _del(counts, 'sites', Site, { organizationId: orgId });
-  await _del(counts, 'gscPeriodStats', GscPeriodStat, { organizationId: orgId });
+  // Sites and period rows still marked with this org: a workspace moved to
+  // another org before the N2 fix keeps its rows (re-homed to that org).
+  await gscPurge.deleteOrgSites(orgId, counts);
   // CrawlPage is scoped by sitemapId, so collect ids BEFORE the org-level Sitemap
   // sweep — any sitemap reached here (rather than by the per-workspace pass, e.g.
   // one whose workspaceId no longer maps to a live workspace) would otherwise

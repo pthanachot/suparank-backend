@@ -58,6 +58,10 @@ async function finalizeAccountDeletion(user, { personalOrg, notify = true } = {}
   await WorkspaceMember.deleteMany({ userId: user._id });
 
   if (org) {
+    // Search Console first (Sites fix, decision 19): revoke the Google grant
+    // (shared-account rule) and delete the connection, sites, period rows and
+    // GSC-derived rows while the workspace ids are still known. Never throws.
+    await require('./gscPurge').deleteOrgGscData(org._id);
     // Members of the deleted personal org would otherwise keep a dangling
     // membership that blocks their own org self-heal.
     await OrgMember.deleteMany({ organizationId: org._id });

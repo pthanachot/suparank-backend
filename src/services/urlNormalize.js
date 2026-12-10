@@ -34,6 +34,36 @@ function normalizeUrl(raw) {
 }
 
 /**
+ * matchKey: a loose key for "is this the same page" checks between GSC page
+ * URLs and stored article URLs (Sites fix W3). Built on normalizeUrl, then
+ * drops the scheme and a leading "www." from the host, so
+ * https://www.example.com/blog/post/ and example.com/blog/post give the same
+ * key ("example.com/blog/post"). The path keeps its case; kept query params
+ * stay. A bare domain without a scheme is accepted. Returns '' for empty or
+ * unparseable input. Use for matching only; store and display normalizeUrl.
+ */
+function matchKey(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  let s = raw.trim();
+  if (!s) return '';
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = `https://${s}`;
+  const norm = normalizeUrl(s);
+  if (!norm) return '';
+  let u;
+  try {
+    u = new URL(norm);
+  } catch {
+    return '';
+  }
+  if (!/^https?:$/.test(u.protocol)) return '';
+  const host = u.hostname.replace(/^www\./, '');
+  if (!host) return '';
+  const port = u.port ? `:${u.port}` : '';
+  const path = u.pathname === '/' ? '' : u.pathname;
+  return `${host}${port}${path}${u.search}`;
+}
+
+/**
  * QA B85: validate the Published URL a writer saves. Accepts an empty value
  * (clears the field) or an absolute http(s) URL with a real host. A bare
  * domain ("example.com/post") is what people naturally type, so it gets
@@ -78,4 +108,4 @@ function isUnchangedPublishedUrl(submitted, storedDoc) {
   return stored !== '' && submitted.trim() === stored.trim();
 }
 
-module.exports = { normalizeUrl, normalizePublishedUrl, isUnchangedPublishedUrl };
+module.exports = { normalizeUrl, matchKey, normalizePublishedUrl, isUnchangedPublishedUrl };

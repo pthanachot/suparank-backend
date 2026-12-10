@@ -18,6 +18,7 @@ const flagService = require('../src/services/flagService');
 const auditService = require('../src/services/auditService');
 const stripeService = require('../src/services/stripeService');
 const cloudflareService = require('../src/services/cloudflareService');
+const gscPurge = require('../src/services/gscPurge');
 
 const Organization = require('../src/models/Organization');
 const Workspace = require('../src/models/Workspace');
@@ -38,6 +39,9 @@ const DELETE_MODELS = {
   WorkspaceMember: require('../src/models/WorkspaceMember'),
   ClientSubscription,
   Site: require('../src/models/Site'),
+  // Sites fix pass 2026-12-10 (decision 19): GSC-derived rows per workspace
+  Opportunity: require('../src/models/Opportunity'),
+  ContentOutcome: require('../src/models/ContentOutcome'),
   Sitemap,
   CrawlPage: require('../src/models/CrawlPage'),
   BrandVoice: require('../src/models/BrandVoice'),
@@ -131,6 +135,10 @@ beforeEach(() => {
   stripeService.stripe = { subscriptions: { cancel: async (id, opts) => { calls.stripeCancels.push({ id, connected: !!opts }); } } };
   cloudflareService.isConfigured = () => true;
   cloudflareService.deleteCustomHostname = async (id) => { calls.cfDeletes.push(id); };
+
+  // Google grant revoke (decision 19): recorded in the same order list as the deletes
+  origs.revokeOrgGrant = gscPurge.revokeOrgGrant;
+  gscPurge.revokeOrgGrant = async (orgId) => { deletes.push({ name: 'revokeOrgGrant', filter: orgId }); return true; };
 });
 
 afterEach(() => {
@@ -146,6 +154,7 @@ afterEach(() => {
   flagService.isFlagLive = origs.flag; auditService.record = origs.audit;
   stripeService.connectedAccountOptions = origs.connOpts; stripeService.stripe = origs.stripe;
   cloudflareService.isConfigured = origs.cfConfigured; cloudflareService.deleteCustomHostname = origs.cfDelete;
+  gscPurge.revokeOrgGrant = origs.revokeOrgGrant;
 });
 
 const deletedNames = () => deletes.map((d) => d.name);
@@ -160,6 +169,7 @@ describe('deleteWorkspaceData', () => {
       'WorkspaceUsageTracker', 'WorkspaceMember', 'ClientSubscription', 'Site', 'Sitemap',
       'BrandVoice', 'Avatar', 'AiTracker', 'Invite', 'Workspace',
       'AiThread', // Threads P5
+      'Opportunity', 'ContentOutcome', // Sites fix 2026-12-10: GSC-derived rows
     ]) {
       assert.ok(n.includes(expected), `expected ${expected} to be deleted`);
     }
@@ -249,6 +259,10 @@ describe('deleteOrgData', () => {
     assert.equal(deletes.filter((d) => d.name === 'Workspace').length, 2);
     assert.deepEqual(filterFor('Organization'), { _id: 'org1' });
     assert.equal(counts.organization, 1);
+    // Sites fix 2026-12-10 (L2): the Google grant is revoked BEFORE the token row goes
+    assert.equal(filterFor('revokeOrgGrant'), 'org1');
+    assert.ok(n.indexOf('revokeOrgGrant') < n.indexOf('GscConnection'), 'revoke before the token row is deleted');
+    assert.equal(counts.gscGrantRevoked, true);
   });
 
   it('removes Cloudflare hostnames before deleting Domain records', async () => {

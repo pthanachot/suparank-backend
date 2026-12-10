@@ -603,7 +603,7 @@ describe('reportService.generateSnapshot', () => {
     state.contentTotal = 5;
     state.trackerFindError = new Error('tracker collection unavailable');
     state.sites = [
-      { url: 'https://acme.com', snapshotStats: { clicks: 10, impressions: 200, ctr: 5, position: 3, updatedAt: new Date() } },
+      { url: 'https://acme.com', snapshotStats: { clicks: 10, impressions: 200, ctr: 5, position: 3, updatedAt: new Date('2026-06-28T00:00:00Z') } },
     ];
 
     const snapshot = await reportService.generateSnapshot(state.workspace._id, '2026-06');
@@ -663,8 +663,11 @@ describe('reportService period-scoped GSC', () => {
     assert.equal(data.gsc.sites, 2);
     assert.equal(data.gsc.clicks, 150);
     assert.equal(data.gsc.impressions, 4000);
-    assert.equal(data.gsc.avgCtr, 3.5);
-    assert.equal(data.gsc.avgPosition, 10);
+    // Sites fix W7: CTR from the summed totals (150 / 4000), position weighted
+    // by impressions ((8*3000 + 12*1000) / 4000). This test used to pin the
+    // unweighted per-site means (3.5 and 10).
+    assert.equal(data.gsc.avgCtr, 3.75);
+    assert.equal(data.gsc.avgPosition, 9);
     assert.equal(data.gsc.updatedAt.toISOString(), '2026-07-03T00:00:00.000Z');
     // Coverage = MIN rangeEnd — the date through which every site is complete
     assert.equal(data.gsc.dataThrough, '2026-06-27');
@@ -688,7 +691,7 @@ describe('reportService period-scoped GSC', () => {
   it('falls back to snapshotStats flagged approximate when no period rows exist', async () => {
     state.gscPeriodRows = [];
     state.sites = [
-      { url: 'https://acme.com', snapshotStats: { clicks: 10, impressions: 200, ctr: 5, position: 3, updatedAt: new Date() } },
+      { url: 'https://acme.com', snapshotStats: { clicks: 10, impressions: 200, ctr: 5, position: 3, updatedAt: new Date('2026-06-28T00:00:00Z') } },
     ];
 
     const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
@@ -1390,7 +1393,7 @@ describe('reportService trend + deltas + recommendations (Phase 4)', () => {
     // Current month falls back to snapshotStats (approximate) while a real
     // previous-month row exists — comparing them would fabricate a trend.
     state.sites = [
-      { url: 'https://acme.com', snapshotStats: { clicks: 10, impressions: 200, ctr: 5, position: 3, updatedAt: new Date() } },
+      { url: 'https://acme.com', snapshotStats: { clicks: 10, impressions: 200, ctr: 5, position: 3, updatedAt: new Date('2026-06-28T00:00:00Z') } },
     ];
     state.gscPeriodRowsByPeriod = {
       '2026-06': [],

@@ -97,6 +97,10 @@ const avatarSchema = new mongoose.Schema(
     previewVoiceId: { type: String },
     previewVoiceName: { type: String },
     active: { type: Boolean, default: true },
+    // CE10 Major 8: when the writer was last switched on. New articles start
+    // with the writer switched on most recently (contentVoice.findDefaultAvatar);
+    // a writer never toggled counts from createdAt (it starts switched on).
+    activatedAt: { type: Date },
     // Counts saves of the editor's persona fields (round 3, two-tabs check):
     // a save names the revision it was edited from and gets 409
     // AVATAR_CHANGED when someone saved since. Uploads, samples and the active

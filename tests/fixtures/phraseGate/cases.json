@@ -1,5 +1,5 @@
 {
- "_comment": "Shared phrase gate parity fixture. The SAME file lives at engine/internal/nlp/testdata/phrase_gate_cases.json and backend/tests/fixtures/phraseGate/cases.json; both gates must agree with every row. Edit one, copy to the other (the backend test fails when the copies differ).",
+ "_comment": "Shared phrase gate parity fixture. The SAME file lives at engine/internal/nlp/testdata/phrase_gate_cases.json and backend/tests/fixtures/phraseGate/cases.json; both gates must agree with every row. Edit one, copy to the other (the backend test fails when the copies differ). Optional \"secondary\" lists the other target keywords (passed to the gate as secondaries).",
  "cases": [
   {
    "term": "briefs ensure",
@@ -1491,6 +1491,318 @@
    "keyword": "image seo",
    "keep": true,
    "topic": "seo"
+  },
+  {
+   "term": "ai flashcards vs",
+   "lang": "en",
+   "keyword": "ai flashcards vs traditional flashcards",
+   "keep": false,
+   "topic": "ce10"
+  },
+  {
+   "term": "flashcards vs traditional",
+   "lang": "en",
+   "keyword": "ai flashcards vs traditional flashcards",
+   "keep": false,
+   "topic": "ce10"
+  },
+  {
+   "term": "vs traditional flashcards",
+   "lang": "en",
+   "keyword": "ai flashcards vs traditional flashcards",
+   "keep": false,
+   "topic": "ce10"
+  },
+  {
+   "term": "ai flashcards vs traditional flashcards",
+   "lang": "en",
+   "keyword": "ai flashcards vs traditional flashcards",
+   "keep": true,
+   "topic": "ce10"
+  },
+  {
+   "term": "ai flashcards",
+   "lang": "en",
+   "keyword": "ai flashcards vs traditional flashcards",
+   "keep": true,
+   "topic": "ce10"
+  },
+  {
+   "term": "quizlet vs anki",
+   "lang": "en",
+   "keyword": "best flashcard app",
+   "keep": true,
+   "topic": "ce10"
+  },
+  {
+   "term": "with ai",
+   "lang": "en",
+   "keyword": "ai quiz generator",
+   "keep": false,
+   "topic": "ce10"
+  },
+  {
+   "term": "for students",
+   "lang": "en",
+   "keyword": "ai quiz generator",
+   "keep": false,
+   "topic": "ce10"
+  },
+  {
+   "term": "paste text",
+   "lang": "en",
+   "keyword": "ai quiz generator",
+   "keep": false,
+   "topic": "ce10"
+  },
+  {
+   "term": "start free",
+   "lang": "en",
+   "keyword": "ai quiz generator",
+   "keep": false,
+   "topic": "ce10"
+  },
+  {
+   "term": "free account",
+   "lang": "en",
+   "keyword": "ai quiz generator",
+   "keep": false,
+   "topic": "ce10"
+  },
+  {
+   "term": "user testimonials",
+   "lang": "en",
+   "keyword": "ai quiz generator",
+   "keep": false,
+   "topic": "ce10"
+  },
+  {
+   "term": "free trial",
+   "lang": "en",
+   "keyword": "free trial software",
+   "keep": true,
+   "topic": "ce10"
+  },
+  {
+   "term": "free trial",
+   "lang": "en",
+   "keyword": "ai quiz generator",
+   "keep": false,
+   "topic": "ce10"
+  },
+  {
+   "term": "to do list",
+   "lang": "en",
+   "keyword": "productivity apps",
+   "keep": true,
+   "topic": "ce10"
+  },
+  {
+   "term": "on page seo",
+   "lang": "en",
+   "keyword": "seo audit checklist",
+   "keep": true,
+   "topic": "ce10"
+  },
+  {
+   "term": "testimonials",
+   "lang": "en",
+   "keyword": "customer testimonial examples",
+   "keep": true,
+   "topic": "ce10"
+  },
+  {
+   "term": "video testimonials",
+   "lang": "en",
+   "keyword": "customer testimonial examples",
+   "keep": true,
+   "topic": "ce10"
+  },
+  {
+   "term": "testimonials",
+   "lang": "en",
+   "keyword": "ai quiz generator",
+   "keep": false,
+   "topic": "ce10"
+  },
+  {
+   "term": "video testimonials",
+   "lang": "en",
+   "keyword": "ai quiz generator",
+   "keep": false,
+   "topic": "ce10"
+  },
+  {
+   "term": "customer reviews",
+   "lang": "en",
+   "keyword": "best robot vacuum",
+   "keep": true,
+   "topic": "ce10"
+  },
+  {
+   "term": "the ordinary",
+   "lang": "en",
+   "keyword": "the ordinary niacinamide",
+   "keep": true,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "for sale",
+   "lang": "en",
+   "keyword": "homes for sale",
+   "keep": true,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "for sale",
+   "lang": "en",
+   "keyword": "real estate listings",
+   "secondary": [
+    "homes for sale"
+   ],
+   "keep": true,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "the ordinary",
+   "lang": "en",
+   "keyword": "niacinamide serum",
+   "keep": false,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "for sale",
+   "lang": "en",
+   "keyword": "real estate listings",
+   "keep": false,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "the ordinary serum",
+   "lang": "en",
+   "keyword": "the ordinary niacinamide",
+   "keep": false,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "ai flashcards vs",
+   "lang": "en",
+   "keyword": "ai flashcards vs traditional flashcards",
+   "keep": false,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "vs traditional flashcards",
+   "lang": "en",
+   "keyword": "ai flashcards vs traditional flashcards",
+   "keep": false,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "vs traditional",
+   "lang": "en",
+   "keyword": "ai flashcards vs traditional flashcards",
+   "keep": false,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "and pepper",
+   "lang": "en",
+   "keyword": "salt and pepper",
+   "keep": false,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "of meditation",
+   "lang": "en",
+   "keyword": "benefits of meditation",
+   "keep": false,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "for sale by",
+   "lang": "en",
+   "keyword": "homes for sale by owner",
+   "keep": false,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "free trial",
+   "lang": "en",
+   "keyword": "project management tool",
+   "secondary": [
+    "free trial software"
+   ],
+   "keep": true,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "free trial",
+   "lang": "en",
+   "keyword": "project management tool",
+   "keep": false,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "testimonials",
+   "lang": "en",
+   "keyword": "landing page tips",
+   "secondary": [
+    "customer testimonial examples"
+   ],
+   "keep": true,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "start free",
+   "lang": "en",
+   "keyword": "project management tool",
+   "secondary": [
+    "free trial software"
+   ],
+   "keep": false,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "privacy policy",
+   "lang": "en",
+   "keyword": "gdpr compliance checklist",
+   "keep": false,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "terms of service",
+   "lang": "en",
+   "keyword": "gdpr compliance checklist",
+   "keep": false,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "privacy policy",
+   "lang": "en",
+   "keyword": "privacy policy generator",
+   "keep": true,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "terms of service",
+   "lang": "en",
+   "keyword": "saas legal pages",
+   "secondary": [
+    "terms of service template"
+   ],
+   "keep": true,
+   "topic": "ce10-lows"
+  },
+  {
+   "term": "privacy policy",
+   "lang": "en",
+   "keyword": "saas legal pages",
+   "secondary": [
+    "privacy policy template"
+   ],
+   "keep": true,
+   "topic": "ce10-lows"
   }
  ]
 }

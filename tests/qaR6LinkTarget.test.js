@@ -62,7 +62,8 @@ describe('QA R6 N2: the served term list is a pure function of the stored analys
     const c = content({ avgInternalLinks: 8, linksInBody: true });
     const first = servedBenchmark(c).topNlpTerms.map((t) => t.term);
     const second = servedBenchmark(c).topNlpTerms.map((t) => t.term);
-    assert.deepEqual(first, ['target audience', 'search intent']);
+    // CE10: + the target keyword, always a tracked term.
+    assert.deepEqual(first, ['target audience', 'search intent', 'content brief']);
     assert.deepEqual(second, first);
     // The fragment is flagged on a copy; the stored list keeps all three.
     assert.equal(c.benchmark.topNlpTerms.length, 3);

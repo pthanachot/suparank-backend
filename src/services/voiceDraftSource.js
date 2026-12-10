@@ -45,7 +45,7 @@ const MAX_SUMMARY_CHARS = 240;
 
 // The user-facing refusals. LOAD_FAILED is the one answer for every failure
 // to load a page, whatever the cause.
-const BAD_ADDRESS = 'Enter a full web address, starting with https://.';
+const BAD_ADDRESS = 'Enter a web address, like client-site.com/about.';
 const NOT_PUBLIC = 'That address can’t be read. Use a public web page.';
 const LOAD_FAILED = 'Could not load that page. Check the address and try again.';
 const TOO_LARGE = 'That page is too large to read. Paste a part of its text instead.';
@@ -180,10 +180,24 @@ async function readCapped(res) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-/** The URL as typed, when it is a full http(s) address; else a DraftSourceError. No network. */
+/**
+ * CE10 minor: a bare domain ("acequiz.ai", "acequiz.ai/about") gets https://.
+ * Only a value with no scheme of its own ("javascript:", "mailto:", "http:"
+ * and "localhost:3000" keep theirs and are judged as typed), no spaces, and a
+ * dot in the host part. The SSRF guard still checks the result on every hop.
+ */
+function withScheme(raw) {
+  const s = String(raw || '').trim();
+  if (!s || /\s/.test(s) || s.startsWith('/') || s.includes('://')) return s;
+  if (/^[a-z][a-z0-9+-]*:/i.test(s)) return s;
+  const host = s.split(/[/?#]/)[0];
+  return host.includes('.') && !host.startsWith('.') ? `https://${s}` : s;
+}
+
+/** The URL as typed (a bare domain gets https://), when it is a full http(s) address; else a DraftSourceError. No network. */
 function checkUrl(rawUrl) {
   try {
-    const u = new URL(String(rawUrl || '').trim());
+    const u = new URL(withScheme(rawUrl));
     if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('scheme');
     return u.href;
   } catch {
@@ -320,7 +334,7 @@ Return ONLY one JSON object, with no text before or after it, in this shape:
 {"formality":0-100,"warmth":0-100,"humor":0-100,"technicality":0-100,"useWords":[],"summary":""}
 
 How to judge:
-- formality: 0 is chatty and casual, 100 is formal and corporate.
+- formality: 0 is chatty and casual, 100 is formal and corporate. Judge the register, not the polish: clean, well-edited marketing copy that talks to "you", uses contractions and short, direct sentences is casual (20 to 40). Only academic, legal or corporate language ("utilize", "pursuant", "stakeholders", no contractions) is above 60.
 - warmth: 0 is neutral and factual, 100 is warm and encouraging.
 - humor: 0 is serious, 100 is playful and witty.
 - technicality: 0 is plain language for anyone, 100 is expert jargon.
@@ -681,6 +695,46 @@ function analyzeSample(text) {
   };
 }
 
+/* ── ce10 (agency report, Dec 10): formality from the text, measured ─────
+ * Draft from URL set Formality 70 ("leaning formal") for a site whose copy is
+ * casual and direct. The model judged polish as formality. The sample's own
+ * casual signs now cap the model's number: contractions, talking to "you",
+ * short sentences, exclamations or questions. Three or more signs cap it at
+ * 40 ("Leaning casual"), two at 50 ("Balanced"). */
+const CONTRACTION_RE = /\b[A-Za-z]+'(?:s|re|ve|ll|d|t|m)\b/gi;
+
+function casualSigns(text) {
+  const t = String(text || '').replace(/[‘’ʼ]/g, "'");
+  const words = Math.max(1, countWords(t));
+  const per100 = (n) => (n * 100) / words;
+  const contractions = (t.match(CONTRACTION_RE) || []).filter((m) => !/'s$/i.test(m)).length;
+  const { reader } = pronounCounts(t);
+  const style = detectSentenceStyle(t);
+  // ce10 review: questions in prose only. A heading-like line ("What is
+  // probate?" over its answer) is how a formal FAQ is laid out.
+  const proseLines = unwrapLines(t).split('\n').filter((l) => l.trim() && !isHeadingLine(l)).join('\n');
+  const punch = (proseLines.match(/[!?](?=\s|$)/g) || []).length;
+  const signs = [];
+  if (per100(contractions) >= 0.8) signs.push('contractions');
+  if (per100(reader) >= 1.5) signs.push('you');
+  if (style.sentences >= 3 && style.averageWords > 0 && style.averageWords <= 15) signs.push('short sentences');
+  if (per100(punch) >= 0.5) signs.push('exclamations or questions');
+  return signs;
+}
+
+/** The formality cap the sample's casual signs allow, or null. */
+function formalityCap(text) {
+  const signs = casualSigns(text);
+  // ce10 review: casual English copy writes contractions. Without them,
+  // "you", short sentences and questions are also how a law firm's or a
+  // bank's formal page reads, so the model's number stands.
+  if (!signs.includes('contractions')) return null;
+  const n = signs.length;
+  if (n >= 3) return 40;
+  if (n === 2) return 50;
+  return null;
+}
+
 /** The first JSON object in the model's answer, or null. */
 function parseJsonObject(raw) {
   const s = String(raw || '');
@@ -734,6 +788,10 @@ function parseDraftSettings(raw, sourceText, base) {
   if (used === 0) return null;
   const source = String(sourceText || '');
   const analysis = analyzeSample(source);
+  // ce10: the model's formality is capped by the sample's casual signs.
+  const cap = obj.formality !== undefined ? formalityCap(source) : null;
+  const formalityCapped = cap !== null && typeof out.formality === 'number' && out.formality > cap;
+  if (formalityCapped) out.formality = cap;
   const fallbackPerspective = PERSPECTIVES.includes(base?.perspective) ? base.perspective : 'you';
   out.perspective = analysis.perspective.perspective || fallbackPerspective;
   out.sentenceStyle = STYLES.includes(analysis.sentenceStyle) ? analysis.sentenceStyle : 'mixed';
@@ -754,6 +812,8 @@ function parseDraftSettings(raw, sourceText, base) {
       averageWords: analysis.averageWords,
       sentences: analysis.sentences,
       habits: out.formattingHabits,
+      casualSigns: casualSigns(source),
+      formalityCapped,
     },
   };
 }
@@ -786,6 +846,8 @@ module.exports = {
   parseDraftSettings,
   cleanSummary,
   analyzeSample,
+  casualSigns,
+  formalityCap,
   detectPerspective,
   detectSentenceStyle,
   detectHabits,

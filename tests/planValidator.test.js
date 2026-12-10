@@ -104,12 +104,11 @@ describe('validateCompleteness', () => {
     assert.ok(result.failures.some((f) => f.rule === 'risks.min'));
   });
 
-  it('enforces section count >= brief.subtopics.length', () => {
+  it('CE10: no longer requires one section per brief subtopic', () => {
     const plan = completePlan(); // 3 sections
-    const brief = { targetWordCount: 1000, subtopics: [{}, {}, {}, {}, {}] }; // 5 required
+    const brief = { targetWordCount: 1000, subtopics: [{}, {}, {}, {}, {}] };
     const result = v.validateCompleteness(plan, brief);
-    assert.equal(result.ok, false);
-    assert.ok(result.failures.some((f) => f.rule === 'sections.min'));
+    assert.ok(!result.failures.some((f) => f.rule === 'sections.min'));
   });
 
   it('rejects a section without key points', () => {

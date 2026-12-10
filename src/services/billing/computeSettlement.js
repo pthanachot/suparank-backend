@@ -47,19 +47,36 @@
  *                                         formatting, agentBilling
  *                                         .commandWordsChanged; only when it
  *                                         says so, `wordsChanged === false`)
- *   5. agent, explicitly reverted       → inlineAction (anti-abuse: the streamed
+ *   2e. could not finish                → 0  (ce10 Major 5, owner rule: a run that
+ *                                         wrote, then ended on a ceiling
+ *                                         (max_turns, max_edits, ...), on edits
+ *                                         that kept failing or being refused, or
+ *                                         on an engine error. Not when the
+ *                                         command's outcome says it delivered all
+ *                                         it was asked. Images keep rule 4.)
+ *                                         ce10 B-fee narrows it: a fullDocPass
+ *                                         command or an articleGenerate run that
+ *                                         hit max_turns, max_edits or
+ *                                         max_iterations pays the small fee (one
+ *                                         plain chat edit, unfinishedFee),
+ *                                         clamped to its price. Typed runs, chat,
+ *                                         2-credit commands and every engine or
+ *                                         provider error stay at 0.
+ *   5. agent, explicitly reverted     → inlineAction (anti-abuse: the streamed
  *                                         article could otherwise be kept free)
  *   5b. agent, deliverable reported 0   → inlineAction (QA B54: the command
  *                                         changed something but produced none of
  *                                         what it is for; only when a count is
  *                                         given, a missing one changes nothing)
  *   6. agent otherwise                  → the reservation (flat per class)
- * An errored run that wrote keeps the charge its class would have had
- * (rules 3-6): the edits reached the user.
+ * An errored run that wrote is free by rule 2e (ce10: it could not finish),
+ * except an image run (rule 4) and a command that delivered all it was asked.
+ * A big run cut by a limit pays the small fee (2e, B-fee).
  * The result is always clamped to [0, reserved] — settle can only refund.
  */
 
 const { resolveCredits, agentRunCredits } = require('../../config/creditRules');
+const { CHAT_RESERVE_TOKENS } = require('../../config/creditCosts');
 
 // Stop reasons that are the run ending on its own terms (or on a ceiling the
 // UI already explains). Anything else that arrives as a stopReason is an
@@ -113,6 +130,68 @@ function isErrorStop(stopReason) {
   return typeof stopReason === 'string' && !CLEAN_STOPS.has(stopReason);
 }
 
+// ce10 Major 5: clean endings that still mean the run could not finish what it
+// was asked (a ceiling cut it off, or its edits kept failing or being refused).
+// Every engine error stop (isErrorStop) counts too, except 'busy', which is a
+// bounce before the run started.
+const UNFINISHED_CLEAN_STOPS = new Set([
+  'max_turns', 'max_edits', 'max_iterations', 'edits_no_effect', 'edits_refused', 'edits_failed',
+]);
+
+/**
+ * The engine's sanitized command outcome ({kind, requested, done, ...}, runEnd
+ * sanitizeOutcome) says every asked unit landed. null when it cannot tell.
+ */
+function deliveredInFullOf(outcome) {
+  if (!outcome || typeof outcome !== 'object') return null;
+  const requested = Number(outcome.requested) || 0;
+  const done = Number(outcome.done) || 0;
+  return requested > 0 && done >= requested && !(Number(outcome.failedEdits) > 0) ? true : null;
+}
+
+/** The run ended before it finished (ce10 Major 5). */
+function couldNotFinish(stopReason) {
+  if (typeof stopReason !== 'string' || !stopReason) return false;
+  if (UNFINISHED_CLEAN_STOPS.has(stopReason)) return true;
+  return isErrorStop(stopReason) && stopReason !== 'busy';
+}
+
+// ce10 B-fee (lead decision): the run's turn, edit or iteration budget ran out.
+// Not an engine or provider error, and not edits that kept failing.
+const LIMIT_STOPS = new Set(['max_turns', 'max_edits', 'max_iterations']);
+
+// ce10 B-fee: the billing classes that pay the small fee, not 0, when they
+// wrote and then hit a limit: the 25-credit slash commands and the Auto-write
+// or draft run (articleGenerate, also an unknown command's default). A typed
+// run (inlineAction), a 2-credit command, a chat turn and an image run never do.
+const LIMIT_FEE_CLASSES = new Set(['fullDocPass', 'articleGenerate']);
+
+/**
+ * The small fee a big run pays when it wrote and then hit a limit (ce10 B-fee):
+ * the price of one plain chat edit, as tier-info publishes it (aiChatMessage at
+ * CHAT_RESERVE_TOKENS). The caller clamps it to the run's own price.
+ */
+function unfinishedFee(tier) {
+  return resolveCredits('aiChatMessage', { tier, tokens: CHAT_RESERVE_TOKENS });
+}
+
+/** ce10 B-fee: this run settles at the small fee rather than 0 (rule 2e). */
+function paysUnfinishedFee({ kind, billingClass, stopReason }) {
+  return kind === 'agent' && LIMIT_FEE_CLASSES.has(billingClass) && LIMIT_STOPS.has(stopReason);
+}
+
+/**
+ * ce10 integration (lead decision): a draft run (articleGenerate) that ends
+ * 'stale' stopped making progress with sections still open ("Writing stopped
+ * early"). A finished draft ends writing_complete or all_steps_done, never
+ * stale. It is the same case as a draft cut at the turn limit, so it pays the
+ * same small fee instead of its full price. Typed runs and commands that end
+ * stale keep their rule (stale is not a could-not-finish ending for them).
+ */
+function staleDraft({ kind, billingClass, stopReason }) {
+  return kind === 'agent' && billingClass === 'articleGenerate' && stopReason === 'stale';
+}
+
 /**
  * @param {object} p
  * @param {'chat'|'agent'} p.kind
@@ -128,11 +207,14 @@ function isErrorStop(stopReason) {
  * @param {boolean|null} [p.documentChanged]  engine net verdict; only `false` matters
  * @param {number|null} [p.deliverable]  units of the command's deliverable; only `0` matters
  * @param {boolean|null} [p.wordsChanged]  agent: a words-priced command changed a word; only `false` matters
+ * @param {boolean|null} [p.deliveredInFull]  agent: the engine's outcome says every asked unit was
+ *                                     delivered; only `true` matters (rule 2e does not apply then)
  * @returns {{credits: number, reason: string, errored: boolean}}
  */
 function computeSettlement({
   kind, billingClass, reserved, stopReason = '', wrote, tokens = 0, images = 0, reverted = false, tier,
   documentChanged = null, deliverable = null, notReceived = false, wordsChanged = null,
+  deliveredInFull = null,
 } = {}) {
   const cap = finiteNonNeg(reserved);
   const errored = isErrorStop(stopReason);
@@ -152,6 +234,29 @@ function computeSettlement({
   // Brand Voice QA D4: the command changed formatting only (rule 2d).
   if (wordsChanged === false && kind === 'agent' && billingClass !== 'imageGenerate' && !(finiteNonNeg(images) > 0)) {
     return { credits: 0, reason: 'no_word_change', errored };
+  }
+  // ce10 Major 5 (owner rule: never charge for a run that could not finish,
+  // rule 2e): a chat or agent run that wrote and then ended on a turn or edit
+  // ceiling, on its edits failing or being refused, or on an engine error, is
+  // free. The agency test was charged 2 credits for an audit "Fix with AI" that
+  // said "could not finish", and for chat edits that stopped part-way. Images
+  // bought keep rule 4 (they are paid per image and were delivered).
+  // A command whose outcome says it delivered every unit it was asked for
+  // (outcome.done >= outcome.requested > 0) did finish its job, whatever
+  // ended the loop after that: it keeps its price (deliveredInFull).
+  // ce10 B-fee (lead decision, narrows 2e): a 25-credit command or an
+  // Auto-write/draft run that wrote and then ran out of turns, edits or
+  // iterations pays the small fee (one plain chat edit), never more than its
+  // own price. Typed runs, chat turns and 2-credit commands stay at 0, and an
+  // engine or provider error is 0 for every run.
+  if (couldNotFinish(stopReason) && deliveredInFull !== true && billingClass !== 'imageGenerate' && !(finiteNonNeg(images) > 0)) {
+    if (paysUnfinishedFee({ kind, billingClass, stopReason })) {
+      return { credits: Math.min(finiteNonNeg(unfinishedFee(tier)), cap), reason: 'unfinished_fee', errored };
+    }
+    return { credits: 0, reason: errored ? 'unfinished_errored' : 'unfinished', errored };
+  }
+  if (staleDraft({ kind, billingClass, stopReason }) && !reverted && !(finiteNonNeg(images) > 0)) {
+    return { credits: Math.min(finiteNonNeg(unfinishedFee(tier)), cap), reason: 'unfinished_fee', errored };
   }
 
   let credits;
@@ -179,4 +284,7 @@ function computeSettlement({
   };
 }
 
-module.exports = { computeSettlement, isErrorStop, CLEAN_STOPS };
+module.exports = {
+  computeSettlement, isErrorStop, couldNotFinish, deliveredInFullOf, unfinishedFee, paysUnfinishedFee,
+  CLEAN_STOPS, UNFINISHED_CLEAN_STOPS, LIMIT_STOPS, LIMIT_FEE_CLASSES, staleDraft,
+};

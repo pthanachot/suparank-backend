@@ -201,7 +201,11 @@ describe('settlement: nothing received is free (SPEC-R9 G2)', () => {
   it('computeSettlement: a write the server saw never reach the article settles at 0, an image run keeps its images', () => {
     const base = { kind: 'agent', billingClass: 'fullDocPass', reserved: 25, wrote: true, stopReason: 'repeated_tool_failure' };
     assert.deepEqual(computeSettlement({ ...base, reverted: true, notReceived: true }), { credits: 0, reason: 'not_received', errored: true });
-    assert.equal(computeSettlement({ ...base, reverted: true }).credits, 2, 'an explicit Stop and revert keeps its stated fee');
+    // ce10 Major 5: an explicit Stop and revert keeps its stated fee on a run
+    // that finished; this one ended on an engine error, so it could not finish
+    // and is free (rule 2e).
+    assert.equal(computeSettlement({ ...base, reverted: true }).credits, 0, 'a run that could not finish is free');
+    assert.equal(computeSettlement({ ...base, stopReason: 'done', reverted: true }).credits, 2, 'an explicit Stop and revert keeps its stated fee');
     assert.equal(computeSettlement({ ...base, billingClass: 'imageGenerate', reserved: 100, images: 2, notReceived: true }).reason.startsWith('images'), true);
     assert.equal(computeSettlement({ kind: 'chat', reserved: 2, wrote: true, notReceived: true, tokens: 100 }).credits, 1, 'chat never reads it');
   });

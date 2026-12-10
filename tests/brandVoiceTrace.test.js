@@ -305,8 +305,9 @@ test('N5 + round 4 (M5): the test prompt never says "leave it out" and never for
   assert.doesNotMatch(testPrompt, /leave it out/);
   // Round 4: "heads-up" was forced into a client's text.
   assert.doesNotMatch(testPrompt, /at least once/);
-  assert.match(testPrompt, /Use them where they fit what the text says\. Never add a sentence or a claim just to fit one in\./);
-  assert.match(buildTestSystemPrompt('# G', 'write'), /Never add a sentence or a claim just to fit one in\./);
+  // ce10: optional, at most once each, plain words.
+  assert.match(testPrompt, /Always-use words are optional\./);
+  assert.match(buildTestSystemPrompt('# G', 'write'), /Never add a sentence, a feature or a claim just to fit one in\./);
   assert.match(buildPreviewSystemPrompt('# G', rules), /If one does not fit, leave it out\./);
 });
 
@@ -665,7 +666,7 @@ test('D9c: a bad address is refused with no slot taken and no fetch', async () =
   const r = res();
   await controller.draftVoiceFromSource(req({}, { url: 'not a url' }, draftCtx), r);
   assert.strictEqual(r.statusCode, 400);
-  assert.match(r.body.error, /full web address/);
+  assert.match(r.body.error, /Enter a web address/);
   assert.strictEqual(logs.length, 0);
 });
 

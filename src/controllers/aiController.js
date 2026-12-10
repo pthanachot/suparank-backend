@@ -30,7 +30,7 @@ const contentVoice = require('../services/contentVoice');
 const planClosure = require('../services/planClosure');
 const { hasArticleBody } = require('../services/articleBody');
 const commandScope = require('../services/commandScope'); // QA R9 5
-const { computeSettlement } = require('../services/billing/computeSettlement');
+const { computeSettlement, deliveredInFullOf } = require('../services/billing/computeSettlement');
 const aiRunLedger = require('../services/aiRunLedger');
 const aiRunLock = require('../services/aiRunLock');
 const { conflictBody } = require('../services/contentRevision');
@@ -3474,6 +3474,9 @@ const agent = async (req, res) => {
         // Brand Voice QA D4: a /writer-tone run that changed no word (only
         // formatting) is free.
         wordsChanged: commandWordsChanged(commandName, myRunEntry.markdownBefore, usageTap.lastDocumentContent()),
+        // ce10 Major 5: a run that could not finish is free (rule 2e), unless
+        // the command's outcome says every unit asked for was delivered.
+        deliveredInFull: deliveredInFullOf(usageTap.outcome()),
       });
       let { credits, reason } = settleWith(revertFinal || undeliveredFinal);
       if (myRunEntry.revertIntent && credits > 0 && reason.startsWith('reverted')) chargeWhy = 'reverted'; // QA R9 4: today's fee, stated
@@ -3513,6 +3516,9 @@ const agent = async (req, res) => {
           }
         }
       }
+      // ce10 B-fee: a 25-credit command or a draft that wrote and then hit a
+      // limit pays the small fee. Its last message says so.
+      if (credits > 0 && reason === 'unfinished_fee') chargeWhy = 'unfinished_fee';
       if (reason !== 'reserved') console.log(`[credit] agent settled ${credits} (${reason}) class=${billingAction} run=${runId}`);
       // QA B74: a review run that finished does not settle yet. The
       // reservation stays pending until the editor says what happened to the
@@ -3566,6 +3572,13 @@ const agent = async (req, res) => {
       if (!held && undeliveredFinal && credits > 0 && credits < reservedCredits && !detached && !res.writableEnded) {
         try {
           res.write(`data: ${JSON.stringify({ type: 'run_settled', charged: credits, full: reservedCredits, reason: 'undelivered' })}\n\n`);
+        } catch { /* client gone */ }
+      }
+      // ce10 B-fee: the editor words the run's end from the server's number,
+      // never its own guess, so it is told the fee before the stream ends.
+      if (!held && chargeWhy === 'unfinished_fee' && credits < reservedCredits && !detached && !res.writableEnded) {
+        try {
+          res.write(`data: ${JSON.stringify({ type: 'run_settled', charged: credits, full: reservedCredits, reason: 'unfinished_fee' })}\n\n`);
         } catch { /* client gone */ }
       }
       if (!held && String(reason).startsWith('below_deliverable') && credits < reservedCredits) {
@@ -3933,6 +3946,9 @@ const agent = async (req, res) => {
             // the history says "not charged" only when it was 0 (a run that
             // bought images is charged even when its edits cancel out).
             ...(runCharge !== null ? { charged: runCharge } : {}),
+            // ce10 B-fee: the run paid the small fee for a limit stop. The
+            // history words it as the live chat did, with the full price.
+            ...(chargeWhy === 'unfinished_fee' && runCharge > 0 ? { chargeWhy: 'unfinished_fee', chargedFull: reservedAtStart } : {}),
             // p9 last round (Y1, Y5): the article this run used, and how a
             // stopped typed run ended (the history words both).
             ...(articleUsed ? { articleUsed } : {}),

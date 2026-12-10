@@ -28,9 +28,12 @@ test('the engine saying "document unchanged" also charges 0, even if a write eve
   assert.strictEqual(s.reason, 'no_net_change');
 });
 
-test('edits_refused after some accepted edits keeps the normal charge (the edits reached the writer)', () => {
+// ce10 Major 5 (owner rule): a run that could not finish is free, even when
+// some of its edits reached the writer. It used to keep the normal charge.
+test('edits_refused after some accepted edits could not finish: free (ce10 rule 2e)', () => {
   const s = computeSettlement({ kind: 'agent', billingClass: 'fullDocPass', reserved: 5, stopReason: 'edits_refused', wrote: true, documentChanged: true });
-  assert.strictEqual(s.credits, 5);
+  assert.strictEqual(s.credits, 0);
+  assert.strictEqual(s.reason, 'unfinished');
   assert.strictEqual(s.errored, false);
 });
 

@@ -75,8 +75,9 @@ describe('N13: the /plan/fast outline can be written', () => {
     const outline = { origin: 'fast', sections: fastSections(11, 100) };
     const brief = { targetWordCount: 1100, subtopics: new Array(12).fill({}) };
     assert.deepEqual(planValidator.validateCompleteness(outline, brief).failures, []);
+    // CE10 Critical 1: a planner plan is not held to it either.
     const rules = planValidator.validateCompleteness({ ...outline, origin: undefined }, brief).failures.map((f) => f.rule);
-    assert.ok(rules.includes('sections.min'), 'a planner plan keeps the subtopic floor');
+    assert.ok(!rules.includes('sections.min'), 'the subtopic floor is back');
   });
 
   it('POST /plan/fast marks the outline it builds, and /plan/approvable then says it is ready', async () => {
@@ -101,7 +102,10 @@ describe('N13: the /plan/fast outline can be written', () => {
 
     const check = makeRes();
     await planController.approvable(makeReq(), check);
-    assert.deepEqual(check.body, { ok: true, failures: [] });
+    // CE10 Critical 1: ready, with notices that never block.
+    assert.equal(check.body.ok, true);
+    assert.deepEqual(check.body.failures, []);
+    assert.ok(check.body.warnings.every((w) => w.level === 'warning' || w.level === 'notice'));
   });
 
   it('a plan carried from the quick outline (reopen, /plan on the drafted article) stays one', () => {

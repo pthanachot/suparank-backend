@@ -110,6 +110,53 @@ async function findChosenAvatar(content, avatarId) {
 }
 
 /**
+ * CE10 Major 8: the writer a NEW article starts with. The tester switched
+ * Maya Chen on ("Active avatar"), yet every new article opened with
+ * "Writer: None": a new article had no voiceChoice, so no writer resolved and
+ * the editor sent none. The default is the writer switched on most recently
+ * (activatedAt, else when it was made, as a new writer starts switched on).
+ * Locked writers (a downgraded plan) are skipped. Null when none is on.
+ */
+function pickDefaultAvatar(avatars) {
+  let best = null;
+  let bestAt = -Infinity;
+  for (const a of Array.isArray(avatars) ? avatars : []) {
+    if (!a || a.active !== true || a.locked === true) continue;
+    const raw = a.activatedAt || a.createdAt;
+    const at = raw ? new Date(raw).getTime() : 0;
+    const t = Number.isFinite(at) ? at : 0;
+    if (!best || t > bestAt) { best = a; bestAt = t; }
+  }
+  return best;
+}
+
+async function findDefaultAvatar(workspaceId) {
+  if (!workspaceId) return null;
+  const avatars = await Avatar.find({ workspace: workspaceId, active: true, locked: { $ne: true } })
+    .select('_id active locked activatedAt createdAt')
+    .lean();
+  return pickDefaultAvatar(avatars);
+}
+
+/**
+ * The voiceChoice a new article is created with: the workspace's default
+ * writer as the article's own choice (so a later "None" is kept as None), and
+ * the workspace's voice. Undefined when no writer is switched on (the article
+ * then has no stored choice, as before). Never throws: a failed read must not
+ * fail the create.
+ */
+async function initialVoiceChoice(workspaceId) {
+  try {
+    const avatar = await findDefaultAvatar(workspaceId);
+    if (!avatar) return undefined;
+    return { voice: VOICE_WORKSPACE, avatarId: avatar._id, avatarChosen: true, at: new Date(), by: 'default' };
+  } catch (err) {
+    console.error('[content-voice] default writer read failed (non-fatal):', err.message);
+    return undefined;
+  }
+}
+
+/**
  * What the next AI run would be given changes exactly when this changes: the
  * session voice payload (guide + rules, sessionVoice.sessionVoicePayload) and
  * the article's choice.
@@ -129,5 +176,8 @@ module.exports = {
   effectiveAvatarId,
   findActiveAvatar,
   findChosenAvatar,
+  pickDefaultAvatar,
+  findDefaultAvatar,
+  initialVoiceChoice,
   voiceSignature,
 };

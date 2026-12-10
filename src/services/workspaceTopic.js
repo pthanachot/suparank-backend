@@ -37,10 +37,36 @@ function hostOf(url) {
 }
 
 /**
- * @returns {Promise<{ topic: string, source: 'keywords'|'titles'|'site'|'none', keywords: string[] }>}
+ * CE10 (avatar samples were about "small business tools" for a STEM tutor):
+ * before the neutral topic, a writer's own role or background names what it
+ * writes about. "Chemistry tutor" gives "advice from a chemistry tutor".
  */
-async function workspaceTopic(workspaceId) {
-  if (!workspaceId) return { topic: FALLBACK_TOPIC, source: 'none', keywords: [] };
+function avatarTopic(avatar) {
+  if (!avatar || typeof avatar !== 'object') return '';
+  const role = usable(avatar.role);
+  if (role) {
+    const article = /^[aeiou]/i.test(role) ? 'an' : 'a';
+    // Lower-case only an ordinary capital ("Chemistry tutor"), never an
+    // acronym ("STEM tutor").
+    const lead = /^[A-Z][a-z]/.test(role) ? role.charAt(0).toLowerCase() + role.slice(1) : role;
+    const t = `advice from ${article} ${lead}`;
+    return t.length <= MAX_TOPIC_CHARS ? t : role;
+  }
+  const bg = tidy(avatar.background).split(/(?<=[.!?])\s/)[0].replace(/[.!?]+$/, '');
+  return usable(bg);
+}
+
+/**
+ * @param {*} workspaceId
+ * @param {{ avatar?: object }} [hints]  CE10: the writer the samples are for
+ * @returns {Promise<{ topic: string, source: 'keywords'|'titles'|'site'|'avatar'|'none', keywords: string[] }>}
+ */
+async function workspaceTopic(workspaceId, hints = {}) {
+  const fromAvatar = avatarTopic(hints && hints.avatar);
+  const fallback = fromAvatar
+    ? { topic: fromAvatar, source: 'avatar', keywords: [] }
+    : { topic: FALLBACK_TOPIC, source: 'none', keywords: [] };
+  if (!workspaceId) return fallback;
   try {
     const recent = await Content.find({ workspaceId })
       .sort({ updatedAt: -1 })
@@ -71,7 +97,7 @@ async function workspaceTopic(workspaceId) {
   } catch (err) {
     console.warn('[brand-voice] could not read the workspace site for a topic:', err.message);
   }
-  return { topic: FALLBACK_TOPIC, source: 'none', keywords: [] };
+  return fallback;
 }
 
 /**
@@ -92,4 +118,4 @@ function sampleRequestFor(topic) {
   return `Write a short opening paragraph (2-3 sentences) for an article about ${t}. Use the voice, style and opening approach above. Do not invent facts, numbers or claims.`;
 }
 
-module.exports = { workspaceTopic, genericTextFor, sampleRequestFor, FALLBACK_TOPIC };
+module.exports = { workspaceTopic, avatarTopic, genericTextFor, sampleRequestFor, FALLBACK_TOPIC };

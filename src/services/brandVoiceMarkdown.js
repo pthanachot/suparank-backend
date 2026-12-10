@@ -128,7 +128,13 @@ const NEVER_USE_RULE = 'Never write these words or phrases in any form. That inc
 // rule set. A word on any Never use list is never written, even where another
 // list says to always use it.
 const NEVER_USE_WINS = 'Never use wins: a word on any Never use list (the brand voice\'s or the writer\'s) is never written, even if a list says to always use it.';
-const ALWAYS_USE_RULE = 'Use each of these where it fits naturally. Never invent a fact, feature, price or claim to fit one in.';
+// ce10 (agency report, Dec 10): always-use words were stuffed into every
+// output and printed in quotation marks. They are optional, at most once per
+// section, plain words. Never use holds in every language (a Thai plan wrote
+// ปลดล็อก for a banned "unlock").
+const ALWAYS_USE_RULE = 'These are optional. Use one only where it fits what the sentence already says, at most once per section. Skipping one is fine. '
+  + 'Write them as plain words, never in quotation marks. Never invent a fact, feature, price or claim to fit one in.';
+const NEVER_USE_LANGUAGE = 'This holds in every language: in an article in another language, never write a translation of these words either.';
 
 // A perspective's own words. Saves refuse them as never-use words (D7); a
 // voice saved before that keeps them out of its guide, so the guide never
@@ -154,6 +160,7 @@ function pushVocabulary(lines, { heading, avoidHeading, useHeading, avoidWords, 
   if (avoid.length > 0) {
     lines.push(avoidHeading);
     lines.push(NEVER_USE_RULE);
+    lines.push(NEVER_USE_LANGUAGE);
     lines.push(NEVER_USE_WINS);
     for (const w of avoid) lines.push(`- "${w}"`);
     lines.push('');
@@ -161,7 +168,8 @@ function pushVocabulary(lines, { heading, avoidHeading, useHeading, avoidWords, 
   if (use.length > 0) {
     lines.push(useHeading);
     lines.push(ALWAYS_USE_RULE);
-    for (const w of use) lines.push(`- "${w}"`);
+    // ce10: plain, unquoted (a quoted list was copied with its quotes).
+    for (const w of use) lines.push(`- ${w}`);
     lines.push('');
   }
 }

@@ -253,6 +253,9 @@ const writeOp = async (req, res, content) => {
   }
   const growth = sectionLimitGrowth(plan, pojo);
   if (growth) return res.status(400).json(growth);
+  // CE10 Critical 1: an added section needs only a heading (id, level and
+  // citation reasons are filled in), so "add a section" is not refused.
+  pojo.sections = planValidator.normalizeSections(pojo.sections);
   // `constraints` is deliberately not writable here (see touchesConstraints).
   const writableFields = [
     'targetAudience', 'angle', 'thesis', 'differentiation',

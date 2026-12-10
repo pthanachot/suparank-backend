@@ -22,6 +22,9 @@ const NOTIFICATION_TYPES = [
   // broken URLs; a scheduled crawl failed or was blocked.
   'sitemap.changes',
   'sitemap.crawl_failed',
+  // wl-fix CRT-3: a member who connected Search Console, GA4 or Bing left or
+  // was removed. The owner is told to reconnect (services/connectorDeparture).
+  'integration.reconnect',
 ];
 
 const notificationSchema = new mongoose.Schema(

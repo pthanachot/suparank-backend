@@ -534,7 +534,12 @@ async function preDeduct(orgId, userId, amount, feature, metadata = {}) {
   // wsBilled is always null and every branch below is byte-identical to pre-P17.
   let wsBilled = null;
   if (metadata.workspaceId) {
-    const limits = await workspaceQuotaService.resolveWorkspacePlanLimits(metadata.workspaceId);
+    // WSP-5: only the charged org's client billing counts (a workspace moved
+    // away from another org is never capped by that org's plan).
+    const limits = await workspaceQuotaService.resolveWorkspacePlanLimits(
+      metadata.workspaceId,
+      orgId ? { organizationId: orgId } : {}
+    );
     if (limits) {
       wsBilled = {
         workspaceId: metadata.workspaceId,
@@ -1139,17 +1144,18 @@ async function refundSettledPart(transactionId, { settled, amount } = {}) {
  * Grant subscription credits for a billing cycle.
  * REPLACES the current subscription balance (not additive).
  */
-async function grantSubscriptionCredits(orgId, amount, expiresAt) {
+async function grantSubscriptionCredits(orgId, amount, expiresAt, { periodKey = null } = {}) {
   const credit = await getOrCreateCredit(orgId);
 
   const now = new Date();
   credit.subscriptionCredits = amount;
   credit.subscriptionCreditsExpireAt = expiresAt || null;
   credit.lastResetAt = now;
-  // Phase 7: stamp the current month so the monthly cron / renewal path won't
-  // ALSO grant this month (this REPLACE grant is used by initial checkout +
-  // plan-change; the recurring path is grantMonthlyCreditsIfDue).
-  credit.creditPeriodKey = monthKey(now);
+  // Phase 7: stamp the current period so the monthly cron / renewal path won't
+  // ALSO grant it (this REPLACE grant is used by plan changes; the recurring
+  // path is grantMonthlyCreditsIfDue). BIL-12: callers that know the billing
+  // cycle pass its key; else the calendar month (legacy).
+  credit.creditPeriodKey = periodKey || monthKey(now);
   credit.lowBalanceNotifiedAt = null; // re-arm the credits_low notification
   await credit.save();
 
@@ -1276,8 +1282,65 @@ function monthKey(date) {
 }
 
 /**
+ * BIL-12: the n-th monthly anniversary of a billing anchor (UTC). The day is
+ * clamped to the month's length (an anchor on the 31st falls on Feb 28/29)
+ * and always computed from the anchor itself, so it never drifts.
+ */
+function _anniversary(anchor, months) {
+  const a = anchor instanceof Date ? anchor : new Date(anchor);
+  const first = new Date(Date.UTC(a.getUTCFullYear(), a.getUTCMonth() + months, 1));
+  const daysInMonth = new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(
+    first.getUTCFullYear(), first.getUTCMonth(), Math.min(a.getUTCDate(), daysInMonth),
+    a.getUTCHours(), a.getUTCMinutes(), a.getUTCSeconds(), a.getUTCMilliseconds(),
+  ));
+}
+
+/**
+ * BIL-12: the monthly credit cycle that contains `now`, anchored on the
+ * subscription's billing anchor (Subscription.currentPeriodStart). Monthly
+ * plans cycle on their renewal day; yearly plans on the monthly anniversaries
+ * of their anchor. Credits used to follow the calendar month on top of the
+ * checkout grant, so a subscriber who started on the 28th got a second full
+ * allocation on the 1st.
+ *
+ * @returns {{ start: Date, end: Date, rolloverExpiry: Date, key: string }}
+ *   key: the creditPeriodKey for this cycle ("cYYYY-MM-DD" of its start).
+ *   rolloverExpiry: end of the NEXT cycle (this cycle + one rollover cycle).
+ */
+function billingCycle(anchor, now = new Date()) {
+  const a = anchor instanceof Date ? anchor : new Date(anchor);
+  let k = (now.getUTCFullYear() - a.getUTCFullYear()) * 12 + (now.getUTCMonth() - a.getUTCMonth());
+  if (_anniversary(a, k) > now) k -= 1;
+  const start = _anniversary(a, k);
+  return {
+    start,
+    end: _anniversary(a, k + 1),
+    rolloverExpiry: _anniversary(a, k + 2),
+    key: `c${start.toISOString().slice(0, 10)}`,
+  };
+}
+
+// The billing anchor of the org's platform subscription, or null. Used when a
+// caller (the daily cron) does not pass one. Never throws: no anchor means the
+// legacy calendar-month grant.
+async function _lookupAnchor(orgId) {
+  try {
+    if (mongoose.connection.readyState !== 1) return null;
+    const Subscription = require('../models/Subscription');
+    const sub = await Subscription.findOne({ organizationId: orgId })
+      .select('currentPeriodStart')
+      .lean();
+    return sub?.currentPeriodStart || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Phase 7 — grant the monthly subscription allocation with ONE-MONTH ROLLOVER,
- * idempotent per calendar month. This is the recurring grant path (renewal
+ * idempotent per calendar month (legacy) or, BIL-12, per billing cycle when
+ * the org has a billing anchor (see billingCycle). This is the recurring grant path (renewal
  * webhook + monthly cron); it makes yearly plans still grant every month.
  *
  * Rollover ("increment-with-expiry, not replace"): unused subscription credits
@@ -1302,10 +1365,16 @@ function monthKey(date) {
  * @param {object} [opts]
  *   @param {Date}   [opts.now]        injectable clock (tests / cron); default new Date()
  *   @param {Date}   [opts.expiresAt]  override the computed rollover expiry (tests)
+ *   @param {Date|null} [opts.anchor] billing anchor (Subscription.currentPeriodStart).
+ *                                    undefined: looked up; null: calendar month.
  */
 async function grantMonthlyCreditsIfDue(orgId, amount, opts = {}) {
   if (!amount || amount <= 0) return { granted: false, reason: 'zero_amount' };
   const now = opts.now || new Date();
+  const anchor = opts.anchor !== undefined ? opts.anchor : await _lookupAnchor(orgId);
+  if (anchor && !Number.isNaN(new Date(anchor).getTime())) {
+    return _grantForCycle(orgId, amount, billingCycle(new Date(anchor), now), now, opts);
+  }
   // Start of the month after next → gives this month + one rollover month before
   // expiry, with a safe buffer so the NEXT monthly grant still sees these credits
   // as unexpired and can roll them over (a tighter "start of next month" would
@@ -1380,6 +1449,85 @@ async function grantMonthlyCreditsIfDue(orgId, amount, opts = {}) {
   return { granted: true, amount, rolledOver, balanceAfter, period: periodKey };
 }
 
+/**
+ * BIL-12: the anchored grant. Same atomic rollover pipeline as the calendar
+ * grant, with an idempotency filter per billing cycle:
+ *   - the cycle key is not stamped yet,
+ *   - no grant happened inside this cycle (lastResetAt before its start), and
+ *   - a legacy calendar-month stamp (before this fix) that covers the cycle
+ *     start counts as granted, so the switch to anchored cycles never hands
+ *     out an extra allocation.
+ */
+async function _grantForCycle(orgId, amount, cycle, now, opts = {}) {
+  const expiresAt = opts.expiresAt !== undefined ? opts.expiresAt : cycle.rolloverExpiry;
+  const periodKey = cycle.key;
+  const coveringLegacyKeys = [...new Set([monthKey(cycle.start), monthKey(now)])];
+
+  await getOrCreateCredit(orgId);
+
+  const pre = await Credit.findOneAndUpdate(
+    {
+      organizationId: orgId,
+      creditPeriodKey: { $nin: [periodKey, ...coveringLegacyKeys] },
+      $or: [{ lastResetAt: null }, { lastResetAt: { $lt: cycle.start } }],
+    },
+    [
+      {
+        $set: {
+          subscriptionCredits: {
+            $add: [
+              amount,
+              {
+                $min: [
+                  amount,
+                  {
+                    $cond: [
+                      {
+                        $or: [
+                          { $eq: [{ $ifNull: ['$subscriptionCreditsExpireAt', null] }, null] },
+                          { $gt: ['$subscriptionCreditsExpireAt', now] },
+                        ],
+                      },
+                      { $ifNull: ['$subscriptionCredits', 0] },
+                      0,
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+          subscriptionCreditsExpireAt: expiresAt,
+          lastResetAt: now,
+          creditPeriodKey: periodKey,
+          lowBalanceNotifiedAt: null,
+        },
+      },
+    ],
+    { new: false }
+  );
+
+  if (!pre) return { granted: false, reason: 'already_granted', period: periodKey };
+
+  const priorUnexpired = (!pre.subscriptionCreditsExpireAt || pre.subscriptionCreditsExpireAt > now)
+    ? (pre.subscriptionCredits || 0)
+    : 0;
+  const rolledOver = Math.min(priorUnexpired, amount);
+  const balanceAfter = rolledOver + amount;
+
+  await CreditTransaction.logTransaction({
+    orgId,
+    type: 'subscription_grant',
+    amount,
+    pool: 'subscription',
+    description: `Monthly credits granted (${periodKey}${rolledOver ? `, +${rolledOver} rolled over` : ''})`,
+    metadata: { period: periodKey, rolledOver, expiresAt },
+    balanceAfter,
+  }).catch((e) => console.error('[creditService] monthly grant log failed:', e.message));
+
+  console.log(`[creditService] Cycle grant ${amount} (+${rolledOver} rollover) for org ${orgId} [${periodKey}]`);
+  return { granted: true, amount, rolledOver, balanceAfter, period: periodKey };
+}
+
 async function expireSubscriptionCredits(orgId) {
   const credit = await getOrCreateCredit(orgId);
   const expired = credit.subscriptionCredits;
@@ -1444,16 +1592,17 @@ async function maybeNotifyLowBalance(orgId) {
     const owner = org?.ownerId ? await User.findById(org.ownerId).lean() : null;
     if (!owner?.email || owner.preferences?.emailNotifications === false) return;
 
+    // D14 / BIL-13: SupaRank's own billing email to the owner. No orgId: the
+    // platform brand and sender (applyCustomTemplate enforces it too).
     const emailOptions = {
       to: owner.email,
-      orgId, // Phase 11 sender identity
       data: {
         userName: owner.profile?.name || 'there',
         remainingCredits: String(balance),
         planName: tier ? tier.charAt(0).toUpperCase() + tier.slice(1) : 'Free',
       },
     };
-    await applyCustomTemplate('credits_low', emailOptions, orgId);
+    await applyCustomTemplate('credits_low', emailOptions, null);
     if (!emailOptions.subject) return;
     await sendEmail(emailOptions);
     console.log(`[creditService] credits_low email sent to ${owner.email} for org ${orgId} (balance=${balance})`);
@@ -1677,6 +1826,7 @@ module.exports = {
   grantFreeCreditsIfNew,
   grantSubscriptionCredits,
   grantMonthlyCreditsIfDue,
+  billingCycle,
   grantGeneralCredits,
   grantGeneralCreditsIdempotent,
   expireSubscriptionCredits,

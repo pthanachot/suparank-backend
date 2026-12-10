@@ -34,11 +34,22 @@ function rejectIfLocked(Model, idResolver) {
         doc = await Model.findById(id).select('locked clientLocked').lean();
       }
 
-      if (doc && (doc.locked || doc.clientLocked)) {
+      // SAAS-3 / D27 (clientBilling.clientLockBlocks): a client-billing lock
+      // blocks the external 'client' role only. When an earlier middleware
+      // (resolveWorkspaceWithRole) resolved the caller's role, agency staff pass
+      // and get the banner flag. Without a resolved role the lock still applies
+      // (fail closed, the pre-D27 behavior).
+      let clientBlocked = Boolean(doc && doc.clientLocked);
+      if (clientBlocked && req.workspaceRole) {
+        clientBlocked = require('../services/clientBilling').clientLockBlocks(doc, req.workspaceRole);
+        if (!clientBlocked) req.workspaceClientLocked = true;
+      }
+
+      if (doc && (doc.locked || clientBlocked)) {
         // A billing-only lock (clientLocked, no downgrade lock) gets the billing
         // contract so the FE can show a "contact your agency" CTA; the downgrade
         // lock keeps the existing RESOURCE_LOCKED / upgrade contract.
-        const billingOnly = doc.clientLocked && !doc.locked;
+        const billingOnly = clientBlocked && !doc.locked;
         return res.status(403).json({
           error: billingOnly
             ? 'This workspace is suspended pending payment. Contact your agency to restore access.'

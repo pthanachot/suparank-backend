@@ -141,15 +141,19 @@ test('workspace export: conversations use the client shape (no engineered prompt
 test('export controller passes the requesting user as the viewer', async () => {
   const exportService = require('../src/services/exportService');
   const exportController = require('../src/controllers/exportController');
-  const real = exportService.exportWorkspaceArchive;
+  // wl-fix LIFE-7 (D28): the controller streams the archive now
+  // (streamWorkspaceArchive), so the stub moved there; the viewer rule is the same.
+  const real = { stream: exportService.streamWorkspaceArchive, name: exportService.workspaceArchiveName };
   let seen = null;
-  exportService.exportWorkspaceArchive = async (id, opts) => { seen = { id, opts }; return { filename: 'f.tar.gz', buffer: Buffer.from('x') }; };
+  exportService.workspaceArchiveName = async () => 'f.tar.gz';
+  exportService.streamWorkspaceArchive = async (id, out, opts) => { seen = { id, opts }; return { entries: 1, bytes: 1 }; };
   const res = { setHeader() {}, status() { return this; }, json() { return this; }, send() { return this; } };
   try {
     await exportController.exportWorkspace({ workspace: { _id: 'w1' }, user: { userId: 'u-me' }, headers: {}, ip: '127.0.0.1' }, res);
     assert.deepEqual(seen, { id: 'w1', opts: { viewerUserId: 'u-me' } });
   } finally {
-    exportService.exportWorkspaceArchive = real;
+    exportService.streamWorkspaceArchive = real.stream;
+    exportService.workspaceArchiveName = real.name;
   }
 });
 

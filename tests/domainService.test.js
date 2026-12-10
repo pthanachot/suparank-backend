@@ -4,6 +4,7 @@ const mongoose = require('mongoose');
 
 const Domain = require('../src/models/Domain');
 const FeatureFlag = require('../src/models/FeatureFlag');
+const Organization = require('../src/models/Organization');
 const brandService = require('../src/services/brandService');
 const flagService = require('../src/services/flagService');
 const domainService = require('../src/services/domainService');
@@ -13,9 +14,12 @@ const { ObjectId } = mongoose.Types;
 
 const originals = {
   findOne: Domain.findOne,
+  find: Domain.find,
   findById: Domain.findById,
   flagFindOne: FeatureFlag.findOne,
+  orgExists: Organization.exists,
   getBrandForOrg: brandService.getBrandForOrg,
+  isWhiteLabelEntitled: brandService.isWhiteLabelEntitled,
   env: {
     APP_URL: process.env.APP_URL,
     FRONTEND_URL: process.env.FRONTEND_URL,
@@ -38,17 +42,27 @@ function restoreEnv() {
 // legal gate sees both URLs set unless a test overrides it.
 let flagState;
 let brandConfigState;
+// D5: resolution and verification need the white-label entitlement. On by
+// default here; tests/domainLifecycle.test.js covers the unentitled cases.
+let entitledState;
 
 beforeEach(() => {
   domainService.clearDomainCache();
   flagService.clearFlagCache();
   domainService._setDnsResolver(null);
   flagState = { enabled: true, implemented: true };
-  brandConfigState = { termsUrl: 'https://x.com/t', privacyUrl: 'https://x.com/p' };
+  entitledState = true;
+  // D6: activation also needs a productName.
+  brandConfigState = { productName: 'Acme SEO', termsUrl: 'https://x.com/t', privacyUrl: 'https://x.com/p' };
+  brandService.isWhiteLabelEntitled = async () => entitledState;
+  // No other org holds a claim on the hostname (D24 claim check).
+  Domain.find = async () => [];
   FeatureFlag.findOne = () => ({
     select: () => ({ lean: async () => flagState }),
   });
   brandService.getBrandForOrg = async () => ({ config: brandConfigState });
+  // ORG-4: host resolution checks the org still exists.
+  Organization.exists = async (filter) => ({ _id: filter._id });
   // APP_URL is preferred over FRONTEND_URL by src/config/appUrl.js, so it must
   // be cleared too — otherwise a developer with APP_URL exported in their shell
   // sees these cases fail for reasons that have nothing to do with the code.
@@ -63,9 +77,12 @@ beforeEach(() => {
 afterEach(() => {
   flagService.clearFlagCache();
   Domain.findOne = originals.findOne;
+  Domain.find = originals.find;
   Domain.findById = originals.findById;
   FeatureFlag.findOne = originals.flagFindOne;
+  Organization.exists = originals.orgExists;
   brandService.getBrandForOrg = originals.getBrandForOrg;
+  brandService.isWhiteLabelEntitled = originals.isWhiteLabelEntitled;
   domainService._setDnsResolver(null);
   domainService.clearDomainCache();
   restoreEnv();
@@ -85,7 +102,13 @@ describe('domainService.validateHostname', () => {
     assert.equal(domainService.validateHostname('spaces here.com').ok, false);
     assert.equal(domainService.validateHostname('-lead.example.com').ok, false);
     assert.equal(domainService.validateHostname('trail-.example.com').ok, false);
-    assert.equal(domainService.validateHostname('https://app.example.com').ok, false);
+  });
+
+  // D24 changed this: a pasted URL used to be rejected; it is now normalized.
+  it('normalizes a pasted URL, port and trailing dot to the bare hostname', () => {
+    assert.equal(domainService.validateHostname('https://app.example.com/login?x=1').hostname, 'app.example.com');
+    assert.equal(domainService.validateHostname('app.example.com:443').hostname, 'app.example.com');
+    assert.equal(domainService.validateHostname('app.example.com.').hostname, 'app.example.com');
   });
 
   it('rejects single-label hosts and numeric TLDs', () => {
@@ -274,7 +297,8 @@ describe('domainService.verifyDomain', () => {
 
     const result = await domainService.verifyDomain(doc._id);
     assert.equal(result.status, 'pending_dns');
-    assert.match(result.statusDetail, /_suparank-verify\.app\.acme-agency\.com/);
+    // D24: the neutral record name (the legacy _suparank-verify name is still read)
+    assert.match(result.statusDetail, /_wl-verify\.app\.acme-agency\.com/);
   });
 
   it('CNAME pointing elsewhere fails with a detail naming what was found', async () => {

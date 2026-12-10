@@ -51,7 +51,10 @@ afterEach(() => {
 // Run authenticateToken and resolve once it calls next() (success) or res (reject).
 function runAuth(token) {
   return new Promise((resolve) => {
-    const req = { headers: { authorization: `Bearer ${token}` } };
+    // wl-fix C7: authenticateToken now checks impersonation tokens against the
+    // route denylist, which fails closed on a request without a path. A real
+    // Express request always has one, so the harness gives it a normal route.
+    const req = { method: 'GET', originalUrl: '/api/workspace/1/content', headers: { authorization: `Bearer ${token}` } };
     const res = {
       _s: 200,
       status(c) { this._s = c; return this; },

@@ -277,12 +277,45 @@ function buildNewsletterTrackingLimiter({ max = NEWSLETTER_TRACKING_MAX, windowM
   });
 }
 
+const TENANT_LOOKUP_ROUTE_RE = /^\/api\/tenant\/(?:brand|resolve)\/?$/i;
+const TENANT_LOOKUP_MAX = PROD ? 600 : 10000;
+const TENANT_LOOKUP_WINDOW_MS = 60 * 1000;
+
+/**
+ * Own per-IP limiter for GET /api/tenant/brand and /api/tenant/resolve
+ * (DOM-13). Every tenant login page and every server render on a tenant
+ * host asks for these before anyone signs in, so under the general
+ * anonymous bucket (60 per minute per IP) one visitor looping unique ?host=
+ * values could 429 every tenant's brand and org pinning. The global limiter
+ * skips these two paths; this one is sized far above normal use (a page
+ * load costs one or two calls) and only caps floods. Always keyed by the
+ * forwarded client IP (req.ip: the Next proxies send the browser's address
+ * as the last X-Forwarded-For entry), never by a token.
+ */
+function buildTenantLookupLimiter({ max = TENANT_LOOKUP_MAX, windowMs = TENANT_LOOKUP_WINDOW_MS } = {}) {
+  return rateLimit({
+    windowMs,
+    max,
+    keyGenerator: (req) => {
+      const key = `tenant:${req.ip || req.socket?.remoteAddress || 'unknown'}`;
+      req._rateLimitKey = key;
+      return key;
+    },
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: makeHandler(windowMs, 'tenant-lookup'),
+  });
+}
+
 // Server-to-server and separately-limited paths (see each limiter's comment).
 function skip(req) {
   // The path only (QA R12 review): with the query string included, any route
   // could skip the limiter by ending its query with "/ai/autocomplete".
   const url = limiterPath(req);
   return url.startsWith('/api/internal/') ||
+    // Pre-auth tenant brand and resolve lookups: own per-IP limiter
+    // (buildTenantLookupLimiter, wired in routes/tenantRoutes).
+    TENANT_LOOKUP_ROUTE_RE.test(url) ||
     // Images are loaded by <img> with no token, several per page, and by the
     // readers of exported articles. Own, much larger per-IP limiter below.
     url.startsWith(IMAGE_ROUTE_PREFIX) ||
@@ -360,6 +393,9 @@ module.exports = {
   buildApiLimiter,
   buildImageLimiter,
   buildNewsletterTrackingLimiter,
+  buildTenantLookupLimiter,
+  TENANT_LOOKUP_MAX,
+  TENANT_LOOKUP_WINDOW_MS,
   NEWSLETTER_TRACKING_MAX,
   NEWSLETTER_TRACKING_WINDOW_MS,
   IMAGE_ROUTE_PREFIX,

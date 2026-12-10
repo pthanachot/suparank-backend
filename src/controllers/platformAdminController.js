@@ -3,7 +3,7 @@
  * (authenticateToken + validateAdmin), so req.user is a verified platform admin
  * and never an impersonated session (validateAdmin rejects those).
  *
- *   GET  /api/admin/tenants?page&limit&search      — fleet list
+ *   GET  /api/admin/tenants?page&limit&search&kind  — fleet list (kind=agency: white-label tenants)
  *   GET  /api/admin/health-board                   — WL health signals
  *   GET  /api/admin/impersonations                 — live impersonation sessions
  *   POST /api/admin/organizations/:orgId/impersonate  — start "login as" owner
@@ -32,8 +32,11 @@ const IMPERSONATE_ERRORS = {
 
 const getTenants = async (req, res) => {
   try {
-    const { page, limit, search } = req.query;
-    res.json(await platformAdminService.getTenantList({ page, limit, search: search || '' }));
+    const { page, limit, search, kind } = req.query;
+    const out = await platformAdminService.getTenantList({ page, limit, search: search || '', kind: kind === 'agency' ? 'agency' : '' });
+    // LIFE-17: effective white-label entitlement + invited client count.
+    await platformAdminService.enrichTenants(out.tenants);
+    res.json(out);
   } catch (error) {
     console.error('[admin] getTenants error:', error.message);
     res.status(500).json({ error: 'Failed to load tenant list' });
@@ -42,7 +45,15 @@ const getTenants = async (req, res) => {
 
 const getHealthBoard = async (req, res) => {
   try {
-    res.json(await platformAdminService.getHealthBoard());
+    const board = await platformAdminService.getHealthBoard();
+    // D30: white-label launch readiness (admin only, never on public /health).
+    try {
+      board.whiteLabelReadiness = await platformAdminService.getWhiteLabelReadiness();
+    } catch (err) {
+      console.error('[admin] white-label readiness failed:', err.message);
+      board.whiteLabelReadiness = null;
+    }
+    res.json(board);
   } catch (error) {
     console.error('[admin] getHealthBoard error:', error.message);
     res.status(500).json({ error: 'Failed to load health board' });
@@ -100,4 +111,34 @@ const stopImpersonation = async (req, res) => {
   }
 };
 
-module.exports = { getTenants, getHealthBoard, listImpersonations, startImpersonation, stopImpersonation };
+/**
+ * BE-EML follow-up: release an org's sender-domain claim (a stuck or disputed
+ * claim on the shared Brevo account). Runs the same C4 path as the org
+ * teardown: the Brevo domain is deleted only when this org created it (D25),
+ * the claim rows go and the brand's sender fields are cleared. Never throws.
+ */
+const releaseEmailDomain = async (req, res) => {
+  try {
+    const Organization = require('../models/Organization');
+    const EmailSenderDomain = require('../models/EmailSenderDomain');
+    const { orgId } = req.params;
+    const org = await Organization.findById(orgId).select('_id').lean();
+    if (!org) return res.status(404).json({ error: 'Organization not found' });
+    const before = await EmailSenderDomain.find({ organizationId: orgId }).select('domain status').lean();
+    await require('../services/emailIdentityService').removeEmailDomainForOrg(orgId);
+    const left = await EmailSenderDomain.find({ organizationId: orgId }).select('domain status').lean();
+    const domains = before.map((d) => d.domain);
+    adminAudit.fromReq(req, {
+      action: AUDIT.EMAIL_DOMAIN_RELEASE,
+      targetType: 'org',
+      targetId: String(orgId),
+      meta: { domains, left: left.map((d) => ({ domain: d.domain, status: d.status })) },
+    });
+    res.json({ released: domains, remaining: left.map((d) => ({ domain: d.domain, status: d.status })) });
+  } catch (error) {
+    console.error('[admin] releaseEmailDomain error:', error.message);
+    res.status(500).json({ error: 'Failed to release the sender domain' });
+  }
+};
+
+module.exports = { getTenants, getHealthBoard, listImpersonations, startImpersonation, stopImpersonation, releaseEmailDomain };

@@ -341,7 +341,32 @@ describe('GET report-email', () => {
 
   it('eligible is false for an org without a paid plan', async () => {
     await Subscription.updateOne({ organizationId: org._id }, { $set: { planId: 'free' } });
-    assert.equal((await get()).body.eligible, false);
+    const body = (await get()).body;
+    assert.equal(body.eligible, false);
+    assert.equal(body.ineligibleReason, 'no_paid_plan');
+  });
+
+  it('LIFE-15: a suspended org that still pays stays eligible for its own workspaces', async () => {
+    for (const lifecycleStatus of ['winding_down', 'suspended', 'purging']) {
+      await Organization.updateOne({ _id: org._id }, { $set: { lifecycleStatus } });
+      const body = (await get()).body;
+      assert.equal(body.eligible, true, lifecycleStatus);
+      assert.equal(body.ineligibleReason, undefined, lifecycleStatus);
+    }
+  });
+
+  it('LIFE-15: a client-provisioned workspace of a winding-down org is ineligible with its own copy', async () => {
+    await Organization.updateOne({ _id: org._id }, { $set: { lifecycleStatus: 'winding_down' } });
+    await Workspace.updateOne({ _id: ws._id }, { $set: { clientProvisionedSubId: 'sub_client_api' } });
+    const fresh = await Workspace.findById(ws._id);
+    const body = (await get({ workspace: fresh })).body;
+    assert.equal(body.eligible, false);
+    assert.equal(body.ineligibleReason, 'client_billing_ended');
+    assert.match(body.ineligibleMessage, /Client billing for this workspace has ended/);
+    assert.doesNotMatch(body.ineligibleMessage, /paid plan/);
+    // Active again: the same workspace is eligible.
+    await Organization.updateOne({ _id: org._id }, { $set: { lifecycleStatus: 'active' } });
+    assert.equal((await get({ workspace: fresh })).body.eligible, true);
   });
 });
 

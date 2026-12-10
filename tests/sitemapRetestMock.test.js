@@ -413,8 +413,10 @@ test('S3 retest: backlinko.com on Free checks 100 of 530, samples every child si
   assert.equal(x.headers['x-export-partial'], '1');
   // 530 listed in the sitemaps, plus what links point to (?p= shortlinks
   // here) that was not checked: "at least" N, never less than the 530.
-  const m = x.raw.match(/Partial sitemap: SupaRank checked 100 of (at least )?(\d+) URLs \(plan limit of 100 per crawl\)/);
+  // RBR-14: the note is vendor neutral (agencies hand this file to clients).
+  const m = x.raw.match(/Partial sitemap: the crawl checked 100 of (at least )?(\d+) URLs \(plan limit of 100 per crawl\)/);
   assert.ok(m, x.raw.slice(0, 300));
+  assert.ok(!/SupaRank/i.test(x.raw), 'no vendor name in the exported XML');
   assert.ok(Number(m[2]) >= 530, `of ${m[2]}`);
   assert.equal(Number(x.headers['x-export-count']) + Number(x.headers['x-export-excluded']), rows.filter((r) => r.diffStatus !== 'removed').length);
 });

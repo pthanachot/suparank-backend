@@ -5,6 +5,7 @@ const mongoose = require('mongoose');
 const ReportSnapshot = require('../src/models/ReportSnapshot');
 const ReportShare = require('../src/models/ReportShare');
 const Workspace = require('../src/models/Workspace');
+const Organization = require('../src/models/Organization');
 const Content = require('../src/models/Content');
 const AiTracker = require('../src/models/AiTracker');
 const AiTrackerScan = require('../src/models/AiTrackerScan');
@@ -71,6 +72,7 @@ describe('ReportShare.hashToken', () => {
 
 const originals = {
   wsFindById: Workspace.findById,
+  orgFindById: Organization.findById,
   contentCount: Content.countDocuments,
   contentAggregate: Content.aggregate,
   contentFind: Content.find,
@@ -140,6 +142,13 @@ beforeEach(() => {
   };
 
   Workspace.findById = () => ({ select: () => ({ lean: async () => state.workspace }) });
+  // BRD-12 / LIFE-2: resolvePublicReport reads the workspace's current org.
+  state.org = { lifecycleStatus: 'active' };
+  state.orgLookups = [];
+  Organization.findById = (id) => {
+    state.orgLookups.push(String(id));
+    return { select: () => ({ lean: async () => state.org }) };
+  };
 
   // The createdInPeriod query is the only one with a $gte lower bound; the
   // total / scored / top queries are bounded by createdAt.$lt only (F1).
@@ -378,6 +387,7 @@ beforeEach(() => {
 
 afterEach(() => {
   Workspace.findById = originals.wsFindById;
+  Organization.findById = originals.orgFindById;
   Content.countDocuments = originals.contentCount;
   Content.aggregate = originals.contentAggregate;
   Content.find = originals.contentFind;
@@ -2099,6 +2109,215 @@ describe('resolvePublicReport allowlist (Phase 5)', () => {
     const resolved = await reportService.resolvePublicReport(rawToken);
     assert.equal(resolved.report.opportunities[0].query, 'q');
     assert.equal(resolved.report.deltas.content.createdInPeriod.delta, 1);
+  });
+
+  // BRD-11: a failed brand lookup must not ship an org's report with the
+  // platform brand. Strict resolution, then 503 (retryable).
+  it('asks for strict brand resolution and exposes isCustom', async () => {
+    seedWith({ workspaceName: 'Acme SEO', content: null, tracker: null, gsc: null });
+    let opts = null;
+    brandService.getBrandForOrg = async (_orgId, o) => {
+      opts = o;
+      return { brand: { productName: 'Acme Insights', primaryColor: '#123456', isCustom: true } };
+    };
+    const { rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+    const resolved = await reportService.resolvePublicReport(rawToken);
+    assert.deepEqual(opts, { strict: true });
+    assert.equal(resolved.brand.productName, 'Acme Insights');
+    assert.equal(resolved.brand.isCustom, true);
+  });
+
+  it('throws a 503 instead of falling back to the platform brand when the lookup fails', async () => {
+    seedWith({ workspaceName: 'Acme SEO', content: null, tracker: null, gsc: null });
+    brandService.getBrandForOrg = async () => {
+      const err = new Error('flag lookup failed');
+      err.code = 'BRAND_LOOKUP_FAILED';
+      throw err;
+    };
+    const { rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+    await assert.rejects(reportService.resolvePublicReport(rawToken), (err) => {
+      assert.equal(err.status, 503);
+      assert.equal(err.code, 'BRAND_UNAVAILABLE');
+      return true;
+    });
+  });
+
+  it('an org-less workspace keeps the fail-soft path (brand null, no throw)', async () => {
+    seedWith({ workspaceName: 'Acme SEO', content: null, tracker: null, gsc: null });
+    state.snapshotById.organizationId = null;
+    state.workspace = { ...state.workspace, organizationId: null };
+    let opts = null;
+    brandService.getBrandForOrg = async (_orgId, o) => {
+      opts = o;
+      throw new Error('down');
+    };
+    const { rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+    const resolved = await reportService.resolvePublicReport(rawToken);
+    assert.deepEqual(opts, { strict: false });
+    assert.equal(resolved.brand, null);
+  });
+});
+
+// ─── BRD-12 / WSP-4 / ISO-8 / LIFE-2: the share's CURRENT workspace + org ─
+
+describe('resolvePublicReport uses the workspace\'s current org', () => {
+  const reportId = new ObjectId();
+  const stampedOrg = new ObjectId();
+
+  function seed() {
+    state.snapshotById = {
+      _id: reportId,
+      workspaceId: state.workspace._id,
+      organizationId: stampedOrg, // the org at generate time
+      period: '2026-06',
+      generatedAt: new Date('2026-07-01T03:30:00Z'),
+      data: { workspaceName: 'Acme SEO', content: null, tracker: null, gsc: null },
+    };
+  }
+
+  it('brands from the workspace\'s org, not the org stamped on the snapshot (moved workspace)', async () => {
+    seed();
+    const brandOrgs = [];
+    brandService.getBrandForOrg = async (id) => {
+      brandOrgs.push(String(id));
+      return { brand: { productName: 'New Agency', isCustom: true } };
+    };
+    const { rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+    const resolved = await reportService.resolvePublicReport(rawToken);
+    assert.equal(resolved.brand.productName, 'New Agency');
+    assert.deepEqual(brandOrgs, [String(state.workspace.organizationId)]);
+    assert.deepEqual(state.orgLookups, [String(state.workspace.organizationId)]);
+  });
+
+  it('a share whose workspace is gone answers null (404)', async () => {
+    seed();
+    const { rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+    state.workspace = null;
+    assert.equal(await reportService.resolvePublicReport(rawToken), null);
+    assert.equal(await reportService.resolvePublicReportMeta(rawToken), null);
+  });
+
+  it('a share whose org is gone answers null', async () => {
+    seed();
+    const { rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+    state.org = null;
+    assert.equal(await reportService.resolvePublicReport(rawToken), null);
+  });
+
+  for (const status of ['suspending', 'suspended', 'purging', 'restoring']) {
+    it(`a share of a ${status} org answers null and counts no open`, async () => {
+      seed();
+      const { rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+      state.org = { lifecycleStatus: status };
+      let brandCalls = 0;
+      brandService.getBrandForOrg = async () => {
+        brandCalls += 1;
+        return { brand: {} };
+      };
+      assert.equal(await reportService.resolvePublicReport(rawToken), null);
+      assert.equal(await reportService.resolvePublicReportMeta(rawToken), null);
+      assert.equal(brandCalls, 0);
+    });
+  }
+
+  it('a winding_down org keeps its links (D5 grace)', async () => {
+    seed();
+    const { rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+    state.org = { lifecycleStatus: 'winding_down' };
+    const resolved = await reportService.resolvePublicReport(rawToken);
+    assert.ok(resolved);
+    assert.equal(resolved.brand.productName, 'AgencyBrand');
+  });
+});
+
+describe('resolvePublicReportMeta (link previews)', () => {
+  const reportId = new ObjectId();
+  const observeController = require('../src/controllers/observeController');
+  const realRecord = observeController.recordObservation;
+  let observed;
+  beforeEach(() => {
+    observed = [];
+    observeController.recordObservation = (name) => observed.push(name);
+  });
+  afterEach(() => {
+    observeController.recordObservation = realRecord;
+  });
+
+  function seed(data) {
+    state.snapshotById = {
+      _id: reportId,
+      workspaceId: state.workspace._id,
+      organizationId: state.workspace.organizationId,
+      period: '2026-06',
+      generatedAt: new Date('2026-07-01T03:30:00Z'),
+      data,
+    };
+  }
+
+  it('returns the title and the four display brand fields, and records no open', async () => {
+    seed({ workspaceName: 'Acme SEO', content: null, tracker: null, gsc: null });
+    brandService.getBrandForOrg = async () => ({
+      brand: {
+        productName: 'Acme Insights',
+        logoUrl: 'https://cdn.acme.com/logo.png',
+        logoIconUrl: 'https://cdn.acme.com/icon.png',
+        faviconUrl: 'https://cdn.acme.com/fav.png',
+        primaryColor: '#123456',
+        supportEmail: 'help@acme.com',
+        hideAttribution: true,
+        isCustom: true,
+      },
+    });
+    const { rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+    const meta = await reportService.resolvePublicReportMeta(rawToken);
+    assert.deepEqual(meta, {
+      title: 'Acme SEO · June 2026 report',
+      brand: {
+        productName: 'Acme Insights',
+        faviconUrl: 'https://cdn.acme.com/fav.png',
+        logoIconUrl: 'https://cdn.acme.com/icon.png',
+        primaryColor: '#123456',
+        isCustom: true,
+      },
+    });
+    assert.deepEqual(observed, []);
+
+    // The full payload still counts the open.
+    await reportService.resolvePublicReport(rawToken);
+    assert.deepEqual(observed, ['report_share_opened']);
+  });
+
+  it('prefers the baked report title', async () => {
+    seed({ workspaceName: 'My Workspace', reportTitle: 'Pipedrive', content: null, tracker: null, gsc: null });
+    const { rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+    const meta = await reportService.resolvePublicReportMeta(rawToken);
+    assert.equal(meta.title, 'Pipedrive · June 2026 report');
+  });
+
+  it('null for unknown, revoked or expired tokens', async () => {
+    seed({ workspaceName: 'Acme SEO' });
+    assert.equal(await reportService.resolvePublicReportMeta('nope'), null);
+    assert.equal(await reportService.resolvePublicReportMeta(undefined), null);
+    const { share, rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+    share.expiresAt = new Date(Date.now() - 1000);
+    assert.equal(await reportService.resolvePublicReportMeta(rawToken), null);
+  });
+
+  it('throws the same 503 when the org brand cannot be resolved', async () => {
+    seed({ workspaceName: 'Acme SEO' });
+    brandService.getBrandForOrg = async () => {
+      throw new Error('flag lookup failed');
+    };
+    const realError = console.error;
+    console.error = () => {};
+    try {
+      const { rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+      await assert.rejects(reportService.resolvePublicReportMeta(rawToken), (err) => err.status === 503);
+      await assert.rejects(reportService.resolvePublicReport(rawToken), (err) => err.status === 503);
+      assert.deepEqual(observed, [], 'a 503 counts no open');
+    } finally {
+      console.error = realError;
+    }
   });
 });
 

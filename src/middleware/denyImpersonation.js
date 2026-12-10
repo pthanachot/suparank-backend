@@ -9,11 +9,18 @@
  * control (e.g. change email → public password-reset → own the account), defeating
  * the whole "short-lived, no-refresh" model. Apply this to those routes only;
  * operational routes stay open (and are attributable via the audit impersonatedBy).
+ *
+ * wl-fix D29: the central list lives in config/impersonationDenylist.js and is
+ * enforced in authenticateToken (contract C7). This route-level guard stays as
+ * a second line on the most dangerous routes and answers with the same code.
  */
 
 function denyImpersonation(req, res, next) {
   if (req.user?.impersonatedBy) {
-    return res.status(403).json({ error: 'This action is not permitted while impersonating a user' });
+    return res.status(403).json({
+      error: 'This action is not allowed while you are signed in as another user.',
+      code: 'IMPERSONATION_FORBIDDEN',
+    });
   }
   next();
 }

@@ -56,6 +56,7 @@ const real = {
   orgFB: Organization.findById,
   csFindOne: ClientSubscription.findOne,
   planUpdateMany: AgencyPlan.updateMany,
+  planFind: AgencyPlan.find,
   userFB: User.findById,
   audit: auditService.record,
 };
@@ -68,6 +69,7 @@ after(() => {
   Organization.findById = real.orgFB;
   ClientSubscription.findOne = real.csFindOne;
   AgencyPlan.updateMany = real.planUpdateMany;
+  AgencyPlan.find = real.planFind;
   User.findById = real.userFB;
   auditService.record = real.audit;
 });
@@ -95,6 +97,7 @@ beforeEach(() => {
   User.findById = () => ({ select: () => ({ lean: async () => ({ email: 'owner@x.io' }) }) });
   Organization.findByIdAndUpdate = async (id, update) => { orgUpdates.push(update); return {}; };
   AgencyPlan.updateMany = async (f, u) => { planDeactivations.push(u); return {}; };
+  AgencyPlan.find = () => ({ select: () => ({ lean: async () => [] }) });
   ClientSubscription.findOne = async () => null;
 });
 
@@ -161,10 +164,12 @@ describe('connect status', () => {
 // ── disconnect ─────────────────────────────────────────────────
 
 describe('connect disconnect', () => {
+  // Intentional change (wl-fix SAAS-2): paused, unpaid and incomplete subs can
+  // still bill or resume, so they now block a disconnect too.
   it('REFUSES (409) while a client subscription is live — including past_due', async () => {
     gate({ _id: 'org-1', stripeConnectAccountId: 'acct_1' });
     ClientSubscription.findOne = async (filter) => {
-      assert.deepEqual(filter.status.$in.sort(), ['active', 'past_due', 'trialing'], 'past_due counts as live');
+      assert.deepEqual([...filter.status.$in].sort(), ['active', 'incomplete', 'past_due', 'paused', 'trialing', 'unpaid'], 'past_due counts as live');
       return { _id: 'sub-1', status: 'past_due' };
     };
     const r = res();

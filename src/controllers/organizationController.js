@@ -3,134 +3,222 @@ const OrgMember = require('../models/OrgMember');
 const Workspace = require('../models/Workspace');
 const Subscription = require('../models/Subscription');
 const User = require('../models/User');
-const tierService = require('../services/tierService');
-const creditService = require('../services/creditService');
-const { ensureUserHasOrg } = require('../services/orgBootstrapService');
+const orgBootstrap = require('../services/orgBootstrapService');
+// The one self-heal rule set (CRT-2, D11, D13), shared with the login paths.
+const tenantAccess = require('../services/tenantAccess');
+const orgLock = require('../services/orgLock');
+const orgTeardown = require('../services/orgTeardown');
 const { ORG_CONFIG } = require('../scripts/configOrganization');
+const { isOutsideTenant, TENANT_SCOPE_BODY } = require('../middleware/permissions');
+
+function tenantOf(req) {
+  return req.user?.tenantOrgId || null;
+}
+
+// Fields every member may see (ORG-13, ISO-17, MEM-17). Billing, Stripe and
+// Connect ids are for the owner only. An admin with access to all workspaces
+// also sees the offboarding state and its deadlines (wind-down banner and
+// export, LIFE-11). accessScope is always present so the frontend can hide the
+// management controls an 'assigned' admin would be refused (MEM-15).
+const MEMBER_FIELDS = ['_id', 'name', 'slug', 'ownerId', 'avatar', 'createdAt', 'isPersonal'];
+const ADMIN_LIFECYCLE_FIELDS = ['lifecycleStatus', 'suspendAt', 'purgeAt'];
+
+function presentOrg(org, { role, locked = false, accessScope = 'all' }) {
+  if (role === 'owner') {
+    return { ...org, role: 'owner', locked: false, accessScope: 'all' };
+  }
+  const out = {};
+  for (const key of MEMBER_FIELDS) {
+    if (org[key] !== undefined) out[key] = org[key];
+  }
+  if (out.avatar === undefined) out.avatar = null;
+  if (role === 'admin' && accessScope !== 'assigned') {
+    for (const key of ADMIN_LIFECYCLE_FIELDS) {
+      if (org[key] !== undefined) out[key] = org[key];
+    }
+  }
+  return { ...out, role, locked: Boolean(locked), accessScope: accessScope || 'all' };
+}
+
+function validOrgName(name) {
+  return typeof name === 'string' && name.trim().length > 0 && name.trim().length <= 100;
+}
 
 // ─── LIST ORGANIZATIONS ──────────────────────────────────────
-// Returns orgs the user owns + orgs the user is a member of.
+// Returns orgs the user owns + orgs the user is a member of. On a tenant-pinned
+// session (wl-fix D11) only the tenant org is listed.
 
 const listOrganizations = async (req, res) => {
   try {
+    const userId = req.user.userId;
+    const tenantOrgId = tenantOf(req);
+
     // Orgs user owns
-    let ownedOrgs = await Organization.find({ ownerId: req.user.userId }).lean();
+    let ownedOrgs = await Organization.find({ ownerId: userId }).lean();
 
     // Orgs user is a member of
     const memberships = await OrgMember.find({
-      userId: req.user.userId,
+      userId,
       status: 'active',
     }).lean();
 
-    // Self-heal: this list drives the frontend's "needs org" guard. If the user
-    // has none (legacy account, or a signup whose bootstrap failed), provision a
-    // default org now so they never hit the org-creation dead-end. Idempotent.
+    // Self-heal: this list drives the frontend's "needs org" guard. A
+    // self-serve user with none (legacy account, or a signup whose bootstrap
+    // failed) gets a default org now. The rules are the login self-heal's
+    // (tenantAccess.healOrgOnLogin, CRT-2): never on a tenant host (pinned
+    // session, or a request the Next proxy marked with a verified tenant
+    // host), never for an account that joined through an invite (wl-fix D13,
+    // audit-inferred for older accounts). Those get an empty list and the
+    // frontend offers "Create my own workspace".
     if (ownedOrgs.length === 0 && memberships.length === 0) {
-      const userDoc = await User.findById(req.user.userId).select('profile').lean();
-      await ensureUserHasOrg({ _id: req.user.userId, profile: userDoc?.profile });
-      ownedOrgs = await Organization.find({ ownerId: req.user.userId }).lean();
+      const tenant = tenantOrgId
+        ? { hostname: '', orgId: String(tenantOrgId) }
+        : await tenantAccess.resolveTenant(req);
+      if (!tenant) {
+        const userDoc = await User.findById(userId).select('email profile joinedViaInvite').lean();
+        if (userDoc) {
+          await tenantAccess.healOrgOnLogin({ ...userDoc, _id: userId }, { tenant });
+          ownedOrgs = await Organization.find({ ownerId: userId }).lean();
+        }
+      }
     }
-    const memberOrgIds = memberships.map((m) => m.organizationId);
+    const memberOrgIds = memberships.map((m) => m.organizationId).filter(Boolean);
     const memberOrgs = memberOrgIds.length
       ? await Organization.find({ _id: { $in: memberOrgIds } }).lean()
       : [];
 
-    // Build role map and locked map
-    const roleMap = {};
-    const lockedMap = {};
+    const byOrg = {};
     for (const m of memberships) {
-      const key = m.organizationId.toString();
-      roleMap[key] = m.role;
-      lockedMap[key] = m.locked || false;
+      if (m.organizationId) byOrg[m.organizationId.toString()] = m;
     }
 
-    const orgs = [
-      ...ownedOrgs.map((o) => ({ ...o, role: 'owner', locked: false })),
+    let orgs = [
+      ...ownedOrgs.map((o) => presentOrg(o, { role: 'owner' })),
       ...memberOrgs
-        .filter((o) => !o.ownerId.equals(req.user.userId)) // exclude owned (avoid dupes)
-        .map((o) => ({ ...o, role: roleMap[o._id.toString()] || 'viewer', locked: lockedMap[o._id.toString()] || false })),
+        .filter((o) => !(o.ownerId && o.ownerId.equals(userId))) // exclude owned (avoid dupes)
+        .map((o) => {
+          const m = byOrg[o._id.toString()] || {};
+          return presentOrg(o, { role: m.role || 'viewer', locked: m.locked || false, accessScope: m.accessScope || 'all' });
+        }),
     ];
+    if (tenantOrgId) orgs = orgs.filter((o) => !isOutsideTenant(o._id, tenantOrgId));
 
-    res.json({ organizations: orgs, maxOrganizationsPerUser: ORG_CONFIG.maxOrganizationsPerUser });
+    res.json({
+      organizations: orgs,
+      maxOrganizationsPerUser: ORG_CONFIG.maxOrganizationsPerUser,
+      canCreateOrganization: !tenantOrgId,
+    });
   } catch (error) {
     console.error('List organizations error:', error);
     res.status(500).json({ error: 'Failed to list organizations' });
   }
 };
 
+/** First free default workspace name for this creator (names are unique per creator). */
+async function _createDefaultWorkspace(userId, orgId) {
+  const names = ['My Workspace', 'My Workspace 2', 'My Workspace 3', 'My Workspace 4', 'My Workspace 5'];
+  let lastErr = null;
+  for (const name of names) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const workspaceNumber = await Workspace.getNextNumber();
+      try {
+        return await Workspace.create({ workspaceNumber, name, userId, organizationId: orgId, isDefault: true });
+      } catch (err) {
+        lastErr = err;
+        if (err?.code !== 11000) throw err;
+        if (err.keyPattern?.workspaceNumber) continue; // retry the number
+        break; // the name is taken by this creator: try the next name
+      }
+    }
+  }
+  throw lastErr || new Error('Could not create the default workspace');
+}
+
 // ─── CREATE ORGANIZATION ─────────────────────────────────────
 
 const createOrganization = async (req, res) => {
   try {
-    const { name } = req.body;
-    if (!name || !name.trim()) {
-      return res.status(400).json({ error: 'Organization name is required' });
+    const { name } = req.body || {};
+    if (!validOrgName(name)) {
+      return res.status(400).json({ error: 'Enter an organization name of 1 to 100 characters.' });
     }
+    // wl-fix D11: no new organizations on a tenant host.
+    if (tenantOf(req)) {
+      return res.status(403).json({ ...TENANT_SCOPE_BODY });
+    }
+    const userId = req.user.userId;
 
     // ── Block users with pending account deletion ──
-    const callingUser = await User.findById(req.user.userId).select('status').lean();
+    const callingUser = await User.findById(userId).select('status').lean();
     if (callingUser?.status === 'pending_deletion') {
       return res.status(403).json({ error: 'Cannot create organizations while account deletion is pending' });
     }
 
-    // ── Enforce maxOrganizationsPerUser (global limit from configOrganization.js) ──
-    const maxOrgs = ORG_CONFIG.maxOrganizationsPerUser;
-    if (maxOrgs != null) {
-      const ownedCount = await Organization.countDocuments({ ownerId: req.user.userId });
-      if (ownedCount >= maxOrgs) {
-        return res.status(429).json({
-          error: `You can own up to ${maxOrgs} organization(s).`,
-          code: 'QUOTA_EXCEEDED',
-          quota: { limit: maxOrgs, used: ownedCount, limitKey: 'maxOrganizationsPerUser' },
-        });
+    // ORG-12: the owned-count check and the create run under one per-user lock.
+    const result = await orgLock.withLock(`org-create:${userId}`, async () => {
+      // ── Enforce maxOrganizationsPerUser (global limit from configOrganization.js) ──
+      const maxOrgs = ORG_CONFIG.maxOrganizationsPerUser;
+      if (maxOrgs != null) {
+        const ownedCount = await Organization.countDocuments({ ownerId: userId });
+        if (ownedCount >= maxOrgs) {
+          return { quota: { limit: maxOrgs, used: ownedCount, limitKey: 'maxOrganizationsPerUser' } };
+        }
       }
-    }
 
-    const slug = await Organization.generateSlug(name.trim(), req.user.userId);
+      const slug = await Organization.generateSlug(name.trim(), userId);
+      const org = await Organization.create({
+        name: name.trim(),
+        slug,
+        ownerId: userId,
+        isPersonal: false,
+      });
 
-    const org = await Organization.create({
-      name: name.trim(),
-      slug,
-      ownerId: req.user.userId,
-      isPersonal: false,
+      // ORG-9: the org never stays behind without its workspace. On any
+      // failure below the org is removed again and the error is reported.
+      try {
+        // Auto-adopt orphan workspaces (created before org system)
+        const adoptResult = await Workspace.updateMany(
+          { userId, organizationId: null },
+          { $set: { organizationId: org._id } }
+        );
+        const adoptedWorkspaces = adoptResult.modifiedCount || 0;
+        if (adoptedWorkspaces === 0) {
+          await _createDefaultWorkspace(userId, org._id);
+        }
+        return { org, adoptedWorkspaces };
+      } catch (err) {
+        await Workspace.updateMany({ organizationId: org._id }, { $set: { organizationId: null } }).catch(() => {});
+        await Organization.deleteOne({ _id: org._id }).catch(() => {});
+        err.workspaceStep = true;
+        throw err;
+      }
     });
 
-    // Auto-adopt orphan workspaces (created before org system)
-    const adoptResult = await Workspace.updateMany(
-      { userId: req.user.userId, organizationId: null },
-      { $set: { organizationId: org._id } }
-    );
-    const adoptedWorkspaces = adoptResult.modifiedCount || 0;
-
-    // If no workspaces were adopted, create a default one
-    if (adoptedWorkspaces === 0) {
-      const workspaceNumber = await Workspace.getNextNumber();
-      await Workspace.create({
-        workspaceNumber,
-        name: 'My Workspace',
-        userId: req.user.userId,
-        organizationId: org._id,
-        isDefault: true,
+    if (result.quota) {
+      return res.status(429).json({
+        error: `You can own up to ${result.quota.limit} organization(s).`,
+        code: 'QUOTA_EXCEEDED',
+        quota: result.quota,
       });
     }
 
-    // Ensure user has free credits (idempotent — no-op if already granted on signup)
-    try {
-      const { config } = await tierService.getOrgTierConfig(org._id);
-      if (config?.creditsPerMonth) {
-        await creditService.grantFreeCreditsIfNew(req.user.userId, config.creditsPerMonth);
-      }
-    } catch (err) {
-      console.error(`[credits] Failed to ensure free credits for user=${req.user.userId}:`, err.message);
-    }
+    // ORG-11: the same one-time Free sample a bootstrapped org gets
+    // (idempotent per user, lifetime).
+    await orgBootstrap.grantOrgFreeCredits(userId, result.org._id);
 
     res.status(201).json({
-      organization: { ...org.toObject(), role: 'owner' },
-      adoptedWorkspaces,
+      organization: { ...result.org.toObject(), role: 'owner' },
+      adoptedWorkspaces: result.adoptedWorkspaces,
     });
   } catch (error) {
-    if (error.code === 11000) {
+    if (error instanceof orgLock.LockBusyError) {
+      return res.status(409).json({ error: 'Another change is in progress. Try again in a moment.', code: 'BUSY' });
+    }
+    if (error?.code === 11000 && !error.workspaceStep) {
       return res.status(409).json({ error: 'You already have an organization with that name' });
+    }
+    if (error?.name === 'ValidationError') {
+      return res.status(400).json({ error: 'Enter an organization name of 1 to 100 characters.' });
     }
     console.error('Create organization error:', error);
     res.status(500).json({ error: 'Failed to create organization' });
@@ -149,15 +237,23 @@ const getOrganization = async (req, res) => {
 
     // Check access
     const isOwner = org.ownerId.equals(req.user.userId);
+    let membership = null;
     if (!isOwner) {
-      const membership = await OrgMember.findMembershipByOrg(org._id, req.user.userId);
+      membership = await OrgMember.findMembershipByOrg(org._id, req.user.userId);
       if (!membership) {
         return res.status(403).json({ error: 'You do not have access to this organization' });
       }
-      return res.json({ organization: { ...org, role: membership.role } });
+    }
+    if (isOutsideTenant(org._id, tenantOf(req))) {
+      return res.status(403).json({ ...TENANT_SCOPE_BODY });
+    }
+    if (!isOwner) {
+      return res.json({
+        organization: presentOrg(org, { role: membership.role, locked: membership.locked, accessScope: membership.accessScope }),
+      });
     }
 
-    res.json({ organization: { ...org, role: 'owner' } });
+    res.json({ organization: presentOrg(org, { role: 'owner' }) });
   } catch (error) {
     console.error('Get organization error:', error);
     res.status(500).json({ error: 'Failed to get organization' });
@@ -169,7 +265,7 @@ const getOrganization = async (req, res) => {
 const updateOrganization = async (req, res) => {
   try {
     const { orgId } = req.params;
-    const { name, avatar } = req.body;
+    const { name, avatar } = req.body || {};
 
     const org = await Organization.findById(orgId);
     if (!org) {
@@ -178,9 +274,20 @@ const updateOrganization = async (req, res) => {
     if (!org.ownerId.equals(req.user.userId)) {
       return res.status(403).json({ error: 'Only the organization owner can update it' });
     }
+    if (isOutsideTenant(org._id, tenantOf(req))) {
+      return res.status(403).json({ ...TENANT_SCOPE_BODY });
+    }
+    // ORG-8: validate before touching the document (a non-string name or one
+    // over 100 characters used to answer 500).
+    if (name !== undefined && !validOrgName(name)) {
+      return res.status(400).json({ error: 'Enter an organization name of 1 to 100 characters.' });
+    }
+    if (avatar !== undefined && avatar !== null && (typeof avatar !== 'string' || avatar.length > 2048)) {
+      return res.status(400).json({ error: 'avatar must be a string' });
+    }
 
     const changed = [];
-    if (name && name.trim() && name.trim() !== org.name) {
+    if (name !== undefined && name.trim() !== org.name) {
       org.name = name.trim();
       org.slug = await Organization.generateSlug(name.trim(), req.user.userId);
       changed.push('name');
@@ -203,10 +310,13 @@ const updateOrganization = async (req, res) => {
         impersonatedBy: req.user.impersonatedBy || null,
       });
     }
-    res.json({ organization: org.toObject() });
+    res.json({ organization: { ...org.toObject(), role: 'owner' } });
   } catch (error) {
     if (error.code === 11000) {
       return res.status(409).json({ error: 'You already have an organization with that name' });
+    }
+    if (error?.name === 'ValidationError') {
+      return res.status(400).json({ error: 'Enter an organization name of 1 to 100 characters.' });
     }
     console.error('Update organization error:', error);
     res.status(500).json({ error: 'Failed to update organization' });
@@ -225,14 +335,18 @@ const deleteOrganization = async (req, res) => {
     if (!org.ownerId.equals(req.user.userId)) {
       return res.status(403).json({ error: 'Only the organization owner can delete it' });
     }
+    if (isOutsideTenant(org._id, tenantOf(req))) {
+      return res.status(403).json({ ...TENANT_SCOPE_BODY });
+    }
 
     // Personal orgs are auto-created (legacy migration) and are referenced by
     // multiple middleware paths (tierEnforcement, permissions, creditGate) via
     // `findOne({ ownerId, isPersonal: true })`. Allowing them to be deleted
     // would silently break those paths for the user.
     if (org.isPersonal) {
+      // wl-fix D20: the personal org goes with the account.
       return res.status(400).json({
-        error: 'Cannot delete your personal organization.',
+        error: 'This is your personal organization. Delete your account to remove it.',
         code: 'PERSONAL_ORG',
       });
     }
@@ -257,6 +371,27 @@ const deleteOrganization = async (req, res) => {
     if (wsCount > 0) {
       return res.status(400).json({
         error: `Cannot delete organization with ${wsCount} workspace(s). Move or delete them first.`,
+      });
+    }
+
+    // wl-fix D20: the one org teardown (contract C6): custom domains, sender
+    // domain, tenant templates, brand, agency plans, client subscriptions,
+    // report shares, invites. A failed teardown stops the delete, so nothing
+    // (a live domain, a billing client) is left pointing at a deleted org.
+    let teardown;
+    try {
+      teardown = await orgTeardown.teardownOrganization(org._id, {
+        actorId: req.user.userId,
+        reason: 'org_deleted',
+      });
+    } catch (err) {
+      console.error('Delete organization teardown error:', err.message);
+      teardown = { ok: false };
+    }
+    if (!teardown || teardown.ok === false) {
+      return res.status(500).json({
+        error: 'We could not finish deleting this organization. Try again.',
+        code: 'TEARDOWN_FAILED',
       });
     }
 

@@ -34,6 +34,9 @@ describe('Invite.hashToken', () => {
 const originals = {
   orgFindById: Organization.findById,
   orgMemberCreate: OrgMember.create,
+  orgMemberFindOne: OrgMember.findOne,
+  orgMemberUpdateOne: OrgMember.updateOne,
+  wmUpdateOne: WorkspaceMember.updateOne,
   wmInsertMany: WorkspaceMember.insertMany,
   wsFind: Workspace.find,
   wsFindOne: Workspace.findOne,
@@ -53,6 +56,18 @@ beforeEach(() => {
     userUpdates: [],
     deletedInvites: [],
     orgMemberCreateError: null,
+    existingMember: null, // returned by OrgMember.findOne (already-member path)
+    upsertedGrants: [],
+    orgMemberUpdates: [],
+  };
+  OrgMember.findOne = () => ({ select: () => ({ lean: async () => state.existingMember }) });
+  OrgMember.updateOne = async (filter, update) => {
+    state.orgMemberUpdates.push({ filter, update });
+    return { modifiedCount: 1 };
+  };
+  WorkspaceMember.updateOne = async (filter, update, opts) => {
+    state.upsertedGrants.push({ filter, update, opts });
+    return { upsertedCount: 1 };
   };
   Organization.findById = () => ({ lean: async () => state.org });
   OrgMember.create = async (doc) => {
@@ -83,6 +98,9 @@ beforeEach(() => {
 afterEach(() => {
   Organization.findById = originals.orgFindById;
   OrgMember.create = originals.orgMemberCreate;
+  OrgMember.findOne = originals.orgMemberFindOne;
+  OrgMember.updateOne = originals.orgMemberUpdateOne;
+  WorkspaceMember.updateOne = originals.wmUpdateOne;
   WorkspaceMember.insertMany = originals.wmInsertMany;
   Workspace.find = originals.wsFind;
   Workspace.findOne = originals.wsFindOne;
@@ -146,17 +164,62 @@ describe('inviteService.acceptInvite', () => {
     assert.equal(result.workspace._id.toString(), wsA.toString());
   });
 
-  it('duplicate membership (11000) → alreadyMember, no grants created', async () => {
+  // wl-fix MEM-6 / WSP-7 (intended change): an existing member who accepts an
+  // 'assigned' invite used to get NO grants, so a returning client could never
+  // open the new workspace. Now a workspace-scoped member gets the invite's
+  // workspaces (existing grants untouched), while an org-wide member, who
+  // already sees every workspace, gets none.
+  it('duplicate membership (11000), org-wide member → alreadyMember, no grants created', async () => {
     state.org = { _id: orgId, ownerId };
     const dup = new Error('duplicate');
     dup.code = 11000;
     state.orgMemberCreateError = dup;
+    state.existingMember = { _id: new ObjectId(), role: 'editor', accessScope: 'all' };
 
     const result = await inviteService.acceptInvite(makeInvite(), user);
 
     assert.equal(result.alreadyMember, true);
     assert.equal(state.createdGrants.length, 0);
+    assert.equal(state.upsertedGrants.length, 0);
     assert.equal(state.deletedInvites.length, 1); // still consumed
+  });
+
+  it('duplicate membership (11000), assigned member → the invite workspaces are added ($setOnInsert only)', async () => {
+    state.org = { _id: orgId, ownerId };
+    const dup = new Error('duplicate');
+    dup.code = 11000;
+    state.orgMemberCreateError = dup;
+    state.existingMember = { _id: new ObjectId(), role: 'viewer', accessScope: 'assigned' };
+    state.orgWorkspaces = [{ _id: wsA }, { _id: wsB }];
+
+    const result = await inviteService.acceptInvite(makeInvite(), user);
+
+    assert.equal(result.alreadyMember, true);
+    assert.equal(state.createdGrants.length, 0, 'no insertMany for an existing member');
+    assert.equal(state.upsertedGrants.length, 2);
+    for (const g of state.upsertedGrants) {
+      assert.equal(g.opts.upsert, true);
+      assert.equal(g.update.$set, undefined, 'an existing grant keeps its role');
+      assert.equal(g.update.$setOnInsert.role, 'client');
+    }
+    assert.equal(result.workspace._id.toString(), wsA.toString());
+    assert.equal(state.orgMemberUpdates.length, 0, 'a client grant does not make a seat');
+    assert.equal(state.deletedInvites.length, 1);
+  });
+
+  it('existing assigned viewer accepting an EDITOR invite is synced to an editor seat', async () => {
+    state.org = { _id: orgId, ownerId };
+    const dup = new Error('duplicate');
+    dup.code = 11000;
+    state.orgMemberCreateError = dup;
+    const memberId = new ObjectId();
+    state.existingMember = { _id: memberId, role: 'viewer', accessScope: 'assigned' };
+    state.orgWorkspaces = [{ _id: wsA }];
+
+    await inviteService.acceptInvite(makeInvite({ role: 'editor', workspaceIds: [wsA] }), user);
+
+    assert.equal(state.orgMemberUpdates.length, 1);
+    assert.equal(state.orgMemberUpdates[0].update.$set.role, 'editor');
   });
 
   it('org owner accepting their own invite is a no-op (invite consumed)', async () => {

@@ -18,6 +18,7 @@ const creditService = require('../services/creditService');
 const tierService = require('../services/tierService');
 const workspaceQuotaService = require('../services/workspaceQuotaService');
 const WorkspaceUsageTracker = require('../models/WorkspaceUsageTracker');
+const { ORG_REQUIRED_BODY } = require('./permissions');
 
 // ─── Resolve org from workspace (same as tierEnforcement.js) ──
 
@@ -66,11 +67,14 @@ function requireCredits(featureKey, estimateCredits) {
         return next();
       }
 
-      const orgId = await _resolveOrgId(req.workspace);
-      if (!orgId) {
-        req.creditContext = { deductionEnabled: false };
-        return next();
+      // wl-fix D3: credits belong to the workspace's org. A legacy org-less
+      // workspace fails CLOSED (it used to skip deduction entirely, giving
+      // invite-signup accounts unbilled AI). No personal-org fallback here.
+      if (!req.workspace.organizationId) {
+        denyTelemetry(req, { featureKey, scope: 'org_required' });
+        return res.status(403).json({ ...ORG_REQUIRED_BODY });
       }
+      const orgId = req.workspace.organizationId;
 
       const { tier, config } = await tierService.getOrgTierConfig(orgId);
       if (!config) {
@@ -96,7 +100,8 @@ function requireCredits(featureKey, estimateCredits) {
       // Phase 17 (DARK): resolve client-billing FIRST — it changes which pools
       // fund the work. Inert (null) unless saasMode is live AND this workspace is
       // client-billed.
-      const wsLimits = await workspaceQuotaService.resolveWorkspacePlanLimits(req.workspace._id);
+      // WSP-5: only the workspace's CURRENT org's client billing counts.
+      const wsLimits = await workspaceQuotaService.resolveWorkspacePlanLimits(req.workspace._id, { organizationId: orgId });
       const wsBilled = wsLimits != null;
 
       // Check if the funding pools can afford it. A client-billed workspace is
@@ -154,13 +159,19 @@ function requireCredits(featureKey, estimateCredits) {
       return next();
     } catch (err) {
       console.error('[creditGate]', err.message);
-      // Fail open — don't block the request on credit-check errors
-      req.creditContext = { deductionEnabled: false };
-      return next();
+      // Fail CLOSED (MEM-3): an error here used to let the AI run with
+      // deduction off, i.e. unbilled. Nothing was charged; the writer retries.
+      return res.status(503).json({
+        error: 'We could not check your credits just now. Nothing was charged. Try again in a moment.',
+        code: 'CREDIT_CHECK_FAILED',
+      });
     }
   };
 }
 
+// resolveOrgId keeps the legacy personal-org fallback for the controllers that
+// bill outside this gate (they only run after requireFeature, which refuses an
+// org-less workspace with ORG_REQUIRED, wl-fix D3).
 // resolveOrgId: QA R5 review (S2). The article allowance gate
 // (aiController.checkArticleAllowance) resolves the org with this same lookup
 // on routes that have no creditGate in front of them (POST /plan/approve), so

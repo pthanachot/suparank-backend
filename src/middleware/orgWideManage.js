@@ -56,13 +56,19 @@ async function requireOrgWideManage(req, res, next) {
         locked: true,
       });
     }
-    if (ws && ws.clientLocked) {
+    // SAAS-3 / D27: the client-billing lock blocks the external 'client' role
+    // only (clientBilling.clientLockBlocks). Agency staff keep org-wide actions
+    // and get the banner flag. Without a resolved role the lock still applies
+    // (fail closed). A client never passes isOrgWideManager below anyway.
+    const clientLockBlocks = require('../services/clientBilling').clientLockBlocks;
+    if (ws && ws.clientLocked && (!req.workspaceRole || clientLockBlocks(ws, req.workspaceRole))) {
       return res.status(403).json({
         error: 'This workspace is suspended pending payment. Contact your agency to restore access.',
         code: 'WORKSPACE_CLIENT_LOCKED',
         locked: true,
       });
     }
+    if (ws && ws.clientLocked) req.workspaceClientLocked = true;
 
     const orgId = ws && ws.organizationId;
     const allowed = orgId

@@ -21,6 +21,7 @@ const User = require('../src/models/User');
 const OrgMember = require('../src/models/OrgMember');
 const WorkspaceMember = require('../src/models/WorkspaceMember');
 const domainService = require('../src/services/domainService');
+const Organization = require('../src/models/Organization');
 const controller = require('../src/controllers/notificationController');
 
 const { ObjectId } = mongoose.Types;
@@ -56,6 +57,10 @@ beforeEach(() => {
   saved.orgExists = OrgMember.exists;
   saved.wsExists = WorkspaceMember.exists;
   saved.resolve = domainService.resolveOrgByHost;
+  // wl-fix D22: platform announcements need an eligible audience. The base
+  // reader owns an org (every self-serve account does).
+  saved.orgOwns = Organization.exists;
+  Organization.exists = async () => true;
 
   // Defaults: an old account, no announcements, no notifications, not a client,
   // platform host. Individual tests override what they exercise.
@@ -74,6 +79,7 @@ afterEach(() => {
   OrgMember.exists = saved.orgExists;
   WorkspaceMember.exists = saved.wsExists;
   domainService.resolveOrgByHost = saved.resolve;
+  Organization.exists = saved.orgOwns;
 });
 
 describe('getFeed — white-label isolation (the linchpin)', () => {

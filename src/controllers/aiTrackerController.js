@@ -2309,6 +2309,18 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     //        (force=true) run through the on-demand path and are unaffected.
     //        Fail-open: on a tier-lookup error for a real org we proceed rather
     //        than silently unscheduling a paid tracker.
+    // ── 2a'. SAAS-13: a workspace under a client-billing lock (or a downgrade
+    //         lock) runs no SCHEDULED scans: its client stopped paying, so the
+    //         platform would carry the engine cost. Push the next try out a day
+    //         (never null it): scans resume by themselves once the lock clears.
+    if (!force && !singlePrompt && (ws?.clientLocked || ws?.locked)) {
+      const retryDelay = (24 * 60 * 60 * 1000) / (_devTimeScale || 1);
+      await AiTracker.findByIdAndUpdate(trackerId, {
+        $set: { scanStatus: 'ready', scanProgress: 0, nextScanAt: new Date(Date.now() + retryDelay) },
+      });
+      return;
+    }
+
     if (!force && !singlePrompt) {
       let denyRecurring = false;
       if (!orgId) {
@@ -2714,7 +2726,8 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     // Retest 3 (UX5/N15): a full scan's notification gives the score, its
     // move since the previous scan and the top change for your brand.
     if (scanTrigger !== 'cron' && engineRan) {
-      const notifyUserId = userId || ws?.userId;
+      // The person who started the scan (CRT-1: never the creator as such).
+      const notifyUserId = userId || (ws ? await require('../services/workspaceRecipients').accountableUserId(ws).catch(() => null) : null);
       const link = ws?.workspaceNumber ? `/workspace/${ws.workspaceNumber}/ai-tracker?monitor=${trackerId}` : '';
       const name = tracker.name || tracker.domain || 'your monitor';
       const answered = deliveredPromptCount(results);
@@ -2730,20 +2743,30 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     }
 
     // ── 11. Send scan summary email to workspace owner
+    //        (the accountable person, CRT-1 / wl-fix D1; the marker above is
+    //        anchored by tests/emailDesignTokens.test.js): for a scheduled
+    //        scan the org owner, for a scan someone
+    //        started that person while they still have access. Never the
+    //        workspace creator as such (the cron passes ws.userId as userId).
     try {
-      const ownerId = userId || ws?.userId;
+      const workspaceRecipients = require('../services/workspaceRecipients');
+      const ownerId = nothingDelivered || !ws
+        ? null
+        : await workspaceRecipients.recipientUserId(ws, { initiatorId: scanTrigger === 'cron' ? null : userId });
       if (nothingDelivered) {
         // No results to summarize; the dashboard banner explains the failure.
         console.log(`[ai-tracker-scan] skipping email for tracker ${trackerId}: no prompt delivered`);
       } else if (!ownerId) {
-        console.log(`[ai-tracker-scan] skipping email for tracker ${trackerId}: no ownerId (userId=${userId}, ws.userId=${ws?.userId})`);
+        console.log(`[ai-tracker-scan] skipping email for tracker ${trackerId}: no recipient (workspace ${ws?._id})`);
       } else {
-        const owner = await User.findById(ownerId).select('email profile preferences').lean();
+        const owner = await User.findById(ownerId).select('email profile preferences status').lean();
         const { getSettings } = require('../services/systemSettingsService');
         if (getSettings().emailNotificationsEnabled === false) {
           console.log(`[ai-tracker-scan] skipping email for tracker ${trackerId}: email notifications disabled system-wide`);
         } else if (!owner) {
           console.log(`[ai-tracker-scan] skipping email for tracker ${trackerId}: user ${ownerId} not found`);
+        } else if (owner.status && owner.status !== 'active') {
+          console.log(`[ai-tracker-scan] skipping email for tracker ${trackerId}: user ${ownerId} is not active`);
         } else if (!owner.email) {
           console.log(`[ai-tracker-scan] skipping email for tracker ${trackerId}: user ${ownerId} has no email`);
         } else if (owner.preferences?.emailNotifications === false) {
@@ -3851,7 +3874,7 @@ const setup = async (req, res) => {
       // resolveWorkspacePlanLimits returns null unless saasMode is live AND this
       // workspace is client-billed → fully inert on the live/non-SaaS path.
       if (promptCount > 0) {
-        const wsLimits = await workspaceQuotaService.resolveWorkspacePlanLimits(workspace._id);
+        const wsLimits = await workspaceQuotaService.resolveWorkspacePlanLimits(workspace._id, { organizationId: workspace.organizationId });
         if (wsLimits) {
           const wsPeriod = tierService.getPeriod('monthly');
           const wsDoc = await WorkspaceUsageTracker.increment(workspace._id, 'aiTrackerPromptsCreated', wsPeriod, promptCount);
@@ -4978,7 +5001,7 @@ const createMonitor = async (req, res) => {
       // resolveWorkspacePlanLimits returns null unless saasMode is live AND this
       // workspace is client-billed → fully inert on the live/non-SaaS path.
       if (promptCount > 0) {
-        const wsLimits = await workspaceQuotaService.resolveWorkspacePlanLimits(workspace._id);
+        const wsLimits = await workspaceQuotaService.resolveWorkspacePlanLimits(workspace._id, { organizationId: workspace.organizationId });
         if (wsLimits) {
           const wsPeriod = tierService.getPeriod('monthly');
           const wsDoc = await WorkspaceUsageTracker.increment(workspace._id, 'aiTrackerPromptsCreated', wsPeriod, promptCount);
@@ -5913,7 +5936,7 @@ async function checkTrackPromptQuota(req, workspace, tierInfo, count) {
     }
 
     let wsQuota = {};
-    const wsLimits = await workspaceQuotaService.resolveWorkspacePlanLimits(workspace._id);
+    const wsLimits = await workspaceQuotaService.resolveWorkspacePlanLimits(workspace._id, { organizationId: workspace.organizationId });
     if (wsLimits) {
       const wsPeriod = tierService.getPeriod('monthly');
       const wsLimit = wsLimits[PROMPT_LIMIT_KEY];

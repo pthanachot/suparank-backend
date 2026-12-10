@@ -20,7 +20,11 @@ function maintenanceGate(req, res, next) {
   if (!systemSettingsService.getSettings().maintenanceMode) return next();
   const url = req.originalUrl;
   if (EXEMPT_PREFIXES.some((p) => url.startsWith(p))) return next();
-  return res.status(503).json({ error: 'SupaRank is undergoing maintenance. Please try again shortly.' });
+  // Neutral copy (RBR-17): tenant hosts reach this too, so no product name.
+  return res.status(503).json({
+    error: 'We are doing some maintenance. Please try again shortly.',
+    code: 'MAINTENANCE',
+  });
 }
 
 module.exports = maintenanceGate;

@@ -55,11 +55,20 @@ function _summariseOrgClientSubs(subs, planById) {
   return { clientCount, mrrByCurrency };
 }
 
-async function getTenantList({ page = 1, limit = 50, search = '' } = {}) {
+async function getTenantList({ page = 1, limit = 50, search = '', kind = '' } = {}) {
   const pg = Math.max(1, parseInt(page, 10) || 1);
   const lim = Math.min(200, Math.max(1, parseInt(limit, 10) || 50));
 
   const filter = {};
+  // LIFE-17: 'agency' = orgs with a live Agency-tier platform subscription
+  // (the white-label tenants), instead of every signup's personal org.
+  if (kind === 'agency') {
+    const ids = await Subscription.distinct('organizationId', {
+      planId: { $regex: '^agency-' },
+      status: { $in: ['active', 'trialing', 'past_due'] },
+    });
+    filter._id = { $in: ids || [] };
+  }
   if (search) {
     const safe = _escapeRegex(search);
     filter.$or = [
@@ -116,15 +125,18 @@ async function getTenantList({ page = 1, limit = 50, search = '' } = {}) {
     if (!cur || (SUB_RANK[s.status] ?? 9) < (SUB_RANK[cur.status] ?? 9)) subByOrg.set(k, s);
   }
 
-  // Domains grouped by org + coarse status bucket.
+  // Domains grouped by org + coarse status bucket. LIFE-17: a domain torn
+  // down by offboarding is 'suspended', not pending.
   const domByOrg = new Map();
+  const suspendedByOrg = new Map();
   for (const d of domains) {
     const k = String(d.organizationId);
     const e = domByOrg.get(k) || { total: 0, active: 0, failed: 0, pending: 0 };
     e.total++;
     if (d.status === 'active') e.active++;
     else if (d.status === 'failed') e.failed++;
-    else e.pending++; // pending_dns / pending_ssl / suspended
+    else if (d.status === 'suspended') suspendedByOrg.set(k, (suspendedByOrg.get(k) || 0) + 1);
+    else e.pending++; // pending_dns / pending_ssl
     domByOrg.set(k, e);
   }
 
@@ -155,6 +167,9 @@ async function getTenantList({ page = 1, limit = 50, search = '' } = {}) {
         payoutsEnabled: !!org.connectPayoutsEnabled,
       },
       domains: domByOrg.get(k) || { total: 0, active: 0, failed: 0, pending: 0 },
+      domainsSuspended: suspendedByOrg.get(k) || 0,
+      // SaaS clients (client subscriptions). clientMembers (enrichTenants)
+      // counts invited clients, which is what non-SaaS agencies have.
       clientCount,
       mrrByCurrency,
       createdAt: org.createdAt,
@@ -162,6 +177,37 @@ async function getTenantList({ page = 1, limit = 50, search = '' } = {}) {
   });
 
   return { tenants, pagination };
+}
+
+/**
+ * LIFE-17: add the EFFECTIVE white-label entitlement (the tier rule brand
+ * resolution uses, not the raw planId) and the invited-client count to a
+ * page of tenants. Kept separate so the list query stays cheap to test.
+ */
+async function enrichTenants(tenants) {
+  if (!Array.isArray(tenants) || !tenants.length) return tenants;
+  const brandService = require('./brandService');
+  const OrgMember = require('../models/OrgMember');
+  const ids = tenants.map((t) => t.id);
+  let counts = [];
+  try {
+    counts = await OrgMember.aggregate([
+      { $match: { organizationId: { $in: ids }, status: 'active', $or: [{ role: 'client' }, { role: 'viewer', accessScope: 'assigned' }] } },
+      { $group: { _id: '$organizationId', n: { $sum: 1 } } },
+    ]);
+  } catch (err) {
+    console.error('[platformAdmin] client member counts failed:', err.message);
+  }
+  const byOrg = new Map(counts.map((c) => [String(c._id), c.n]));
+  await Promise.all(tenants.map(async (t) => {
+    t.clientMembers = byOrg.get(String(t.id)) || 0;
+    try {
+      t.whiteLabelEntitled = await brandService.isWhiteLabelEntitled(t.id);
+    } catch {
+      t.whiteLabelEntitled = false;
+    }
+  }));
+  return tenants;
 }
 
 // ─── Health board ───────────────────────────────────────────────
@@ -177,6 +223,10 @@ const OFFBOARDING_STATES = ['winding_down', 'suspending', 'suspended', 'restorin
  */
 async function getHealthBoard() {
   const failedDomainQ = { status: 'failed' };
+  // BE-DOM: a deleted domain whose Cloudflare hostname could not be removed
+  // stays 'removing' until the daily cron succeeds. Many, or old ones, mean
+  // Cloudflare access is broken.
+  const removingDomainQ = { status: 'removing' };
   const unverifiedEmailQ = {
     organizationId: { $ne: null },
     'emailDomain.domain': { $nin: [null, ''] },
@@ -187,26 +237,33 @@ async function getHealthBoard() {
   // real failing payments.
   const clientPayQ = { status: 'past_due' };
   const agencyPayQ = { status: 'past_due' };
-  const offboardingQ = { lifecycleStatus: { $in: OFFBOARDING_STATES } };
+  // LIFE-17: purged orgs stay 'suspended' forever; they are history, not a
+  // signal. Newest wind-down first so today's case is never cut off.
+  const offboardingQ = { lifecycleStatus: { $in: OFFBOARDING_STATES }, purgedAt: null };
+  const purgedQ = { purgedAt: { $ne: null } };
 
   const [
     failedDomains, nFailedDomains,
+    removingDomains, nRemovingDomains,
     unverifiedEmail, nUnverifiedEmail,
     clientPay, nClientPay,
     agencyPay, nAgencyPay,
-    offboarding, nOffboarding,
+    offboarding, nOffboarding, nPurged,
     openAlerts,
   ] = await Promise.all([
     Domain.find(failedDomainQ).select('hostname organizationId statusDetail lastCheckedAt').limit(HEALTH_ITEM_CAP).lean(),
     Domain.countDocuments(failedDomainQ),
+    Domain.find(removingDomainQ).select('hostname organizationId statusDetail updatedAt').limit(HEALTH_ITEM_CAP).lean(),
+    Domain.countDocuments(removingDomainQ),
     BrandConfig.find(unverifiedEmailQ).select('organizationId emailDomain').limit(HEALTH_ITEM_CAP).lean(),
     BrandConfig.countDocuments(unverifiedEmailQ),
     ClientSubscription.find(clientPayQ).select('organizationId workspaceId clientEmail status currentPeriodEnd').limit(HEALTH_ITEM_CAP).lean(),
     ClientSubscription.countDocuments(clientPayQ),
     Subscription.find(agencyPayQ).select('organizationId planId status').limit(HEALTH_ITEM_CAP).lean(),
     Subscription.countDocuments(agencyPayQ),
-    Organization.find(offboardingQ).select('name lifecycleStatus lifecycleReason windDownStartedAt suspendAt purgeAt').limit(HEALTH_ITEM_CAP).lean(),
+    Organization.find(offboardingQ, null, { sort: { windDownStartedAt: -1 } }).select('name lifecycleStatus lifecycleReason windDownStartedAt suspendAt purgeAt purgedAt').limit(HEALTH_ITEM_CAP).lean(),
     Organization.countDocuments(offboardingQ),
+    Organization.countDocuments(purgedQ),
     // QA R9 item 2: open ops alerts (never throws, [] without a database).
     require('./opsAlert').listOpen(),
   ]);
@@ -215,6 +272,7 @@ async function getHealthBoard() {
     generatedAt: new Date(),
     itemCap: HEALTH_ITEM_CAP,
     failedDomains: { count: nFailedDomains, items: failedDomains },
+    domainsPendingRemoval: { count: nRemovingDomains, items: removingDomains },
     unverifiedEmailDomains: {
       count: nUnverifiedEmail,
       items: unverifiedEmail.map((b) => ({
@@ -226,6 +284,7 @@ async function getHealthBoard() {
     failingClientPayments: { count: nClientPay, items: clientPay },
     failingAgencyPayments: { count: nAgencyPay, items: agencyPay },
     agenciesOffboarding: { count: nOffboarding, items: offboarding },
+    agenciesPurged: { count: nPurged },
     // QA R9 item 2: AI provider keys refused or failing (services/opsAlert),
     // plus the backend key check's own verdict. Causes and counts only.
     providerCredentials: {
@@ -236,4 +295,73 @@ async function getHealthBoard() {
   };
 }
 
-module.exports = { getTenantList, getHealthBoard, _summariseOrgClientSubs, HEALTH_ITEM_CAP };
+// ─── White-label launch readiness (D30, LIFE-18) ──────────────────
+
+const WL_FLAGS = ['whiteLabel', 'customDomains', 'whiteLabelEmail', 'saasMode', 'dataExport', 'dataErasure'];
+
+/**
+ * Admin-only (not on the public /health): which white-label prerequisites are
+ * configured, which flags are live, and what each dark flag still needs
+ * before it can launch (launch order in scripts/configFeatureFlags.js).
+ */
+async function getWhiteLabelReadiness() {
+  const present = (n) => typeof process.env[n] === 'string' && process.env[n].trim() !== '';
+  const { configStatus } = require('../config/configStatus');
+  const status = configStatus();
+  const flagService = require('./flagService');
+  const flags = {};
+  for (const key of WL_FLAGS) {
+    try {
+      flags[key] = await flagService.isFlagLive(key);
+    } catch {
+      flags[key] = false;
+    }
+  }
+  const env = {
+    cloudflareConfigured: status.cloudflareConfigured,
+    cfFallbackOriginConfigured: status.cfFallbackOriginConfigured,
+    brevoApiConfigured: status.brevoApiConfigured,
+    smtpConfigured: status.smtpConfigured,
+    stripeConfigured: status.stripeConfigured,
+    stripeWebhookSecretConfigured: status.stripeWebhookSecretConfigured,
+    connectWebhookSecretConfigured: status.connectWebhookSecretConfigured,
+    appUrlConfigured: status.appUrlConfigured,
+    // TENANT_EDGE_SECRET is checked by the FRONTEND middleware (D9). The
+    // backend only sees it when the same value is set here too.
+    tenantEdgeSecretVisibleToBackend: present('TENANT_EDGE_SECRET'),
+  };
+  const need = (pairs) => pairs.filter(([ok]) => !ok).map(([, label]) => label);
+  const launch = {
+    customDomains: need([
+      [env.cloudflareConfigured, 'CLOUDFLARE_API_TOKEN and CLOUDFLARE_ZONE_ID'],
+      [env.cfFallbackOriginConfigured, 'CF_FALLBACK_ORIGIN'],
+      [flags.whiteLabel, 'whiteLabel flag'],
+    ]),
+    whiteLabelEmail: need([
+      [env.brevoApiConfigured, 'BREVO_API_KEY'],
+      [env.smtpConfigured, 'SMTP (EMAIL_HOST, EMAIL_USER, EMAIL_PASSWORD)'],
+    ]),
+    saasMode: need([
+      [env.stripeConfigured, 'STRIPE_SECRET_KEY'],
+      [env.stripeWebhookSecretConfigured, 'STRIPE_WEBHOOK_SECRET'],
+      [env.connectWebhookSecretConfigured, 'STRIPE_CONNECT_WEBHOOK_SECRET'],
+      [flags.dataExport, 'dataExport flag (launch it first)'],
+    ]),
+    dataErasure: need([
+      [flags.dataExport, 'dataExport flag (launch it first)'],
+    ]),
+  };
+  const launchReady = Object.fromEntries(Object.entries(launch).map(([k, missing]) => [k, { ready: missing.length === 0, missing }]));
+  return {
+    env,
+    flags,
+    impersonationEnabled: process.env.IMPERSONATION_ENABLED === 'true',
+    launch: launchReady,
+    frontendChecklist: [
+      'NEXT_PUBLIC_TENANT_DOMAINS_ENABLED=true on the frontend before customDomains',
+      'TENANT_EDGE_SECRET on the frontend, equal to the Cloudflare Transform Rule header',
+    ],
+  };
+}
+
+module.exports = { getTenantList, enrichTenants, getHealthBoard, getWhiteLabelReadiness, _summariseOrgClientSubs, HEALTH_ITEM_CAP };

@@ -12,6 +12,9 @@ const { makeHandler } = require('../middleware/apiRateLimit');
 
 // Shared monthly report (Phase 14) — token minted via the share endpoint
 router.get('/reports/:token', reportController.publicReport);
+// Link-preview metadata (title + display brand). Never records an open, so
+// the page head and chat-app preview bots can call it freely.
+router.get('/reports/:token/meta', reportController.publicReportMeta);
 
 // Monthly report email unsubscribe (Report Builder v2). The token is a
 // signed { workspace, email } pair (reportEmailService). GET shows the page,

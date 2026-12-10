@@ -16,9 +16,26 @@
  * (and TTLs out on its own); deleting it would erase the proof of deletion.
  *
  * Before deleting records the service best-effort cancels any still-live client
- * subscription on Stripe (workspace) and removes custom hostnames from Cloudflare
- * (org), so erasing an ACTIVE tenant does not strand external state. On the purge
- * path those are already torn down by suspend(), so they are no-ops.
+ * subscription on Stripe (workspace), and the shared org teardown removes custom
+ * hostnames from Cloudflare (C3 removeAllForOrg), so erasing an ACTIVE tenant
+ * does not strand external state. suspend() keeps the hostnames (D5: the host
+ * shows a neutral page), so on the purge path the teardown is what removes them.
+ *
+ * wl-fix (D20/D21, LIFE-4, LIFE-13, LIFE-16):
+ *  - Both entry points run the shared teardown first (orgTeardown, contract
+ *    C6): report links, schedules, grants, invites, client billing, custom
+ *    domains, sender domain, tenant templates, brand.
+ *  - Org-level sweeps by organizationId skip rows of workspaces that moved to
+ *    another org (orgTeardown.orgScopedFilter).
+ *  - A Stripe cancel that fails (other than "already gone") is an error: the
+ *    ClientSubscription / Subscription row is KEPT as the retry handle and the
+ *    erasure is not certified.
+ *  - When any step failed, the parent Workspace / Organization row is kept so
+ *    "Retry to complete" (and the purge retry) can still reach the leftovers.
+ *  - Manual erasure (opts.deleteFiles) also removes the workspace's stored
+ *    files (images/<ws>/, brand-voice/<ws>/). The retention purge does not:
+ *    published articles may still hotlink those images.
+ *  - GenerationSnapshot rows (no TTL) go with the workspace.
  *
  * DARK: runDuePurges self-gates on the dataErasure flag, so it is a silent no-op
  * until Phase 18C launches. The manual entry points are only reachable through the
@@ -60,6 +77,7 @@ const AiTrackerCompetitor = require('../models/AiTrackerCompetitor');
 const AiThread = require('../models/AiThread');
 const AiThreadMessage = require('../models/AiThreadMessage');
 const AiCostLedger = require('../models/AiCostLedger');
+const GenerationSnapshot = require('../models/GenerationSnapshot');
 
 // org-scoped models
 const AgencyPlan = require('../models/AgencyPlan');
@@ -78,11 +96,14 @@ const UsageTracker = require('../models/UsageTracker');
 const flagService = require('./flagService');
 const auditService = require('./auditService');
 const stripeService = require('./stripeService');
-const cloudflareService = require('./cloudflareService');
 const gscPurge = require('./gscPurge');
 const integrationsPurge = require('./integrationsPurge');
+// Module object (not destructured) so tests can stub the teardown.
+const orgTeardown = require('./orgTeardown');
 
-const LIVE_SUB_STATUSES = ['active', 'trialing', 'past_due', 'incomplete', 'paused'];
+// Same list as clientBilling.LIVE_STATUSES: Connect 'unpaid' is its own
+// status now and a Stripe sub in it still exists (BE-SAAS).
+const LIVE_SUB_STATUSES = ['active', 'trialing', 'past_due', 'incomplete', 'paused', 'unpaid'];
 const MAX_PURGES_PER_RUN = 25; // bound one cron pass; overdue tail defers to following nights
 
 // ─── helpers ────────────────────────────────────────────────────────
@@ -94,12 +115,23 @@ async function _del(counts, label, Model, filter) {
   try {
     const res = await Model.deleteMany(filter);
     counts[label] = (counts[label] || 0) + (res?.deletedCount || 0);
+    return true;
   } catch (err) {
     console.error(`[deletion] deleteMany ${label} failed:`, err.message);
-    counts.errors = counts.errors || {};
-    counts.errors[label] = err.message;
+    _err(counts, label, err.message);
+    return false;
   }
 }
+
+/** Record a failure. `errorCount` counts every failure, so a caller can tell
+ *  whether ITS step failed even when an earlier one used the same label. */
+function _err(counts, label, message) {
+  counts.errors = counts.errors || {};
+  counts.errors[label] = message;
+  counts.errorCount = (counts.errorCount || 0) + 1;
+}
+
+const _errorMark = (counts) => counts.errorCount || 0;
 
 /** Resolve an org's connected-account id (memoised across one call). */
 async function _orgConnectAcct(orgId, cache) {
@@ -121,22 +153,28 @@ async function _orgConnectAcct(orgId, cache) {
  *  deleted, so erasing an active workspace/org doesn't leave a billing sub
  *  running. Resolves the connected account from the sub, falling back to the
  *  org's (mirrors lifecycleService._cancelClientSubs) so an anomalous row with no
- *  denormalised connectedAccountId is still cancelled. Best-effort: a Stripe
- *  failure is logged and the record is still deleted (it carries the personal data). */
-async function _cancelLiveClientSubs(filter) {
+ *  denormalised connectedAccountId is still cancelled.
+ *  LIFE-13: a failed cancel (anything but "already gone") is recorded in
+ *  counts.errors and its id returned, so the caller KEEPS that row (the only
+ *  local handle on a sub that may still bill). A sub with no connected account
+ *  cannot be cancelled by us at all: it is counted for manual handling. */
+async function _cancelLiveClientSubs(filter, counts = {}) {
   let subs = [];
   try {
     subs = await ClientSubscription.find({ ...filter, status: { $in: LIVE_SUB_STATUSES } }).lean();
   } catch (err) {
     console.error('[deletion] loading live client subs failed:', err.message);
-    return;
+    _err(counts, 'clientSubCancel', `could not load live client subscriptions: ${err.message}`);
+    return { failedIds: [], loadFailed: true };
   }
   const acctCache = new Map();
+  const failedIds = [];
   for (const cs of subs) {
     if (!cs.stripeSubscriptionId) continue;
     const acct = cs.connectedAccountId || (await _orgConnectAcct(cs.organizationId, acctCache));
     if (!acct) {
       console.error(`[deletion] no connected account to cancel client sub ${cs.stripeSubscriptionId}; record deleted without Stripe cancel`);
+      counts.clientSubsNeedManualCancel = (counts.clientSubsNeedManualCancel || 0) + 1;
       continue;
     }
     try {
@@ -147,15 +185,25 @@ async function _cancelLiveClientSubs(filter) {
     } catch (err) {
       if (err?.code !== 'resource_missing' && err?.statusCode !== 404) {
         console.error(`[deletion] Stripe cancel failed for sub ${cs.stripeSubscriptionId}:`, err.message);
+        _err(counts, 'clientSubCancel', `Stripe cancel failed for ${cs.stripeSubscriptionId}: ${err.message}`);
+        if (cs._id) failedIds.push(cs._id);
       }
     }
   }
+  return { failedIds, loadFailed: false };
+}
+
+/** ClientSubscription delete filter that keeps rows whose cancel failed. */
+function _keepFailed(filter, cancel) {
+  if (cancel.loadFailed) return null; // unknown state: keep everything
+  return cancel.failedIds.length ? { ...filter, _id: { $nin: cancel.failedIds } } : filter;
 }
 
 /** Cancel the AGENCY's own platform subscription (on the PLATFORM account, no
  *  connected-account option) when its org is erased, so account closure stops
- *  platform billing instead of stranding a live sub with no local record. */
-async function _cancelPlatformSubscription(orgId) {
+ *  platform billing instead of stranding a live sub with no local record.
+ *  LIFE-13: a failed cancel is an error and its row is kept. */
+async function _cancelPlatformSubscription(orgId, counts = {}) {
   let subs = [];
   try {
     subs = await Subscription.find({
@@ -164,8 +212,10 @@ async function _cancelPlatformSubscription(orgId) {
     }).lean();
   } catch (err) {
     console.error('[deletion] loading platform subscription failed:', err.message);
-    return;
+    _err(counts, 'platformSubCancel', `could not load the platform subscription: ${err.message}`);
+    return { failedIds: [], loadFailed: true };
   }
+  const failedIds = [];
   for (const s of subs) {
     if (!s.stripeSubscriptionId) continue;
     try {
@@ -173,27 +223,35 @@ async function _cancelPlatformSubscription(orgId) {
     } catch (err) {
       if (err?.code !== 'resource_missing' && err?.statusCode !== 404) {
         console.error(`[deletion] platform Stripe cancel failed for ${s.stripeSubscriptionId}:`, err.message);
+        _err(counts, 'platformSubCancel', `Stripe cancel failed for ${s.stripeSubscriptionId}: ${err.message}`);
+        if (s._id) failedIds.push(s._id);
       }
     }
   }
+  return { failedIds, loadFailed: false };
 }
 
-/** Remove custom hostnames from Cloudflare before the Domain records are deleted,
- *  so erasing an active org doesn't orphan edge hostnames. Best-effort. */
-async function _deleteDomainHostnames(orgId) {
-  if (!cloudflareService.isConfigured()) return;
-  let domains = [];
-  try {
-    domains = await Domain.find({ organizationId: orgId, cloudflareId: { $ne: '' } }).lean();
-  } catch (err) {
-    console.error('[deletion] loading domains failed:', err.message);
-    return;
-  }
-  for (const d of domains) {
+/**
+ * Domains are removed by the shared teardown (C3 domainService.removeAllForOrg:
+ * Cloudflare hostname first, then the row). A hostname it could not delete
+ * stays as a 'removing' row with its cloudflareId (the only cleanup handle),
+ * the daily cron retries it, and the teardown step is reported as failed.
+ * This sweep deletes any other row still marked with the org and NEVER the
+ * 'removing' ones (BE-DOM: the old local Cloudflare pass is gone).
+ */
+const DOMAIN_SWEEP_FILTER = (orgId) => ({ organizationId: orgId, status: { $ne: 'removing' } });
+
+/** Stored files of a workspace (manual erasure only). */
+async function _deleteWorkspaceFiles(workspaceId, counts) {
+  const imageStorage = require('./imageStorage');
+  if (!imageStorage.isEnabled()) return;
+  for (const prefix of [`images/${workspaceId}/`, `brand-voice/${workspaceId}/`]) {
     try {
-      await cloudflareService.deleteCustomHostname(d.cloudflareId);
+      const n = await imageStorage.deleteAllWithPrefix(prefix);
+      counts.storedFiles = (counts.storedFiles || 0) + (n || 0);
     } catch (err) {
-      console.error(`[deletion] Cloudflare hostname delete failed for ${d.cloudflareId}:`, err.message);
+      console.error(`[deletion] stored files under ${prefix} not deleted:`, err.message);
+      _err(counts, 'storedFiles', err.message);
     }
   }
 }
@@ -205,9 +263,21 @@ async function _deleteDomainHostnames(orgId) {
  * Idempotent: re-running on an already-erased workspace deletes nothing more and
  * returns zero counts. `counts` is threaded so org erasure can accumulate totals.
  */
-async function deleteWorkspaceData(workspaceId, counts = {}) {
+async function deleteWorkspaceData(workspaceId, counts = {}, opts = {}) {
+  const mark = _errorMark(counts);
+
+  // D21: the shared workspace teardown (links, schedules, grants, invites,
+  // client billing). Skipped when the org teardown already ran it.
+  if (!opts.skipTeardown) {
+    const t = await orgTeardown.teardownWorkspace(workspaceId, {
+      actorId: opts.actorId || null,
+      reason: opts.reason || 'workspace_erased',
+    });
+    if (!t.ok) _err(counts, 'teardown', `failed: ${t.steps.filter((x) => !x.ok).map((x) => x.step).join(', ')}`);
+  }
+
   // Stop external billing before dropping the sub records.
-  await _cancelLiveClientSubs({ workspaceId });
+  const cancel = await _cancelLiveClientSubs({ workspaceId }, counts);
 
   // AI Tracker children (scoped by trackerId) BEFORE the trackers themselves.
   const trackerIds = (await AiTracker.find({ workspaceId }).select('_id').lean()).map((t) => t._id);
@@ -263,7 +333,10 @@ async function deleteWorkspaceData(workspaceId, counts = {}) {
   await _del(counts, 'reportEmailSuppressions', ReportEmailSuppression, { workspaceId });
   await _del(counts, 'workspaceUsage', WorkspaceUsageTracker, { workspaceId });
   await _del(counts, 'workspaceMembers', WorkspaceMember, { workspaceId });
-  await _del(counts, 'clientSubscriptions', ClientSubscription, { workspaceId });
+  const csFilter = _keepFailed({ workspaceId }, cancel);
+  if (csFilter) await _del(counts, 'clientSubscriptions', ClientSubscription, csFilter);
+  // Telemetry with no TTL (LIFE-16).
+  await _del(counts, 'generationSnapshots', GenerationSnapshot, { workspaceId });
   // GA4 / Bing links and IndexNow rows of the workspace's sites, before the
   // sites go (ints SPEC decision 12). Never throws.
   await integrationsPurge.deleteWorkspaceIntegrations(workspaceId, counts);
@@ -281,6 +354,14 @@ async function deleteWorkspaceData(workspaceId, counts = {}) {
   // assigned invite is removed wholesale; the invitee is simply re-invitable.)
   await _del(counts, 'invites', Invite, { workspaceIds: workspaceId });
 
+  if (opts.deleteFiles) await _deleteWorkspaceFiles(workspaceId, counts);
+
+  // LIFE-13: keep the workspace row while anything failed, so a retry (the
+  // erase route, or the next purge run) can still reach what is left.
+  if (_errorMark(counts) > mark) {
+    counts.workspacesKept = (counts.workspacesKept || 0) + 1;
+    return counts;
+  }
   await _del(counts, 'workspace', Workspace, { _id: workspaceId });
   return counts;
 }
@@ -292,27 +373,46 @@ async function deleteWorkspaceData(workspaceId, counts = {}) {
  * the Organization document. Does NOT delete the owner's User account (they may
  * own other orgs). Idempotent.
  */
-async function deleteOrgData(orgId, counts = {}) {
-  await _deleteDomainHostnames(orgId);
+async function deleteOrgData(orgId, counts = {}, opts = {}) {
+  // D20: the shared org teardown (C3 domains, C4 sender domain, C5 client
+  // billing, templates, invites, brand, every workspace's teardown).
+  const t = await orgTeardown.teardownOrganization(orgId, {
+    actorId: opts.actorId || null,
+    reason: opts.reason || 'org_erased',
+  });
+  if (!t.ok) _err(counts, 'teardown', `failed: ${t.steps.filter((x) => !x.ok).map((x) => x.step).join(', ')}`);
+
   // Stop the agency's own platform billing before its records are gone.
-  await _cancelPlatformSubscription(orgId);
+  const platformCancel = await _cancelPlatformSubscription(orgId, counts);
 
   const workspaces = await Workspace.find({ organizationId: orgId }).select('_id').lean();
   for (const ws of workspaces) {
-    await deleteWorkspaceData(ws._id, counts);
+    await deleteWorkspaceData(ws._id, counts, { ...opts, skipTeardown: true });
   }
+
+  // LIFE-4: org-level sweeps never touch rows of a workspace that moved to
+  // another org (they still carry this organizationId).
+  const scoped = async (Model, field) => {
+    try {
+      return await orgTeardown.orgScopedFilter(orgId, Model, field);
+    } catch (err) {
+      _err(counts, 'movedWorkspaceCheck', err.message);
+      return null; // unknown: skip this sweep rather than risk another org's rows
+    }
+  };
 
   // Cancel any client sub that survived the per-workspace sweep (e.g. an orphaned
   // row whose workspaceId no longer maps to one of this org's workspaces) before
   // the org-level ClientSubscription delete below drops it uncancelled.
-  await _cancelLiveClientSubs({ organizationId: orgId });
+  const csOrgFilter = await scoped(ClientSubscription);
+  const orgCancel = csOrgFilter ? await _cancelLiveClientSubs(csOrgFilter, counts) : null;
 
   await _del(counts, 'agencyPlans', AgencyPlan, { organizationId: orgId });
   await _del(counts, 'brandConfigs', BrandConfig, { organizationId: orgId });
   await _del(counts, 'reportTemplates', OrgReportTemplate, { organizationId: orgId });
   await _del(counts, 'credits', Credit, { organizationId: orgId });
   await _del(counts, 'creditTransactions', CreditTransaction, { organizationId: orgId });
-  await _del(counts, 'domains', Domain, { organizationId: orgId });
+  await _del(counts, 'domains', Domain, DOMAIN_SWEEP_FILTER(orgId));
   // Revoke the Google grant before the token row goes (decision 19; skipped at
   // Google when another org's connection shares the account). Never throws.
   counts.gscGrantRevoked = await gscPurge.revokeOrgGrant(orgId);
@@ -322,18 +422,29 @@ async function deleteOrgData(orgId, counts = {}) {
   await integrationsPurge.deleteOrgIntegrations(orgId, counts);
   await _del(counts, 'invites', Invite, { organizationId: orgId });
   await _del(counts, 'orgMembers', OrgMember, { organizationId: orgId });
-  await _del(counts, 'subscriptions', Subscription, { organizationId: orgId });
+  {
+    const subFilter = _keepFailed({ organizationId: orgId }, platformCancel);
+    if (subFilter) await _del(counts, 'subscriptions', Subscription, subFilter);
+  }
   await _del(counts, 'emailTemplates', TriggerableEmailTemplate, { organizationId: orgId });
   await _del(counts, 'usageTrackers', UsageTracker, { organizationId: orgId });
   // Org-level remnants of models that ALSO carry organizationId (belt-and-suspenders
   // in case a record's workspaceId was ever unset).
-  await _del(counts, 'clientSubscriptions', ClientSubscription, { organizationId: orgId });
-  await _del(counts, 'reportSnapshots', ReportSnapshot, { organizationId: orgId });
-  await _del(counts, 'reportShares', ReportShare, { organizationId: orgId });
-  await _del(counts, 'reportDesigns', ReportDesign, { organizationId: orgId });
-  await _del(counts, 'reportSchedules', ReportSchedule, { organizationId: orgId });
-  await _del(counts, 'reportDeliveries', ReportDelivery, { organizationId: orgId });
-  await _del(counts, 'reportEmailSuppressions', ReportEmailSuppression, { organizationId: orgId });
+  if (csOrgFilter && orgCancel) {
+    const f = _keepFailed(csOrgFilter, orgCancel);
+    if (f) await _del(counts, 'clientSubscriptions', ClientSubscription, f);
+  }
+  for (const [label, Model] of [
+    ['reportSnapshots', ReportSnapshot],
+    ['reportShares', ReportShare],
+    ['reportDesigns', ReportDesign],
+    ['reportSchedules', ReportSchedule],
+    ['reportDeliveries', ReportDelivery],
+    ['reportEmailSuppressions', ReportEmailSuppression],
+  ]) {
+    const f = await scoped(Model);
+    if (f) await _del(counts, label, Model, f);
+  }
   // Sites and period rows still marked with this org: a workspace moved to
   // another org before the N2 fix keeps its rows (re-homed to that org).
   await gscPurge.deleteOrgSites(orgId, counts);
@@ -341,20 +452,27 @@ async function deleteOrgData(orgId, counts = {}) {
   // sweep — any sitemap reached here (rather than by the per-workspace pass, e.g.
   // one whose workspaceId no longer maps to a live workspace) would otherwise
   // leave its crawl pages orphaned.
-  const orgSitemapIds = (await Sitemap.find({ organizationId: orgId }).select('_id').lean()).map((s) => s._id);
-  if (orgSitemapIds.length) {
-    await _del(counts, 'crawlPages', CrawlPage, { sitemapId: { $in: orgSitemapIds } });
-    await _del(counts, 'sitemapRunSnapshots', SitemapRunSnapshot, { sitemapId: { $in: orgSitemapIds } });
+  const smFilter = await scoped(Sitemap);
+  if (smFilter) {
+    const orgSitemapIds = (await Sitemap.find(smFilter).select('_id').lean()).map((s) => s._id);
+    if (orgSitemapIds.length) {
+      await _del(counts, 'crawlPages', CrawlPage, { sitemapId: { $in: orgSitemapIds } });
+      await _del(counts, 'sitemapRunSnapshots', SitemapRunSnapshot, { sitemapId: { $in: orgSitemapIds } });
+    }
+    await _del(counts, 'sitemaps', Sitemap, smFilter);
   }
-  await _del(counts, 'sitemaps', Sitemap, { organizationId: orgId });
-  await _del(counts, 'workspaceMembers', WorkspaceMember, { organizationId: orgId });
+  const wmFilter = await scoped(WorkspaceMember);
+  if (wmFilter) await _del(counts, 'workspaceMembers', WorkspaceMember, wmFilter);
+  const gsFilter = await scoped(GenerationSnapshot);
+  if (gsFilter) await _del(counts, 'generationSnapshots', GenerationSnapshot, gsFilter);
   // Threads P5 review (BUG-1): the per-workspace ledger scrub misses rows
   // whose workspace was deleted via the NON-erasure paths (workspace/admin
   // cascade deletes never scrub) and org-only rows (schema allows null
   // workspaceId). An org erasure must not certify with live org linkage.
   try {
+    const ledgerFilter = (await scoped(AiCostLedger)) || { organizationId: orgId, workspaceId: null };
     const scrub = await AiCostLedger.updateMany(
-      { organizationId: orgId },
+      ledgerFilter,
       { $set: { workspaceId: null, organizationId: null, userId: null, metadata: {} } },
     );
     if (scrub.modifiedCount) counts.aiCostLedgerScrubbed = (counts.aiCostLedgerScrubbed || 0) + scrub.modifiedCount;
@@ -362,6 +480,12 @@ async function deleteOrgData(orgId, counts = {}) {
     console.error('[deletion] org-level AiCostLedger scrub failed (non-fatal):', err.message);
   }
 
+  // LIFE-13: keep the Organization row while anything failed, so the owner's
+  // "Retry to complete" can still resolve the org and finish the job.
+  if (counts.errorCount) {
+    counts.organizationKept = true;
+    return counts;
+  }
   await _del(counts, 'organization', Organization, { _id: orgId });
   return counts;
 }
@@ -437,7 +561,24 @@ async function runDuePurges(now = new Date()) {
 
       const counts = {};
       for (const ws of clientWorkspaces) {
-        await deleteWorkspaceData(ws._id, counts);
+        await deleteWorkspaceData(ws._id, counts, { reason: 'retention_purge' });
+      }
+
+      // LIFE-13: a partial purge is not a purge. Go back to 'suspended' with
+      // purgeAt still set, so the next run retries the leftovers.
+      if (counts.errorCount) {
+        await Organization.findOneAndUpdate(
+          { _id: o._id, lifecycleStatus: 'purging' },
+          { $set: { lifecycleStatus: 'suspended' } },
+          { new: true }
+        );
+        auditService.record({
+          organizationId: o._id,
+          action: 'lifecycle.purge_incomplete',
+          resourceId: o._id,
+          meta: { workspaces: clientWorkspaces.length, counts },
+        });
+        continue;
       }
 
       // Finalize purging→suspended: data gone, keep the org suspended, mark purged
@@ -465,6 +606,7 @@ async function runDuePurges(now = new Date()) {
 
 module.exports = {
   deleteWorkspaceData,
+  _cancelLiveClientSubs,
   deleteOrgData,
   runDuePurges,
   LIVE_SUB_STATUSES,

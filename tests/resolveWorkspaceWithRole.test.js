@@ -167,14 +167,27 @@ describe('resolveWorkspaceWithRole — workspace.locked (B4)', () => {
     assert.equal(req.workspaceRole, 'owner');
   });
 
-  it('403s a member on a clientLocked workspace with a distinct billing code', async () => {
+  // wl-fix D27 changed this pin: the client-billing lock blocks the external
+  // client role only. Agency staff keep access (banner on the frontend).
+  it('403s a CLIENT on a clientLocked workspace with a distinct billing code', async () => {
     state.workspace = orgWorkspace({ clientLocked: true });
     state.org = { _id: orgId, ownerId };
-    const { res, nextCalled } = await run(ownerId);
+    state.orgMembership = { userId: memberId, role: 'viewer', accessScope: 'assigned' };
+    state.workspaceGrant = { role: 'client' };
+    const { res, nextCalled } = await run(memberId);
     assert.equal(res.statusCode, 403);
     assert.equal(res.body.locked, true);
     assert.equal(res.body.code, 'WORKSPACE_CLIENT_LOCKED');
     assert.equal(nextCalled, false);
+  });
+
+  it('agency staff (owner) keep access to a clientLocked workspace (D27)', async () => {
+    state.workspace = orgWorkspace({ clientLocked: true });
+    state.org = { _id: orgId, ownerId };
+    const { req, nextCalled } = await run(ownerId);
+    assert.equal(nextCalled, true);
+    assert.equal(req.workspaceRole, 'owner');
+    assert.equal(req.workspaceClientLocked, true);
   });
 
   it('DELETE is exempt for a clientLocked workspace too', async () => {
@@ -251,14 +264,15 @@ describe("resolveWorkspaceWithRole — accessScope 'assigned'", () => {
 });
 
 describe('resolveWorkspaceWithRole — legacy fallbacks', () => {
-  it('legacy members[] array grants editor (non-members of the org)', async () => {
+  // wl-fix D2 changed this pin: the retired members[] array grants nothing.
+  it('legacy members[] array grants NOTHING (non-members of the org get 403)', async () => {
     state.workspace = orgWorkspace({
       members: [{ userId: strangerId, email: 'x@y.z' }],
     });
     state.org = { _id: orgId, ownerId };
-    const { req, nextCalled } = await run(strangerId);
-    assert.equal(nextCalled, true);
-    assert.equal(req.workspaceRole, 'editor');
+    const { res, nextCalled } = await run(strangerId);
+    assert.equal(nextCalled, false);
+    assert.equal(res.statusCode, 403);
   });
 
   it('owner-based membership resolves for non-org workspaces', async () => {

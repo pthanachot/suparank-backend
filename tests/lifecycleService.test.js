@@ -25,6 +25,7 @@ const domainService = require('../src/services/domainService');
 const auditService = require('../src/services/auditService');
 const stripeService = require('../src/services/stripeService');
 const cloudflareService = require('../src/services/cloudflareService');
+const downgradeService = require('../src/services/downgradeService');
 
 // ── mock query helpers ──
 // findById in the transitions is `await Model.findById()` (→ doc with .save());
@@ -56,7 +57,7 @@ beforeEach(() => {
   org = makeOrg();
   flagLive = true; entitled = false; hasSub = false; hasWs = false; dunning = false;
   clientSubs = []; domains = [];
-  calls = { orgSaves: [], audits: [], stripeCancels: [], wsUpdateMany: 0, brandCacheCleared: [], domainCacheCleared: 0, subSaves: [], domainSaves: [] };
+  calls = { orgSaves: [], audits: [], stripeCancels: [], wsUpdateMany: 0, brandCacheCleared: [], domainCacheCleared: 0, subSaves: [], domainSaves: [], locks: [], subExists: [], csFind: [], domainFind: [] };
 
   origs.orgFindById = Organization.findById;
   origs.orgFOU = Organization.findOneAndUpdate;
@@ -76,6 +77,7 @@ beforeEach(() => {
   origs.stripe = stripeService.stripe;
   origs.cfConfigured = cloudflareService.isConfigured;
   origs.subExists = Subscription.exists;
+  origs.locks = downgradeService.applyLocksForOrg;
 
   Organization.findById = () => docQuery(org);
   // Atomic conditional claim: applies $set only when the current status matches
@@ -92,10 +94,10 @@ beforeEach(() => {
   };
   Organization.find = () => leanQuery([{ _id: org._id }]);
   ClientSubscription.findOne = () => leanQuery(hasSub ? { _id: 's1' } : null);
-  ClientSubscription.find = async () => clientSubs;
+  ClientSubscription.find = async (f) => { calls.csFind.push(f); return clientSubs; };
   Workspace.findOne = () => leanQuery(hasWs ? { _id: 'w1' } : null);
   Workspace.updateMany = async () => { calls.wsUpdateMany++; return {}; };
-  Domain.find = async () => domains;
+  Domain.find = async (f) => { calls.domainFind.push(f); return domains; };
   flagService.isFlagLive = async () => flagLive;
   brandService.isSaasModeEntitled = async () => entitled;
   brandService.getBrandForOrg = async () => ({ brand: { brandName: 'Acme' } });
@@ -105,7 +107,8 @@ beforeEach(() => {
   stripeService.connectedAccountOptions = () => ({});
   stripeService.stripe = { subscriptions: { cancel: async (id) => { calls.stripeCancels.push(id); } } };
   cloudflareService.isConfigured = () => false;
-  Subscription.exists = async () => dunning ? { _id: 'sub_pd' } : null;
+  Subscription.exists = async (f) => { calls.subExists.push(f); return dunning ? { _id: 'sub_pd' } : null; };
+  downgradeService.applyLocksForOrg = async (id) => { calls.locks.push(id); };
 });
 
 afterEach(() => {
@@ -125,6 +128,7 @@ afterEach(() => {
   auditService.record = origs.audit;
   stripeService.connectedAccountOptions = origs.connOpts;
   Subscription.exists = origs.subExists;
+  downgradeService.applyLocksForOrg = origs.locks;
   stripeService.stripe = origs.stripe;
   cloudflareService.isConfigured = origs.cfConfigured;
 });
@@ -160,6 +164,8 @@ describe('startWindDown', () => {
     const graceMs = org.suspendAt.getTime() - org.windDownStartedAt.getTime();
     assert.equal(Math.round(graceMs / lifecycle.DAY_MS), lifecycle.GRACE_DAYS);
     assert.ok(calls.audits.includes('lifecycle.wind_down_started'));
+    // BRD-14: the grace applies at once (60 s brand cache dropped).
+    assert.ok(calls.brandCacheCleared.includes('org1'));
   });
 
   it('no client assets → stays active (quiet entitlement drop)', async () => {
@@ -194,6 +200,7 @@ describe('recover', () => {
     assert.equal(org.windDownStartedAt, null);
     assert.equal(org.suspendAt, null);
     assert.ok(calls.audits.includes('lifecycle.recovered'));
+    assert.ok(calls.brandCacheCleared.includes('org1'), 'brand cache dropped on recover');
   });
   it('not winding_down → no-op', async () => {
     const r = await lifecycle.recover('org1'); // active
@@ -230,8 +237,32 @@ describe('suspend', () => {
     assert.deepEqual(calls.subSaves, ['canceled'], 'client sub marked canceled');
     assert.equal(calls.wsUpdateMany, 1, 'client workspaces locked');
     assert.deepEqual(calls.domainSaves, ['suspended'], 'domain deactivated');
-    assert.equal(domains[0].cloudflareId, '', 'cloudflare id cleared');
+    // D5 (BE-DOM): the Cloudflare hostname stays so the host can show the
+    // neutral page over SSL, and restore reuses it.
+    assert.equal(domains[0].cloudflareId, 'cf1', 'cloudflare hostname kept');
     assert.ok(calls.brandCacheCleared.includes('org1'), 'brand cache cleared (reverts to platform)');
+    // LIFE-1: the capacity lock pass re-runs once the client subs are gone.
+    assert.deepEqual(calls.locks, ['org1']);
+  });
+
+  it('only verified domains are suspended (a pending_dns claim is left alone)', async () => {
+    org = makeOrg({ lifecycleStatus: 'winding_down' });
+    await lifecycle.suspend('org1');
+    const f = calls.domainFind.at(-1);
+    assert.deepEqual(f.status, { $in: ['pending_ssl', 'active', 'failed'] });
+  });
+
+  it('BE-SAAS: an unpaid client sub is canceled too', async () => {
+    org = makeOrg({ lifecycleStatus: 'winding_down' });
+    await lifecycle.suspend('org1');
+    assert.ok(calls.csFind[0].status.$in.includes('unpaid'));
+  });
+
+  it('a failing capacity lock pass never blocks the suspension', async () => {
+    org = makeOrg({ lifecycleStatus: 'winding_down' });
+    downgradeService.applyLocksForOrg = async () => { throw new Error('db down'); };
+    const r = await lifecycle.suspend('org1');
+    assert.equal(r.lifecycleStatus, 'suspended');
   });
 
   it('not winding_down → no-op (cannot suspend an active org directly)', async () => {
@@ -285,6 +316,16 @@ describe('reconcile (from current entitlement)', () => {
     entitled = false; hasSub = true; dunning = true;
     await lifecycle.reconcile('org1');
     assert.equal(org.lifecycleStatus, 'active', 'stays active while Stripe retries the card');
+    // BE-BIL: the guard is bounded by the D4 dunning grace.
+    const f = calls.subExists.at(-1);
+    assert.equal(f.status, 'past_due');
+    assert.ok(Array.isArray(f.$or), 'grace bound (pastDueSince / currentPeriodStart) applied');
+  });
+  it('DUNNING PAST THE GRACE: a sub left past_due forever no longer blocks the wind-down', async () => {
+    // The real filter matches nothing once the grace is over: dunning=false.
+    entitled = false; hasSub = true; dunning = false;
+    await lifecycle.reconcile('org1');
+    assert.equal(org.lifecycleStatus, 'winding_down');
   });
   it('entitled + winding_down → recovers', async () => {
     org = makeOrg({ lifecycleStatus: 'winding_down' }); entitled = true;

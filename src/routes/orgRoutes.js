@@ -5,9 +5,18 @@ const orgMemberController = require('../controllers/orgMemberController');
 const tierController = require('../controllers/tierController');
 const creditController = require('../controllers/creditController');
 const { authenticateToken } = require('../middleware/auth');
-const OrgMember = require('../models/OrgMember');
-const { rejectIfLocked } = require('../middleware/lockGuard');
 const denyImpersonation = require('../middleware/denyImpersonation');
+
+// ISO-19: ids validated here are not in the shared ID_PARAMS list. A strict
+// 24-hex check, so a malformed id is a 400 instead of a CastError 500.
+for (const name of ['inviteId', 'planId']) {
+  router.param(name, (req, res, next, value) => {
+    if (!/^[a-f0-9]{24}$/i.test(String(value))) {
+      return res.status(400).json({ error: `Invalid ${name}` });
+    }
+    return next();
+  });
+}
 
 // All org routes require authentication
 router.use(authenticateToken);
@@ -25,14 +34,23 @@ router.get('/tier-info', tierController.getTierInfo);
 router.get('/credits', creditController.getCredits);
 router.get('/credits/history', creditController.getCreditHistory);
 
-// Org-scoped member management
+// Org-scoped member management. D29 / MEM-14: an impersonation session can
+// never invite, change roles or scope, remove members or touch invites (each
+// of those can mint access that outlives the 30-minute token). The central
+// denylist in authenticateToken (contract C7) covers this too; the route
+// guards keep it true even if that list drifts.
+// ISO-16: the member lock check (RESOURCE_LOCKED) runs inside the PUT
+// :memberId handlers, after the caller is authorized for the org. As route
+// middleware it answered before authorization, so anyone could probe whether a
+// member id was locked.
 router.get('/organizations/:orgId/members', orgMemberController.listMembers);
-router.post('/organizations/:orgId/members', orgMemberController.inviteMember);
-router.put('/organizations/:orgId/members/:memberId/role', rejectIfLocked(OrgMember, 'memberId'), orgMemberController.changeRole);
-router.put('/organizations/:orgId/members/:memberId/scope', rejectIfLocked(OrgMember, 'memberId'), orgMemberController.updateMemberScope);
-router.put('/organizations/:orgId/members/:memberId/workspaces', rejectIfLocked(OrgMember, 'memberId'), orgMemberController.setMemberWorkspaces);
-router.delete('/organizations/:orgId/members/:memberId', orgMemberController.removeMember);
-router.delete('/organizations/:orgId/invites/:inviteId', orgMemberController.revokeInvite);
+router.post('/organizations/:orgId/members', denyImpersonation, orgMemberController.inviteMember);
+router.put('/organizations/:orgId/members/:memberId/role', denyImpersonation, orgMemberController.changeRole);
+router.put('/organizations/:orgId/members/:memberId/scope', denyImpersonation, orgMemberController.updateMemberScope);
+router.put('/organizations/:orgId/members/:memberId/workspaces', denyImpersonation, orgMemberController.setMemberWorkspaces);
+router.delete('/organizations/:orgId/members/:memberId', denyImpersonation, orgMemberController.removeMember);
+router.delete('/organizations/:orgId/invites/:inviteId', denyImpersonation, orgMemberController.revokeInvite);
+router.post('/organizations/:orgId/invites/:inviteId/resend', denyImpersonation, orgMemberController.resendInvite);
 router.get('/organizations/:orgId/audit-log', orgMemberController.listAuditLog);
 
 // White-label brand settings — Phase 8: behind the whiteLabel launch flag
@@ -81,6 +99,10 @@ const tenantEmailTemplateController = require('../controllers/tenantEmailTemplat
 router.get('/organizations/:orgId/email-templates', rfWlEmail, tenantEmailTemplateController.listEmailTemplates);
 router.put('/organizations/:orgId/email-templates/:triggerId', rfWlEmail, tenantEmailTemplateController.updateEmailTemplate);
 router.delete('/organizations/:orgId/email-templates/:triggerId', rfWlEmail, tenantEmailTemplateController.resetEmailTemplate);
+// D26 / EML-9: render a draft with sample data, and send a test to the
+// caller's own address (rate limited per org in the controller).
+router.post('/organizations/:orgId/email-templates/:triggerId/preview', rfWlEmail, tenantEmailTemplateController.previewEmailTemplate);
+router.post('/organizations/:orgId/email-templates/:triggerId/test', rfWlEmail, denyImpersonation, tenantEmailTemplateController.sendTestEmailTemplate);
 
 // Per-workspace usage (agency cost-visibility) — READ-ONLY, owner/org-admin.
 // Token-based proxy from AgentUsageLog; NOT credit attribution (see usageService).
@@ -104,6 +126,10 @@ router.delete('/organizations/:orgId/agency-plans/:planId', rfSaas, agencyPlanCo
 const agencyConsoleController = require('../controllers/agencyConsoleController');
 router.get('/organizations/:orgId/console/roster', rfSaas, agencyConsoleController.getRoster);
 router.get('/organizations/:orgId/console/overview', rfSaas, agencyConsoleController.getOverview);
+// ISO-5 / D27: owner-only "Stop client billing" (cancels the client's
+// subscription on the connected account and unlocks the workspace). Moves
+// money, so never while impersonating (the handler refuses it too).
+router.post('/organizations/:orgId/console/clients/:workspaceId/detach', rfSaas, denyImpersonation, agencyConsoleController.detachClient);
 
 // Ownership transfer is an account-seizure op — forbidden while impersonating.
 router.post('/organizations/:orgId/transfer-ownership', denyImpersonation, orgMemberController.transferOwnership);

@@ -31,6 +31,10 @@ const mongoose = require('mongoose');
 //
 // When adding a new param, verify by inspecting the model — if its `_id`
 // field is `String` (or custom), do NOT add it here.
+// `triggerId` (ISO-7) is NOT an ObjectId either: trigger ids are names like
+// 'member_invite' and 'monthly_report'. Listing it here made every tenant
+// email-template save/reset and the admin default-template editor answer
+// 400 "Invalid triggerId". The controllers answer 404 for unknown triggers.
 const ID_PARAMS = [
   // Bare :id (used in admin email-template / feedback routes)
   'id',
@@ -52,7 +56,6 @@ const ID_PARAMS = [
   'orgId',
   'sessionId',
   'subId',
-  'triggerId',
   'workspaceId',
 ];
 

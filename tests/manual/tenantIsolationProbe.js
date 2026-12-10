@@ -12,6 +12,11 @@
  *   ADMIN-GATE — /api/admin/* is env-only: a non-admin is 403'd, a slot-3 admin
  *              is admitted (proves the 5-slot expansion), retired add/remove is 410.
  *
+ * Every request body is WELL-FORMED for the current API (wl-fix ISO-7): a 400 on
+ * a cross-tenant request therefore means a validator ran before the authz check
+ * (or the probe drifted from the API), and counts as a FAILURE, never as
+ * "blocked". The legacy workspace members POST/DELETE answer 410 (wl-fix D2).
+ *
  * Run: node tests/manual/tenantIsolationProbe.js   (requires local mongod on :27099)
  */
 const TESTDB = 'mongodb://127.0.0.1:27099/tenant_isolation_probe_' + Date.now();
@@ -78,15 +83,15 @@ const ORG_ROUTES = [
   { m: 'DELETE', p: (o) => `/api/org/organizations/${o}/domains/${DUMMY}` },
   // export / erase
   { m: 'GET',    p: (o) => `/api/org/organizations/${o}/export`, get: true },
-  { m: 'DELETE', p: (o) => `/api/org/organizations/${o}/erase`, body: { confirm: 'OrgB' } },
+  { m: 'DELETE', p: (o) => `/api/org/organizations/${o}/erase`, body: { confirm: 'OrgB', currentPassword: 'not-the-password' } },
   // email domain / templates
   { m: 'GET',    p: (o) => `/api/org/organizations/${o}/email-domain`, get: true },
   { m: 'PUT',    p: (o) => `/api/org/organizations/${o}/email-domain`, body: { domain: 'evil.example.com' } },
   { m: 'POST',   p: (o) => `/api/org/organizations/${o}/email-domain/verify` },
   { m: 'DELETE', p: (o) => `/api/org/organizations/${o}/email-domain` },
   { m: 'GET',    p: (o) => `/api/org/organizations/${o}/email-templates`, get: true },
-  { m: 'PUT',    p: (o) => `/api/org/organizations/${o}/email-templates/welcome`, body: { subject: 'x' } },
-  { m: 'DELETE', p: (o) => `/api/org/organizations/${o}/email-templates/welcome` },
+  { m: 'PUT',    p: (o) => `/api/org/organizations/${o}/email-templates/member_invite`, body: { subject: 'x' } },
+  { m: 'DELETE', p: (o) => `/api/org/organizations/${o}/email-templates/member_invite` },
   // usage
   { m: 'GET',    p: (o) => `/api/org/organizations/${o}/usage/by-workspace`, get: true },
   // connect / agency plans (saasMode)
@@ -100,24 +105,31 @@ const ORG_ROUTES = [
   { m: 'GET',    p: (o) => `/api/org/organizations/${o}/console/roster`, get: true },
   { m: 'GET',    p: (o) => `/api/org/organizations/${o}/console/overview`, get: true },
   // ownership
-  { m: 'POST',   p: (o) => `/api/org/organizations/${o}/transfer-ownership`, body: { newOwnerId: DUMMY } },
+  { m: 'POST',   p: (o) => `/api/org/organizations/${o}/transfer-ownership`, body: { newOwnerMemberId: DUMMY } },
   { m: 'POST',   p: (o) => `/api/org/organizations/${o}/leave` },
 ];
 
 // Workspace (client) boundary — workspaceCrudRoutes resolves :workspaceId by Mongo
 // _id, the classic IDOR shape. A hitting B's workspace _id must be blocked.
+// `body` may be a function of the seeded ids. The move body is { targetOrgId }
+// and names A's OWN org (A manages it), so only the source-org check can block.
+// `allow` lists extra non-leak statuses for that route (410: the legacy members
+// writes are retired for everyone, wl-fix D2).
 const WORKSPACE_ROUTES = [
   { m: 'GET',    p: (w) => `/api/workspaces/${w}/members`, get: true },
   { m: 'GET',    p: (w) => `/api/workspaces/${w}/content-summary`, get: true },
   { m: 'PUT',    p: (w) => `/api/workspaces/${w}`, body: { name: 'Hacked' } },
-  { m: 'PUT',    p: (w) => `/api/workspaces/${w}/move`, body: { organizationId: DUMMY } },
+  { m: 'PUT',    p: (w) => `/api/workspaces/${w}/move`, body: (ids) => ({ targetOrgId: ids.orgA }) },
   { m: 'PUT',    p: (w) => `/api/workspaces/${w}/activate` },
-  { m: 'POST',   p: (w) => `/api/workspaces/${w}/members`, body: { email: 'x@y.co', role: 'editor' } },
-  { m: 'DELETE', p: (w) => `/api/workspaces/${w}/members/${DUMMY}` },
+  { m: 'POST',   p: (w) => `/api/workspaces/${w}/members`, body: { email: 'x@y.co', role: 'editor' }, allow: [410] },
+  { m: 'DELETE', p: (w) => `/api/workspaces/${w}/members/${DUMMY}`, allow: [410] },
   { m: 'DELETE', p: (w) => `/api/workspaces/${w}` },
 ];
 
-const BLOCKED = new Set([400, 401, 403, 404]);
+// A cross-tenant request must be refused by authentication or authorization.
+// 400 is NOT in this set: every probe body is well-formed (ISO-7).
+const BLOCKED = new Set([401, 403, 404]);
+const bodyOf = (r, ids) => (typeof r.body === 'function' ? r.body(ids) : r.body);
 
 (async () => {
   await mongoose.connect(TESTDB);
@@ -185,6 +197,8 @@ const BLOCKED = new Set([400, 401, 403, 404]);
       bad('LEAK ' + label, `A got ${neg.status} on org B! body=${neg.text.slice(0, 160)}`);
     } else if (neg.status === 500) {
       bad('CRASH ' + label, `500 (unexpected) body=${neg.text.slice(0, 160)}`);
+    } else if (neg.status === 400) {
+      bad('BAD-REQUEST ' + label, `400 on a well-formed request (validator before authz, or probe drift) body=${neg.text.slice(0, 160)}`);
     } else if (BLOCKED.has(neg.status)) {
       ok(label);
     } else {
@@ -210,17 +224,20 @@ const BLOCKED = new Set([400, 401, 403, 404]);
   const wsTally = {};
   let wsProven = 0;
   const wBId = String(wsB._id);
+  const ids = { orgA: String(orgA._id), orgB: bId };
   for (const r of WORKSPACE_ROUTES) {
     const path = r.p(wBId);
-    const neg = await call(r.m, path, tokenA, r.body);
+    const body = bodyOf(r, ids);
+    const neg = await call(r.m, path, tokenA, body);
     const label = `${r.m} ${path.replace(wBId, ':wsB')}`;
     wsTally[neg.status] = (wsTally[neg.status] || 0) + 1;
     if (neg.status >= 200 && neg.status < 300) bad('WS-LEAK ' + label, `A got ${neg.status} on B's workspace! body=${neg.text.slice(0, 160)}`);
     else if (neg.status === 500) bad('WS-CRASH ' + label, `500 body=${neg.text.slice(0, 160)}`);
-    else if (BLOCKED.has(neg.status)) ok(label);
+    else if (neg.status === 400) bad('WS-BAD-REQUEST ' + label, `400 on a well-formed request body=${neg.text.slice(0, 160)}`);
+    else if (BLOCKED.has(neg.status) || (r.allow || []).includes(neg.status)) ok(label);
     else bad('WS-ODD ' + label, `unexpected ${neg.status}`);
     if (r.get) {
-      const pos = await call(r.m, path, tokenB, r.body);
+      const pos = await call(r.m, path, tokenB, body);
       if (pos.status >= 200 && pos.status < 300) { wsProven++; if (neg.status !== 403 && neg.status !== 404) bad('WS-WEAK ' + label, `B reaches (${pos.status}) but A got ${neg.status}`); }
     }
   }
@@ -233,6 +250,7 @@ const BLOCKED = new Set([400, 401, 403, 404]);
     cwTally[r.status] = (cwTally[r.status] || 0) + 1;
     if (r.status >= 200 && r.status < 300) bad('CW-LEAK ' + label, `member reached sibling wsA2! ${r.status} body=${r.text.slice(0, 160)}`);
     else if (r.status === 500) bad('CW-CRASH ' + label, `500 body=${r.text.slice(0, 160)}`);
+    else if (r.status === 400) bad('CW-BAD-REQUEST ' + label, `400 on a well-formed request body=${r.text.slice(0, 160)}`);
     else if (BLOCKED.has(r.status)) ok(label);
     else bad('CW-ODD ' + label, `unexpected ${r.status}`);
   };

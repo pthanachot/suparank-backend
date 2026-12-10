@@ -97,6 +97,13 @@ const userSchema = new mongoose.Schema(
     // declared field — Mongoose strict mode silently drops undeclared paths.
     notificationsSeenAt: { type: Date, default: null },
 
+    // wl-fix D13: the account was CREATED through an org invite (email or
+    // Google signup that accepted the invite). Such users skip SupaRank's own
+    // onboarding questionnaire and are never auto-given a personal Free org by
+    // the login self-heal (services/tenantAccess.healOrgOnLogin). Accounts that
+    // predate the field are inferred from the member.join audit trail.
+    joinedViaInvite: { type: Boolean, default: false },
+
     onboarding: {
       completed: { type: Boolean, default: false },
       skippedAt: Date,

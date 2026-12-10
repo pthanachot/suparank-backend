@@ -251,12 +251,20 @@ const FLAGS = [
   {
     // White-label tenant domains (Phases 8-10). Fully built; ships dark.
     //
-    // LAUNCH ORDER (matters): 1) deploy the FRONTEND with
-    // NEXT_PUBLIC_TENANT_DOMAINS_ENABLED=true (build-time env — needs a
-    // redeploy, harmless while no domains are active), verify it, THEN
-    // 2) flip `implemented: true` here and deploy the backend. Backend-first
-    // would let domains activate while tenant hosts still serve the
-    // un-tenanted platform UI.
+    // WHITE-LABEL LAUNCH ORDER (wl-fix D32; documented, not executed):
+    //   1) FRONTEND env: NEXT_PUBLIC_TENANT_DOMAINS_ENABLED=true (build-time,
+    //      needs a redeploy, harmless while no domains are active) and
+    //      TENANT_EDGE_SECRET equal to the header the Cloudflare Transform
+    //      Rule sets (D9). Verify a tenant host end to end.
+    //   2) BACKEND: this flag (customDomains). Needs CLOUDFLARE_API_TOKEN,
+    //      CLOUDFLARE_ZONE_ID and CF_FALLBACK_ORIGIN (see the admin health
+    //      board, whiteLabelReadiness).
+    //   3) whiteLabelEmail, after BREVO_API_KEY is set.
+    //   4) saasMode, after Stripe Connect is set up
+    //      (STRIPE_CONNECT_WEBHOOK_SECRET) and a pilot agency ran it.
+    //   dataExport goes before (or with) saasMode, dataErasure last.
+    // Backend-first would let domains activate while tenant hosts still
+    // serve the un-tenanted platform UI.
     //
     // KILL: edit this file (implemented: false) and redeploy — a restart
     // clears all flag caches. Editing the FeatureFlag document directly in
@@ -292,12 +300,14 @@ const FLAGS = [
   {
     // SaaS mode (Phase 16 — Stripe Connect). Ships dark like customDomains.
     //
-    // LAUNCH ORDER (matters): 1) deploy the FRONTEND with
-    // NEXT_PUBLIC_SAAS_MODE_ENABLED=true (build-time env — needs a redeploy,
-    // harmless while no agency has connected an account), verify it, THEN
-    // 2) flip `implemented: true` here and deploy the backend. Backend-first
-    // would expose rebilling endpoints while the tenant UI still lacks the
-    // Connect onboarding + client-billing surfaces.
+    // LAUNCH (wl-fix D32 / LIFE-18): only this backend flip is needed. The
+    // frontend has NO build-time env for SaaS mode (an older note here named
+    // NEXT_PUBLIC_SAAS_MODE_ENABLED: nothing reads it). The SaaS UI follows
+    // this flag at runtime (featureKey 'saasMode' plus 404 detection).
+    // Before flipping: STRIPE_CONNECT_WEBHOOK_SECRET set (else every Connect
+    // event is refused), Connect configured on the Stripe platform account,
+    // dataExport live, and a pilot agency run end to end. It comes after
+    // customDomains and whiteLabelEmail in the white-label launch order.
     //
     // KILL: edit this file (implemented: false) and redeploy — a restart
     // clears all flag caches. Editing the FeatureFlag document directly in

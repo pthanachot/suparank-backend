@@ -35,6 +35,11 @@ beforeEach(() => {
   originals.omFind = OrgMember.findMembership;
   originals.wmFind = WorkspaceMember.findMembership;
   originals.userFindById = User.findById;
+  originals.omFindAll = OrgMember.find;
+  originals.wmFindAll = WorkspaceMember.find;
+  // wl-fix D2: the roster now comes from OrgMember + WorkspaceMember.
+  OrgMember.find = () => ({ lean: async () => [] });
+  WorkspaceMember.find = () => ({ lean: async () => [] });
 });
 afterEach(() => {
   Workspace.findById = originals.wsFindById;
@@ -43,6 +48,8 @@ afterEach(() => {
   OrgMember.findMembership = originals.omFind;
   WorkspaceMember.findMembership = originals.wmFind;
   User.findById = originals.userFindById;
+  OrgMember.find = originals.omFindAll;
+  WorkspaceMember.find = originals.wmFindAll;
 });
 
 function mockRes() {

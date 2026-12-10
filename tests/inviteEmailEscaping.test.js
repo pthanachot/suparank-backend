@@ -54,7 +54,15 @@ stub(path.join(SRC, 'services/domainService.js'), {
 stub(path.join(SRC, 'models/Invite.js'), {
   deleteOne: async () => {},
   create: async (doc) => doc,
+  findOne: async () => null, // no earlier invite for this address
+  updateOne: async () => ({}),
   hashToken: (t) => `hash:${t}`,
+});
+// D17 invite-email throttle log: always under the limits here.
+stub(path.join(SRC, 'models/InviteEmailLog.js'), {
+  create: async (doc) => ({ _id: 'log1', ...doc }),
+  countDocuments: async () => 1,
+  deleteOne: async () => {},
 });
 stub(path.join(SRC, 'models/Organization.js'), {});
 stub(path.join(SRC, 'models/OrgMember.js'), {});

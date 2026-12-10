@@ -199,14 +199,26 @@ describe('brand variable injection', () => {
     assert.equal(opts.subject, 'Welcome to SupaRank Pro!');
   });
 
-  it('falls back to SupaRank defaults when the brand lookup throws', async () => {
+  it('falls back to SupaRank defaults when the brand lookup throws (platform send)', async () => {
+    brandService.getBrandForOrg = async () => {
+      throw new Error('brand service down');
+    };
+    brandService.getPlatformBrand = async () => {
+      throw new Error('brand service down');
+    };
+    const opts = welcomeOptions();
+    await applyCustomTemplate('welcome', opts, null);
+    assert.equal(opts.subject, 'Welcome to SupaRank!');
+    assert.ok(opts.html.includes('support@suparank.ai'));
+  });
+
+  it('a client email for an org refuses instead of falling back when the brand lookup throws', async () => {
     brandService.getBrandForOrg = async () => {
       throw new Error('brand service down');
     };
     const opts = welcomeOptions();
-    await applyCustomTemplate('welcome', opts, orgId);
-    assert.equal(opts.subject, 'Welcome to SupaRank!');
-    assert.ok(opts.html.includes('support@suparank.ai'));
+    await assert.rejects(applyCustomTemplate('welcome', opts, orgId), (e) => e.code === 'BRAND_LOOKUP_FAILED');
+    assert.equal(opts.subject, undefined);
   });
 
   it('never overwrites caller-provided brandName/supportEmail', async () => {

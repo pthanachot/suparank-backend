@@ -42,7 +42,15 @@ const DELETE_MODELS = [
   'BrandVoice', 'Avatar', 'AiTracker', 'AiTrackerScan', 'AiTrackerPrompt', 'AiTrackerCompetitor',
   'Invite', 'Workspace',
   'AiThread', 'AiThreadMessage', // Threads P5
+  // wl-fix LIFE-13: a recorded delete error now blocks the purge certificate,
+  // so every collection the purge touches is stubbed (these used to fail
+  // silently on the string ids of this harness).
+  'ReportDesign', 'ReportSchedule', 'ReportDelivery', 'ReportEmailSuppression',
+  'GscPeriodStat', 'Opportunity', 'ContentOutcome', 'GenerationSnapshot',
 ].map((n) => [n, require(`../src/models/${n}`)]);
+// wl-fix D21: erasure runs the shared workspace teardown first (tested in
+// tests/orgTeardown.test.js); stubbed here.
+const orgTeardown = require('../src/services/orgTeardown');
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -189,9 +197,16 @@ beforeEach(() => {
   stripeService.connectedAccountOptions = (acct) => ({ stripeAccount: acct });
   stripeService.stripe = { subscriptions: { cancel: async (id) => { calls.stripeCancels.push(id); } } };
   cloudflareService.isConfigured = () => false;
+  origs.teardownWorkspace = orgTeardown.teardownWorkspace;
+  orgTeardown.teardownWorkspace = async () => ({ ok: true, steps: [] });
+  // suspend() re-runs the capacity lock pass (LIFE-1); not under test here.
+  origs.applyLocks = require('../src/services/downgradeService').applyLocksForOrg;
+  require('../src/services/downgradeService').applyLocksForOrg = async () => {};
 });
 
 afterEach(() => {
+  orgTeardown.teardownWorkspace = origs.teardownWorkspace;
+  require('../src/services/downgradeService').applyLocksForOrg = origs.applyLocks;
   Organization.findById = origs.orgFindById; Organization.find = origs.orgFind;
   Organization.findOneAndUpdate = origs.orgFOU; Organization.updateMany = origs.orgUpdateMany;
   Workspace.find = origs.wsFind; Workspace.findOne = origs.wsFindOne; Workspace.updateMany = origs.wsUpdateMany;

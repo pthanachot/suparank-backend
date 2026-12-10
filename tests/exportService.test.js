@@ -44,8 +44,24 @@ const reportDesign = { _id: 'd1', workspaceId: 'ws1', name: 'Monthly SEO', doc: 
 const ws = { _id: 'ws1', workspaceNumber: 7, name: 'Acme Client', organizationId: 'org1' };
 const org = { _id: 'org1', name: 'Acme Agency', slug: 'acme', ownerId: 'owner1' };
 
+// wl-fix LIFE-14: the export now also reads these collections. Default empty.
+const EXTRA_MODELS = {
+  AiTrackerCompetitor: require('../src/models/AiTrackerCompetitor'),
+  Avatar: require('../src/models/Avatar'),
+  Site: require('../src/models/Site'),
+  Sitemap: require('../src/models/Sitemap'),
+  OrgMember: require('../src/models/OrgMember'),
+  WorkspaceMember: require('../src/models/WorkspaceMember'),
+  Invite: require('../src/models/Invite'),
+  TriggerableEmailTemplate: require('../src/models/TriggerableEmailTemplate'),
+  Domain: require('../src/models/Domain'),
+  User: require('../src/models/User'),
+};
+
 const real = {};
 beforeEach(() => {
+  real.extra = {};
+  for (const [k, M] of Object.entries(EXTRA_MODELS)) { real.extra[k] = M.find; M.find = () => q([]); }
   real.contentFind = Content.find; real.trFind = AiTracker.find; real.prFind = AiTrackerPrompt.find;
   real.scanFind = AiTrackerScan.find; real.repFind = ReportSnapshot.find; real.kwFind = KeywordResearchHistory.find;
   real.bvFind = BrandVoice.find; real.wsFindById = Workspace.findById; real.wsFind = Workspace.find;
@@ -83,6 +99,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const [k, M] of Object.entries(EXTRA_MODELS)) M.find = real.extra[k];
   Content.find = real.contentFind; AiTracker.find = real.trFind; AiTrackerPrompt.find = real.prFind;
   AiTrackerScan.find = real.scanFind; ReportSnapshot.find = real.repFind; KeywordResearchHistory.find = real.kwFind;
   BrandVoice.find = real.bvFind; Workspace.findById = real.wsFindById; Workspace.find = real.wsFind;

@@ -13,6 +13,7 @@
  *
  * Public (no auth, mounted under /api/public):
  *   GET /reports/:token
+ *   GET /reports/:token/meta   (link previews; never records an open)
  */
 
 const ReportSnapshot = require('../models/ReportSnapshot');
@@ -276,18 +277,52 @@ const downloadPdf = async (req, res) => {
 
 // ─── PUBLIC (no auth) ────────────────────────────────────────────
 
+// Seconds a client (the public page, the PDF renderer) should wait before
+// retrying a 503 (BRD-11: a brand lookup failed; never show the wrong brand).
+const PUBLIC_REPORT_RETRY_AFTER_S = 30;
+
+/** 503 + Retry-After for a retryable resolver error, else 500. */
+function _publicReportError(res, error, label) {
+  if (error && error.status === 503) {
+    res.setHeader('Retry-After', String(PUBLIC_REPORT_RETRY_AFTER_S));
+    return res.status(503).json({
+      error: 'This report is temporarily unavailable. Try again in a moment.',
+      code: error.code || 'BRAND_UNAVAILABLE',
+    });
+  }
+  console.error(`${label} error:`, error);
+  return res.status(500).json({ error: 'Failed to load report' });
+}
+
+const INVALID_LINK = 'This report link is invalid or has expired';
+
 const publicReport = async (req, res) => {
   // Tokenized public data — must never be cached by intermediaries
   res.setHeader('Cache-Control', 'no-store');
   try {
     const resolved = await reportService.resolvePublicReport(req.params.token);
     if (!resolved) {
-      return res.status(404).json({ error: 'This report link is invalid or has expired' });
+      return res.status(404).json({ error: INVALID_LINK });
     }
     res.json(resolved);
   } catch (error) {
-    console.error('Public report error:', error);
-    res.status(500).json({ error: 'Failed to load report' });
+    _publicReportError(res, error, 'Public report');
+  }
+};
+
+// GET /api/public/reports/:token/meta: title + display brand for link
+// previews and the page head. Never records an open (preview bots and chat
+// apps fetch it). 404 for unknown, revoked or expired tokens.
+const publicReportMeta = async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const meta = await reportService.resolvePublicReportMeta(req.params.token);
+    if (!meta) {
+      return res.status(404).json({ error: INVALID_LINK });
+    }
+    res.json(meta);
+  } catch (error) {
+    _publicReportError(res, error, 'Public report meta');
   }
 };
 
@@ -299,4 +334,6 @@ module.exports = {
   revokeShareLink,
   downloadPdf,
   publicReport,
+  publicReportMeta,
+  PUBLIC_REPORT_RETRY_AFTER_S,
 };

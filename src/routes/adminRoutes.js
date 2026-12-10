@@ -80,8 +80,11 @@ router.delete('/organizations/:orgId', adminMiddleware, adminController.adminDel
 
 // ─── Email portal routes ────────────────────────────────────
 
-router.get('/email-portal/subscribers', adminMiddleware, emailPortalController.getSubscribedUsers);
-router.post('/email-portal/send', adminMiddleware, emailPortalController.sendBulkEmails);
+// wl-fix D30 / RBR-10: platform bulk email never reaches white-label clients
+// unless the admin includes them explicitly (middleware/bulkEmailAudience).
+const { subscribersAudience, bulkSendAudience } = require('../middleware/bulkEmailAudience');
+router.get('/email-portal/subscribers', adminMiddleware, subscribersAudience, emailPortalController.getSubscribedUsers);
+router.post('/email-portal/send', adminMiddleware, bulkSendAudience, emailPortalController.sendBulkEmails);
 router.post('/email-portal/test', adminMiddleware, emailPortalController.sendTestEmail);
 router.get('/email-portal/logs', adminMiddleware, emailPortalController.getSendLogs);
 router.get('/email-portal/stats', adminMiddleware, emailPortalController.getPortalStats);
@@ -96,6 +99,14 @@ router.put('/email-portal/triggers/:triggerId/default', adminMiddleware, emailPo
 
 const brandController = require('../controllers/brandController');
 router.get('/brand-configs', adminMiddleware, brandController.adminListBrandConfigs);
+// BRD-17: the platform default brand. Registered BEFORE the :orgId route,
+// whose validateIdParams check rejects 'platform' (not an ObjectId) with 400.
+// The controller reads the scope from req.params.orgId.
+const updatePlatformBrand = (req, res) => {
+  req.params.orgId = 'platform';
+  return brandController.adminUpdateBrandConfig(req, res);
+};
+router.put('/brand-configs/platform', adminMiddleware, updatePlatformBrand);
 router.put('/brand-configs/:orgId', adminMiddleware, brandController.adminUpdateBrandConfig);
 
 // ─── Admin audit log (Phase 15 — read/export the platform-admin trail) ──
@@ -120,6 +131,8 @@ router.get('/tenants', adminMiddleware, platformAdminController.getTenants);
 router.get('/health-board', adminMiddleware, platformAdminController.getHealthBoard);
 router.get('/impersonations', adminMiddleware, platformAdminController.listImpersonations);
 router.post('/organizations/:orgId/impersonate', adminMiddleware, platformAdminController.startImpersonation);
+// BE-EML: release an org's sender-domain claim (same C4 path as the teardown).
+router.post('/organizations/:orgId/email-domain/release', adminMiddleware, platformAdminController.releaseEmailDomain);
 router.post('/impersonate/:sessionId/stop', adminMiddleware, platformAdminController.stopImpersonation);
 
 // ─── Newsletter: subscribers (controllers/newsletterSubscriberAdminController) ──

@@ -71,14 +71,20 @@ workspaceMemberSchema.index({ organizationId: 1, userId: 1 });
 
 /**
  * Find a single active, unlocked membership (or null).
+ *
+ * Pass the workspace's CURRENT organizationId (MEM-10): a grant written by
+ * another org (before the workspace moved) must never resolve. Callers that
+ * omit it keep the old workspace-only match.
  */
-workspaceMemberSchema.statics.findMembership = function (workspaceId, userId) {
-  return this.findOne({
+workspaceMemberSchema.statics.findMembership = function (workspaceId, userId, organizationId = null) {
+  const filter = {
     workspaceId,
     userId,
     status: 'active',
     locked: { $ne: true },
-  });
+  };
+  if (organizationId) filter.organizationId = organizationId;
+  return this.findOne(filter);
 };
 
 /**

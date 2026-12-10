@@ -17,6 +17,32 @@ const { ACTIVE_ACTIONS, CHAT_RESERVE_TOKENS } = require('../config/creditCosts')
 const { resolveCredits, agentRunCostShape, FREE_SAMPLE_POOL_CREDITS, INLINE_EDIT_PRICE_KEY, inlineEditCredits, REPLY_ONLY_PRICE_KEY, replyOnlyChatCredits } = require('../config/creditRules');
 const creditService = require('../services/creditService');
 
+// BIL-7 / C12: fields a redacted reader never gets. Prices, the plan's
+// marketing name and the white-label / SaaS switches say what the agency buys
+// from SupaRank and for how much. The remaining limits stay: the app gates
+// features on them for every role.
+const REDACTED_CONFIG_FIELDS = ['monthlyPrice', 'yearlyPrice', 'extraSeatPrice', 'displayName', 'custom', 'description', 'stripePriceIds'];
+
+function redactConfig(config) {
+  if (!config) return config;
+  const out = { ...config };
+  for (const k of REDACTED_CONFIG_FIELDS) delete out[k];
+  return out;
+}
+
+/**
+ * BIL-7 / C12: who gets the redacted tier-info. Clients and workspace-scoped
+ * members see their workspaces, not the agency's SupaRank plan, prices or
+ * org-wide usage. Fails closed: anything other than an active, unlocked
+ * org-wide admin or editor is redacted.
+ */
+function isRedactedReader(membership) {
+  if (!membership) return true;
+  if (membership.status !== 'active' || membership.locked === true) return true;
+  if (membership.accessScope === 'assigned') return true;
+  return !(membership.role === 'admin' || membership.role === 'editor');
+}
+
 /**
  * GET /api/org/tier-info?orgId=...
  *
@@ -68,6 +94,7 @@ const getTierInfo = async (req, res) => {
     // tier-info also serves viewers/clients (tier + usage), so we don't 403 them
     // here — we redact the ORG credit balance below instead of exposing it.
     let canViewOrgCredits = isOwner;
+    let redacted = false;
     if (!isOwner) {
       const membership = await OrgMember.findOne({
         organizationId: orgId,
@@ -76,14 +103,14 @@ const getTierInfo = async (req, res) => {
       if (!membership) {
         return res.status(403).json({ error: 'Not a member of this organization' });
       }
-      canViewOrgCredits = membership.status === 'active'
-        && (membership.role === 'admin' || membership.role === 'editor');
+      redacted = isRedactedReader(membership);
+      canViewOrgCredits = !redacted;
     }
 
     const { tier, config } = await tierService.getOrgTierConfig(orgId);
 
     if (!config) {
-      return res.json({ tier, config: null, usage: {} });
+      return res.json({ ...(redacted ? { redacted: true } : {}), tier, config: null, usage: {} });
     }
 
     // ── Gather usage data ──
@@ -102,10 +129,10 @@ const getTierInfo = async (req, res) => {
       UsageTracker.getUsage(orgId, 'lifetime'),
     ]);
 
-    // Extra seats from active subscription
+    // Extra seats from the paid subscription (D4: past_due in grace still pays)
     const sub = await Subscription.findOne({
       organizationId: orgId,
-      status: { $in: ['active', 'trialing'] },
+      ...tierService.paidStatusQuery(),
     }).lean();
     const extraSeats = sub?.purchasedExtraSeats || 0;
 
@@ -282,6 +309,24 @@ const getTierInfo = async (req, res) => {
     const servedConfig = tier === 'free' && config && config.aiTrackerRefreshInterval
       ? { ...config, aiTrackerRefreshInterval: 'manual' }
       : config;
+
+    if (redacted) {
+      // C12: { redacted: true, tier, features... } with no prices, plan name or
+      // org usage. creditBalance is the reader's own sample pool only (the org
+      // pools are already null above); freeQuotaSlots are the reader's own.
+      return res.json({
+        redacted: true,
+        tier,
+        config: redactConfig(servedConfig),
+        usage: {},
+        creditBalance,
+        freeQuotaSlots,
+        creditCosts,
+        creditCostShapes,
+        disabledCommands,
+      });
+    }
+
     res.json({
       tier, config: servedConfig, usage, creditBalance, freeQuotaSlots,
       creditCosts, creditCostShapes, disabledCommands,
@@ -296,4 +341,4 @@ const getTierInfo = async (req, res) => {
   }
 };
 
-module.exports = { getTierInfo };
+module.exports = { getTierInfo, _isRedactedReader: isRedactedReader, _redactConfig: redactConfig };

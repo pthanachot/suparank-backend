@@ -2,7 +2,8 @@
  * Tests for the Phase 16 tenant client checkout + agency plan pricing rotation.
  *
  *   - checkout is a no-leak 404 when saasMode isn't live/entitled,
- *   - checkout requires planId + workspaceId + a valid email,
+ *   - checkout requires planId + a valid email; workspaceId is optional
+ *     (wl-fix SAAS-4: no workspace = self-serve signup, intentional change),
  *   - checkout refuses a workspace that already has an occupying sub (409),
  *   - checkout builds the session ON the connected account with NO application
  *     fee (agency keeps 100%),
@@ -29,8 +30,10 @@ class FakeStripe {
       sessions: {
         create: async (params, opts) => {
           stripeState.sessionCreateArgs = { params, opts };
-          return { url: 'https://checkout.stripe/x' };
+          return { id: 'cs_1', url: 'https://checkout.stripe/x' };
         },
+        expire: async () => ({}),
+        retrieve: async () => ({ status: 'expired' }),
       },
     };
     this.products = { create: async (p, o) => { stripeState.productCreates.push({ p, o }); return { id: 'prod_1' }; } };
@@ -52,6 +55,8 @@ const AgencyPlan = require('../src/models/AgencyPlan');
 const ClientSubscription = require('../src/models/ClientSubscription');
 const Organization = require('../src/models/Organization');
 const Workspace = require('../src/models/Workspace');
+const ClientCheckoutIntent = require('../src/models/ClientCheckoutIntent');
+const tierService = require('../src/services/tierService');
 const orgMemberController = require('../src/controllers/orgMemberController');
 const auditService = require('../src/services/auditService');
 
@@ -68,7 +73,16 @@ const real = {
   orgFindById: Organization.findById,
   resolveOrg: orgMemberController.resolveOrgWithAccess,
   audit: auditService.record,
+  csExists: ClientSubscription.exists,
+  csCount: ClientSubscription.countDocuments,
+  wsCount: Workspace.countDocuments,
+  ciCreate: ClientCheckoutIntent.create,
+  ciFind: ClientCheckoutIntent.find,
+  ciUpdateOne: ClientCheckoutIntent.updateOne,
+  ciCount: ClientCheckoutIntent.countDocuments,
+  tierCfg: tierService.getOrgTierConfig,
 };
+after(() => Object.assign(ClientSubscription, { exists: real.csExists, countDocuments: real.csCount }) && Object.assign(Workspace, { countDocuments: real.wsCount }) && Object.assign(ClientCheckoutIntent, { create: real.ciCreate, find: real.ciFind, updateOne: real.ciUpdateOne, countDocuments: real.ciCount }) && Object.assign(tierService, { getOrgTierConfig: real.tierCfg }));
 after(() => { if (!_hadStripeKey) delete process.env.STRIPE_SECRET_KEY; });
 after(() => Object.assign(flagService, { isFlagLive: real.isFlagLive }) && Object.assign(brandService, { isSaasModeEntitled: real.isSaas, getBrandForOrg: real.getBrand }) && Object.assign(domainService, { resolveOrgByHost: real.resolveHost, resolveBaseUrl: real.resolveBase }) && Object.assign(AgencyPlan, { findOne: real.planFindOne, find: real.planFind }) && Object.assign(ClientSubscription, { findOne: real.csFindOne }) && Object.assign(Workspace, { findOne: real.wsFindOne }) && Object.assign(Organization, { findById: real.orgFindById }) && Object.assign(orgMemberController, { resolveOrgWithAccess: real.resolveOrg }) && Object.assign(auditService, { record: real.audit }));
 
@@ -76,7 +90,22 @@ function res() {
   return { statusCode: 200, body: null, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; } };
 }
 
+// Valid ObjectId-shaped ids (checkout 404s on malformed ids since wl-fix).
+const PLAN = '64b0000000000000000000a1';
+const WS = '64b0000000000000000000b1';
+let intentCreates;
+
 beforeEach(() => {
+  clientCheckout._resetRateLimits();
+  intentCreates = [];
+  ClientCheckoutIntent.create = async (doc) => { intentCreates.push(doc); return { _id: '64b0000000000000000000c1', ...doc }; };
+  ClientCheckoutIntent.find = () => ({ lean: async () => [] });
+  ClientCheckoutIntent.updateOne = async () => ({});
+  ClientCheckoutIntent.countDocuments = async () => 0;
+  ClientSubscription.exists = async () => null;
+  ClientSubscription.countDocuments = async () => 0;
+  Workspace.countDocuments = async () => 1;
+  tierService.getOrgTierConfig = async () => ({ tier: 'agency', config: { maxWorkspaces: 10 } });
   stripeState.sessionCreateArgs = null;
   stripeState.priceCreates = [];
   stripeState.priceUpdates = [];
@@ -109,9 +138,9 @@ describe('client checkout — gating + validation', () => {
     assert.equal(r.statusCode, 404);
   });
 
-  it('400s without a workspaceId (Phase 16 binds to an existing workspace)', async () => {
+  it('400s without a valid email', async () => {
     const r = res();
-    await clientCheckout.createClientCheckout({ headers: { 'x-tenant-host': 'agency.com' }, body: { planId: 'p', email: 'a@b.co' } }, r);
+    await clientCheckout.createClientCheckout({ headers: { 'x-tenant-host': 'agency.com' }, body: { planId: PLAN, email: 'nope' } }, r);
     assert.equal(r.statusCode, 400);
   });
 });
@@ -119,21 +148,23 @@ describe('client checkout — gating + validation', () => {
 describe('client checkout — session creation', () => {
   beforeEach(() => {
     Organization.findById = () => ({ lean: async () => ({ _id: 'org-1', stripeConnectAccountId: 'acct_1', connectChargesEnabled: true }) });
-    AgencyPlan.findOne = () => ({ lean: async () => ({ _id: 'plan-1', stripePriceId: 'price_1', trialDays: 14 }) });
+    AgencyPlan.findOne = () => ({ lean: async () => ({ _id: PLAN, stripePriceId: 'price_1', trialDays: 14 }) });
     // Workspace belongs to org-1 by default (ownership check passes).
-    Workspace.findOne = () => ({ select: () => ({ lean: async () => ({ _id: 'ws-1' }) }) });
+    Workspace.findOne = () => ({ select: () => ({ lean: async () => ({ _id: WS }) }) });
     ClientSubscription.findOne = () => ({ lean: async () => null });
   });
 
   it('creates the session ON the connected account with NO application fee', async () => {
     const r = res();
-    await clientCheckout.createClientCheckout({ headers: { 'x-tenant-host': 'agency.com' }, body: { planId: 'plan-1', workspaceId: 'ws-1', email: 'a@b.co' } }, r);
+    await clientCheckout.createClientCheckout({ headers: { 'x-tenant-host': 'agency.com' }, body: { planId: PLAN, workspaceId: WS, email: 'a@b.co' } }, r);
     assert.equal(r.body.url, 'https://checkout.stripe/x');
     const { params, opts } = stripeState.sessionCreateArgs;
     assert.equal(opts.stripeAccount, 'acct_1', 'session created on the connected account');
     assert.equal(params.mode, 'subscription');
     assert.equal(params.subscription_data.trial_period_days, 14);
-    assert.equal(params.metadata.workspaceId, 'ws-1');
+    assert.equal(params.metadata.workspaceId, WS);
+    assert.equal(params.metadata.sr_intent, '64b0000000000000000000c1', 'intent id rides in metadata');
+    assert.equal(intentCreates[0].workspaceId, WS, 'intent recorded before the session');
     assert.equal(params.application_fee_percent, undefined, 'NO application fee');
     assert.equal(params.transfer_data, undefined, 'NO transfer_data — agency keeps 100%');
     assert.match(params.success_url, /^https:\/\/agency\.com\//, 'stays on the agency domain (I1)');
@@ -142,7 +173,7 @@ describe('client checkout — session creation', () => {
   it('409s when the workspace already has an occupying subscription', async () => {
     ClientSubscription.findOne = () => ({ lean: async () => ({ _id: 'existing', status: 'active' }) });
     const r = res();
-    await clientCheckout.createClientCheckout({ headers: { 'x-tenant-host': 'agency.com' }, body: { planId: 'plan-1', workspaceId: 'ws-1', email: 'a@b.co' } }, r);
+    await clientCheckout.createClientCheckout({ headers: { 'x-tenant-host': 'agency.com' }, body: { planId: PLAN, workspaceId: WS, email: 'a@b.co' } }, r);
     assert.equal(r.statusCode, 409);
     assert.equal(stripeState.sessionCreateArgs, null, 'no session created');
   });
@@ -151,7 +182,7 @@ describe('client checkout — session creation', () => {
     // Unauthenticated caller passes a workspaceId owned by a different org.
     Workspace.findOne = () => ({ select: () => ({ lean: async () => null }) });
     const r = res();
-    await clientCheckout.createClientCheckout({ headers: { 'x-tenant-host': 'agency.com' }, body: { planId: 'plan-1', workspaceId: 'ws-foreign', email: 'a@b.co' } }, r);
+    await clientCheckout.createClientCheckout({ headers: { 'x-tenant-host': 'agency.com' }, body: { planId: PLAN, workspaceId: '64b0000000000000000000ff', email: 'a@b.co' } }, r);
     assert.equal(r.statusCode, 404);
     assert.equal(stripeState.sessionCreateArgs, null, 'no session created for a foreign workspace');
   });

@@ -80,6 +80,8 @@ Module._load = function load(request, ...rest) {
 const ReportSnapshot = require('../src/models/ReportSnapshot');
 const ReportShare = require('../src/models/ReportShare');
 const ReportDesign = require('../src/models/ReportDesign');
+const Workspace = require('../src/models/Workspace');
+const Organization = require('../src/models/Organization');
 const reportService = require('../src/services/reportService');
 const reportDesignService = require('../src/services/reportDesignService');
 const reportPdfService = require('../src/services/reportPdfService');
@@ -122,6 +124,13 @@ after(async () => {
 });
 beforeEach(async () => {
   await clear();
+  // resolvePublicReport reads the share's CURRENT workspace and org (BRD-12,
+  // WSP-4): both must exist and the org must not be offboarded.
+  await Organization.collection.insertOne({ _id: ORG, name: 'Agency', lifecycleStatus: 'active' });
+  await Workspace.collection.insertMany([
+    { _id: WS, name: 'Acme', organizationId: ORG, workspaceNumber: 7 },
+    { _id: OTHER_WS, name: 'Other', organizationId: ORG, workspaceNumber: 8 },
+  ]);
   audits = [];
   pptr.calls = [];
   pptr.reportState = 'ready';

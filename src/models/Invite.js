@@ -2,8 +2,9 @@ const crypto = require('crypto');
 const mongoose = require('mongoose');
 
 /**
- * Pending organization invite for users who don't have an account yet
- * (or haven't accepted). The emailed link carries the RAW token; only its
+ * Pending organization invite. D17: EVERY invite, for a registered address or
+ * not, is a pending invite the person must accept (no direct adds). The emailed
+ * link carries the RAW token; only its
  * SHA-256 hash is stored. Accepting converts the invite into an OrgMember
  * (+ WorkspaceMember rows when accessScope is 'assigned') and deletes it.
  *
@@ -53,6 +54,13 @@ const inviteSchema = new mongoose.Schema(
       type: Date,
       required: true,
     },
+    // D17: the row is created before the email goes out. When the send fails
+    // the row stays (so the admin sees it and can Resend) but it does NOT hold
+    // a seat or a client-viewer slot (seatService skips sendFailed rows), and
+    // its token was never delivered, so nobody can accept it.
+    sendFailed: { type: Boolean, default: false },
+    lastSentAt: { type: Date, default: null },
+    sendCount: { type: Number, default: 0 },
   },
   { timestamps: true }
 );

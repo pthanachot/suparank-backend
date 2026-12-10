@@ -20,6 +20,7 @@ const Workspace = require('../models/Workspace');
 const Avatar = require('../models/Avatar');
 const BrandVoice = require('../models/BrandVoice');
 const OrgMember = require('../models/OrgMember');
+const WorkspaceMember = require('../models/WorkspaceMember');
 const Subscription = require('../models/Subscription');
 const AiTracker = require('../models/AiTracker');
 const AiTrackerPrompt = require('../models/AiTrackerPrompt');
@@ -36,6 +37,12 @@ const notificationService = require('./notificationService');
  */
 async function getOrgWorkspaceIds(orgId) {
   return Workspace.find({ organizationId: orgId }).distinct('_id');
+}
+
+/** Drop exempt (client-billed) workspace ids from a list. */
+function withoutExempt(wsIds, exempt) {
+  if (!exempt || exempt.size === 0) return wsIds;
+  return wsIds.filter((id) => !exempt.has(String(id)));
 }
 
 /**
@@ -71,6 +78,84 @@ async function applyLocks(Model, allIds, limit) {
   }
 }
 
+/**
+ * BIL-4 / WSP-6: like applyLocks, but ids in `exempt` (a Set of string ids)
+ * are never locked and are ranked into the unlocked set first, right after
+ * `pinnedFirst` ids (the default workspace). Exempt rows still use slots, so
+ * an agency's own extra resources lock before a paying client's.
+ */
+async function applyLocksRanked(Model, sortedIds, limit, exempt, pinnedFirst = new Set()) {
+  if (!exempt || exempt.size === 0) return applyLocks(Model, sortedIds, limit);
+  if (sortedIds.length === 0) return;
+  const key = (id) => String(id);
+  const pinned = sortedIds.filter((id) => pinnedFirst.has(key(id)));
+  const ex = sortedIds.filter((id) => !pinnedFirst.has(key(id)) && exempt.has(key(id)));
+  const rest = sortedIds.filter((id) => !pinnedFirst.has(key(id)) && !exempt.has(key(id)));
+  const ranked = [...pinned, ...ex, ...rest];
+  const unlockIds = [];
+  const lockIds = [];
+  ranked.forEach((id, i) => {
+    if (i < limit || exempt.has(key(id))) unlockIds.push(id);
+    else lockIds.push(id);
+  });
+  const ops = [];
+  if (unlockIds.length > 0) {
+    ops.push({ updateMany: { filter: { _id: { $in: unlockIds } }, update: { $set: { locked: false } } } });
+  }
+  if (lockIds.length > 0) {
+    ops.push({ updateMany: { filter: { _id: { $in: lockIds } }, update: { $set: { locked: true } } } });
+  }
+  if (ops.length > 0) await Model.bulkWrite(ops, { ordered: false });
+}
+
+/**
+ * BIL-4 / WSP-6: workspaces a client pays for through the agency's Connect
+ * account (a live ClientSubscription). Tier capacity locks never apply to
+ * them: the client keeps access through a downgrade, through past_due (which
+ * is not a downgrade at all, D4) and through the agency's wind-down grace
+ * (lifecycleService locks them at suspend via clientLocked).
+ * Only exists while saasMode created client subscriptions; empty otherwise.
+ * One rule with BE-SAAS: clientBilling.clientBilledWorkspaceIds (C5 module).
+ * @returns {Promise<Set<string>>}
+ */
+async function getClientBilledWorkspaceIds(orgId) {
+  const ids = await require('./clientBilling').clientBilledWorkspaceIds(orgId);
+  return new Set((ids || []).filter(Boolean).map(String));
+}
+
+/**
+ * BIL-4: client members (viewer/client role, accessScope 'assigned') whose
+ * every workspace grant is on a client-billed workspace. They are the paying
+ * client's own logins, so tier caps do not lock them. Editor roles are never
+ * exempt (seat caps stay enforced for agency staff).
+ * @returns {Promise<Set<string>>} OrgMember ids
+ */
+async function getClientBilledMemberIds(orgId, clientBilledWsIds) {
+  if (!clientBilledWsIds || clientBilledWsIds.size === 0) return new Set();
+  const assigned = await OrgMember.find({
+    organizationId: orgId,
+    accessScope: 'assigned',
+    role: { $nin: seatService.EDITOR_ROLES },
+  }).select('_id userId').lean();
+  if (assigned.length === 0) return new Set();
+  const grants = await WorkspaceMember.find({
+    organizationId: orgId,
+    userId: { $in: assigned.map((m) => m.userId) },
+  }).select('userId workspaceId').lean();
+  const byUser = new Map();
+  for (const g of grants) {
+    const k = String(g.userId);
+    if (!byUser.has(k)) byUser.set(k, []);
+    byUser.get(k).push(String(g.workspaceId));
+  }
+  const exempt = new Set();
+  for (const m of assigned) {
+    const ws = byUser.get(String(m.userId)) || [];
+    if (ws.length > 0 && ws.every((w) => clientBilledWsIds.has(w))) exempt.add(String(m._id));
+  }
+  return exempt;
+}
+
 // ─── Per-resource lock functions ────────────────────────────────
 
 // Articles are NEVER locked — they are quota-controlled via UsageTracker.
@@ -86,7 +171,7 @@ async function unlockAllArticles(orgId) {
   }
 }
 
-async function lockWorkspaces(orgId, limit) {
+async function lockWorkspaces(orgId, limit, exemptWorkspaceIds = null) {
   if (limit === null || limit === undefined) {
     await Workspace.updateMany(
       { organizationId: orgId, locked: true },
@@ -98,14 +183,17 @@ async function lockWorkspaces(orgId, limit) {
   // Default workspace gets priority (isDefault: -1 sorts true first), then oldest
   const workspaces = await Workspace.find({ organizationId: orgId })
     .sort({ isDefault: -1, createdAt: 1 })
-    .select('_id')
+    .select('_id isDefault')
     .lean();
 
-  await applyLocks(Workspace, workspaces.map((w) => w._id), limit);
+  // BIL-4: client-billed workspaces rank right after the default one and are
+  // never locked.
+  const pinned = new Set(workspaces.filter((w) => w.isDefault).map((w) => String(w._id)));
+  await applyLocksRanked(Workspace, workspaces.map((w) => w._id), limit, exemptWorkspaceIds, pinned);
 }
 
-async function lockBrandVoiceConfigs(orgId, limit) {
-  const wsIds = await getOrgWorkspaceIds(orgId);
+async function lockBrandVoiceConfigs(orgId, limit, exemptWorkspaceIds = null) {
+  const wsIds = withoutExempt(await getOrgWorkspaceIds(orgId), exemptWorkspaceIds);
 
   if (limit === null || limit === undefined) {
     if (wsIds.length > 0) {
@@ -129,8 +217,8 @@ async function lockBrandVoiceConfigs(orgId, limit) {
   }));
 }
 
-async function lockAvatars(orgId, limit) {
-  const wsIds = await getOrgWorkspaceIds(orgId);
+async function lockAvatars(orgId, limit, exemptWorkspaceIds = null) {
+  const wsIds = withoutExempt(await getOrgWorkspaceIds(orgId), exemptWorkspaceIds);
 
   if (limit === null || limit === undefined) {
     if (wsIds.length > 0) {
@@ -154,77 +242,71 @@ async function lockAvatars(orgId, limit) {
   }));
 }
 
-async function lockMembers(orgId, maxSeats, clientViewers) {
-  // Phase 9: two independent classes, split by ROLE (who can edit) — matching
-  // seatService. EDITOR SEATS = admin/editor members, capped at maxSeats (owner
-  // takes 1). CLIENT VIEWERS = viewer/client members, capped at clientViewers
-  // (no owner offset). null cap = unlimited → unlock that class. Locking
-  // oldest-first (createdAt) within each class so newest excess locks.
+/**
+ * Split an org's members into the two seat classes with the ONE shared rule
+ * (seatService.memberConsumesSeat, MEM-5 / BIL-3), so this lock pass and the
+ * listMembers lock pass agree: org role admin/editor is a seat, and so is an
+ * 'assigned' member holding an admin/editor workspace grant. Everyone else is
+ * a free client viewer. Both lists are oldest first (createdAt).
+ */
+async function classifyMembers(orgId) {
   const EDITOR_ROLES = seatService.EDITOR_ROLES;
-
-  // ── Editor seats (admin/editor) ──
-  if (maxSeats === null || maxSeats === undefined) {
-    await OrgMember.updateMany(
-      { organizationId: orgId, role: { $in: EDITOR_ROLES }, locked: true },
-      { $set: { locked: false } }
+  const fields = '_id userId role accessScope createdAt';
+  const [roleSeats, others] = await Promise.all([
+    OrgMember.find({ organizationId: orgId, role: { $in: EDITOR_ROLES } }).sort({ createdAt: 1 }).select(fields).lean(),
+    OrgMember.find({ organizationId: orgId, role: { $nin: EDITOR_ROLES } }).sort({ createdAt: 1 }).select(fields).lean(),
+  ]);
+  // Grants only matter for workspace-scoped view-only members.
+  const needsGrants = (others || []).some((m) => m.accessScope === 'assigned');
+  const editGrantUserIds = needsGrants ? await seatService.getEditGrantUserIds(orgId) : new Set();
+  const grantSeats = [];
+  const viewers = [];
+  for (const m of others || []) {
+    if (seatService.memberConsumesSeat(m, editGrantUserIds)) grantSeats.push(m);
+    else viewers.push(m);
+  }
+  const seats = grantSeats.length === 0
+    ? (roleSeats || [])
+    : [...(roleSeats || []), ...grantSeats].sort(
+      (a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()
     );
+  return { seats, viewers };
+}
+
+async function unlockIds(Model, ids) {
+  if (!ids.length) return;
+  await Model.updateMany({ _id: { $in: ids }, locked: true }, { $set: { locked: false } });
+}
+
+async function lockMembers(orgId, maxSeats, clientViewers, { exemptMemberIds = null } = {}) {
+  // Phase 9: two independent classes. EDITOR SEATS are capped at maxSeats
+  // (the owner takes 1). CLIENT VIEWERS are capped at clientViewers (no owner
+  // offset). null cap = unlimited → unlock that class. Locking oldest-first
+  // (createdAt) within each class so the newest excess locks.
+  const { seats, viewers } = await classifyMembers(orgId);
+
+  // ── Editor seats ──
+  if (maxSeats === null || maxSeats === undefined) {
+    await unlockIds(OrgMember, seats.map((m) => m._id));
   } else {
     const memberSlots = Math.max(0, maxSeats - 1); // owner takes 1 implicit seat
-    const seatMembers = await OrgMember.find({ organizationId: orgId, role: { $in: EDITOR_ROLES } })
-      .sort({ createdAt: 1 }).select('_id').lean();
-    await applyLocks(OrgMember, seatMembers.map((m) => m._id), memberSlots);
+    await applyLocks(OrgMember, seats.map((m) => m._id), memberSlots);
   }
 
-  // ── Client viewers (viewer/client) ──
+  // ── Client viewers ──
   if (clientViewers === null || clientViewers === undefined) {
-    await OrgMember.updateMany(
-      { organizationId: orgId, role: { $nin: EDITOR_ROLES }, locked: true },
-      { $set: { locked: false } }
-    );
+    await unlockIds(OrgMember, viewers.map((m) => m._id));
   } else {
-    const viewers = await OrgMember.find({ organizationId: orgId, role: { $nin: EDITOR_ROLES } })
-      .sort({ createdAt: 1 }).select('_id').lean();
-    await applyLocks(OrgMember, viewers.map((v) => v._id), clientViewers);
+    // BIL-4: a paying client's own logins are ranked first and never locked.
+    await applyLocksRanked(OrgMember, viewers.map((v) => v._id), clientViewers, exemptMemberIds);
   }
 }
 
-/**
- * Reset AI Tracker platform selections when they exceed the new tier limit.
- *
- * Clears `defaultModels` to [] on any monitor that has more platforms than
- * `maxAiTrackerPlatforms` allows, forcing the user to re-select.
- */
-async function resetAiTrackerPlatforms(orgId, maxPlatforms) {
-  const wsIds = await getOrgWorkspaceIds(orgId);
-  if (wsIds.length === 0) return;
-
-  // Unlimited — unlock all (no-op, nothing to clear)
-  if (maxPlatforms === null || maxPlatforms === undefined) return;
-
-  // Find monitors that exceed the new platform limit
-  const trackers = await AiTracker.find({
-    workspaceId: { $in: wsIds },
-    $expr: { $gt: [{ $size: '$defaultModels' }, maxPlatforms] },
-  }).select('_id').lean();
-
-  if (trackers.length === 0) return;
-
-  const trackerIds = trackers.map((t) => t._id);
-
-  await Promise.all([
-    AiTracker.updateMany(
-      { _id: { $in: trackerIds } },
-      { $set: { defaultModels: [] } }
-    ),
-    // Also clear prompt-level models so they re-inherit from tracker after reselection
-    AiTrackerPrompt.updateMany(
-      { trackerId: { $in: trackerIds } },
-      { $set: { models: [] } }
-    ),
-  ]);
-
-  console.log(`[downgradeService] Cleared defaultModels on ${trackers.length} AI Tracker monitor(s) and their prompt models for org ${orgId}`);
-}
+// BIL-1: resetAiTrackerPlatforms was removed. It cleared every monitor's
+// defaultModels and per-prompt models on a downgrade, and nothing restored them
+// on re-upgrade (one failed renewal wiped the engine choices for good). The
+// engine cap is enforced at scan time instead: clampEnginesToTier works on an
+// in-memory copy and per-prompt models only ever narrow.
 
 // ─── Free-tier plan-origin locking ──────────────────────────────
 //
@@ -232,8 +314,9 @@ async function resetAiTrackerPlatforms(orgId, maxPlatforms) {
 // plan. Users can only access resources they created on the free tier.
 // On upgrade back to any paid tier, unlock those resources.
 
-async function lockPaidCreatedResources(orgId) {
-  const wsIds = await getOrgWorkspaceIds(orgId);
+async function lockPaidCreatedResources(orgId, { exemptWorkspaceIds = null } = {}) {
+  // BIL-4: content in a client-billed workspace stays open for that client.
+  const wsIds = withoutExempt(await getOrgWorkspaceIds(orgId), exemptWorkspaceIds);
   if (wsIds.length === 0) return;
 
   // Resolve AI Tracker IDs for prompt locking
@@ -412,12 +495,25 @@ async function applyLocksForOrg(orgId) {
     return;
   }
 
-  // Extra seats from active subscription
+  // Extra seats from the paid subscription (D4: past_due in grace still pays,
+  // so purchased seats do not drop to 0 during dunning).
   const sub = await Subscription.findOne({
     organizationId: orgId,
-    status: { $in: ['active', 'trialing'] },
+    ...tierService.paidStatusQuery(),
   }).lean();
   const extraSeats = sub?.purchasedExtraSeats || 0;
+
+  // BIL-4 / WSP-6: client-billed workspaces and their client logins are exempt
+  // from tier capacity locks. A lookup failure must not block the lock pass:
+  // fall back to no exemptions (the pre-fix behavior) and log it.
+  let exemptWorkspaceIds = new Set();
+  let exemptMemberIds = new Set();
+  try {
+    exemptWorkspaceIds = await getClientBilledWorkspaceIds(orgId);
+    exemptMemberIds = await getClientBilledMemberIds(orgId, exemptWorkspaceIds);
+  } catch (err) {
+    console.error(`[downgradeService] client-billed exemption lookup failed for org ${orgId}:`, err.message);
+  }
 
   // F20-03: retry the plan-origin lock with exponential backoff. The Stripe
   // webhook caller is fire-and-forget, so once Stripe gets 200 it never
@@ -425,7 +521,9 @@ async function applyLocksForOrg(orgId) {
   // first attempt left the org's tier updated but locks unapplied
   // permanently. lockPaidCreatedResources is idempotent (updateMany with
   // explicit $set), so retrying is safe.
-  const planOriginOp = tier === 'free' ? lockPaidCreatedResources : unlockPaidCreatedResources;
+  const planOriginOp = tier === 'free'
+    ? (id) => lockPaidCreatedResources(id, { exemptWorkspaceIds })
+    : unlockPaidCreatedResources;
   const MAX_ATTEMPTS = 3;
   let lastErr = null;
   let planResult = null;
@@ -460,12 +558,10 @@ async function applyLocksForOrg(orgId) {
     // Skip for free tier — lockPaidCreatedResources already handled article locks
     ...(tier !== 'free' ? [unlockAllArticles(orgId)] : []),
     // Capacity resources: lock excess beyond new tier limits
-    lockWorkspaces(orgId, config.maxWorkspaces),
-    lockBrandVoiceConfigs(orgId, config.maxBrandVoices),
-    lockAvatars(orgId, config.maxAvatars),
-    lockMembers(orgId, effectiveMaxSeats, config.clientViewers),
-    // AI Tracker: clear platform selections that exceed new tier limit
-    resetAiTrackerPlatforms(orgId, config.maxAiTrackerPlatforms),
+    lockWorkspaces(orgId, config.maxWorkspaces, exemptWorkspaceIds),
+    lockBrandVoiceConfigs(orgId, config.maxBrandVoices, exemptWorkspaceIds),
+    lockAvatars(orgId, config.maxAvatars, exemptWorkspaceIds),
+    lockMembers(orgId, effectiveMaxSeats, config.clientViewers, { exemptMemberIds }),
   ]);
 
   // Lifetime UsageTracker counters are NOT reset on tier change.
@@ -511,4 +607,8 @@ module.exports = {
   applyLocksForOrg,
   lockMembers, // exported for Phase 9 tests
   lockPaidCreatedResources, // exported for tests/notificationEvents idempotency check
+  lockWorkspaces, // exported for BIL-4 tests
+  getClientBilledWorkspaceIds,
+  getClientBilledMemberIds,
+  classifyMembers, // MEM-5: the seat split the lock pass uses
 };

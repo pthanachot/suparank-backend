@@ -89,6 +89,7 @@ describe('one CTA spec', () => {
     'member_invite',
     'payment_failed',
     'topup_requested',
+    'subscription_cancel_scheduled', // BIL-19: 'Keep my plan'
     'analysis_ready',
     'monthly_report',
     'report_review_ready',

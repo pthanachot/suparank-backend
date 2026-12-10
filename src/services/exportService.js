@@ -18,8 +18,25 @@
  * brand-config.json, report-templates/<name>-<id>.json).
  *
  * Content is emitted three ways: Markdown (blocksToMarkdown), a standalone HTML
- * document, and the raw JSON (lossless). The whole archive is built in memory —
- * fine for occasional exports, not for unbounded datasets.
+ * document, and the raw JSON (lossless).
+ *
+ * wl-fix:
+ *  - LIFE-7: streamWorkspaceArchive / streamOrgArchive write entries one by one
+ *    into a streaming gzip (utils/tarStream) read from Mongo cursors, so an
+ *    export never holds the archive in memory or blocks the event loop.
+ *    Tracker scans are split into parts of SCAN_PART_SIZE (scans.json,
+ *    scans-2.json, ...). exportWorkspaceArchive / exportOrgArchive (buffer)
+ *    remain for small callers and tests.
+ *  - LIFE-14: also exports avatars, tracker competitors, sites, a sitemap
+ *    summary, and (org export only, owner or full admin) members, invites,
+ *    tenant email templates and domains. Uploaded images (B2) are bundled
+ *    under media/ with the article links rewritten to them, capped per file
+ *    and per archive; anything not bundled is listed in the manifest.
+ *  - LIFE-3: the ORG export (owner or full admin only) includes locked
+ *    content bodies (opts.includeLocked): the paywall guards reading in the
+ *    app, not handing an agency its own data on the way out. The workspace
+ *    export (any reader) still withholds them.
+ *  - RBR-14: the manifest is vendor neutral ('Data export').
  */
 
 const Content = require('../models/Content');
@@ -37,10 +54,22 @@ const Organization = require('../models/Organization');
 const AgencyPlan = require('../models/AgencyPlan');
 const ClientSubscription = require('../models/ClientSubscription');
 const OrgReportTemplate = require('../models/OrgReportTemplate');
+const Avatar = require('../models/Avatar');
+const AiTrackerCompetitor = require('../models/AiTrackerCompetitor');
+const Site = require('../models/Site');
+const Sitemap = require('../models/Sitemap');
+const OrgMember = require('../models/OrgMember');
+const WorkspaceMember = require('../models/WorkspaceMember');
+const Invite = require('../models/Invite');
+const TriggerableEmailTemplate = require('../models/TriggerableEmailTemplate');
+const Domain = require('../models/Domain');
+const User = require('../models/User');
 
 const { blocksToMarkdown } = require('./blocksToMarkdown');
 const brandService = require('./brandService');
 const { createTarGz } = require('../utils/tar');
+const { createTarGzWriter } = require('../utils/tarStream');
+const imageStorage = require('./imageStorage');
 const { safeHref } = require('../utils/sanitizeBlockHtml');
 const { cellInlineHtml } = require('./tableCellInline');
 const { toClientThreadMessage, presentThreadRows } = require('./threadService');
@@ -67,6 +96,44 @@ function slugify(s, max = 40) {
 
 function json(value) {
   return JSON.stringify(value, null, 2);
+}
+
+const GENERATED_BY = 'Data export'; // RBR-14: vendor neutral
+const SCAN_PART_SIZE = 200; // tracker scans per file (LIFE-7: bounded entries)
+const MEDIA_MAX_FILE = 5 * 1024 * 1024; // per image
+const MEDIA_MAX_TOTAL = 500 * 1024 * 1024; // per archive
+
+/** Iterate a query's documents: a Mongo cursor when available (bounded
+ *  memory), else the resolved array (tests stub queries with plain values). */
+async function _each(query, fn) {
+  const q = query && typeof query.lean === 'function' ? query.lean() : query;
+  if (q && typeof q.cursor === 'function') {
+    const cursor = q.cursor();
+    for await (const doc of cursor) await fn(doc);
+    return;
+  }
+  const docs = (await q) || [];
+  for (const doc of docs) await fn(doc);
+}
+
+/** Read an optional (LIFE-14) collection. A failed read never fails the
+ *  export: the collection is listed under readErrors in the manifest. */
+async function _optional(label, readErrors, fn) {
+  try {
+    return (await fn()) || [];
+  } catch (err) {
+    console.error(`[export] ${label} not exported:`, err.message);
+    readErrors.push(label);
+    return [];
+  }
+}
+
+/** B2 keys of uploaded images in this workspace's articles. */
+function _mediaKey(src, workspaceId) {
+  if (!imageStorage.isB2Path(src)) return null;
+  const key = imageStorage.extractKey(src);
+  if (!imageStorage.isServableImageKey(key)) return null;
+  return key.startsWith(`images/${workspaceId}/`) ? key : null;
 }
 
 function escapeHtml(s = '') {
@@ -248,65 +315,115 @@ function exportThreadSummary(t) {
 }
 
 /**
- * Return an array of { name, data } tar entries for one workspace. `prefix`
- * (e.g. 'workspaces/acme-<id>/') namespaces entries inside an org-level export.
+ * Emit one workspace's tar entries through `emit(name, data)` (awaited, so a
+ * streaming writer can apply backpressure). `prefix` (e.g.
+ * 'workspaces/acme-<id>/') namespaces entries inside an org-level export.
+ * opts: { viewerUserId, orgExport, includeLocked, bundleMedia, media }.
  */
-async function serializeWorkspace(workspaceId, prefix = '', opts = {}) {
-  const entries = [];
-  const p = prefix;
+async function emitWorkspace(workspaceId, prefix, opts, emit) {
+  const p = prefix || '';
 
   const workspace = await Workspace.findById(workspaceId)
     .select('workspaceNumber name organizationId color createdAt')
     .lean();
-  if (!workspace) return entries;
+  if (!workspace) return false;
+
+  const readErrors = [];
+  // Media budget is shared across the whole archive.
+  const media = opts.media || { bytes: 0, files: 0, skipped: [], seen: new Set() };
+  const bundle = opts.bundleMedia === true && imageStorage.isEnabled();
 
   // ── content ──
-  // B4: exclude locked content BODIES (paid-created, then downgraded to free).
-  // The body must not leak — the same invariant contentController.getContent
-  // enforces on read. (P5 review: erasureController only DELETES — this tar is
-  // the system's only export, so the exclusion must be visible in the manifest
-  // and must not swallow the user's own conversation prompts; see below.)
+  // B4: locked content BODIES (paid-created, then downgraded to free) stay
+  // out of the workspace export, which any reader can pull: the same
+  // invariant contentController.getContent enforces on read. LIFE-3: the org
+  // export (owner or full admin) includes them (opts.includeLocked), flagged.
   // -favoritedBy: the per-user star list is internal state, and the .json entry
-  // below dumps the whole document — without this the export bundle would carry
+  // below dumps the whole document; without this the export bundle would carry
   // member ObjectIds. Same invariant contentController enforces on every read.
-  const contents = await Content.find({ workspaceId, locked: { $ne: true } }).select('-favoritedBy').lean();
-  for (const c of contents) {
-    // Filter null slots — blocksToMarkdown/renderBlocksHtml deref block fields and
+  const contentFilter = opts.includeLocked ? { workspaceId } : { workspaceId, locked: { $ne: true } };
+  const contents = []; // light index (no bodies) for threads + counts
+  let lockedIncluded = 0;
+  await _each(Content.find(contentFilter).select('-favoritedBy'), async (c) => {
+    // Filter null slots: blocksToMarkdown/renderBlocksHtml deref block fields and
     // Mongoose can persist a null element in a DocumentArray.
-    const blocks = (Array.isArray(c.blocks) ? c.blocks : []).filter(Boolean);
+    let blocks = (Array.isArray(c.blocks) ? c.blocks : []).filter(Boolean);
     const base = `${p}content/${c.contentNumber}-${slugify(c.title || c.slug)}`;
-    entries.push({ name: `${base}.md`, data: `# ${c.title || 'Untitled'}\n\n${blocksToMarkdown(blocks, { audience: 'export' })}` });
-    entries.push({ name: `${base}.html`, data: contentToHtmlDoc(c, blocks) });
-    entries.push({ name: `${base}.json`, data: json(c) });
-  }
+    if (c.locked) lockedIncluded++;
+    // LIFE-14: bundle uploaded images and point the article at the copy.
+    if (bundle) {
+      blocks = await Promise.all(blocks.map(async (b) => {
+        if (b.type !== 'img' || !b.src) return b;
+        const key = _mediaKey(b.src, workspaceId);
+        if (!key) return b;
+        const archived = `${p}media/${key}`;
+        if (!media.seen.has(archived)) {
+          if (media.bytes >= MEDIA_MAX_TOTAL) { media.skipped.push({ key, reason: 'archive_media_cap' }); return b; }
+          try {
+            const buf = await imageStorage.getObjectBuffer(key, MEDIA_MAX_FILE);
+            if (media.bytes + buf.length > MEDIA_MAX_TOTAL) { media.skipped.push({ key, reason: 'archive_media_cap' }); return b; }
+            await emit(archived, buf);
+            media.seen.add(archived);
+            media.bytes += buf.length;
+            media.files++;
+          } catch (err) {
+            media.skipped.push({ key, reason: err.message === 'object too large' ? 'file_too_large' : 'unavailable' });
+            return b;
+          }
+        }
+        return { ...b, src: `../media/${key}` };
+      }));
+    }
+    await emit(`${base}.md`, `# ${c.title || 'Untitled'}\n\n${blocksToMarkdown(blocks, { audience: 'export' })}`);
+    await emit(`${base}.html`, contentToHtmlDoc(c, blocks));
+    await emit(`${base}.json`, json(c));
+    contents.push({ _id: c._id, contentNumber: c.contentNumber, title: c.title, slug: c.slug });
+  });
 
-  // ── AI Tracker history (tracker + its prompts + its scans) ──
+  // ── AI Tracker history (tracker + its prompts + competitors + scans) ──
   const trackers = await AiTracker.find({ workspaceId }).lean();
   for (const tr of trackers) {
     const dir = `${p}ai-tracker/${slugify(tr.name)}-${tr._id}`;
-    const [prompts, scans] = await Promise.all([
+    const [prompts, competitors] = await Promise.all([
       AiTrackerPrompt.find({ trackerId: tr._id }).lean(),
-      AiTrackerScan.find({ trackerId: tr._id }).sort({ startedAt: 1 }).lean(),
+      _optional('ai-tracker competitors', readErrors, () => AiTrackerCompetitor.find({ trackerId: tr._id }).lean()),
     ]);
-    entries.push({ name: `${dir}/tracker.json`, data: json(tr) });
-    entries.push({ name: `${dir}/prompts.json`, data: json(prompts) });
-    entries.push({ name: `${dir}/scans.json`, data: json(scans) });
+    await emit(`${dir}/tracker.json`, json(tr));
+    await emit(`${dir}/prompts.json`, json(prompts));
+    if (competitors.length) await emit(`${dir}/competitors.json`, json(competitors));
+    // Scans can be very large (every answer of every run): parts of
+    // SCAN_PART_SIZE, read from a cursor. The first part keeps the old name.
+    let part = [];
+    let partNo = 1;
+    let scanCount = 0;
+    const flush = async () => {
+      await emit(`${dir}/${partNo === 1 ? 'scans' : `scans-${partNo}`}.json`, json(part));
+      partNo++;
+      part = [];
+    };
+    await _each(AiTrackerScan.find({ trackerId: tr._id }).sort({ startedAt: 1 }), async (scan) => {
+      part.push(scan);
+      scanCount++;
+      if (part.length >= SCAN_PART_SIZE) await flush();
+    });
+    if (part.length || scanCount === 0) await flush();
   }
 
-  // ── AI conversation threads (Threads P5 — GDPR portability: prompts are
+  // ── AI conversation threads (Threads P5: GDPR portability, prompts are
   // user personal data). Grouped per content, children fetched per thread.
-  // P5 review: conversations for LOCKED contents export too — the thread is
+  // P5 review: conversations for LOCKED contents export too: the thread is
   // the user's own typed prompts + replies (Art. 20 "data provided by the
   // data subject"), not the paid deliverable, and it never contains the
   // locked body. Only the content body stays excluded; locked dirs are
   // suffixed so the omitted body is legible in the archive.
-  const lockedContents = await Content.find({ workspaceId, locked: true })
-    .select('_id contentNumber title slug').lean();
+  const lockedContents = opts.includeLocked
+    ? []
+    : await Content.find({ workspaceId, locked: true }).select('_id contentNumber title slug').lean();
   const threadContents = contents.concat(lockedContents.map((c) => ({ ...c, _locked: true })));
   const contentIds = threadContents.map((c) => c._id);
   const threads = contentIds.length ? await AiThread.find({ contentId: { $in: contentIds } }).lean() : [];
   for (const t of threads) {
-    if (!t.messageCount) continue; // empty artifacts — nothing to port
+    if (!t.messageCount) continue; // empty artifacts: nothing to port
     const rows = await AiThreadMessage.find({ threadId: t._id }).sort({ seq: 1 }).lean();
     const c = threadContents.find((x) => String(x._id) === String(t.contentId));
     const cDir = c ? `${c.contentNumber}-${slugify(c.title || c.slug)}${c._locked ? '-locked' : ''}` : String(t.contentId);
@@ -318,76 +435,103 @@ async function serializeWorkspace(workspaceId, prefix = '', opts = {}) {
     // stored row stays: a legacy inline-edit prompt is labelled, not dropped
     // (p9 review S4, data portability).
     const messages = presentThreadRows(rows, { keepLegacyInline: true }).map((m) => toClientThreadMessage(m, opts.viewerUserId || null));
-    entries.push({ name: `${p}conversations/${cDir}/${t._id}.json`, data: json({ thread: exportThreadSummary(t), messages }) });
+    await emit(`${p}conversations/${cDir}/${t._id}.json`, json({ thread: exportThreadSummary(t), messages }));
   }
 
   // ── reports ──
-  const reports = await ReportSnapshot.find({ workspaceId }).lean();
-  for (const r of reports) {
-    entries.push({ name: `${p}reports/${r.period || r._id}.json`, data: json(r) });
-  }
+  let reportCount = 0;
+  await _each(ReportSnapshot.find({ workspaceId }), async (r) => {
+    reportCount++;
+    await emit(`${p}reports/${r.period || r._id}.json`, json(r));
+  });
 
   // ── report designs (Report Builder layouts) ──
   const reportDesigns = await ReportDesign.find({ workspaceId }).lean();
   for (const d of reportDesigns) {
-    entries.push({ name: `${p}report-designs/${slugify(d.name)}-${d._id}.json`, data: json(d) });
+    await emit(`${p}report-designs/${slugify(d.name)}-${d._id}.json`, json(d));
   }
 
   // ── monthly report email (Report Builder v2): schedule, sends, unsubscribes.
   // Outside addresses are masked except in the org export (owner/full admin).
   const monthlyEmail = await reportEmailService.exportMonthlyEmail(workspaceId, { fullEmails: opts.orgExport === true });
   if (monthlyEmail) {
-    entries.push({ name: `${p}monthly-email.json`, data: json(monthlyEmail) });
+    await emit(`${p}monthly-email.json`, json(monthlyEmail));
   }
 
   // ── keyword research history ──
   const keywords = await KeywordResearchHistory.find({ workspaceId }).sort({ searchedAt: 1 }).lean();
   if (keywords.length) {
-    entries.push({ name: `${p}keyword-research.json`, data: json(keywords) });
+    await emit(`${p}keyword-research.json`, json(keywords));
   }
 
-  // ── brand voices (NOTE: scoped by `workspace`, not `workspaceId`) ──
-  const brandVoices = await BrandVoice.find({ workspace: workspaceId }).lean();
-  if (brandVoices.length) {
-    entries.push({ name: `${p}brand-voices.json`, data: json(brandVoices) });
-  }
+  // ── brand voices + writer personas (NOTE: scoped by `workspace`, not `workspaceId`) ──
+  const [brandVoices, avatars] = await Promise.all([
+    BrandVoice.find({ workspace: workspaceId }).lean(),
+    _optional('avatars', readErrors, () => Avatar.find({ workspace: workspaceId }).lean()),
+  ]);
+  if (brandVoices.length) await emit(`${p}brand-voices.json`, json(brandVoices));
+  if (avatars.length) await emit(`${p}avatars.json`, json(avatars));
+
+  // ── sites (Search Console properties) and a sitemap summary ──
+  const [sites, sitemaps] = await Promise.all([
+    _optional('sites', readErrors, () => Site.find({ workspaceId }).lean()),
+    _optional('sitemaps', readErrors, () => Sitemap.find({ workspaceId }).select('-pages -urls').lean()),
+  ]);
+  if (sites.length) await emit(`${p}sites.json`, json(sites));
+  if (sitemaps.length) await emit(`${p}sitemaps.json`, json(sitemaps));
 
   // ── manifest ──
-  entries.push({
-    name: `${p}manifest.json`,
-    data: json({
-      generatedBy: 'SupaRank data export (Phase 18)',
-      exportedAt: new Date().toISOString(),
-      workspace: { id: String(workspace._id), number: workspace.workspaceNumber, name: workspace.name },
-      counts: {
-        content: contents.length,
-        // P5 review: locked bodies are withheld by design — say so instead
-        // of silently omitting them from a portability archive.
-        lockedContentExcluded: lockedContents.length,
-        aiTrackers: trackers.length,
-        conversations: threads.filter((t) => t.messageCount).length,
-        reports: reports.length,
-        reportDesigns: reportDesigns.length,
-        keywordSearches: keywords.length,
-        brandVoices: brandVoices.length,
-      },
-    }),
-  });
+  await emit(`${p}manifest.json`, json({
+    generatedBy: GENERATED_BY,
+    exportedAt: new Date().toISOString(),
+    workspace: { id: String(workspace._id), number: workspace.workspaceNumber, name: workspace.name },
+    counts: {
+      content: contents.length,
+      // P5 review: locked bodies are withheld by design in the workspace
+      // export: say so instead of silently omitting them.
+      lockedContentExcluded: lockedContents.length,
+      lockedContentIncluded: lockedIncluded,
+      aiTrackers: trackers.length,
+      conversations: threads.filter((t) => t.messageCount).length,
+      reports: reportCount,
+      reportDesigns: reportDesigns.length,
+      keywordSearches: keywords.length,
+      brandVoices: brandVoices.length,
+      avatars: avatars.length,
+      sites: sites.length,
+      sitemaps: sitemaps.length,
+    },
+    // LIFE-14: what is not inside the archive.
+    notIncluded: [
+      ...(bundle ? [] : ['Uploaded images (links point to the hosted copies)']),
+      'Search Console history (re-imported from Google when the site is connected again)',
+      'Sitemap crawl page lists (summary only)',
+    ],
+    ...(readErrors.length && { readErrors }),
+  }));
+  return true;
+}
 
+/**
+ * Return an array of { name, data } tar entries for one workspace (in memory;
+ * for small workspaces and tests). Streaming callers use emitWorkspace.
+ */
+async function serializeWorkspace(workspaceId, prefix = '', opts = {}) {
+  const entries = [];
+  await emitWorkspace(workspaceId, prefix, opts, async (name, data) => { entries.push({ name, data }); });
   return entries;
 }
 
 // ─── per-org serialisation ──────────────────────────────────────────
 
-async function serializeOrg(orgId, opts = {}) {
-  const entries = [];
-
+/** Emit an org's tar entries (org files + every workspace) through `emit`. */
+async function emitOrg(orgId, opts, emit) {
   const org = await Organization.findById(orgId)
     .select('name slug ownerId createdAt lifecycleStatus stripeConnectAccountId connectChargesEnabled')
     .lean();
-  if (!org) return entries;
+  if (!org) return false;
 
-  entries.push({ name: 'organization.json', data: json(org) });
+  await emit('organization.json', json(org));
 
   const [plans, subs, brand, workspaces] = await Promise.all([
     AgencyPlan.find({ organizationId: orgId }).lean(),
@@ -396,54 +540,125 @@ async function serializeOrg(orgId, opts = {}) {
     Workspace.find({ organizationId: orgId }).select('_id name workspaceNumber').lean(),
   ]);
 
-  if (plans.length) entries.push({ name: 'agency-plans.json', data: json(plans) });
-  if (subs.length) entries.push({ name: 'client-subscriptions.json', data: json(subs) });
-  if (brand?.config) entries.push({ name: 'brand-config.json', data: json(brand.config) });
+  if (plans.length) await emit('agency-plans.json', json(plans));
+  if (subs.length) await emit('client-subscriptions.json', json(subs));
+  if (brand?.config) await emit('brand-config.json', json(brand.config));
 
   // ── agency report templates (Report Builder, org-scoped layouts) ──
   const reportTemplates = await OrgReportTemplate.find({ organizationId: orgId }).lean();
   for (const t of reportTemplates) {
-    entries.push({ name: `report-templates/${slugify(t.name)}-${t._id}.json`, data: json(t) });
+    await emit(`report-templates/${slugify(t.name)}-${t._id}.json`, json(t));
   }
 
+  // ── LIFE-14: team, invites, tenant templates, domains (org export only:
+  // owner or full admin; member lists carry other people's emails) ──
+  const readErrors = [];
+  const [orgMembers, wsMembers, invites, templates, domains] = await Promise.all([
+    _optional('members', readErrors, () => OrgMember.find({ organizationId: orgId }).select('userId role accessScope status createdAt').lean()),
+    workspaces.length
+      ? _optional('workspace members', readErrors, () => WorkspaceMember.find({ workspaceId: { $in: workspaces.map((w) => w._id) } }).select('workspaceId userId email role status').lean())
+      : [],
+    _optional('invites', readErrors, () => Invite.find({ organizationId: orgId }).select('email role accessScope workspaceIds expiresAt createdAt').lean()),
+    _optional('email templates', readErrors, () => TriggerableEmailTemplate.find({ organizationId: orgId }).lean()),
+    _optional('domains', readErrors, () => Domain.find({ organizationId: orgId }).select('hostname status isPrimary createdAt verifiedAt').lean()),
+  ]);
+  const userIds = [...orgMembers, ...wsMembers].map((m) => m.userId).filter(Boolean);
+  const users = userIds.length
+    ? await _optional('member emails', readErrors, () => User.find({ _id: { $in: userIds } }).select('email profile.name').lean())
+    : [];
+  const userById = new Map(users.map((u) => [String(u._id), u]));
+  const person = (id) => {
+    const u = userById.get(String(id));
+    return u ? { email: u.email, name: u.profile?.name || '' } : { email: null, name: '' };
+  };
+  await emit('members.json', json({
+    owner: org.ownerId ? String(org.ownerId) : null,
+    organization: orgMembers.map((m) => ({ ...person(m.userId), role: m.role, accessScope: m.accessScope, status: m.status })),
+    workspaces: wsMembers.map((m) => ({ workspaceId: String(m.workspaceId), email: m.email || person(m.userId).email, role: m.role, status: m.status })),
+    invites: invites.map((i) => ({ email: i.email, role: i.role, accessScope: i.accessScope, workspaceIds: (i.workspaceIds || []).map(String), expiresAt: i.expiresAt })),
+  }));
+  if (templates.length) await emit('email-templates.json', json(templates));
+  if (domains.length) await emit('domains.json', json(domains));
+
+  const media = opts.media || { bytes: 0, files: 0, skipped: [], seen: new Set() };
   for (const ws of workspaces) {
     const wsPrefix = `workspaces/${slugify(ws.name)}-${ws._id}/`;
-    const wsEntries = await serializeWorkspace(ws._id, wsPrefix, { ...opts, orgExport: true });
-    entries.push(...wsEntries);
+    await emitWorkspace(ws._id, wsPrefix, { ...opts, orgExport: true, media }, emit);
   }
 
-  entries.push({
-    name: 'manifest.json',
-    data: json({
-      generatedBy: 'SupaRank data export (Phase 18)',
-      exportedAt: new Date().toISOString(),
-      organization: { id: String(org._id), name: org.name, slug: org.slug },
-      counts: {
-        workspaces: workspaces.length,
-        agencyPlans: plans.length,
-        clientSubscriptions: subs.length,
-        reportTemplates: reportTemplates.length,
-      },
-    }),
-  });
+  await emit('manifest.json', json({
+    generatedBy: GENERATED_BY,
+    exportedAt: new Date().toISOString(),
+    organization: { id: String(org._id), name: org.name, slug: org.slug },
+    counts: {
+      workspaces: workspaces.length,
+      agencyPlans: plans.length,
+      clientSubscriptions: subs.length,
+      reportTemplates: reportTemplates.length,
+      members: orgMembers.length,
+      invites: invites.length,
+      emailTemplates: templates.length,
+      domains: domains.length,
+      mediaFiles: media.files,
+    },
+    ...(media.skipped.length && { mediaNotIncluded: media.skipped.slice(0, 1000) }),
+    ...(readErrors.length && { readErrors }),
+  }));
+  return true;
+}
 
+async function serializeOrg(orgId, opts = {}) {
+  const entries = [];
+  await emitOrg(orgId, opts, async (name, data) => { entries.push({ name, data }); });
   return entries;
 }
 
 // ─── archive builders ───────────────────────────────────────────────
 
-async function exportWorkspaceArchive(workspaceId, opts = {}) {
+async function workspaceArchiveName(workspaceId) {
   const ws = await Workspace.findById(workspaceId).select('name workspaceNumber').lean();
+  return `workspace-${ws?.workspaceNumber || workspaceId}-${slugify(ws?.name)}.tar.gz`;
+}
+
+async function orgArchiveName(orgId) {
+  const org = await Organization.findById(orgId).select('slug').lean();
+  return `org-${slugify(org?.slug)}-export.tar.gz`;
+}
+
+async function exportWorkspaceArchive(workspaceId, opts = {}) {
+  const filename = await workspaceArchiveName(workspaceId);
   const entries = await serializeWorkspace(workspaceId, '', opts);
-  const filename = `workspace-${ws?.workspaceNumber || workspaceId}-${slugify(ws?.name)}.tar.gz`;
   return { filename, buffer: createTarGz(entries) };
 }
 
 async function exportOrgArchive(orgId, opts = {}) {
-  const org = await Organization.findById(orgId).select('slug').lean();
+  const filename = await orgArchiveName(orgId);
   const entries = await serializeOrg(orgId, opts);
-  const filename = `org-${slugify(org?.slug)}-export.tar.gz`;
   return { filename, buffer: createTarGz(entries) };
+}
+
+/** LIFE-7: stream a workspace archive into `out` (an HTTP response). */
+async function streamWorkspaceArchive(workspaceId, out, opts = {}) {
+  const writer = createTarGzWriter(out);
+  try {
+    await emitWorkspace(workspaceId, '', { bundleMedia: true, ...opts }, (name, data) => writer.add(name, data));
+    return await writer.finish();
+  } catch (err) {
+    writer.abort(err);
+    throw err;
+  }
+}
+
+/** LIFE-7: stream an org archive into `out`. */
+async function streamOrgArchive(orgId, out, opts = {}) {
+  const writer = createTarGzWriter(out);
+  try {
+    await emitOrg(orgId, { bundleMedia: true, ...opts }, (name, data) => writer.add(name, data));
+    return await writer.finish();
+  } catch (err) {
+    writer.abort(err);
+    throw err;
+  }
 }
 
 module.exports = {
@@ -453,6 +668,14 @@ module.exports = {
   contentToHtmlDoc,
   serializeWorkspace,
   serializeOrg,
+  emitWorkspace,
+  emitOrg,
   exportWorkspaceArchive,
   exportOrgArchive,
+  workspaceArchiveName,
+  orgArchiveName,
+  streamWorkspaceArchive,
+  streamOrgArchive,
+  GENERATED_BY,
+  SCAN_PART_SIZE,
 };

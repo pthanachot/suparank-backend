@@ -4,9 +4,11 @@
  * See docs/tenant-restore-runbook.md for the operator runbook.
  *
  * What suspend() did → what restore reverses:
- *   _deactivateDomains     → reset suspended domains to pending_dns + re-verify
- *                            (the Cloudflare hostname was deleted, so it is
- *                            re-created by the normal verifyDomain flow)
+ *   _deactivateDomains     → verified suspended domains go to pending_ssl and are
+ *                            re-verified. The Cloudflare hostname was kept (D5),
+ *                            so no new TXT proof is needed. A legacy row whose
+ *                            hostname was deleted gets a new one from the
+ *                            normal verifyDomain flow.
  *   _revertBrand           → clear the brand cache; branding re-applies AUTOMATICALLY
  *                            once the org is active AND entitled again
  *   _lockClientWorkspaces  → NOT reversed here. Client subs were cancelled, so the
@@ -38,7 +40,6 @@ const ClientSubscription = require('../models/ClientSubscription');
 const flagService = require('./flagService');
 const brandService = require('./brandService');
 const domainService = require('./domainService');
-const cloudflareService = require('./cloudflareService');
 const auditService = require('./auditService');
 
 const STALE_RESTORE_MS = 60 * 60 * 1000; // resume a 'restoring' org stuck > 1h
@@ -51,29 +52,40 @@ async function _step(label, fn) {
   }
 }
 
-/** Reverse _deactivateDomains: reset suspended domains to pending_dns and attempt
- *  an immediate re-verify (DNS is usually unchanged during suspension, so the
- *  Cloudflare hostname is re-created and the host goes active again). A failed
- *  re-verify simply leaves the domain at pending_dns for the agency to re-verify. */
+/**
+ * Reverse _deactivateDomains and attempt an immediate re-verify.
+ *
+ * BE-DOM: a suspended row that passed the TXT proof before (verifiedAt set)
+ * goes back to 'pending_ssl', so verifyDomain checks routing only and does not
+ * ask for the TXT record again (many agencies delete it after setup). Its
+ * Cloudflare hostname is kept and reused: _advance re-reads it, and re-creates
+ * it only when Cloudflare no longer has it. A row never verified goes back to
+ * 'pending_dns'. A failed re-verify leaves the row for the agency (or the
+ * daily cron) to finish.
+ *
+ * 'suspended' still claims the hostname (D24), so nobody else can have
+ * verified it meanwhile. A displaced row is no longer 'suspended' and is not
+ * picked up here. The 11000 fallback covers a race anyway.
+ */
 async function _restoreDomains(orgId, report) {
   const domains = await Domain.find({ organizationId: orgId, status: 'suspended' });
   report.domainsReset = 0;
   for (const d of domains) {
-    // If suspend's CF delete had FAILED, the domain still carries a live
-    // cloudflareId. Delete that hostname before clearing the id — otherwise the
-    // re-verify below creates a SECOND hostname and orphans the first (whose only
-    // handle we're about to discard).
-    if (d.cloudflareId && cloudflareService.isConfigured()) {
-      try {
-        await cloudflareService.deleteCustomHostname(d.cloudflareId);
-      } catch (err) {
-        console.error(`[restore] pre-restore CF cleanup failed for ${d.hostname} (may orphan a hostname):`, err.message);
-      }
+    const verified = Boolean(d.verifiedAt);
+    d.status = verified ? 'pending_ssl' : 'pending_dns';
+    d.statusDetail = verified
+      ? 'Restored. Reconnecting the branded address.'
+      : 'Restored. Add the verification record to reconnect this address.';
+    try {
+      await d.save();
+    } catch (err) {
+      if (err?.code !== 11000) throw err;
+      // Another org holds the hostname now: this org has to prove it again.
+      d.status = 'pending_dns';
+      d.cloudflareId = ''; // the holder adopted the hostname (same as _claimHostname)
+      d.statusDetail = 'This address is in use by another organization. Add the verification record to reconnect it.';
+      await d.save();
     }
-    d.status = 'pending_dns';
-    d.statusDetail = 'Restored: re-verifying DNS to reactivate the branded host';
-    d.cloudflareId = ''; // verifyDomain re-creates it
-    await d.save();
     report.domainsReset += 1;
     try {
       await domainService.verifyDomain(d._id);
@@ -101,19 +113,26 @@ async function _collectCanceledSubs(orgId, suspendedAt, report) {
 /**
  * Restore a suspended org. Returns a report (never throws for expected states).
  */
-async function restoreSuspendedOrg(orgId) {
+async function restoreSuspendedOrg(orgId, { allowSuspending = false } = {}) {
   if (!orgId) return { restored: false, reason: 'no_org' };
 
   const current = await Organization.findById(orgId).select('lifecycleStatus purgedAt').lean();
   if (!current) return { restored: false, reason: 'not_found' };
-  if (!['suspended', 'restoring'].includes(current.lifecycleStatus)) {
+  // LIFE-6: an operator may take over an org held in 'suspending' (a client
+  // sub cancel that keeps failing). Only on explicit request (restoreOrg.js
+  // --from-suspending): the automatic paths go through lifecycle.suspend(),
+  // which parks an entitled 'suspending' org as 'suspended' first.
+  const startable = allowSuspending ? ['suspended', 'restoring', 'suspending'] : ['suspended', 'restoring'];
+  if (!startable.includes(current.lifecycleStatus)) {
     return { restored: false, reason: 'not_suspended', lifecycleStatus: current.lifecycleStatus };
   }
 
   // STARTING a new restore (from 'suspended') requires the flag. FINISHING an
   // in-flight 'restoring' is deliberately NOT flag-gated: darking saasMode must
   // never strand an org in a transient state (recovery to 'active' is always
-  // possible). Dark-safe: while dark no org can ever ENTER 'restoring'.
+  // possible). Dark-safe: while dark no org can ever ENTER 'restoring'. An
+  // operator takeover of 'suspending' is not flag-gated either (it only
+  // un-wedges an org).
   if (current.lifecycleStatus === 'suspended' && !(await flagService.isFlagLive('saasMode'))) {
     return { restored: false, skipped: 'dark' };
   }
@@ -130,6 +149,7 @@ async function restoreSuspendedOrg(orgId) {
       $or: [
         { lifecycleStatus: 'suspended' },
         { lifecycleStatus: 'restoring', updatedAt: { $lt: new Date(Date.now() - STALE_RESTORE_MS) } },
+        ...(allowSuspending ? [{ lifecycleStatus: 'suspending' }] : []),
       ],
     },
     { $set: { lifecycleStatus: 'restoring' } },
@@ -139,6 +159,7 @@ async function restoreSuspendedOrg(orgId) {
 
   const purged = !!claimed.purgedAt;
   const report = { purged, clientSubsNeedingResubscribe: [] };
+  if (current.lifecycleStatus === 'suspending') report.interruptedSuspension = true;
 
   // Reactivate the agency's own infrastructure (domains + branding) in both cases.
   await _step('restore domains', () => _restoreDomains(orgId, report));
@@ -146,7 +167,9 @@ async function restoreSuspendedOrg(orgId) {
   if (!purged) {
     // Data is intact. Client workspaces stay LOCKED (subs cancelled) — clients
     // unlock them by re-subscribing. Collect those subs for manual outreach.
-    await _step('collect cancelled client subs', () => _collectCanceledSubs(orgId, claimed.suspendedAt, report));
+    // An interrupted suspension has no suspendedAt: collect from the deadline.
+    const since = claimed.suspendedAt || claimed.suspendAt || claimed.windDownStartedAt || null;
+    await _step('collect cancelled client subs', () => _collectCanceledSubs(orgId, since, report));
   }
   // (purged: client workspaces + subs are gone — nothing to collect.)
 

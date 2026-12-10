@@ -162,8 +162,38 @@ function buildPriceManifest() {
   ];
 }
 
+/**
+ * BIL-10: the two yearly extra-seat prices. Yearly subscribers cannot buy
+ * seats until these exist (Stripe needs every recurring item on a
+ * subscription to share its interval, so a monthly seat item cannot be added
+ * to a yearly plan). Kept OUT of buildPriceManifest on purpose: that manifest
+ * is required at boot, and these are optional until the owner creates them.
+ *
+ * The yearly amount is 12 x the monthly seat price (no yearly discount).
+ * OWNER DECISION: change `yearlySeatMonths` if seats get the plan's 20% off.
+ */
+function buildOptionalPriceManifest({ yearlySeatMonths = 12 } = {}) {
+  const pro = tierCfg('professional');
+  const agy = tierCfg('agency');
+  const seatYearly = (planKey, cfg, envVar) => ({
+    key: `${planKey}-extra-seat-yearly`,
+    envVar,
+    product: { key: 'extra-seat', name: 'SupaRank Extra Editor Seat' },
+    unitAmount: Math.round((cfg.extraSeatPrice || 0) * yearlySeatMonths * 100),
+    currency: CURRENCY,
+    interval: 'year',
+    lookupKey: `suparank_${planKey}_extra_seat_yearly`,
+    nickname: `Extra Editor Seat, ${cfg.displayName} (yearly)`,
+  });
+  return [
+    seatYearly('pro', pro, 'STRIPE_PRO_EXTRA_SEAT_YEARLY_PRICE_ID'),
+    seatYearly('agency', agy, 'STRIPE_AGENCY_EXTRA_SEAT_YEARLY_PRICE_ID'),
+  ];
+}
+
 module.exports = {
   buildPriceManifest,
+  buildOptionalPriceManifest,
   TEST_MODE_FALLBACK_PRICE_IDS,
   OPTIONAL_PRICE_ENV_VARS,
   stripeKeyMode,

@@ -65,6 +65,15 @@ Add **two** endpoints (both must exist; each has its own signing secret):
    `invoice.payment_succeeded`, `invoice.payment_failed`.
    → copy its signing secret to **`STRIPE_WEBHOOK_SECRET`**.
 2. **Connect** (SaaS mode; keep even if dark): `https://<api-host>/api/billing/connect-webhooks`
+   - Create it as a **Connect** endpoint ("Events on connected accounts"), not an account
+     endpoint. The handler resolves the agency only from `event.account` (D27), never from
+     metadata, so an account endpoint would match no agency.
+   - Pin its API version to **`2026-02-25.clover`** (the same version as
+     `src/config/stripeApiVersion.js`), so payload shapes match the code.
+   - Events: `checkout.session.completed`, `customer.subscription.updated`,
+     `customer.subscription.deleted`, `invoice.payment_failed`, `invoice.payment_succeeded`,
+     `account.updated`, `account.application.deauthorized`. These are exactly the events
+     `connectWebhookController` handles. Others are acknowledged and ignored.
    → copy its signing secret to **`STRIPE_CONNECT_WEBHOOK_SECRET`**.
 
 ## 3. Set the production environment

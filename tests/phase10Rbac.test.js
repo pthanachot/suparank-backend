@@ -218,8 +218,15 @@ describe('changeRole — Admin grants ≤ Editor (Owner-only admin management)',
 const WorkspaceMember = require('../src/models/WorkspaceMember');
 
 describe('only the Owner administers admins (removeMember / updateMemberScope / setMemberWorkspaces)', () => {
+  const connectorDeparture = require('../src/services/connectorDeparture');
   const realWsDel = WorkspaceMember.deleteMany;
-  after(() => { WorkspaceMember.deleteMany = realWsDel; });
+  const realWsFind = WorkspaceMember.find;
+  const realNotice = connectorDeparture.noticeConnectorDeparture;
+  after(() => {
+    WorkspaceMember.deleteMany = realWsDel;
+    WorkspaceMember.find = realWsFind;
+    connectorDeparture.noticeConnectorDeparture = realNotice;
+  });
 
   let member, deleted, saved;
   beforeEach(() => {
@@ -228,6 +235,10 @@ describe('only the Owner administers admins (removeMember / updateMemberScope / 
       deleteOne: async () => { deleted = true; }, save: async () => { saved = true; } };
     OrgMember.findOne = () => member;
     WorkspaceMember.deleteMany = async () => ({});
+    // wl-fix: the target's grants are read for the effective role (none here),
+    // and removal fires the CRT-3 connector notice (stubbed: no DB).
+    WorkspaceMember.find = () => ({ select: () => ({ lean: async () => [] }) });
+    connectorDeparture.noticeConnectorDeparture = async () => ({ notified: false, connectors: [] });
     auditService.record = () => {};
   });
 

@@ -38,13 +38,90 @@ function clearTierCache() {
   _cache.clear();
 }
 
+/**
+ * Call when an org's subscription (and so maybe its tier) changed. Drops the
+ * tier cache and the caches that hold entitlement derived from it: the
+ * host -> org + entitlement cache (domainService, 5 min) and the org's brand
+ * and org meta (brandService). A tenant host then follows the new
+ * entitlement at once (D5) instead of up to 10 minutes later.
+ * Never throws: a cache that cannot be cleared just expires on its own.
+ */
+function invalidateOrgEntitlement(orgId = null) {
+  clearTierCache();
+  try {
+    require('./domainService').clearDomainCache();
+  } catch (err) {
+    console.error('[tierService] domain cache clear failed:', err.message);
+  }
+  try {
+    require('./brandService').clearBrandCache(orgId || null);
+  } catch (err) {
+    console.error('[tierService] brand cache clear failed:', err.message);
+  }
+}
+
+// ─── Paid-status rule (D4) ──────────────────────────────────────
+//
+// One rule for "this platform subscription still pays for its tier", shared by
+// every lookup that used to read status ∈ {active, trialing}:
+//   - active and trialing are paid.
+//   - past_due is paid during the dunning grace: Stripe is retrying the card.
+//     A failed renewal must not lock members, strip the brand or drop quotas.
+//     The grace is bounded (pastDueSince, else currentPeriodStart, the moment
+//     the failing renewal began) so a subscription Stripe leaves past_due
+//     forever does not keep the paid tier forever.
+//   - unpaid, canceled, incomplete, incomplete_expired and paused are not paid.
+
+const PAID_STATUSES = ['active', 'trialing'];
+// A Stripe subscription that still exists (not terminal). A new checkout is
+// refused while one of these is on the org (SUBSCRIPTION_EXISTS).
+const LIVE_STATUSES = ['active', 'trialing', 'past_due', 'unpaid', 'paused', 'incomplete'];
+const TERMINAL_STATUSES = ['canceled', 'incomplete_expired'];
+const DEFAULT_PAST_DUE_GRACE_DAYS = 30;
+
+function pastDueGraceMs() {
+  const raw = Number(process.env.BILLING_PAST_DUE_GRACE_DAYS);
+  const days = Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_PAST_DUE_GRACE_DAYS;
+  return days * 24 * 60 * 60 * 1000;
+}
+
+/**
+ * Mongo filter fragment: subscriptions that pay for their tier right now.
+ * Combine with other conditions at the top level (it holds a single $or).
+ */
+function paidStatusQuery(now = new Date()) {
+  const cutoff = new Date(now.getTime() - pastDueGraceMs());
+  return {
+    $or: [
+      { status: { $in: PAID_STATUSES } },
+      {
+        status: 'past_due',
+        $or: [
+          { pastDueSince: { $gte: cutoff } },
+          { pastDueSince: null, currentPeriodStart: { $gte: cutoff } },
+        ],
+      },
+    ],
+  };
+}
+
+/** The same rule for a loaded subscription document. */
+function isPaidSubscription(sub, now = new Date()) {
+  if (!sub) return false;
+  if (PAID_STATUSES.includes(sub.status)) return true;
+  if (sub.status !== 'past_due') return false;
+  const since = sub.pastDueSince || sub.currentPeriodStart;
+  if (!since) return false;
+  return new Date(since).getTime() >= now.getTime() - pastDueGraceMs();
+}
+
 // ─── Tier resolution ────────────────────────────────────────────
 
 /**
  * Resolve the tier name for an organisation.
  *
  * org → Subscription (by organizationId) → planId → tier name
- * No subscription → 'free'
+ * No paid subscription → 'free' (paid: see paidStatusQuery, D4)
  */
 async function getOrgTier(orgId) {
   const cacheKey = `tier:${orgId}`;
@@ -53,7 +130,7 @@ async function getOrgTier(orgId) {
 
   const sub = await Subscription.findOne({
     organizationId: orgId,
-    status: { $in: ['active', 'trialing'] },
+    ...paidStatusQuery(),
   })
     .select('planId')
     .lean();
@@ -267,6 +344,13 @@ module.exports = {
   decrementQuota,
   reserveQuota,
   clearTierCache,
+  invalidateOrgEntitlement,
   _upgradeHint,
   TIER_ORDER,
+  PAID_STATUSES,
+  LIVE_STATUSES,
+  TERMINAL_STATUSES,
+  paidStatusQuery,
+  isPaidSubscription,
+  pastDueGraceMs,
 };

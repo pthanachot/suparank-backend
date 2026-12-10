@@ -119,12 +119,23 @@ describe('harness fidelity — buildReq matches the REAL middleware', () => {
     assert.equal(real.creditContext.estimatedCredits, 0, 'free bundle pre-flight estimate is 0');
   });
 
-  it('an org-less workspace disables deduction in both', { timeout: 60_000 }, async () => {
+  // wl-fix D3 changed this pin: an org-less workspace no longer runs with
+  // deduction off. The real gates refuse it (403 ORG_REQUIRED, fail closed),
+  // so the route never reaches the controller the fake request feeds.
+  it('an org-less workspace is refused by the real gates (ORG_REQUIRED)', { timeout: 60_000 }, async () => {
     const world = await seedWorld({ orgless: true, credits: 0 });
-    const real = await runRealMiddleware(world, { body: { keyword: 'orgless shape' } });
-    const fake = await buildReq(world, { body: { keyword: 'orgless shape' } });
-    assert.equal(real.creditContext.deductionEnabled, false);
-    assert.equal(fake.creditContext.deductionEnabled, false);
+    for (const gate of [
+      requireQuota('keywordSearches', 'maxKeywordLookupsPerMonth', 'keywordLimitType'),
+      requireCredits('keywordLookup', (_req, { tier }) => resolveCredits('keywordLookup', { tier, rows: 50 })),
+    ]) {
+      const req = { workspace: world.ws, user: { userId: world.userId }, body: { keyword: 'orgless shape' }, query: {}, params: {} };
+      const res = makeRes();
+      let nexted = false;
+      await gate(req, res, () => { nexted = true; });
+      assert.equal(nexted, false);
+      assert.equal(res.statusCode, 403);
+      assert.equal(res.body.code, 'ORG_REQUIRED');
+    }
   });
 });
 

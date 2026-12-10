@@ -3,7 +3,7 @@
  *
  * Verifies workspace + org hard-erasure coverage (every scoped collection is
  * hit, tracker/sitemap children deleted before parents), live-sub Stripe cancel
- * and Cloudflare hostname cleanup before record deletion, resilience (one failing
+ * and domain rows left to the C3 teardown before record deletion, resilience (one failing
  * deleteMany doesn't abort the rest), and the retention purge (dark-gated,
  * client-workspace-only, marks purgedAt, idempotent).
  *
@@ -72,7 +72,15 @@ const DELETE_MODELS = {
   Subscription: require('../src/models/Subscription'),
   TriggerableEmailTemplate: require('../src/models/TriggerableEmailTemplate'),
   UsageTracker: require('../src/models/UsageTracker'),
+  // wl-fix LIFE-16: generation telemetry (no TTL) goes with the workspace
+  GenerationSnapshot: require('../src/models/GenerationSnapshot'),
+  // Was unstubbed (a cast error was silently recorded); with LIFE-13 any
+  // recorded error keeps the parent row, so the harness stubs it too.
+  GscPeriodStat: require('../src/models/GscPeriodStat'),
 };
+// wl-fix D20/D21: erasure runs the shared teardown first (contract C6). It is
+// tested in tests/orgTeardown.test.js; here it is stubbed and recorded.
+const orgTeardown = require('../src/services/orgTeardown');
 
 function leanQuery(val) {
   return { select() { return this; }, sort() { return this; }, lean: async () => val };
@@ -145,6 +153,14 @@ beforeEach(() => {
   // Google grant revoke (decision 19): recorded in the same order list as the deletes
   origs.revokeOrgGrant = gscPurge.revokeOrgGrant;
   gscPurge.revokeOrgGrant = async (orgId) => { deletes.push({ name: 'revokeOrgGrant', filter: orgId }); return true; };
+
+  origs.teardownWorkspace = orgTeardown.teardownWorkspace;
+  origs.teardownOrganization = orgTeardown.teardownOrganization;
+  origs.orgScopedFilter = orgTeardown.orgScopedFilter;
+  calls.teardowns = [];
+  orgTeardown.teardownWorkspace = async (id) => { calls.teardowns.push(['workspace', id]); return { ok: true, steps: [] }; };
+  orgTeardown.teardownOrganization = async (id) => { calls.teardowns.push(['org', id]); return { ok: true, steps: [] }; };
+  orgTeardown.orgScopedFilter = async (orgId) => ({ organizationId: orgId });
 });
 
 afterEach(() => {
@@ -161,6 +177,9 @@ afterEach(() => {
   stripeService.connectedAccountOptions = origs.connOpts; stripeService.stripe = origs.stripe;
   cloudflareService.isConfigured = origs.cfConfigured; cloudflareService.deleteCustomHostname = origs.cfDelete;
   gscPurge.revokeOrgGrant = origs.revokeOrgGrant;
+  orgTeardown.teardownWorkspace = origs.teardownWorkspace;
+  orgTeardown.teardownOrganization = origs.teardownOrganization;
+  orgTeardown.orgScopedFilter = origs.orgScopedFilter;
 });
 
 const deletedNames = () => deletes.map((d) => d.name);
@@ -249,12 +268,16 @@ describe('deleteWorkspaceData', () => {
     assert.deepEqual(calls.stripeCancels, [{ id: 'sub_x', connected: true }]);
   });
 
-  it('is resilient: one failing deleteMany does not abort the rest', async () => {
+  it('is resilient: one failing deleteMany does not abort the rest, and the workspace row is kept for the retry', async () => {
     DELETE_MODELS.Content.deleteMany = async () => { throw new Error('boom'); };
     const counts = await deletion.deleteWorkspaceData('ws1');
-    // the workspace still gets deleted despite Content failing
-    assert.ok(deletedNames().includes('Workspace'));
+    // every other collection is still erased despite Content failing
+    assert.ok(deletedNames().includes('Plan') && deletedNames().includes('Invite'));
     assert.equal(counts.errors.content, 'boom');
+    // wl-fix LIFE-13 (changed on purpose): the Workspace row is KEPT while a
+    // step failed, so "Retry to complete" can still resolve it.
+    assert.ok(!deletedNames().includes('Workspace'));
+    assert.equal(counts.workspacesKept, 1);
   });
 });
 
@@ -289,11 +312,19 @@ describe('deleteOrgData', () => {
     assert.equal(counts.gscGrantRevoked, true);
   });
 
-  it('removes Cloudflare hostnames before deleting Domain records', async () => {
+  it('domains go through the C3 teardown; the sweep keeps rows left "removing" for the cron (BE-DOM)', async () => {
     Domain.find = () => leanQuery([{ cloudflareId: 'cf_1' }, { cloudflareId: 'cf_2' }]);
     await deletion.deleteOrgData('org1');
-    assert.deepEqual(calls.cfDeletes, ['cf_1', 'cf_2']);
-    assert.ok(deletedNames().includes('Domain'));
+    assert.deepEqual(calls.teardowns[0], ['org', 'org1'], 'removeAllForOrg runs inside teardownOrganization');
+    assert.deepEqual(calls.cfDeletes, [], 'no second local Cloudflare pass');
+    assert.deepEqual(filterFor('Domain'), { organizationId: 'org1', status: { $ne: 'removing' } });
+  });
+
+  it('BE-SAAS: an unpaid client sub is still canceled before its row goes', async () => {
+    let seen = null;
+    ClientSubscription.find = (f) => { seen = f; return leanQuery([]); };
+    await deletion.deleteWorkspaceData('ws1');
+    assert.ok(seen.status.$in.includes('unpaid'));
   });
 
   it('cancels the agency platform subscription (no connected-account opts) before deleting', async () => {

@@ -23,21 +23,46 @@ function isConfigured() {
   return Boolean(process.env.BREVO_API_KEY);
 }
 
+// EML-15: every call is bounded. Without a signal, undici waits up to 300 s
+// for headers, so a stalled Brevo held the settings request (and an Express
+// socket) for minutes. The signal also bounds the body read.
+const BREVO_TIMEOUT_MS = 10000;
+
+function _unavailable(err) {
+  const timedOut = err && (err.name === 'TimeoutError' || err.name === 'AbortError');
+  const e = new Error(
+    timedOut ? 'The email provider did not answer in time' : 'The email provider could not be reached'
+  );
+  // A status-less error used to read as "rejected"; 503 tells callers this
+  // is an outage (PUT/verify answer 503, GET reports brevoLookupFailed).
+  e.status = 503;
+  e.code = timedOut ? 'BREVO_TIMEOUT' : 'BREVO_UNAVAILABLE';
+  e.transient = true;
+  return e;
+}
+
 async function _call(method, path, body) {
   if (!isConfigured()) {
     throw new Error('Brevo is not configured (BREVO_API_KEY missing)');
   }
-  const res = await fetch(`${API_BASE}${path}`, {
-    method,
-    headers: {
-      'api-key': process.env.BREVO_API_KEY,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    ...(body && { body: JSON.stringify(body) }),
-  });
-  // DELETE returns 204; some endpoints return empty bodies
-  const text = await res.text();
+  let res;
+  let text;
+  try {
+    res = await globalThis.fetch(`${API_BASE}${path}`, {
+      method,
+      headers: {
+        'api-key': process.env.BREVO_API_KEY,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      ...(body && { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(BREVO_TIMEOUT_MS),
+    });
+    // DELETE returns 204; some endpoints return empty bodies
+    text = await res.text();
+  } catch (err) {
+    throw _unavailable(err);
+  }
   let data = null;
   try {
     data = text ? JSON.parse(text) : null;
@@ -48,6 +73,7 @@ async function _call(method, path, body) {
     const message = data?.message || data?.error || `Brevo API ${res.status}`;
     const err = new Error(message);
     err.status = res.status;
+    if (res.status >= 500) err.transient = true;
     throw err;
   }
   return data;
@@ -91,6 +117,7 @@ async function createSender({ name, email }) {
 }
 
 module.exports = {
+  BREVO_TIMEOUT_MS,
   isConfigured,
   createSenderDomain,
   getSenderDomain,

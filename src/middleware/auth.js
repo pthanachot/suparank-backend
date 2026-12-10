@@ -3,6 +3,8 @@ const mongoose = require('mongoose');
 const { OAuth2Client } = require('google-auth-library');
 const User = require('../models/User');
 const Session = require('../models/Session');
+// Module object (not destructured) so tests can stub the C7 rule.
+const impersonationDenylist = require('../config/impersonationDenylist');
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
@@ -10,7 +12,54 @@ const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 // data URL can be megabytes) and onboarding answers. /verify and /profile read
 // those two separately.
 const AUTH_USER_PROJECTION = '-profile.picture -onboarding';
-const AUTH_SESSION_PROJECTION = 'status lastActivity';
+const AUTH_SESSION_PROJECTION = 'status lastActivity tenantOrgId impersonatorId organizationId';
+
+const IMPERSONATION_FORBIDDEN_BODY = Object.freeze({
+  error: 'This action is not available during a support session.',
+  code: 'IMPERSONATION_FORBIDDEN',
+});
+
+/** Full request path without the query string (routers see only their suffix in req.path). */
+function requestPath(req) {
+  const raw = String(req.originalUrl || (req.baseUrl || '') + (req.path || '') || req.url || '');
+  return raw.split('?')[0];
+}
+
+/**
+ * Contract C7 (wl-fix D29): an impersonation token never reaches the denied
+ * routes. Fails closed: a broken rule refuses the request.
+ */
+function impersonationDenied(req) {
+  try {
+    return impersonationDenylist.isDeniedForImpersonation(String(req.method || 'GET').toUpperCase(), requestPath(req)) === true;
+  } catch (err) {
+    console.error('[auth] impersonation denylist failed:', err.message);
+    return true;
+  }
+}
+
+/**
+ * wl-fix D11: the tenant org a token is pinned to, as a 24-hex string, or null.
+ * The session row is the source of truth; a token whose `tid` claim disagrees
+ * with it is refused. Returns undefined on a mismatch.
+ *
+ * Impersonation sessions (ISO-10, LIFE-10) are bound to the org they were
+ * started for (Session.organizationId). That org is the pin whatever the
+ * token says, so a support session can never act outside it. A token without
+ * the claim (minted before the claim existed) still gets the session's pin.
+ */
+function tenantPinOf(decoded, session) {
+  const claim = decoded.tid ? String(decoded.tid) : null;
+  if (!decoded.sessionId) return claim; // legacy token without a session row
+  if (session?.impersonatorId) {
+    const bound = session.tenantOrgId || session.organizationId;
+    const pin = bound ? String(bound) : null;
+    if (claim && claim !== pin) return undefined;
+    return pin;
+  }
+  const pinned = session?.tenantOrgId ? String(session.tenantOrgId) : null;
+  return claim === pinned ? pinned : undefined;
+}
 
 // Session.lastActivity is written at most once per 5 minutes per session (D9).
 const SESSION_ACTIVITY_THROTTLE_MS = 5 * 60 * 1000;
@@ -43,7 +92,12 @@ const authenticateToken = (req, res, next) => {
   // first successful pass records which token it verified on this request;
   // later passes for the SAME token reuse req.user. A different token on the
   // same request (never happens in practice) is verified from scratch.
-  if (req._authenticatedToken === token && req.user) return next();
+  if (req._authenticatedToken === token && req.user) {
+    if (req.user.impersonatedBy && impersonationDenied(req)) {
+      return res.status(403).json({ ...IMPERSONATION_FORBIDDEN_BODY });
+    }
+    return next();
+  }
 
   // Pin the algorithm to mitigate algorithm-confusion attacks
   // (e.g. forged tokens with alg: none) — never rely on the token's own header.
@@ -81,6 +135,18 @@ const authenticateToken = (req, res, next) => {
         }
       }
 
+      // D11: a token whose tenant pin disagrees with its session is refused.
+      const tenantOrgId = tenantPinOf(decoded, session);
+      if (tenantOrgId === undefined) {
+        return res.status(401).json({ error: 'Session has been revoked' });
+      }
+
+      // C7 (D29): checked before req.user is set, so a refused request leaves
+      // nothing for a later router pass to reuse.
+      if (decoded.impersonatedBy && impersonationDenied(req)) {
+        return res.status(403).json({ ...IMPERSONATION_FORBIDDEN_BODY });
+      }
+
       req.user = {
         userId: new mongoose.Types.ObjectId(decoded.userId),
         // Identity comes from the DB, never the token's email claim (D1): the
@@ -94,6 +160,9 @@ const authenticateToken = (req, res, next) => {
         // Present ONLY on an impersonation token (Phase 19B). Propagated so
         // validateAdmin can hard-block impersonated sessions from admin routes.
         impersonatedBy: decoded.impersonatedBy || null,
+        // D11: the org this session is pinned to (24-hex string), or null on
+        // the platform host. Central authz refuses anything outside it.
+        tenantOrgId,
       };
       // The loaded doc (no picture, no onboarding), reused by /verify and
       // /profile instead of a second full read.
@@ -146,6 +215,7 @@ const optionalAuth = (req, res, next) => {
       req.user = {
         ...decoded,
         userId: new mongoose.Types.ObjectId(decoded.userId),
+        tenantOrgId: decoded.tid ? String(decoded.tid) : null,
       };
       next();
     } catch {
@@ -184,4 +254,5 @@ module.exports = {
   verifyGoogleToken,
   AUTH_USER_PROJECTION,
   SESSION_ACTIVITY_THROTTLE_MS,
+  IMPERSONATION_FORBIDDEN_BODY,
 };

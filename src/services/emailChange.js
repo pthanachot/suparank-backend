@@ -16,6 +16,98 @@ const { htmlEscape } = require('../utils/htmlEscape');
 const { isAdminEmail } = require('../utils/adminEmails');
 const { isSingleEmail } = require('../validators/userValidators');
 
+const PLATFORM_MAIL_BRAND = Object.freeze({ orgId: null, productName: 'SupaRank', supportEmail: 'support@suparank.ai' });
+
+/**
+ * D14 (wl-fix SPEC): the brand of account email. The request's verified
+ * tenant org, else the user's single white-label membership when they own no
+ * org, else the platform (tenantAccess.accountEmailContext, contract C2). A
+ * custom brand never shows platform identity (D6): its support line is hidden
+ * when the org set no support email. `baseUrl` is the link base for that org
+ * (its live domain), or '' for the platform. Never throws.
+ */
+async function resolveMailBrand(userId, tenantOrgId = null) {
+  try {
+    const brandService = require('./brandService');
+    const tenantAccess = require('./tenantAccess');
+    const { orgId, baseUrl } = await tenantAccess.accountEmailContext(
+      { _id: userId },
+      { tenantOrgId: tenantOrgId || null }
+    );
+    if (orgId) {
+      const { brand } = await brandService.getBrandForOrg(orgId);
+      if (brand?.isCustom === true) {
+        return {
+          orgId,
+          baseUrl: baseUrl || '',
+          productName: brand.productName || PLATFORM_MAIL_BRAND.productName,
+          supportEmail: brand.supportEmail || '',
+        };
+      }
+    }
+    const platform = await brandService.getPlatformBrand();
+    return {
+      orgId: null,
+      baseUrl: '',
+      productName: platform?.productName || PLATFORM_MAIL_BRAND.productName,
+      supportEmail: platform?.supportEmail || PLATFORM_MAIL_BRAND.supportEmail,
+    };
+  } catch (err) {
+    console.error('[emailChange] brand lookup failed, using platform brand:', err.message);
+    return { ...PLATFORM_MAIL_BRAND, baseUrl: '' };
+  }
+}
+
+function supportLine(brand, lead) {
+  if (!brand.supportEmail) return '';
+  const addr = htmlEscape(brand.supportEmail);
+  return ` ${lead} <a href="mailto:${addr}">${addr}</a>.`;
+}
+
+/** One-line subject (no header injection through a brand name). */
+function subjectOf(brand, text) {
+  return `${brand.productName}: ${text}`.replace(/[\r\n]+/g, ' ');
+}
+
+/**
+ * An account notice through BE-EML's account_notice trigger (C1): branded with
+ * the D14 org and sent with its sender identity, never tenant-overridable, so
+ * an agency template cannot drop the "if this was not you" line. The template
+ * prefixes the brand name to the subject and adds the support line (hidden
+ * when the brand has no support email).
+ *
+ * @param {object} p
+ * @param {string} p.to
+ * @param {object} p.brand    from resolveMailBrand
+ * @param {string} p.userName already escaped
+ * @param {string} p.headline plain text, no product name
+ * @param {string} p.message  HTML the caller escaped
+ * @param {string} p.note     plain text
+ */
+async function sendAccountNotice({ to, brand, userName, headline, message, note }) {
+  const { applyCustomTemplate } = require('../controllers/emailPortalController');
+  const emailOptions = {
+    to,
+    ...(brand.orgId && { orgId: brand.orgId }),
+    data: { userName, headline: htmlEscape(headline), message, note: htmlEscape(note) },
+  };
+  await applyCustomTemplate('account_notice', emailOptions, brand.orgId || null);
+  if (!emailOptions.subject) {
+    // The template could not be rendered: send the same words with the brand.
+    delete emailOptions.data;
+    emailOptions.subject = subjectOf(brand, headline);
+    emailOptions.html = `
+      <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px;">
+        <h2 style="color: #111; margin-bottom: 16px;">${htmlEscape(headline)}</h2>
+        <p style="color: #555;">Hi ${userName},</p>
+        <p style="color: #555; margin-top: 16px;">${message}</p>
+        <p style="color: #555; margin-top: 16px;">${htmlEscape(note)}${supportLine(brand, 'Questions? Contact')}</p>
+      </div>
+    `;
+  }
+  return emailService.sendEmail(emailOptions);
+}
+
 const PENDING_EMAIL_TTL_MS = 24 * 60 * 60 * 1000;
 // One request per minute per user: each request mails an address the user picks.
 const REQUEST_COOLDOWN_MS = 60 * 1000;
@@ -77,39 +169,44 @@ async function requestEmailChange(user, newEmail, req) {
 }
 
 async function sendChangeEmails(user, newEmail, rawToken, req) {
-  const base = await require('./domainService').resolveBaseUrlFromRequest(req || { headers: {} });
+  const brand = await resolveMailBrand(user._id, req?.user?.tenantOrgId || null);
+  // D14: links follow the brand org (its live domain). Platform mail keeps the
+  // request's host rule.
+  const base =
+    brand.orgId && brand.baseUrl
+      ? brand.baseUrl
+      : await require('./domainService').resolveBaseUrlFromRequest(req || { headers: {} });
   const verifyUrl = `${base}/verify-email?token=${rawToken}`;
   const userName = htmlEscape(user.profile?.name || 'there');
   const { applyCustomTemplate } = require('../controllers/emailPortalController');
+  const productName = htmlEscape(brand.productName);
 
   const verifyOptions = { to: newEmail, data: { userName, verifyUrl: htmlEscape(verifyUrl) } };
-  await applyCustomTemplate('verify_email_link', verifyOptions, null);
+  if (brand.orgId) verifyOptions.orgId = brand.orgId;
+  await applyCustomTemplate('verify_email_link', verifyOptions, brand.orgId);
   const verifySend = verifyOptions.subject
     ? emailService.sendEmail(verifyOptions)
     : emailService.sendEmail({
         to: newEmail,
-        subject: 'SupaRank: Confirm your new email',
+        ...(brand.orgId && { orgId: brand.orgId }),
+        subject: subjectOf(brand, 'Confirm your new email'),
         html: `
           <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px;">
             <h2 style="color: #111; margin-bottom: 16px;">Confirm your new email</h2>
-            <p style="color: #555; margin-bottom: 24px;">Hi ${userName}, click the button below to make this your SupaRank login email.</p>
+            <p style="color: #555; margin-bottom: 24px;">Hi ${userName}, click the button below to make this your ${productName} login email.</p>
             <a href="${htmlEscape(verifyUrl)}" style="display: inline-block; padding: 14px 32px; background-color: #2B5BE8; color: white; text-decoration: none; border-radius: 12px; font-weight: bold; font-size: 14px;">Confirm email</a>
             <p style="color: #888; font-size: 14px; margin-top: 24px;">This link expires in 24 hours. If you did not ask for this, you can ignore this email.</p>
           </div>
         `,
       });
 
-  const noticeSend = emailService.sendEmail({
+  const noticeSend = sendAccountNotice({
     to: user.email,
-    subject: 'SupaRank: Email change requested',
-    html: `
-      <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px;">
-        <h2 style="color: #111; margin-bottom: 16px;">Email change requested</h2>
-        <p style="color: #555;">Someone asked to change the login email on your SupaRank account to <strong>${htmlEscape(newEmail)}</strong>.</p>
-        <p style="color: #555; margin-top: 16px;">Your login email stays the same until the link sent to that address is opened. The link expires in 24 hours.</p>
-        <p style="color: #555; margin-top: 16px;">If this was not you, sign in, cancel the change in Settings, and change your password. You can also contact <a href="mailto:support@suparank.ai">support@suparank.ai</a>.</p>
-      </div>
-    `,
+    brand,
+    userName,
+    headline: 'Email change requested',
+    message: `Someone asked to change the login email on your account to <strong>${htmlEscape(newEmail)}</strong>. Your login email stays the same until the link sent to that address is opened. The link expires in 24 hours.`,
+    note: 'If this was not you, sign in, cancel the change in Settings, and change your password.',
   });
 
   await Promise.allSettled([verifySend, noticeSend]).then((results) => {
@@ -196,25 +293,60 @@ async function confirmEmailChange(rawToken) {
   await Session.updateMany({ userId: updated._id, status: 'active' }, { $set: { status: 'ended' } });
   await ResetToken.deleteMany({ userId: updated._id });
 
-  emailService
-    .sendEmail({
-      to: previousEmail,
-      subject: 'SupaRank: Your login email was changed',
-      html: `
-        <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px;">
-          <h2 style="color: #111; margin-bottom: 16px;">Login email changed</h2>
-          <p style="color: #555;">The login email on your SupaRank account is now <strong>${htmlEscape(newEmail)}</strong>. All sessions were signed out.</p>
-          <p style="color: #555; margin-top: 16px;">If this was not you, contact <a href="mailto:support@suparank.ai">support@suparank.ai</a> right away.</p>
-        </div>
-      `,
-    })
-    .catch((err) => console.error('[emailChange] old-address notice failed:', err.message));
+  await propagateEmailChange(updated._id, previousEmail, newEmail);
+
+  sendChangedNotice(updated._id, previousEmail, newEmail, updated.profile?.name || 'there').catch((err) =>
+    console.error('[emailChange] old-address notice failed:', err.message)
+  );
 
   return updated;
 }
 
+async function sendChangedNotice(userId, previousEmail, newEmail, userName = 'there') {
+  const brand = await resolveMailBrand(userId, null);
+  await sendAccountNotice({
+    to: previousEmail,
+    brand,
+    userName: htmlEscape(userName),
+    headline: 'Your login email was changed',
+    message: `The login email on your account is now <strong>${htmlEscape(newEmail)}</strong>. All sessions were signed out.`,
+    note: 'If this was not you, reset your password right away.',
+  });
+}
+
+/**
+ * Critic note (wl-fix audit): the denormalized copies of the login email
+ * follow the change, so rosters, audit metadata and invite matching use the
+ * new address. Pending invites sent to the old address move to the new one
+ * (the account proved it owns the old address); when an invite to the new
+ * address already exists for that org, the old one is dropped. Best effort:
+ * the swap itself already succeeded, so failures are logged, not thrown.
+ */
+async function propagateEmailChange(userId, previousEmail, newEmail) {
+  try {
+    const OrgMember = require('../models/OrgMember');
+    const WorkspaceMember = require('../models/WorkspaceMember');
+    const Invite = require('../models/Invite');
+    await OrgMember.updateMany({ userId }, { $set: { email: newEmail } });
+    await WorkspaceMember.updateMany({ userId }, { $set: { email: newEmail } });
+    const invites = await Invite.find({ email: previousEmail }).select('_id').lean();
+    for (const inv of invites) {
+      try {
+        await Invite.updateOne({ _id: inv._id }, { $set: { email: newEmail } });
+      } catch (err) {
+        if (err?.code !== 11000) throw err;
+        await Invite.deleteOne({ _id: inv._id });
+      }
+    }
+  } catch (err) {
+    console.error('[emailChange] membership email update failed:', err.message);
+  }
+}
+
 module.exports = {
   requestEmailChange,
+  propagateEmailChange,
+  resolveMailBrand,
   confirmEmailChange,
   clearPendingEmail,
   PENDING_EMAIL_UNSET,

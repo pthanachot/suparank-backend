@@ -3,7 +3,7 @@
  *
  *   GET    /api/org/organizations/:orgId/domains                    owner/admin
  *   POST   /api/org/organizations/:orgId/domains                    owner/admin + entitlement
- *   POST   /api/org/organizations/:orgId/domains/:domainId/verify   owner/admin
+ *   POST   /api/org/organizations/:orgId/domains/:domainId/verify   owner/admin + entitlement
  *   PUT    /api/org/organizations/:orgId/domains/:domainId/primary  owner/admin
  *   DELETE /api/org/organizations/:orgId/domains/:domainId          owner/admin
  *
@@ -39,6 +39,14 @@ function _serialize(domain) {
     statusDetail: d.statusDetail || '',
     isPrimary: Boolean(d.isPrimary),
     lastCheckedAt: d.lastCheckedAt || null,
+    // D23: failed daily checks in a row (demoted to 'failed' at 3), when
+    // the daily check turned it off, and when it started working again.
+    // status 'suspended' = paused by offboarding (no Verify).
+    consecutiveFailures: Number(d.consecutiveFailures) || 0,
+    failureThreshold: domainService.DEMOTE_AFTER_FAILURES,
+    failureReason: d.failureReason || '',
+    demotedAt: d.demotedAt || null,
+    recoveredAt: d.recoveredAt || null,
     createdAt: d.createdAt,
     updatedAt: d.updatedAt,
     instructions: domainService.dnsInstructions(d),
@@ -130,6 +138,29 @@ const verifyDomain = async (req, res) => {
     });
     if (!domain) return res.status(404).json({ error: 'Domain not found' });
 
+    // D5: domains can be verified only while the org is entitled. Same
+    // check as addDomain (it also honors the winding_down grace).
+    if (!(await brandService.isWhiteLabelEntitled(org._id))) {
+      return res.status(403).json({
+        error: 'Custom domains require the Agency plan',
+        code: 'UPGRADE_REQUIRED',
+      });
+    }
+    // DOM-3 / LIFE-8: an offboarded agency's domain comes back only
+    // through the restore flow, never through a Verify click.
+    if (domain.status === 'suspended') {
+      return res.status(409).json({
+        error: 'This domain is paused. It comes back when your plan is active again.',
+        code: 'DOMAIN_SUSPENDED',
+      });
+    }
+    if (domain.status === 'removing') {
+      return res.status(409).json({
+        error: 'This domain is being removed.',
+        code: 'DOMAIN_REMOVING',
+      });
+    }
+
     const wasActive = domain.status === 'active';
     const updated = await domainService.verifyDomain(domain._id);
 
@@ -160,6 +191,9 @@ const setPrimaryDomain = async (req, res) => {
       organizationId: org._id,
     });
     if (!domain) return res.status(404).json({ error: 'Domain not found' });
+    if (domain.status === 'removing') {
+      return res.status(409).json({ error: 'This domain is being removed.', code: 'DOMAIN_REMOVING' });
+    }
 
     await Domain.updateMany(
       { organizationId: org._id, _id: { $ne: domain._id } },
@@ -192,25 +226,18 @@ const deleteDomain = async (req, res) => {
     });
     if (!domain) return res.status(404).json({ error: 'Domain not found' });
 
-    // Best-effort Cloudflare cleanup — a CF failure must not strand the doc
-    if (domain.cloudflareId && cloudflareService.isConfigured()) {
-      try {
-        await cloudflareService.deleteCustomHostname(domain.cloudflareId);
-      } catch (err) {
-        console.error(
-          `[domains] Cloudflare cleanup failed for ${domain.hostname}:`,
-          err.message
-        );
-      }
-    }
-
-    await Domain.deleteOne({ _id: domain._id });
-    domainService.clearDomainCache();
+    // DOM-7: delete the Cloudflare hostname first. If that fails the row
+    // stays as 'removing' with its cloudflareId (it never resolves) and the
+    // daily cron retries, so no live hostname is orphaned at Cloudflare.
+    const outcome = await domainService.removeDomain(domain);
     brandService.clearBrandCache(org._id);
 
-    _audit(req, org, 'domain.remove', domain._id, { hostname: domain.hostname });
+    _audit(req, org, 'domain.remove', domain._id, {
+      hostname: domain.hostname,
+      ...(outcome.removing ? { cloudflareCleanupPending: true } : {}),
+    });
 
-    res.json({ success: true });
+    res.json({ success: true, ...(outcome.removing ? { removing: true } : {}) });
   } catch (error) {
     console.error('Delete domain error:', error);
     res.status(500).json({ error: 'Failed to delete domain' });

@@ -9,7 +9,9 @@ const mongoose = require('mongoose');
  * identity: 'platform' or the org id string).
  *
  * Resolution (brandService): hardcoded defaults ← platform doc ← org doc
- * (org overrides apply only while the org's tier has custom.whiteLabel).
+ * (org overrides apply only while the org is white-label entitled: the tier
+ * has custom.whiteLabel or the org is winding_down, D5). A partial org doc
+ * never inherits SupaRank's name, logo, support email or legal links (D6).
  */
 const brandConfigSchema = new mongoose.Schema(
   {
@@ -26,10 +28,13 @@ const brandConfigSchema = new mongoose.Schema(
     },
 
     // Identity
+    // URL fields (D7): org docs hold absolute https URLs of at most 2048
+    // characters (brandService.validateBrandPatch enforces it on save, and
+    // drops stored values that break the rule at render time).
     productName: { type: String, trim: true, maxlength: 40, default: '' },
-    logoUrl: { type: String, trim: true, default: '' },
-    logoIconUrl: { type: String, trim: true, default: '' }, // square mark
-    faviconUrl: { type: String, trim: true, default: '' },
+    logoUrl: { type: String, trim: true, maxlength: 2048, default: '' },
+    logoIconUrl: { type: String, trim: true, maxlength: 2048, default: '' }, // square mark
+    faviconUrl: { type: String, trim: true, maxlength: 2048, default: '' },
 
     // Theme — single seed color; the frontend derives the full scale
     primaryColor: { type: String, trim: true, default: '' }, // '#RRGGBB'
@@ -47,9 +52,9 @@ const brandConfigSchema = new mongoose.Schema(
     },
 
     // Agency-facing links & copy
-    supportEmail: { type: String, trim: true, lowercase: true, default: '' },
-    termsUrl: { type: String, trim: true, default: '' },
-    privacyUrl: { type: String, trim: true, default: '' },
+    supportEmail: { type: String, trim: true, lowercase: true, maxlength: 254, default: '' },
+    termsUrl: { type: String, trim: true, maxlength: 2048, default: '' },
+    privacyUrl: { type: String, trim: true, maxlength: 2048, default: '' },
     loginCopy: {
       headline: { type: String, trim: true, maxlength: 80, default: '' },
       subline: { type: String, trim: true, maxlength: 160, default: '' },

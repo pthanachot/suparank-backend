@@ -40,6 +40,8 @@ const ADMIN_AUDIT_ACTIONS = Object.freeze({
 
   // white-label brand
   BRAND_UPDATE: 'admin.brand.update',
+  // white-label sender domain (BE-EML: release a stuck or disputed claim)
+  EMAIL_DOMAIN_RELEASE: 'admin.email_domain.release',
 
   // announcements
   ANNOUNCEMENT_CREATE: 'admin.announcement.create',

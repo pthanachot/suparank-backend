@@ -230,6 +230,33 @@ function buildImageLimiter() {
   });
 }
 
+const NEWSLETTER_TRACKING_MAX = 300;
+const NEWSLETTER_TRACKING_WINDOW_MS = 60 * 1000;
+
+/**
+ * Own per-IP limiter for the newsletter open pixel and click redirect
+ * (routes/publicNewsletterRoutes.js). They skip the global limiter (mail
+ * clients and link scanners burst through one proxy IP right after a send)
+ * but each hit writes to the database, so a flood is capped here.
+ *
+ * Over the limit the request is NOT refused: a 429 would show a broken image
+ * or break the reader's link. It is flagged (req.newsletterTrackingLimited)
+ * and the controller still answers (the gif, the redirect) without recording.
+ */
+function buildNewsletterTrackingLimiter({ max = NEWSLETTER_TRACKING_MAX, windowMs = NEWSLETTER_TRACKING_WINDOW_MS } = {}) {
+  return rateLimit({
+    windowMs,
+    max,
+    keyGenerator: (req) => `nl-track:${req.ip || req.socket?.remoteAddress || 'unknown'}`,
+    standardHeaders: false,
+    legacyHeaders: false,
+    handler: (req, _res, next) => {
+      req.newsletterTrackingLimited = true;
+      next();
+    },
+  });
+}
+
 // Server-to-server and separately-limited paths (see each limiter's comment).
 function skip(req) {
   // The path only (QA R12 review): with the query string included, any route
@@ -244,6 +271,13 @@ function skip(req) {
     url.startsWith('/api/notifications') ||
     // Telemetry batches have their own per-user limiter (observeRoutes).
     url.startsWith('/api/observe') ||
+    // Newsletter tracking, unsubscribe and the Brevo webhook: mail clients,
+    // link scanners and the relay hit these in bursts right after a send, often
+    // through one proxy IP. Each is cheap and signature- or token-gated; the
+    // pixel and the click have their own generous per-IP limiter
+    // (buildNewsletterTrackingLimiter). Signup (/subscribe) is NOT skipped: it
+    // stays on the per-IP bucket.
+    /^\/api\/public\/newsletter\/(?:o\/|c\/|unsubscribe|webhooks\/)/.test(url) ||
     // Ghost-text autocomplete fires on every typing pause; own limiter
     // (workspaceRoutes autocompleteLimiter).
     /\/ai\/autocomplete(?:\?|$)/.test(url) ||
@@ -304,6 +338,9 @@ function buildApiLimiter(getSettings) {
 module.exports = {
   buildApiLimiter,
   buildImageLimiter,
+  buildNewsletterTrackingLimiter,
+  NEWSLETTER_TRACKING_MAX,
+  NEWSLETTER_TRACKING_WINDOW_MS,
   IMAGE_ROUTE_PREFIX,
   IMAGE_MAX,
   IMAGE_WINDOW_MS,

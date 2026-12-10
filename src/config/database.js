@@ -57,6 +57,17 @@ const connectDB = async () => {
     // Sitemap report S7: the plan-limit mutex IS its unique key index.
     const { OrgLock } = require('../services/orgLock');
     await OrgLock.syncIndexes();
+    // Newsletter: the unique (campaignId, subscriberId) index makes a double
+    // send impossible, the unique email / emailHash indexes keep one row per
+    // address and one suppression tombstone per erased address, and the
+    // partial sentAt index serves the rolling per-minute send budget.
+    const NewsletterSend = require('../models/NewsletterSend');
+    await NewsletterSend.syncIndexes();
+    const NewsletterSubscriber = require('../models/NewsletterSubscriber');
+    await NewsletterSubscriber.syncIndexes();
+    const NewsletterSuppression = require('../models/NewsletterSuppression');
+    await NewsletterSuppression.syncIndexes();
+    console.log('[db] Newsletter indexes synced');
 
     return conn;
   } catch (error) {

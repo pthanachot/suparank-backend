@@ -295,6 +295,13 @@ app.use('/api/public/tools', require('./routes/publicToolsRoutes'));
 // The authenticated twin at /api/contact above is unchanged.
 app.use('/api/public/contact', require('./routes/publicContactRoutes'));
 
+// Newsletter (public side): signup, double opt-in confirm, unsubscribe
+// (incl. RFC 8058 one-click), open pixel, signed click redirects and the Brevo
+// event webhook. Reached through the frontend rewrite /api/public-newsletter.
+// Exempt from maintenance mode (unsubscribe must always work) and, except
+// signup, from the global per-IP limiter (see the two middlewares).
+app.use('/api/public/newsletter', require('./routes/publicNewsletterRoutes'));
+
 // Internal API for the Go writing-engine (CFS reads, plan writes, skills
 // bridge). Gated by internalAuth middleware — NOT user-facing.
 app.use('/api/internal/cfs', internalCfsRoutes);
@@ -444,6 +451,24 @@ cron.schedule('* * * * *', async () => {
     console.error('[cron] stranded analysis sweep failed:', e.message);
   } finally {
     analysisSweepRunning = false;
+  }
+});
+
+// ─── Newsletter send worker (every minute) ───────────────────────────────────
+// Starts due scheduled campaigns and sends the next batch of queued
+// recipients, throttled by NewsletterSettings.sendRatePerMinute. "Send now"
+// also kicks a tick in-process so the first batch does not wait for the minute.
+let newsletterTickRunning = false;
+cron.schedule('* * * * *', async () => {
+  if (newsletterTickRunning || require('mongoose').connection.readyState !== 1) return;
+  newsletterTickRunning = true;
+  try {
+    const r = await require('./services/newsletter/sender').tick();
+    if (r && r.sent > 0) console.log(`[cron] newsletter: sent ${r.sent}, failed ${r.failed || 0}`);
+  } catch (e) {
+    console.error('[cron] newsletter tick failed:', e.message);
+  } finally {
+    newsletterTickRunning = false;
   }
 });
 

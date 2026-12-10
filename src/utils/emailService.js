@@ -42,11 +42,38 @@ transporter.verify().then(() => {
  * fail-open — identity problems fall back to the platform default and the
  * email still goes out.
  */
-const sendEmail = async ({ to, subject, html, text, fromName, replyTo, orgId }) => {
+const SUPPORT_ADDRESS = 'support@suparank.ai';
+
+/**
+ * The bare address of a single `to` ("a@b.co" or "Name <a@b.co>"),
+ * lowercased; '' for anything else (arrays, lists).
+ */
+function bareAddress(to) {
+  if (typeof to !== 'string') return '';
+  const v = to.trim();
+  const m = /<([^<>]*)>\s*$/.exec(v);
+  return (m ? m[1] : v).trim().toLowerCase();
+}
+
+/**
+ * The From header. With no fromName/fromEmail: EMAIL_FROM as is (unchanged
+ * for every existing caller). With either: a nodemailer address object
+ * { name, address }, so nodemailer quotes/encodes the display name. String
+ * concatenation broke on a name like "SupaRank, Inc." (the comma split it into
+ * two addresses) and on quotes or angle brackets.
+ */
+function buildFrom(fromName, fromEmail) {
   const defaultFrom = process.env.EMAIL_FROM || 'SupaRank <no-reply@suparank.ai>';
-  let from = fromName
-    ? `${fromName} <${defaultFrom.match(/<(.+)>/)?.[1] || 'no-reply@suparank.ai'}>`
-    : defaultFrom;
+  if (!fromName && !fromEmail) return defaultFrom;
+  // `fromEmail` (newsletter settings) overrides the address. It must be a
+  // verified Brevo sender or the relay rejects the message.
+  const address = fromEmail || defaultFrom.match(/<(.+)>/)?.[1] || 'no-reply@suparank.ai';
+  const name = fromName || defaultFrom.replace(/\s*<.+>\s*$/, '').trim() || 'SupaRank';
+  return { name: String(name).replace(/[\r\n]+/g, ' ').trim(), address: String(address).trim() };
+}
+
+const sendEmail = async ({ to, subject, html, text, fromName, fromEmail, replyTo, orgId, headers, messageId }) => {
+  let from = buildFrom(fromName, fromEmail);
 
   if (orgId) {
     // Lazy require: emailService is a util loaded at boot by many modules;
@@ -56,9 +83,10 @@ const sendEmail = async ({ to, subject, html, text, fromName, replyTo, orgId }) 
     if (identity) from = `${identity.fromName} <${identity.fromEmail}>`;
   }
 
-  // Use privateemail SMTP when sending to support@suparank.ai (SPF workaround)
-  const useSupportTransport =
-    supportTransporter && typeof to === 'string' && to.includes('support@suparank.ai');
+  // Use privateemail SMTP when sending to support@suparank.ai (SPF workaround).
+  // Exact address match: a substring test let a public signup such as
+  // "support@suparank.ai.example.com" route newsletter mail through it.
+  const useSupportTransport = Boolean(supportTransporter) && bareAddress(to) === SUPPORT_ADDRESS;
 
   // Derive the text/plain alternative unless the caller supplied one. Every
   // email here was HTML-only before this, which is a spam-score penalty on a
@@ -80,14 +108,26 @@ const sendEmail = async ({ to, subject, html, text, fromName, replyTo, orgId }) 
     subject,
     html,
     ...(textBody && { text: textBody }),
-    ...(replyTo && { replyTo }),
+    // One header line, always (newsletter settings validation already refuses
+    // line breaks and the characters that would add a second address).
+    ...(replyTo && { replyTo: typeof replyTo === 'string' ? replyTo.replace(/[\r\n]+/g, ' ').trim() : replyTo }),
     // Brevo adds an open-tracking pixel and rewrites every link through
     // sendibt3.com unless told otherwise. On password resets and verification
     // codes that trades trust for analytics nobody reads: an unfamiliar
     // redirect domain inside security mail, two alt-less images, and ~1.3
     // SpamAssassin points (measured on mail-tester, 2026-08-11). Brevo-specific
     // header, so it is left off the privateemail support transport.
-    ...(!useSupportTransport && { headers: { 'X-Mailin-track': '0' } }),
+    //
+    // Caller `headers` (the newsletter's List-Unsubscribe pair) are merged
+    // in, but cannot turn Brevo tracking back on: the newsletter does its own
+    // open/click tracking through signed SupaRank URLs.
+    ...((headers || !useSupportTransport) && {
+      headers: {
+        ...(headers || {}),
+        ...(!useSupportTransport && { 'X-Mailin-track': '0' }),
+      },
+    }),
+    ...(messageId && { messageId }),
   };
 
   try {
@@ -143,4 +183,4 @@ const sendPasswordResetCodeEmail = async (email, code) => {
   });
 };
 
-module.exports = { sendEmail, sendVerificationCodeEmail, sendPasswordResetCodeEmail };
+module.exports = { sendEmail, sendVerificationCodeEmail, sendPasswordResetCodeEmail, buildFrom, bareAddress };

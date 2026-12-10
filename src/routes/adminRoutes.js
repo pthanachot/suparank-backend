@@ -122,4 +122,44 @@ router.get('/impersonations', adminMiddleware, platformAdminController.listImper
 router.post('/organizations/:orgId/impersonate', adminMiddleware, platformAdminController.startImpersonation);
 router.post('/impersonate/:sessionId/stop', adminMiddleware, platformAdminController.stopImpersonation);
 
+// ─── Newsletter: subscribers (controllers/newsletterSubscriberAdminController) ──
+// BLOCK A (subscribers, tags, audience count). Keep flat: adminAuthzCoverage.
+// Literal paths (/export, /import) are registered before /:id.
+const newsletterSubscribers = require('../controllers/newsletterSubscriberAdminController');
+router.get('/newsletter/subscribers', adminMiddleware, newsletterSubscribers.listSubscribers);
+router.post('/newsletter/subscribers', adminMiddleware, newsletterSubscribers.createSubscriber);
+router.get('/newsletter/subscribers/export', adminMiddleware, newsletterSubscribers.exportSubscribers);
+router.post('/newsletter/subscribers/import', adminMiddleware, newsletterSubscribers.importSubscribers);
+router.get('/newsletter/subscribers/:id', adminMiddleware, newsletterSubscribers.getSubscriber);
+router.patch('/newsletter/subscribers/:id', adminMiddleware, newsletterSubscribers.updateSubscriber);
+router.post('/newsletter/subscribers/:id/send-confirmation', adminMiddleware, newsletterSubscribers.sendConfirmation);
+router.delete('/newsletter/subscribers/:id', adminMiddleware, newsletterSubscribers.deleteSubscriber);
+router.get('/newsletter/tags', adminMiddleware, newsletterSubscribers.listTags);
+router.get('/newsletter/audience-count', adminMiddleware, newsletterSubscribers.audienceCount);
+// END BLOCK A
+
+// ─── Newsletter: overview, campaigns, settings (controllers/newsletterAdminController) ──
+// BLOCK B
+const newsletterAdmin = require('../controllers/newsletterAdminController');
+router.get('/newsletter/overview', adminMiddleware, newsletterAdmin.getOverview);
+router.get('/newsletter/settings', adminMiddleware, newsletterAdmin.getSettings);
+router.put('/newsletter/settings', adminMiddleware, newsletterAdmin.updateSettings);
+router.post('/newsletter/preview', adminMiddleware, newsletterAdmin.previewCampaign);
+router.get('/newsletter/campaigns', adminMiddleware, newsletterAdmin.listCampaigns);
+router.post('/newsletter/campaigns', adminMiddleware, newsletterAdmin.createCampaign);
+router.get('/newsletter/campaigns/:id', adminMiddleware, newsletterAdmin.getCampaign);
+router.patch('/newsletter/campaigns/:id', adminMiddleware, newsletterAdmin.updateCampaign);
+router.delete('/newsletter/campaigns/:id', adminMiddleware, newsletterAdmin.deleteCampaign);
+router.post('/newsletter/campaigns/:id/duplicate', adminMiddleware, newsletterAdmin.duplicateCampaign);
+router.post('/newsletter/campaigns/:id/test', adminMiddleware, newsletterAdmin.testCampaign);
+router.post('/newsletter/campaigns/:id/schedule', adminMiddleware, newsletterAdmin.scheduleCampaign);
+router.post('/newsletter/campaigns/:id/unschedule', adminMiddleware, newsletterAdmin.unscheduleCampaign);
+router.post('/newsletter/campaigns/:id/send', adminMiddleware, newsletterAdmin.sendCampaign);
+router.post('/newsletter/campaigns/:id/pause', adminMiddleware, newsletterAdmin.pauseCampaign);
+router.post('/newsletter/campaigns/:id/resume', adminMiddleware, newsletterAdmin.resumeCampaign);
+router.post('/newsletter/campaigns/:id/cancel', adminMiddleware, newsletterAdmin.cancelCampaign);
+router.get('/newsletter/campaigns/:id/report', adminMiddleware, newsletterAdmin.campaignReport);
+router.get('/newsletter/campaigns/:id/recipients', adminMiddleware, newsletterAdmin.campaignRecipients);
+// END BLOCK B
+
 module.exports = router;

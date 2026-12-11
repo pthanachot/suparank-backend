@@ -162,4 +162,14 @@ describe('getHealthBoard', () => {
     assert.equal(b.agenciesOffboarding.items[0].lifecycleStatus, 'winding_down');
     assert.ok(b.itemCap >= 1);
   });
+
+  it('the publishing card reads nothing without a database (an unguarded query would hang)', async () => {
+    for (const m of [Domain, BrandConfig, ClientSubscription, Subscription, Organization]) {
+      m.find = () => chain([]);
+      m.countDocuments = async () => 0;
+    }
+    const b = await svc.getHealthBoard();
+    assert.deepEqual(b.publishingIntegrations, { count: 0, items: [], worstLevel: null, providers: [] });
+    assert.equal(b.providerCredentials.count, 0);
+  });
 });

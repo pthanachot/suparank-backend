@@ -22,6 +22,12 @@ const NOTIFICATION_TYPES = [
   // broken URLs; a scheduled crawl failed or was blocked.
   'sitemap.changes',
   'sitemap.crawl_failed',
+  // Publish (pub/SPEC.md D9, D15): a background publish (scheduled go-live,
+  // retry) went live or finally failed; a connected site needs a reconnect or
+  // failed its health checks (to the workspace's owners and admins).
+  'publish.succeeded',
+  'publish.failed',
+  'publish.connection_broken',
 ];
 
 const notificationSchema = new mongoose.Schema(

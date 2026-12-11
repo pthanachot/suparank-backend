@@ -46,6 +46,10 @@ const ID_PARAMS = [
   'sitemapId',
   'templateId', // OrgReportTemplate (Report Builder agency templates)
   'uploadId',
+  // Publish (pub/SPEC.md): PublishConnection, PublishJob, PublishRecord
+  'connectionId',
+  'jobId',
+  'recordId',
   // Org / user / admin
   'domainId',
   'memberId',

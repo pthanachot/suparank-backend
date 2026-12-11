@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>Shopify developer changelog</title>
+    <link>https://shopify.dev/changelog</link>
+    <description>Latest changes to Shopify's APIs</description>
+    <ttl>40</ttl>
+    <item>
+      <title>Article handle becomes read-only in articleUpdate</title>
+      <description>&lt;p&gt;Starting in &lt;strong&gt;2027-04&lt;/strong&gt;, the article handle can only be set on create.&lt;/p&gt;</description>
+      <pubDate>Wed, 09 Dec 2026 17:00:00 +0000</pubDate>
+      <atom:published>2026-12-09T17:00:00Z</atom:published>
+      <link>https://shopify.dev/changelog/article-handle-read-only</link>
+      <guid>https://shopify.dev/changelog/article-handle-read-only</guid>
+      <category>Action Required</category>
+      <category>GraphQL Admin API</category>
+      <category>2027-04</category>
+    </item>
+    <item>
+      <title>New checkout branding fields</title>
+      <description>&lt;p&gt;Checkout branding has new color tokens.&lt;/p&gt;</description>
+      <pubDate>Tue, 08 Dec 2026 17:00:00 +0000</pubDate>
+      <link>https://shopify.dev/changelog/checkout-branding-tokens</link>
+      <guid>https://shopify.dev/changelog/checkout-branding-tokens</guid>
+      <category>Breaking API Change</category>
+      <category>GraphQL Admin API</category>
+    </item>
+    <item>
+      <title>POS UI extensions get a new target</title>
+      <description>&lt;p&gt;A new target for POS.&lt;/p&gt;</description>
+      <pubDate>Mon, 07 Dec 2026 17:00:00 +0000</pubDate>
+      <link>https://shopify.dev/changelog/pos-new-target</link>
+      <guid>https://shopify.dev/changelog/pos-new-target</guid>
+      <category>New</category>
+      <category>Platform</category>
+    </item>
+    <item>
+      <title>Expiring offline access tokens required for new custom apps</title>
+      <description>&lt;p&gt;All new apps must use expiring offline tokens.&lt;/p&gt;</description>
+      <pubDate>Tue, 01 Dec 2026 15:00:00 +0000</pubDate>
+      <link>javascript:alert(1)</link>
+      <guid>expiring-offline-access-tokens-required</guid>
+      <category>Action Required</category>
+      <category>Platform</category>
+    </item>
+  </channel>
+</rss>

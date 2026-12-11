@@ -1,0 +1,73 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Webflow Data API", "version": "1.0.0" },
+  "paths": {
+    "/sites": {
+      "get": {
+        "operationId": "list-sites",
+        "summary": "List Sites",
+        "description": "List of all sites the provided access token is able to access.",
+        "responses": {
+          "200": {
+            "description": "Request was successful",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Sites" } } }
+          }
+        }
+      }
+    },
+    "/collections/{collection_id}/items/insert": {
+      "parameters": [
+        { "name": "collection_id", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "post": {
+        "operationId": "insert-items",
+        "summary": "Create Items",
+        "requestBody": {
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ItemInsert" } } }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Item" } } }
+          }
+        }
+      }
+    },
+    "/users": {
+      "get": { "operationId": "list-users", "responses": { "200": { "description": "ok" } } }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Sites": {
+        "type": "object",
+        "properties": { "sites": { "type": "array", "items": { "$ref": "#/components/schemas/Site" } } }
+      },
+      "Site": {
+        "type": "object",
+        "required": ["id", "displayName"],
+        "properties": {
+          "id": { "type": "string", "description": "Unique identifier for the Site", "example": "580e63e98c9a982ac9b8b741" },
+          "displayName": { "type": "string" },
+          "shortName": { "type": "string" }
+        }
+      },
+      "ItemInsert": {
+        "type": "object",
+        "required": ["fieldData"],
+        "properties": {
+          "isDraft": { "type": "boolean" },
+          "fieldData": { "type": "object", "properties": { "name": { "type": "string" }, "slug": { "type": "string" } } }
+        }
+      },
+      "Item": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "isDraft": { "type": "boolean" },
+          "parent": { "$ref": "#/components/schemas/Item" }
+        }
+      }
+    }
+  }
+}

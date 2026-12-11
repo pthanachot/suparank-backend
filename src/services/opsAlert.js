@@ -43,8 +43,10 @@ const KEYS = Object.freeze({
   SEO_ENGINE_AI_SEARCH: 'seo-engine.ai-search',
 });
 
-// Where an alert notification takes an admin.
+// Where an alert notification takes an admin: the health board, or the
+// Publishing page for the provider monitor's alerts (keys 'publish.*').
 const HEALTH_LINK = '/admin-dashboard?tab=health';
+const PUBLISHING_LINK = '/admin-dashboard?tab=publishing';
 const DEFAULT_REPEAT_HOURS = 6;
 // AI Search failures in a row before seo-engine.ai-search opens: one failed
 // run can be a provider blip, three in a row is a broken key or engine.
@@ -112,6 +114,53 @@ const BACKEND_CAUSES = {
 };
 const BACKEND_OTHER = ['the backend AI calls fail', 'The AI provider refused the backend requests.', 'Check OPENROUTER_API_KEY on the backend service and the backend logs.'];
 
+// Publish provider monitor (pub/SPEC.md D17): keys are
+// publish.<provider>.<reasonId>, and the row's detail holds the monitor's
+// sentence about the reason. The monitor's reason ids (monitor/*.js):
+// wp.release.<major>_<minor>, version.* (support windows, Shopify's live
+// version list), spec.changed.* (Webflow API spec), feed.* (changelogs),
+// status.incident, signal.* (live traffic), traffic.error_spike,
+// connections.mass_failure, monitor.<check>.failing and check.* (a check
+// that could not read its source).
+const PUBLISH_PROVIDER_NAMES = { wordpress: 'WordPress', webflow: 'Webflow', shopify: 'Shopify', hubspot: 'HubSpot', wix: 'Wix' };
+const PUBLISH_REASON_PROBLEMS = [
+  [/^wp\.release/, (p) => `a new ${p} version is out`],
+  [/^(version|apiversion|api_version|support|window)/, (p) => `${p} publishing needs an API version check`],
+  [/^(changelog|feed)/, (p) => `${p} posted a change that may affect publishing`],
+  [/^(status|incident)/, (p) => `${p} reports an incident`],
+  [/^(signal|deprecat|sunset|drift|contract|shape|spec)/, (p) => `${p} sent a sign that its API is changing`],
+  [/^(error|spike|failure|traffic|connections)/, (p) => `publishing to ${p} fails for several customers`],
+  [/^(monitor|check)/, (p) => `the ${p} publishing monitor cannot run one of its checks`],
+];
+
+function isPublishKey(key) {
+  return typeof key === 'string' && key.startsWith('publish.');
+}
+
+/** Where the in-app notice and the email of alert `key` take an admin. */
+function alertLink(key) {
+  return isPublishKey(key)
+    ? { path: PUBLISHING_LINK, label: 'Open Publishing' }
+    : { path: HEALTH_LINK, label: 'Open the health board' };
+}
+
+function publishAlertCopy(key, doc) {
+  const [, providerId = '', ...rest] = String(key).split('.');
+  const name = PUBLISH_PROVIDER_NAMES[providerId] || providerId || 'a publishing platform';
+  const reasonId = rest.join('.').toLowerCase();
+  const match = PUBLISH_REASON_PROBLEMS.find(([re]) => re.test(reasonId));
+  const problem = match ? match[1](name) : `the ${name} publishing check found something to review`;
+  const said = String((doc && doc.detail) || '').replace(/\s+/g, ' ').trim();
+  const what = said ? (/[.!?]$/.test(said) ? said : `${said}.`) : 'The provider monitor found something that may break publishing.';
+  return {
+    problem,
+    what,
+    impact: `Publishing to ${name} may fail for customers.`,
+    fix: 'Open Publishing in the admin dashboard to see the reason. Acknowledge it there once it is handled.',
+    fixedProblem: `the ${name} publishing check is clear again`,
+  };
+}
+
 function plural(n, one, many) {
   return `${n} ${n === 1 ? one : many}`;
 }
@@ -154,6 +203,8 @@ function alertCopy(key, cause, doc = {}) {
     impact = 'AI Search scores cannot be computed for new analyses.';
     fix = "Check CHATGPT_SEARCH_KEY and OPENROUTER_API_KEY on the SEO engine service. The engine log line '[analyze] AI answer analysis failed' names the cause.";
     fixedProblem = 'AI Search phrase analysis works again';
+  } else if (isPublishKey(key)) {
+    ({ problem, what, impact, fix, fixedProblem } = publishAlertCopy(key, doc));
   } else {
     problem = `${key} is failing`;
     what = 'An operational check failed.';
@@ -208,10 +259,11 @@ function createOpsAlert({
     else log.log(`[ops-alert] RESOLVED ${doc.key}`);
     const title = kind === 'open' ? copy.title : copy.resolvedTitle;
     const text = kind === 'open' ? copy.body : copy.resolvedBody;
+    const link = alertLink(doc.key);
     try {
       const ids = await adminUserIds();
       for (const userId of ids || []) {
-        await emit({ userId, type: 'ops.alert', title, body: kind === 'open' ? copy.inAppBody : copy.resolvedBody, link: HEALTH_LINK });
+        await emit({ userId, type: 'ops.alert', title, body: kind === 'open' ? copy.inAppBody : copy.resolvedBody, link: link.path });
       }
     } catch (e) {
       log.error(`[ops-alert] in-app notice for ${doc.key} failed (non-fatal): ${e && e.message}`);
@@ -221,7 +273,7 @@ function createOpsAlert({
       return;
     }
     const subject = kind === 'open' ? copy.subject : copy.resolvedSubject;
-    const html = `<div style="font-family: Arial, sans-serif; max-width: 560px;"><p>${escapeHtml(text)}</p><p><a href="${escapeHtml(require('../config/appUrl').appUrl() + HEALTH_LINK)}">Open the health board</a></p></div>`;
+    const html = `<div style="font-family: Arial, sans-serif; max-width: 560px;"><p>${escapeHtml(text)}</p><p><a href="${escapeHtml(require('../config/appUrl').appUrl() + link.path)}">${escapeHtml(link.label)}</a></p></div>`;
     // One message per recipient, each `to` a string: the support@ address is
     // routed through its own transport only for a string `to`.
     for (const to of recipients() || []) {
@@ -285,10 +337,12 @@ function createOpsAlert({
 
   /**
    * A success for `key`: closes an open alert (one "resolved" notice when the
-   * team was told about it) and ends a streak below the threshold.
+   * team was told about it) and ends a streak below the threshold. `quiet`
+   * closes it without the notice (nothing was fixed: the provider monitor's
+   * reason expired or turned into a more urgent one).
    * Resolves true when an open alert was closed.
    */
-  async function resolve(key) {
+  async function resolve(key, { quiet = false } = {}) {
     try {
       if (!key || !enabled() || !connected()) return false;
       if ((cleanUntil.get(key) || 0) > now()) return false;
@@ -301,7 +355,8 @@ function createOpsAlert({
         cleanUntil.set(key, now() + CLEAN_CACHE_MS);
         return false;
       }
-      if (prev.lastNotifiedAt) await notify({ ...prev, status: 'resolved', resolvedAt: at }, 'resolved');
+      if (quiet === true) log.log(`[ops-alert] RESOLVED ${key} quietly`);
+      else if (prev.lastNotifiedAt) await notify({ ...prev, status: 'resolved', resolvedAt: at }, 'resolved');
       return true;
     } catch (e) {
       log.error(`[ops-alert] resolve ${key} failed (non-fatal): ${e && e.message}`);
@@ -369,5 +424,6 @@ module.exports = {
   configuredRecipients,
   KEYS,
   HEALTH_LINK,
+  PUBLISHING_LINK,
   AI_SEARCH_ALERT_STREAK,
 };

@@ -265,7 +265,8 @@ async function deleteWorkspaceData(workspaceId, counts = {}) {
   await _del(counts, 'workspaceMembers', WorkspaceMember, { workspaceId });
   await _del(counts, 'clientSubscriptions', ClientSubscription, { workspaceId });
   // GA4 / Bing links and IndexNow rows of the workspace's sites, before the
-  // sites go (ints SPEC decision 12). Never throws.
+  // sites go (ints SPEC decision 12), and the workspace's Publish jobs,
+  // records and connections (pub/SPEC.md). Never throws.
   await integrationsPurge.deleteWorkspaceIntegrations(workspaceId, counts);
   await _del(counts, 'sites', Site, { workspaceId });
   await _del(counts, 'gscPeriodStats', GscPeriodStat, { workspaceId });
@@ -317,8 +318,9 @@ async function deleteOrgData(orgId, counts = {}) {
   // Google when another org's connection shares the account). Never throws.
   counts.gscGrantRevoked = await gscPurge.revokeOrgGrant(orgId);
   await _del(counts, 'gscConnections', GscConnection, { organizationId: orgId });
-  // GA4 (Google grant revoked first) and Bing connections, plus any link or
-  // IndexNow row still marked with the org (ints SPEC decision 12). Never throws.
+  // GA4 (Google grant revoked first) and Bing connections, plus any link,
+  // IndexNow or Publish row still marked with the org (ints SPEC decision 12,
+  // pub/SPEC.md). Never throws.
   await integrationsPurge.deleteOrgIntegrations(orgId, counts);
   await _del(counts, 'invites', Invite, { organizationId: orgId });
   await _del(counts, 'orgMembers', OrgMember, { organizationId: orgId });

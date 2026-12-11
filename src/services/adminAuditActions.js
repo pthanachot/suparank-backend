@@ -69,6 +69,11 @@ const ADMIN_AUDIT_ACTIONS = Object.freeze({
   NEWSLETTER_ARCHIVE_PUBLISH: 'admin.newsletter.archive_publish',
   NEWSLETTER_IMAGE_UPLOAD: 'admin.newsletter.image_upload',
   NEWSLETTER_IMAGE_DELETE: 'admin.newsletter.image_delete',
+  // Publish monitor (pub/SPEC.md D17): the SupaRank team runs the provider
+  // checks, acknowledges a reason, or marks a new platform version as tested.
+  PUBLISHING_MONITOR_RUN: 'admin.publishing.monitor_run',
+  PUBLISHING_REASON_ACKNOWLEDGE: 'admin.publishing.reason_acknowledge',
+  PUBLISHING_VERSION_VERIFY: 'admin.publishing.version_verify',
 });
 
 module.exports = ADMIN_AUDIT_ACTIONS;

@@ -170,6 +170,43 @@ const HEALTH_ITEM_CAP = 100; // items returned per signal; `count` is the true t
 
 const OFFBOARDING_STATES = ['winding_down', 'suspending', 'suspended', 'restoring', 'purging'];
 
+// Publish provider monitor alerts (pub/SPEC.md D17): opsAlert keys
+// publish.<provider>.<reasonId>. They get their own card, not "Provider keys".
+const PUBLISH_ALERT_KEY = /^publish\./;
+const isPublishAlert = (a) => !!a && typeof a.key === 'string' && PUBLISH_ALERT_KEY.test(a.key);
+const PUBLISH_LEVEL_RANK = { ok: 0, watch: 1, action_required: 2 };
+
+/**
+ * The publishing card: the exact count of open publish.* alerts and the
+ * provider monitor levels ({ provider, level, lastRunAt }, worst first is
+ * `worstLevel`, null before the first run). A watch or action_required
+ * level from the 10 minute checks (status page, connections) counts before
+ * the first full run: it comes with an open alert. Both reads only with a
+ * live database connection: without one a query waits for it and never ends.
+ */
+async function _publishingSignal(publishAlerts) {
+  const mongoose = require('mongoose');
+  const out = { count: publishAlerts.length, items: publishAlerts, worstLevel: null, providers: [] };
+  if (mongoose.connection.readyState !== 1) return out;
+  try {
+    const [count, rows] = await Promise.all([
+      require('../models/OpsAlert').countDocuments({ status: 'open', key: PUBLISH_ALERT_KEY }),
+      require('../models/PublishProviderStatus').find({}).select('provider level lastRunAt').lean(),
+    ]);
+    out.count = count;
+    out.providers = (rows || [])
+      .filter((r) => r && typeof r.provider === 'string')
+      .map((r) => ({ provider: r.provider, level: PUBLISH_LEVEL_RANK[r.level] !== undefined ? r.level : 'ok', lastRunAt: r.lastRunAt || null }));
+    const ranLevels = out.providers.filter((p) => p.lastRunAt || p.level !== 'ok').map((p) => p.level);
+    out.worstLevel = ranLevels.length
+      ? ranLevels.reduce((w, l) => (PUBLISH_LEVEL_RANK[l] > PUBLISH_LEVEL_RANK[w] ? l : w), 'ok')
+      : null;
+  } catch (e) {
+    console.error(`[health-board] publishing signal failed (non-fatal): ${e && e.message}`);
+  }
+  return out;
+}
+
 /**
  * White-label health board: the platform-wide problem signals an operator needs
  * to watch. Each signal returns an EXACT `count` (countDocuments, unbounded) and
@@ -210,6 +247,8 @@ async function getHealthBoard() {
     // QA R9 item 2: open ops alerts (never throws, [] without a database).
     require('./opsAlert').listOpen(),
   ]);
+  const credentialAlerts = openAlerts.filter((a) => !isPublishAlert(a));
+  const publishingIntegrations = await _publishingSignal(openAlerts.filter(isPublishAlert));
 
   return {
     generatedAt: new Date(),
@@ -228,11 +267,15 @@ async function getHealthBoard() {
     agenciesOffboarding: { count: nOffboarding, items: offboarding },
     // QA R9 item 2: AI provider keys refused or failing (services/opsAlert),
     // plus the backend key check's own verdict. Causes and counts only.
+    // Publishing monitor alerts are left out: they have their own card.
     providerCredentials: {
-      count: openAlerts.length,
-      items: openAlerts,
+      count: credentialAlerts.length,
+      items: credentialAlerts,
       backendOpenRouter: require('./credentialProbe').openRouterProbe.getStatus(),
     },
+    // Publish provider monitor (pub/SPEC.md D17): open publish.* alerts and
+    // the worst provider level. Details on the admin Publishing page.
+    publishingIntegrations,
   };
 }
 

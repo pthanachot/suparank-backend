@@ -1,18 +1,24 @@
 /**
  * Deletion helpers for the GA4, Bing Webmaster Tools and IndexNow integrations
- * (ints/SPEC.md decision 12).
+ * (ints/SPEC.md decision 12) and Publish (pub/SPEC.md: PublishConnection with
+ * its encrypted credentials, PublishRecord, PublishJob).
  *
  *   deleteSiteIntegrations(siteId)            a site was deleted: its Ga4SiteLink,
  *                                             BingSiteLink, IndexNowConfig and
  *                                             IndexNowSubmission rows go
  *   deleteWorkspaceIntegrations(workspaceIds) the same for every site of the
  *                                             workspace(s) (one id or an array),
- *                                             plus their IndexNowClaim rows
+ *                                             plus their IndexNowClaim rows and
+ *                                             their Publish jobs, records and
+ *                                             connections
  *   deleteOrgIntegrations(orgId)              account / org deletion: every row
  *                                             above for the org, plus the org's
  *                                             Ga4Connection (Google grant revoked
  *                                             first, shared-account rule) and
  *                                             BingConnection (encrypted API key)
+ *
+ * Publish credentials are deleted, not revoked at the provider: a purge must
+ * not wait on customer sites, and the encrypted copy is the only one we hold.
  *
  * None of them throws: a deletion must not stop half way because one
  * collection failed. Errors are logged and returned in counts.errors; a re-run
@@ -36,6 +42,9 @@ const MODEL_PATHS = {
   IndexNowClaim: '../models/IndexNowClaim',
   Ga4Connection: '../models/Ga4Connection',
   BingConnection: '../models/BingConnection',
+  PublishJob: '../models/PublishJob',
+  PublishRecord: '../models/PublishRecord',
+  PublishConnection: '../models/PublishConnection',
 };
 
 /** The mongoose model `name`, or null when it is not defined in this build. */
@@ -61,6 +70,9 @@ const SITE_MODELS = [...LINK_MODELS, ...INDEXNOW_MODELS];
 // workspace + host, not by site: a sibling Site on the same host still relies
 // on them, so they go with the workspace or org only, never with one site.
 const CLAIM_MODELS = ['IndexNowClaim'];
+// Publish rows are per workspace (a connection is one client site of one
+// workspace), never per Site. Jobs go first so nothing new is sent.
+const PUBLISH_MODELS = ['PublishJob', 'PublishRecord', 'PublishConnection'];
 
 // counts keys, one per collection.
 const COUNT_KEYS = {
@@ -71,6 +83,9 @@ const COUNT_KEYS = {
   IndexNowClaim: 'indexNowClaims',
   Ga4Connection: 'ga4Connections',
   BingConnection: 'bingConnections',
+  PublishJob: 'publishJobs',
+  PublishRecord: 'publishRecords',
+  PublishConnection: 'publishConnections',
 };
 
 // ─── helpers ──────────────────────────────────────────────────────────────
@@ -189,6 +204,7 @@ async function deleteWorkspaceIntegrations(workspaceIds, counts = {}) {
   if (siteIds.length) or.push({ siteId: { $in: siteIds } });
   await _deleteRows(counts, SITE_MODELS, { $or: or });
   await _deleteRows(counts, CLAIM_MODELS, { workspaceId: { $in: wsIds } });
+  await _deleteRows(counts, PUBLISH_MODELS, { workspaceId: { $in: wsIds } });
   return counts;
 }
 
@@ -199,6 +215,8 @@ async function deleteWorkspaceIntegrations(workspaceIds, counts = {}) {
  *   - the IndexNow config and log of the org's workspaces and sites (rows of a
  *     workspace that now belongs to another org stay with it), and the
  *     IndexNow send claims of the org's current workspaces,
+ *   - the Publish jobs, records and connections of the org's workspaces (the
+ *     same moved-workspace rule),
  *   - the Ga4Connection (Google grant revoked first) and the BingConnection.
  * counts.ga4GrantRevoked is revokeGa4Grant's result. Never throws.
  */
@@ -221,11 +239,11 @@ async function deleteOrgIntegrations(orgId, counts = {}) {
   if (sites.length) ownRows.push({ siteId: { $in: sites.map((s) => s._id) } });
   await _deleteRows(counts, LINK_MODELS, { $or: ownRows });
 
-  // IndexNow rows (and sites) still marked with this org whose workspace now
-  // belongs to another org (moved) are that org's now: keep them.
+  // IndexNow and Publish rows (and sites) still marked with this org whose
+  // workspace now belongs to another org (moved) are that org's now: keep them.
   const movedAway = await _lookup(counts, 'movedLookup', async () => {
     const rowWs = [...sites.map((s) => s.workspaceId)];
-    for (const name of INDEXNOW_MODELS) {
+    for (const name of [...INDEXNOW_MODELS, ...PUBLISH_MODELS]) {
       const Model = _model(name);
       if (Model) rowWs.push(...(await Model.distinct('workspaceId', { organizationId: org })));
     }
@@ -243,6 +261,13 @@ async function deleteOrgIntegrations(orgId, counts = {}) {
   if (ownSiteIds.length) indexNowRows.push({ siteId: { $in: ownSiteIds } });
   await _deleteRows(counts, INDEXNOW_MODELS, { $or: indexNowRows });
   if (wsIds.length) await _deleteRows(counts, CLAIM_MODELS, { workspaceId: { $in: wsIds } });
+  // Publish: the org's workspaces, plus rows still marked with the org whose
+  // workspace did not move to another org.
+  const publishRows = [
+    movedAway.length ? { organizationId: org, workspaceId: { $nin: movedAway } } : { organizationId: org },
+  ];
+  if (wsIds.length) publishRows.push({ workspaceId: { $in: wsIds } });
+  await _deleteRows(counts, PUBLISH_MODELS, { $or: publishRows });
 
   counts.ga4GrantRevoked = await revokeGa4Grant(org);
   await _deleteRows(counts, ['Ga4Connection', 'BingConnection'], { organizationId: org });

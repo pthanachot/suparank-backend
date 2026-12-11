@@ -55,6 +55,14 @@ const MATRIX = [
   ['sitemap', 'read', true, true, true, true, false],
   ['sitemap', 'manage', true, true, false, false, false],
   ['sitemap', 'use', true, true, true, false, false],
+
+  // Publish (pub/SPEC.md D5): read the Publish pages, manage connections
+  // (connect, settings, test, disconnect), use = send articles. Editors send
+  // drafts; live and scheduled publishing for editors is a per-connection
+  // opt-in (PublishConnection.editorsCanPublish), checked in the service.
+  ['publish', 'read', true, true, true, true, false],
+  ['publish', 'manage', true, true, false, false, false],
+  ['publish', 'use', true, true, true, false, false],
 ];
 
 const ROLE_NAMES = ['owner', 'admin', 'editor', 'viewer', 'client'];

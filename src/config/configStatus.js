@@ -44,6 +44,12 @@ function configStatus() {
     opsAlertRecipientsConfigured: require('../services/opsAlert').configuredRecipients().length > 0,
     chatgptSearchKeyConfigured: present('CHATGPT_API_KEY'),
     serperKeyConfigured: present('SERPER_API_KEY'),
+    // Publish (pub/SPEC.md D6): the OAuth / app sign-in methods appear only
+    // when both the client id and the secret are set. Paste methods need none.
+    publishHubspotOAuth: present('HUBSPOT_CLIENT_ID') && present('HUBSPOT_CLIENT_SECRET'),
+    publishWebflowOAuth: present('WEBFLOW_CLIENT_ID') && present('WEBFLOW_CLIENT_SECRET'),
+    publishShopifyOAuth: present('SHOPIFY_CLIENT_ID') && present('SHOPIFY_CLIENT_SECRET'),
+    publishWixApp: present('WIX_APP_ID') && present('WIX_APP_SECRET'),
   };
 }
 

@@ -5,12 +5,14 @@ const Organization = require('../models/Organization');
 const Subscription = require('../models/Subscription');
 const UsageTracker = require('../models/UsageTracker');
 const CreditTransaction = require('../models/CreditTransaction');
-const { clearTierCache, getOrgTierConfig, getTierConfig } = require('../services/tierService');
+const ProcessedWebhookEvent = require('../models/ProcessedWebhookEvent');
+const { invalidateOrgEntitlement, getOrgTierConfig, getTierConfig, LIVE_STATUSES, TERMINAL_STATUSES } = require('../services/tierService');
 const { applyLocksForOrg } = require('../services/downgradeService');
 const lifecycleService = require('../services/lifecycleService');
 const creditService = require('../services/creditService');
 const trackerScheduleService = require('../services/trackerScheduleService');
 const { getPlanFromPriceId, EXTRA_SEAT_PRICE_SET } = require('../config/stripePrices');
+const { appUrl } = require('../config/appUrl');
 const { getPackById } = require('../config/creditPacks');
 const { applyCustomTemplate } = require('./emailPortalController');
 const { sendEmail } = require('../utils/emailService');
@@ -37,9 +39,65 @@ function formatEmailDate(d) {
   return new Date(d).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
 }
 
+// The subscription line item: the item whose price maps to a plan. A seat
+// add-on item can sit first in items.data after a plan swap (BIL-10), so
+// items.data[0] is not reliable once seats are sold.
+function planItem(stripeSub) {
+  const items = stripeSub?.items?.data || [];
+  return items.find((it) => getPlanFromPriceId(it?.price?.id)) || items[0];
+}
+
+// Stripe event time as a Date, or null when the event carries none.
+function eventTime(event) {
+  return typeof event?.created === 'number' ? new Date(event.created * 1000) : null;
+}
+
+// D31 ordering: true when this event is older than the last one applied.
+function isStaleEvent(sub, event) {
+  const at = eventTime(event);
+  return Boolean(at && sub?.lastStripeEventAt && at < new Date(sub.lastStripeEventAt));
+}
+
+function markEventApplied(sub, event) {
+  const at = eventTime(event);
+  if (!at) return;
+  if (!sub.lastStripeEventAt || at > new Date(sub.lastStripeEventAt)) sub.lastStripeEventAt = at;
+}
+
+// Basil and later API versions moved invoice.subscription under
+// parent.subscription_details (BIL-8). Read both.
+function invoiceSubscriptionId(invoice) {
+  const raw = invoice?.parent?.subscription_details?.subscription ?? invoice?.subscription;
+  if (!raw) return null;
+  return typeof raw === 'string' ? raw : raw.id || null;
+}
+
+// Ops alert for billing states a human must look at. Logged loudly and kept in
+// the org's audit trail. Never throws.
+function billingAlert(organizationId, kind, meta) {
+  console.error(`[billing-alert] ${kind} org=${organizationId || 'unknown'}`, meta);
+  if (!organizationId) return;
+  try {
+    auditService.record({
+      organizationId,
+      userId: null,
+      actorEmail: 'stripe',
+      action: 'billing.alert',
+      resource: 'billing',
+      meta: { kind, ...meta },
+    });
+  } catch { /* audit must never break the webhook */ }
+}
+
 // Send a triggerable-template email to the org owner. Never throws —
 // email failure must not break webhook processing. Respects the owner's
 // emailNotifications preference and skips if template resolution fails.
+//
+// D14 / BIL-13: these are SupaRank's own emails about the owner's SupaRank
+// plan (payment confirmed, payment failed, subscription canceled). They are
+// always platform-branded and sent from the platform sender: no orgId goes to
+// applyCustomTemplate or sendEmail, so an agency brand or sender never
+// carries SupaRank's receipts and dunning.
 async function notifyOrgOwner(organizationId, triggerId, data) {
   try {
     if (getSettings().emailNotificationsEnabled === false) return;
@@ -49,15 +107,47 @@ async function notifyOrgOwner(organizationId, triggerId, data) {
 
     const emailOptions = {
       to: owner.email,
-      orgId: organizationId, // Phase 11 sender identity
       data: { userName: owner.profile?.name || 'there', ...data },
     };
-    await applyCustomTemplate(triggerId, emailOptions, organizationId);
+    await applyCustomTemplate(triggerId, emailOptions, null);
     if (!emailOptions.subject) return;
     await sendEmail(emailOptions);
     console.log(`[email] ${triggerId} email sent to ${owner.email} for org=${organizationId}`);
   } catch (err) {
     console.error(`[email] Failed to send ${triggerId} email for org=${organizationId}:`, err.message);
+  }
+}
+
+/**
+ * D19: the scheduled account deletion could not finish at the period end
+ * because the user still owns an org that other people use. Platform email
+ * (the user owns an org, so D14 resolves to the platform brand). Never throws.
+ */
+async function notifyDeletionBlocked(owner, orgs) {
+  try {
+    if (!owner?.email) return;
+    const { htmlEscape } = require('../utils/htmlEscape');
+    const names = orgs.map((o) => o?.name).filter(Boolean).slice(0, 5);
+    const list = names.length
+      ? `<ul style="color: #555;">${names.map((n) => `<li>${htmlEscape(n)}</li>`).join('')}</ul>`
+      : '';
+    await sendEmail({
+      to: owner.email,
+      subject: 'We could not delete your account',
+      html: `
+          <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px;">
+            <h2 style="color: #111; margin-bottom: 16px;">Your account was not deleted</h2>
+            <p style="color: #555;">Your plan has ended. Your account is still scheduled for deletion.</p>
+            <p style="color: #555;">You own an organization that other people still use.</p>
+            ${list}
+            <p style="color: #555;">Transfer ownership or remove its members. Then delete your account again from Settings.</p>
+            <p style="color: #555;">To keep your account, cancel the deletion under Settings, Security.</p>
+            <p style="color: #555;"><a href="${appUrl()}/settings">Open Settings</a></p>
+          </div>
+        `,
+    });
+  } catch (err) {
+    console.error(`[auto-delete] blocked-deletion notice failed for user=${owner?._id}:`, err.message);
   }
 }
 
@@ -78,39 +168,74 @@ const handleWebhook = async (req, res) => {
     return res.status(400).json({ error: 'Webhook signature verification failed' });
   }
 
+  // D31 idempotency: an event already processed is acknowledged and skipped.
+  // Recorded only AFTER its handler succeeds (mark-after-success, like the
+  // Connect webhook): a handler throw answers 500 unrecorded so Stripe retries.
+  const eventId = typeof event?.id === 'string' && event.id ? event.id : null;
+  if (eventId) {
+    try {
+      const seen = await ProcessedWebhookEvent.findOne({ eventId }).select('_id').lean();
+      if (seen) return res.json({ received: true, duplicate: true });
+    } catch (err) {
+      // A failed lookup must not drop the event: every handler below is
+      // idempotent on its own (upserts by id, ordering guard, deduped history).
+      console.error('[webhook] processed-event lookup failed:', err.message);
+    }
+  }
+
   try {
     switch (event.type) {
       case 'checkout.session.completed':
-        await handleCheckoutCompleted(event.data.object);
+        await handleCheckoutCompleted(event.data.object, event);
         break;
 
       case 'customer.subscription.created':
       case 'customer.subscription.updated':
-        await handleSubscriptionUpdated(event.data.object);
+        await handleSubscriptionUpdated(event.data.object, event);
         break;
 
       case 'customer.subscription.deleted':
-        await handleSubscriptionDeleted(event.data.object);
+        await handleSubscriptionDeleted(event.data.object, event);
         break;
 
       case 'invoice.payment_succeeded':
-        await handlePaymentSucceeded(event.data.object);
+        await handlePaymentSucceeded(event.data.object, event);
         break;
 
       case 'invoice.payment_failed':
-        await handlePaymentFailed(event.data.object);
+        await handlePaymentFailed(event.data.object, event);
         break;
 
       default:
         console.log(`Unhandled event type: ${event.type}`);
     }
-
-    res.json({ received: true });
   } catch (error) {
+    // A ValidationError is permanent: retrying the same payload fails the
+    // same way for 3 days. Acknowledge it and raise an ops alert instead.
+    if (error?.name === 'ValidationError') {
+      billingAlert(error.organizationId || null, 'webhook_validation_error', {
+        eventId, type: event.type, message: error.message,
+      });
+      await recordProcessed(eventId, event.type);
+      return res.json({ received: true, error: 'validation' });
+    }
     console.error(`Webhook handler error for ${event.type}:`, error);
-    res.status(500).json({ error: 'Webhook handler failed' });
+    return res.status(500).json({ error: 'Webhook handler failed' });
   }
+
+  await recordProcessed(eventId, event.type);
+  res.json({ received: true });
 };
+
+async function recordProcessed(eventId, type) {
+  if (!eventId) return;
+  try {
+    await ProcessedWebhookEvent.markProcessed(eventId, type, null);
+  } catch (err) {
+    // Not fatal: a redelivery reprocesses idempotently.
+    console.error('[webhook] failed to record processed event:', err.message);
+  }
+}
 
 // ─── HELPERS ─────────────────────────────────────────────────
 
@@ -142,7 +267,7 @@ async function resolveOrgId(metadata) {
 
 // ─── EVENT HANDLERS ───────────────────────────────────────────
 
-async function handleCheckoutCompleted(session) {
+async function handleCheckoutCompleted(session, event = null) {
   // One-time credit-pack purchase. Branch EARLY and return — this fulfillment
   // path is entirely separate from the subscription path below and must never
   // fall through into subscription logic (no Subscription upsert, no plan credits).
@@ -173,7 +298,7 @@ async function handleCheckoutCompleted(session) {
     expand: ['default_payment_method'],
   });
 
-  const subItem = stripeSub.items.data[0];
+  const subItem = planItem(stripeSub);
   const priceId = subItem?.price?.id;
   const planId = getPlanFromPriceId(priceId);
 
@@ -184,35 +309,76 @@ async function handleCheckoutCompleted(session) {
 
   const paymentMethod = stripeSub.default_payment_method;
 
+  // BIL-2: never silently replace a different subscription that is still
+  // live in Stripe. Checkout refuses a second subscription (SUBSCRIPTION_EXISTS),
+  // so reaching this means a race or a session made outside the app. The new,
+  // paid subscription is tracked; the old one is flagged for a human, who
+  // decides about cancelling or refunding it.
+  const existing = await Subscription.findOne({ organizationId }).select('stripeSubscriptionId status').lean();
+  if (existing?.stripeSubscriptionId && existing.stripeSubscriptionId !== subscriptionId
+      && LIVE_STATUSES.includes(existing.status)) {
+    billingAlert(organizationId, 'duplicate_live_subscription', {
+      tracked: existing.stripeSubscriptionId,
+      trackedStatus: existing.status,
+      replacedBy: subscriptionId,
+    });
+  }
+
+  const checkoutStatus = stripeSub.status;
+  const pastDueFields = checkoutStatus === 'past_due'
+    ? { pastDueSince: new Date() }
+    : { pastDueSince: null };
+  // D31 / R3-4: the ordering mark compares customer.subscription.* events of
+  // the tracked subscription only. Checkout reads live state, so it never
+  // advances the mark (a later-processed, earlier subscription event would be
+  // skipped with its side effects). It resets the mark when the row switches
+  // to a new subscription.
+  const switching = Boolean(existing?.stripeSubscriptionId && existing.stripeSubscriptionId !== subscriptionId);
+  const orderingUpdate = switching ? { lastStripeEventAt: null } : null;
+
   await Subscription.findOneAndUpdate(
     { organizationId },
     {
-      organizationId,
-      userId: userId || undefined,
-      stripeCustomerId: customerId,
-      stripeSubscriptionId: subscriptionId,
-      planId,
-      status: stripeSub.status,
-      currentPeriodStart: parseStripeDate(subItem?.current_period_start || stripeSub.current_period_start),
-      currentPeriodEnd: parseStripeDate(subItem?.current_period_end || stripeSub.current_period_end),
-      cancelAtPeriodEnd: stripeSub.cancel_at_period_end,
-      defaultPaymentMethod: paymentMethod?.card
-        ? {
-            brand: paymentMethod.card.brand,
-            last4: paymentMethod.card.last4,
-            expMonth: paymentMethod.card.exp_month,
-            expYear: paymentMethod.card.exp_year,
-          }
-        : undefined,
+      $set: {
+        organizationId,
+        userId: userId || undefined,
+        stripeCustomerId: customerId,
+        stripeSubscriptionId: subscriptionId,
+        planId,
+        status: checkoutStatus,
+        ...pastDueFields,
+        ...(orderingUpdate || {}),
+        currentPeriodStart: parseStripeDate(subItem?.current_period_start || stripeSub.current_period_start),
+        currentPeriodEnd: parseStripeDate(subItem?.current_period_end || stripeSub.current_period_end),
+        cancelAtPeriodEnd: stripeSub.cancel_at_period_end,
+        defaultPaymentMethod: paymentMethod?.card
+          ? {
+              brand: paymentMethod.card.brand,
+              last4: paymentMethod.card.last4,
+              expMonth: paymentMethod.card.exp_month,
+              expYear: paymentMethod.card.exp_year,
+            }
+          : undefined,
+      },
     },
     { upsert: true, new: true }
   );
 
-  clearTierCache();
+  // The tier may have changed: tier, host -> entitlement and brand caches go
+  // together, so a tenant host follows the new plan at once (D5).
+  invalidateOrgEntitlement(organizationId);
   // Re-evaluate resource locks for the new tier (unlocks on upgrade)
   applyLocksForOrg(organizationId).catch((err) =>
     console.error(`[downgradeService] checkout lock error for org=${organizationId}:`, err.message)
   );
+  // R3-4: re-arm trackers the Free scan gate unscheduled as soon as the paid
+  // plan is active, whatever order the subscription events arrive in.
+  // Idempotent and fire-and-forget, like the subscription.updated path.
+  if (checkoutStatus === 'active' || checkoutStatus === 'trialing') {
+    trackerScheduleService.rearmTrackersForOrg(organizationId).catch((err) =>
+      console.error(`[tracker] re-arm error for org=${organizationId}:`, err.message)
+    );
+  }
 
   // Grant subscription credits for the new plan. Phase 7: use the idempotent
   // monthly grant (rollover 0 for a brand-new subscriber) so the expiry is the
@@ -221,7 +387,13 @@ async function handleCheckoutCompleted(session) {
   try {
     const { config } = await getOrgTierConfig(organizationId);
     if (config?.creditsPerMonth) {
-      const r = await creditService.grantMonthlyCreditsIfDue(organizationId, config.creditsPerMonth);
+      // BIL-12: the grant period follows the billing anchor, not the
+      // calendar month, so the 1st-of-month cron does not grant again.
+      const anchor = creditService.resolveBillingAnchor(
+        parseStripeDate(subItem?.current_period_start || stripeSub.current_period_start),
+        parseStripeDate(subItem?.current_period_end || stripeSub.current_period_end),
+      );
+      const r = await creditService.grantMonthlyCreditsIfDue(organizationId, config.creditsPerMonth, { anchor });
       console.log(`[credits] Checkout grant org=${organizationId}: ${r.granted ? r.amount : r.reason}`);
     }
   } catch (err) {
@@ -311,39 +483,83 @@ function cleanSurface(raw) {
   return typeof raw === 'string' && /^[a-z0-9][a-z0-9-]{0,39}$/.test(raw) ? raw : null;
 }
 
-async function handleSubscriptionUpdated(stripeSub) {
+async function handleSubscriptionUpdated(stripeSub, event = null) {
   let sub = await Subscription.findOne({
     stripeSubscriptionId: stripeSub.id,
   });
 
-  const priceId = stripeSub.items.data[0]?.price?.id;
+  const priceId = planItem(stripeSub)?.price?.id;
   const planId = getPlanFromPriceId(priceId);
 
-  // If no local record, try to create one by resolving org from subscription metadata
+  if (sub) {
+    // D31 ordering: an older event (Stripe retry or reordering) must not
+    // overwrite newer state.
+    if (isStaleEvent(sub, event)) {
+      console.log(`[webhook] skipped stale ${event?.type} for sub=${stripeSub.id}`);
+      return;
+    }
+    // A canceled Stripe subscription never comes back. A late update that
+    // still says active must not resurrect the paid tier.
+    if (TERMINAL_STATUSES.includes(sub.status) && !TERMINAL_STATUSES.includes(stripeSub.status)) {
+      console.log(`[webhook] ignored ${stripeSub.status} update for ended sub=${stripeSub.id}`);
+      return;
+    }
+  }
+
+  // No row tracks this subscription id: find the org's row (by metadata, else
+  // by Stripe customer) and decide whether this subscription may take it.
+  let repointed = false;
   if (!sub) {
     const organizationId = await resolveOrgId(stripeSub.metadata);
-    if (organizationId && planId) {
+    const customerId = typeof stripeSub.customer === 'string' ? stripeSub.customer : stripeSub.customer?.id;
+    if (!planId) return;
+    const row = organizationId
+      ? await Subscription.findOne({ organizationId })
+      : await Subscription.findOne({ stripeCustomerId: customerId });
+    if (!row && !organizationId) return;
+
+    if (row && row.stripeSubscriptionId && row.stripeSubscriptionId !== stripeSub.id) {
+      // BIL-2: the org row already tracks another subscription. Only a new,
+      // live subscription may take over a row whose subscription ended.
+      // Anything else is acknowledged and flagged (it used to build a second
+      // row, fail on the unique organizationId index and return 500 for days).
+      if (LIVE_STATUSES.includes(row.status) || TERMINAL_STATUSES.includes(stripeSub.status)) {
+        billingAlert(row.organizationId, 'untracked_subscription_event', {
+          tracked: row.stripeSubscriptionId,
+          trackedStatus: row.status,
+          eventSubscription: stripeSub.id,
+          eventStatus: stripeSub.status,
+        });
+        return;
+      }
+      console.log(`Re-pointing subscription row org=${row.organizationId} ${row.stripeSubscriptionId} -> ${stripeSub.id}`);
+      row.stripeSubscriptionId = stripeSub.id;
+      row.lastStripeEventAt = null;
+      row.canceledAt = undefined;
+      if (customerId) row.stripeCustomerId = customerId;
+      sub = row;
+      repointed = true;
+    } else if (row) {
+      row.stripeSubscriptionId = stripeSub.id;
+      if (customerId && !row.stripeCustomerId) row.stripeCustomerId = customerId;
+      sub = row;
+      console.log(`Matched subscription row: org=${sub.organizationId} sub=${stripeSub.id}`);
+    } else {
       sub = new Subscription({
         organizationId,
-        stripeCustomerId: typeof stripeSub.customer === 'string' ? stripeSub.customer : stripeSub.customer?.id,
+        stripeCustomerId: customerId,
         stripeSubscriptionId: stripeSub.id,
         planId,
         status: stripeSub.status,
         surface: cleanSurface(stripeSub.metadata?.surface),
       });
       console.log(`Creating missing subscription record: org=${organizationId} sub=${stripeSub.id}`);
-    } else {
-      // Fallback: try finding via stripeCustomerId on existing subscription records
-      const customerId = typeof stripeSub.customer === 'string' ? stripeSub.customer : stripeSub.customer?.id;
-      const existingSub = await Subscription.findOne({ stripeCustomerId: customerId });
-      if (!existingSub || !planId) return;
-      sub = existingSub;
-      console.log(`Matched subscription via stripeCustomerId: org=${sub.organizationId} sub=${stripeSub.id}`);
     }
   }
 
-  // Detect plan change for credit pro-rating
-  const oldPlanId = sub.planId;
+  // Detect plan change for credit pro-rating. A row taken over by a new
+  // subscription is a new start, not a plan change (checkout grants it).
+  const oldPlanId = repointed ? null : sub.planId;
   const isPlanChange = planId && oldPlanId && planId !== oldPlanId;
   // Snapshot pre-update values so the audit entry only records meaningful
   // transitions (Stripe fires this event on renewals, seat syncs, and
@@ -361,8 +577,11 @@ async function handleSubscriptionUpdated(stripeSub) {
     if (s) sub.surface = s;
   }
 
-  const subItem = stripeSub.items.data[0];
+  const subItem = planItem(stripeSub);
+  // D31: every Stripe status is stored as is (the enum accepts them all).
+  // D4: past_due keeps the paid tier during the dunning grace (tierService).
   sub.status = stripeSub.status;
+  markEventApplied(sub, event);
   sub.currentPeriodStart = parseStripeDate(subItem?.current_period_start || stripeSub.current_period_start);
   sub.currentPeriodEnd = parseStripeDate(subItem?.current_period_end || stripeSub.current_period_end);
   sub.cancelAtPeriodEnd = stripeSub.cancel_at_period_end;
@@ -418,9 +637,16 @@ async function handleSubscriptionUpdated(stripeSub) {
     }
   }
 
-  await sub.save();
-  clearTierCache();
-  // Re-evaluate resource locks for the new tier (locks on downgrade, unlocks on upgrade)
+  try {
+    await sub.save();
+  } catch (err) {
+    if (err?.name === 'ValidationError') err.organizationId = sub.organizationId;
+    throw err;
+  }
+  invalidateOrgEntitlement(sub.organizationId);
+  // Re-evaluate resource locks for the new tier (locks on downgrade, unlocks on
+  // upgrade). D4: active -> past_due resolves to the same paid tier, so this
+  // changes nothing during dunning.
   if (sub.organizationId) {
     applyLocksForOrg(sub.organizationId).catch((err) =>
       console.error(`[downgradeService] subscription update lock error for org=${sub.organizationId}:`, err.message)
@@ -457,10 +683,18 @@ async function handleSubscriptionUpdated(stripeSub) {
         const periodStart = parseStripeDate(subItem?.current_period_start || stripeSub.current_period_start);
 
         if (periodEnd && periodStart) {
-          const totalDays = Math.max(1, (periodEnd - periodStart) / (1000 * 60 * 60 * 24));
-          const daysRemaining = Math.max(0, (periodEnd - Date.now()) / (1000 * 60 * 60 * 24));
-          const proRatedCredits = Math.ceil(newConfig.creditsPerMonth * (daysRemaining / totalDays));
-          await creditService.grantSubscriptionCredits(sub.organizationId, proRatedCredits, periodEnd);
+          // BIL-12: pro-rate over the current MONTHLY credit cycle (monthly
+          // anniversaries of the billing anchor), not the whole Stripe period
+          // (a year on yearly plans), and stamp that cycle so the monthly
+          // grant does not add a second allocation days later.
+          const now = new Date();
+          const cycle = creditService.billingCycle(creditService.resolveBillingAnchor(periodStart, periodEnd), now);
+          const totalMs = Math.max(1, cycle.end - cycle.start);
+          const remainingMs = Math.max(0, cycle.end - now);
+          const proRatedCredits = Math.ceil(newConfig.creditsPerMonth * (remainingMs / totalMs));
+          await creditService.grantSubscriptionCredits(sub.organizationId, proRatedCredits, cycle.rolloverExpiry, {
+            periodKey: cycle.key,
+          });
           console.log(`[credits] Plan change: granted ${proRatedCredits} pro-rated credits for org=${sub.organizationId}`);
         } else {
           await creditService.grantSubscriptionCredits(sub.organizationId, newConfig.creditsPerMonth, periodEnd || null);
@@ -493,19 +727,22 @@ async function handleSubscriptionUpdated(stripeSub) {
   console.log(`Subscription updated: sub=${stripeSub.id} status=${stripeSub.status}`);
 }
 
-async function handleSubscriptionDeleted(stripeSub) {
+async function handleSubscriptionDeleted(stripeSub, event = null) {
   const sub = await Subscription.findOne({
     stripeSubscriptionId: stripeSub.id,
   });
   if (!sub) return;
 
+  // Deletion is terminal and always applies, even when an update event with
+  // a later timestamp was processed first.
   sub.status = 'canceled';
+  markEventApplied(sub, event);
   sub.canceledAt = sub.canceledAt || new Date();
   sub.purchasedExtraSeats = 0;
   sub.stripeExtraSeatItemId = null;
   await sub.save();
 
-  clearTierCache();
+  invalidateOrgEntitlement(sub.organizationId);
   // Lock excess resources — org falls back to free tier
   applyLocksForOrg(sub.organizationId).catch((err) =>
     console.error(`[downgradeService] subscription delete lock error for org=${sub.organizationId}:`, err.message)
@@ -557,9 +794,21 @@ async function handleSubscriptionDeleted(stripeSub) {
     if (org?.ownerId) {
       const owner = await User.findById(org.ownerId);
       if (owner && owner.status === 'pending_deletion') {
-        // Same scrub as an immediate self-service deletion (D5, V-BS-11).
-        await require('../services/accountDeletion').finalizeAccountDeletion(owner);
-        console.log(`[auto-delete] Account deleted for pending_deletion user=${owner._id} org=${sub.organizationId}`);
+        try {
+          // Same scrub as an immediate self-service deletion (D5, V-BS-11).
+          await require('../services/accountDeletion').finalizeAccountDeletion(owner);
+          console.log(`[auto-delete] Account deleted for pending_deletion user=${owner._id} org=${sub.organizationId}`);
+        } catch (err) {
+          if (err?.code !== 'OWNS_ORGANIZATIONS') throw err;
+          // D19: people joined one of the owner's orgs while the deletion
+          // waited for the period end. Nothing was deleted. Tell the owner
+          // and keep a trail for support.
+          billingAlert(sub.organizationId, 'account_deletion_blocked', {
+            userId: String(owner._id),
+            orgs: (err.orgs || []).map((o) => ({ id: String(o.id), reasons: o.reasons })),
+          });
+          await notifyDeletionBlocked(owner, err.orgs || []);
+        }
       }
     }
   } catch (err) {
@@ -570,10 +819,11 @@ async function handleSubscriptionDeleted(stripeSub) {
 }
 
 async function handlePaymentSucceeded(invoice) {
-  if (!invoice.subscription) return;
+  const subscriptionId = invoiceSubscriptionId(invoice);
+  if (!subscriptionId) return;
 
   const sub = await Subscription.findOne({
-    stripeSubscriptionId: invoice.subscription,
+    stripeSubscriptionId: subscriptionId,
   });
   if (!sub) return;
 
@@ -606,9 +856,11 @@ async function handlePaymentSucceeded(invoice) {
       if (config?.creditsPerMonth) {
         // Expiry is the monthly rollover window computed inside the service — NOT
         // the invoice period end (which for a yearly plan is a year out).
+        // BIL-12: anchored on the billing cycle, like checkout and the cron.
         const r = await creditService.grantMonthlyCreditsIfDue(
           sub.organizationId,
           config.creditsPerMonth,
+          { anchor: creditService.resolveBillingAnchor(sub.currentPeriodStart, sub.currentPeriodEnd) },
         );
         console.log(`[credits] Renewal grant org=${sub.organizationId}: ${r.granted ? `${r.amount} (+${r.rolledOver} rollover)` : r.reason}`);
       }
@@ -629,18 +881,37 @@ async function handlePaymentSucceeded(invoice) {
     });
   }
 
-  console.log(`Invoice saved: ${invoice.id} for sub=${invoice.subscription}`);
+  console.log(`Invoice saved: ${invoice.id} for sub=${subscriptionId}`);
 }
 
-async function handlePaymentFailed(invoice) {
-  if (!invoice.subscription) return;
+// Statuses where the subscription still owes money (the dunning email is due).
+const STILL_FAILING = ['past_due', 'unpaid', 'incomplete'];
+
+async function handlePaymentFailed(invoice, event = null) {
+  const subscriptionId = invoiceSubscriptionId(invoice);
+  if (!subscriptionId) return;
 
   const sub = await Subscription.findOne({
-    stripeSubscriptionId: invoice.subscription,
+    stripeSubscriptionId: subscriptionId,
   });
   if (!sub) return;
 
-  sub.status = 'past_due';
+  // BIL-8: an invoice event no longer forces 'past_due'. A retried or late
+  // payment_failed used to flip a recovered subscription back to past_due.
+  // The current status is read from Stripe instead (reconcile from state);
+  // customer.subscription.updated carries the transition too.
+  let liveStatus = null;
+  try {
+    const stripeSub = await stripe.subscriptions.retrieve(subscriptionId);
+    liveStatus = stripeSub?.status || null;
+  } catch (err) {
+    console.error(`[webhook] could not re-read sub=${subscriptionId} on payment_failed:`, err.message);
+  }
+  if (liveStatus && !(TERMINAL_STATUSES.includes(sub.status) && !TERMINAL_STATUSES.includes(liveStatus))) {
+    sub.status = liveStatus;
+  }
+  // R3-4: an invoice event never advances the D31 ordering mark (only
+  // customer.subscription.* events compare against it).
 
   // Save failed invoice to history
   const exists = sub.paymentHistory.some((p) => p.invoiceId === invoice.id);
@@ -659,20 +930,39 @@ async function handlePaymentFailed(invoice) {
   }
 
   await sub.save();
-  clearTierCache();
+  // unpaid (dunning over) drops the paid tier, so entitlement caches go too.
+  invalidateOrgEntitlement(sub.organizationId);
 
-  // Payment failed notification via triggerable template.
-  // Invariant I1: tenant-facing links use the org's custom domain when active
-  const baseUrl = await require('../services/domainService').resolveBaseUrl(sub.organizationId);
+  // The dunning email goes out only while the subscription still owes money
+  // (a recovered card gets no "Payment failed" mail). When Stripe could not be
+  // read, send it: a missed dunning notice costs more than a late one.
+  if (liveStatus && !STILL_FAILING.includes(liveStatus)) {
+    console.log(`Payment failed but sub=${subscriptionId} is ${liveStatus} now: no dunning email`);
+    return;
+  }
+
+  // D14 / BIL-13: platform-branded email about the SupaRank plan, so the link
+  // is the platform billing page (FRONTEND_URL), not the agency's domain.
   await notifyOrgOwner(sub.organizationId, 'payment_failed', {
     planName: formatPlanName(sub.planId),
     retryDate: invoice.next_payment_attempt
       ? formatEmailDate(parseStripeDate(invoice.next_payment_attempt))
       : 'soon',
-    updatePaymentUrl: `${baseUrl}/settings/billing`,
+    updatePaymentUrl: `${appUrl()}/settings/billing`,
   });
 
-  console.log(`Payment failed: sub=${invoice.subscription}`);
+  console.log(`Payment failed: sub=${subscriptionId}`);
 }
 
-module.exports = { handleWebhook, handleCheckoutCompleted, fulfillCreditPackPurchase };
+module.exports = {
+  handleWebhook,
+  handleCheckoutCompleted,
+  fulfillCreditPackPurchase,
+  // exported for tests
+  handleSubscriptionUpdated,
+  handleSubscriptionDeleted,
+  handlePaymentFailed,
+  handlePaymentSucceeded,
+  invoiceSubscriptionId,
+  _stripe: stripe,
+};

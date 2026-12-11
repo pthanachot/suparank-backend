@@ -16,6 +16,42 @@ const Sitemap = require('../models/Sitemap');
 const { ACTIVE_ACTIONS, CHAT_RESERVE_TOKENS } = require('../config/creditCosts');
 const { resolveCredits, agentRunCostShape, FREE_SAMPLE_POOL_CREDITS, INLINE_EDIT_PRICE_KEY, inlineEditCredits, REPLY_ONLY_PRICE_KEY, replyOnlyChatCredits } = require('../config/creditRules');
 const creditService = require('../services/creditService');
+const { pinnedOrgId, refuseOutsidePin } = require('../utils/orgPin');
+
+// BIL-7 / C12: fields a redacted reader never gets. Prices, the plan's
+// marketing name and the white-label / SaaS switches say what the agency buys
+// from SupaRank and for how much. The remaining limits stay: the app gates
+// features on them for every role.
+const REDACTED_CONFIG_FIELDS = ['monthlyPrice', 'yearlyPrice', 'extraSeatPrice', 'displayName', 'custom', 'description', 'stripePriceIds'];
+
+function redactConfig(config) {
+  if (!config) return config;
+  const out = { ...config };
+  for (const k of REDACTED_CONFIG_FIELDS) delete out[k];
+  return out;
+}
+
+/**
+ * BIL-7 / C12 / D35: who gets the redacted tier-info. Clients and viewers see
+ * their workspaces, not the agency's SupaRank plan, prices or org-wide usage.
+ * Fails closed: anything other than an active, unlocked admin or editor is
+ * redacted. D35: a workspace-scoped ('assigned') admin or editor is NOT
+ * redacted. They spend the org's credits, so they keep the balance and the
+ * quota numbers the editor pre-flights against (see isPlanHiddenReader).
+ */
+function isRedactedReader(membership) {
+  if (!membership) return true;
+  if (membership.status !== 'active' || membership.locked === true) return true;
+  return !(membership.role === 'admin' || membership.role === 'editor');
+}
+
+/**
+ * D35: a workspace-scoped admin or editor never receives prices, plan names
+ * or Stripe ids, even though they keep the balance and usage.
+ */
+function isPlanHiddenReader(membership) {
+  return !!membership && membership.accessScope === 'assigned';
+}
 
 /**
  * GET /api/org/tier-info?orgId=...
@@ -34,6 +70,11 @@ const getTierInfo = async (req, res) => {
     if (orgId !== undefined && typeof orgId !== 'string') {
       return res.status(400).json({ error: 'Invalid orgId' });
     }
+
+    // D36: a tenant-pinned session (D11) reads only the pinned org. With no
+    // orgId it defaults to the pinned org, never the personal org.
+    orgId = pinnedOrgId(req, orgId);
+    if (orgId && refuseOutsidePin(req, res, orgId)) return;
 
     // If no orgId supplied, try personal org
     if (!orgId) {
@@ -68,6 +109,8 @@ const getTierInfo = async (req, res) => {
     // tier-info also serves viewers/clients (tier + usage), so we don't 403 them
     // here — we redact the ORG credit balance below instead of exposing it.
     let canViewOrgCredits = isOwner;
+    let redacted = false;
+    let planHidden = false;
     if (!isOwner) {
       const membership = await OrgMember.findOne({
         organizationId: orgId,
@@ -76,14 +119,15 @@ const getTierInfo = async (req, res) => {
       if (!membership) {
         return res.status(403).json({ error: 'Not a member of this organization' });
       }
-      canViewOrgCredits = membership.status === 'active'
-        && (membership.role === 'admin' || membership.role === 'editor');
+      redacted = isRedactedReader(membership);
+      canViewOrgCredits = !redacted;
+      planHidden = !redacted && isPlanHiddenReader(membership);
     }
 
     const { tier, config } = await tierService.getOrgTierConfig(orgId);
 
     if (!config) {
-      return res.json({ tier, config: null, usage: {} });
+      return res.json({ ...(redacted ? { redacted: true } : {}), tier, config: null, usage: {} });
     }
 
     // ── Gather usage data ──
@@ -102,10 +146,10 @@ const getTierInfo = async (req, res) => {
       UsageTracker.getUsage(orgId, 'lifetime'),
     ]);
 
-    // Extra seats from active subscription
+    // Extra seats from the paid subscription (D4: past_due in grace still pays)
     const sub = await Subscription.findOne({
       organizationId: orgId,
-      status: { $in: ['active', 'trialing'] },
+      ...tierService.paidStatusQuery(),
     }).lean();
     const extraSeats = sub?.purchasedExtraSeats || 0;
 
@@ -282,8 +326,29 @@ const getTierInfo = async (req, res) => {
     const servedConfig = tier === 'free' && config && config.aiTrackerRefreshInterval
       ? { ...config, aiTrackerRefreshInterval: 'manual' }
       : config;
+
+    if (redacted) {
+      // C12: { redacted: true, tier, features... } with no prices, plan name or
+      // org usage. creditBalance is the reader's own sample pool only (the org
+      // pools are already null above); freeQuotaSlots are the reader's own.
+      return res.json({
+        redacted: true,
+        tier,
+        config: redactConfig(servedConfig),
+        usage: {},
+        creditBalance,
+        freeQuotaSlots,
+        creditCosts,
+        creditCostShapes,
+        disabledCommands,
+      });
+    }
+
     res.json({
-      tier, config: servedConfig, usage, creditBalance, freeQuotaSlots,
+      tier,
+      // D35: assigned admins/editors get the limits, not prices or plan name.
+      config: planHidden ? redactConfig(servedConfig) : servedConfig,
+      usage, creditBalance, freeQuotaSlots,
       creditCosts, creditCostShapes, disabledCommands,
     });
   } catch (err) {
@@ -296,4 +361,9 @@ const getTierInfo = async (req, res) => {
   }
 };
 
-module.exports = { getTierInfo };
+module.exports = {
+  getTierInfo,
+  _isRedactedReader: isRedactedReader,
+  _isPlanHiddenReader: isPlanHiddenReader,
+  _redactConfig: redactConfig,
+};

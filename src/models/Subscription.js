@@ -1,5 +1,11 @@
 const mongoose = require('mongoose');
 
+// Every status Stripe can put on a subscription.
+const SUBSCRIPTION_STATUSES = [
+  'active', 'canceled', 'past_due', 'trialing', 'incomplete',
+  'unpaid', 'paused', 'incomplete_expired',
+];
+
 const subscriptionSchema = new mongoose.Schema(
   {
     organizationId: {
@@ -29,11 +35,21 @@ const subscriptionSchema = new mongoose.Schema(
       ],
       required: true,
     },
+    // D31: every Stripe subscription status. Missing values ('unpaid' at the
+    // end of dunning) used to make sub.save() throw, so the webhook answered
+    // 500 for days and the row stayed past_due.
     status: {
       type: String,
-      enum: ['active', 'canceled', 'past_due', 'trialing', 'incomplete'],
+      enum: SUBSCRIPTION_STATUSES,
       default: 'active',
     },
+    // D4: when the row entered past_due. The dunning grace (tierService) is
+    // measured from here, so a subscription Stripe leaves past_due forever
+    // cannot keep the paid tier forever. Cleared when the status changes.
+    pastDueSince: { type: Date, default: null },
+    // D31 ordering: Stripe `event.created` (ms) of the last subscription or
+    // invoice event applied to this row. Older events are skipped.
+    lastStripeEventAt: { type: Date, default: null },
     // Wave 5 Phase 3 (§9 F4): which in-app surface produced this subscription —
     // the `?src=` on the upgrade link, carried through checkout into Stripe
     // metadata. Stripe keeps it too, but only the AuditLog held it locally and
@@ -48,6 +64,11 @@ const subscriptionSchema = new mongoose.Schema(
     // 'account_deletion' when DELETE /api/users/me set the cancel; cancel-deletion
     // only reverses that one (V-BS-16).
     cancelReason: { type: String, default: null },
+    // D18d: set by an ownership transfer (the billing contact moved to the
+    // new owner). The billing page shows a one-time "Billing contact changed.
+    // Check the payment method." notice while seenAt is empty or older.
+    billingContactChangedAt: { type: Date, default: null },
+    billingContactNoticeSeenAt: { type: Date, default: null },
     purchasedExtraSeats: { type: Number, default: 0 },
     stripeExtraSeatItemId: { type: String, default: null },
     extraSeatsUpdatedAt: { type: Date, default: null },
@@ -74,8 +95,21 @@ const subscriptionSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+// D4: stamp the start of dunning on save paths (webhooks, billing sync).
+// Paths that use findOneAndUpdate set pastDueSince themselves.
+subscriptionSchema.pre('save', function stampPastDueSince() {
+  if (!this.isModified('status')) return;
+  if (this.status === 'past_due') {
+    if (!this.pastDueSince) this.pastDueSince = new Date();
+  } else {
+    this.pastDueSince = null;
+  }
+});
+
 subscriptionSchema.index({ stripeCustomerId: 1 });
 subscriptionSchema.index({ stripeSubscriptionId: 1 }, { unique: true, sparse: true });
 subscriptionSchema.index({ organizationId: 1, status: 1 });
 
-module.exports = mongoose.model('Subscription', subscriptionSchema);
+const Subscription = mongoose.model('Subscription', subscriptionSchema);
+Subscription.SUBSCRIPTION_STATUSES = SUBSCRIPTION_STATUSES;
+module.exports = Subscription;

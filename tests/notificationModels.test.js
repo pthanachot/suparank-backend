@@ -42,11 +42,13 @@ describe('Notification model', () => {
   it('exposes the type enum for the emit service to reuse', () => {
     // QA R9 item 2: 'ops.alert' is the platform-admin alert (services/opsAlert).
     // QA AI Tracker M14 added the two tracker scan types; the sitemap test
-    // report (S14) added the two sitemap types; Publish (pub/SPEC.md D9, D15)
-    // added the three publish types.
+    // report (S14) added the two sitemap types. wl-fix CRT-3 added the
+    // connector-departure notice (services/connectorDeparture). Publish
+    // (pub/SPEC.md D9, D15) added the three publish types.
     assert.deepEqual(Notification.NOTIFICATION_TYPES, [
       'analysis.ready', 'analysis.failed', 'content.locked', 'ops.alert', 'tracker.scan_ready', 'tracker.scan_failed',
-      'sitemap.changes', 'sitemap.crawl_failed', 'publish.succeeded', 'publish.failed', 'publish.connection_broken',
+      'sitemap.changes', 'sitemap.crawl_failed', 'integration.reconnect',
+      'publish.succeeded', 'publish.failed', 'publish.connection_broken',
     ]);
   });
 

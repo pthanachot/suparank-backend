@@ -90,7 +90,19 @@ function buildFrom(fromName, fromEmail) {
  * "Their Name <no-reply@their-domain>"; a custom from-name without a
  * verified domain sends as "Their Name <platform address>". Resolution is
  * fail-open — identity problems fall back to the platform default and the
- * email still goes out.
+ * email still goes out. The tenant From is an address object (EML-1/BRD-7):
+ * a name like 'Smith, Jones & Co' or 'X <a@b.c> (' can never become the
+ * sender address. When the relay refuses the tenant sender at MAIL FROM
+ * (SMTP 5xx), the email is sent once more from the platform address with the
+ * tenant's display name kept (EML-6, R4-6).
+ *
+ * `orgId` also adds Reply-To = the org's brand support email when the org's
+ * custom brand applies and `replyTo` is not given (D15).
+ *
+ * `brandStrict` (set by applyCustomTemplate on client-facing triggers sent
+ * for an org): the org lookup is strict. When it fails, nothing is sent and
+ * a BrandLookupError (code BRAND_LOOKUP_FAILED, retryable) is thrown, so the
+ * caller retries instead of mailing an agency's client From SupaRank.
  *
  * `headers` (optional) adds extra mail headers, e.g. List-Unsubscribe and
  * List-Unsubscribe-Post for the monthly report email (RFC 8058). String
@@ -101,21 +113,45 @@ function buildFrom(fromName, fromEmail) {
  * `messageId` (optional) sets the Message-ID so Brevo webhook events can be
  * matched back to the newsletter send.
  */
-const sendEmail = async ({ to, subject, html, text, fromName, fromEmail, replyTo, orgId, headers, messageId }) => {
+const sendEmail = async ({ to, subject, html, text, fromName, fromEmail, replyTo, orgId, headers, messageId, brandStrict }) => {
   if (!isSingleRecipient(to)) {
     const err = new Error('Refusing to send: recipient must be a single email address');
     err.code = 'INVALID_RECIPIENT';
     console.error('[email] refused a send with an invalid recipient');
     throw err;
   }
-  let from = buildFrom(fromName, fromEmail);
+  const platformFrom = buildFrom(fromName, fromEmail);
+  let from = platformFrom;
+  let tenantSender = false;
+  // EML-6 / R4-6: the From for a retry after the relay refuses the tenant
+  // sender. The tenant's name on the platform's verified address (rung 2 of
+  // the identity ladder): deliverable without their DNS, and never
+  // "SupaRank" on mail to an agency's client (D6).
+  let retryFrom = platformFrom;
+  let effectiveReplyTo = replyTo;
 
   if (orgId) {
     // Lazy require: emailService is a util loaded at boot by many modules;
     // the identity service pulls in brand/tier services.
-    const { resolveSenderIdentity } = require('../services/emailIdentityService');
-    const identity = await resolveSenderIdentity(orgId);
-    if (identity) from = `${identity.fromName} <${identity.fromEmail}>`;
+    const identityService = require('../services/emailIdentityService');
+    let ctx = { identity: null, replyTo: null };
+    if (brandStrict === true) {
+      // Throws a BrandLookupError on a failed lookup: no send.
+      ctx = await identityService.resolveOrgEmailContext(orgId, { strict: true });
+    } else {
+      try {
+        ctx = await identityService.resolveOrgEmailContext(orgId);
+      } catch (err) {
+        console.error('[email] org context failed, using the platform sender:', err.message);
+      }
+    }
+    if (ctx.identity && ctx.identity.fromEmail) {
+      const name = identityService.sanitizeDisplayName(ctx.identity.fromName) || 'Notifications';
+      from = buildFrom(name, ctx.identity.fromEmail);
+      retryFrom = buildFrom(name, identityService.platformFromAddress());
+      tenantSender = true;
+    }
+    if (!effectiveReplyTo && ctx.replyTo) effectiveReplyTo = ctx.replyTo;
   }
 
   // Use privateemail SMTP when sending to support@suparank.ai (SPF workaround).
@@ -160,7 +196,10 @@ const sendEmail = async ({ to, subject, html, text, fromName, fromEmail, replyTo
     ...(textBody && { text: textBody }),
     // One header line, always (newsletter settings validation already refuses
     // line breaks and the characters that would add a second address).
-    ...(replyTo && { replyTo: typeof replyTo === 'string' ? replyTo.replace(/[\r\n]+/g, ' ').trim() : replyTo }),
+    ...(effectiveReplyTo && {
+      replyTo:
+        typeof effectiveReplyTo === 'string' ? effectiveReplyTo.replace(/[\r\n]+/g, ' ').trim() : effectiveReplyTo,
+    }),
     // Brevo adds an open-tracking pixel and rewrites every link through
     // sendibt3.com unless told otherwise. On password resets and verification
     // codes that trades trust for analytics nobody reads: an unfamiliar
@@ -171,24 +210,67 @@ const sendEmail = async ({ to, subject, html, text, fromName, fromEmail, replyTo
     ...(messageId && { messageId }),
   };
 
+  const transport = useSupportTransport ? supportTransporter : transporter;
   try {
-    const transport = useSupportTransport ? supportTransporter : transporter;
     const info = await transport.sendMail(mailOptions);
     console.log(`Email sent to ${maskEmail(to)}: ${info.messageId}`);
     return info;
   } catch (error) {
+    if (tenantSender && !useSupportTransport) {
+      const identityService = require('../services/emailIdentityService');
+      if (identityService.isSenderRejection(error)) {
+        // EML-6: the relay refused the tenant sender (de-authenticated
+        // domain, unregistered sender). Nothing was accepted, so one retry
+        // from the platform address cannot duplicate the email. The tenant
+        // display name stays (retryFrom).
+        console.error(`[email] tenant sender refused (${error.responseCode}); retrying from the platform address`);
+        try {
+          const info = await transport.sendMail({ ...mailOptions, from: retryFrom });
+          console.log(`Email sent to ${maskEmail(to)} from the platform sender: ${info.messageId}`);
+          return info;
+        } catch (retryError) {
+          console.error(`Failed to send email to ${maskEmail(to)}:`, retryError.message);
+          throw retryError;
+        }
+      }
+    }
     console.error(`Failed to send email to ${maskEmail(to)}:`, error.message);
     throw error;
   }
 };
 
 /**
- * Send verification code email
+ * The product name for the hardcoded code-email fallbacks below: the org's
+ * brand when an org is given (account brand, D14), else the platform brand.
+ * Never throws: a lookup failure uses the platform name.
  */
-const sendVerificationCodeEmail = async (email, code) => {
+async function _codeEmailBrandName(orgId) {
+  try {
+    const brandService = require('../services/brandService');
+    const brand = orgId
+      ? (await brandService.getBrandForOrg(orgId)).brand
+      : await brandService.getPlatformBrand();
+    const name = String(brand?.productName || '').replace(/[\r\n]+/g, ' ').trim();
+    if (name) return name;
+  } catch (err) {
+    console.error('[email] brand lookup for code email failed:', err.message);
+  }
+  return 'SupaRank';
+}
+
+/**
+ * Send verification code email.
+ * CONTRACT C1: opts = { orgId, baseUrl } (both optional). orgId brands the
+ * subject and sends through the org's sender identity. baseUrl is accepted
+ * for symmetry with the link emails: a code email carries no link.
+ */
+const sendVerificationCodeEmail = async (email, code, opts = {}) => {
+  const orgId = (opts && opts.orgId) || null;
+  const brandName = await _codeEmailBrandName(orgId);
   return sendEmail({
     to: email,
-    subject: 'Your SupaRank verification code',
+    ...(orgId && { orgId }),
+    subject: `Your ${brandName} verification code`,
     html: `
       <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px;">
         <h2 style="color: #111; margin-bottom: 16px;">Verify your email</h2>
@@ -204,12 +286,16 @@ const sendVerificationCodeEmail = async (email, code) => {
 };
 
 /**
- * Send password reset code email
+ * Send password reset code email.
+ * CONTRACT C1: opts = { orgId, baseUrl } (both optional), as above.
  */
-const sendPasswordResetCodeEmail = async (email, code) => {
+const sendPasswordResetCodeEmail = async (email, code, opts = {}) => {
+  const orgId = (opts && opts.orgId) || null;
+  const brandName = await _codeEmailBrandName(orgId);
   return sendEmail({
     to: email,
-    subject: 'Reset your SupaRank password',
+    ...(orgId && { orgId }),
+    subject: `Reset your ${brandName} password`,
     html: `
       <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px;">
         <h2 style="color: #111; margin-bottom: 16px;">Reset your password</h2>

@@ -59,6 +59,11 @@ function toAuthUser(user, extras = {}) {
     },
     activeWorkspaceId: extras.activeWorkspaceId || user.activeWorkspaceId || null,
     onboardingCompleted: isOnboardingDone(user, onboarding),
+    // wl-fix D13: the account was created through an org invite. The
+    // onboarding gate skips such users and the "not part of any
+    // organization" page reads it. Accounts that predate the field are
+    // backfilled at login (tenantAccess.healOrgOnLogin).
+    joinedViaInvite: user.joinedViaInvite === true,
     pendingEmail: pendingEmailOf(user),
   };
   if (extras.includeCreatedAt) out.createdAt = user.createdAt;

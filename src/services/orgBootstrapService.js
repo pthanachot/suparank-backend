@@ -147,21 +147,53 @@ async function bootstrapNewUser(userId, displayName) {
 }
 
 /**
- * Idempotent self-heal. Guarantees the user has at least one organization.
- * No-op (returns null) if they already own or are an active member of one.
- * Never throws — logs and returns null on failure so callers in hot paths
- * (login, org list) are never broken by a provisioning hiccup.
+ * wl-fix D13: did this account join through an invite? Such accounts are never
+ * given a platform org by the self-heal. `User.joinedViaInvite` is the source
+ * of truth (set at invite signup). Accounts created before that field existed
+ * are inferred from the audit trail of an accepted invite ('member.join' with
+ * meta.via 'invite'), because an accepted Invite row is deleted on accept.
+ * Fails toward "invited" (no bootstrap) on a lookup error: an extra org is the
+ * harm this rule prevents, and the user can still create one explicitly.
+ */
+async function joinedByInvite(userId, user = null) {
+  try {
+    if (user && user.joinedViaInvite === true) return true;
+    const doc = await User.findById(userId).select('joinedViaInvite').lean();
+    if (doc?.joinedViaInvite === true) return true;
+    const AuditLog = require('../models/AuditLog');
+    const joined = await AuditLog.exists({ userId, action: 'member.join', 'meta.via': 'invite' });
+    return Boolean(joined);
+  } catch (err) {
+    console.error(`[orgBootstrap] joinedByInvite lookup failed user=${userId}:`, err.message);
+    return true;
+  }
+}
+
+/**
+ * Idempotent self-heal. Guarantees a SELF-SERVE user has at least one
+ * organization. No-op (returns null) if they already own or are an active
+ * member of one. Never throws: logs and returns null on failure so callers in
+ * hot paths (login, org list) are never broken by a provisioning hiccup.
  *
- * @param {{_id: any, profile?: {name?: string}}} user
+ * Never bootstraps (wl-fix D13, D11, CRT-2):
+ *  - on a verified tenant host (opts.tenantOrgId), and
+ *  - for an account that joined through an invite. When such a user loses
+ *    their last membership they get an empty org list and choose for
+ *    themselves ("Create my own workspace" calls POST /api/organizations).
+ *
+ * @param {{_id: any, profile?: {name?: string}, joinedViaInvite?: boolean}} user
+ * @param {{tenantOrgId?: any}} [opts]
  * @returns {Promise<{org, workspace}|null>} the healed result, or null.
  */
-async function ensureUserHasOrg(user) {
+async function ensureUserHasOrg(user, { tenantOrgId = null } = {}) {
   if (!user?._id) return null;
+  if (tenantOrgId) return null;
   const userId = user._id;
 
   try {
     if (await Organization.exists({ ownerId: userId })) return null;
     if (await OrgMember.exists({ userId, status: 'active' })) return null;
+    if (await joinedByInvite(userId, user)) return null;
     return await bootstrapNewUser(userId, user.profile?.name);
   } catch (err) {
     console.error(`[orgBootstrap] ensureUserHasOrg failed user=${userId}:`, err.message);
@@ -169,4 +201,4 @@ async function ensureUserHasOrg(user) {
   }
 }
 
-module.exports = { bootstrapNewUser, ensureUserHasOrg, grantOrgFreeCredits };
+module.exports = { bootstrapNewUser, ensureUserHasOrg, grantOrgFreeCredits, joinedByInvite };

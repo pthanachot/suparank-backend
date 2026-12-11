@@ -166,7 +166,9 @@ describe('logo resolution ladder', () => {
     brandService.getBrandForOrg = async () => {
       throw new Error('mongo down');
     };
-    const html = await render('welcome', {}, 'org1');
+    // Team mail stays fail-open. Client mail (welcome, member_invite,
+    // monthly_report) refuses instead: see emailBrandStrict.test.js.
+    const html = await render('scan_completed', {}, 'org1');
     assert.match(html, /src="https:\/\/app\.suparank\.ai\/brand\/suparank-mark\.png"/);
     assert.doesNotMatch(html, /\{\{logoUrl\}\}/);
   });
@@ -244,7 +246,8 @@ describe('call-to-action colour', () => {
     brandService.getBrandForOrg = async () => {
       throw new Error('mongo down');
     };
-    const html = await render('welcome', {}, 'org1');
+    // Team mail (fail-open). Client mail refuses: emailBrandStrict.test.js.
+    const html = await render('scan_completed', {}, 'org1');
     assert.match(html, new RegExp(`bgcolor="${BRAND_600}"`));
     assert.doesNotMatch(html, /\{\{primaryColor\}\}/);
   });

@@ -78,6 +78,15 @@ const connectDB = async () => {
     const NewsletterAsset = require('../models/NewsletterAsset');
     await NewsletterAsset.syncIndexes();
     console.log('[db] Newsletter indexes synced');
+    // White-label (D25): the partial unique index on verified sender domains
+    // is what keeps two orgs from verifying the same domain at once.
+    const EmailSenderDomain = require('../models/EmailSenderDomain');
+    await EmailSenderDomain.syncIndexes();
+    // SaaS mode (SAAS-6): the partial unique index allows one OPEN checkout
+    // intent per workspace, so a client can never pay twice for it.
+    const ClientCheckoutIntent = require('../models/ClientCheckoutIntent');
+    await ClientCheckoutIntent.syncIndexes();
+    console.log('[db] White-label indexes synced');
 
     return conn;
   } catch (error) {

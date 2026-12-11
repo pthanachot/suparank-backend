@@ -1,9 +1,19 @@
 const jwt = require('jsonwebtoken');
 
 /**
- * Generate access token (3 day expiry)
+ * wl-fix D11: a session created on a verified tenant host is pinned to that
+ * org. The pin travels in the `tid` claim of both tokens (and in
+ * Session.tenantOrgId, which authenticateToken compares it against). Absent on
+ * platform-host tokens, so their payload is unchanged.
  */
-const generateAccessToken = (user, sessionId) => {
+const tenantClaim = (opts) => (opts && opts.tenantOrgId ? { tid: String(opts.tenantOrgId) } : {});
+
+/**
+ * Generate access token (3 day expiry)
+ * @param {object} [opts]
+ * @param {string|import('mongoose').Types.ObjectId|null} [opts.tenantOrgId]
+ */
+const generateAccessToken = (user, sessionId, opts = {}) => {
   return jwt.sign(
     {
       userId: user._id,
@@ -11,6 +21,7 @@ const generateAccessToken = (user, sessionId) => {
       roles: user.roles,
       sessionId,
       tokenVersion: user.tokenVersion,
+      ...tenantClaim(opts),
     },
     process.env.ACCESS_TOKEN_SECRET,
     { expiresIn: '3d' }
@@ -19,13 +30,15 @@ const generateAccessToken = (user, sessionId) => {
 
 /**
  * Generate refresh token (30 day expiry)
+ * @param {object} [opts] same as generateAccessToken
  */
-const generateRefreshToken = (user, sessionId) => {
+const generateRefreshToken = (user, sessionId, opts = {}) => {
   return jwt.sign(
     {
       userId: user._id,
       sessionId,
       tokenVersion: user.tokenVersion,
+      ...tenantClaim(opts),
     },
     process.env.REFRESH_TOKEN_SECRET,
     {
@@ -38,11 +51,12 @@ const generateRefreshToken = (user, sessionId) => {
 
 /**
  * Generate both tokens
+ * @param {object} [opts] same as generateAccessToken
  */
-const generateTokens = (user, sessionId) => {
+const generateTokens = (user, sessionId, opts = {}) => {
   return {
-    accessToken: generateAccessToken(user, sessionId),
-    refreshToken: generateRefreshToken(user, sessionId),
+    accessToken: generateAccessToken(user, sessionId, opts),
+    refreshToken: generateRefreshToken(user, sessionId, opts),
   };
 };
 
@@ -58,8 +72,15 @@ const generateTokens = (user, sessionId) => {
  *   - same secret/HS256 as a normal access token, so authenticateToken verifies
  *     it unchanged — the `impersonatedBy` claim is what downstream guards key on
  *     (validateAdmin refuses any impersonated session).
+ *   - wl-fix D11 / ISO-10: `opts.tenantOrgId` (the org the support session was
+ *     started for) is carried as the `tid` claim, so the central TENANT_SCOPE
+ *     checks bind the session to that org. authenticateToken checks it against
+ *     the impersonation Session's organizationId.
+ *
+ * @param {object} [opts]
+ * @param {string|import('mongoose').Types.ObjectId|null} [opts.tenantOrgId]
  */
-const generateImpersonationToken = (targetUser, sessionId, impersonatorId, ttlMinutes = 30) => {
+const generateImpersonationToken = (targetUser, sessionId, impersonatorId, ttlMinutes = 30, opts = {}) => {
   return jwt.sign(
     {
       userId: targetUser._id,
@@ -68,6 +89,7 @@ const generateImpersonationToken = (targetUser, sessionId, impersonatorId, ttlMi
       sessionId,
       tokenVersion: targetUser.tokenVersion,
       impersonatedBy: String(impersonatorId),
+      ...tenantClaim(opts),
     },
     process.env.ACCESS_TOKEN_SECRET,
     { expiresIn: `${ttlMinutes}m` }

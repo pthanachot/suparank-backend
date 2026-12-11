@@ -13,24 +13,13 @@
  * On failure: responds 429 with QUOTA_EXCEEDED code + quota details.
  */
 
-const Organization = require('../models/Organization');
 const UsageTracker = require('../models/UsageTracker');
 const UserUsageTracker = require('../models/UserUsageTracker');
 const WorkspaceUsageTracker = require('../models/WorkspaceUsageTracker');
 const tierService = require('../services/tierService');
-const { resolveWorkspacePlanLimits } = require('../services/workspaceQuotaService');
-
-// ─── Resolve org from workspace (handles legacy null organizationId) ─
-
-async function _resolveOrgId(workspace) {
-  if (workspace.organizationId) return workspace.organizationId;
-
-  // Legacy workspace without explicit org — look up the personal org
-  const org = await Organization.findOne({ ownerId: workspace.userId, isPersonal: true })
-    .select('_id')
-    .lean();
-  return org?._id || null;
-}
+// Module object (not destructured) so tests can stub resolveWorkspacePlanLimits.
+const workspaceQuotaService = require('../services/workspaceQuotaService');
+const { ORG_REQUIRED_BODY } = require('./permissions');
 
 // ─── Deny telemetry (Wave 1, §4b quota_denied) ────────────────────
 // Denials were HTTP responses recorded NOWHERE, yet the free→paid "first
@@ -77,11 +66,13 @@ function requireQuota(counterKey, tierLimitKey, tierLimitTypeKey) {
         return next();
       }
 
-      const orgId = await _resolveOrgId(req.workspace);
-      if (!orgId) {
-        // Cannot resolve org — skip quota (graceful degradation)
-        return next();
+      // wl-fix D3: quotas belong to the workspace's org. A legacy org-less
+      // workspace fails CLOSED (it used to skip the quota entirely).
+      if (!req.workspace.organizationId) {
+        denyTelemetry(req, { action: counterKey, limitKey: tierLimitKey, scope: 'org_required' });
+        return res.status(403).json({ ...ORG_REQUIRED_BODY });
       }
+      const orgId = req.workspace.organizationId;
 
       const { tier, config } = await tierService.getOrgTierConfig(orgId);
       if (!config) {
@@ -111,7 +102,8 @@ function requireQuota(counterKey, tierLimitKey, tierLimitTypeKey) {
       // everything below is byte-identical to pre-P17. Enforced even when the ORG
       // limit is unlimited (agency tier) — a client's plan can be stricter.
       let wsQuota = {};
-      const wsLimits = await resolveWorkspacePlanLimits(req.workspace._id);
+      // WSP-5: only the workspace's CURRENT org's client billing caps it.
+      const wsLimits = await workspaceQuotaService.resolveWorkspacePlanLimits(req.workspace._id, { organizationId: req.workspace.organizationId });
       if (wsLimits) {
         const wsPeriod = tierService.getPeriod('monthly'); // AgencyPlan limits are monthly
         const wsLimit = wsLimits[tierLimitKey];

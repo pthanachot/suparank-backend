@@ -38,7 +38,10 @@ const MATRIX = [
   // Keywords
   ['keywords', 'read', true, true, true, true, true],
   ['keywords', 'use', true, true, true, false, false],
-  ['keywords', 'delete', true, true, true, false, false],
+  // MEM-18: matches the v4 policy (permissions.policy 'keywords.deleteHistory',
+  // Admin+ only). Editors may not delete licensed keyword history; the old
+  // editor=true here made the frontend offer a delete that always 403'd.
+  ['keywords', 'delete', true, true, false, false, false],
 
   // Billing
   ['billing', 'manage', true, false, false, false, false],

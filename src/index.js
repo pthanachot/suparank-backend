@@ -414,7 +414,6 @@ if (process.env.NODE_ENV !== 'production') {
 // in dev, manually invoke executeScan or change cronSchedule below.
 const cron = require('node-cron');
 const AiTracker = require('./models/AiTracker');
-const Workspace = require('./models/Workspace');
 const { executeScan } = require('./controllers/aiTrackerController');
 const { resumeQueuedCrawls: resumeQueuedSitemapCrawls, sweepStaleCrawls: sweepStaleSitemapCrawls, runScheduledCrawls: runScheduledSitemapCrawls } = require('./services/sitemapCrawlerService');
 const tierServiceForCron = require('./services/tierService'); // monthly credit grants below
@@ -504,12 +503,12 @@ cron.schedule(cronSchedule, async () => {
     console.log(`[cron] Found ${dueTrackers.length} tracker(s) due for scan`);
 
     await Promise.allSettled(dueTrackers.map(async (tracker) => {
-      const ws = await Workspace.findById(tracker.workspaceId);
-      const userId = ws?.userId?.toString() || null;
       try {
-        // Wave 1 (§4c-1): explicit trigger — userId here is the workspace
-        // owner (credit routing), so derivation would misread cron as manual.
-        await executeScan(tracker._id, userId, { trigger: 'cron' });
+        // Wave 1 (§4c-1): explicit trigger. D1: Workspace.userId is only the
+        // creator, never an authority, so a scheduled scan has no user
+        // (null). executeScan resolves the org from the workspace for credits
+        // and picks recipients through workspaceRecipients.
+        await executeScan(tracker._id, null, { trigger: 'cron' });
       } catch (err) {
         // Per-tracker handler errors are NEVER muted — that's the F4-26 fix.
         // A handler bug would have hidden for days under the old shared
@@ -685,29 +684,26 @@ if (process.env.OUTCOME_SWEEP_ENABLED !== 'false') {
   console.log('[cron] outcome sweep disabled (OUTCOME_SWEEP_ENABLED=false)');
 }
 
-// ─── Tenant domain status re-check (daily) ──────────────────────────────────
-// Advances pending_ssl domains whose Cloudflare cert went active, and demotes
-// active domains whose CNAME no longer points at us. Sequential on purpose —
-// domain counts are small and we'd rather not burst DNS/CF lookups.
-const DomainForCron = require('./models/Domain');
-const domainServiceForCron = require('./services/domainService');
+// ─── Tenant domain + sender domain re-check (daily, 03:00 UTC) ──────────────
+// domainService.recheckDomains (D23/D24/DOM-7): purges pending claims older
+// than 14 days, retries failed Cloudflare deletes, advances pending_ssl,
+// demotes a live domain only after 3 consecutive failed daily checks,
+// recovers failed domains, and emails the org owner on demotion/recovery.
+// emailIdentityService.recheckEmailDomains (C4): re-checks verified sender
+// domains. Both are compare-and-set safe when instances overlap during a
+// deploy. Each runs in its own try so one cannot starve the other
+// (services/tenantDailyJobs.js).
+const tenantDailyJobs = require('./services/tenantDailyJobs');
+let domainRecheckRunning = false;
 cron.schedule(cronSchedule, async () => {
+  if (domainRecheckRunning || require('mongoose').connection.readyState !== 1) return;
+  domainRecheckRunning = true;
   try {
-    const domains = await DomainForCron.find({ status: { $in: ['pending_ssl', 'active'] } });
-    if (domains.length === 0) return;
-    console.log(`[cron] re-checking ${domains.length} tenant domain(s)`);
-
-    for (const domain of domains) {
-      try {
-        await domainServiceForCron.refreshDomainStatus(domain);
-      } catch (err) {
-        console.error(`[cron] domain re-check failed for ${domain.hostname}:`, err.message);
-      }
-    }
-  } catch (err) {
-    console.error('[cron] domain re-check scheduler error:', err.message);
+    await tenantDailyJobs.runDomainRechecks();
+  } finally {
+    domainRecheckRunning = false;
   }
-});
+}, { timezone: 'Etc/UTC' });
 
 // ─── Monthly report email (Report Builder v2) — hourly tick ─────────────────
 // Replaces the 1st-of-month 03:30 job. Every hour at :20 UTC (after the
@@ -789,18 +785,22 @@ cron.schedule('0 4 * * *', async () => {
   }
 }, { timezone: 'Etc/UTC' });
 
-// ─── Phase 18 (DARK): tenant lifecycle — suspend agency orgs whose offboarding
-// grace (30 days) has elapsed. runDueSuspensions() self-gates on the saasMode
-// flag, so this is a silent no-op until Phase 18 launches. Daily at 03:15 UTC.
-const lifecycleServiceForCron = require('./services/lifecycleService');
+// ─── Phase 18 (DARK): tenant lifecycle, daily at 03:15 UTC ──────────────────
+// 1. reconcileMismatched (LIFE-5): re-run reconcile for orgs whose lifecycle
+//    may disagree with their entitlement (a lost reconcile, an admin plan
+//    change). Runs BEFORE the suspension sweep on purpose.
+// 2. runDueSuspensions: suspend agency orgs whose 30-day grace has elapsed.
+// 3. runPrePurgeNotices (LIFE-12): warn owners before the retention purge.
+// Each step self-gates on saasMode (notices also on dataErasure), so this is
+// a silent no-op until Phase 18 launches. Each runs in its own try.
+let lifecycleDailyRunning = false;
 cron.schedule('15 3 * * *', async () => {
+  if (lifecycleDailyRunning) return;
+  lifecycleDailyRunning = true;
   try {
-    const result = await lifecycleServiceForCron.runDueSuspensions();
-    if (result.due > 0) {
-      console.log(`[cron] lifecycle: suspended ${result.suspended}/${result.due} agency org(s) past grace`);
-    }
-  } catch (err) {
-    console.error('[cron] lifecycle suspension scheduler error:', err.message);
+    await tenantDailyJobs.runLifecycleDaily();
+  } finally {
+    lifecycleDailyRunning = false;
   }
 }, { timezone: 'Etc/UTC' });
 

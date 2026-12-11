@@ -15,8 +15,10 @@ const { applyCustomTemplate } = require('./emailPortalController');
 const { appUrl } = require('../config/appUrl');
 const { getSettings } = require('../services/systemSettingsService');
 const authMiddleware = require('../middleware/auth');
-const { bootstrapNewUser, ensureUserHasOrg } = require('../services/orgBootstrapService');
+const { bootstrapNewUser } = require('../services/orgBootstrapService');
 const inviteService = require('../services/inviteService');
+// wl-fix D11-D14: tenant pinning, invite-only tenant signup, account email brand.
+const tenantAccess = require('../services/tenantAccess');
 const newsletterAttribution = require('../services/newsletter/attribution');
 
 /**
@@ -62,7 +64,7 @@ const isActiveStatus = (status) => ACTIVE_STATUSES.includes(status || 'active');
 
 // Default org + workspace provisioning lives in orgBootstrapService:
 //   bootstrapNewUser  — atomic create on signup
-//   ensureUserHasOrg  — idempotent self-heal on login / org list
+//   ensureUserHasOrg  — idempotent self-heal on login (via tenantAccess.healOrgOnLogin) / org list
 
 // ─── Verification codes (D2) ───────────────────────────────────
 
@@ -165,7 +167,8 @@ async function reserveDailyCodeAttempt(email, type) {
 }
 
 const CODE_DAILY_LIMIT_BODY = Object.freeze({
-  error: "This email has used up today's code attempts. Try again tomorrow or contact support@suparank.ai.",
+  // Neutral (RBR-11, AUTH-9): tenant hosts show this too.
+  error: "This email has used up today's code attempts. Try again tomorrow.",
   code: 'CODE_DAILY_LIMIT',
 });
 
@@ -212,23 +215,37 @@ async function consumeCode(email, type, code) {
 // before is re-verifying, not new.
 const isFirstVerification = (user) => !user.lastLogin;
 
-// Fire-and-forget; never blocks or fails the request.
-const sendWelcomeEmail = async (user) => {
+/**
+ * Fire-and-forget; never blocks or fails the request.
+ *
+ * wl-fix D13/D14: the welcome carries the brand, sender and links of
+ * - `orgId` when given (the org whose invite created the account), else
+ * - the account's home org (C2 resolveAccountBrandOrg, with the session's
+ *   verified tenant org when there is one), else the platform.
+ */
+const sendWelcomeEmail = async (user, { orgId = null, tenantOrgId = null } = {}) => {
   try {
     if (getSettings().emailNotificationsEnabled === false) return;
     if (user.preferences?.emailNotifications === false) return;
+    let brandOrgId;
+    let baseUrl;
+    if (orgId) {
+      brandOrgId = String(orgId);
+      baseUrl = await tenantAccess.baseUrlForOrg(brandOrgId);
+    } else {
+      ({ orgId: brandOrgId, baseUrl } = await tenantAccess.accountEmailContext(user, { tenantOrgId }));
+    }
     const emailOptions = {
       to: user.email,
+      ...(brandOrgId ? { orgId: brandOrgId } : {}),
       data: {
         // The name is user-controlled and the body is HTML.
         userName: htmlEscape(user.profile?.name || 'there'),
-        // Welcome links to the platform login: sendWelcomeEmail has no
-        // request context, and the whole template becomes tenant-scoped in
-        // Phase 12 (per-tenant email templates) — solve it there.
-        loginUrl: `${appUrl()}/login`,
+        // Invariant I1: the org's own domain when it has a live one.
+        loginUrl: `${baseUrl || appUrl()}/login`,
       },
     };
-    await applyCustomTemplate('welcome', emailOptions);
+    await applyCustomTemplate('welcome', emailOptions, brandOrgId || null);
     if (!emailOptions.subject) return;
     await emailService.sendEmail(emailOptions);
     console.log(`[email] Welcome email sent user=${user._id}`);
@@ -243,17 +260,19 @@ const sendWelcomeEmail = async (user) => {
  */
 async function sendVerifyLinkEmail(user, token, req) {
   try {
-    // Invariant I1 (Phase 10): a verified tenant domain keeps its links there;
-    // the header is only trusted after a DB match.
-    const base = await require('../services/domainService').resolveBaseUrlFromRequest(req);
+    // Invariant I1 + D14: the account's home org (the request's verified
+    // tenant when this user belongs there) brands the mail and hosts the link.
+    const { orgId, baseUrl: base } = await tenantAccess.accountEmailContext(user, { req });
     const verifyUrl = `${base}/verify-email?token=${encodeURIComponent(token)}`;
     const emailOptions = {
       to: user.email,
+      ...(orgId ? { orgId } : {}),
       data: { userName: htmlEscape(user.profile?.name || 'there'), verifyUrl },
     };
-    await applyCustomTemplate('verify_email_link', emailOptions, null);
+    await applyCustomTemplate('verify_email_link', emailOptions, orgId || null);
     if (!emailOptions.subject) {
-      emailOptions.subject = 'Verify your SupaRank account';
+      // Never name SupaRank in mail sent with an org's brand (D14).
+      emailOptions.subject = orgId ? 'Verify your email address' : 'Verify your SupaRank account';
       emailOptions.html = `
         <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px;">
           <h2 style="color: #111; margin-bottom: 16px;">Verify your email</h2>
@@ -279,11 +298,13 @@ async function sendVerifyLinkEmail(user, token, req) {
  * result, or null when the token is absent/invalid/for another email —
  * callers fall back to the normal bootstrap path in that case.
  */
-const tryAcceptInviteForUser = async (inviteToken, user, invite = null) => {
+const tryAcceptInviteForUser = async (inviteToken, user, invite = null, { tenantOrgId = null } = {}) => {
   if (!inviteToken && !invite) return null;
   try {
     const found = invite || (await inviteService.findValidInvite(inviteToken));
     if (!found || found.email !== user.email) return null;
+    // D11: on a tenant host only that tenant's invites are accepted.
+    if (tenantOrgId && String(found.organizationId) !== String(tenantOrgId)) return null;
     return await inviteService.acceptInvite(found, user);
   } catch (err) {
     console.error(`[auth] Invite acceptance failed for user=${user._id}:`, err.message);
@@ -292,32 +313,98 @@ const tryAcceptInviteForUser = async (inviteToken, user, invite = null) => {
 };
 
 /**
+ * D13: the account was created through an invite. It skips SupaRank's own
+ * onboarding questionnaire and is never given a personal Free org by the
+ * self-heal. Updates the in-memory doc too, so the response built from it
+ * (toAuthUser) already says onboardingCompleted: true.
+ */
+async function markJoinedViaInvite(user) {
+  user.joinedViaInvite = true;
+  if (!user.onboarding) user.onboarding = {};
+  if (!user.onboarding.completed && !user.onboarding.skippedAt) user.onboarding.skippedAt = new Date();
+  try {
+    await User.updateOne(
+      { _id: user._id },
+      { $set: { joinedViaInvite: true, 'onboarding.skippedAt': user.onboarding.skippedAt } }
+    );
+  } catch (err) {
+    console.error(`[auth] Failed to mark invite signup user=${user._id}:`, err.message);
+  }
+}
+
+/**
  * Join the inviting org, else bootstrap a personal org + workspace (which also
  * grants the one-time Free sample pool). Sends the welcome email. Returns the
  * workspace id to make active, or null.
+ *
+ * On a tenant host (tenantOrgId) no personal org is ever created (D11/D12):
+ * signup there only exists through that tenant's invite.
  */
-async function provisionNewAccount(user, { invite = null, inviteToken = null } = {}) {
+async function provisionNewAccount(user, { invite = null, inviteToken = null, tenantOrgId = null } = {}) {
   // Invited users join the inviting org instead of getting their own —
   // no personal org, no stray free workspace (white-label Phase 3).
-  const inviteResult = await tryAcceptInviteForUser(inviteToken, user, invite);
+  const inviteResult = await tryAcceptInviteForUser(inviteToken, user, invite, { tenantOrgId });
   let bootstrapResult = null;
-  if (!inviteResult) {
+  if (inviteResult) {
+    await markJoinedViaInvite(user);
+  } else if (!tenantOrgId) {
     try {
       bootstrapResult = await bootstrapNewUser(user._id, user.profile?.name);
     } catch (err) {
       console.error(`[auth] Failed to bootstrap org/workspace for user=${user._id}:`, err.message);
     }
   }
-  sendWelcomeEmail(user);
+  // D13: the welcome comes from the inviting org (brand, sender, its domain).
+  sendWelcomeEmail(user, inviteResult?.org?._id ? { orgId: inviteResult.org._id } : { tenantOrgId });
   return inviteResult?.workspace?._id || bootstrapResult?.workspace?._id || null;
 }
 
-function createSession(req, user) {
+function createSession(req, user, tenantOrgId = null) {
   return Session.create({
     userId: user._id,
     userAgent: req.headers['user-agent'],
     ip: req.ip,
+    // D11: pinned to the verified tenant host the session was created on.
+    ...(tenantOrgId ? { tenantOrgId } : {}),
   });
+}
+
+/** D11/C11 bodies. */
+const TENANT_ACCESS_DENIED_BODY = Object.freeze({
+  error: 'This account does not have access here. Ask your team for an invite.',
+  code: 'TENANT_ACCESS_DENIED',
+});
+const INVITE_REQUIRED_BODY = Object.freeze({
+  error: 'Accounts here are created by invitation. Ask your team for an invite.',
+  code: 'INVITE_REQUIRED',
+});
+/**
+ * D11b: the request named a tenant host but the lookup failed (database
+ * error, not "no such tenant"). Minting would give an unpinned session on an
+ * agency's domain, so nothing is minted.
+ */
+const TENANT_LOOKUP_FAILED_BODY = Object.freeze({
+  error: 'We could not check this address. Try again in a moment.',
+  code: 'TENANT_LOOKUP_FAILED',
+});
+const EMAIL_NOT_VERIFIED_BODY = Object.freeze({
+  error: 'Please verify your email before logging in',
+  code: 'EMAIL_NOT_VERIFIED',
+});
+
+/**
+ * One body for an unknown email and a wrong password (no account oracle).
+ * AUTH-12: tenant hosts offer no Google button, so a Google-only account there
+ * can only get in by setting a password. The hint is static: it is sent for
+ * every failed login on a tenant host, whatever the account.
+ */
+function invalidCredentialsBody(tenant) {
+  if (!tenant) return { error: 'Invalid email or password', code: 'INVALID_CREDENTIALS' };
+  return {
+    error: 'Invalid email or password. Signed up with Google? Use Forgot password to set a password.',
+    code: 'INVALID_CREDENTIALS',
+    hint: 'GOOGLE_SET_PASSWORD',
+  };
 }
 
 // ─── EMAIL SIGNUP ───────────────────────────────────────────────
@@ -333,16 +420,24 @@ const emailSignup = async (req, res) => {
 
     // D2: proof of the inbox first: a matching invite or a valid code. Nothing
     // is created without one, and the 409 below is only visible to the owner.
+    // D12: on a verified tenant host signup is invite-only, and only that
+    // tenant's invite counts (no code signup, no cross-agency invite).
+    const { tenant, failed: tenantLookupFailed } = await tenantAccess.resolveTenantStrict(req);
+    if (tenantLookupFailed) return res.status(503).json({ ...TENANT_LOOKUP_FAILED_BODY });
+
     let invite = null;
     if (inviteToken) {
       const candidate = await inviteService.findValidInvite(inviteToken);
       if (candidate && candidate.email === email) invite = candidate;
-      else if (!verificationCode) {
+      else if (!verificationCode && !tenant) {
         return res.status(400).json({
           error: 'This invitation has expired or is for another email',
           code: 'INVITE_INVALID',
         });
       }
+    }
+    if (tenant && (!invite || String(invite.organizationId) !== tenant.orgId)) {
+      return res.status(403).json({ ...INVITE_REQUIRED_BODY });
     }
     if (!invite) {
       if (!verificationCode) {
@@ -376,10 +471,11 @@ const emailSignup = async (req, res) => {
     });
     await user.save();
 
-    const activeWorkspaceId = await provisionNewAccount(user, { invite });
+    const tenantOrgId = tenant ? tenant.orgId : null;
+    const activeWorkspaceId = await provisionNewAccount(user, { invite, tenantOrgId });
 
-    const session = await createSession(req, user);
-    const tokens = generateTokens(user, session._id);
+    const session = await createSession(req, user, tenantOrgId);
+    const tokens = generateTokens(user, session._id, { tenantOrgId });
 
     res.status(201).json({
       user: toAuthUser(user, { activeWorkspaceId }),
@@ -414,10 +510,16 @@ const emailLogin = async (req, res) => {
       return res.status(400).json({ error: 'Email and password are required' });
     }
 
+    // Resolved for every attempt (known or unknown email), so it adds no
+    // timing difference between the two. A failed lookup (D11b) stops here,
+    // before anything about the account is checked.
+    const { tenant, failed: tenantLookupFailed } = await tenantAccess.resolveTenantStrict(req);
+    if (tenantLookupFailed) return res.status(503).json({ ...TENANT_LOOKUP_FAILED_BODY });
+
     const user = await User.findOne({ email });
     if (!user) {
       await bcrypt.compare(String(password), await dummyHash());
-      return res.status(401).json({ error: 'Invalid email or password' });
+      return res.status(401).json(invalidCredentialsBody(tenant));
     }
 
     const reserved = user.isLocked() ? null : await reserveLoginAttempt(user._id);
@@ -427,7 +529,7 @@ const emailLogin = async (req, res) => {
 
     const isValid = await user.comparePassword(password);
     if (!isValid) {
-      return res.status(401).json({ error: 'Invalid email or password' });
+      return res.status(401).json(invalidCredentialsBody(tenant));
     }
 
     // Right password: clear the counter the reservation bumped. lastLogin only
@@ -440,15 +542,23 @@ const emailLogin = async (req, res) => {
     }
 
     if (!user.verified) {
-      return res.status(403).json({ error: 'Please verify your email before logging in' });
+      return res.status(403).json({ ...EMAIL_NOT_VERIFIED_BODY });
+    }
+
+    // D11: only after the password proved the account, so membership is never
+    // revealed to someone who does not hold it.
+    if (tenant && !(await tenantAccess.hasTenantAccess(user, tenant.orgId))) {
+      return res.status(403).json({ ...TENANT_ACCESS_DENIED_BODY });
     }
 
     // Self-heal: guarantee the user has an org (covers legacy / failed-bootstrap
-    // accounts). No-op when they already have one.
-    const healed = await ensureUserHasOrg(user);
+    // accounts). Never on a tenant host and never for invite-joined accounts
+    // (CRT-2, D13). No-op when they already have one.
+    const healed = await tenantAccess.healOrgOnLogin(user, { tenant });
 
-    const session = await createSession(req, user);
-    const tokens = generateTokens(user, session._id);
+    const tenantOrgId = tenant ? tenant.orgId : null;
+    const session = await createSession(req, user, tenantOrgId);
+    const tokens = generateTokens(user, session._id, { tenantOrgId });
 
     res.json({
       user: toAuthUser(user, { activeWorkspaceId: healed?.workspace?._id }),
@@ -461,6 +571,38 @@ const emailLogin = async (req, res) => {
 };
 
 // ─── VERIFY EMAIL (token-based) ────────────────────────────────
+
+/**
+ * AUTH-17: the 400 body for a verify link that did not work.
+ * - EMAIL_CHANGE_LINK_EXPIRED: an email-change link that is still on file but
+ *   expired. The change must be requested again in Settings.
+ * - VERIFY_LINK_EXPIRED: an account verification link past its expiry. A new
+ *   link can be requested (resend-verification takes the email address).
+ * - LINK_INVALID: anything else (used, voided or never issued).
+ * Lookup failures fall back to LINK_INVALID.
+ */
+async function expiredLinkBody(token) {
+  const generic = { error: 'Invalid or expired verification token', code: 'LINK_INVALID' };
+  if (typeof token !== 'string' || !/^[a-f0-9]{64}$/i.test(token)) return generic;
+  try {
+    const hash = crypto.createHash('sha256').update(token).digest('hex');
+    if (await User.exists({ pendingEmailTokenHash: hash })) {
+      return {
+        error: 'This email change link has expired. Request the change again in Settings.',
+        code: 'EMAIL_CHANGE_LINK_EXPIRED',
+      };
+    }
+    if (await User.exists({ verificationToken: token, verified: { $ne: true } })) {
+      return {
+        error: 'This verification link has expired. Request a new link.',
+        code: 'VERIFY_LINK_EXPIRED',
+      };
+    }
+  } catch (err) {
+    console.error('Verify link lookup error:', err.message);
+  }
+  return generic;
+}
 
 const verifyEmail = async (req, res) => {
   try {
@@ -485,7 +627,10 @@ const verifyEmail = async (req, res) => {
       if (changed) {
         return res.json({ message: 'Email updated', emailChanged: true });
       }
-      return res.status(400).json({ error: 'Invalid or expired verification token' });
+      // AUTH-17: tell the page which kind of link died, so it can point to the
+      // action that works (Settings for an email change, a new link otherwise).
+      // Only the holder of the 64-hex token learns this.
+      return res.status(400).json(await expiredLinkBody(token));
     }
 
     if (before.verified !== true && isFirstVerification(before)) {
@@ -556,6 +701,16 @@ const sendVerificationCode = async (req, res) => {
     }
     const type = 'signup';
 
+    // D12: a signup code is only for open signup, which tenant hosts do not
+    // offer (an invite proves the inbox without a code). Refused before a code
+    // is issued, so tenant hosts never send platform signup-code mail.
+    // A failed host lookup fails closed (D11b): no code is issued either.
+    const { tenant: codeTenant, failed: codeLookupFailed } = await tenantAccess.resolveTenantStrict(req);
+    if (codeLookupFailed) return res.status(503).json({ ...TENANT_LOOKUP_FAILED_BODY });
+    if (codeTenant) {
+      return res.status(403).json({ ...INVITE_REQUIRED_BODY });
+    }
+
     const issued = await issueCode(email, type);
     if (issued.retryAfter) {
       return res.status(429).json(rateLimitedBody(issued.retryAfter));
@@ -585,6 +740,22 @@ const sendVerificationCode = async (req, res) => {
 
 // ─── FORGOT PASSWORD ───────────────────────────────────────────
 
+/**
+ * The reset-code email, branded and sent for the account's home org (D14,
+ * C1: applyCustomTemplate orgId, sendEmail orgId, fallback opts).
+ */
+async function sendPasswordResetCode(user, code, req) {
+  const { orgId, baseUrl } = await tenantAccess.accountEmailContext(user, { req });
+  const emailOptions = {
+    to: user.email,
+    ...(orgId ? { orgId } : {}),
+    data: { code, expiresIn: '15 minutes' },
+  };
+  await applyCustomTemplate('password_reset', emailOptions, orgId || null);
+  if (emailOptions.subject) return emailService.sendEmail(emailOptions);
+  return emailService.sendPasswordResetCodeEmail(user.email, code, { orgId, baseUrl });
+}
+
 const forgotPassword = async (req, res) => {
   try {
     const lcEmail = String(req.body.email || '').trim().toLowerCase();
@@ -601,14 +772,12 @@ const forgotPassword = async (req, res) => {
     }
 
     // Send only if the user exists, off the request path, so the response
-    // and its timing are the same either way.
+    // and its timing are the same either way. The brand lookup (D14: the
+    // verified tenant host when this user belongs there, else the home org)
+    // runs inside that off-path chain for the same reason.
     const user = await User.findOne({ email: lcEmail }).select('_id email').lean();
     if (user) {
-      const emailOptions = { to: user.email, data: { code: issued.code, expiresIn: '15 minutes' } };
-      applyCustomTemplate('password_reset', emailOptions)
-        .then(() => (emailOptions.subject
-          ? emailService.sendEmail(emailOptions)
-          : emailService.sendPasswordResetCodeEmail(user.email, issued.code)))
+      sendPasswordResetCode(user, issued.code, req)
         .catch((err) => console.error('Failed to send reset email:', err.message));
     }
 
@@ -765,6 +934,12 @@ const googleAuth = async (req, res) => {
       });
     }
 
+    // D11/D12: the verified tenant host this sign-in arrived on, if any.
+    // D11b: a failed lookup mints nothing.
+    const { tenant, failed: tenantLookupFailed } = await tenantAccess.resolveTenantStrict(req);
+    if (tenantLookupFailed) return res.status(503).json({ ...TENANT_LOOKUP_FAILED_BODY });
+    const tenantOrgId = tenant ? tenant.orgId : null;
+
     // D3: the stable subject first, then the primary email.
     let user = await User.findOne({ 'socialAccounts.google.id': googleId });
     if (!user) user = await User.findOne({ email: googleEmail });
@@ -778,6 +953,11 @@ const googleAuth = async (req, res) => {
       }
       if (!isActiveStatus(user.status)) {
         return res.status(403).json({ error: 'This account has been deleted.' });
+      }
+
+      // D11: checked before anything about the account changes.
+      if (tenant && !(await tenantAccess.hasTenantAccess(user, tenantOrgId))) {
+        return res.status(403).json({ ...TENANT_ACCESS_DENIED_BODY });
       }
 
       // Only a Google email equal to the primary email proves it (V-CC-1).
@@ -808,17 +988,31 @@ const googleAuth = async (req, res) => {
       }
       await user.save();
 
-      if (wasUnverified && provesPrimary && isFirstVerification(user)) sendWelcomeEmail(user);
-
       // Existing user clicking an invite link — accept before the org
       // self-heal so the membership (not a fresh personal org) wins.
-      const inviteResult = await tryAcceptInviteForUser(inviteToken, user);
+      const inviteResult = await tryAcceptInviteForUser(inviteToken, user, null, { tenantOrgId });
+
+      // After the invite, so a first verification through an invite gets the
+      // inviting org's welcome (AUTH-2), not the platform's.
+      if (wasUnverified && provesPrimary && isFirstVerification(user)) {
+        sendWelcomeEmail(user, inviteResult?.org?._id ? { orgId: inviteResult.org._id } : { tenantOrgId });
+      }
 
       // Self-heal: guarantee an existing Google user has an org (legacy /
-      // failed-bootstrap accounts). No-op when they already have one.
-      const healedResult = await ensureUserHasOrg(user);
+      // failed-bootstrap accounts). Never on a tenant host and never for
+      // invite-joined accounts (CRT-2, D13). No-op when they already have one.
+      const healedResult = await tenantAccess.healOrgOnLogin(user, { tenant });
       activeWorkspaceId = inviteResult?.workspace?._id || healedResult?.workspace?._id || null;
     } else {
+      // D12: a new account on a tenant host needs that tenant's invite for
+      // this Google address. Checked before the account is created.
+      let tenantInvite = null;
+      if (tenant) {
+        tenantInvite = inviteToken ? await inviteService.findValidInvite(inviteToken) : null;
+        if (!tenantInvite || tenantInvite.email !== googleEmail || String(tenantInvite.organizationId) !== tenantOrgId) {
+          return res.status(403).json({ ...INVITE_REQUIRED_BODY });
+        }
+      }
       isNewUser = true;
       const userId = await getNextUserId();
       user = await User.create({
@@ -834,11 +1028,11 @@ const googleAuth = async (req, res) => {
         // with; a login is not an acquisition.
         acquisition: acquisitionOf(req.body),
       });
-      activeWorkspaceId = await provisionNewAccount(user, { inviteToken });
+      activeWorkspaceId = await provisionNewAccount(user, { inviteToken, invite: tenantInvite, tenantOrgId });
     }
 
-    const session = await createSession(req, user);
-    const tokens = generateTokens(user, session._id);
+    const session = await createSession(req, user, tenantOrgId);
+    const tokens = generateTokens(user, session._id, { tenantOrgId });
 
     res.json({
       user: toAuthUser(user, { activeWorkspaceId }),
@@ -903,14 +1097,40 @@ const refreshToken = async (req, res) => {
       return res.status(401).json({ error: 'Session has been revoked' });
     }
 
-    await Session.updateOne({ _id: session._id }, { $set: { lastActivity: new Date() } });
+    // D11: the tenant pin travels with the session. A token whose claim
+    // disagrees with its session is refused, and a session pinned to one
+    // tenant is never refreshed from another tenant's host. An unpinned
+    // session refreshed on a verified tenant host becomes pinned to it
+    // (pinning only ever narrows what the session can reach).
+    const claim = decoded.tid ? String(decoded.tid) : null;
+    let pinned = session.tenantOrgId ? String(session.tenantOrgId) : null;
+    if (claim !== pinned) {
+      return res.status(401).json({ error: 'Session has been revoked' });
+    }
+    const { tenant, failed: tenantLookupFailed } = await tenantAccess.resolveTenantStrict(req);
+    // D11b: an unpinned session is never refreshed on a host we could not
+    // check (it might be a tenant host). A pinned session keeps its pin, so
+    // refreshing it is safe; only the cross-host check is skipped.
+    if (tenantLookupFailed && !pinned) {
+      return res.status(503).json({ ...TENANT_LOOKUP_FAILED_BODY });
+    }
+    if (tenant && pinned && tenant.orgId !== pinned) {
+      return res.status(401).json({ error: 'Session has been revoked' });
+    }
+    const sessionUpdate = { lastActivity: new Date() };
+    if (tenant && !pinned) {
+      pinned = tenant.orgId;
+      sessionUpdate.tenantOrgId = tenant.orgId;
+    }
+
+    await Session.updateOne({ _id: session._id }, { $set: sessionUpdate });
 
     // Sliding-expiry refresh: issue a fresh refresh token alongside the access
     // token so the refresh-token lifetime renews on every use. (Not full
     // rotation-with-reuse-detection — the old token remains valid until JWT
     // expiry; tracking issued-token nonces in DB would be required for that.)
-    const accessToken = generateAccessToken(user, decoded.sessionId);
-    const newRefreshToken = generateRefreshToken(user, decoded.sessionId);
+    const accessToken = generateAccessToken(user, decoded.sessionId, { tenantOrgId: pinned });
+    const newRefreshToken = generateRefreshToken(user, decoded.sessionId, { tenantOrgId: pinned });
 
     res.json({
       accessToken,

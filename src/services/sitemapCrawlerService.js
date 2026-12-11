@@ -2718,13 +2718,18 @@ async function notifyCrawlOutcome(sitemap, { kind, trigger, stats = null, rows =
     if (kind === 'failed' && trigger !== 'schedule') return;
     const Workspace = require('../models/Workspace');
     const ws = await Workspace.findById(sitemap.workspaceId).select('userId workspaceNumber organizationId').lean();
-    if (!ws || !ws.userId) return;
+    if (!ws) return;
+    // CRT-1 (wl-fix D1): the org owner hears about the workspace's crawls,
+    // never the creator as such (a removed admin or a former owner).
+    const recipient = await require('./workspaceRecipients').recipientUser(ws);
+    if (!recipient) return;
+    const recipientId = recipient._id;
     const name = sitemap.label || hostOf(sitemap.url);
     const link = `/workspace/${ws.workspaceNumber}/sitemap/${sitemap._id}`;
     const notificationService = require('./notificationService');
 
     if (kind === 'failed') {
-      await notificationService.emit({ userId: ws.userId, type: 'sitemap.crawl_failed', title: `Sitemap crawl failed: ${name}`, body: reason || 'Open it to see why and crawl again.', link });
+      await notificationService.emit({ userId: recipientId, type: 'sitemap.crawl_failed', title: `Sitemap crawl failed: ${name}`, body: reason || 'Open it to see why and crawl again.', link });
       return;
     }
 
@@ -2733,12 +2738,12 @@ async function notifyCrawlOutcome(sitemap, { kind, trigger, stats = null, rows =
     if (stats.removedUrls) parts.push(plural(stats.removedUrls, 'removed URL', 'removed URLs'));
     if (stats.errors) parts.push(plural(stats.errors, 'broken URL', 'broken URLs'));
     const summary = parts.join(', ');
-    await notificationService.emit({ userId: ws.userId, type: 'sitemap.changes', title: `Sitemap changes: ${name}`, body: `${summary}. Open it to see the URLs.`, link });
+    await notificationService.emit({ userId: recipientId, type: 'sitemap.changes', title: `Sitemap changes: ${name}`, body: `${summary}. Open it to see the URLs.`, link });
 
     if (trigger !== 'schedule') return;
     // The email goes out on its own: a slow mail server must not hold the
     // crawl's finish (and the org's next queued crawl) back.
-    sendChangeEmail(sitemap, ws, { name, summary, rows, link }).catch((err) => {
+    sendChangeEmail(sitemap, ws, { name, summary, rows, link, recipient }).catch((err) => {
       console.error('[sitemap-crawler] change email failed (non-fatal):', err.message);
     });
   } catch (err) {
@@ -2750,11 +2755,11 @@ async function notifyCrawlOutcome(sitemap, { kind, trigger, stats = null, rows =
  * The scheduled-crawl change email, through the email template system
  * (trigger 'sitemap_changes'): tenant brand, editable in the email portal.
  */
-async function sendChangeEmail(sitemap, ws, { name, summary, rows, link }) {
+async function sendChangeEmail(sitemap, ws, { name, summary, rows, link, recipient = null }) {
   const { getSettings } = require('./systemSettingsService');
   if (getSettings().emailNotificationsEnabled === false) return;
-  const User = require('../models/User');
-  const owner = await User.findById(ws.userId).select('email profile preferences').lean();
+  // CRT-1: the accountable, ACTIVE user (org owner), never Workspace.userId.
+  const owner = recipient || await require('./workspaceRecipients').recipientUser(ws);
   if (!owner || !owner.email || (owner.preferences && owner.preferences.emailNotifications === false)) return;
 
   const orgId = ws.organizationId || sitemap.organizationId || null;

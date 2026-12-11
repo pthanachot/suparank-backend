@@ -16,6 +16,15 @@ const WorkspaceMember = require('../models/WorkspaceMember');
 const Permission = require('../models/Permission');
 const FeatureFlag = require('../models/FeatureFlag');
 const Subscription = require('../models/Subscription');
+// D4: a past_due subscription inside the dunning grace keeps its plan. Only
+// models are loaded by tierService, so this require adds no cycle.
+const tierService = require('../services/tierService');
+
+// SAAS-3 / D27 rule, owned by clientBilling (C5). Loaded lazily: clientBilling
+// pulls in the Stripe and audit services, which must not load with this file.
+function clientLockBlocks(workspace, role) {
+  return require('../services/clientBilling').clientLockBlocks(workspace, role);
+}
 
 // ─── In-memory cache (5-minute TTL) ─────────────────────────────
 
@@ -74,138 +83,196 @@ function _meetsMinimumPlan(userPlanId, minimumPlan) {
 //    OrgMember accessScope 'assigned' → WorkspaceMember role for THIS
 //    workspace, or 403 (no fall-through to legacy paths — an assigned
 //    member's access is exactly their grants, nothing more)
-// 3. Personal workspace (no org): creator → 'owner'
-// 4. Fallback: OrgMember.findMembership(workspace.userId, req.user.userId)
-// 5. Legacy fallback: Workspace.members[] array → 'editor'
-// 6. Sets req.workspace + req.workspaceRole, or 403
+// 3. Legacy org-less workspace: creator → 'owner'
+// 4. Fallback (org-less only): OrgMember.findMembership(workspace.userId, user),
+//    never for accessScope 'assigned'
+// 5. Workspace.members[] is retired and grants nothing (wl-fix D2)
+// 6. Tenant-pinned sessions reach only the tenant org (403 TENANT_SCOPE, D11)
+// 7. Sets req.workspace + req.workspaceRole, or 403
 //
 
-// resolveWorkspaceRole(workspace, userId) — the role-resolution CORE of
-// resolveWorkspaceWithRole, given an ALREADY-FETCHED workspace document.
-// Returns the role string ('owner' | org/ws role | 'editor') or null when the
-// user has no access. Extracted (F1/B1) so routes NOT keyed by workspaceNumber
-// — notably workspaceController.getMembers, keyed by workspace _id — can share
-// the SAME modern OrgMember-based resolution instead of the legacy
-// `members[] OR userId` re-query, which locked out every org-scoped teammate
-// (modern membership lives in OrgMember, not the embedded members[] array).
-async function resolveWorkspaceRole(workspace, userId) {
-  // Org-based workspaces: org role takes priority over ws.userId (creator)
-  // because ownership can be transferred, making the creator a non-owner.
-  if (workspace.organizationId) {
-    const org = await Organization.findById(workspace.organizationId).lean();
-    if (org) {
-      // Org owner = workspace owner
-      if (org.ownerId.equals(userId)) {
-        return 'owner';
-      }
-      const membership = await OrgMember.findMembershipByOrg(
-        workspace.organizationId,
-        userId
-      );
-      if (membership) {
-        if (membership.accessScope === 'assigned') {
-          // Scoped member: role comes from the per-workspace grant. No grant
-          // for this workspace = no access — deliberately do NOT fall through
-          // to the legacy paths below, which could silently widen a scoped
-          // member's access.
-          const wsMembership = await WorkspaceMember.findMembership(
-            workspace._id,
-            userId
-          );
-          return wsMembership ? wsMembership.role : null;
-        }
-        // accessScope 'all' (default): org-wide role, legacy behavior
-        return membership.role;
-      }
-    }
-  }
+// ─── Shared error bodies (wl-fix contract C11) ──────────────────
 
-  // Personal workspace (no org): creator is always owner
-  if (!workspace.organizationId && workspace.userId.equals(userId)) {
-    return 'owner';
-  }
+const ORG_REQUIRED_BODY = Object.freeze({
+  error: 'This workspace is not part of an organization. Move it into an organization to continue.',
+  code: 'ORG_REQUIRED',
+});
+const TENANT_SCOPE_BODY = Object.freeze({
+  error: 'This belongs to another organization. It is not available on this site.',
+  code: 'TENANT_SCOPE',
+});
 
-  // Fallback: OrgMember by ownerId (pre-multi-org records, non-org workspaces only)
-  if (!workspace.organizationId) {
-    const membership = await OrgMember.findMembership(
-      workspace.userId, // ownerId
-      userId
-    );
-    if (membership) {
-      return membership.role;
-    }
-  }
-
-  // Legacy fallback: Workspace.members[] (pre-migration).
-  // Safe to remove after running migrateWorkspaceMembers.js on all environments.
-  const isLegacyMember = workspace.members?.some((m) => m.userId.equals(userId));
-  if (isLegacyMember) {
-    return 'editor';
-  }
-
-  return null;
+/**
+ * wl-fix D11: a session minted on a verified tenant host carries
+ * req.user.tenantOrgId. Anything outside that org is out of scope. An org-less
+ * (legacy) workspace is never inside a tenant. No tenant pin = never outside.
+ */
+function isOutsideTenant(organizationId, tenantOrgId) {
+  if (!tenantOrgId) return false;
+  if (!organizationId) return true;
+  return String(organizationId) !== String(tenantOrgId);
 }
 
-const resolveWorkspaceWithRole = async (req, res, next) => {
-  try {
-    const { workspaceNumber } = req.params;
-    if (!workspaceNumber) {
-      return res.status(400).json({ error: 'Workspace number is required' });
+// resolveWorkspaceRole(workspace, userId, { tenantOrgId }) — the role-resolution
+// CORE of resolveWorkspaceWithRole, given an ALREADY-FETCHED workspace document.
+// Returns the role string ('owner' | org/ws role) or null when the user has no
+// access. Extracted (F1/B1) so routes NOT keyed by workspaceNumber — notably
+// workspaceController, keyed by workspace _id — share the SAME resolution.
+//
+// wl-fix D1/D2: authority comes from the ORG only. Workspace.userId (the
+// creator) grants nothing on an org workspace, and the retired
+// Workspace.members[] array grants nothing anywhere. With a tenant pin, a
+// workspace outside the tenant org resolves to null (fail closed).
+//
+// resolveWorkspaceAccess: the same resolution, plus `orgWide`: true for the
+// org owner and for an OrgMember with accessScope 'all' (never for a
+// per-workspace grant). The export lock exemption (LIFE-3) needs it.
+async function resolveWorkspaceAccess(workspace, userId, { tenantOrgId = null } = {}) {
+  const none = { role: null, orgWide: false };
+  if (!workspace || !userId) return none;
+  if (isOutsideTenant(workspace.organizationId, tenantOrgId)) return none;
+
+  if (workspace.organizationId) {
+    const org = await Organization.findById(workspace.organizationId).lean();
+    if (!org) return none;
+    // Org owner = workspace owner
+    if (org.ownerId && org.ownerId.equals(userId)) {
+      return { role: 'owner', orgWide: true };
     }
-
-    const workspace = await Workspace.findOne({
-      workspaceNumber: Number(workspaceNumber),
-    });
-
-    if (!workspace) {
-      return res.status(404).json({ error: 'Workspace not found' });
+    const membership = await OrgMember.findMembershipByOrg(
+      workspace.organizationId,
+      userId
+    );
+    if (!membership) return none;
+    if (membership.accessScope === 'assigned') {
+      // Scoped member: role comes from the per-workspace grant of THIS org
+      // (a grant left behind by another org never resolves, MEM-10). No grant
+      // for this workspace = no access.
+      const wsMembership = await WorkspaceMember.findMembership(
+        workspace._id,
+        userId,
+        workspace.organizationId
+      );
+      return wsMembership ? { role: wsMembership.role, orgWide: false } : none;
     }
-
-    const role = await resolveWorkspaceRole(workspace, req.user.userId);
-    if (role === null) {
-      return res
-        .status(403)
-        .json({ error: 'You do not have access to this workspace' });
-    }
-
-    // B4: a locked workspace is inaccessible until it's restored. There are two
-    // independent locks, BOTH of which the Workspace model documents as required-
-    // clear for access. Checked AFTER role resolution (a non-member still gets a
-    // generic "no access" and never learns the lock state) and EXEMPTING DELETE —
-    // mirroring lockGuard's "delete a locked resource to free a slot" rule — so a
-    // member can still erase/clean up a locked workspace; every other method blocks.
-    if (req.method !== 'DELETE') {
-      // Downgrade lock (downgradeService owns it): the org's tier dropped below
-      // what this workspace needs. Cleared by upgrading the plan.
-      if (workspace.locked) {
-        return res.status(403).json({
-          error: 'This workspace is locked. Upgrade your plan to regain access.',
-          code: 'WORKSPACE_LOCKED',
-          locked: true,
-        });
-      }
-      // Client-billing lock (Phase 16): the agency-billed ClientSubscription went
-      // past_due/canceled. Cleared automatically by the Connect webhook when the
-      // client pays (reactivation never routes through here); the agency oversees
-      // it via the org-keyed console, not by entering the workspace. Distinct code
-      // so the FE can show a billing CTA rather than an upgrade CTA.
-      if (workspace.clientLocked) {
-        return res.status(403).json({
-          error: 'This workspace is suspended pending payment. Contact your agency to restore access.',
-          code: 'WORKSPACE_CLIENT_LOCKED',
-          locked: true,
-        });
-      }
-    }
-
-    req.workspace = workspace;
-    req.workspaceRole = role;
-    return next();
-  } catch (err) {
-    console.error('[resolveWorkspaceWithRole]', err.message);
-    return res.status(500).json({ error: 'Failed to resolve workspace' });
+    // accessScope 'all' (default): org-wide role
+    return { role: membership.role, orgWide: true };
   }
-};
+
+  // Legacy org-less workspace: the creator is the owner.
+  if (workspace.userId && workspace.userId.equals(userId)) {
+    return { role: 'owner', orgWide: true };
+  }
+
+  // Legacy fallback: OrgMember by ownerId (pre-multi-org records, org-less
+  // workspaces only). An 'assigned' member never widens to this (ISO-3).
+  const membership = await OrgMember.findMembership(
+    workspace.userId, // ownerId
+    userId
+  );
+  if (membership && membership.accessScope !== 'assigned') {
+    return { role: membership.role, orgWide: true };
+  }
+
+  return none;
+}
+
+async function resolveWorkspaceRole(workspace, userId, opts = {}) {
+  return (await resolveWorkspaceAccess(workspace, userId, opts)).role;
+}
+
+/**
+ * LIFE-3 / LIFE-11 / WSP-9: may this caller export a locked workspace? The
+ * org owner and an admin with access to all workspaces may take their data out
+ * of a downgrade-locked or client-locked workspace. Everyone else keeps the
+ * lock (a viewer must not read locked content through the export).
+ */
+function canExportLocked({ role, orgWide }) {
+  return role === 'owner' || (role === 'admin' && orgWide === true);
+}
+
+function makeResolveWorkspaceWithRole({ exportLockExempt = false } = {}) {
+  return async function resolveWorkspaceWithRole(req, res, next) {
+    try {
+      const { workspaceNumber } = req.params;
+      if (!workspaceNumber) {
+        return res.status(400).json({ error: 'Workspace number is required' });
+      }
+
+      const workspace = await Workspace.findOne({
+        workspaceNumber: Number(workspaceNumber),
+      });
+
+      if (!workspace) {
+        return res.status(404).json({ error: 'Workspace not found' });
+      }
+
+      const access = await resolveWorkspaceAccess(workspace, req.user.userId);
+      const { role } = access;
+      if (role === null) {
+        return res
+          .status(403)
+          .json({ error: 'You do not have access to this workspace' });
+      }
+
+      // wl-fix D11: a tenant-pinned session reaches only the tenant org. Checked
+      // after role resolution, so a non-member still gets the generic answer.
+      if (isOutsideTenant(workspace.organizationId, req.user?.tenantOrgId)) {
+        return res.status(403).json({ ...TENANT_SCOPE_BODY });
+      }
+
+      // B4: a locked workspace is inaccessible until it's restored. There are two
+      // independent locks, BOTH of which the Workspace model documents as required-
+      // clear for access. Checked AFTER role resolution (a non-member still gets a
+      // generic "no access" and never learns the lock state) and EXEMPTING DELETE —
+      // mirroring lockGuard's "delete a locked resource to free a slot" rule — so a
+      // member can still erase/clean up a locked workspace; every other method blocks.
+      // LIFE-3: the export route also lets the org owner and 'all' admins take
+      // their data out of a locked workspace (GET only).
+      const exportExempt = exportLockExempt && req.method === 'GET' && canExportLocked(access);
+      if (req.method !== 'DELETE' && !exportExempt) {
+        // Downgrade lock (downgradeService owns it): the org's tier dropped below
+        // what this workspace needs. Cleared by upgrading the plan.
+        if (workspace.locked) {
+          return res.status(403).json({
+            error: 'This workspace is locked. Upgrade your plan to regain access.',
+            code: 'WORKSPACE_LOCKED',
+            locked: true,
+          });
+        }
+        // Client-billing lock (Phase 16): the agency-billed ClientSubscription went
+        // past_due/canceled. Cleared automatically by the Connect webhook when the
+        // client pays. wl-fix D27 (clientBilling.clientLockBlocks): the lock blocks
+        // the external 'client' role only. Agency staff (owner, admin, editor,
+        // viewer) keep access and see a banner (req.workspaceClientLocked, and
+        // clientLocked in the workspace list). Distinct code so the FE can show a
+        // billing CTA rather than an upgrade CTA.
+        if (clientLockBlocks(workspace, role)) {
+          return res.status(403).json({
+            error: 'This workspace is suspended pending payment. Contact your agency to restore access.',
+            code: 'WORKSPACE_CLIENT_LOCKED',
+            locked: true,
+          });
+        }
+      }
+
+      req.workspace = workspace;
+      req.workspaceRole = role;
+      req.workspaceClientLocked = Boolean(workspace.clientLocked);
+      // The owner or an 'all' admin (LIFE-3): the export may include locked
+      // content bodies for them.
+      req.workspaceCanExportLocked = canExportLocked(access);
+      return next();
+    } catch (err) {
+      console.error('[resolveWorkspaceWithRole]', err.message);
+      return res.status(500).json({ error: 'Failed to resolve workspace' });
+    }
+  };
+}
+
+const resolveWorkspaceWithRole = makeResolveWorkspaceWithRole();
+// GET /:workspaceNumber/export only (LIFE-3, LIFE-11, WSP-9).
+const resolveWorkspaceForExport = makeResolveWorkspaceWithRole({ exportLockExempt: true });
 
 // ─── requirePermission(resource, action) ────────────────────────
 //
@@ -274,6 +341,14 @@ function requireFeature(featureKey) {
         return res.status(404).json({ error: 'Feature coming soon' });
       }
 
+      // wl-fix D3: a feature used inside a workspace needs that workspace's org
+      // (plan, credits, quotas). A legacy org-less workspace fails CLOSED here,
+      // which covers every feature-gated AI route, including the ones with no
+      // credit gate in front of them.
+      if (req.workspace && !req.workspace.organizationId) {
+        return res.status(403).json({ ...ORG_REQUIRED_BODY });
+      }
+
       const { conditions } = flag;
 
       // minimumPlan — check the org's subscription
@@ -287,7 +362,7 @@ function requireFeature(featureKey) {
           if (subscription === undefined) {
             subscription = await Subscription.findOne({
               organizationId: orgId,
-              status: { $in: ['active', 'trialing'] },
+              ...tierService.paidStatusQuery(),
             }).lean();
             _setCache(subCacheKey, subscription);
           }
@@ -301,7 +376,7 @@ function requireFeature(featureKey) {
             subscription = personalOrg
               ? await Subscription.findOne({
                   organizationId: personalOrg._id,
-                  status: { $in: ['active', 'trialing'] },
+                  ...tierService.paidStatusQuery(),
                 }).lean()
               : null;
             _setCache(subCacheKey, subscription);
@@ -329,7 +404,12 @@ function requireFeature(featureKey) {
           // No workspace context (e.g. billing routes).
           // If 'owner' is in allowedRoles, verify the user owns at least one org.
           if (conditions.allowedRoles.includes('owner')) {
-            const ownsOrg = await Organization.exists({ ownerId: req.user.userId });
+            // D11/D36: a tenant-pinned session counts only the pinned org.
+            const tenantOrgId = req.user?.tenantOrgId;
+            const ownsOrg = await Organization.exists({
+              ownerId: req.user.userId,
+              ...(tenantOrgId && { _id: tenantOrgId }),
+            });
             if (!ownsOrg) {
               return res
                 .status(403)
@@ -357,8 +437,14 @@ function requireFeature(featureKey) {
 
 module.exports = {
   resolveWorkspaceWithRole,
+  resolveWorkspaceForExport,
   resolveWorkspaceRole,
+  resolveWorkspaceAccess,
+  canExportLocked,
   requirePermission,
   requireFeature,
   clearPermissionCache,
+  isOutsideTenant,
+  ORG_REQUIRED_BODY,
+  TENANT_SCOPE_BODY,
 };

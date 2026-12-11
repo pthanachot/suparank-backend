@@ -9,7 +9,11 @@
  * wind it back down. Confirm re-subscription (or expect to re-suspend) first — see
  * docs/tenant-restore-runbook.md. The dark saasMode flag makes this a no-op.
  *
- * Usage:  node src/scripts/restoreOrg.js <orgId>
+ * Usage:  node src/scripts/restoreOrg.js <orgId> [--from-suspending]
+ *
+ * --from-suspending (LIFE-6): also take over an org held in 'suspending'
+ * (a client subscription cancel that keeps failing). Use it after checking
+ * the org's client subscriptions in the agency's Stripe dashboard.
  */
 
 const mongoose = require('mongoose');
@@ -18,9 +22,11 @@ require('dotenv').config();
 const { restoreSuspendedOrg } = require('../services/restoreService');
 
 async function main() {
-  const orgId = process.argv[2];
+  const args = process.argv.slice(2);
+  const orgId = args.find((a) => !a.startsWith('--'));
+  const allowSuspending = args.includes('--from-suspending');
   if (!orgId) {
-    console.error('Usage: node src/scripts/restoreOrg.js <orgId>');
+    console.error('Usage: node src/scripts/restoreOrg.js <orgId> [--from-suspending]');
     process.exit(2);
   }
 
@@ -29,7 +35,7 @@ async function main() {
   await mongoose.connect(uri, { dbName: process.env.DB_NAME || 'suparank' });
   console.log('Connected to MongoDB');
 
-  const result = await restoreSuspendedOrg(orgId);
+  const result = await restoreSuspendedOrg(orgId, { allowSuspending });
   console.log('\nRestore result:');
   console.log(JSON.stringify(result, null, 2));
 
@@ -45,6 +51,9 @@ async function main() {
     }
   } else {
     console.log(`\n✗ Not restored: ${result.reason || result.skipped}`);
+    if (result.lifecycleStatus === 'suspending') {
+      console.log('  The org is held in suspending. Re-run with --from-suspending to take it over.');
+    }
   }
 
   await mongoose.disconnect();

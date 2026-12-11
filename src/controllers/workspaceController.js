@@ -4,12 +4,32 @@ const Organization = require('../models/Organization');
 const User = require('../models/User');
 const OrgMember = require('../models/OrgMember');
 const WorkspaceMember = require('../models/WorkspaceMember');
-const { resolveWorkspaceRole } = require('../middleware/permissions');
+const {
+  resolveWorkspaceRole,
+  resolveWorkspaceAccess,
+  isOutsideTenant,
+  TENANT_SCOPE_BODY,
+} = require('../middleware/permissions');
+const { can } = require('../middleware/permissions.policy');
 const tierService = require('../services/tierService');
-const creditService = require('../services/creditService');
 const auditService = require('../services/auditService');
 const gscPurge = require('../services/gscPurge');
-const { withLock, LockBusyError } = require('../services/orgLock');
+// Module objects (not destructured) so tests can stub withLock and the
+// teardown / client-billing contracts (wl-fix C5, C6).
+const orgLock = require('../services/orgLock');
+const orgTeardown = require('../services/orgTeardown');
+const clientBilling = require('../services/clientBilling');
+const workspaceRehome = require('../services/workspaceRehome');
+
+const { LockBusyError } = orgLock;
+
+// ISO-19: ids that arrive in a request BODY are checked here (route params go
+// through validateIdParams). Strict 24-hex: mongoose.isValidObjectId also
+// accepts any 12-character string, which then casts to a different id.
+const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
+function isIdString(v) {
+  return typeof v === 'string' && OBJECT_ID_RE.test(v);
+}
 
 /** Audit shorthand for workspace lifecycle events (fire-and-forget). */
 function auditWorkspace(req, organizationId, workspace, action, extraMeta = {}) {
@@ -26,68 +46,102 @@ function auditWorkspace(req, organizationId, workspace, action, extraMeta = {}) 
   });
 }
 
-// ─── GET WORKSPACE (resolve through active org — no ghost creation) ──
+// ─── Shared helpers (wl-fix D1, D2, D3, D11) ─────────────────────
+
+const LEGACY_MEMBERS_BODY = Object.freeze({
+  error: 'Workspace members are now managed in Settings, Members. Invite people from there.',
+  code: 'LEGACY_MEMBERS_RETIRED',
+});
+const RESOURCE_LOCKED_BODY = Object.freeze({
+  error: 'This resource is locked. Upgrade your plan to unlock it.',
+  code: 'RESOURCE_LOCKED',
+  locked: true,
+});
+const CLIENT_LOCKED_BODY = Object.freeze({
+  error: 'This workspace is suspended pending payment. Contact your agency to restore access.',
+  code: 'WORKSPACE_CLIENT_LOCKED',
+  locked: true,
+});
+const MANAGERS_ONLY = 'Only the organization owner or an admin with access to all workspaces can do this.';
+
+function tenantOf(req) {
+  return req.user?.tenantOrgId || null;
+}
+
+/**
+ * The caller's authority over an org (wl-fix D1). `canManage` is true for the
+ * owner and for an admin whose accessScope is 'all'. An 'assigned' admin, any
+ * other role, or a locked membership can never manage org workspaces.
+ */
+async function orgAuthority(orgId, userId) {
+  if (!orgId || !mongoose.isValidObjectId(orgId)) return { org: null, canManage: false, role: null };
+  const org = await Organization.findById(orgId).lean();
+  if (!org) return { org: null, canManage: false, role: null };
+  if (org.ownerId && org.ownerId.equals(userId)) return { org, canManage: true, role: 'owner' };
+  const mem = await OrgMember.findMembershipByOrg(org._id, userId);
+  if (!mem) return { org, canManage: false, role: null };
+  const canManage = mem.role === 'admin' && mem.accessScope !== 'assigned';
+  return { org, canManage, role: mem.role };
+}
+
+/**
+ * What a workspace response carries. The retired members[] array never leaves
+ * the server (it held emails), and the client-billing subscription id is for
+ * the agency's managers only (ISO-17).
+ */
+function presentWorkspace(ws, role) {
+  const plain = ws && typeof ws.toObject === 'function' ? ws.toObject() : { ...ws };
+  delete plain.members;
+  if (role !== 'owner' && role !== 'admin') delete plain.clientProvisionedSubId;
+  return role ? { ...plain, role } : plain;
+}
+
+function isNameError(error) {
+  return error?.code === 11000 && (!error.keyPattern || error.keyPattern.name);
+}
+
+function validName(name) {
+  return typeof name === 'string' && name.trim().length > 0 && name.trim().length <= 50;
+}
+
+// ─── GET WORKSPACE (no creation, never outside the caller's access) ──
+// wl-fix D3 / WSP-13 / ISO-16: GET /api/workspace never creates orgs or
+// workspaces, and only returns a workspace the caller can resolve a role on.
 const getWorkspace = async (req, res) => {
   try {
     const userId = req.user.userId;
+    const tenantOrgId = tenantOf(req);
+    const opts = { tenantOrgId };
 
-    // 1. Find user's organization (owned first, then membership)
-    let orgId;
-    const ownedOrg = await Organization.findOne({ ownerId: userId }).lean();
-    if (ownedOrg) {
-      orgId = ownedOrg._id;
-    } else {
-      const membership = await OrgMember.findOne({ userId }).lean();
-      if (membership) orgId = membership.organizationId;
-    }
-
-    if (!orgId) {
-      // No org at all — create one with a default workspace
-      const org = await Organization.create({ name: 'My Organization', ownerId: userId });
-      // Grant free-tier credits as general (non-expiring) credits
-      try {
-        const { config } = await tierService.getOrgTierConfig(org._id);
-        if (config?.creditsPerMonth) {
-          await creditService.grantGeneralCredits(org._id, config.creditsPerMonth, 'Free-tier initial credits');
-        }
-      } catch (err) {
-        console.error(`[credits] Failed to grant free-tier credits for org=${org._id}:`, err.message);
-      }
-      const workspaceNumber = await Workspace.getNextNumber();
-      const workspace = await Workspace.create({
-        workspaceNumber,
-        userId,
-        organizationId: org._id,
-        isDefault: true,
-      });
-      return res.json({ workspace });
-    }
-
-    // 2. Find active workspace in that org, or default, or first
     const user = await User.findById(userId, 'activeWorkspaceId').lean();
-    let workspace;
     if (user?.activeWorkspaceId) {
-      workspace = await Workspace.findOne({ _id: user.activeWorkspaceId, organizationId: orgId }).lean();
-    }
-    if (!workspace) {
-      workspace = await Workspace.findOne({ organizationId: orgId, isDefault: true }).lean();
-    }
-    if (!workspace) {
-      workspace = await Workspace.findOne({ organizationId: orgId }).lean();
+      const active = await Workspace.findById(user.activeWorkspaceId).lean();
+      const role = active ? await resolveWorkspaceRole(active, userId, opts) : null;
+      if (role) return res.json({ workspace: presentWorkspace(active, role) });
     }
 
-    if (!workspace) {
-      // Org exists but has no workspaces — create a default one
-      const workspaceNumber = await Workspace.getNextNumber();
-      workspace = await Workspace.create({
-        workspaceNumber,
-        userId,
-        organizationId: orgId,
-        isDefault: true,
-      });
+    // Candidate orgs in order: the tenant org, else owned orgs, else active
+    // unlocked memberships.
+    let orgIds = [];
+    if (tenantOrgId) {
+      orgIds = [tenantOrgId];
+    } else {
+      const owned = await Organization.find({ ownerId: userId }).select('_id').lean();
+      const memberships = await OrgMember.find({ userId, status: 'active', locked: { $ne: true } }).lean();
+      orgIds = [...owned.map((o) => o._id), ...memberships.map((m) => m.organizationId).filter(Boolean)];
+    }
+    for (const orgId of orgIds) {
+      const candidates = await Workspace.find({ organizationId: orgId })
+        .sort({ isDefault: -1, createdAt: 1 })
+        .limit(50)
+        .lean();
+      for (const ws of candidates) {
+        const role = await resolveWorkspaceRole(ws, userId, opts);
+        if (role) return res.json({ workspace: presentWorkspace(ws, role) });
+      }
     }
 
-    res.json({ workspace });
+    return res.status(404).json({ error: 'No workspace found', code: 'NO_WORKSPACE' });
   } catch (err) {
     console.error('getWorkspace error:', err.message);
     res.status(500).json({ error: 'Failed to get workspace' });
@@ -95,22 +149,26 @@ const getWorkspace = async (req, res) => {
 };
 
 // ─── LIST WORKSPACES ─────────────────────────────────────────────
+// Invariant I2 (WSP-11, ISO-3, ORG-7, MEM-9): the list holds exactly the
+// workspaces the detail check (resolveWorkspaceRole) admits, with the same
+// role. Roles are computed in memory from preloaded maps (no N+1).
 const listWorkspaces = async (req, res) => {
   try {
-    // Get org memberships (new RBAC system)
+    const userId = req.user.userId;
+    const tenantOrgId = tenantOf(req);
+
+    // Active, UNLOCKED memberships only: a locked member is denied by detail.
     const memberships = await OrgMember.find({
-      userId: req.user.userId,
+      userId,
       status: 'active',
+      locked: { $ne: true },
     }).lean();
 
-    // Build role lookup: organizationId → role, ownerId → role.
-    // accessScope 'assigned' members do NOT get org-wide visibility —
-    // their workspaces come exclusively from WorkspaceMember grants.
-    const roleByOrg = {};
-    const roleByOwner = {};
-    const memberOrgIds = []; // 'all'-scope org memberships only
-    const memberOwnerIds = [];
+    const roleByOrg = {}; // 'all'-scope org memberships
+    const memberOrgIds = [];
     const assignedOrgIds = [];
+    const roleByOwner = {}; // legacy org-less workspaces only
+    const memberOwnerIds = [];
     for (const m of memberships) {
       if (m.accessScope === 'assigned') {
         if (m.organizationId) assignedOrgIds.push(m.organizationId);
@@ -120,81 +178,70 @@ const listWorkspaces = async (req, res) => {
         roleByOrg[m.organizationId.toString()] = m.role;
         memberOrgIds.push(m.organizationId);
       }
-      roleByOwner[m.ownerId.toString()] = m.role;
-      memberOwnerIds.push(m.ownerId);
+      if (m.ownerId) {
+        roleByOwner[m.ownerId.toString()] = m.role;
+        memberOwnerIds.push(m.ownerId);
+      }
     }
 
     // Per-workspace grants for 'assigned'-scope memberships
     const grants = assignedOrgIds.length
       ? await WorkspaceMember.find({
           organizationId: { $in: assignedOrgIds },
-          userId: req.user.userId,
+          userId,
           status: 'active',
           locked: { $ne: true },
         })
-          .select('workspaceId role')
+          .select('workspaceId role organizationId')
           .lean()
       : [];
-    const roleByWorkspaceId = {};
+    const grantByWorkspaceId = {};
     const grantedWorkspaceIds = grants.map((g) => {
-      roleByWorkspaceId[g.workspaceId.toString()] = g.role;
+      grantByWorkspaceId[g.workspaceId.toString()] = g;
       return g.workspaceId;
     });
 
-    // Orgs the user owns (for workspaces belonging to those orgs)
-    const ownedOrgs = await Organization.find({ ownerId: req.user.userId }).select('_id').lean();
+    const ownedOrgs = await Organization.find({ ownerId: userId }).select('_id').lean();
     const ownedOrgIds = ownedOrgs.map((o) => o._id);
+    const ownedSet = new Set(ownedOrgIds.map(String));
 
-    // Query workspaces: own + org-owned + org-member (all-scope) +
-    // granted (assigned-scope) + owner-member + legacy
+    // The creator and owner-member clauses reach legacy ORG-LESS workspaces
+    // only. On an org workspace the creator is history, not access (D1), and
+    // the retired members[] array grants nothing (D2).
     const workspaces = await Workspace.find({
       $or: [
-        { userId: req.user.userId },
         { organizationId: { $in: ownedOrgIds } },
         { organizationId: { $in: memberOrgIds } },
         { _id: { $in: grantedWorkspaceIds } },
-        { userId: { $in: memberOwnerIds } },
-        { 'members.userId': req.user.userId }, // legacy fallback
+        { organizationId: null, userId },
+        { organizationId: null, userId: { $in: memberOwnerIds } },
       ],
     })
       .sort({ isDefault: -1, createdAt: 1 })
       .lean();
 
-    // Deduplicate (a workspace might match multiple $or conditions)
     const seen = new Set();
-    const deduped = workspaces.filter((ws) => {
+    const enriched = [];
+    for (const ws of workspaces) {
       const key = ws._id.toString();
-      if (seen.has(key)) return false;
+      if (seen.has(key)) continue;
       seen.add(key);
-      return true;
-    });
+      if (isOutsideTenant(ws.organizationId, tenantOrgId)) continue;
 
-    // Enrich with role
-    const enriched = deduped.map((ws) => {
-      // Org-based workspaces: org role takes priority over ws.userId (creator)
-      // because ownership can be transferred, making the creator a non-owner.
+      let role = null;
       if (ws.organizationId) {
-        // Org owner
-        if (ownedOrgIds.some((id) => id.equals(ws.organizationId))) {
-          return { ...ws, role: 'owner' };
-        }
-        // Assigned-scope member: role from the per-workspace grant
-        const grantRole = roleByWorkspaceId[ws._id.toString()];
-        if (grantRole) return { ...ws, role: grantRole };
-        // Org member ('all' scope)
-        const orgRole = roleByOrg[ws.organizationId.toString()];
-        if (orgRole) return { ...ws, role: orgRole };
+        const orgKey = ws.organizationId.toString();
+        const grant = grantByWorkspaceId[key];
+        if (ownedSet.has(orgKey)) role = 'owner';
+        else if (roleByOrg[orgKey]) role = roleByOrg[orgKey];
+        else if (grant && String(grant.organizationId) === orgKey) role = grant.role;
+      } else if (ws.userId && ws.userId.equals(userId)) {
+        role = 'owner';
+      } else if (ws.userId && roleByOwner[ws.userId.toString()]) {
+        role = roleByOwner[ws.userId.toString()];
       }
-      // Personal workspace (no org): creator is always owner
-      if (ws.userId.equals(req.user.userId)) {
-        return { ...ws, role: 'owner' };
-      }
-      // Owner-based member (pre-multi-org)
-      const ownerRole = roleByOwner[ws.userId.toString()];
-      if (ownerRole) return { ...ws, role: ownerRole };
-      // Legacy fallback
-      return { ...ws, role: 'editor' };
-    });
+      if (role) enriched.push(presentWorkspace(ws, role));
+    }
 
     res.json({ workspaces: enriched });
   } catch (error) {
@@ -203,57 +250,112 @@ const listWorkspaces = async (req, res) => {
   }
 };
 
+/**
+ * The org a new workspace goes into when the body names none (wl-fix D3): the
+ * org of the caller's active workspace when they may create there, else an
+ * org they own, else an org where they are an admin with access to all
+ * workspaces. null when there is none.
+ */
+async function pickDefaultOrgForCreate(userId) {
+  const user = await User.findById(userId, 'activeWorkspaceId').lean();
+  if (user?.activeWorkspaceId) {
+    const active = await Workspace.findById(user.activeWorkspaceId).select('organizationId').lean();
+    if (active?.organizationId) {
+      const auth = await orgAuthority(active.organizationId, userId);
+      if (auth.canManage) return auth.org._id;
+    }
+  }
+  const owned = await Organization.findOne({ ownerId: userId }).sort({ createdAt: 1 }).select('_id').lean();
+  if (owned) return owned._id;
+  const admins = await OrgMember.find({
+    userId,
+    status: 'active',
+    locked: { $ne: true },
+    role: 'admin',
+    accessScope: { $ne: 'assigned' },
+  }).lean();
+  return admins[0]?.organizationId || null;
+}
+
 // ─── CREATE WORKSPACE ────────────────────────────────────────────
 const createWorkspace = async (req, res) => {
   try {
-    const { name, color, organizationId } = req.body;
-    if (!name || !name.trim()) {
-      return res.status(400).json({ error: 'Workspace name is required' });
+    const { name, color, organizationId } = req.body || {};
+    if (!validName(name)) {
+      return res.status(400).json({ error: 'Enter a workspace name of 1 to 50 characters.' });
+    }
+    if (color !== undefined && typeof color !== 'string') {
+      return res.status(400).json({ error: 'color must be a string' });
+    }
+    if (organizationId !== undefined && organizationId !== null && organizationId !== '' && !isIdString(organizationId)) {
+      return res.status(400).json({ error: 'That organization id is not valid.', code: 'INVALID_ID' });
+    }
+    const userId = req.user.userId;
+    const tenantOrgId = tenantOf(req);
+
+    // wl-fix D3: every workspace belongs to an org. No org -> 400.
+    const orgId = organizationId || tenantOrgId || (await pickDefaultOrgForCreate(userId));
+    if (!orgId) {
+      return res.status(400).json({ error: 'Choose an organization for this workspace.', code: 'ORG_REQUIRED' });
+    }
+    if (isOutsideTenant(orgId, tenantOrgId)) {
+      return res.status(403).json({ ...TENANT_SCOPE_BODY });
+    }
+    const auth = await orgAuthority(orgId, userId);
+    if (!auth.org) return res.status(404).json({ error: 'Organization not found' });
+    // WSP-12 / MEM-16: owner or accessScope 'all' admin only.
+    if (!auth.canManage) {
+      return res.status(403).json({ error: 'Only org owners or admins with access to all workspaces can create workspaces' });
     }
 
-    // If org specified, verify user is owner or admin
-    let orgId = null;
-    if (organizationId) {
-      const org = await Organization.findById(organizationId).lean();
-      if (!org) return res.status(404).json({ error: 'Organization not found' });
-      const isOrgOwner = org.ownerId.equals(req.user.userId);
-      if (!isOrgOwner) {
-        const mem = await OrgMember.findMembershipByOrg(org._id, req.user.userId);
-        if (!mem || !['admin'].includes(mem.role)) {
-          return res.status(403).json({ error: 'Only org owners or admins can create workspaces' });
-        }
-      }
-      orgId = org._id;
-    }
-
-    // Enforce per-org workspace limit from tier config
-    if (orgId) {
-      const { config, tier } = await tierService.getOrgTierConfig(orgId);
+    // Count and create under one per-org lock (WSP-12: count-then-insert race).
+    const result = await orgLock.withLock(`workspace-create:${auth.org._id}`, async () => {
+      const { config, tier } = await tierService.getOrgTierConfig(auth.org._id);
       const maxWs = config?.maxWorkspaces;
       if (maxWs != null) {
-        const wsCount = await Workspace.countDocuments({ organizationId: orgId, locked: { $ne: true } });
+        const wsCount = await Workspace.countDocuments({ organizationId: auth.org._id, locked: { $ne: true } });
         if (wsCount >= maxWs) {
-          return res.status(429).json({
-            error: `Your ${config.displayName || tier} plan allows ${maxWs} workspace(s). Upgrade for more.`,
-            code: 'QUOTA_EXCEEDED',
-            quota: { limit: maxWs, used: wsCount, tier, limitKey: 'maxWorkspaces' },
-          });
+          return { quota: { limit: maxWs, used: wsCount, tier, limitKey: 'maxWorkspaces' }, displayName: config.displayName || tier };
         }
       }
-    }
-    const workspaceNumber = await Workspace.getNextNumber();
-    const workspace = await Workspace.create({
-      workspaceNumber,
-      name: name.trim(),
-      userId: req.user.userId,
-      organizationId: orgId,
-      color: color || '#6366F1',
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const workspaceNumber = await Workspace.getNextNumber();
+        try {
+          const workspace = await Workspace.create({
+            workspaceNumber,
+            name: name.trim(),
+            userId, // creator, history only (D1)
+            organizationId: auth.org._id,
+            color: color || '#6366F1',
+          });
+          return { workspace };
+        } catch (err) {
+          // A workspaceNumber collision is retried; a name clash is the user's.
+          if (err?.code === 11000 && err.keyPattern?.workspaceNumber && attempt < 2) continue;
+          throw err;
+        }
+      }
+      return null;
     });
-    auditWorkspace(req, orgId, workspace, 'workspace.create');
-    res.status(201).json({ workspace });
+    if (result?.quota) {
+      return res.status(429).json({
+        error: `Your ${result.displayName} plan allows ${result.quota.limit} workspace(s). Upgrade for more.`,
+        code: 'QUOTA_EXCEEDED',
+        quota: result.quota,
+      });
+    }
+    const workspace = result.workspace;
+    auditWorkspace(req, auth.org._id, workspace, 'workspace.create');
+    res.status(201).json({ workspace: presentWorkspace(workspace, auth.role === 'owner' ? 'owner' : 'admin') });
   } catch (error) {
-    if (error.code === 11000) {
+    if (isNameError(error)) {
       return res.status(409).json({ error: 'A workspace with this name already exists' });
+    }
+    if (error instanceof LockBusyError) {
+      return res.status(409).json({ error: 'Another change to this organization is in progress. Try again in a moment.', code: 'BUSY' });
+    }
+    if (error?.name === 'ValidationError') {
+      return res.status(400).json({ error: 'Enter a workspace name of 1 to 50 characters.' });
     }
     console.error('Create workspace error:', error);
     res.status(500).json({ error: 'Failed to create workspace' });
@@ -261,30 +363,51 @@ const createWorkspace = async (req, res) => {
 };
 
 // ─── UPDATE WORKSPACE ────────────────────────────────────────────
+// wl-fix D1: rename/update by the org owner, an org admin, or a WorkspaceMember
+// 'admin' of this workspace. Never by the creator as such.
 const updateWorkspace = async (req, res) => {
   try {
     const { workspaceId } = req.params;
-    const { name, color } = req.body;
-    const workspace = await Workspace.findOne({ _id: workspaceId, userId: req.user.userId });
-    if (!workspace) {
+    const { name, color } = req.body || {};
+    const workspace = await Workspace.findById(workspaceId);
+    const role = workspace ? await resolveWorkspaceRole(workspace, req.user.userId) : null;
+    if (!role) {
       return res.status(404).json({ error: 'Workspace not found' });
+    }
+    if (isOutsideTenant(workspace.organizationId, tenantOf(req))) {
+      return res.status(403).json({ ...TENANT_SCOPE_BODY });
+    }
+    if (role !== 'owner' && role !== 'admin') {
+      return res.status(403).json({ error: 'Only the organization owner or an admin can change this workspace.' });
+    }
+    // Lock check AFTER authorization (ISO-16: outsiders never learn lock state).
+    if (workspace.locked) {
+      return res.status(403).json({ ...RESOURCE_LOCKED_BODY });
     }
     // Guard the type before .trim(): a `{name:null}` (or non-string) body
     // previously passed the `!== undefined` check and threw on null.trim() → 500.
-    // Validate to a clean 400 instead. (name is required, so empty is rejected.)
     if (name !== undefined) {
       if (typeof name !== 'string' || !name.trim()) {
         return res.status(400).json({ error: 'name must be a non-empty string' });
       }
+      if (name.trim().length > 50) {
+        return res.status(400).json({ error: 'Enter a workspace name of 1 to 50 characters.' });
+      }
       workspace.name = name.trim();
     }
-    if (color !== undefined) workspace.color = color;
+    if (color !== undefined) {
+      if (typeof color !== 'string') return res.status(400).json({ error: 'color must be a string' });
+      workspace.color = color;
+    }
     await workspace.save();
     auditWorkspace(req, workspace.organizationId, workspace, 'workspace.update');
-    res.json({ workspace });
+    res.json({ workspace: presentWorkspace(workspace, role) });
   } catch (error) {
-    if (error.code === 11000) {
+    if (isNameError(error)) {
       return res.status(409).json({ error: 'A workspace with this name already exists' });
+    }
+    if (error?.name === 'ValidationError') {
+      return res.status(400).json({ error: 'Enter a workspace name of 1 to 50 characters.' });
     }
     console.error('Update workspace error:', error);
     res.status(500).json({ error: 'Failed to update workspace' });
@@ -292,6 +415,10 @@ const updateWorkspace = async (req, res) => {
 };
 
 // ─── DELETE WORKSPACE ────────────────────────────────────────────
+// wl-fix D1: org owner or accessScope 'all' admin (creator for a legacy
+// org-less workspace). D21: the workspace teardown (contract C6) runs first:
+// report shares revoked, schedules and deliveries, grants, invite references
+// and the client subscription. A failed teardown stops the delete.
 const deleteWorkspace = async (req, res) => {
   try {
     const { workspaceId } = req.params;
@@ -299,15 +426,35 @@ const deleteWorkspace = async (req, res) => {
     if (!workspace) {
       return res.status(404).json({ error: 'Workspace not found' });
     }
-    // Permission: org owner for org workspaces, creator for personal
     if (workspace.organizationId) {
-      const org = await Organization.findById(workspace.organizationId).select('ownerId').lean();
-      if (!org?.ownerId.equals(req.user.userId)) {
-        return res.status(403).json({ error: 'Only the organization owner can delete workspaces' });
+      const auth = await orgAuthority(workspace.organizationId, req.user.userId);
+      if (!auth.canManage) {
+        return res.status(403).json({ error: 'Only the organization owner or an admin with access to all workspaces can delete workspaces' });
       }
     } else if (!workspace.userId.equals(req.user.userId)) {
       return res.status(404).json({ error: 'Workspace not found' });
     }
+    if (isOutsideTenant(workspace.organizationId, tenantOf(req))) {
+      return res.status(403).json({ ...TENANT_SCOPE_BODY });
+    }
+
+    let teardown;
+    try {
+      teardown = await orgTeardown.teardownWorkspace(workspace._id, {
+        actorId: req.user.userId,
+        reason: 'workspace_deleted',
+      });
+    } catch (err) {
+      console.error('Delete workspace teardown error:', err.message);
+      teardown = { ok: false };
+    }
+    if (!teardown || teardown.ok === false) {
+      return res.status(500).json({
+        error: 'We could not finish deleting this workspace. Try again.',
+        code: 'TEARDOWN_FAILED',
+      });
+    }
+
     // Cascade-delete all workspace content
     const trackerIds = [];
     const AiTracker = mongoose.models.AiTracker;
@@ -359,8 +506,9 @@ const deleteWorkspace = async (req, res) => {
       await Workspace.findOneAndUpdate(filter, { $set: { isDefault: true } }, { sort: { createdAt: 1 } });
     }
     await workspace.deleteOne();
-    await User.updateOne(
-      { _id: req.user.userId, activeWorkspaceId: workspaceId },
+    // Every user pointing at it, not just the caller (MEM-10, ISO-16).
+    await User.updateMany(
+      { activeWorkspaceId: workspace._id },
       { $set: { activeWorkspaceId: null } }
     );
     auditWorkspace(req, workspace.organizationId, workspace, 'workspace.delete');
@@ -372,6 +520,8 @@ const deleteWorkspace = async (req, res) => {
 };
 
 // ─── SET ACTIVE WORKSPACE ────────────────────────────────────────
+// ISO-16 / WSP-13: the same role check as every detail route (accessScope and
+// grants honored), the tenant pin, then the locks (after authorization).
 const setActiveWorkspace = async (req, res) => {
   try {
     const { workspaceId } = req.params;
@@ -379,37 +529,24 @@ const setActiveWorkspace = async (req, res) => {
     if (!workspace) {
       return res.status(404).json({ error: 'Workspace not found' });
     }
-
-    // Check access: org owner/member, personal workspace creator, or legacy member
-    let hasAccess = false;
-    if (workspace.organizationId) {
-      const org = await Organization.findById(workspace.organizationId).select('ownerId').lean();
-      if (org?.ownerId.equals(req.user.userId)) {
-        hasAccess = true;
-      } else {
-        const membership = await OrgMember.findMembershipByOrg(workspace.organizationId, req.user.userId);
-        if (membership) hasAccess = true;
-      }
-    }
-    if (!hasAccess && !workspace.organizationId && workspace.userId.equals(req.user.userId)) {
-      hasAccess = true; // personal workspace creator
-    }
-    if (!hasAccess && !workspace.organizationId) {
-      // Legacy fallback (non-org workspaces only)
-      const legacyMember = await OrgMember.findMembership(workspace.userId, req.user.userId);
-      if (legacyMember) hasAccess = true;
-      if (!hasAccess && workspace.members?.some((m) => m.userId.equals(req.user.userId))) {
-        hasAccess = true;
-      }
-    }
-
-    if (!hasAccess) {
+    const role = await resolveWorkspaceRole(workspace, req.user.userId);
+    if (!role) {
       return res.status(403).json({ error: 'You do not have access to this workspace' });
+    }
+    if (isOutsideTenant(workspace.organizationId, tenantOf(req))) {
+      return res.status(403).json({ ...TENANT_SCOPE_BODY });
+    }
+    if (workspace.locked) {
+      return res.status(403).json({ ...RESOURCE_LOCKED_BODY });
+    }
+    // D27: the client-billing lock blocks the external client role only.
+    if (clientBilling.clientLockBlocks(workspace, role)) {
+      return res.status(403).json({ ...CLIENT_LOCKED_BODY });
     }
 
     await User.updateOne(
       { _id: req.user.userId },
-      { $set: { activeWorkspaceId: workspaceId } }
+      { $set: { activeWorkspaceId: workspace._id } }
     );
     res.json({ activeWorkspaceId: workspaceId });
   } catch (error) {
@@ -419,24 +556,58 @@ const setActiveWorkspace = async (req, res) => {
 };
 
 // ─── GET MEMBERS ──────────────────────────────────────────────
+// wl-fix D2: answers from the real membership model (OrgMember 'all'-scope
+// members plus this workspace's WorkspaceMember grants), never members[].
+// MEM-17: needs members.view (clients and viewers are refused).
+// R1-2: the roster is org-wide data. An 'assigned' member (per-workspace
+// grant) is refused, exactly like orgMemberController.listMembers.
 const getMembers = async (req, res) => {
   try {
     const { workspaceId } = req.params;
     const workspace = await Workspace.findById(workspaceId);
-    // F1/B1: gate on the modern OrgMember-based role resolution (the same core
-    // the rwr middleware uses) instead of the legacy `members[] OR userId`
-    // re-query, which locked out every org-scoped teammate. This route is keyed
-    // by _id (not workspaceNumber), so it can't use rwr directly — it shares
-    // rwr's logic via the extracted helper. 404 (not 403) on no-access
-    // preserves the prior contract (the old $or filter yielded "not found").
-    if (!workspace || !(await resolveWorkspaceRole(workspace, req.user.userId))) {
+    // 404 (not 403) on no-access preserves the IDOR contract.
+    const { role, orgWide } = workspace
+      ? await resolveWorkspaceAccess(workspace, req.user.userId, { tenantOrgId: tenantOf(req) })
+      : { role: null, orgWide: false };
+    if (!role) {
       return res.status(404).json({ error: 'Workspace not found' });
     }
-    // For org workspaces, the real owner is Organization.ownerId (not workspace.userId which is the creator)
+    if (!can(role, 'members.view')) {
+      return res.status(403).json({ error: 'You do not have permission to view members' });
+    }
+    if (!orgWide) {
+      return res.status(403).json({ error: 'You do not have access to the member list' });
+    }
+    // For org workspaces, the real owner is Organization.ownerId (not
+    // workspace.userId, which is the creator).
     let ownerId = workspace.userId;
+    let members = [];
     if (workspace.organizationId) {
-      const org = await Organization.findById(workspace.organizationId).select('ownerId').lean();
+      const org = await Organization.findById(workspace.organizationId).lean();
       if (org) ownerId = org.ownerId;
+      const orgRows = await OrgMember.find({
+        organizationId: workspace.organizationId,
+        status: 'active',
+        locked: { $ne: true },
+      }).lean();
+      const grants = await WorkspaceMember.find({
+        workspaceId: workspace._id,
+        organizationId: workspace.organizationId,
+        status: 'active',
+        locked: { $ne: true },
+      }).lean();
+      const assigned = new Set();
+      for (const m of orgRows || []) {
+        if (m.accessScope === 'assigned') {
+          assigned.add(String(m.userId));
+          continue;
+        }
+        members.push({ userId: m.userId, email: m.email, role: m.role, accessScope: 'all', addedAt: m.invitedAt || m.createdAt || null });
+      }
+      for (const g of grants || []) {
+        if (!assigned.has(String(g.userId))) continue; // a grant only counts for an assigned member
+        members.push({ userId: g.userId, email: g.email, role: g.role, accessScope: 'assigned', addedAt: g.createdAt || null });
+      }
     }
     const owner = await User.findById(ownerId).select('email profile.name profile.picture').lean();
     res.json({
@@ -446,11 +617,7 @@ const getMembers = async (req, res) => {
         name: owner?.profile?.name || '',
         picture: owner?.profile?.picture || '',
       },
-      members: (workspace.members || []).map((m) => ({
-        userId: m.userId,
-        email: m.email,
-        addedAt: m.addedAt,
-      })),
+      members,
       isOwner: ownerId.equals(req.user.userId),
     });
   } catch (error) {
@@ -459,148 +626,170 @@ const getMembers = async (req, res) => {
   }
 };
 
-// ─── ADD MEMBER ───────────────────────────────────────────────
-const addMember = async (req, res) => {
-  try {
-    const { workspaceId } = req.params;
-    const { email } = req.body;
-    if (!email || !email.trim()) {
-      return res.status(400).json({ error: 'Email is required' });
-    }
-    // Only owner can add members
-    const workspace = await Workspace.findOne({ _id: workspaceId, userId: req.user.userId });
-    if (!workspace) {
-      return res.status(404).json({ error: 'Workspace not found or you are not the owner' });
-    }
-    if ((workspace.members || []).length >= 3) {
-      return res.status(400).json({ error: 'Maximum 3 members allowed per workspace' });
-    }
-    const targetUser = await User.findOne({ email: email.trim().toLowerCase() });
-    if (!targetUser) {
-      return res.status(404).json({ error: 'No user found with that email' });
-    }
-    if (targetUser._id.equals(req.user.userId)) {
-      return res.status(400).json({ error: 'You are already the owner of this workspace' });
-    }
-    const alreadyMember = (workspace.members || []).some((m) => m.userId.equals(targetUser._id));
-    if (alreadyMember) {
-      return res.status(409).json({ error: 'This user is already a member' });
-    }
-    workspace.members.push({
-      userId: targetUser._id,
-      email: targetUser.email,
-      addedAt: new Date(),
-    });
-    await workspace.save();
-    res.status(201).json({
-      member: {
-        userId: targetUser._id,
-        email: targetUser.email,
-        addedAt: new Date(),
-      },
-    });
-  } catch (error) {
-    console.error('Add member error:', error);
-    res.status(500).json({ error: 'Failed to add member' });
-  }
-};
+// ─── LEGACY ADD / REMOVE MEMBER (retired, wl-fix D2) ───────────
+// The embedded members[] array granted hidden, seat-free, unaudited editor
+// access and leaked account existence. Both writes answer 410.
+const addMember = async (_req, res) => res.status(410).json({ ...LEGACY_MEMBERS_BODY });
+const removeMember = async (_req, res) => res.status(410).json({ ...LEGACY_MEMBERS_BODY });
 
-// ─── REMOVE MEMBER ────────────────────────────────────────────
-const removeMember = async (req, res) => {
-  try {
-    const { workspaceId, memberId } = req.params;
-    // Only owner can remove members
-    const workspace = await Workspace.findOne({ _id: workspaceId, userId: req.user.userId });
-    if (!workspace) {
-      return res.status(404).json({ error: 'Workspace not found or you are not the owner' });
+/**
+ * Re-home or remove the org-keyed side records of a moved workspace (WSP-10,
+ * MEM-10, BRD-12, LIFE-4). Grants follow the workspace only for people who are
+ * members of the target org; other grants and the source org's invite
+ * references go. Report and sitemap rows follow the workspace (services/
+ * workspaceRehome). GA4/Bing/IndexNow links (tied to the source org's OAuth
+ * connections) are removed. Best effort per step: logged, never thrown, so the
+ * move itself (already saved) is not undone. scripts/migrateMovedWorkspaceRows.js
+ * repairs anything a failed step leaves behind.
+ */
+async function _rehomeMovedWorkspace(workspace, sourceOrgId, targetOrgId) {
+  const wsId = workspace._id;
+  const logErr = (name, err) => console.error(`[workspace.move] re-home ${name} failed for ${wsId}:`, err.message);
+  const steps = [
+    ['WorkspaceMember', () => workspaceRehome.rehomeGrants(wsId, targetOrgId)],
+    ['Invite', () => (sourceOrgId
+      ? require('../models/Invite').updateMany({ organizationId: sourceOrgId, workspaceIds: wsId }, { $pull: { workspaceIds: wsId } })
+      : null)],
+    ['rows', () => workspaceRehome.rehomeRows(wsId, targetOrgId, { onError: logErr })],
+    ['integrations', () => require('../services/integrationsPurge').deleteWorkspaceIntegrations([wsId])],
+  ];
+  for (const [name, run] of steps) {
+    try {
+      await run();
+    } catch (err) {
+      logErr(name, err);
     }
-    const memberIndex = (workspace.members || []).findIndex(
-      (m) => m.userId.toString() === memberId
-    );
-    if (memberIndex === -1) {
-      return res.status(404).json({ error: 'Member not found' });
-    }
-    workspace.members.splice(memberIndex, 1);
-    await workspace.save();
-    res.json({ message: 'Member removed' });
-  } catch (error) {
-    console.error('Remove member error:', error);
-    res.status(500).json({ error: 'Failed to remove member' });
   }
-};
+}
 
 // ─── MOVE WORKSPACE TO ANOTHER ORG ──────────────────────────
+// wl-fix D1: the caller must be the owner, or an admin with accessScope 'all',
+// of the SOURCE org AND of the TARGET org. Workspace.userId (the creator) is
+// never a credential. A legacy org-less workspace may be adopted by its
+// creator into an org they manage. D27: a client subscription on the workspace
+// is canceled (contract C5) before anything moves.
 const moveWorkspace = async (req, res) => {
   try {
     const { workspaceId } = req.params;
-    const { targetOrgId } = req.body;
+    const { targetOrgId } = req.body || {};
     if (!targetOrgId) {
       return res.status(400).json({ error: 'targetOrgId is required' });
     }
+    if (!isIdString(targetOrgId)) {
+      return res.status(400).json({ error: 'That organization id is not valid.', code: 'INVALID_ID' });
+    }
+    const userId = req.user.userId;
+    const tenantOrgId = tenantOf(req);
 
-    const workspace = await Workspace.findOne({ _id: workspaceId, userId: req.user.userId });
+    const workspace = await Workspace.findById(workspaceId);
     if (!workspace) {
-      return res.status(404).json({ error: 'Workspace not found or you are not the owner' });
+      return res.status(404).json({ error: 'Workspace not found' });
+    }
+    if (workspace.organizationId) {
+      const source = await orgAuthority(workspace.organizationId, userId);
+      if (!source.role) {
+        return res.status(404).json({ error: 'Workspace not found' });
+      }
+      if (!source.canManage) {
+        return res.status(403).json({ error: MANAGERS_ONLY });
+      }
+    } else if (!workspace.userId.equals(userId)) {
+      return res.status(404).json({ error: 'Workspace not found' });
     }
 
-    const targetOrg = await Organization.findById(targetOrgId).lean();
-    if (!targetOrg) {
+    const target = await orgAuthority(targetOrgId, userId);
+    if (!target.org) {
       return res.status(404).json({ error: 'Target organization not found' });
     }
-    if (!targetOrg.ownerId.equals(req.user.userId)) {
-      return res.status(403).json({ error: 'You must own the target organization' });
+    if (!target.canManage) {
+      return res.status(403).json({ error: 'You must own the target organization or be an admin there with access to all workspaces' });
+    }
+    const targetOrg = target.org;
+    if (isOutsideTenant(workspace.organizationId, tenantOrgId) || isOutsideTenant(targetOrg._id, tenantOrgId)) {
+      return res.status(403).json({ ...TENANT_SCOPE_BODY });
     }
 
     // No-op if the workspace is already in the target org.
     if (workspace.organizationId && workspace.organizationId.equals(targetOrg._id)) {
-      return res.json({ workspace });
+      return res.json({ workspace: presentWorkspace(workspace, target.role === 'owner' ? 'owner' : 'admin') });
     }
 
-    // Enforce target org's tier maxWorkspaces — moving in shouldn't push
-    // the destination over its quota.
-    const { config, tier } = await tierService.getOrgTierConfig(targetOrg._id);
-    const maxWs = config?.maxWorkspaces;
-    if (maxWs != null) {
-      const wsCount = await Workspace.countDocuments({
-        organizationId: targetOrg._id,
-        locked: { $ne: true },
-      });
-      if (wsCount >= maxWs) {
-        return res.status(429).json({
-          error: `Your ${config.displayName || tier} plan allows ${maxWs} workspace(s) in the target organization. Upgrade or remove a workspace first.`,
-          code: 'QUOTA_EXCEEDED',
-          quota: { limit: maxWs, used: wsCount, tier, limitKey: 'maxWorkspaces' },
-        });
-      }
-    }
-
-    // Record the departure in the SOURCE org's log before overwriting —
-    // its admins need to see that the workspace left, not just the
-    // destination org seeing it arrive.
     const sourceOrgId = workspace.organizationId;
 
-    // Sites move with the workspace (decision 19). Under the target org's
-    // sites-create lock so a site added there meanwhile cannot collide: a GSC
-    // property can be attached to only one workspace per org (decision 2).
-    const moved = await withLock(`sites-create:${targetOrg._id}`, async () => {
-      const conflicts = await gscPurge.findMoveConflicts(workspace._id, targetOrg._id);
-      if (conflicts.length) return { conflicts };
-      let siteMove;
-      try {
-        siteMove = await gscPurge.moveWorkspaceSites(workspace._id, targetOrg._id);
-      } catch (err) {
-        if (err.code === 'SITE_EXISTS') return { conflicts: [err] };
-        throw err;
+    // Fixed lock order: workspace-create:<target>, then sites-create:<target>.
+    const moved = await orgLock.withLock(`workspace-create:${targetOrg._id}`, async () => {
+      // Enforce target org's tier maxWorkspaces inside the lock (WSP-12).
+      const { config, tier } = await tierService.getOrgTierConfig(targetOrg._id);
+      const maxWs = config?.maxWorkspaces;
+      if (maxWs != null) {
+        const wsCount = await Workspace.countDocuments({
+          organizationId: targetOrg._id,
+          locked: { $ne: true },
+        });
+        if (wsCount >= maxWs) {
+          return { quota: { limit: maxWs, used: wsCount, tier, limitKey: 'maxWorkspaces' }, displayName: config.displayName || tier };
+        }
       }
-      workspace.organizationId = targetOrg._id;
-      try {
-        await workspace.save();
-      } catch (err) {
-        await gscPurge.restoreMovedSites(workspace._id, siteMove.previous, sourceOrgId);
-        throw err;
-      }
-      return { conflicts: [] };
+
+      // Sites move with the workspace (decision 19). Under the target org's
+      // sites-create lock so a site added there meanwhile cannot collide: a GSC
+      // property can be attached to only one workspace per org (decision 2).
+      return orgLock.withLock(`sites-create:${targetOrg._id}`, async () => {
+        const conflicts = await gscPurge.findMoveConflicts(workspace._id, targetOrg._id);
+        if (conflicts.length) return { conflicts };
+        // D27: stop the client's billing before the workspace leaves the org.
+        // Nothing has moved yet, so a failure here leaves everything in place.
+        // C5 never throws: a Stripe failure comes back in `errors` and that
+        // sub stays live, so the move must stop (a live client sub would keep
+        // billing on the old org's Connect account for a workspace it lost).
+        try {
+          const cancel = await clientBilling.cancelForWorkspace(workspace._id, { reason: 'workspace_moved' });
+          if (cancel && Array.isArray(cancel.errors) && cancel.errors.length) {
+            console.error('[workspace.move] client billing cancel left live subs:', cancel.errors.join('; '));
+            return { billingFailed: true };
+          }
+        } catch (err) {
+          console.error('[workspace.move] client billing cancel failed:', err.message);
+          return { billingFailed: true };
+        }
+        let siteMove;
+        try {
+          siteMove = await gscPurge.moveWorkspaceSites(workspace._id, targetOrg._id);
+        } catch (err) {
+          if (err.code === 'SITE_EXISTS') return { conflicts: [err] };
+          throw err;
+        }
+        const wasDefault = Boolean(workspace.isDefault);
+        workspace.organizationId = targetOrg._id;
+        // The target org keeps its own default (WSP-10).
+        workspace.isDefault = false;
+        try {
+          await workspace.save();
+        } catch (err) {
+          await gscPurge.restoreMovedSites(workspace._id, siteMove.previous, sourceOrgId);
+          if (isNameError(err)) return { nameClash: true };
+          throw err;
+        }
+        return { conflicts: [], wasDefault };
+      });
     });
+    if (moved?.quota) {
+      return res.status(429).json({
+        error: `Your ${moved.displayName} plan allows ${moved.quota.limit} workspace(s) in the target organization. Upgrade or remove a workspace first.`,
+        code: 'QUOTA_EXCEEDED',
+        quota: moved.quota,
+      });
+    }
+    if (moved?.billingFailed) {
+      // 503, never 502: the edge replaces a 502 body with its own page (QA B35).
+      return res.status(503).json({
+        error: 'We could not stop the client billing for this workspace. Nothing was moved. Try again.',
+        code: 'CLIENT_BILLING_CANCEL_FAILED',
+      });
+    }
+    if (moved?.nameClash) {
+      return res.status(409).json({ error: 'A workspace with this name already exists. Rename it first.' });
+    }
     if (moved.conflicts.length) {
       return res.status(409).json({
         error: 'A site in this workspace is already added in the target organization. Remove one of them first.',
@@ -611,6 +800,18 @@ const moveWorkspace = async (req, res) => {
     // when it is not connected); purge stored data if it opted out. Never throws.
     await gscPurge.syncMovedSiteLocks(workspace._id, targetOrg._id);
 
+    await _rehomeMovedWorkspace(workspace, sourceOrgId, targetOrg._id);
+    if (moved.wasDefault && sourceOrgId) {
+      try {
+        await Workspace.findOneAndUpdate(
+          { organizationId: sourceOrgId, _id: { $ne: workspace._id } },
+          { $set: { isDefault: true } },
+          { sort: { createdAt: 1 } }
+        );
+      } catch (err) {
+        console.error('[workspace.move] default promotion failed:', err.message);
+      }
+    }
     // Publish connections, records and jobs follow the workspace to its new
     // organization (the org purge and audits key on it). The move is done:
     // a failure here is logged, not returned.
@@ -626,7 +827,7 @@ const moveWorkspace = async (req, res) => {
     auditWorkspace(req, targetOrg._id, workspace, 'workspace.move_in', {
       sourceOrgId: sourceOrgId ? String(sourceOrgId) : null,
     });
-    res.json({ workspace });
+    res.json({ workspace: presentWorkspace(workspace, target.role === 'owner' ? 'owner' : 'admin') });
   } catch (error) {
     if (error instanceof LockBusyError) {
       return res.status(409).json({ error: 'Another change to this organization is in progress. Try again in a moment.', code: 'BUSY' });
@@ -649,7 +850,7 @@ const getContentSummary = async (req, res) => {
     // hand-rolled mirror here previously OMITTED the OrgMember-by-ownerId
     // fallback, 404'ing a class of pre-multi-org teammates that every rwr
     // route grants. 404 (not 403) on no-access preserves the IDOR contract.
-    if (!(await resolveWorkspaceRole(workspace, req.user.userId))) {
+    if (!(await resolveWorkspaceRole(workspace, req.user.userId, { tenantOrgId: tenantOf(req) }))) {
       return res.status(404).json({ error: 'Workspace not found' });
     }
 
@@ -673,4 +874,19 @@ const getContentSummary = async (req, res) => {
   }
 };
 
-module.exports = { getWorkspace, listWorkspaces, createWorkspace, updateWorkspace, deleteWorkspace, setActiveWorkspace, getMembers, addMember, removeMember, moveWorkspace, getContentSummary };
+module.exports = {
+  getWorkspace,
+  listWorkspaces,
+  createWorkspace,
+  updateWorkspace,
+  deleteWorkspace,
+  setActiveWorkspace,
+  getMembers,
+  addMember,
+  removeMember,
+  moveWorkspace,
+  getContentSummary,
+  // exported for tests
+  _orgAuthority: orgAuthority,
+  _presentWorkspace: presentWorkspace,
+};

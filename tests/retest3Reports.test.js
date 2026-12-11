@@ -21,6 +21,7 @@ const reportController = require('../src/controllers/reportController');
 const ReportSnapshot = require('../src/models/ReportSnapshot');
 const ReportShare = require('../src/models/ReportShare');
 const brandService = require('../src/services/brandService');
+const Workspace = require('../src/models/Workspace');
 
 const { ObjectId } = mongoose.Types;
 
@@ -146,12 +147,14 @@ describe('read paths serve the presented data', () => {
     originals.findById = ReportSnapshot.findById;
     originals.findValidByToken = ReportShare.findValidByToken;
     originals.getBrandForOrg = brandService.getBrandForOrg;
+    originals.wsFindById = Workspace.findById;
   });
   afterEach(() => {
     ReportSnapshot.findOne = originals.findOne;
     ReportSnapshot.findById = originals.findById;
     ReportShare.findValidByToken = originals.findValidByToken;
     brandService.getBrandForOrg = originals.getBrandForOrg;
+    Workspace.findById = originals.wsFindById;
   });
 
   it('in-app GET /reports/:period: cover "Pipedrive", AI actions only', async () => {
@@ -171,7 +174,9 @@ describe('read paths serve the presented data', () => {
   it('public link (and the PDF, which renders it): same title and actions', async () => {
     const snap = { _id: new ObjectId(), period: '2026-12', generatedAt: new Date('2026-12-06T16:02:00Z'), organizationId: null, data: oldPipedriveData() };
     // internal: true (the PDF renderer's own token) skips the open counter.
-    ReportShare.findValidByToken = async () => ({ _id: new ObjectId(), reportId: snap._id, internal: true });
+    ReportShare.findValidByToken = async () => ({ _id: new ObjectId(), reportId: snap._id, workspaceId: new ObjectId(), internal: true });
+    // The share's workspace still exists (an org-less legacy workspace).
+    Workspace.findById = () => ({ select: () => ({ lean: async () => ({ organizationId: null }) }) });
     ReportSnapshot.findById = () => ({ lean: async () => snap });
     brandService.getBrandForOrg = async () => ({ brand: {} });
     const { report } = await reportService.resolvePublicReport('raw-token');

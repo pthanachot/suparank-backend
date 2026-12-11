@@ -11,10 +11,14 @@ router.get('/prices', billingController.getPrices);
 router.use(authenticateToken);
 
 router.get('/subscription', rf('billing'), billingController.getSubscription);
+// D18d: the owner dismissed the one-time "Billing contact changed" notice.
+router.post('/billing-contact-notice/seen', rf('billing'), billingController.markBillingContactNoticeSeen);
 router.post('/checkout', rf('billing'), billingController.createCheckoutSession);
 router.post('/customer-portal', rf('billing'), billingController.createCustomerPortal);
 router.post('/revoke-schedule', rf('billing'), billingController.revokeScheduledChange);
 router.post('/cancel', rf('billing'), billingController.cancelSubscription);
+// BIL-19: what the Free plan locks when the subscription ends (read-only).
+router.get('/cancel-preview', rf('billing'), billingController.getCancelPreview);
 router.post('/reactivate', rf('billing'), billingController.reactivateSubscription);
 router.get('/invoices', rf('billing'), billingController.getInvoices);
 router.post('/extra-seats', rf('billing'), billingController.updateExtraSeats);

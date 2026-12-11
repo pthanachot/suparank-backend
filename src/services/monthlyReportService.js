@@ -292,6 +292,19 @@ function _isOrgActive(org) {
   return Boolean(org) && (org.lifecycleStatus === undefined || org.lifecycleStatus === null || org.lifecycleStatus === 'active');
 }
 
+/**
+ * LIFE-15: the org lifecycle (winding_down, suspending, suspended, purging)
+ * is about the agency's client billing surface. It holds back only the
+ * workspaces a client subscription provisioned. Every other workspace keeps
+ * its monthly email while the org pays for a plan: an ex-agency that stays
+ * on a lower tier is suspended for good, and its own reports must not stop.
+ */
+function _lifecycleAllows(org, workspace) {
+  if (!org) return false;
+  if (_isOrgActive(org)) return true;
+  return !(workspace && typeof workspace.clientProvisionedSubId === 'string' && workspace.clientProvisionedSubId);
+}
+
 function _shortError(err) {
   const msg = (err && (err.code === 'template_unavailable' ? 'template_unavailable' : err.message)) || 'error';
   return String(msg).slice(0, 200);
@@ -404,14 +417,14 @@ async function ensurePhase({ now = new Date(), result = {} } = {}) {
     const orgId = sub.organizationId;
     try {
       const org = await Organization.findById(orgId).select('ownerId lifecycleStatus').lean();
-      if (!_isOrgActive(org)) continue;
-      const workspaces = await Workspace.find({
+      if (!org) continue;
+      const workspaces = (await Workspace.find({
         organizationId: orgId,
         locked: { $ne: true },
         clientLocked: { $ne: true },
       })
-        .select('_id')
-        .lean();
+        .select('_id clientProvisionedSubId')
+        .lean()).filter((w) => _lifecycleAllows(org, w));
       if (workspaces.length === 0) continue;
       const ids = workspaces.map((w) => w._id);
       const [rows, existing] = await Promise.all([
@@ -513,14 +526,14 @@ function _skipClaimed(d, reason, extra = {}) {
 
 async function _loadContext(workspaceId) {
   const workspace = await Workspace.findById(workspaceId)
-    .select('name workspaceNumber organizationId locked clientLocked')
+    .select('name workspaceNumber organizationId locked clientLocked clientProvisionedSubId')
     .lean();
   if (!workspace) return { reason: 'workspace_gone' };
   if (workspace.locked || workspace.clientLocked) return { workspace, reason: 'locked' };
   const org = workspace.organizationId
     ? await Organization.findById(workspace.organizationId).select('ownerId lifecycleStatus').lean()
     : null;
-  if (!_isOrgActive(org) || !(await _orgIsPaid(workspace.organizationId))) {
+  if (!_lifecycleAllows(org, workspace) || !(await _orgIsPaid(workspace.organizationId))) {
     return { workspace, org, reason: 'org_inactive' };
   }
   const { schedule } = await reportEmailService.getSchedule(workspace._id);
@@ -654,13 +667,15 @@ async function notifyPhase({ now = new Date(), result = {} } = {}) {
 
   const wsIds = [...new Set(candidates.map((d) => String(d.workspaceId)))];
   const [workspaces, schedules] = await Promise.all([
-    Workspace.find({ _id: { $in: wsIds } }).select('name workspaceNumber organizationId locked clientLocked').lean(),
+    Workspace.find({ _id: { $in: wsIds } }).select('name workspaceNumber organizationId locked clientLocked clientProvisionedSubId').lean(),
     ReportSchedule.find({ workspaceId: { $in: wsIds } }).lean(),
   ]);
   const wsBy = new Map(workspaces.map((w) => [String(w._id), w]));
   const scheduleBy = new Map(schedules.map((s) => [String(s.workspaceId), s]));
 
   const byOrg = new Map();
+  // Deliveries of client-provisioned workspaces (LIFE-15 lifecycle gate).
+  const clientProvisioned = new Set();
   for (const d of candidates) {
     try {
       const ws = wsBy.get(String(d.workspaceId));
@@ -686,16 +701,21 @@ async function notifyPhase({ now = new Date(), result = {} } = {}) {
         period: d.period,
         sendAt: d.sendAt,
       });
+      if (ws.clientProvisionedSubId) clientProvisioned.add(String(d._id));
     } catch (err) {
       result.failures = (result.failures || 0) + 1;
       console.error(`[report-email] notice for ${d._id} failed:`, err.message);
     }
   }
 
-  for (const [orgId, rows] of byOrg) {
+  for (const [orgId, allRows] of byOrg) {
     try {
       const org = await Organization.findById(orgId).select('ownerId lifecycleStatus').lean();
-      if (!_isOrgActive(org)) continue;
+      if (!org) continue;
+      const rows = allRows.filter((row) => _lifecycleAllows(org, {
+        clientProvisionedSubId: clientProvisioned.has(String(row.deliveryId)) ? 'client' : null,
+      }));
+      if (rows.length === 0) continue;
       const sent = await reportEmailService.sendReviewDigest({ org, rows, now });
       if (sent.sent > 0) {
         result.digests = (result.digests || 0) + 1;
@@ -1593,6 +1613,7 @@ module.exports = {
   isSnapshotStale,
   snapshotHasData,
   bindingMatches,
+  lifecycleAllowsWorkspace: _lifecycleAllows,
   settleStatus,
   nextTickAt,
   nextSendInfo,

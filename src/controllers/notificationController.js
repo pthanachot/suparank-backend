@@ -1,8 +1,12 @@
+const mongoose = require('mongoose');
 const Notification = require('../models/Notification');
 const Announcement = require('../models/Announcement');
 const User = require('../models/User');
 const OrgMember = require('../models/OrgMember');
 const WorkspaceMember = require('../models/WorkspaceMember');
+const Organization = require('../models/Organization');
+// Module object (not destructured) so tests can stub the entitlement check.
+const brandService = require('../services/brandService');
 // NOT destructured on purpose: the read handler calls domainService.resolveOrgByHost
 // so tests can stub it. A destructured reference captured at module load can't be
 // swapped, and this is the one function whose behaviour the isolation test must vary.
@@ -48,6 +52,33 @@ async function userIsClient(userId) {
   return !!(inOrg || inWs);
 }
 
+/**
+ * wl-fix D22: who may see PLATFORM announcements (SupaRank's own news). Owners
+ * of any org, admins with access to all workspaces of a white-label entitled
+ * org, and every non-client member of an org that is not white-label entitled
+ * (as before). Clients (a WorkspaceMember 'client' grant, an org 'client' row,
+ * or an org viewer with accessScope 'assigned') never qualify through that
+ * membership. Staff of a white-label org below admin do not either: the
+ * agency's people only hear SupaRank through the agency owner and its admins.
+ */
+async function receivesPlatformAnnouncements(userId) {
+  if (await Organization.exists({ ownerId: userId })) return true;
+  const memberships = await OrgMember.find({ userId, status: 'active', locked: { $ne: true } }).lean();
+  if (!memberships || memberships.length === 0) return false;
+  const clientGrants = await WorkspaceMember.find({ userId, role: 'client', status: 'active' }).lean();
+  const clientOrgs = new Set((clientGrants || []).map((g) => String(g.organizationId)));
+  for (const m of memberships) {
+    if (!m.organizationId) continue;
+    const assigned = m.accessScope === 'assigned';
+    const isClient = m.role === 'client' || (assigned && m.role === 'viewer') || clientOrgs.has(String(m.organizationId));
+    if (isClient) continue;
+    const entitled = await brandService.isWhiteLabelEntitled(m.organizationId);
+    if (!entitled) return true;
+    if (m.role === 'admin' && !assigned) return true;
+  }
+  return false;
+}
+
 // GET /api/notifications — merged feed + unread badge count.
 const getFeed = async (req, res) => {
   try {
@@ -70,7 +101,14 @@ const getFeed = async (req, res) => {
     // (never authored yet) never appear. When the flag goes live, this same code
     // isolates tenant traffic unchanged. Isolation is exactly as strong as
     // resolveOrgByHost — never assume it is unconditional.
-    const hostOrg = await domainService.resolveOrgByHost(
+    // A tenant-pinned session (wl-fix D11) carries the verified tenant org.
+    // tenantOrgId is a 24-hex STRING (auth.js); resolveOrgByHost returns an
+    // ObjectId. Normalize to an ObjectId: `.toString()`/`_id` on a raw string
+    // would drop the authorOrgId filter and match every org's announcements.
+    const pinned = req.user?.tenantOrgId && mongoose.Types.ObjectId.isValid(String(req.user.tenantOrgId))
+      ? new mongoose.Types.ObjectId(String(req.user.tenantOrgId))
+      : null;
+    const hostOrg = pinned || await domainService.resolveOrgByHost(
       req.headers['x-tenant-host'] || req.headers.host || ''
     );
 
@@ -93,6 +131,12 @@ const getFeed = async (req, res) => {
       .sort({ publishAt: -1 })
       .limit(FEED_LIMIT)
       .lean();
+
+    // ── D22: platform announcements reach only the eligible audience (lazy:
+    // resolved only when a platform announcement is live) ──
+    if (announcements.length && !hostOrg && !(await receivesPlatformAnnouncements(userId))) {
+      announcements = [];
+    }
 
     // ── Audience filter (lazy: only resolve the reader's role if a live
     // announcement actually filters on it) ──
@@ -143,4 +187,4 @@ const markSeen = async (req, res) => {
   }
 };
 
-module.exports = { getFeed, markSeen, userIsClient };
+module.exports = { getFeed, markSeen, userIsClient, receivesPlatformAnnouncements };

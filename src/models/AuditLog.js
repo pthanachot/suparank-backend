@@ -59,6 +59,10 @@ const auditLogSchema = new mongoose.Schema(
 // Primary read pattern: latest activity for an org, with _id as the
 // pagination tiebreaker so same-millisecond entries are never skipped.
 auditLogSchema.index({ organizationId: 1, createdAt: -1, _id: -1 });
+// wl-fix D13: "did this account join through an invite?" looks up the
+// member.join row of a user (tenantAccess.isInviteJoined,
+// orgBootstrapService.joinedByInvite). Without this it scans the collection.
+auditLogSchema.index({ userId: 1, action: 1 });
 // TTL — 180 days
 auditLogSchema.index({ createdAt: 1 }, { expireAfterSeconds: 180 * 24 * 60 * 60 });
 

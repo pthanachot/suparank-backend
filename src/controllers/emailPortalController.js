@@ -9,6 +9,8 @@ const EmailSendLog = require('../models/EmailSendLog');
 const TriggerableEmailTemplate = require('../models/TriggerableEmailTemplate');
 const { sendEmail } = require('../utils/emailService');
 const { htmlEscape } = require('../utils/htmlEscape');
+const { sanitizeEmailHtml } = require('../utils/sanitizeEmailHtml');
+const { stripLogoImage, stripSupportLines, stripHtmlComments } = require('../utils/emailTemplateStrip');
 const { FONT_STACK, TRACKING_BODY, EMAIL_WIDTH } = require('../utils/emailTheme');
 const adminAudit = require('../services/adminAuditService');
 const AUDIT = require('../services/adminAuditActions');
@@ -57,6 +59,20 @@ const SYSTEM_TRIGGERS = [
     triggerCount: 0,
   },
   {
+    // Account and security notices (password changed, Google sign-in added
+    // or removed, email change, account deletion). Branded with the
+    // account's brand org (D14) but never tenant-overridable: an agency
+    // template must not be able to drop the "this was not you" line.
+    // `headline` and `message` are plain text the CALLER escapes (htmlEscape).
+    id: 'account_notice',
+    preheader: '{{headline}}',
+    name: 'Account Notice',
+    description: 'Security and account notices: password changed, sign-in method changed, email change, account deletion',
+    category: 'auth',
+    variables: ['userName', 'headline', 'message', 'note', 'brandName', 'supportEmail', 'logoUrl', 'primaryColor', 'preheader'],
+    triggerCount: 0,
+  },
+  {
     id: 'member_invite',
     preheader: '{{inviterName}} has invited you to {{orgName}}.',
     name: 'Member Invitation',
@@ -76,10 +92,22 @@ const SYSTEM_TRIGGERS = [
     triggerCount: 0,
   },
   {
+    // BIL-19: sent by cancelSubscription when the owner schedules the cancel
+    // at the period end. The plan is still active until endDate.
+    id: 'subscription_cancel_scheduled',
+    preheader: 'Your plan stays active until {{endDate}}. Your content is kept.',
+    name: 'Subscription Cancel Scheduled',
+    description: 'Sent when the owner cancels: the plan stays active until the end of the billing period',
+    category: 'billing',
+    variables: ['userName', 'planName', 'endDate', 'billingUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
+    triggerCount: 0,
+  },
+  {
+    // Sent when the subscription has actually ended (Stripe deleted it).
     id: 'subscription_canceled',
-    preheader: 'Your plan is cancelled; access continues until {{endDate}}.',
+    preheader: 'Your organization is now on the Free plan. Your content is kept.',
     name: 'Subscription Canceled',
-    description: 'Confirmation of subscription cancellation',
+    description: 'Sent when the subscription has ended and the organization moved to the Free plan',
     category: 'billing',
     variables: ['userName', 'planName', 'endDate', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
     triggerCount: 0,
@@ -465,6 +493,18 @@ const ORIGINAL_DEFAULT_TEMPLATES = {
 `),
     variables: ['code', 'expiresIn', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
   },
+  account_notice: {
+    subject: '{{brandName}}: {{headline}}',
+    html: wrapTemplate(`
+  ${BRAND_HEADER}
+  <h2 style="color:#111827;margin-bottom:16px;">{{headline}}</h2>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;">Hi {{userName}},</p>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;">{{message}}</p>
+  <p style="color:#9CA3AF;font-size:14px;">{{note}}</p>
+  <p style="color:#9CA3AF;font-size:14px;">Questions? Contact {{supportEmail}}.</p>
+`),
+    variables: ['userName', 'headline', 'message', 'note', 'brandName', 'supportEmail', 'logoUrl', 'primaryColor', 'preheader'],
+  },
   member_invite: {
     subject: "You've been invited to join {{orgName}}",
     html: wrapTemplate(`
@@ -492,18 +532,37 @@ const ORIGINAL_DEFAULT_TEMPLATES = {
 `),
     variables: ['userName', 'planName', 'amount', 'nextBillingDate', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
   },
-  subscription_canceled: {
-    subject: 'Subscription Canceled - {{brandName}}',
+  subscription_cancel_scheduled: {
+    subject: 'Your {{planName}} plan ends on {{endDate}}',
     html: wrapTemplate(`
   ${BRAND_HEADER}
-  <h1 style="color:#111827;font-size:24px;margin-bottom:16px;">Subscription Canceled</h1>
+  <h1 style="color:#111827;font-size:24px;margin-bottom:16px;">Your plan will end</h1>
   <p style="color:#4B5563;font-size:16px;line-height:1.6;">Hi {{userName}},</p>
-  <p style="color:#4B5563;font-size:16px;line-height:1.6;">Your <strong>{{planName}}</strong> subscription has been canceled.</p>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;">You canceled your <strong>{{planName}}</strong> plan. It stays active until <strong>{{endDate}}</strong>.</p>
   <div style="background:#FFFBEB;border:1px solid #D97706;border-radius:8px;padding:16px;margin:24px 0;">
-    <p style="color:#B45309;margin:0;">Your access continues until <strong>{{endDate}}</strong>. After that, your account will revert to the free plan.</p>
+    <p style="color:#B45309;margin:0 0 8px 0;">On {{endDate}}, your organization moves to the Free plan.</p>
+    <p style="color:#B45309;margin:0 0 8px 0;">Workspaces, team members and client logins above the Free limits get locked.</p>
+    <p style="color:#B45309;margin:0;">Features the Free plan does not include turn off. This includes white-label branding.</p>
   </div>
-  <p style="color:#4B5563;font-size:16px;line-height:1.6;">If you change your mind, you can re-subscribe at any time from your billing settings.</p>
-  <p style="color:#9CA3AF;font-size:14px;">We hope to see you back soon!</p>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;">Your content is kept. Upgrade again to unlock it.</p>
+  ${ctaButton('{{billingUrl}}', 'Keep my plan')}
+  <p style="color:#9CA3AF;font-size:14px;">You can keep your plan any time before {{endDate}} from your billing settings.</p>
+`),
+    variables: ['userName', 'planName', 'endDate', 'billingUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
+  },
+  subscription_canceled: {
+    subject: 'Your {{planName}} plan has ended',
+    html: wrapTemplate(`
+  ${BRAND_HEADER}
+  <h1 style="color:#111827;font-size:24px;margin-bottom:16px;">Your plan has ended</h1>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;">Hi {{userName}},</p>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;">Your <strong>{{planName}}</strong> plan has ended. Your organization is now on the Free plan.</p>
+  <div style="background:#FFFBEB;border:1px solid #D97706;border-radius:8px;padding:16px;margin:24px 0;">
+    <p style="color:#B45309;margin:0 0 8px 0;">Workspaces, team members and client logins above the Free limits are locked.</p>
+    <p style="color:#B45309;margin:0;">Features the Free plan does not include are off. This includes white-label branding.</p>
+  </div>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;">Your content is kept. Upgrade again from your billing settings to unlock it.</p>
+  <p style="color:#9CA3AF;font-size:14px;">We hope to see you back soon.</p>
 `),
     variables: ['userName', 'planName', 'endDate', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
   },
@@ -746,6 +805,125 @@ const ORIGINAL_DEFAULT_TEMPLATES = {
   },
 };
 
+// ─── Tenant template policy (D26, EML-8, EML-9, RBR-3) ──────
+
+/**
+ * The ONLY triggers a tenant may view, edit, or have applied. Each one is an
+ * email the agency's own users or clients receive under the agency brand.
+ * Left out on purpose:
+ *   - credential mail (verify_email, verify_email_link, password_reset): an
+ *     agency template could leak the code or link (<img src="…{{code}}">)
+ *     and take over accounts. These get the org BRAND, never the org HTML;
+ *   - SupaRank's own billing mail to the agency owner (D14): see
+ *     PLATFORM_BILLING_TRIGGERS;
+ *   - platform-internal mail (feedback, contact) and the agency-internal
+ *     review digest (report_review_ready).
+ * `audience` ('clients' | 'team', the values the Emails page groups by)
+ * lets the editor group them; `required` placeholders must stay
+ * in the HTML or the email loses its purpose (the invite has no accept link).
+ */
+const TENANT_TEMPLATE_TRIGGERS = Object.freeze({
+  member_invite: Object.freeze({ audience: 'clients', required: ['acceptUrl'] }),
+  welcome: Object.freeze({ audience: 'clients', required: ['loginUrl'] }),
+  monthly_report: Object.freeze({ audience: 'clients', required: ['reportUrl', 'unsubscribeUrl'] }),
+  analysis_ready: Object.freeze({ audience: 'team', required: ['editorUrl'] }),
+  scan_completed: Object.freeze({ audience: 'team', required: ['dashboardUrl'] }),
+  sitemap_changes: Object.freeze({ audience: 'team', required: ['crawlUrl'] }),
+});
+
+/**
+ * Client-facing triggers (audience 'clients'): sent for an org, these never
+ * fall back to the SupaRank identity when the brand lookup FAILS. The brand
+ * is read in strict mode and a BrandLookupError (code BRAND_LOOKUP_FAILED)
+ * propagates out of applyCustomTemplate and sendEmail, so the caller retries
+ * (monthly report: the recipient is failed and retried; invite: the row is
+ * kept as sendFailed with a Resend action). Team mail stays fail-open: a
+ * late notice to agency staff is worse than a platform-branded one.
+ */
+const STRICT_BRAND_TRIGGERS = new Set(
+  Object.entries(TENANT_TEMPLATE_TRIGGERS)
+    .filter(([, policy]) => policy.audience === 'clients')
+    .map(([id]) => id)
+);
+
+const isBrandLookupError = (err) => Boolean(err) && err.code === 'BRAND_LOOKUP_FAILED';
+
+/**
+ * Required placeholders for every trigger with a call to action. Enforced on
+ * tenant saves and again at send time on tenant rows (a row saved before the
+ * rule existed falls back to the next rung instead of shipping a dead email).
+ */
+const REQUIRED_PLACEHOLDERS = Object.freeze({
+  welcome: ['loginUrl'],
+  verify_email: ['code'],
+  verify_email_link: ['verifyUrl'],
+  password_reset: ['code'],
+  member_invite: ['acceptUrl'],
+  payment_failed: ['updatePaymentUrl'],
+  subscription_cancel_scheduled: ['billingUrl'],
+  topup_requested: ['billingUrl'],
+  analysis_ready: ['editorUrl'],
+  monthly_report: ['reportUrl', 'unsubscribeUrl'],
+  report_review_ready: ['reviewUrl'],
+  scan_completed: ['dashboardUrl'],
+  sitemap_changes: ['crawlUrl'],
+});
+
+/**
+ * D14 / BIL-13: SupaRank's own billing mail to an agency owner about their
+ * SupaRank plan is ALWAYS platform-branded and sent from the platform
+ * sender, whatever the caller passed. applyCustomTemplate drops the org for
+ * these (brand) and deletes emailOptions.orgId (From identity, Reply-To).
+ */
+const PLATFORM_BILLING_TRIGGERS = new Set([
+  'payment_confirmation',
+  'subscription_cancel_scheduled',
+  'subscription_canceled',
+  'payment_failed',
+  'credits_low',
+  'topup_requested',
+]);
+
+/**
+ * Required placeholders that the SEND path repairs on its own, so a stored
+ * row without them still ships (reportEmailService appends the unsubscribe
+ * footer). Saves still require them.
+ */
+const SEND_TIME_REPAIRED = Object.freeze({ monthly_report: ['unsubscribeUrl'] });
+
+const isTenantTemplateTrigger = (triggerId) =>
+  Object.prototype.hasOwnProperty.call(TENANT_TEMPLATE_TRIGGERS, triggerId);
+
+/**
+ * Required placeholders missing from a subject + html pair. A placeholder
+ * inside an HTML comment does not count (R4-4): it is never rendered, so
+ * the email would ship without its link.
+ */
+const missingRequiredPlaceholders = (triggerId, html, subject = '') => {
+  const required = REQUIRED_PLACEHOLDERS[triggerId] || [];
+  const text = `${subject || ''}\n${stripHtmlComments(html || '')}`;
+  return required.filter((key) => !text.includes(`{{${key}}}`));
+};
+
+/**
+ * Single-pass {{key}} substitution with a function replacer (EML-13).
+ * A replacement STRING would interpret '$$', '$&', '$`' and "$'" inside the
+ * value ('Ca$$h' became 'Ca$h'), and per-key passes let one value inject
+ * placeholders for a later key. Object.hasOwn, not `in`: {{constructor}}
+ * must stay literal. `escapeKeys` escapes those keys' values for HTML.
+ */
+const fillPlaceholders = (template, data, escapeKeys = null) =>
+  String(template ?? '').replace(/\{\{(\w+)\}\}/g, (match, key) => {
+    if (!data || !Object.hasOwn(data, key)) return match;
+    const value = data[key];
+    if (escapeKeys && escapeKeys.has(key)) return htmlEscape(value);
+    return String(value ?? '');
+  });
+
+// stripLogoImage / stripSupportLines (D6/D7/EML-11) live in
+// src/utils/emailTemplateStrip.js: linear-time scanners (R4-1), the old
+// regexes here were quadratic on tenant HTML.
+
 // ─── Template resolution helpers ────────────────────────────
 
 // Legacy global rows predate the organizationId field entirely, so the
@@ -783,21 +961,40 @@ const getTemplateForTrigger = async (triggerId, organizationId = null) => {
 
   try {
     let tenant = null;
-    if (organizationId && (await flagService.isFlagLive('whiteLabelEmail'))) {
+    if (
+      organizationId &&
+      isTenantTemplateTrigger(triggerId) &&
+      (await flagService.isFlagLive('whiteLabelEmail'))
+    ) {
       // Downgrade semantics match brandService: the override row is retained
-      // but only APPLIES while the org keeps the white-label entitlement —
-      // otherwise a downgraded org's custom HTML would ship with platform
-      // branding substituted into it. Guarded so a brand-lookup failure
-      // only skips the tenant override (fail-closed) without breaking the
-      // global/default resolution below. (Both lookups are 5-min cached.)
-      let entitled = false;
-      try {
-        ({ entitled } = await brandService.getBrandForOrg(organizationId));
-      } catch (err) {
-        console.error('[triggers] entitlement lookup failed:', err.message);
-      }
-      if (entitled) {
-        tenant = await TriggerableEmailTemplate.findOne({ triggerId, organizationId }).lean();
+      // but only APPLIES while the org keeps the white-label entitlement AND
+      // the whiteLabel kill switch is on (EML-12, one helper shared with the
+      // sender identity) — otherwise the agency's HTML would ship with
+      // platform branding substituted into it. getEmailBrandState never
+      // throws: a lookup failure only skips the tenant override.
+      const emailIdentityService = require('../services/emailIdentityService');
+      const { emailActive } = await emailIdentityService.getEmailBrandState(organizationId);
+      if (emailActive) {
+        const row = await TriggerableEmailTemplate.findOne({ triggerId, organizationId }).lean();
+        if (row && (row.defaultSubject || row.defaultHtml)) {
+          const repaired = SEND_TIME_REPAIRED[triggerId] || [];
+          const missing = missingRequiredPlaceholders(triggerId, row.defaultHtml, row.defaultSubject).filter(
+            (key) => !repaired.includes(key)
+          );
+          if (row.defaultHtml && missing.length > 0) {
+            // A row saved before the rule (or edited in the database) would
+            // ship without its link: fall back to the next rung instead.
+            console.error(
+              `[triggers] tenant ${triggerId} override for org ${organizationId} lacks ${missing.join(', ')}; using the default`
+            );
+          } else {
+            tenant = {
+              ...row,
+              // Sanitized at send time too: rows saved before D26 were not.
+              defaultHtml: row.defaultHtml ? sanitizeEmailHtml(row.defaultHtml).html : row.defaultHtml,
+            };
+          }
+        }
       }
     }
 
@@ -832,107 +1029,179 @@ const getTemplateForTrigger = async (triggerId, organizationId = null) => {
 };
 
 /**
+ * Brand variables for one email (auto-injected unless the caller set them).
+ *
+ * Platform brand, or a brand without the D6 custom flag: SupaRank's name,
+ * support address and logomark fill any gap, as before.
+ * Entitled org with a CUSTOM brand (brand.isCustom, D6/D7/EML-11): never the
+ * SupaRank identity. The name is the brand's (the org name when the product
+ * name is empty), a missing or SVG logo means a text-only header (the image
+ * cell is removed), and an empty support email removes the support line.
+ *
+ * Returns { vars, hideLogo, hideSupport }. Never throws, except with
+ * { strict: true }: a failed lookup then throws a BrandLookupError.
+ */
+const resolveEmailBrandVars = async (triggerId, organizationId, { strict = false } = {}) => {
+  const vars = {
+    brandName: 'SupaRank',
+    supportEmail: 'support@suparank.ai',
+    // Same degradation ladder as the app header's <BrandLogo icon>: the
+    // tenant's square mark, else their wide lockup, else ours.
+    logoUrl: PLATFORM_EMAIL_LOGO(),
+    // Solid, not the app's --sr-grad-cta gradient: Outlook's Word engine
+    // drops background-image, which would leave a white button with white
+    // text. brand-600 is the midpoint of that gradient and is already the
+    // platform primaryColor default, so a solid fill reads as the same CTA.
+    // Safe to interpolate into a style attribute — brandService validates
+    // primaryColor against /^#[0-9a-fA-F]{6}$/ on save.
+    primaryColor: brandService.HARDCODED_DEFAULTS.primaryColor,
+  };
+  let hideLogo = false;
+  let hideSupport = false;
+  try {
+    const brand = organizationId
+      ? (await brandService.getBrandForOrg(organizationId, strict ? { strict: true } : undefined)).brand
+      : await brandService.getPlatformBrand();
+    if (brand?.isCustom === true) {
+      if (brand.productName) vars.brandName = brand.productName;
+      vars.supportEmail = brand.supportEmail || '';
+      hideSupport = !vars.supportEmail;
+      const logo =
+        typeof brandService.emailLogoUrl === 'function'
+          ? brandService.emailLogoUrl(brand)
+          : brand.logoIconUrl || brand.logoUrl || '';
+      vars.logoUrl = logo || '';
+      hideLogo = !logo;
+    } else {
+      if (brand?.productName) vars.brandName = brand.productName;
+      if (brand?.supportEmail) vars.supportEmail = brand.supportEmail;
+      const logo = brand?.logoIconUrl || brand?.logoUrl;
+      // D7: mail clients do not render SVG; keep the PNG mark instead.
+      if (logo && !/\.svgz?(?:[?#]|$)/i.test(logo)) vars.logoUrl = logo;
+    }
+    if (brand?.primaryColor) vars.primaryColor = brand.primaryColor;
+  } catch (err) {
+    console.error(`[triggers] brand lookup failed for ${triggerId}:`, err.message);
+    if (strict) {
+      if (isBrandLookupError(err)) throw err;
+      if (typeof brandService.BrandLookupError === 'function') {
+        throw new brandService.BrandLookupError(`Brand lookup for ${triggerId} failed`, err);
+      }
+      const out = new Error(`Brand lookup for ${triggerId} failed`);
+      out.code = 'BRAND_LOOKUP_FAILED';
+      out.retryable = true;
+      throw out;
+    }
+  }
+  return { vars, hideLogo, hideSupport };
+};
+
+/**
+ * Fill a resolved template for one email. Mutates emailOptions: sets
+ * .subject and .html, removes .data.
+ */
+const renderIntoOptions = async (triggerId, template, emailOptions, organizationId, { strict = false } = {}) => {
+  const data = emailOptions.data;
+  let html = template.html;
+  // Enrich with brand variables before substitution. Emails must never
+  // fail on brand lookups — fall back to the platform identity.
+  if (
+    data.brandName === undefined ||
+    data.supportEmail === undefined ||
+    data.logoUrl === undefined ||
+    data.primaryColor === undefined
+  ) {
+    const { vars, hideLogo, hideSupport } = await resolveEmailBrandVars(triggerId, organizationId, { strict });
+    if (data.brandName === undefined) data.brandName = vars.brandName;
+    if (data.supportEmail === undefined) {
+      data.supportEmail = vars.supportEmail;
+      if (hideSupport) html = stripSupportLines(html);
+    }
+    if (data.logoUrl === undefined) {
+      data.logoUrl = vars.logoUrl;
+      if (hideLogo) html = stripLogoImage(html);
+    }
+    if (data.primaryColor === undefined) data.primaryColor = vars.primaryColor;
+  }
+
+  /**
+   * Preheader — the inbox snippet line.
+   *
+   * Resolved HERE, before the body, because the copy itself contains
+   * placeholders ("{{inviterName}} has invited you to {{orgName}}").
+   *
+   * NOT escaped. Every value it interpolates is already in `data`, escaped
+   * (or not) exactly as the body will render it; escaping again would
+   * double-encode the callers that correctly pre-escape.
+   */
+  if (data.preheader === undefined) {
+    const def = SYSTEM_TRIGGERS.find((t) => t.id === triggerId);
+    const text = fillPlaceholders(def?.preheader || '', data);
+    // A placeholder with no matching data would otherwise ship literally
+    // into the inbox snippet, which is worse than a shorter preheader.
+    data.preheader = text.replace(/\{\{\w+\}\}/g, '').replace(/\s+/g, ' ').trim();
+  }
+
+  // The Subject is a plain-text header (RFC 5322) and is never parsed as
+  // HTML, so it takes the RAW values — escaping here would put "Smith
+  // &amp; Co" in an agency's subject line.
+  emailOptions.subject = fillPlaceholders(template.subject, data);
+  // The body does NOT. See BRAND_ESCAPED_KEYS.
+  emailOptions.html = fillPlaceholders(html, data, BRAND_ESCAPED_KEYS);
+  delete emailOptions.data;
+};
+
+/**
  * Resolve a trigger template and apply {{variable}} substitution.
  * Mutates emailOptions in place — sets .subject and .html, removes .data.
  * `brandName` / `supportEmail` / `logoUrl` / `primaryColor` are auto-injected
  * into data (resolved brand of `organizationId`, or the platform brand)
  * unless the caller set them.
  *
+ * CONTRACT C1: organizationId null = platform brand + platform sender. A
+ * given org brands the email (when entitled), and its tenant template applies
+ * only for TENANT_TEMPLATE_TRIGGERS while white-label email is on. Platform
+ * billing triggers (D14) always render and send as the platform: the org is
+ * ignored and emailOptions.orgId is removed.
+ *
+ * Client-facing triggers (STRICT_BRAND_TRIGGERS) sent for an org read the
+ * brand in strict mode and set emailOptions.brandStrict for sendEmail. A
+ * failed brand lookup then THROWS a BrandLookupError (code
+ * BRAND_LOOKUP_FAILED): the caller must treat it as a failed, retryable send.
+ * Every other error is still logged and swallowed, as before.
+ *
  * Usage:
- *   const emailOptions = { to: user.email, data: { userName: 'John', planName: 'Pro' } };
- *   await applyCustomTemplate('subscription_canceled', emailOptions, orgIdOrNull);
+ *   const emailOptions = { to: user.email, orgId, data: { userName: 'John' } };
+ *   await applyCustomTemplate('member_invite', emailOptions, orgIdOrNull);
  *   await sendEmail(emailOptions);
  */
 const applyCustomTemplate = async (triggerId, emailOptions, organizationId = null) => {
+  const strict = Boolean(organizationId) && STRICT_BRAND_TRIGGERS.has(triggerId);
   try {
+    if (PLATFORM_BILLING_TRIGGERS.has(triggerId)) {
+      organizationId = null;
+      if (emailOptions && Object.prototype.hasOwnProperty.call(emailOptions, 'orgId')) delete emailOptions.orgId;
+    }
+    if (strict && emailOptions) emailOptions.brandStrict = true;
     const template = await getTemplateForTrigger(triggerId, organizationId);
     if (template && emailOptions.data) {
-      // Enrich with brand variables before substitution. Emails must never
-      // fail on brand lookups — fall back to the platform identity.
-      if (
-        emailOptions.data.brandName === undefined ||
-        emailOptions.data.supportEmail === undefined ||
-        emailOptions.data.logoUrl === undefined ||
-        emailOptions.data.primaryColor === undefined
-      ) {
-        let brandName = 'SupaRank';
-        let supportEmail = 'support@suparank.ai';
-        // Same degradation ladder as the app header's <BrandLogo icon>:
-        // the tenant's square mark, else their wide lockup, else ours. A
-        // tenant's own logo at any shape beats showing them SupaRank's.
-        let logoUrl = PLATFORM_EMAIL_LOGO();
-        // Solid, not the app's --sr-grad-cta gradient: Outlook's Word engine
-        // drops background-image, which would leave a white button with white
-        // text. brand-600 is the midpoint of that gradient and is already the
-        // platform primaryColor default, so a solid fill reads as the same CTA.
-        // Safe to interpolate into a style attribute — brandService validates
-        // primaryColor against /^#[0-9a-fA-F]{6}$/ on save.
-        let primaryColor = brandService.HARDCODED_DEFAULTS.primaryColor;
-        try {
-          const brand = organizationId
-            ? (await brandService.getBrandForOrg(organizationId)).brand
-            : await brandService.getPlatformBrand();
-          if (brand?.productName) brandName = brand.productName;
-          if (brand?.supportEmail) supportEmail = brand.supportEmail;
-          if (brand?.logoIconUrl || brand?.logoUrl) logoUrl = brand.logoIconUrl || brand.logoUrl;
-          if (brand?.primaryColor) primaryColor = brand.primaryColor;
-        } catch (err) {
-          console.error(`[triggers] brand lookup failed for ${triggerId}:`, err.message);
-        }
-        if (emailOptions.data.brandName === undefined) emailOptions.data.brandName = brandName;
-        if (emailOptions.data.supportEmail === undefined) emailOptions.data.supportEmail = supportEmail;
-        if (emailOptions.data.logoUrl === undefined) emailOptions.data.logoUrl = logoUrl;
-        if (emailOptions.data.primaryColor === undefined) emailOptions.data.primaryColor = primaryColor;
-      }
-
-      /**
-       * Preheader — the inbox snippet line.
-       *
-       * Resolved HERE rather than left to the main substitution loop below,
-       * because the copy itself contains placeholders ("{{inviterName}} has
-       * invited you to {{orgName}}"). That loop walks Object.entries in
-       * insertion order, so leaving nested placeholders to it would only work
-       * while `preheader` happened to be substituted before the keys it
-       * references — order-dependent, and silently wrong the day someone
-       * reorders the data bag.
-       *
-       * NOT escaped. Every value it interpolates is already in `data`, escaped
-       * (or not) exactly as the body will render it; escaping again would
-       * double-encode the callers that correctly pre-escape.
-       */
-      if (emailOptions.data.preheader === undefined) {
-        const def = SYSTEM_TRIGGERS.find((t) => t.id === triggerId);
-        let text = def?.preheader || '';
-        for (const [key, value] of Object.entries(emailOptions.data)) {
-          text = text.replace(new RegExp(`\\{\\{${key}\\}\\}`, 'g'), String(value ?? ''));
-        }
-        // A placeholder with no matching data would otherwise ship literally
-        // into the inbox snippet, which is worse than a shorter preheader.
-        emailOptions.data.preheader = text.replace(/\{\{\w+\}\}/g, '').replace(/\s+/g, ' ').trim();
-      }
-
-      // The Subject is a plain-text header (RFC 5322) and is never parsed as
-      // HTML, so it takes the RAW values — escaping here would put "Smith
-      // &amp; Co" in an agency's subject line.
-      emailOptions.subject = Object.entries(emailOptions.data).reduce(
-        (subj, [key, value]) =>
-          subj.replace(new RegExp(`\\{\\{${key}\\}\\}`, 'g'), String(value ?? '')),
-        template.subject
-      );
-      // The body does NOT. See BRAND_ESCAPED_KEYS.
-      emailOptions.html = Object.entries(emailOptions.data).reduce(
-        (html, [key, value]) =>
-          html.replace(
-            new RegExp(`\\{\\{${key}\\}\\}`, 'g'),
-            BRAND_ESCAPED_KEYS.has(key) ? htmlEscape(value) : String(value ?? '')
-          ),
-        template.html
-      );
-      delete emailOptions.data;
+      await renderIntoOptions(triggerId, template, emailOptions, organizationId, { strict });
     }
   } catch (error) {
     console.error(`[triggers] applyCustomTemplate error for ${triggerId}:`, error.message);
+    if (strict && isBrandLookupError(error)) throw error;
   }
+};
+
+/**
+ * Render a given subject + html (a tenant's draft, or the current template)
+ * with sample data and the org's brand. No stats, no send. For the tenant
+ * editor's preview and test send (D26).
+ */
+const renderTemplatePreview = async (triggerId, { subject, html }, organizationId, data) => {
+  const emailOptions = { data: { ...(data || {}) } };
+  await renderIntoOptions(triggerId, { subject: String(subject || ''), html: String(html || '') }, emailOptions, organizationId);
+  return { subject: emailOptions.subject, html: emailOptions.html };
 };
 
 // ─── Subscribers ────────────────────────────────────────────
@@ -1263,6 +1532,15 @@ module.exports = {
   getDefaultTemplate,
   updateDefaultTemplate,
   applyCustomTemplate,
+  // D26 tenant template policy, shared with tenantEmailTemplateController.
+  TENANT_TEMPLATE_TRIGGERS,
+  REQUIRED_PLACEHOLDERS,
+  PLATFORM_BILLING_TRIGGERS,
+  STRICT_BRAND_TRIGGERS,
+  isTenantTemplateTrigger,
+  missingRequiredPlaceholders,
+  renderTemplatePreview,
+  fillPlaceholders,
   // Exported for tests: template/variable contract verification
   SYSTEM_TRIGGERS,
   ORIGINAL_DEFAULT_TEMPLATES,

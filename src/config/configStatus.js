@@ -37,7 +37,20 @@ function configStatus() {
     imageStorageConfigured: present('B2_BUCKET') && present('B2_KEY_ID') && present('B2_APP_KEY'),
     // The Brevo sender-domain API key (white-label sender domains), NOT mail
     // delivery: mail goes out over SMTP (smtpConfigured below).
+    brevoApiConfigured: present('BREVO_API_KEY'),
+    // Deprecated alias of brevoApiConfigured, kept for one release in case an
+    // outside monitor reads it.
     emailConfigured: present('BREVO_API_KEY'),
+    // wl-fix D30 / LIFE-18: white-label launch prerequisites (presence only).
+    // Custom domains: Cloudflare for SaaS + the neutral CNAME target.
+    cloudflareConfigured: present('CLOUDFLARE_API_TOKEN') && present('CLOUDFLARE_ZONE_ID'),
+    cfFallbackOriginConfigured: present('CF_FALLBACK_ORIGIN'),
+    // Webhook signing secrets: without them every event is refused (400).
+    stripeWebhookSecretConfigured: present('STRIPE_WEBHOOK_SECRET'),
+    connectWebhookSecretConfigured: present('STRIPE_CONNECT_WEBHOOK_SECRET'),
+    creditPackPricesConfigured: present('STRIPE_CREDIT_PACK_SMALL_PRICE_ID') && present('STRIPE_CREDIT_PACK_MEDIUM_PRICE_ID') && present('STRIPE_CREDIT_PACK_LARGE_PRICE_ID'),
+    // Links in emails (tenant hosts fall back to it).
+    appUrlConfigured: present('APP_URL') || present('FRONTEND_URL'),
     // QA R9 item 2: mail delivery, and whether an ops alert email has a
     // recipient (OPS_ALERT_EMAILS, or the ADMIN_EMAILS fallback).
     smtpConfigured: smtpConfigured(),

@@ -200,6 +200,33 @@ async function _scheduleResponse(workspaceId, { canManage = true } = {}) {
 
 // ─── GET ─────────────────────────────────────────────────────────
 
+/**
+ * The panel's eligibility (LIFE-15). `ineligibleReason` says why, so the
+ * panel never tells a paying customer to buy a plan:
+ * - 'no_paid_plan': the org has no paid plan.
+ * - 'client_billing_ended': the agency's client billing is winding down or
+ *   ended, and this workspace was provisioned by a client subscription.
+ * Without an org the workspace is judged on the paid plan alone (as before).
+ * The reason fields are present only when `eligible` is false (additive).
+ */
+function _eligibility({ paid, org, ws }) {
+  if (!paid) {
+    return {
+      eligible: false,
+      ineligibleReason: 'no_paid_plan',
+      ineligibleMessage: 'Monthly emails need a paid plan.',
+    };
+  }
+  if (org && !monthlyReportService.lifecycleAllowsWorkspace(org, ws)) {
+    return {
+      eligible: false,
+      ineligibleReason: 'client_billing_ended',
+      ineligibleMessage: 'Client billing for this workspace has ended. Monthly emails are paused.',
+    };
+  }
+  return { eligible: true };
+}
+
 /** Statuses after which a month's email no longer heads the panel. */
 const HEADLINE_DONE = new Set(['sent', 'partially_sent', 'skipped', 'expired', 'failed']);
 
@@ -263,8 +290,10 @@ const getReportEmail = _handle('Get report email', 'Failed to load the monthly e
     history: history.map((d) => serializeDelivery(d, { canManage })),
     nextSendAt: _iso(next.nextSendAt),
     nextPeriod: next.nextPeriod,
-    // Additive: monthly emails go out only for paid, active orgs.
-    eligible: Boolean(paid) && (!org || !org.lifecycleStatus || org.lifecycleStatus === 'active'),
+    // Additive: monthly emails go out only for paid orgs. The org lifecycle
+    // (agency wind-down or suspension) holds back only workspaces a client
+    // subscription provisioned (LIFE-15, same rule as the job).
+    ..._eligibility({ paid, org, ws }),
   });
 });
 
@@ -585,7 +614,11 @@ const publicUnsubscribeInfo = async (req, res) => {
     if (!target) return res.status(404).json({ error: INVALID_LINK });
     const { workspace, email } = target;
 
-    let brandName = 'SupaRank';
+    // Neutral until the brand resolves (review R4-9): a failed lookup must not
+    // show an agency's client the platform name. The page renders an empty
+    // brandName as "this sender" with no logo. A platform org still gets its
+    // own productName from a successful lookup.
+    let brandName = '';
     let logoUrl = null;
     try {
       const { brand } = await brandService.getBrandForOrg(workspace.organizationId || null);

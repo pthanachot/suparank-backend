@@ -275,8 +275,11 @@ describe('email change (D4)', () => {
     assert.equal(r.status, 403);
     const c = await call('PUT', '/profile', imp, { cancelEmailChange: true });
     assert.equal(c.status, 403);
+    // wl-fix C7 (D29): the impersonation denylist refuses every profile write
+    // (the body is not visible to authenticateToken, so it fails closed).
     const name = await call('PUT', '/profile', imp, { name: 'Support fix' });
-    assert.equal(name.status, 200, 'display fields still editable while impersonating');
+    assert.equal(name.status, 403);
+    assert.equal(name.body.code, 'IMPERSONATION_FORBIDDEN');
   });
 
   test('stores a pending change, mails the link (name escaped) and swaps only on confirm', async () => {
@@ -632,7 +635,10 @@ describe('DELETE /me (D5)', () => {
     const { user, token } = await makeUser({ socialAccounts: { google: { id: 'sub-del', email: 'g@gmail.com' } } });
     const { org } = await personalOrgFor(user, null);
     const member = await makeUser();
-    await OrgMember.create({ organizationId: org._id, ownerId: user._id, userId: member.user._id, email: member.user.email, role: 'editor', status: 'active' });
+    // wl-fix D19: an ACTIVE member now blocks deletion (409 OWNS_ORGANIZATIONS,
+    // pinned in tests/authTenantPinning.test.js). A pending row still has to
+    // be cleaned up with the org.
+    await OrgMember.create({ organizationId: org._id, ownerId: user._id, userId: member.user._id, email: member.user.email, role: 'editor', status: 'pending' });
     await ResetToken.create({ userId: user._id, hashedToken: 'h', expiresAt: new Date(Date.now() + 60000) });
     await VerificationCode.create({ email: user.email, code: '123456', type: 'signup', expiresAt: new Date(Date.now() + 60000) }).catch(() => {});
 
@@ -757,15 +763,21 @@ describe('inviteMember (D18)', () => {
     assert.equal(await Invite.countDocuments({ organizationId: org._id, email: 'newhire@client.com' }), 1);
   });
 
-  test('a verified active account is still added directly', async () => {
+  // wl-fix D17 (intended change): a verified account is no longer added
+  // directly. It gets the same pending invite as any address, and the answer
+  // carries no name or picture. Re-inviting refreshes that invite.
+  test('a verified active account gets a pending invite, not a membership (D17)', async () => {
     const { user: owner } = await makeUser();
     const org = await Organization.create({ name: 'Agency', slug: `agency2-${owner._id}`, ownerId: owner._id, isPersonal: false });
     const { user: real } = await makeUser({ email: 'real@client.com', verified: true });
     const r = await invite(owner, org, 'real@client.com');
     assert.equal(r.statusCode, 201);
-    assert.ok(r.body.member);
-    assert.equal(await OrgMember.countDocuments({ organizationId: org._id, userId: real._id, status: 'active' }), 1);
+    assert.ok(r.body.invite, 'answered as a pending invite');
+    assert.equal(r.body.member, undefined);
+    assert.equal(JSON.stringify(r.body).includes('picture'), false);
+    assert.equal(await OrgMember.countDocuments({ organizationId: org._id, userId: real._id }), 0);
     const again = await invite(owner, org, 'real@client.com');
-    assert.equal(again.statusCode, 409);
+    assert.equal(again.statusCode, 201, 're-invite refreshes the pending invite');
+    assert.equal(await Invite.countDocuments({ organizationId: org._id, email: 'real@client.com' }), 1);
   });
 });

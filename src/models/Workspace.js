@@ -4,6 +4,9 @@ const Counter = require('./Counter');
 const workspaceSchema = new mongoose.Schema(
   {
     workspaceNumber: { type: Number, required: true, unique: true },
+    // The CREATOR, kept for history only (wl-fix D1). Never an authority for an
+    // org workspace and never a notification recipient: authority comes from
+    // the org (owner, accessScope 'all' admin, or a WorkspaceMember grant).
     userId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
@@ -15,11 +18,16 @@ const workspaceSchema = new mongoose.Schema(
       ref: 'Organization',
       default: null,
       index: true,
-      // Links workspace to an organization. null = personal (legacy, pre-migration).
+      // Links workspace to an organization. null = legacy (pre-migration) only:
+      // new workspaces always get an org (wl-fix D3), and the credit, quota and
+      // feature gates refuse an org-less workspace with 403 ORG_REQUIRED.
     },
     name: { type: String, trim: true, maxlength: 50, default: 'My Workspace' },
     color: { type: String, default: '#6366F1' },
     isDefault: { type: Boolean, default: false },
+    // RETIRED (wl-fix D2): grants nothing anywhere. Kept only so
+    // scripts/migrateLegacyWorkspaceMembers.js can read and empty old entries.
+    // The legacy POST/DELETE /api/workspaces/:id/members routes answer 410.
     members: {
       type: [
         {
@@ -39,8 +47,9 @@ const workspaceSchema = new mongoose.Schema(
     // downgradeService owns for tier downgrades. Set true when this workspace's
     // agency-billed ClientSubscription goes past_due/canceled; access is
     // suspended independently of any tier downgrade.
-    // NOTE: access requires BOTH `locked !== true` AND `clientLocked !== true`
-    // (the sibling workstreams + listWorkspaces filter enforce this).
+    // NOTE (wl-fix D27): clientLocked blocks the external 'client' role only
+    // (resolveWorkspaceWithRole). Agency staff keep access and the frontend
+    // shows a banner from this flag, which listWorkspaces returns as is.
     clientLocked: { type: Boolean, default: false },
     clientLockedAt: { type: Date, default: null },
 

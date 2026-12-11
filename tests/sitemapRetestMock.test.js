@@ -413,8 +413,10 @@ test('S3 retest: backlinko.com on Free checks 100 of 530, samples every child si
   assert.equal(x.headers['x-export-partial'], '1');
   // 530 listed in the sitemaps, plus what links point to (?p= shortlinks
   // here) that was not checked: "at least" N, never less than the 530.
-  const m = x.raw.match(/Partial sitemap: SupaRank checked 100 of (at least )?(\d+) URLs \(plan limit of 100 per crawl\)/);
+  // RBR-14: the note is vendor neutral (agencies hand this file to clients).
+  const m = x.raw.match(/Partial sitemap: the crawl checked 100 of (at least )?(\d+) URLs \(plan limit of 100 per crawl\)/);
   assert.ok(m, x.raw.slice(0, 300));
+  assert.ok(!/SupaRank/i.test(x.raw), 'no vendor name in the exported XML');
   assert.ok(Number(m[2]) >= 530, `of ${m[2]}`);
   assert.equal(Number(x.headers['x-export-count']) + Number(x.headers['x-export-excluded']), rows.filter((r) => r.diffStatus !== 'removed').length);
 });
@@ -845,7 +847,9 @@ test('S14 retest: a scheduled re-crawl with a new, a removed and a broken URL al
   assert.equal(notes[0].type, 'sitemap.changes');
   assert.match(notes[0].body, /1 new URL, 1 removed URL, 1 broken URL/);
   assert.equal(notes[0].link, `/workspace/${tn.wn}/sitemap/${id}`);
-  for (let i = 0; i < 50 && emails.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+  // Up to 5 s: the recipient lookup (owner + workspace roles, CRT-1) runs a
+  // few DB reads before the send, which a loaded machine can stretch past 1 s.
+  for (let i = 0; i < 250 && emails.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
   assert.equal(emails.length, 1, 'one email for the scheduled crawl');
   assert.match(emails[0].subject, /suparank\.ai/);
   assert.ok(emails[0].html && emails[0].html.includes('https://suparank.ai/alternatives/jasper'), 'the new URL is in the email');

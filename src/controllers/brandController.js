@@ -5,7 +5,9 @@
  *   PUT  /api/org/organizations/:orgId/brand        owner/admin + entitlement
  *   GET  /api/tenant/brand?host=                    public (pre-auth branding)
  *   GET  /api/admin/brand-configs                   platform admin
+ *   PUT  /api/admin/brand-configs/platform          platform default brand
  *   PUT  /api/admin/brand-configs/:orgId            platform admin override
+ *        (response { config, applied }: applied = entitled && flag live)
  */
 
 const BrandConfig = require('../models/BrandConfig');
@@ -16,19 +18,63 @@ const adminAudit = require('../services/adminAuditService');
 const AUDIT = require('../services/adminAuditActions');
 const { resolveOrgWithAccess } = require('./orgMemberController');
 
+/**
+ * BRD-8 / DOM-14: brand URLs may not point at a tenant custom domain the
+ * way they may not point at a platform host. Image URLs there would make
+ * every member's browser send cookie-carrying requests to the app API, and
+ * legal pages there redirect to /login. Needs a Domain lookup, so it runs
+ * here rather than in the sync validator. Fails closed.
+ *
+ * R4-5 / D24: only hosts that actually route count. That is a row in a
+ * claimed status (any org), or any row of this org. Another org's pending,
+ * unverified claim never blocks this org's links.
+ * Returns null, or { status, error }.
+ */
+async function _customDomainUrlError(patch, organizationId) {
+  const hosts = brandService.urlHostnames(patch);
+  if (hosts.size === 0) return null;
+  try {
+    const Domain = require('../models/Domain');
+    const claimed = Array.isArray(Domain.CLAIMED_STATUSES)
+      ? Domain.CLAIMED_STATUSES
+      : ['pending_ssl', 'active', 'failed', 'suspended', 'removing'];
+    const scope = [{ status: { $in: claimed } }];
+    if (organizationId) scope.push({ organizationId });
+    const rows = await Domain.find({ hostname: { $in: [...hosts] }, $or: scope }).select('hostname').lean();
+    const tenantHosts = new Set((rows || []).map((r) => String(r.hostname || '').toLowerCase()).filter(Boolean));
+    const error = brandService.checkUrlsAgainstHosts(patch, tenantHosts);
+    return error ? { status: 400, error } : null;
+  } catch (err) {
+    console.error('Brand URL host check failed:', err.message);
+    return { status: 503, error: 'We could not check your links. Try again in a moment.' };
+  }
+}
+
+/** Owner, or an admin whose accessScope is not 'assigned'. */
+function _canEditBrand(callerRole, accessScope) {
+  if (callerRole === 'owner') return true;
+  return callerRole === 'admin' && accessScope !== 'assigned';
+}
+
 // ─── GET ORG BRAND ───────────────────────────────────────────────
 
 const getOrgBrand = async (req, res) => {
   try {
     const result = await resolveOrgWithAccess(req, res);
     if (!result) return;
-    const { org, callerRole } = result;
+    const { org, callerRole, accessScope } = result;
 
     const { brand, entitled, hasConfig, config } = await brandService.getBrandForOrg(org._id);
 
-    const payload = { brand, entitled };
+    // canEdit mirrors updateOrgBrand's role rule: the owner, or an admin
+    // whose access is not limited to assigned workspaces. The Branding page
+    // shows a read-only view when it is false.
+    const canEdit = _canEditBrand(callerRole, accessScope);
+    // brand carries isCustom, so read-only viewers can tell a custom brand
+    // from the platform one without the raw overrides.
+    const payload = { brand, entitled, canEdit };
     // Raw override values (for the settings form) are management data
-    if (callerRole === 'owner' || callerRole === 'admin') {
+    if (canEdit) {
       payload.hasConfig = hasConfig;
       payload.config = config;
     }
@@ -48,7 +94,7 @@ const updateOrgBrand = async (req, res) => {
     const { org, callerRole, accessScope } = result;
 
     // Scoped admins manage their assigned workspaces, not org identity
-    if (accessScope === 'assigned' && callerRole !== 'owner') {
+    if (!_canEditBrand(callerRole, accessScope)) {
       return res.status(403).json({ error: 'You do not have access to brand settings' });
     }
 
@@ -59,15 +105,24 @@ const updateOrgBrand = async (req, res) => {
       });
     }
 
-    const validated = brandService.validateBrandPatch(req.body);
+    // D7: org docs take absolute https URLs only (max 2048 characters).
+    const validated = brandService.validateBrandPatch(req.body, { scope: 'org' });
     if (!validated.ok) {
       return res.status(400).json({ error: validated.error });
     }
 
-    // Phase 10 legal invariant, enforced at the WRITE site: while any
-    // domain is live (active/pending_ssl), the org cannot clear its legal
-    // URLs — a tenant login page must always link the agency's own pages.
-    if (validated.patch.termsUrl === '' || validated.patch.privacyUrl === '') {
+    const urlError = await _customDomainUrlError(validated.patch, org._id);
+    if (urlError) return res.status(urlError.status).json({ error: urlError.error });
+
+    // Phase 10 legal invariant + D6, enforced at the WRITE site: while any
+    // domain is live (active/pending_ssl), the org cannot clear its product
+    // name or legal URLs. A tenant login page must always name the agency
+    // and link the agency's own pages.
+    if (
+      validated.patch.termsUrl === '' ||
+      validated.patch.privacyUrl === '' ||
+      validated.patch.productName === ''
+    ) {
       const Domain = require('../models/Domain');
       const liveDomain = await Domain.exists({
         organizationId: org._id,
@@ -76,7 +131,7 @@ const updateOrgBrand = async (req, res) => {
       if (liveDomain) {
         return res.status(400).json({
           error:
-            'Terms of Service and Privacy Policy URLs are required while a custom domain is connected. Remove the domain first.',
+            'A product name and Terms of Service and Privacy Policy URLs are required while a custom domain is connected. Remove the domain first.',
         });
       }
     }
@@ -124,17 +179,30 @@ const getTenantBrand = async (req, res) => {
 // orgId is display-safe (it's in every org-scoped URL already).
 
 const resolveTenant = async (req, res) => {
+  const domainService = require('../services/domainService');
   try {
     const host = String(req.query.host || req.headers.host || '');
-    const domainService = require('../services/domainService');
-    const orgId = await domainService.resolveOrgByHost(host);
+    // Strict lookups (review R5-3): a lookup ERROR must never read as "no
+    // tenant", or a DB blip shows a live agency domain the hard D5 "not
+    // available" page and caches it.
+    let orgId = await domainService.resolveOrgByHost(host, { strict: true });
+    // D5: a custom domain resolves only while its org is white-label
+    // entitled (tier or winding_down grace). Otherwise the host is
+    // unresolved and the frontend shows its neutral "not available" page.
+    if (orgId && !(await brandService.isWhiteLabelEntitled(orgId, { strict: true }))) orgId = null;
     const brand = orgId
       ? (await brandService.getBrandForOrg(orgId)).brand
       : await brandService.getPlatformBrand();
     res.set('Cache-Control', 'public, max-age=300');
     res.json({ orgId: orgId ? String(orgId) : null, brand });
   } catch (error) {
-    console.error('Tenant resolve error:', error);
+    const lookupFailed = domainService.isTenantLookupError(error) || error instanceof brandService.BrandLookupError;
+    console.error('Tenant resolve error:', error.message);
+    res.set('Cache-Control', 'no-store');
+    if (lookupFailed) {
+      res.set('Retry-After', '5');
+      return res.status(503).json({ error: 'We could not check this address. Try again.', code: 'TENANT_LOOKUP_FAILED' });
+    }
     res.status(500).json({ error: 'Failed to resolve tenant' });
   }
 };
@@ -174,9 +242,17 @@ const adminUpdateBrandConfig = async (req, res) => {
       organizationId = org._id;
     }
 
-    const validated = brandService.validateBrandPatch(req.body);
+    // D7: org docs take absolute https URLs only; the platform doc may also
+    // use same-site paths (its defaults are '/terms' and '/privacy').
+    const validated = brandService.validateBrandPatch(req.body, {
+      scope: organizationId ? 'org' : 'platform',
+    });
     if (!validated.ok) {
       return res.status(400).json({ error: validated.error });
+    }
+    if (organizationId) {
+      const urlError = await _customDomainUrlError(validated.patch, organizationId);
+      if (urlError) return res.status(urlError.status).json({ error: urlError.error });
     }
 
     const doc = await brandService.updateBrand(organizationId, validated.patch);
@@ -194,7 +270,24 @@ const adminUpdateBrandConfig = async (req, res) => {
     }
 
     adminAudit.fromReq(req, { action: AUDIT.BRAND_UPDATE, targetType: 'brand', targetId: orgId, meta: { changed: Object.keys(validated.patch) } });
-    res.json({ config: doc });
+
+    // BRD-17: tell the operator whether an org override is actually in
+    // effect (the org is white-label entitled, D5, and the whiteLabel flag
+    // is live). The config is saved either way. The platform doc always
+    // applies. A failed lookup reports applied: null (unknown).
+    let applied = true;
+    if (organizationId) {
+      try {
+        const resolved = await brandService.getBrandForOrg(organizationId, { strict: true });
+        // A degraded strict answer is certain about the brand, not about
+        // whether the overrides apply (R4-3): report unknown.
+        applied = resolved.degraded ? null : Boolean(resolved.applied);
+      } catch (err) {
+        console.error('Admin brand applied check failed:', err.message);
+        applied = null;
+      }
+    }
+    res.json({ config: doc, applied });
   } catch (error) {
     console.error('Admin update brand config error:', error);
     res.status(500).json({ error: 'Failed to update brand config' });

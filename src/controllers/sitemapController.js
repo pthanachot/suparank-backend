@@ -702,7 +702,7 @@ const exportXml = async (req, res) => {
     if (sitemap.crawlStatus === 'blocked') {
       note = 'Partial sitemap: bot protection blocked part of this crawl.';
     } else if (partial && stats.checked && stats.totalDiscovered && stats.maxPages) {
-      note = `Partial sitemap: SupaRank checked ${stats.checked} of ${stats.totalDiscoveredIsExact === false ? 'at least ' : ''}${stats.totalDiscovered} URLs (plan limit of ${stats.maxPages} per crawl).`;
+      note = `Partial sitemap: the crawl checked ${stats.checked} of ${stats.totalDiscoveredIsExact === false ? 'at least ' : ''}${stats.totalDiscovered} URLs (plan limit of ${stats.maxPages} per crawl).`;
     } else if (partial) {
       note = 'Partial sitemap: the crawl stopped at the plan limit.';
     }

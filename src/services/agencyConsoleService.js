@@ -9,8 +9,9 @@
  * old ones go 'canceled'); we collapse to ONE primary sub per workspace (a live/
  * billed one if present, else the most recent) so MRR is never double-counted.
  *
- * MRR: there is no price on the sub — it's a 2-hop join to AgencyPlan.amount
- * (CENTS) + interval. Year plans are normalised to a monthly figure. MRR counts
+ * MRR: from the sub's own price snapshot (unitAmount, interval, quantity) when
+ * it has one (SAAS-15), else a 2-hop join to AgencyPlan.amount (CENTS) +
+ * interval. List price: promotion-code discounts are not subtracted. Year plans are normalised to a monthly figure. MRR counts
  * only PAYING clients (active/past_due — trials pay nothing, plan-less clients
  * can't be priced) and is NEVER summed across currencies; the summary groups it
  * by currency and separates trialing/unpriced so counts and MRR never disagree.
@@ -48,6 +49,24 @@ function _monthlyCents(plan) {
   return plan.interval === 'year' ? Math.round(plan.amount / 12) : plan.amount;
 }
 
+/**
+ * SAAS-15: monthly minor units from the sub's OWN price snapshot (what Stripe
+ * actually bills, which stays on the old price after a plan edit). null when
+ * the sub has no snapshot (bound before snapshots existed): callers then fall
+ * back to the plan's current price.
+ */
+function _subMonthlyCents(sub) {
+  if (!sub || typeof sub.unitAmount !== 'number' || !sub.interval) return null;
+  const qty = typeof sub.quantity === 'number' && sub.quantity > 0 ? sub.quantity : 1;
+  const count = typeof sub.intervalCount === 'number' && sub.intervalCount > 0 ? sub.intervalCount : 1;
+  const total = sub.unitAmount * qty;
+  const months = { month: 1, year: 12 }[sub.interval];
+  if (months) return Math.round(total / (months * count));
+  if (sub.interval === 'week') return Math.round((total * 52) / (12 * count));
+  if (sub.interval === 'day') return Math.round((total * 365) / (12 * count));
+  return null;
+}
+
 /** Pick the one sub that represents a workspace's current client relationship. */
 function _primarySub(subs) {
   const billed = subs.filter((s) => BILLED_STATUSES.includes(s.status));
@@ -63,7 +82,9 @@ function _primarySub(subs) {
  *  a failing payment is the more urgent signal (cancelAtPeriodEnd is still exposed
  *  as its own field for the UI). */
 function _deriveStatus(sub, workspace) {
-  if (workspace?.clientLocked) return 'locked';
+  // Either lock blocks the client: the client-billing lock, or the agency's
+  // own tier lock (WSP-6: the roster used to show those clients 'active').
+  if (workspace?.clientLocked || workspace?.locked) return 'locked';
   if (sub.status === 'past_due') return 'past_due';
   if ((sub.status === 'active' || sub.status === 'trialing') && sub.cancelAtPeriodEnd) return 'canceling';
   return sub.status; // active/trialing/canceled/incomplete/paused
@@ -76,7 +97,9 @@ function _deriveStatus(sub, workspace) {
 async function getClientRoster(orgId, period) {
   const p = period || tierService.getPeriod('monthly');
 
-  const subs = await ClientSubscription.find({ organizationId: orgId }).lean();
+  // Detached rows (billing link ended on purpose) are not clients any more.
+  const subs = (await ClientSubscription.find({ organizationId: orgId }).lean())
+    .filter((s) => s.status !== 'detached');
 
   if (!subs.length) {
     return { period: p, summary: _emptySummary(), clients: [] };
@@ -89,20 +112,34 @@ async function getClientRoster(orgId, period) {
     if (!byWorkspace.has(key)) byWorkspace.set(key, []);
     byWorkspace.get(key).push(s);
   }
-  const primaries = [...byWorkspace.values()].map(_primarySub);
+  let primaries = [...byWorkspace.values()].map(_primarySub);
 
   // Batch the joins.
+  const allWorkspaceIds = primaries.map((s) => s.workspaceId).filter(Boolean);
+  const workspaces = await Workspace.find({ _id: { $in: allWorkspaceIds } })
+    .select('workspaceNumber name clientLocked clientLockedAt locked organizationId').lean();
+  const wsById = new Map(workspaces.map((w) => [String(w._id), w]));
+
+  // WSP-5: a workspace that was deleted or moved to another org is no longer
+  // this agency's client. Drop its row unless its sub is still billing (then
+  // keep it, flagged, so the agency sees money it must sort out).
+  const _wsGone = (s) => {
+    const w = wsById.get(String(s.workspaceId));
+    return !w || (w.organizationId && String(w.organizationId) !== String(orgId));
+  };
+  primaries = primaries.filter((s) => !_wsGone(s) || BILLED_STATUSES.includes(s.status));
+  if (!primaries.length) {
+    return { period: p, summary: _emptySummary(), clients: [] };
+  }
+
   const workspaceIds = primaries.map((s) => s.workspaceId).filter(Boolean);
   const planIds = [...new Set(primaries.map((s) => s.agencyPlanId).filter(Boolean).map(String))];
 
-  const [workspaces, plans, usageRows] = await Promise.all([
-    Workspace.find({ _id: { $in: workspaceIds } })
-      .select('workspaceNumber name clientLocked clientLockedAt').lean(),
+  const [plans, usageRows] = await Promise.all([
     planIds.length ? AgencyPlan.find({ _id: { $in: planIds } })
       .select('name amount currency interval limits').lean() : [],
     WorkspaceUsageTracker.find({ workspaceId: { $in: workspaceIds }, period: p }).lean(),
   ]);
-  const wsById = new Map(workspaces.map((w) => [String(w._id), w]));
   const planById = new Map(plans.map((pl) => [String(pl._id), pl]));
   const usageByWs = new Map(usageRows.map((u) => [String(u.workspaceId), u]));
 
@@ -163,9 +200,11 @@ async function getClientRoster(orgId, period) {
     const mrrEligible = MRR_STATUSES.includes(sub.status);    // active/past_due (excludes trial)
     // A paying (MRR-eligible) client whose plan was deleted can't be priced — flag
     // it so the summary's activeClients vs MRR never silently disagree.
-    const unpriced = mrrEligible && !plan;
-    const currency = (plan?.currency || 'usd').toLowerCase();
-    const mrrCents = mrrEligible && plan ? _monthlyCents(plan) : 0;
+    const snapshotCents = _subMonthlyCents(sub);
+    const unpriced = mrrEligible && !plan && snapshotCents == null;
+    const currency = (sub.currency || plan?.currency || 'usd').toLowerCase();
+    let mrrCents = 0;
+    if (mrrEligible) mrrCents = snapshotCents != null ? snapshotCents : (plan ? _monthlyCents(plan) : 0);
     const u = usageByWs.get(String(sub.workspaceId));
     return {
       workspaceId: String(sub.workspaceId),
@@ -181,7 +220,8 @@ async function getClientRoster(orgId, period) {
       currency,
       cancelAtPeriodEnd: !!sub.cancelAtPeriodEnd,
       currentPeriodEnd: sub.currentPeriodEnd || null,
-      locked: !!ws?.clientLocked,
+      locked: !!(ws?.clientLocked || ws?.locked),
+      workspaceMissing: _wsGone(sub),
       creditsLimit: plan?.limits?.creditsPerMonth ?? null,
       latestReport: reportByWs.get(String(sub.workspaceId)) || null,
       usage: u
@@ -245,11 +285,23 @@ async function getAgencyOverview(orgId, period) {
   const [roster, balance, orgDoc] = await Promise.all([
     getClientRoster(orgId, period),
     creditService.getBalance(orgId).catch(() => null),
-    Organization.findById(orgId).select('lifecycleStatus name').lean(),
+    Organization.findById(orgId).select('lifecycleStatus name windDownStartedAt suspendAt purgeAt').lean(),
   ]);
+  const iso = (d) => (d ? new Date(d).toISOString() : null);
   return {
     period: roster.period,
-    organization: orgDoc ? { id: String(orgDoc._id), name: orgDoc.name, lifecycleStatus: orgDoc.lifecycleStatus } : null,
+    // LIFE-11: the wind-down banner needs the dates (grace ends at suspendAt,
+    // data is deleted at purgeAt).
+    organization: orgDoc
+      ? {
+        id: String(orgDoc._id),
+        name: orgDoc.name,
+        lifecycleStatus: orgDoc.lifecycleStatus,
+        windDownStartedAt: iso(orgDoc.windDownStartedAt),
+        suspendAt: iso(orgDoc.suspendAt),
+        purgeAt: iso(orgDoc.purgeAt),
+      }
+      : null,
     clients: {
       total: roster.summary.totalClients,
       active: roster.summary.activeClients,
@@ -262,4 +314,4 @@ async function getAgencyOverview(orgId, period) {
   };
 }
 
-module.exports = { getClientRoster, getAgencyOverview, _monthlyCents, _primarySub, _deriveStatus, MRR_STATUSES };
+module.exports = { getClientRoster, getAgencyOverview, _monthlyCents, _subMonthlyCents, _primarySub, _deriveStatus, MRR_STATUSES };

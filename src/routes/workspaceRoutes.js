@@ -20,7 +20,7 @@ const exportController = require('../controllers/exportController');
 const erasureController = require('../controllers/erasureController');
 const denyImpersonation = require('../middleware/denyImpersonation');
 const { authenticateToken } = require('../middleware/auth');
-const { resolveWorkspaceWithRole: rwr, requirePermission: rp, requireFeature: rf } = require('../middleware/permissions');
+const { resolveWorkspaceWithRole: rwr, resolveWorkspaceForExport: rwrExport, requirePermission: rp, requireFeature: rf } = require('../middleware/permissions');
 // Phase 10: granular v4 policy gate is authoritative on the credit-spending AI
 // actions (ai.generate / ai.audit). CI route-scan guard matches `requirePermission('...')`.
 const { requirePermission } = require('../middleware/permissions.policy');
@@ -132,7 +132,9 @@ router.get('/:workspaceNumber/content', rwr, rp('content', 'read'), contentContr
 // content:read): the bundle includes brand voices, which the external 'client'
 // role is denied — content:read alone would leak that agency IP to clients. This
 // permission admits owner/admin/editor/viewer and excludes 'client'.
-router.get('/:workspaceNumber/export', rf('dataExport'), rwr, rp('brandVoice', 'read'), exportController.exportWorkspace);
+// LIFE-3 / LIFE-11 / WSP-9: the org owner and 'all' admins may export a
+// downgrade-locked or client-locked workspace (everyone else keeps the lock).
+router.get('/:workspaceNumber/export', rf('dataExport'), rwrExport, rp('brandVoice', 'read'), exportController.exportWorkspace);
 // Phase 18C data erasure (DARK) — hard-delete a workspace. Owner/admin + name
 // confirmation are enforced in the controller (not a plain rp permission).
 router.delete('/:workspaceNumber/erase', denyImpersonation, rf('dataErasure'), rwr, erasureController.eraseWorkspace);

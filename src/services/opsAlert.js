@@ -27,6 +27,13 @@
  *   - seo-engine.ai-search: AI Search phrase analysis failed on 3 analyses in
  *     a row (the AI Search score depends on the SEO engine's keys, which the
  *     backend key does not cover).
+ *   - connect.client-billing: SaaS mode client billing on an agency's Stripe
+ *     Connect account needs a person (a refused checkout, a cancel Stripe
+ *     did not take, a revoked account, an event from the wrong account).
+ *     Raised by services/clientBilling.alertOps. Each cause is a one-off
+ *     case, so no success closes it: it stays open, the body names the
+ *     newest case (cause + ids) and the count, and the team is told again at
+ *     most every repeat window. There is no admin "resolve" action yet.
  *
  * Every function here never throws and never rejects: an alert is a side
  * effect of real work. Disabled under test (tests build their own instance
@@ -41,6 +48,7 @@ const KEYS = Object.freeze({
   BACKEND_PROBE: 'backend.openrouter.probe',
   SEO_ENGINE_PROBE: 'seo-engine.openrouter.probe',
   SEO_ENGINE_AI_SEARCH: 'seo-engine.ai-search',
+  CONNECT_CLIENT_BILLING: 'connect.client-billing',
 });
 
 // Where an alert notification takes an admin: the health board, or the
@@ -113,6 +121,79 @@ const BACKEND_CAUSES = {
   edge_blocked: ['a firewall page blocks the AI provider', 'An edge or firewall page answered instead of the AI provider, so the key was not checked.', "Check the backend service's network path to openrouter.ai."],
 };
 const BACKEND_OTHER = ['the backend AI calls fail', 'The AI provider refused the backend requests.', 'Check OPENROUTER_API_KEY on the backend service and the backend logs.'];
+
+// connect.client-billing (SaaS mode). cause → [problem (subject), what happened, what to do].
+// The detail line (sub, account, org and workspace ids) is added to the body.
+const CONNECT_IMPACT = 'A client billing case on an agency Stripe account needs a manual check.';
+const CONNECT_CHECK_REFUND = "If canceled reads no_access, cancel and refund the subscription in the agency's Stripe account.";
+const CONNECT_CAUSES = {
+  workspace_cancel_failed: [
+    'a client subscription was not canceled',
+    'A client-billed workspace was deleted, moved or detached, but Stripe did not cancel its subscription.',
+    "Retry the action, or cancel the subscription in the agency's Stripe account. The client may still be charged until then.",
+  ],
+  org_teardown_cancel_failed: [
+    'client subscriptions were not canceled at org teardown',
+    'An organization was deleted or suspended, but Stripe did not cancel some of its client subscriptions.',
+    "Cancel the listed subscriptions in the agency's Stripe account. The clients may still be charged until then.",
+  ],
+  suspend_retry_exhausted: [
+    'client subscriptions were not canceled at suspension',
+    'An organization was suspended, but canceling its client subscriptions kept failing.',
+    "Cancel the remaining subscriptions in the agency's Stripe account.",
+  ],
+  account_deauthorized: [
+    'an agency removed the platform from its Stripe account',
+    'The agency revoked our access to its Stripe account. Its client billing rows were detached and its plans turned off.',
+    'Contact the agency. Its clients are still billed by Stripe until the agency cancels them itself.',
+  ],
+  event_account_mismatch: [
+    'a Stripe event came from the wrong account',
+    'A client subscription event came from a Stripe account the subscription is not bound to. It was ignored.',
+    'Check the account in the detail. Repeated events can mean an agency is probing other organizations.',
+  ],
+  event_invalid: [
+    'a Stripe event could not be processed',
+    'A Connect event failed validation and was recorded without changes.',
+    'Check the event in the detail and the backend logs.',
+  ],
+  provision_invite_conflict: [
+    'a new client did not get an invite',
+    'A client paid and a workspace was created, but the address already has a pending invite with another role.',
+    'The agency owner was emailed. Check that the client gets access.',
+  ],
+  provision_invite_failed: [
+    'a new client did not get an invite',
+    'A client paid and a workspace was created, but the client invite could not be created or sent.',
+    'The agency owner was emailed. Check that the client gets access.',
+  ],
+};
+const CONNECT_CHECKOUT_REFUSED = {
+  metadata_mismatch: 'The checkout named another organization. It was refused and recorded.',
+  unknown_intent: 'The checkout carried a checkout id we never issued.',
+  account_mismatch: 'The checkout came from a Stripe account that does not own it.',
+  session_mismatch: 'The checkout session does not match the one we created.',
+  account_unlinked: 'The client paid after the agency disconnected Stripe.',
+  duplicate: 'The workspace already has a live subscription.',
+  org_inactive: 'The client paid while the organization is suspended.',
+  plan_missing: 'The client paid for a plan that no longer exists.',
+  price_mismatch: 'The client paid a price that does not match the plan.',
+  workspace_gone: 'The client paid for a workspace that no longer exists in the organization.',
+  workspace_not_billable: 'The client paid for a workspace that cannot be client billed.',
+};
+
+function connectCopy(c) {
+  if (CONNECT_CAUSES[c]) return CONNECT_CAUSES[c];
+  if (c.startsWith('checkout_')) {
+    const reason = c.slice('checkout_'.length);
+    const what = CONNECT_CHECKOUT_REFUSED[reason] || 'A paid client checkout was refused.';
+    if (reason === 'metadata_mismatch') {
+      return ['a client checkout named another organization', what, 'Check the account in the detail. This can be an agency trying to bind into another organization.'];
+    }
+    return ['a client checkout was refused', `${what} The subscription was canceled and refunded where we had access.`, CONNECT_CHECK_REFUND];
+  }
+  return ['client billing needs a check', 'A client billing step on a Connect account failed.', 'Check the detail and the backend logs.'];
+}
 
 // Publish provider monitor (pub/SPEC.md D17): keys are
 // publish.<provider>.<reasonId>, and the row's detail holds the monitor's
@@ -203,6 +284,12 @@ function alertCopy(key, cause, doc = {}) {
     impact = 'AI Search scores cannot be computed for new analyses.';
     fix = "Check CHATGPT_SEARCH_KEY and OPENROUTER_API_KEY on the SEO engine service. The engine log line '[analyze] AI answer analysis failed' names the cause.";
     fixedProblem = 'AI Search phrase analysis works again';
+  } else if (key === KEYS.CONNECT_CLIENT_BILLING) {
+    [problem, what, fix] = connectCopy(c);
+    impact = CONNECT_IMPACT;
+    const detail = String(doc.detail || '').trim().replace(/[.\s]+$/, '');
+    if (detail) what = `${what} Detail: ${detail}.`;
+    fixedProblem = 'the client billing case is closed';
   } else if (isPublishKey(key)) {
     ({ problem, what, impact, fix, fixedProblem } = publishAlertCopy(key, doc));
   } else {

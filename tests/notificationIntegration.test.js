@@ -21,6 +21,7 @@ const User = require('../src/models/User');
 const OrgMember = require('../src/models/OrgMember');
 const WorkspaceMember = require('../src/models/WorkspaceMember');
 const domainService = require('../src/services/domainService');
+const Organization = require('../src/models/Organization');
 
 const notificationService = require('../src/services/notificationService');
 const feed = require('../src/controllers/notificationController');
@@ -87,6 +88,10 @@ beforeEach(() => {
   saved.om = { distinct: OrgMember.distinct, exists: OrgMember.exists };
   saved.wm = { distinct: WorkspaceMember.distinct, exists: WorkspaceMember.exists };
   saved.resolve = domainService.resolveOrgByHost;
+  // wl-fix D22: platform announcements need an eligible audience. The base
+  // reader owns an org (every self-serve account does).
+  saved.orgOwns = Organization.exists;
+  Organization.exists = async () => true;
 
   Notification.create = async (doc) => { const d = { _id: new ObjectId(), createdAt: new Date(), ...doc }; store.notifications.push(d); return d; };
   Notification.find = (filter) => query(store.notifications, filter);
@@ -126,6 +131,7 @@ afterEach(() => {
   OrgMember.distinct = saved.om.distinct; OrgMember.exists = saved.om.exists;
   WorkspaceMember.distinct = saved.wm.distinct; WorkspaceMember.exists = saved.wm.exists;
   domainService.resolveOrgByHost = saved.resolve;
+  Organization.exists = saved.orgOwns;
 });
 
 // ── Helpers ───────────────────────────────────────────────────

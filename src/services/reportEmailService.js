@@ -296,7 +296,8 @@ function _userCanGetEmail(user) {
  * Who gets the client email, resolved at send time (lead decision):
  *  - schedule contacts not unsubscribed,
  *  - active, unlocked client-role WorkspaceMembers when includeMembers
- *    (their User active, email preference not off),
+ *    (grant from the workspace's current org, an active unlocked OrgMember
+ *    of that org, their User active, email preference not off),
  *  - the org owner when ownerCopy (same User checks),
  * deduped case-insensitively (first kind wins: contact, member, owner),
  * minus every address suppressed on this workspace.
@@ -317,15 +318,32 @@ async function resolveRecipients({ workspace, org, schedule }) {
   }
 
   if (schedule.includeMembers) {
-    const members = await WorkspaceMember.find({
+    const orgId = workspace.organizationId || null;
+    const memberFilter = {
       workspaceId: workspace._id,
       role: 'client',
       status: 'active',
       locked: { $ne: true },
-    })
-      .select('userId')
-      .lean();
-    const ids = members.map((m) => m.userId).filter(Boolean);
+    };
+    // MEM-10 / WSP-10: only grants written by the workspace's CURRENT org
+    // count. A grant left behind by a move to another org never resolves.
+    if (orgId) memberFilter.organizationId = orgId;
+    const members = await WorkspaceMember.find(memberFilter).select('userId').lean();
+    let ids = members.map((m) => m.userId).filter(Boolean);
+    // The client must still be an active, unlocked member of that org (the
+    // same rule resolveWorkspaceRole applies to their login).
+    if (orgId && ids.length > 0) {
+      const orgRows = await OrgMember.find({
+        organizationId: orgId,
+        userId: { $in: ids },
+        status: 'active',
+        locked: { $ne: true },
+      })
+        .select('userId')
+        .lean();
+      const inOrg = new Set(orgRows.map((r) => String(r.userId)));
+      ids = ids.filter((id) => inOrg.has(String(id)));
+    }
     if (ids.length > 0) {
       const users = await User.find({ _id: { $in: ids } })
         .select('email status preferences.emailNotifications')

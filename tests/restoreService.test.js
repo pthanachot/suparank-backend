@@ -113,7 +113,7 @@ describe('restoreSuspendedOrg', () => {
   });
 
   it('restores a suspended org: domains, brand, collect subs, →active (workspaces stay LOCKED)', async () => {
-    domainDocs = [makeDomain()];
+    domainDocs = [makeDomain({ verifiedAt: new Date('2026-05-01') })];
     canceledSubs = [{ clientEmail: 'c@acme.co', workspaceId: 'ws9' }];
     const r = await restore.restoreSuspendedOrg('org1');
 
@@ -122,9 +122,10 @@ describe('restoreSuspendedOrg', () => {
     // client workspaces are NOT unlocked (avoids unbilled access) — no updateMany
     assert.equal(calls.updateMany, null);
     assert.equal(r.workspacesUnlocked, undefined);
-    // domain reset to pending_dns (cloudflareId cleared) + re-verified
-    assert.equal(calls.domainSaves[0].status, 'pending_dns');
-    assert.equal(calls.domainSaves[0].cloudflareId, '');
+    // BE-DOM: a verified domain goes back to pending_ssl (no new TXT proof),
+    // keeps its Cloudflare hostname, and is re-verified.
+    assert.equal(calls.domainSaves[0].status, 'pending_ssl');
+    assert.equal(calls.domainSaves[0].cloudflareId, 'cf_old');
     assert.deepEqual(calls.verifies, ['d1']);
     assert.equal(r.domainsReset, 1);
     // brand cache cleared
@@ -139,8 +140,8 @@ describe('restoreSuspendedOrg', () => {
     assert.equal(calls.audits[0].action, 'lifecycle.restored');
   });
 
-  it('deletes a lingering Cloudflare hostname before re-verify (no orphan)', async () => {
-    domainDocs = [makeDomain({ cloudflareId: 'cf_stale' })];
+  it('keeps and reuses the Cloudflare hostname (D5: no delete, no orphan, no second hostname)', async () => {
+    domainDocs = [makeDomain({ cloudflareId: 'cf_kept', verifiedAt: new Date('2026-05-01') })];
     let cfDeleted = null;
     const origCfDel = cloudflareService.deleteCustomHostname;
     const origCfCfg = cloudflareService.isConfigured;
@@ -148,12 +149,35 @@ describe('restoreSuspendedOrg', () => {
     cloudflareService.deleteCustomHostname = async (id) => { cfDeleted = id; };
     try {
       await restore.restoreSuspendedOrg('org1');
-      assert.equal(cfDeleted, 'cf_stale', 'stale CF hostname deleted before clearing the id');
-      assert.equal(calls.domainSaves[0].cloudflareId, '');
+      assert.equal(cfDeleted, null, 'the hostname is never deleted on restore');
+      assert.equal(calls.domainSaves[0].cloudflareId, 'cf_kept');
     } finally {
       cloudflareService.deleteCustomHostname = origCfDel;
       cloudflareService.isConfigured = origCfCfg;
     }
+  });
+
+  it('a domain that never passed the TXT proof goes back to pending_dns', async () => {
+    domainDocs = [makeDomain({ verifiedAt: null })];
+    await restore.restoreSuspendedOrg('org1');
+    assert.equal(calls.domainSaves[0].status, 'pending_dns');
+    assert.deepEqual(calls.verifies, ['d1']);
+  });
+
+  it('falls back to pending_dns when another org verified the hostname meanwhile (11000)', async () => {
+    let first = true;
+    domainDocs = [makeDomain({
+      verifiedAt: new Date('2026-05-01'),
+      async save() {
+        if (first) { first = false; const e = new Error('dup'); e.code = 11000; throw e; }
+        calls.domainSaves.push({ status: this.status, cloudflareId: this.cloudflareId });
+        return this;
+      },
+    })];
+    const r = await restore.restoreSuspendedOrg('org1');
+    assert.equal(r.restored, true);
+    assert.equal(calls.domainSaves[0].status, 'pending_dns');
+    assert.equal(calls.domainSaves[0].cloudflareId, '');
   });
 
   it('scopes collected subs to this suspension (canceledAt >= suspendedAt)', async () => {

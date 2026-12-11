@@ -25,12 +25,24 @@
  * limit is refused (the caller does not start the analysis / the run) and the
  * document stays 'pending', so it can still be started after an upgrade.
  * Same accepted TOCTOU as requireQuota (check, then increment).
+ *
+ * SAAS-11 (wl-fix, ships DARK behind saasMode): a client-billed workspace has
+ * a SECOND article cap, its AgencyPlan's maxArticlesPerMonth. While saasMode
+ * is live AND the content's workspace has a live ClientSubscription
+ * (workspaceQuotaService.resolveWorkspacePlanLimits is non-null), the claim
+ * re-checks that cap and RESERVES the workspace count atomically
+ * (reserveWorkspaceCount, `$lt: limit`) before the content claim, so drafts
+ * made before the client subscribed and concurrent starts at 4/5 cannot
+ * overshoot the plan. The workspace is read from content.workspaceId, not
+ * only the create-time context. Otherwise (flag dark, not client-billed, or
+ * the lookup failed) every path below is exactly the pre-SAAS-11 one.
  */
 
 const Content = require('../models/Content');
 const UsageTracker = require('../models/UsageTracker');
 const UserUsageTracker = require('../models/UserUsageTracker');
 const tierService = require('./tierService');
+const workspaceQuotaService = require('./workspaceQuotaService');
 
 const COUNTER_KEY = 'articlesCreated';
 
@@ -69,11 +81,8 @@ function tierQuotaFromCtx(ctx) {
   return q;
 }
 
-/**
- * Is there room for one more article under the context's limit right now?
- * Fails OPEN on a config/lookup error, like requireQuota.
- */
-async function checkRoom(ctx) {
+/** The org (tier) part of checkRoom. Fails OPEN like requireQuota. */
+async function _orgRoom(ctx) {
   try {
     if (!ctx || !ctx.orgId) return { ok: true };
     let { tier, config } = await tierService.getOrgTierConfig(ctx.orgId);
@@ -107,6 +116,63 @@ async function checkRoom(ctx) {
   }
 }
 
+/** The refusal for a client plan's workspace article cap (SAAS-11). */
+function _workspaceLimitPayload(limit, used) {
+  return {
+    error: `This workspace has used all ${limit} articles in its plan this month.`,
+    code: 'ARTICLE_LIMIT_REACHED',
+    quota: { used, limit, scope: 'workspace', limitKey: 'maxArticlesPerMonth', limitType: 'monthly' },
+  };
+}
+
+function _workspaceIdOf(content, ctx) {
+  const id = content?.workspaceId || ctx?.workspaceId || null;
+  return id ? String(id) : null;
+}
+
+/**
+ * The client plan that caps this workspace right now (SAAS-11), or null when
+ * nothing does: saasMode dark, no live ClientSubscription, or a failed lookup
+ * (fail open, the pre-SAAS-11 path then runs unchanged).
+ * Resolves { workspaceId, limit (null = no article cap), period }.
+ */
+async function _billedWorkspace(workspaceId) {
+  if (!workspaceId) return null;
+  try {
+    const limits = await workspaceQuotaService.resolveWorkspacePlanLimits(workspaceId);
+    if (limits == null) return null;
+    const limit = limits[workspaceQuotaService.LIMIT_FOR_COUNTER[COUNTER_KEY]];
+    return { workspaceId, limit: limit == null ? null : limit, period: tierService.getPeriod('monthly') };
+  } catch (err) {
+    console.error('[article-quota] workspace plan lookup failed (fail open):', err.message);
+    return null;
+  }
+}
+
+/**
+ * Is there room for one more article under the context's limit right now?
+ * Org (tier) limit first, then, only for a client-billed workspace while
+ * saasMode is live, the client plan's workspace cap (SAAS-11).
+ * Fails OPEN on a config/lookup error, like requireQuota.
+ *
+ * @param {object} ctx  the stored articleQuotaCtx
+ * @param {{ workspaceId?: string }} [opts] the content's workspace
+ */
+async function checkRoom(ctx, { workspaceId = null } = {}) {
+  const org = await _orgRoom(ctx);
+  if (!org.ok) return org;
+  if (!ctx || !ctx.orgId) return org;
+  const wsId = workspaceId ? String(workspaceId) : (ctx.workspaceId ? String(ctx.workspaceId) : null);
+  if (!wsId) return org;
+  try {
+    const room = await workspaceQuotaService.workspaceRoom(wsId, COUNTER_KEY, tierService.getPeriod('monthly'));
+    if (room && !room.hasRoom) return { ok: false, payload: _workspaceLimitPayload(room.limit, room.used) };
+  } catch (err) {
+    console.error('[article-quota] workspace re-check failed (fail open):', err.message);
+  }
+  return org;
+}
+
 /**
  * Count this document's article slot if it has not been counted yet.
  *
@@ -121,16 +187,50 @@ async function claimArticleSlot(content, { enforce = true } = {}) {
   if (!content || content.articleQuotaState !== 'pending') return { ok: true, counted: false };
   const ctx = content.articleQuotaCtx || null;
   if (enforce) {
-    const room = await checkRoom(ctx);
+    const room = await _orgRoom(ctx);
     if (!room.ok) return { ok: false, counted: false, payload: room.payload };
   }
+
+  // SAAS-11: a client-billed workspace (saasMode live + live client sub) is
+  // counted HERE, reserved atomically under its plan cap before the content
+  // claim. null → the pre-SAAS-11 path below, unchanged.
+  const billed = ctx && ctx.orgId ? await _billedWorkspace(_workspaceIdOf(content, ctx)) : null;
+  let reserved = false;
+  if (billed) {
+    try {
+      const ok = await workspaceQuotaService.reserveWorkspaceCount(
+        billed.workspaceId, COUNTER_KEY, billed.period, enforce ? billed.limit : null,
+      );
+      if (!ok) {
+        return { ok: false, counted: false, payload: _workspaceLimitPayload(billed.limit, billed.limit) };
+      }
+      reserved = true;
+    } catch (err) {
+      // Fail open like the org re-check. The claim below still counts the org
+      // (and the workspace through the stored context, as before SAAS-11).
+      console.error('[article-quota] workspace reservation failed (fail open):', err.message);
+    }
+  }
+
   const claimed = await Content.findOneAndUpdate(
     { _id: content._id, articleQuotaState: 'pending' },
     { $set: { articleQuotaState: 'counted', articleCountedAt: new Date() } },
   );
-  if (!claimed) return { ok: true, counted: false }; // someone else counted it
+  if (!claimed) {
+    // Someone else counted it: give the workspace count back.
+    if (reserved) {
+      await workspaceQuotaService.releaseWorkspaceCount(billed.workspaceId, COUNTER_KEY, billed.period)
+        .catch((err) => console.error('[article-quota] workspace release failed (non-fatal):', err.message));
+    }
+    return { ok: true, counted: false };
+  }
   try {
     const q = tierQuotaFromCtx(ctx);
+    if (q && reserved) {
+      // The workspace side is already counted by the reservation.
+      delete q.workspaceId;
+      delete q.workspacePeriod;
+    }
     if (q) await tierService.incrementQuota(q);
   } catch (err) {
     // The claim stands: a lost increment under-counts once, which is the
@@ -150,7 +250,7 @@ async function claimArticleSlot(content, { enforce = true } = {}) {
  */
 async function checkPendingRoom(content) {
   if (!content || content.articleQuotaState !== 'pending') return { ok: true };
-  return checkRoom(content.articleQuotaCtx || null);
+  return checkRoom(content.articleQuotaCtx || null, { workspaceId: content.workspaceId || null });
 }
 
 module.exports = {

@@ -37,6 +37,18 @@ const sessionSchema = new mongoose.Schema(
       default: null,
     },
     expiresAt: { type: Date, default: null },
+
+    // ─── Tenant pinning (wl-fix D11) ────────────────────────────
+    // Set when the session was created (or first refreshed) on a VERIFIED
+    // tenant host (domainService.resolveTenantFromRequest). Every token minted
+    // for this session carries the same org as its `tid` claim; refresh keeps
+    // it, and authenticateToken refuses a token whose claim disagrees. null on
+    // platform-host sessions, so behaviour there is unchanged.
+    tenantOrgId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      default: null,
+    },
   },
   { timestamps: true }
 );

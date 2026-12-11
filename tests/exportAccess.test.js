@@ -25,20 +25,26 @@ function mockRes() {
   return res;
 }
 
+// wl-fix LIFE-7: the controller streams (streamOrgArchive + orgArchiveName)
+// instead of building a buffer (exportOrgArchive). Harness updated to match.
+let streamOpts;
 beforeEach(() => {
   real.resolve = orgMemberController.resolveOrgWithAccess;
-  real.archive = exportService.exportOrgArchive;
-  archiveCalledWith = null;
+  real.stream = exportService.streamOrgArchive;
+  real.name = exportService.orgArchiveName;
+  archiveCalledWith = null; streamOpts = null;
   // resolveOrgWithAccess returns a result (already passed its own role check).
   orgMemberController.resolveOrgWithAccess = async () => resolveResult;
-  exportService.exportOrgArchive = async (orgId) => {
-    archiveCalledWith = orgId;
-    return { filename: 'org-acme-export.tar.gz', buffer: Buffer.from('gz') };
+  exportService.orgArchiveName = async () => 'org-acme-export.tar.gz';
+  exportService.streamOrgArchive = async (orgId, out, opts) => {
+    archiveCalledWith = orgId; streamOpts = opts;
+    return { entries: 1, bytes: 2 };
   };
 });
 afterEach(() => {
   orgMemberController.resolveOrgWithAccess = real.resolve;
-  exportService.exportOrgArchive = real.archive;
+  exportService.streamOrgArchive = real.stream;
+  exportService.orgArchiveName = real.name;
 });
 
 describe('exportOrg — assigned-scope isolation', () => {
@@ -57,6 +63,29 @@ describe('exportOrg — assigned-scope isolation', () => {
     assert.equal(res.statusCode, 200);
     assert.equal(archiveCalledWith, 'org1');
     assert.equal(res.headers['Content-Disposition'], 'attachment; filename="org-acme-export.tar.gz"');
+  });
+
+  it('includes locked content for the owner (LIFE-3) and refuses a second concurrent export (LIFE-7)', async () => {
+    resolveResult = { org: { _id: 'org1' }, callerRole: 'owner', accessScope: 'all' };
+    let release;
+    exportService.streamOrgArchive = async (orgId, out, opts) => {
+      archiveCalledWith = orgId; streamOpts = opts;
+      await new Promise((r) => { release = r; });
+      return { entries: 1, bytes: 2 };
+    };
+    const first = exportController.exportOrg({ user: { userId: 'u1' } }, mockRes());
+    await new Promise((r) => setImmediate(r));
+    const res2 = mockRes();
+    await exportController.exportOrg({ user: { userId: 'u1' } }, res2);
+    assert.equal(res2.statusCode, 429);
+    assert.equal(res2.body.code, 'EXPORT_IN_PROGRESS');
+    release();
+    await first;
+    assert.equal(streamOpts.includeLocked, true);
+    const res3 = mockRes();
+    exportService.streamOrgArchive = async () => ({ entries: 1, bytes: 2 });
+    await exportController.exportOrg({ user: { userId: 'u1' } }, res3);
+    assert.equal(res3.statusCode, 200, 'the lock is released after the first export');
   });
 
   it('lets an all-scope admin export the whole org', async () => {

@@ -12,6 +12,7 @@ const Credit = require('../models/Credit');
 const UserCredit = require('../models/UserCredit');
 const CreditTransaction = require('../models/CreditTransaction');
 const Workspace = require('../models/Workspace');
+const WorkspaceMember = require('../models/WorkspaceMember');
 const Content = require('../models/Content');
 const UsageTracker = require('../models/UsageTracker');
 const UserUsageTracker = require('../models/UserUsageTracker');
@@ -103,6 +104,45 @@ function subMonthlyRevenue(sub, priceMap) {
 }
 
 // ─── User lookup (for frontend admin auth verification) ─────
+
+// ─── Plan re-evaluation after an admin plan change (BIL-18, LIFE-5) ──
+// An admin override or reset changes the tier outside Stripe, so no webhook
+// re-runs the side effects. Re-run them here: drop the tier cache, re-apply
+// (or lift) downgrade locks, and reconcile the offboarding lifecycle (a comp
+// during wind-down must recover the org instead of letting it be suspended).
+// Best-effort: the plan change itself already succeeded. `planReevaluation`
+// is exported so tests can stub it; `connected` skips the DB-backed steps
+// when there is no database (unit tests).
+const planReevaluation = {
+  connected: () => require('mongoose').connection.readyState === 1,
+  async run(orgId) {
+    const out = { tierCacheCleared: false, locksApplied: false, lifecycleReconciled: false, errors: [] };
+    try {
+      // Tier cache plus the caches derived from it (tenant host -> org +
+      // entitlement, brand), so a tenant host and the brand follow the
+      // admin's plan change at once (D5). Never throws.
+      tierService.invalidateOrgEntitlement(orgId || null);
+      out.tierCacheCleared = true;
+    } catch (err) {
+      out.errors.push(`tier cache: ${err.message}`);
+    }
+    if (!orgId || !planReevaluation.connected()) return out;
+    try {
+      await require('../services/downgradeService').applyLocksForOrg(orgId);
+      out.locksApplied = true;
+    } catch (err) {
+      out.errors.push(`locks: ${err.message}`);
+    }
+    try {
+      await require('../services/lifecycleService').reconcile(orgId);
+      out.lifecycleReconciled = true;
+    } catch (err) {
+      out.errors.push(`lifecycle: ${err.message}`);
+    }
+    if (out.errors.length) console.error(`[admin] plan re-evaluation for org ${orgId} incomplete:`, out.errors.join('; '));
+    return out;
+  },
+};
 
 const userLookup = async (req, res) => {
   try {
@@ -887,6 +927,8 @@ const updateSubscription = async (req, res) => {
     }
 
     await sub.save();
+    // Manual subs get no webhook: re-run the tier side effects (BIL-18).
+    if (!sub.stripeSubscriptionId) await planReevaluation.run(sub.organizationId);
 
     adminAudit.fromReq(req, { action: AUDIT.SUB_UPDATE, targetType: 'sub', targetId: subId, meta: { op: action, status: sub.status } });
     res.json({
@@ -1177,6 +1219,11 @@ const resetOrgToFree = async (req, res) => {
       balanceAfter: 0,
     });
 
+    // BIL-18: a sub without a Stripe id never gets the subscription.deleted
+    // webhook, so locks and lifecycle are re-evaluated here (idempotent when
+    // the webhook also runs).
+    summary.reevaluation = await planReevaluation.run(orgId);
+
     console.log(`[admin] Org ${orgId} reset to free from ${oldPlanId} by ${req.user?.email}`, summary);
 
     adminAudit.fromReq(req, {
@@ -1221,6 +1268,21 @@ const overrideOrgPlan = async (req, res) => {
     let sub = await Subscription.findOne({ organizationId: orgId });
     const oldPlanId = sub?.planId || 'free';
 
+    // BE-BIL: overriding to free marks the row 'canceled', and the webhook's
+    // terminal-status guard then ignores every later Stripe event for it. With
+    // a live Stripe subscription that would keep charging an org that has
+    // nothing. Reset to free cancels on Stripe first: use that instead.
+    if (
+      planId === 'free' &&
+      sub?.stripeSubscriptionId &&
+      !tierService.TERMINAL_STATUSES.includes(sub.status)
+    ) {
+      return res.status(409).json({
+        error: 'This organization has a live Stripe subscription. Use Reset to free so it is canceled in Stripe first.',
+        code: 'STRIPE_SUBSCRIPTION_LIVE',
+      });
+    }
+
     if (sub) {
       sub.planId = planId;
       if (planId === 'free') {
@@ -1242,6 +1304,13 @@ const overrideOrgPlan = async (req, res) => {
       });
     }
 
+    // BIL-18 / LIFE-5: the override changes the tier with no webhook behind
+    // it. Re-apply locks and reconcile the lifecycle so a comp during wind-down
+    // recovers the org. Note: an org that also has a live Stripe subscription
+    // gets this planId overwritten by the next Stripe event (no comp record
+    // exists outside the Subscription row yet; see the wl-fix report).
+    const reevaluation = await planReevaluation.run(orgId);
+
     console.log(`[admin] Arbitrary plan override for org ${orgId}: ${oldPlanId} → ${planId} by ${req.user?.email}`);
 
     adminAudit.fromReq(req, {
@@ -1252,6 +1321,9 @@ const overrideOrgPlan = async (req, res) => {
       success: true,
       oldPlanId,
       newPlanId: planId,
+      reevaluation,
+      // The next Stripe event for this subscription replaces the override.
+      stripeManaged: !!sub.stripeSubscriptionId,
       subscription: {
         id: sub._id,
         planId: sub.planId,
@@ -1739,6 +1811,10 @@ async function cascadeDeleteWorkspaces(workspaceIds) {
     KeywordResearchHistory.deleteMany({ workspaceId: { $in: workspaceIds } }),
     gscPurge.deleteWorkspaceGscData(workspaceIds),
     Sitemap.deleteMany({ workspaceId: { $in: workspaceIds } }),
+    // Brand voices and avatars are scoped by `workspace` (ORG-6: deleted with
+    // their workspace, never by author across other orgs).
+    BrandVoice.deleteMany({ workspace: { $in: workspaceIds } }),
+    Avatar.deleteMany({ workspace: { $in: workspaceIds } }),
   ]);
 
   const wsResult = await Workspace.deleteMany({ _id: { $in: workspaceIds } });
@@ -1750,8 +1826,18 @@ async function cascadeDeleteWorkspaces(workspaceIds) {
  * Cancels Stripe subscription immediately if one exists.
  * Returns deletion counts.
  */
-async function cascadeDeleteOrganization(orgId) {
+async function cascadeDeleteOrganization(orgId, { actorId = null } = {}) {
   const counts = { stripeSubscriptionCanceled: false, workspaces: 0, members: 0, stripeOrphaned: null };
+
+  // D20: the shared teardown first (report links, schedules, grants, invites,
+  // client billing, custom domains, sender domain, tenant templates, brand),
+  // while the workspaces still exist. Never throws; failures are reported.
+  const teardown = await require('../services/orgTeardown').teardownOrganization(orgId, {
+    actorId,
+    reason: 'admin_delete',
+  });
+  counts.teardownOk = teardown.ok;
+  if (!teardown.ok) counts.teardownFailed = teardown.steps.filter((s) => !s.ok).map((s) => s.step);
 
   // Cancel Stripe subscription first. Unlike reset-to-free, a delete PROCEEDS
   // even if the cancel fails (we can't leave an un-deletable org) — but we
@@ -1849,7 +1935,7 @@ const adminDeleteOrganization = async (req, res) => {
     if (!org) return res.status(404).json({ error: 'Organization not found' });
 
     console.log(`[admin] Deleting organization "${org.name}" (${orgId}) by admin ${req.user.email}`);
-    const deleted = await cascadeDeleteOrganization(orgId);
+    const deleted = await cascadeDeleteOrganization(orgId, { actorId: req.user?.userId || null });
 
     adminAudit.fromReq(req, { action: AUDIT.ORG_DELETE, targetType: 'org', targetId: orgId, meta: { name: org.name, ...deleted } });
     res.json({ success: true, deleted });
@@ -1876,31 +1962,71 @@ const adminDeleteUser = async (req, res) => {
 
     console.log(`[admin] Deleting user "${user.email}" (userId=${userId}) by admin ${req.user.email}`);
 
-    const deleted = { ownedOrgs: 0, memberships: 0, workspaces: 0, stripeCanceled: 0, stripeOrphaned: [] };
+    const deleted = {
+      ownedOrgs: 0, memberships: 0, workspaces: 0, stripeCanceled: 0, stripeOrphaned: [],
+      // ORG-6: other people who lost access with the user's owned orgs.
+      ownedOrgOtherMembers: 0, teardownFailed: [],
+    };
 
-    // 1. Cascade-delete all organizations the user OWNS
+    // 1. Cascade-delete all organizations the user OWNS (shared teardown first).
     const ownedOrgs = await Organization.find({ ownerId: user._id }).select('_id').lean();
     for (const org of ownedOrgs) {
-      const orgCounts = await cascadeDeleteOrganization(org._id);
+      deleted.ownedOrgOtherMembers += await OrgMember.countDocuments({ organizationId: org._id, userId: { $ne: user._id }, status: 'active' });
+      const orgCounts = await cascadeDeleteOrganization(org._id, { actorId: req.user?.userId || null });
       deleted.ownedOrgs++;
       deleted.workspaces += orgCounts.workspaces;
       if (orgCounts.stripeSubscriptionCanceled) deleted.stripeCanceled++;
       if (orgCounts.stripeOrphaned) deleted.stripeOrphaned.push(orgCounts.stripeOrphaned);
+      if (orgCounts.teardownFailed) deleted.teardownFailed.push({ orgId: org._id, steps: orgCounts.teardownFailed });
     }
 
-    // 2. Remove memberships from non-owned orgs
+    // CRT-3: the other orgs this user belonged to, read before the
+    // memberships go, so each owner is told to reconnect data sources the user
+    // connected (connectorDeparture never throws).
+    const ownedIds = new Set(ownedOrgs.map((o) => String(o._id)));
+    const departedOrgIds = new Map();
+    for (const m of [
+      ...(await OrgMember.find({ userId: user._id }).select('organizationId').lean()),
+      ...(await WorkspaceMember.find({ userId: user._id }).select('organizationId').lean()),
+    ]) {
+      if (m?.organizationId && !ownedIds.has(String(m.organizationId))) departedOrgIds.set(String(m.organizationId), m.organizationId);
+    }
+
+    // 2. Remove memberships from non-owned orgs (org-wide and per-workspace).
     const membershipResult = await OrgMember.deleteMany({ userId: user._id });
     deleted.memberships = membershipResult.deletedCount;
+    const wsMembershipResult = await WorkspaceMember.deleteMany({ userId: user._id });
+    deleted.workspaceMemberships = wsMembershipResult.deletedCount;
+    if (departedOrgIds.size) {
+      const { noticeConnectorDeparture } = require('../services/connectorDeparture');
+      for (const organizationId of departedOrgIds.values()) {
+        await noticeConnectorDeparture({
+          organizationId,
+          userId: user._id,
+          email: user.email || '',
+          reason: 'account_deleted',
+          actorId: req.user?.userId || null,
+        });
+      }
+    }
 
-    // 3. Delete orphan workspaces (owned by user, no org — shouldn't normally exist)
-    const orphanWs = await Workspace.find({ userId: user._id }).select('_id').lean();
+    // 3. Delete orphan workspaces: created by the user with NO org. ORG-6: a
+    //    workspace the user created inside someone else's org belongs to that
+    //    org and stays (Workspace.userId is the creator, not the owner).
+    const orphanWs = await Workspace.find({
+      userId: user._id,
+      $or: [{ organizationId: null }, { organizationId: { $exists: false } }],
+    }).select('_id').lean();
     if (orphanWs.length) {
-      const wsResult = await cascadeDeleteWorkspaces(orphanWs.map((w) => w._id));
+      const orphanIds = orphanWs.map((w) => w._id);
+      const wsResult = await cascadeDeleteWorkspaces(orphanIds);
       deleted.workspaces += wsResult.workspaces;
     }
 
-    // 4. Delete remaining user-owned content
-    await Content.deleteMany({ userId: user._id });
+    // 4. ORG-6: content, brand voices and avatars the user authored inside
+    //    other orgs are those orgs' data and stay. Their author fields are
+    //    required, so the ids are kept as a historical reference. Everything in
+    //    the user's own orgs and orphan workspaces went with the cascades above.
 
     // 5. Delete user-level data
     await Promise.all([
@@ -1909,8 +2035,6 @@ const adminDeleteUser = async (req, res) => {
       Session.deleteMany({ userId: user._id }),
       ResetToken.deleteMany({ userId: user._id }),
       BrandVoiceTestLog.deleteMany({ userId: user._id }),
-      Avatar.deleteMany({ createdBy: user._id }),
-      BrandVoice.deleteMany({ createdBy: user._id }),
     ]);
 
     // 6. Delete the user document
@@ -1926,6 +2050,8 @@ const adminDeleteUser = async (req, res) => {
 
 module.exports = {
   cancelStripeSubscription, // exported for unit tests (Phase 11)
+  planReevaluation, // exported for unit tests (BIL-18)
+  cascadeDeleteOrganization, // exported for unit tests (D20)
   userLookup,
   getDashboardStats,
   getUsers,

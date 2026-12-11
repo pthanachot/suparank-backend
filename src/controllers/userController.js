@@ -4,12 +4,15 @@ const ResetToken = require('../models/ResetToken');
 const Organization = require('../models/Organization');
 const Subscription = require('../models/Subscription');
 const authMiddleware = require('../middleware/auth');
-const { clearTierCache } = require('../services/tierService');
+const { clearTierCache, paidStatusQuery } = require('../services/tierService');
 const stripeService = require('../services/stripeService');
 const emailService = require('../utils/emailService');
 const { htmlEscape } = require('../utils/htmlEscape');
 const emailChange = require('../services/emailChange');
-const { finalizeAccountDeletion } = require('../services/accountDeletion');
+// Module objects (not destructured) so tests can stub them.
+const accountDeletion = require('../services/accountDeletion');
+const emailPortal = require('./emailPortalController');
+const tenantAccess = require('../services/tenantAccess');
 const { isSingleEmail } = require('../validators/userValidators');
 const { verifyPasswordWithBudget, LOCKED_BODY } = require('../services/passwordAttempts');
 
@@ -20,23 +23,59 @@ const stripeClient = () => stripeService.stripe;
 const SESSION_IDLE_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_LIST_LIMIT = 50;
 
-/** Fire-and-forget security notice to the account address. */
-function sendNotice(to, subject, heading, lines) {
-  if (!to) return;
-  const body = lines.map((l) => `<p style="color: #555; margin-top: 16px;">${l}</p>`).join('');
-  emailService
-    .sendEmail({
+/**
+ * The org a security notice to this user is branded and sent for (D14): the
+ * session's verified tenant org when pinned, else the account's home org
+ * (C2), else null (platform). Never throws.
+ */
+async function noticeOrgId(user, req) {
+  try {
+    const { orgId } = await tenantAccess.accountEmailContext(user, { tenantOrgId: req?.user?.tenantOrgId || null });
+    return orgId || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fire-and-forget security notice to the account address through BE-EML's
+ * account_notice trigger (C1): branded with the account's home org (D14), sent
+ * with its sender identity, never tenant-overridable (an agency template can
+ * not drop the "if this was not you" line). The template adds the brand name
+ * to the subject and the support line (hidden when the brand has none).
+ *
+ * @param {object} user  needs _id, email, profile.name
+ * @param {object} req   the authenticated request (req.user.tenantOrgId)
+ * @param {{ headline: string, message: string, note: string }} copy
+ *   headline and note are plain text with no product name (escaped here);
+ *   message is HTML the caller has already escaped.
+ */
+function sendNotice(user, req, { headline, message, note }) {
+  if (!user?.email) return;
+  const to = user.email;
+  const userName = htmlEscape(user.profile?.name || 'there');
+  (async () => {
+    const orgId = await noticeOrgId(user, req);
+    const emailOptions = {
       to,
-      subject,
-      html: `
+      ...(orgId ? { orgId } : {}),
+      data: { userName, headline: htmlEscape(headline), message, note: htmlEscape(note) },
+    };
+    await emailPortal.applyCustomTemplate('account_notice', emailOptions, orgId);
+    if (!emailOptions.subject) {
+      // The template could not be rendered: send the same words unbranded.
+      emailOptions.subject = headline;
+      emailOptions.html = `
         <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px;">
-          <h2 style="color: #111; margin-bottom: 16px;">${heading}</h2>
-          ${body}
-          <p style="color: #555; margin-top: 16px;">If this was not you, contact <a href="mailto:support@suparank.ai">support@suparank.ai</a> right away.</p>
+          <h2 style="color: #111; margin-bottom: 16px;">${htmlEscape(headline)}</h2>
+          <p style="color: #555; margin-top: 16px;">${message}</p>
+          <p style="color: #555; margin-top: 16px;">${htmlEscape(note)}</p>
         </div>
-      `,
-    })
-    .catch((err) => console.error(`[account] notice "${subject}" failed:`, err.message));
+      `;
+      delete emailOptions.data;
+    }
+    await emailService.sendEmail(emailOptions);
+  })().catch((err) => console.error('[account] security notice failed:', err.message));
 }
 
 /**
@@ -184,10 +223,11 @@ const changePassword = async (req, res) => {
     // Outstanding reset links would otherwise still set a password.
     await ResetToken.deleteMany({ userId: user._id });
 
-    sendNotice(user.email, 'Your SupaRank password was changed', 'Password changed', [
-      'The password on your SupaRank account was just changed and every session was signed out.',
-      'If this was not you, reset your password from the sign-in page.',
-    ]);
+    sendNotice(user, req, {
+      headline: 'Your password was changed',
+      message: 'The password on your account was just changed and every session was signed out.',
+      note: 'If this was not you, reset your password from the sign-in page right away.',
+    });
 
     res.json({ message: 'Password updated successfully' });
   } catch (error) {
@@ -300,9 +340,11 @@ const disconnectAccount = async (req, res) => {
     await user.save();
 
     if (wasLinked) {
-      sendNotice(user.email, 'Google sign-in was removed from your SupaRank account', 'Google sign-in removed', [
-        'Google sign-in was disconnected from your SupaRank account. You can still sign in with your email and password.',
-      ]);
+      sendNotice(user, req, {
+        headline: 'Google sign-in was removed',
+        message: 'Google sign-in was disconnected from your account. You can still sign in with your email and password.',
+        note: 'If this was not you, change your password and check your sign-in methods under Settings, Security.',
+      });
     }
 
     res.json({ message: `${provider} account disconnected` });
@@ -372,10 +414,12 @@ const connectAccount = async (req, res) => {
 
     await user.save();
 
-    sendNotice(user.email, 'Google sign-in was added to your SupaRank account', 'Google sign-in added', [
-      `The Google account <strong>${htmlEscape(googleData.email || '')}</strong> can now sign in to your SupaRank account.`,
-      'If this was not you, disconnect it under Settings, Security and change your password.',
-    ]);
+    const googleEmail = htmlEscape(googleData.email || '');
+    sendNotice(user, req, {
+      headline: 'Google sign-in was added',
+      message: `The Google account <strong>${googleEmail}</strong> can now sign in to your account.`,
+      note: 'If this was not you, disconnect it under Settings, Security and change your password.',
+    });
 
     res.json({
       message: 'Google account connected',
@@ -439,6 +483,21 @@ const saveOnboarding = async (req, res) => {
 
 const isMissingOnStripe = (err) => err?.code === 'resource_missing' || err?.statusCode === 404;
 
+/** D19 409 body (C11 shape plus the blocking orgs for the modal). */
+function ownsOrganizationsBody(orgs) {
+  return {
+    error: accountDeletion.OWNS_ORGANIZATIONS_MESSAGE
+      || 'You own an organization that other people still use. Transfer ownership or remove its members before you delete your account.',
+    code: 'OWNS_ORGANIZATIONS',
+    orgs: (orgs || []).map((o) => ({
+      id: o.id,
+      name: o.name,
+      ...(o.reasons ? { reasons: o.reasons } : {}),
+      ...(o.counts ? { counts: o.counts } : {}),
+    })),
+  };
+}
+
 const deleteAccount = async (req, res) => {
   try {
     const user = await User.findById(req.user.userId);
@@ -446,19 +505,13 @@ const deleteAccount = async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    // Guard: cannot delete if owning non-personal organizations. Runs before
-    // the password check so a 409 never confirms a guessed password.
-    const ownedOrgs = await Organization.find({
-      ownerId: user._id,
-      isPersonal: { $ne: true },
-    }).select('_id name').lean();
-
-    if (ownedOrgs.length > 0) {
-      return res.status(409).json({
-        error: 'You must transfer ownership or delete your organizations before deleting your account.',
-        code: 'OWNS_ORGANIZATIONS',
-        orgs: ownedOrgs.map((o) => ({ id: o._id, name: o.name })),
-      });
+    // D19 guard: refused while the user owns a team org, or any owned org
+    // (personal included) that other people still use: members, pending
+    // invites, an active custom domain or a live client subscription. Runs
+    // before the password check so a 409 never confirms a guessed password.
+    const { blocked, orgs: blockingOrgs } = await accountDeletion.findAccountDeletionBlockers(user._id);
+    if (blocked) {
+      return res.status(409).json(ownsOrganizationsBody(blockingOrgs));
     }
 
     if (user.hasPassword()) {
@@ -478,6 +531,10 @@ const deleteAccount = async (req, res) => {
           stripeSubscriptionId: { $exists: true, $ne: null },
         })
       : [];
+    // Deliberately NOT the D4 paid rule: a past_due plan is cancelled now
+    // (below), not at period end. Its current period was never paid, and a
+    // cancel_at_period_end would let Stripe keep retrying the card of an
+    // account that is being deleted.
     const paid = subs.find((s) => s.status === 'active' || s.status === 'trialing');
 
     if (paid) {
@@ -509,10 +566,11 @@ const deleteAccount = async (req, res) => {
 
       await User.updateOne({ _id: user._id }, { $set: { status: 'pending_deletion' } });
       const endDate = paid.currentPeriodEnd ? new Date(paid.currentPeriodEnd).toDateString() : 'the end of your billing period';
-      sendNotice(user.email, 'Your SupaRank account is scheduled for deletion', 'Account deletion scheduled', [
-        `Your SupaRank account will be deleted on ${htmlEscape(endDate)}, when your current billing period ends. Your plan will not renew.`,
-        'You can cancel the deletion under Settings, Security until then.',
-      ]);
+      sendNotice(user, req, {
+        headline: 'Your account is scheduled for deletion',
+        message: `Your account will be deleted on ${htmlEscape(endDate)}, when your current billing period ends. Your plan will not renew. You can cancel the deletion under Settings, Security until then.`,
+        note: 'If this was not you, sign in, cancel the deletion and change your password.',
+      });
       console.log(`[account] Scheduled deletion for paid user=${user._id}`);
       return res.json({ status: 'pending_deletion' });
     }
@@ -539,7 +597,15 @@ const deleteAccount = async (req, res) => {
     }
     if (subs.length) clearTierCache();
 
-    await finalizeAccountDeletion(user, { personalOrg });
+    try {
+      await accountDeletion.finalizeAccountDeletion(user, { personalOrg });
+    } catch (err) {
+      // The D19 guard re-runs inside (someone may have joined meanwhile).
+      if (err?.code === 'OWNS_ORGANIZATIONS') {
+        return res.status(409).json(ownsOrganizationsBody(err.orgs || []));
+      }
+      throw err;
+    }
 
     console.log(`[account] Immediately deleted user=${user._id}`);
     res.json({ status: 'deleted' });
@@ -571,9 +637,10 @@ const cancelDeletion = async (req, res) => {
     // cancelled on the Billing page stays cancelled.
     let subscriptionReactivated = false;
     if (personalOrg) {
+      // D4: a plan in its past_due grace still pays for its tier.
       const sub = await Subscription.findOne({
         organizationId: personalOrg._id,
-        status: { $in: ['active', 'trialing'] },
+        ...paidStatusQuery(),
         cancelAtPeriodEnd: true,
         cancelReason: 'account_deletion',
         stripeSubscriptionId: { $exists: true, $ne: null },
@@ -606,7 +673,7 @@ const cancelDeletion = async (req, res) => {
     const subscriptionWillCancel = personalOrg
       ? !!(await Subscription.exists({
           organizationId: personalOrg._id,
-          status: { $in: ['active', 'trialing'] },
+          ...paidStatusQuery(),
           cancelAtPeriodEnd: true,
         }))
       : false;

@@ -16,17 +16,26 @@ const seatService = require('../src/services/seatService');
 const OrgMember = require('../src/models/OrgMember');
 const WorkspaceMember = require('../src/models/WorkspaceMember');
 const Invite = require('../src/models/Invite');
+const WorkspaceModel = require('../src/models/Workspace');
 
 // ─── seatService.getSeatUsage ───────────────────────────────────────────────
 describe('seatService.getSeatUsage', () => {
   const realFind = OrgMember.find;
   const realWs = WorkspaceMember.find;
+  const realWsModel = WorkspaceModel.find;
   const realInv = Invite.countDocuments;
-  after(() => { OrgMember.find = realFind; WorkspaceMember.find = realWs; Invite.countDocuments = realInv; });
+  after(() => { OrgMember.find = realFind; WorkspaceMember.find = realWs; WorkspaceModel.find = realWsModel; Invite.countDocuments = realInv; });
 
-  const mock = (members, wsEditorIds, seatInvites, viewerInvites) => {
+  let grantQuery = null;
+  // liveWs: workspaces still in the org (MEM-10: grants elsewhere are stale).
+  const mock = (members, wsEditorIds, seatInvites, viewerInvites, liveWs = ['ws1']) => {
+    grantQuery = null;
     OrgMember.find = () => ({ select: () => ({ lean: async () => members }) });
-    WorkspaceMember.find = () => ({ distinct: async () => wsEditorIds });
+    WorkspaceModel.find = () => ({ distinct: async () => liveWs });
+    WorkspaceMember.find = (q) => {
+      grantQuery = q;
+      return { distinct: async () => wsEditorIds };
+    };
     Invite.countDocuments = async (q) => (q.role && q.role.$nin ? viewerInvites : seatInvites);
   };
 
@@ -43,13 +52,38 @@ describe('seatService.getSeatUsage', () => {
 
   it('a viewer OrgMember with a workspace-EDITOR grant counts as a SEAT (bypass closed)', async () => {
     mock(
-      [{ userId: 'u1', role: 'editor' }, { userId: 'u3', role: 'viewer' }],
+      // wl-fix MEM-5: grants only count for a workspace-scoped ('assigned') member.
+      [{ userId: 'u1', role: 'editor' }, { userId: 'u3', role: 'viewer', accessScope: 'assigned' }],
       ['u3'], // u3 is org-viewer but has a WorkspaceMember editor grant → edit-capable
       0, 0,
     );
     const { seatsUsed, viewersUsed } = await seatService.getSeatUsage('org1');
     assert.equal(seatsUsed, 2 + 1, 'u1 (editor) + u3 (ws-editor) + owner');
     assert.equal(viewersUsed, 0, 'u3 is NOT a free viewer — they can edit');
+  });
+
+  it("an 'all'-scope viewer's inert editor grants do not make a seat (MEM-5)", async () => {
+    mock(
+      [{ userId: 'u3', role: 'viewer', accessScope: 'all' }],
+      ['u3'], // grants are kept for switching back, but grant nothing while scope is 'all'
+      0, 0,
+    );
+    const { seatsUsed, viewersUsed } = await seatService.getSeatUsage('org1');
+    assert.equal(seatsUsed, 1, 'owner only');
+    assert.equal(viewersUsed, 1, 'u3 is a viewer org-wide');
+  });
+
+  it('MEM-10: only grants on workspaces still in the org count', async () => {
+    mock([{ userId: 'u3', role: 'viewer', accessScope: 'assigned' }], ['u3'], 0, 0, ['ws1']);
+    await seatService.getSeatUsage('org1');
+    assert.deepEqual(grantQuery.workspaceId, { $in: ['ws1'] }, 'grant query limited to live workspaces');
+
+    // The org has no workspaces left: a leftover editor grant is stale.
+    mock([{ userId: 'u3', role: 'viewer', accessScope: 'assigned' }], ['u3'], 0, 0, []);
+    const { seatsUsed, viewersUsed } = await seatService.getSeatUsage('org1');
+    assert.equal(seatsUsed, 1, 'owner only');
+    assert.equal(viewersUsed, 1, 'u3 edits nothing, so a viewer');
+    assert.equal(grantQuery, null, 'no grant query when the org has no workspaces');
   });
 
   it('owner alone = 1 seat, 0 viewers', async () => {
@@ -227,7 +261,13 @@ describe('setMemberWorkspaces — seat sync on workspace-editor grant', () => {
   const realFindOne = OrgMember.findOne;
   const realDel = WorkspaceMember.deleteMany;
   const realUpd = WorkspaceMember.updateOne;
-  after(() => { OrgMember.findOne = realFindOne; WorkspaceMember.deleteMany = realDel; WorkspaceMember.updateOne = realUpd; });
+  const realWsFind = WorkspaceMember.find;
+  after(() => {
+    OrgMember.findOne = realFindOne;
+    WorkspaceMember.deleteMany = realDel;
+    WorkspaceMember.updateOne = realUpd;
+    WorkspaceMember.find = realWsFind;
+  });
 
   let member, saved;
   beforeEach(() => {
@@ -241,6 +281,8 @@ describe('setMemberWorkspaces — seat sync on workspace-editor grant', () => {
     seatService.getSeatUsage = async () => ({ seatsUsed: 2, viewersUsed: 1 }); // seats FULL
     WorkspaceMember.deleteMany = async () => ({});
     WorkspaceMember.updateOne = async () => ({});
+    // The member's current grants (none) — read for the effective seat class.
+    WorkspaceMember.find = () => ({ select: () => ({ lean: async () => [] }) });
     auditService.record = () => {};
   });
   const wsReq = (assignments) => ({ params: { orgId: 'org1', memberId: 'm1' }, user: { userId: OWNER, email: 'o@x.com' }, ip: '1', body: { assignments } });

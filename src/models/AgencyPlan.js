@@ -50,6 +50,17 @@ const agencyPlanSchema = new mongoose.Schema(
     // Stripe ids CREATED ON THE AGENCY'S CONNECTED ACCOUNT (not the platform).
     stripeProductId: { type: String, default: null },
     stripePriceId: { type: String, default: null },
+    // Every price this plan has used (current one included). A client sub keeps
+    // billing on the price it was bought at after a price edit, so webhooks
+    // match a sub to its plan through this list.
+    priceHistory: { type: [String], default: [] },
+    // The connected account the product and price live on. A plan made on an
+    // earlier account (disconnect, then reconnect) cannot be sold until its
+    // product and price are recreated on the current account (SAAS-9).
+    connectedAccountId: { type: String, default: null },
+    // Soft delete. A deleted plan is hidden from the builder and can never be
+    // activated again. Its row stays so old client subs still resolve it.
+    deletedAt: { type: Date, default: null },
 
     // Per-plan usage limits. null = unlimited for that dimension.
     limits: {
@@ -61,7 +72,8 @@ const agencyPlanSchema = new mongoose.Schema(
       maxSeats: { type: Number, default: null },
     },
 
-    trialDays: { type: Number, default: 0, min: 0 },
+    // Stripe Checkout accepts trial_period_days up to 730.
+    trialDays: { type: Number, default: 0, min: 0, max: 730 },
     active: { type: Boolean, default: true },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,

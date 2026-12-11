@@ -204,8 +204,20 @@ async function seedWorkspace({ owner, org }, { name, locked = false, clientLocke
   return ws;
 }
 
-async function addClientMember(ws, org, email, { userExtra = {}, memberExtra = {} } = {}) {
+async function addClientMember(ws, org, email, { userExtra = {}, memberExtra = {}, orgMemberExtra = {} } = {}) {
   const u = await mkUser(email, userExtra);
+  // A client is an 'assigned' viewer of the org plus a 'client' grant on the
+  // workspace (inviteService). The org row is what resolveRecipients checks.
+  await OrgMember.create({
+    organizationId: org._id,
+    ownerId: org.ownerId,
+    userId: u._id,
+    email,
+    role: 'viewer',
+    accessScope: 'assigned',
+    status: 'active',
+    ...orgMemberExtra,
+  });
   await WorkspaceMember.create({
     workspaceId: ws._id,
     organizationId: org._id,
@@ -992,6 +1004,24 @@ describe('unsubscribe and suppression', () => {
     );
   });
 
+  it('resolveRecipients: client logins need a grant from the current org and an active, unlocked org membership (MEM-10, WSP-10)', async () => {
+    const o = await seedOrg();
+    const other = await seedOrg();
+    const ws = await seedWorkspace(o);
+    await addClientMember(ws, o.org, 'ok@client.co');
+    // A grant left behind by the org the workspace was moved from.
+    await addClientMember(ws, other.org, 'stale@client.co');
+    // A client grant with no org membership at all.
+    const loose = await mkUser('loose@client.co');
+    await WorkspaceMember.create({ workspaceId: ws._id, organizationId: o.org._id, userId: loose._id, email: 'loose@client.co', role: 'client', status: 'active' });
+    // Org membership locked by a downgrade, or still pending.
+    await addClientMember(ws, o.org, 'locked@client.co', { orgMemberExtra: { locked: true } });
+    await addClientMember(ws, o.org, 'pending@client.co', { orgMemberExtra: { status: 'pending' } });
+    const schedule = reportEmailService.effectiveSchedule({ ownerCopy: false });
+    const list = await reportEmailService.resolveRecipients({ workspace: ws, org: o.org, schedule });
+    assert.deepEqual(list.map((r) => [r.email, r.kind]), [['ok@client.co', 'member']]);
+  });
+
   it('suppress is idempotent and returns whether it created the row', async () => {
     const o = await seedOrg();
     const ws = await seedWorkspace(o);
@@ -1109,6 +1139,8 @@ describe('a retry re-checks who gets the email', () => {
     ['a contact removed', 'gone@client.co', ({ ws }) => ReportSchedule.updateOne({ workspaceId: ws._id }, { $pull: { contacts: { email: 'gone@client.co' } } })],
     ['a client login removed', 'member@client.co', ({ ws, member }) => WorkspaceMember.deleteOne({ workspaceId: ws._id, userId: member._id })],
     ['a client login locked', 'member@client.co', ({ ws, member }) => WorkspaceMember.updateOne({ workspaceId: ws._id, userId: member._id }, { $set: { locked: true } })],
+    ['a client removed from the org', 'member@client.co', ({ org, member }) => OrgMember.deleteOne({ organizationId: org._id, userId: member._id })],
+    ['a client org membership locked', 'member@client.co', ({ org, member }) => OrgMember.updateOne({ organizationId: org._id, userId: member._id }, { $set: { locked: true } })],
     ['email notifications turned off', 'member@client.co', ({ member }) => User.updateOne({ _id: member._id }, { $set: { 'preferences.emailNotifications': false } })],
     ['"Also send to client logins" turned off', 'member@client.co', ({ ws }) => setSchedule(ws, { includeMembers: false })],
     ['"Send me a copy" turned off', 'owner', ({ ws }) => setSchedule(ws, { ownerCopy: false })],
@@ -1281,11 +1313,13 @@ describe('kill switch, locks and org eligibility', () => {
     assert.equal(clientEmails().length, 0);
   });
 
-  it('free, canceled or winding-down orgs are out; a canceled sub after prepare skips the send', async () => {
+  it('free, canceled or winding-down client workspaces are out; a canceled sub after prepare skips the send', async () => {
     const free = await seedOrg({ paid: false });
     await seedWorkspace(free);
+    // LIFE-15: the lifecycle gate holds back client-provisioned workspaces only.
     const winding = await seedOrg({ lifecycleStatus: 'winding_down' });
-    await seedWorkspace(winding);
+    const clientWs = await seedWorkspace(winding);
+    await Workspace.updateOne({ _id: clientWs._id }, { $set: { clientProvisionedSubId: `sub_client_${seq}` } });
     const o = await seedOrg();
     const ws = await seedWorkspace(o);
     await tick(REVIEW);
@@ -1296,6 +1330,45 @@ describe('kill switch, locks and org eligibility', () => {
     assert.equal(d.status, 'skipped');
     assert.equal(d.skipReason, 'org_inactive');
     assert.equal(clientEmails().length, 0);
+  });
+
+  it('LIFE-15: a suspended or winding-down org that still pays keeps monthly emails for its own workspaces', async () => {
+    const suspended = await seedOrg({ lifecycleStatus: 'suspended' });
+    const own = await seedWorkspace(suspended, { name: 'Own site' });
+    await addClientMember(own, suspended.org, 'boss@own.co');
+    const winding = await seedOrg({ lifecycleStatus: 'winding_down' });
+    const agencyWs = await seedWorkspace(winding, { name: 'Agency site' });
+    const clientWs = await seedWorkspace(winding, { name: 'Billed client' });
+    await Workspace.updateOne({ _id: clientWs._id }, { $set: { clientProvisionedSubId: `sub_client_${seq}` } });
+    await tick(REVIEW);
+    assert.equal((await delivery(own)).status, 'approved');
+    assert.equal((await delivery(agencyWs)).status, 'approved');
+    assert.equal(await delivery(clientWs), null, 'the client-provisioned workspace stays out');
+    await tick(SEND);
+    assert.equal((await delivery(own)).status, 'sent');
+    assert.ok(clientEmails().some((m) => m.to === 'boss@own.co'));
+  });
+
+  it('LIFE-15: a workspace provisioned by a client sub is skipped when the org winds down after prepare', async () => {
+    const o = await seedOrg();
+    const ws = await seedWorkspace(o);
+    await Workspace.updateOne({ _id: ws._id }, { $set: { clientProvisionedSubId: `sub_client_${seq}` } });
+    await tick(REVIEW);
+    assert.equal((await delivery(ws)).status, 'approved');
+    await Organization.updateOne({ _id: o.org._id }, { $set: { lifecycleStatus: 'winding_down' } });
+    await tick(SEND);
+    const d = await delivery(ws);
+    assert.equal(d.status, 'skipped');
+    assert.equal(d.skipReason, 'org_inactive');
+  });
+
+  it('LIFE-15: the review digest still reaches a suspended org for its own workspaces', async () => {
+    const o = await seedOrg({ lifecycleStatus: 'suspended' });
+    const ws = await seedWorkspace(o, { name: 'Own site' });
+    await setSchedule(ws, { requireApproval: true });
+    await tick(REVIEW);
+    assert.equal((await delivery(ws)).status, 'ready_for_review');
+    assert.ok(digests().length >= 1, 'the owner is asked to review');
   });
 
   it('a schedule turned off after prepare skips the send as disabled', async () => {

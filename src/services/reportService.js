@@ -2429,21 +2429,104 @@ async function createShare(
 const BUILDER_ONLY_SOURCES = new Set(['gsc_history']);
 
 /**
- * Resolve a raw share token into the PUBLIC report payload — display-safe
- * only: no ObjectIds, no token hashes, no org internals. Brand comes from
- * brandService so white-label tenants' clients see the agency identity.
- * Returns { report, brand, design? } (design { doc } only for a share bound
- * to a live Report Builder design), or null for invalid/expired tokens
- * (controller maps to 404).
+ * Offboarding states in which an org's report links stop answering (BRD-12,
+ * LIFE-2). 'winding_down' is not here: the D5 grace keeps the agency's
+ * links and brand working until suspend.
  */
-async function resolvePublicReport(rawToken) {
+const SHARE_BLOCKED_LIFECYCLE = new Set(['suspending', 'suspended', 'purging', 'restoring']);
+
+/**
+ * A raw share token's live share, its snapshot, and the CURRENT org of the
+ * share's workspace (BRD-12: a moved workspace brands from its new org, not
+ * from the org stamped on the snapshot). null when the token is unknown or
+ * expired, the snapshot or the workspace is gone (WSP-4), or the org is gone
+ * or offboarded (ISO-8, LIFE-2). Lookup errors propagate (the controller
+ * answers 500).
+ */
+async function _resolveLiveShare(rawToken, snapshotSelect = null) {
   if (!rawToken || typeof rawToken !== 'string') return null;
 
   const share = await ReportShare.findValidByToken(rawToken);
   if (!share) return null;
 
-  const snapshot = await ReportSnapshot.findById(share.reportId).lean();
+  let snapshotQuery = ReportSnapshot.findById(share.reportId);
+  if (snapshotSelect) snapshotQuery = snapshotQuery.select(snapshotSelect);
+  const snapshot = await snapshotQuery.lean();
   if (!snapshot) return null;
+
+  const workspaceId = share.workspaceId || snapshot.workspaceId || null;
+  if (!workspaceId) return null;
+  const workspace = await Workspace.findById(workspaceId).select('organizationId').lean();
+  if (!workspace) return null;
+
+  const orgId = workspace.organizationId || null;
+  if (orgId) {
+    const Organization = require('../models/Organization');
+    const org = await Organization.findById(orgId).select('lifecycleStatus').lean();
+    if (!org || SHARE_BLOCKED_LIFECYCLE.has(org.lifecycleStatus)) return null;
+  }
+  return { share, snapshot, orgId };
+}
+
+/**
+ * The display-safe brand of a public report (no support email, no legal or
+ * internal fields).
+ *
+ * BRD-11: an org's report must never fall back to the platform brand
+ * because a lookup failed. Strict resolution throws on any brand, flag or
+ * entitlement read error, and this throws a 503 error (code
+ * BRAND_UNAVAILABLE) so the page or the PDF renderer retries instead of
+ * showing SupaRank to a client. An org-less workspace keeps the fail-soft
+ * path (its brand IS the platform brand): null on error.
+ */
+async function _publicReportBrand(orgId) {
+  try {
+    const resolved = await brandService.getBrandForOrg(orgId || null, { strict: Boolean(orgId) });
+    const b = resolved.brand || {};
+    const isCustom = Boolean(b.isCustom);
+    return {
+      // Custom brands always carry a product name (D6). The SupaRank
+      // fallback is for the platform brand only.
+      productName: b.productName || (isCustom ? '' : 'SupaRank'),
+      logoUrl: b.logoUrl || '',
+      logoIconUrl: b.logoIconUrl || '',
+      faviconUrl: b.faviconUrl || '',
+      primaryColor: b.primaryColor || '#2B5BE8',
+      hideAttribution: Boolean(b.hideAttribution),
+      isCustom,
+    };
+  } catch (err) {
+    console.error('[reports] brand lookup failed for public report:', err.message);
+    if (orgId) {
+      const unavailable = new Error('This report is temporarily unavailable. Try again in a moment.');
+      unavailable.status = 503;
+      unavailable.code = 'BRAND_UNAVAILABLE';
+      unavailable.retryable = true;
+      throw unavailable;
+    }
+    return null;
+  }
+}
+
+/**
+ * Resolve a raw share token into the PUBLIC report payload — display-safe
+ * only: no ObjectIds, no token hashes, no org internals. Brand comes from
+ * brandService (the workspace's CURRENT org) so white-label tenants'
+ * clients see the agency identity.
+ * Returns { report, brand, design? } (design { doc } only for a share bound
+ * to a live Report Builder design), or null for invalid/expired tokens and
+ * for shares whose workspace or org is gone or offboarded (controller maps
+ * to 404). Throws an Error with status 503 and code BRAND_UNAVAILABLE when
+ * an org's brand cannot be resolved.
+ */
+async function resolvePublicReport(rawToken) {
+  const live = await _resolveLiveShare(rawToken);
+  if (!live) return null;
+  const { share, snapshot, orgId } = live;
+
+  // Resolve the brand BEFORE counting the open: a 503 is retried, and the
+  // retry must not count a second open.
+  const brand = await _publicReportBrand(orgId);
 
   // Wave 1 (§4b): the ONLY place an end-client open can be measured — the
   // public page is logged out, so the client observe pipeline can never see
@@ -2454,24 +2537,8 @@ async function resolvePublicReport(rawToken) {
     const { recordObservation } = require('../controllers/observeController');
     recordObservation('report_share_opened', {
       shareId: String(share._id),
-      orgId: share.organizationId || null,
+      orgId: orgId || null,
     });
-  }
-
-  let brand = null;
-  try {
-    const resolved = await brandService.getBrandForOrg(snapshot.organizationId || null);
-    const b = resolved.brand || {};
-    brand = {
-      productName: b.productName || 'SupaRank',
-      logoUrl: b.logoUrl || '',
-      logoIconUrl: b.logoIconUrl || '',
-      faviconUrl: b.faviconUrl || '',
-      primaryColor: b.primaryColor || '#2B5BE8',
-      hideAttribution: Boolean(b.hideAttribution),
-    };
-  } catch (err) {
-    console.error('[reports] brand lookup failed for public report:', err.message);
   }
 
   // Phase 5: deny-by-default. Only keys the public page is designed to
@@ -2531,6 +2598,44 @@ async function resolvePublicReport(rawToken) {
   return design ? { report, brand, design } : { report, brand };
 }
 
+/**
+ * Link-preview metadata for a share token (GET /api/public/reports/:token/meta).
+ * Never records report_share_opened: chat apps, preview bots and the page's
+ * own head render call it. Same refusals as resolvePublicReport (null for
+ * unknown, revoked or expired tokens and for gone or offboarded
+ * workspaces/orgs). Same 503 on a failed org brand lookup.
+ * Returns { title, brand: { productName, faviconUrl, logoIconUrl, primaryColor, isCustom } | null }.
+ * The title matches the page's tab title: "<client> · <Month YYYY> report".
+ */
+async function resolvePublicReportMeta(rawToken) {
+  const live = await _resolveLiveShare(
+    rawToken,
+    'workspaceId organizationId period data.reportTitle data.workspaceName data.tracker.monitorsDetail'
+  );
+  if (!live) return null;
+  const brand = await _publicReportBrand(live.orgId);
+
+  const data = presentReportData(live.snapshot.data || {}) || {};
+  const baked = typeof data.reportTitle === 'string' ? data.reportTitle.trim() : '';
+  const wsName = typeof data.workspaceName === 'string' ? data.workspaceName.trim() : '';
+  const name = baked || wsName || 'Workspace';
+  const period = formatPeriodLabel(live.snapshot.period);
+  const title = period ? `${name} · ${period} report` : `${name} report`;
+
+  return {
+    title,
+    brand: brand
+      ? {
+          productName: brand.productName,
+          faviconUrl: brand.faviconUrl,
+          logoIconUrl: brand.logoIconUrl,
+          primaryColor: brand.primaryColor,
+          isCustom: brand.isCustom,
+        }
+      : null,
+  };
+}
+
 /** Revoke every user-facing share for a report (internal PDF rows survive). */
 function revokeShares(reportId) {
   return ReportShare.deleteMany({ reportId, internal: { $ne: true } });
@@ -2574,6 +2679,7 @@ module.exports = {
   createShare,
   rotateShare,
   resolvePublicReport,
+  resolvePublicReportMeta,
   revokeShares,
   findSharedReportIds,
   DEFAULT_SHARE_TTL_DAYS,

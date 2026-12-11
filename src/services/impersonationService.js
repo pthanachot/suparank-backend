@@ -16,6 +16,12 @@
  *     the target's sessions and dies on "revoke all sessions" or on stop().
  *   - validateAdmin hard-blocks any impersonated session from admin routes, so
  *     the token can act as the owner but can NEVER act as the platform admin.
+ *   - wl-fix D29 / C7: authenticateToken refuses every route on
+ *     config/impersonationDenylist.js (money, persistence, seizure, data
+ *     export/erasure) with 403 IMPERSONATION_FORBIDDEN, and the session is
+ *     bound to the org it was started for (Session.organizationId).
+ *   - Personal orgs are valid targets: every signup's org is personal, so
+ *     that is where most agencies live (LIFE-17).
  *
  * Service methods return {error: '<code>'} for expected refusals (the controller
  * maps codes → HTTP); they throw only on unexpected failures.
@@ -64,7 +70,12 @@ async function startImpersonation({ adminUser, orgId, ip = null, userAgent = nul
     ip,
   });
 
-  const token = generateImpersonationToken(target, session._id, adminUser.userId, ttl);
+  // wl-fix C7 / ISO-10 token scope: the session is bound to the target org
+  // (Session.organizationId, set above). The org id is also passed to the
+  // token builder so it can be carried as the tenant claim (tid) and enforced
+  // by the central TENANT_SCOPE checks (D11); a builder that ignores the 5th
+  // argument still gets the binding from the Session row.
+  const token = generateImpersonationToken(target, session._id, adminUser.userId, ttl, { tenantOrgId: String(orgId) });
 
   await auditService.record({
     organizationId: orgId,

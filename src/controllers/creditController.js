@@ -10,6 +10,7 @@ const AiTracker = require('../models/AiTracker');
 const AiTrackerScan = require('../models/AiTrackerScan');
 const Content = require('../models/Content');
 const { CREDIT_COSTS } = require('../config/creditCosts');
+const { pinnedOrgId, refuseOutsidePin } = require('../utils/orgPin');
 
 /**
  * Resolve orgId from query param or authenticated user's personal org.
@@ -24,7 +25,10 @@ const { CREDIT_COSTS } = require('../config/creditCosts');
  * VERIFY-3 D2; OrgMember.findMembershipByOrg applies the same filter).
  */
 async function _resolveAndAuthorize(req, res, access = null) {
-  let orgId = req.query.orgId;
+  // D36: a tenant-pinned session (D11) reads only the pinned org. With no
+  // orgId it defaults to the pinned org, never the personal org.
+  let orgId = pinnedOrgId(req, req.query.orgId);
+  if (orgId && refuseOutsidePin(req, res, orgId)) return null;
 
   if (!orgId) {
     const personalOrg = await Organization.findOne({

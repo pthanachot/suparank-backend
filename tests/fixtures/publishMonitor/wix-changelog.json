@@ -1,0 +1,33 @@
+{
+  "version": "https://jsonfeed.org/version/1.1",
+  "title": "Wix Developers Changelog",
+  "home_page_url": "https://dev.wix.com/docs/changelog",
+  "feed_url": "https://dev.wix.com/changelog/json",
+  "next_url": "https://dev.wix.com/changelog/json?offset=100",
+  "items": [
+    {
+      "id": "wix-changelog-1001",
+      "url": "https://dev.wix.com/docs/changelog/1001",
+      "title": "Deprecated method: Blog Draft Posts Create Draft Post (Version 1.0.140)",
+      "content_html": "<p>The method will be removed on February 1, 2027.</p>",
+      "date_published": "2026-12-09T10:00:00Z",
+      "tags": ["Deprecated", "Blog"]
+    },
+    {
+      "id": "wix-changelog-1000",
+      "url": "https://dev.wix.com/docs/changelog/1000",
+      "title": "New: Bookings services query filter",
+      "content_html": "<p>Filter services by location.</p>",
+      "date_published": "2026-12-08T10:00:00Z",
+      "tags": ["New", "Bookings"]
+    },
+    {
+      "id": "wix-changelog-0999",
+      "url": "https://dev.wix.com/docs/changelog/999",
+      "title": "Deprecated method: Stores Inventory Update (Version 2.1.0)",
+      "content_html": "<p>Use the v3 inventory API.</p>",
+      "date_published": "2026-12-07T10:00:00Z",
+      "tags": ["Deprecated", "Stores"]
+    }
+  ]
+}

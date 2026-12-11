@@ -33,6 +33,11 @@ const DEFAULT_FORMAT = SPEC.defaultFormat;
 const LIMITS = SPEC.limits;
 const DEFAULT_FONT = SPEC.defaultFont;
 const WIDGET_SPECS = SPEC.widgets;
+/**
+ * The doc features the current editor keeps, as a level (the frontend's
+ * EDITOR_SCHEMA, from the same spec file). 2 = the canvas upgrade.
+ */
+const EDITOR_SCHEMA = SPEC.editorSchema;
 
 const COLOR_RE = new RegExp(SPEC.colorPattern);
 const ID_RE = new RegExp(SPEC.limits.idPattern);
@@ -176,6 +181,58 @@ function _normalizeTheme(theme) {
 }
 
 /**
+ * A block's layer name (frontend normalizeBlockName): a string sliced to
+ * blockNameMax, or null (key omitted) when it is not a string or the slice
+ * is ''. Not trimmed, so sanitizing a stored name is idempotent.
+ */
+function sanitizeBlockName(v) {
+  if (typeof v !== 'string') return null;
+  const name = v.slice(0, LIMITS.blockNameMax);
+  return name === '' ? null : name;
+}
+
+/**
+ * Page ruler guides (frontend normalizeGuides, rule 7): entries that are
+ * objects with axis 'x'|'y' and a finite number pos; pos rounded and clamped
+ * to the page ([0, width] for x, [0, height] for y); exact duplicates (same
+ * axis and pos) dropped, first wins; the first maxGuidesPerPage kept. []
+ * when none survive (sanitizeDoc then omits the key).
+ */
+function sanitizeGuides(input, format) {
+  if (!Array.isArray(input)) return [];
+  const { width: W, height: H } = pageSize(format);
+  const out = [];
+  const seen = new Set();
+  for (const raw of input) {
+    if (out.length >= LIMITS.maxGuidesPerPage) break;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const axis = raw.axis;
+    if (axis !== 'x' && axis !== 'y') continue;
+    if (typeof raw.pos !== 'number' || !Number.isFinite(raw.pos)) continue;
+    const pos = _clampInt(Math.round(raw.pos), 0, axis === 'x' ? W : H);
+    const key = `${axis}:${pos}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ axis, pos });
+  }
+  return out;
+}
+
+/**
+ * Rule 6 (frontend dropLoneGroupIds): remove, in place, the groupId of every
+ * block whose group has fewer than 2 members among `blocks` (one page).
+ */
+function _dropLoneGroupIds(blocks) {
+  const counts = new Map();
+  for (const b of blocks) {
+    if (b.groupId !== undefined) counts.set(b.groupId, (counts.get(b.groupId) || 0) + 1);
+  }
+  for (const b of blocks) {
+    if (b.groupId !== undefined && (counts.get(b.groupId) || 0) < 2) delete b.groupId;
+  }
+}
+
+/**
  * Normalize any input into a valid ReportDoc. Rule for rule the frontend
  * normalizeDoc (spec.ts):
  *  1. non-object -> emptyDoc(); schemaVersion is always 1
@@ -189,8 +246,15 @@ function _normalizeTheme(theme) {
  *     else "b<page+1>_<n>" where n = 1 + blocks already KEPT on this page
  *     (same suffix rule); box via clampBox (w, h, then x, y); locked only
  *     when === true (the key is omitted otherwise); props via sanitizeProps
- *     (unknown keys dropped, bad values -> defaults)
- *  6. zero pages -> one empty page "p1"
+ *     (unknown keys dropped, bad values -> defaults); hidden only when
+ *     === true; name via sanitizeBlockName (omitted when ''); groupId only
+ *     when isValidId. Key order: id, type, x, y, w, h, props, locked?,
+ *     hidden?, name?, groupId?
+ *  6. groups are page-scoped: once every block of the page is kept, a
+ *     groupId held by fewer than 2 kept blocks of that page is removed
+ *  7. page guides via sanitizeGuides, the key omitted when empty. Page key
+ *     order: id, name, background, blocks, guides?
+ *  8. zero pages -> one empty page "p1"
  */
 function sanitizeDoc(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return emptyDoc();
@@ -226,14 +290,48 @@ function sanitizeDoc(input) {
       const box = clampBox(type, { x: b.x, y: b.y, w: b.w, h: b.h }, format);
       const block = { id: bid, type, ...box, props: sanitizeProps(type, b.props) };
       if (b.locked === true) block.locked = true;
+      if (b.hidden === true) block.hidden = true;
+      const blockName = sanitizeBlockName(b.name);
+      if (blockName !== null) block.name = blockName;
+      if (isValidId(b.groupId)) block.groupId = b.groupId;
       blocks.push(block);
       totalBlocks += 1;
     }
-    pages.push({ id, name, background, blocks });
+    _dropLoneGroupIds(blocks);
+    const page = { id, name, background, blocks };
+    const guides = sanitizeGuides(p.guides, format);
+    if (guides.length > 0) page.guides = guides;
+    pages.push(page);
   }
 
   if (pages.length === 0) pages.push(emptyPage('p1'));
   return { schemaVersion: 1, format, theme, pages };
+}
+
+/**
+ * The logged-out view of a sanitized doc (public link and PDF): hidden
+ * blocks are dropped, and every editor-only label is removed: block `name`
+ * and `groupId`, page `guides`, and page names (blanked to '', the default,
+ * so rendering does not change). Pages are an allowlist (id, name,
+ * background, blocks). Returns a new doc; `doc` is not mutated.
+ */
+function publicDoc(doc) {
+  return {
+    ...doc,
+    pages: doc.pages.map((p) => ({
+      id: p.id,
+      name: '',
+      background: p.background,
+      blocks: p.blocks.filter((b) => b.hidden !== true).map(_publicBlock),
+    })),
+  };
+}
+
+function _publicBlock(b) {
+  const out = { ...b };
+  delete out.name;
+  delete out.groupId;
+  return out;
 }
 
 /** JSON size check on a sanitized doc (the frontend runs the same check). */
@@ -251,6 +349,147 @@ function docTooLarge(doc) {
  */
 function docSignature(doc) {
   return crypto.createHash('sha1').update(JSON.stringify(doc === undefined ? null : doc)).digest('hex');
+}
+
+/**
+ * sha1 of what a client is shown: publicDoc of the sanitized doc (no hidden
+ * blocks, no layer names, group ids, guides or page names), without `locked`
+ * either (an editor-only flag). Edits no client can see (a ruler guide, a
+ * layer name, a group, a lock, a page rename) keep it; anything that changes
+ * a client's pages changes it. Re-sanitizing first makes it the same for a
+ * doc stored before a spec change and the same layout saved after it. The
+ * monthly email's approval binds to it, so editor-only edits do not send an
+ * approved email back to review.
+ */
+function publicSignature(doc) {
+  const pub = publicDoc(sanitizeDoc(doc));
+  // publicDoc made fresh block objects: deleting here touches nothing else.
+  for (const p of pub.pages) for (const b of p.blocks) delete b.locked;
+  return docSignature(pub);
+}
+
+// ─── Canvas upgrade: outdated editors and pre-upgrade signatures ──
+
+/**
+ * Props the canvas upgrade (editor schema 2) appended to existing widgets,
+ * in spec order; their defaults come from the spec. An editor from before
+ * the upgrade sends these widgets without them (its normalizer writes only
+ * the props it knows); a schema 2 editor always sends all of them.
+ */
+const CANVAS_PROPS = {
+  shape: ['kind', 'stroke', 'strokeWidth', 'shadow'],
+  divider: ['lineStyle', 'arrow'],
+  text: ['weight'],
+  image: ['opacity'],
+};
+
+function _canvasPropIsDefault(type, key, value) {
+  return value === WIDGET_SPECS[type].props[key].default;
+}
+
+/**
+ * True when a SANITIZED doc uses anything an editor from before the canvas
+ * upgrade drops on its next save: a page guide; a hidden, named or grouped
+ * block; an icon; text in the "xl" size; an appended prop away from its
+ * default (an ellipse, a border or its color, a shadow, a dashed line, an
+ * arrow, a text weight, a faded image).
+ */
+function usesCanvasFeatures(doc) {
+  for (const p of doc.pages) {
+    if (Array.isArray(p.guides) && p.guides.length > 0) return true;
+    for (const b of p.blocks) {
+      if (b.hidden === true || b.name !== undefined || b.groupId !== undefined) return true;
+      if (b.type === 'icon') return true;
+      if (b.type === 'text' && b.props.size === 'xl') return true;
+      for (const key of CANVAS_PROPS[b.type] || []) {
+        if (!_canvasPropIsDefault(b.type, key, b.props[key])) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * True when a write's RAW doc shows it came from a schema 2 editor: it holds
+ * shapes, dividers, texts or images, and every one of them carries all the
+ * props the upgrade appended. False for an older editor, and also when the
+ * doc has none of those widgets (it tells nothing then).
+ */
+function _sentByCanvasEditor(raw) {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.pages)) return false;
+  let seen = false;
+  for (const p of raw.pages) {
+    if (!p || typeof p !== 'object' || !Array.isArray(p.blocks)) continue;
+    for (const b of p.blocks) {
+      if (!b || typeof b !== 'object' || typeof b.type !== 'string' || !_hasOwn(CANVAS_PROPS, b.type)) continue;
+      const props = b.props && typeof b.props === 'object' && !Array.isArray(b.props) ? b.props : null;
+      if (!props || CANVAS_PROPS[b.type].some((k) => !_hasOwn(props, k))) return false;
+      seen = true;
+    }
+  }
+  return seen;
+}
+
+/**
+ * True when the editor behind a doc write keeps the canvas features: the
+ * body says `editorSchema` >= EDITOR_SCHEMA (the frontend sends it), or the
+ * doc itself shows it (_sentByCanvasEditor). Such a write is never refused.
+ */
+function writerKeepsCanvas(rawDoc, editorSchema) {
+  return (Number.isInteger(editorSchema) && editorSchema >= EDITOR_SCHEMA) || _sentByCanvasEditor(rawDoc);
+}
+
+/**
+ * The guard against outdated editors (a tab opened before the canvas
+ * upgrade deployed, or a rolled back frontend): true when the write must be
+ * refused because it would drop canvas features the stored doc uses. Hidden
+ * drafts would then reach the client's link and PDF, and icons, groups,
+ * layer names, guides and new styles would be deleted, with no error.
+ * Refused: a writer not known to keep them (writerKeepsCanvas) whose
+ * sanitized doc uses no canvas feature while the stored doc uses one (an
+ * older editor can produce none). A design or template without canvas
+ * features stays writable by older editors.
+ * `storedDoc` as read from the DB, `rawDoc` the body's doc, `cleanDoc` its
+ * sanitizeDoc output.
+ */
+function isOutdatedEditorWrite(storedDoc, rawDoc, cleanDoc, editorSchema) {
+  if (writerKeepsCanvas(rawDoc, editorSchema)) return false;
+  return !usesCanvasFeatures(cleanDoc) && usesCanvasFeatures(sanitizeDoc(storedDoc));
+}
+
+/**
+ * 409 for a refused outdated write, with the stored version like a
+ * version_conflict. Editors from before the upgrade show their "changed in
+ * another tab" banner with Reload for any 409, and Reload loads the current
+ * editor. `noun`: "report" or "template".
+ */
+function editorOutdatedError(version, noun = 'report') {
+  const err = _error(409, `This ${noun} was saved by a newer version of the editor. Reload the page to keep editing.`, 'editor_outdated');
+  err.version = typeof version === 'number' ? version : 1;
+  return err;
+}
+
+/**
+ * A sanitized doc as the sanitizer wrote it before the canvas upgrade: the
+ * props the upgrade appended are removed where they hold their defaults (a
+ * new object; `doc` is not mutated). Everything else stays: a doc that uses
+ * hidden blocks, names, groups, guides, icons or styled props can never
+ * match a pre-upgrade signature, and should not.
+ */
+function preCanvasDoc(doc) {
+  return {
+    ...doc,
+    pages: doc.pages.map((p) => ({
+      ...p,
+      blocks: p.blocks.map((b) => {
+        const keys = CANVAS_PROPS[b.type];
+        if (!keys) return b;
+        const props = { ...b.props };
+        for (const k of keys) if (_canvasPropIsDefault(b.type, k, props[k])) delete props[k];
+        return { ...b, props };
+      }),
+    })),
+  };
 }
 
 // ─── Serialization ──────────────────────────────────────────────
@@ -280,10 +519,17 @@ function docShape(rawDoc) {
  * True when a linked design's stored doc differs from the doc written at its
  * last template sync. A linked design without a signature counts as edited
  * (unknown), so "Update from template" always warns before replacing it.
+ *
+ * A design synced before the canvas upgrade keeps a signature of a doc
+ * without the props the upgrade appended. Saved again (or duplicated) with
+ * the same layout, its doc now holds those props at their defaults, so it is
+ * also compared in its pre-upgrade form (preCanvasDoc): only a real edit
+ * counts. A later spec change that appends props needs the same treatment.
  */
 function hasLocalEdits(d) {
   if (!d || typeof d.orgTemplateDocSig !== 'string') return true;
-  return docSignature(d.doc) !== d.orgTemplateDocSig;
+  if (docSignature(d.doc) === d.orgTemplateDocSig) return false;
+  return docSignature(preCanvasDoc(sanitizeDoc(d.doc))) !== d.orgTemplateDocSig;
 }
 
 /** The API `orgTemplate` link: { id, docVersion, localEdits? } or null. */
@@ -655,6 +901,10 @@ async function setDefault(workspaceId, designId) {
  * A stale version answers 409 with the current version (err.version); the
  * editor shows a reload banner instead of silently overwriting another tab.
  *
+ * A doc write from an editor that would drop the canvas features the stored
+ * doc uses answers 409 editor_outdated (isOutdatedEditorWrite). The editor
+ * sends `editorSchema`; without it the stored doc is read first.
+ *
  * A PATCH whose only change is isDefault is not a layout edit (the editor's
  * autosave never sends it), so it skips the version check and the bump and
  * returns the current version (review fix): setting the monthly default
@@ -711,6 +961,17 @@ async function updateDesign(workspaceId, designId, input = {}, userId = null) {
       flagged.isDefault = true;
     }
     return serializeDesign(flagged, { withDoc: true });
+  }
+
+  if ($set.doc !== undefined && !writerKeepsCanvas(body.doc, body.editorSchema)) {
+    // Maybe an editor from before the canvas upgrade: refuse a save that
+    // would strip what the stored doc uses (a race with another write is
+    // still caught by the version filter below).
+    const stored = await ReportDesign.findOne({ _id: designId, workspaceId }).select('version doc').lean();
+    if (!stored) throw _notFound();
+    if (isOutdatedEditorWrite(stored.doc, body.doc, $set.doc, body.editorSchema)) {
+      throw editorOutdatedError(stored.version, 'report');
+    }
   }
 
   const updated = await ReportDesign.findOneAndUpdate(
@@ -794,19 +1055,20 @@ async function getDefaultDesignId(workspaceId) {
 /**
  * The PUBLIC view of a design for a share: an explicit allowlist ({ doc }
  * only: no design name, no ids, no authors), doc re-sanitized on the way
- * out. Every page name is blanked after sanitizing: the design name and the
- * page names are editor labels the public page never renders, so they stay
- * with the agency (review fix). '' is the default page name on both sides,
- * so rendering does not change. Tenant check: the design must live in the
- * share's workspace. null when missing.
+ * out, then stripped by publicDoc. Every page name is blanked: the design
+ * name and the page names are editor labels the public page never renders,
+ * so they stay with the agency (review fix). '' is the default page name on
+ * both sides, so rendering does not change. Canvas upgrade: hidden blocks
+ * never leave the server (they render nothing anyway), and block names,
+ * group ids and page guides are editor labels too, so they are deleted.
+ * Tenant check: the design must live in the share's workspace. null when
+ * missing.
  */
 async function getDesignForShare(designId, workspaceId) {
   if (!_isId(designId) || !_isId(workspaceId)) return null;
   const d = await ReportDesign.findOne({ _id: designId, workspaceId }).select('doc').lean();
   if (!d) return null;
-  const doc = sanitizeDoc(d.doc);
-  doc.pages = doc.pages.map((p) => ({ ...p, name: '' }));
-  return { doc };
+  return { doc: publicDoc(sanitizeDoc(d.doc)) };
 }
 
 /**
@@ -837,11 +1099,24 @@ module.exports = {
   clampBox,
   emptyPage,
   emptyDoc,
+  sanitizeBlockName,
+  sanitizeGuides,
   sanitizeDoc,
+  publicDoc,
   docTooLarge,
   docSignature,
+  publicSignature,
   docShape,
   hasLocalEdits,
+  // Canvas upgrade: the outdated-editor guard (orgReportTemplateService
+  // applies it to template writes too) and pre-upgrade signatures.
+  EDITOR_SCHEMA,
+  CANVAS_PROPS,
+  usesCanvasFeatures,
+  writerKeepsCanvas,
+  isOutdatedEditorWrite,
+  editorOutdatedError,
+  preCanvasDoc,
   serializeDesign,
   listDesigns,
   getDesign,

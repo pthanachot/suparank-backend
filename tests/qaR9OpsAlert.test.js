@@ -306,4 +306,72 @@ describe('hooks', () => {
       restore();
     }
   });
+
+  test('publishing monitor alerts get their own health board card, not "Provider keys"', async () => {
+    const PublishProviderStatus = require('../src/models/PublishProviderStatus');
+    const at = new Date('2026-12-10T05:10:00Z');
+    await OpsAlert.create([
+      { key: 'publish.webflow.status.incident.major', status: 'open', title: 'Webflow reports an incident', cause: 'watch', count: 1, lastSeenAt: at },
+      { key: 'publish.shopify.version.window.action_required', status: 'open', title: 'Shopify publishing needs an API version check', cause: 'action_required', count: 1, lastSeenAt: at },
+      { key: 'publish.wix.feed.abc', status: 'resolved', title: 'old', count: 1, lastSeenAt: at },
+      { key: KEYS.BACKEND_CALLS, status: 'open', title: 'The backend AI key is refused', cause: 'key_rejected', count: 4, lastSeenAt: at },
+    ]);
+    await PublishProviderStatus.create([
+      { provider: 'webflow', level: 'watch', lastRunAt: at },
+      { provider: 'shopify', level: 'action_required', lastRunAt: at },
+      { provider: 'wix', level: 'ok', lastRunAt: at },
+    ]);
+    // listOpen is the real one here, against the test database.
+    const restore = stubbed('listOpen', createOpsAlert({ model: () => OpsAlert, connected: () => true, enabled: () => true, log: quietLog() }).listOpen);
+    const svc = require('../src/services/platformAdminService');
+    const models = ['Domain', 'BrandConfig', 'ClientSubscription', 'Subscription', 'Organization'].map((n) => require(`../src/models/${n}`));
+    const saved = models.map((m) => ({ m, find: m.find, count: m.countDocuments }));
+    const chain = (val) => { const q = { select: () => q, limit: () => q, lean: async () => val }; return q; };
+    for (const m of models) { m.find = () => chain([]); m.countDocuments = async () => 0; }
+    try {
+      const b = await svc.getHealthBoard();
+      assert.deepEqual(b.providerCredentials.items.map((a) => a.key), [KEYS.BACKEND_CALLS]);
+      assert.equal(b.providerCredentials.count, 1);
+      const pub = b.publishingIntegrations;
+      assert.equal(pub.count, 2, 'open publish.* alerts only');
+      assert.deepEqual(pub.items.map((a) => a.key).sort(), ['publish.shopify.version.window.action_required', 'publish.webflow.status.incident.major']);
+      assert.equal(pub.worstLevel, 'action_required');
+      assert.deepEqual(pub.providers.map((p) => [p.provider, p.level]).sort(), [['shopify', 'action_required'], ['webflow', 'watch'], ['wix', 'ok']]);
+    } finally {
+      for (const s of saved) { s.m.find = s.find; s.m.countDocuments = s.count; }
+      restore();
+    }
+  });
+
+  // Review 2026-12-11: the 10 minute checks run before the first daily run.
+  // An incident they find opens an alert, so the card must not say the
+  // monitor has not run yet.
+  test('a level from the 10 minute checks counts on the publishing card before the first full run', async () => {
+    const PublishProviderStatus = require('../src/models/PublishProviderStatus');
+    const at = new Date('2026-12-10T05:20:00Z');
+    await OpsAlert.create({ key: 'publish.wix.status.incident', status: 'open', title: 'Wix reports an incident', cause: 'watch', count: 1, lastSeenAt: at });
+    await PublishProviderStatus.create([
+      { provider: 'wix', level: 'watch', quickRunAt: at },
+      { provider: 'webflow', level: 'ok', quickRunAt: at },
+    ]);
+    const restore = stubbed('listOpen', createOpsAlert({ model: () => OpsAlert, connected: () => true, enabled: () => true, log: quietLog() }).listOpen);
+    const svc = require('../src/services/platformAdminService');
+    const models = ['Domain', 'BrandConfig', 'ClientSubscription', 'Subscription', 'Organization'].map((n) => require(`../src/models/${n}`));
+    const saved = models.map((m) => ({ m, find: m.find, count: m.countDocuments }));
+    const chain = (val) => { const q = { select: () => q, limit: () => q, lean: async () => val }; return q; };
+    for (const m of models) { m.find = () => chain([]); m.countDocuments = async () => 0; }
+    try {
+      let pub = (await svc.getHealthBoard()).publishingIntegrations;
+      assert.equal(pub.count, 1);
+      assert.equal(pub.worstLevel, 'watch');
+      // Nothing found yet and no full run: the card still says the monitor has not run.
+      await PublishProviderStatus.updateOne({ provider: 'wix' }, { $set: { level: 'ok' } });
+      await OpsAlert.updateOne({ key: 'publish.wix.status.incident' }, { $set: { status: 'resolved' } });
+      pub = (await svc.getHealthBoard()).publishingIntegrations;
+      assert.deepEqual([pub.count, pub.worstLevel], [0, null]);
+    } finally {
+      for (const s of saved) { s.m.find = s.find; s.m.countDocuments = s.count; }
+      restore();
+    }
+  });
 });

@@ -408,6 +408,227 @@ describe('sanitizeDoc props by kind', () => {
   });
 });
 
+// ─── Canvas upgrade: hidden, layer names, groups, guides ─────────
+
+describe('sanitizeDoc canvas additions (blocks)', () => {
+  const blocksOf = (blocks) => svc.sanitizeDoc(docWith(blocks)).pages[0].blocks;
+
+  it('spec limits: blockNameMax 60, maxGuidesPerPage 20', () => {
+    assert.equal(SPEC.limits.blockNameMax, 60);
+    assert.equal(SPEC.limits.maxGuidesPerPage, 20);
+  });
+
+  it('hidden only when === true (key omitted otherwise)', () => {
+    const blocks = blocksOf([true, 'true', 1, false, null, undefined].map((hidden, i) => ({ id: `h${i}`, type: 'shape', hidden })));
+    assert.equal(blocks[0].hidden, true);
+    for (const b of blocks.slice(1)) assert.ok(!('hidden' in b), b.id);
+  });
+
+  it('name: sliced to blockNameMax, not trimmed; "" and non-strings omitted', () => {
+    const blocks = blocksOf([
+      { id: 'n1', type: 'kpi', name: 'Clicks hero' },
+      { id: 'n2', type: 'kpi', name: 'n'.repeat(75) },
+      { id: 'n3', type: 'kpi', name: '' },
+      { id: 'n4', type: 'kpi', name: '  padded  ' },
+      { id: 'n5', type: 'kpi', name: 42 },
+      { id: 'n6', type: 'kpi', name: null },
+      { id: 'n7', type: 'kpi', name: ['x'] },
+    ]);
+    assert.deepStrictEqual(blocks.map((b) => b.name), ['Clicks hero', 'n'.repeat(60), undefined, '  padded  ', undefined, undefined, undefined]);
+    assert.ok(!('name' in blocks[2]));
+    assert.equal(svc.sanitizeBlockName('x'.repeat(61)).length, 60);
+    for (const bad of ['', 0, null, undefined, {}, ['a']]) assert.equal(svc.sanitizeBlockName(bad), null, JSON.stringify(bad));
+  });
+
+  it('groupId: valid ids only, kept when 2+ KEPT blocks of the page share it', () => {
+    const blocks = blocksOf([
+      { id: 'a', type: 'shape', groupId: 'g_ab' },
+      { id: 'b', type: 'text', groupId: 'g_ab' },
+      { id: 'solo', type: 'shape', groupId: 'g_solo' },
+      { id: 'bad1', type: 'shape', groupId: 'bad id' },
+      { id: 'bad2', type: 'shape', groupId: 'bad id' },
+      { id: 'num', type: 'shape', groupId: 7 },
+      { id: 'lost', type: 'retired', groupId: 'g_lost' },
+      { id: 'left', type: 'shape', groupId: 'g_lost' },
+    ]);
+    assert.deepStrictEqual(
+      Object.fromEntries(blocks.map((b) => [b.id, 'groupId' in b ? b.groupId : null])),
+      { a: 'g_ab', b: 'g_ab', solo: null, bad1: null, bad2: null, num: null, left: null }
+    );
+  });
+
+  it('groups are page-scoped: a groupId split across pages is dropped on each page', () => {
+    const out = svc.sanitizeDoc({
+      pages: [
+        { id: 'p1', blocks: [{ type: 'shape', groupId: 'g_split' }, { type: 'shape', groupId: 'g_both' }, { type: 'shape', groupId: 'g_both' }] },
+        { id: 'p2', blocks: [{ type: 'shape', groupId: 'g_split' }, { type: 'shape', groupId: 'g_both' }, { type: 'shape', groupId: 'g_both' }] },
+      ],
+    });
+    for (const p of out.pages) assert.deepStrictEqual(p.blocks.map((b) => b.groupId || null), [null, 'g_both', 'g_both'], p.id);
+  });
+
+  it('a group member cut by the per-page cap leaves the other member ungrouped', () => {
+    const { maxBlocksPerPage } = SPEC.limits;
+    const blocks = blocksOf([
+      ...Array.from({ length: maxBlocksPerPage - 1 }, () => ({ type: 'divider' })),
+      { id: 'last', type: 'divider', groupId: 'g_edge' },
+      { id: 'over', type: 'divider', groupId: 'g_edge' },
+    ]);
+    assert.equal(blocks.length, maxBlocksPerPage);
+    assert.ok(!('groupId' in blocks[blocks.length - 1]));
+  });
+
+  it('key order: id, type, x, y, w, h, props, locked, hidden, name, groupId', () => {
+    const [b] = blocksOf([
+      { groupId: 'g_1', name: 'Card', hidden: true, locked: true, props: {}, h: 50, w: 50, y: 1, x: 1, type: 'shape', id: 'k', z: 3 },
+      { id: 'k2', type: 'shape', groupId: 'g_1' },
+    ]);
+    assert.deepStrictEqual(Object.keys(b), ['id', 'type', 'x', 'y', 'w', 'h', 'props', 'locked', 'hidden', 'name', 'groupId']);
+  });
+
+  it('never mutates its input (lone group ids are removed from the output only)', () => {
+    const input = docWith([{ id: 'a', type: 'shape', groupId: 'g_solo', name: 'n'.repeat(70), hidden: 'yes' }], {
+      pages: [{ id: 'p', blocks: [{ id: 'a', type: 'shape', groupId: 'g_solo' }], guides: [{ axis: 'x', pos: 10.5 }, null] }],
+    });
+    const copy = JSON.parse(JSON.stringify(input));
+    svc.sanitizeDoc(input);
+    assert.deepStrictEqual(input, copy);
+  });
+
+  it('new widget props: shape, divider, text, image and the icon widget', () => {
+    assert.deepStrictEqual(propsOf('shape', { kind: 'ellipse', stroke: '#112233', strokeWidth: 2.5, shadow: 'md' }), {
+      ...defaultsOf('shape'), kind: 'ellipse', stroke: '#112233', strokeWidth: 3, shadow: 'md',
+    });
+    assert.deepStrictEqual(propsOf('shape', { kind: 'circle', stroke: 'red', strokeWidth: 99, shadow: 'xl' }), { ...defaultsOf('shape'), strokeWidth: 16 });
+    assert.deepStrictEqual(propsOf('divider', { lineStyle: 'dotted', arrow: 'both' }), { ...defaultsOf('divider'), lineStyle: 'dotted', arrow: 'both' });
+    assert.deepStrictEqual(propsOf('divider', { lineStyle: 'double', arrow: 'left' }), defaultsOf('divider'));
+    assert.deepStrictEqual(propsOf('text', { size: 'xl', weight: 'semibold' }), { ...defaultsOf('text'), size: 'xl', weight: 'semibold' });
+    assert.deepStrictEqual(propsOf('text', { size: 'xxl', weight: 700 }), defaultsOf('text'));
+    assert.equal(propsOf('image', { opacity: 50.5 }).opacity, 51);
+    assert.equal(propsOf('image', { opacity: -1 }).opacity, 0);
+    assert.equal(propsOf('image', { opacity: '50' }).opacity, 100);
+    assert.deepStrictEqual(defaultsOf('icon'), { glyph: 'trending-up', color: 'accent', weight: 'regular', container: 'none', containerColor: 'accent-soft' });
+    assert.equal(SPEC.widgets.icon.props.glyph.values.length, 36);
+    for (const glyph of SPEC.widgets.icon.props.glyph.values) assert.equal(propsOf('icon', { glyph }).glyph, glyph);
+    assert.deepStrictEqual(propsOf('icon', { glyph: 'Rocket', weight: 'heavy', container: 'square', containerColor: 'red', color: 3 }), defaultsOf('icon'));
+    const [icon] = svc.sanitizeDoc(docWith([{ type: 'icon', w: 2, h: 400 }])).pages[0].blocks;
+    assert.deepStrictEqual({ w: icon.w, h: icon.h }, { w: 12, h: 400 });
+  });
+});
+
+describe('sanitizeDoc canvas additions (page guides)', () => {
+  const guidesOf = (guides, format = 'a4-portrait') => svc.sanitizeDoc({ format, pages: [{ id: 'p', guides }] }).pages[0].guides;
+
+  it('rounded half up, clamped per axis to the page, extra keys dropped', () => {
+    assert.deepStrictEqual(
+      guidesOf([{ axis: 'x', pos: 10.5 }, { axis: 'y', pos: 96.49 }, { axis: 'x', pos: -12 }, { axis: 'x', pos: 5000 }, { axis: 'y', pos: 5000 }, { axis: 'y', pos: 12, label: 'z' }]),
+      [{ axis: 'x', pos: 11 }, { axis: 'y', pos: 96 }, { axis: 'x', pos: 0 }, { axis: 'x', pos: 794 }, { axis: 'y', pos: 1123 }, { axis: 'y', pos: 12 }]
+    );
+    assert.ok(Object.is(guidesOf([{ axis: 'x', pos: -0.4 }])[0].pos, 0), 'never -0');
+    assert.deepStrictEqual(guidesOf([{ axis: 'x', pos: 9e9 }, { axis: 'y', pos: 9e9 }], 'slide-16x9'), [{ axis: 'x', pos: 1280 }, { axis: 'y', pos: 720 }]);
+  });
+
+  it('invalid entries are dropped; an empty result omits the key', () => {
+    const bad = [null, 'x', 5, [], { axis: 'z', pos: 1 }, { axis: 'X', pos: 1 }, { pos: 1 }, { axis: 'x' }, { axis: 'x', pos: '10' }, { axis: 'y', pos: NaN }, { axis: 'y', pos: Infinity }, { axis: 'y', pos: true }];
+    assert.equal(guidesOf(bad), undefined);
+    for (const v of [[], 'x', 3, null, { axis: 'x', pos: 1 }]) {
+      const page = svc.sanitizeDoc({ pages: [{ id: 'p', guides: v }] }).pages[0];
+      assert.deepStrictEqual(Object.keys(page), ['id', 'name', 'background', 'blocks'], JSON.stringify(v));
+    }
+    assert.deepStrictEqual(svc.sanitizeGuides('nope', 'a4-portrait'), []);
+  });
+
+  it('exact duplicates after rounding are dropped (first wins); both axes may share a position', () => {
+    assert.deepStrictEqual(
+      guidesOf([{ axis: 'x', pos: 100 }, { axis: 'x', pos: 100.4 }, { axis: 'y', pos: 100 }, { axis: 'x', pos: 99.5 }, { axis: 'y', pos: 5000 }, { axis: 'y', pos: 1123 }]),
+      [{ axis: 'x', pos: 100 }, { axis: 'y', pos: 100 }, { axis: 'y', pos: 1123 }]
+    );
+  });
+
+  it(`keeps the first ${SPEC.limits.maxGuidesPerPage} unique valid guides`, () => {
+    const many = Array.from({ length: 30 }, (_, i) => ({ axis: 'x', pos: i * 10 }));
+    const out = guidesOf([null, { axis: 'x', pos: 0 }, ...many]);
+    assert.equal(out.length, SPEC.limits.maxGuidesPerPage);
+    assert.deepStrictEqual(out[out.length - 1], { axis: 'x', pos: 190 });
+  });
+
+  it('page key order: id, name, background, blocks, guides', () => {
+    const page = svc.sanitizeDoc({ pages: [{ guides: [{ pos: 8, axis: 'y' }], blocks: [], background: 'subtle', name: 'N', id: 'i' }] }).pages[0];
+    assert.deepStrictEqual(Object.keys(page), ['id', 'name', 'background', 'blocks', 'guides']);
+    assert.deepStrictEqual(Object.keys(page.guides[0]), ['axis', 'pos']);
+  });
+
+  it('idempotent on a doc using every canvas key', () => {
+    const once = svc.sanitizeDoc({
+      format: 'a4-landscape',
+      pages: [
+        {
+          id: 'c',
+          name: 'Cover',
+          blocks: [
+            { id: 'a', type: 'shape', locked: true, hidden: true, name: 'Band', groupId: 'g_x', props: { kind: 'ellipse' } },
+            { id: 'b', type: 'icon', groupId: 'g_x', props: { glyph: 'star' } },
+          ],
+          guides: [{ axis: 'x', pos: 48 }, { axis: 'y', pos: 400.6 }],
+        },
+      ],
+    });
+    assert.deepStrictEqual(svc.sanitizeDoc(once), once);
+    assert.equal(JSON.stringify(svc.sanitizeDoc(JSON.parse(JSON.stringify(once)))), JSON.stringify(once));
+  });
+});
+
+describe('publicDoc (the logged-out payload)', () => {
+  const doc = () =>
+    svc.sanitizeDoc({
+      format: 'a4-portrait',
+      pages: [
+        {
+          id: 'cover',
+          name: 'Cover, internal',
+          background: 'subtle',
+          blocks: [
+            { id: 'band', type: 'shape', locked: true, name: 'Top band', props: { fill: 'accent' } },
+            { id: 'draft', type: 'text', hidden: true, name: 'Draft note', props: { text: 'Do not ship' } },
+            { id: 'g1', type: 'shape', groupId: 'g_badge', name: 'Badge back' },
+            { id: 'g2', type: 'icon', groupId: 'g_badge' },
+          ],
+          guides: [{ axis: 'x', pos: 48 }],
+        },
+        { id: 'end', name: 'Thanks', blocks: [{ id: 'h', type: 'heading', hidden: true }] },
+      ],
+    });
+
+  it('drops hidden blocks, deletes names, group ids and guides, blanks page names; keeps the rest', () => {
+    const input = doc();
+    const before = JSON.stringify(input);
+    const out = svc.publicDoc(input);
+    assert.equal(JSON.stringify(input), before, 'input not mutated');
+    assert.deepStrictEqual(out.pages.map((p) => p.blocks.map((b) => b.id)), [['band', 'g1', 'g2'], []]);
+    for (const p of out.pages) {
+      assert.deepStrictEqual(Object.keys(p), ['id', 'name', 'background', 'blocks']);
+      assert.equal(p.name, '');
+      for (const b of p.blocks) {
+        assert.ok(!('name' in b) && !('groupId' in b) && !('hidden' in b), b.id);
+      }
+    }
+    const band = out.pages[0].blocks[0];
+    assert.deepStrictEqual(Object.keys(band), ['id', 'type', 'x', 'y', 'w', 'h', 'props', 'locked']);
+    assert.deepStrictEqual(band.props, input.pages[0].blocks[0].props);
+    assert.equal(out.pages[0].background, 'subtle');
+    assert.deepStrictEqual({ ...out, pages: null }, { ...input, pages: null }, 'format and theme unchanged');
+    const json = JSON.stringify(out);
+    for (const secret of ['Top band', 'Draft note', 'Do not ship', 'Badge back', 'g_badge', 'Cover, internal', 'Thanks', 'guides']) {
+      assert.ok(!json.includes(secret), `leaked ${secret}`);
+    }
+  });
+
+  it('a doc without canvas keys only loses its page names (the existing public shape)', () => {
+    const plain = svc.sanitizeDoc({ pages: [{ id: 'p', name: 'Cover', blocks: [{ id: 'h', type: 'heading' }] }] });
+    assert.deepStrictEqual(svc.publicDoc(plain), { ...plain, pages: [{ ...plain.pages[0], name: '' }] });
+  });
+});
+
 // ─── Caps ────────────────────────────────────────────────────────
 
 describe('sanitizeDoc caps', () => {
@@ -485,5 +706,232 @@ describe('docTooLarge and serializeDesign', () => {
 
   it('TEMPLATE_KEYS are the frontend TemplateKey values', () => {
     assert.deepStrictEqual(svc.TEMPLATE_KEYS, ['seo-monthly', 'ai-visibility', 'executive-summary', 'blank']);
+  });
+});
+
+// ─── Canvas upgrade review fixes ─────────────────────────────────
+
+/**
+ * What the sanitizer stored before the canvas upgrade: today's output minus
+ * the props the upgrade appended (every other rule is the same for a doc
+ * that uses no canvas feature).
+ */
+function preUpgradeStored(raw) {
+  const d = svc.sanitizeDoc(raw);
+  for (const p of d.pages) for (const b of p.blocks) for (const k of svc.CANVAS_PROPS[b.type] || []) delete b.props[k];
+  return d;
+}
+
+/** A layout with every widget the upgrade appended props to, no canvas feature. */
+const PLAIN = {
+  format: 'a4-portrait',
+  pages: [
+    {
+      id: 'p1',
+      name: 'Cover',
+      blocks: [
+        { id: 'band', type: 'shape', x: 0, y: 0, w: 794, h: 120, props: { fill: 'accent', radius: 0 }, locked: true },
+        { id: 'title', type: 'text', x: 40, y: 40, w: 500, h: 50, props: { text: 'Monthly report', size: 'lg', color: 'white' } },
+        { id: 'rule', type: 'divider', x: 40, y: 140, w: 700, h: 2 },
+        { id: 'logo', type: 'image', x: 600, y: 30, w: 150, h: 60 },
+        { id: 'kpi', type: 'kpi', x: 40, y: 200, w: 216, h: 128 },
+      ],
+    },
+  ],
+};
+
+/** A copy of a sanitized doc with `fn` applied to it. */
+function edited(doc, fn) {
+  const copy = JSON.parse(JSON.stringify(doc));
+  fn(copy);
+  return copy;
+}
+
+describe('editor schema and canvas props (outdated editor guard)', () => {
+  it('EDITOR_SCHEMA is 2, from the shared spec; CANVAS_PROPS are the props the upgrade appended, last in spec order', () => {
+    assert.equal(svc.EDITOR_SCHEMA, 2);
+    assert.equal(SPEC.editorSchema, 2);
+    for (const [type, keys] of Object.entries(svc.CANVAS_PROPS)) {
+      assert.deepStrictEqual(Object.keys(SPEC.widgets[type].props).slice(-keys.length), keys, type);
+    }
+  });
+
+  it('usesCanvasFeatures: false for a plain doc, a pre-upgrade doc, locks and page names', () => {
+    assert.equal(svc.usesCanvasFeatures(svc.sanitizeDoc(PLAIN)), false);
+    assert.equal(svc.usesCanvasFeatures(svc.sanitizeDoc(preUpgradeStored(PLAIN))), false);
+    assert.equal(svc.usesCanvasFeatures(svc.emptyDoc()), false);
+  });
+
+  it('usesCanvasFeatures: true for each canvas feature alone', () => {
+    const base = svc.sanitizeDoc(PLAIN);
+    const blocks = (d) => d.pages[0].blocks;
+    const features = {
+      guide: (d) => (d.pages[0].guides = [{ axis: 'x', pos: 48 }]),
+      hidden: (d) => (blocks(d)[4].hidden = true),
+      name: (d) => (blocks(d)[4].name = 'Hero KPI'),
+      group: (d) => {
+        blocks(d)[3].groupId = 'g_pair';
+        blocks(d)[4].groupId = 'g_pair';
+      },
+      icon: (d) => blocks(d).push(svc.sanitizeDoc(docWith([{ id: 'i', type: 'icon' }])).pages[0].blocks[0]),
+      xlText: (d) => (blocks(d)[1].props.size = 'xl'),
+      boldText: (d) => (blocks(d)[1].props.weight = 'bold'),
+      ellipse: (d) => (blocks(d)[0].props.kind = 'ellipse'),
+      strokeColor: (d) => (blocks(d)[0].props.stroke = 'ink'),
+      border: (d) => (blocks(d)[0].props.strokeWidth = 2),
+      shadow: (d) => (blocks(d)[0].props.shadow = 'sm'),
+      dashed: (d) => (blocks(d)[2].props.lineStyle = 'dashed'),
+      arrow: (d) => (blocks(d)[2].props.arrow = 'end'),
+      fadedImage: (d) => (blocks(d)[3].props.opacity = 50),
+    };
+    for (const [name, fn] of Object.entries(features)) {
+      assert.equal(svc.usesCanvasFeatures(svc.sanitizeDoc(edited(base, fn))), true, name);
+    }
+  });
+
+  it('writerKeepsCanvas: editorSchema 2 or more (an integer), or a doc whose widgets all carry the appended props', () => {
+    const current = svc.sanitizeDoc(PLAIN);
+    const old = preUpgradeStored(PLAIN);
+    assert.equal(svc.writerKeepsCanvas(old, 2), true);
+    assert.equal(svc.writerKeepsCanvas(old, 3), true);
+    for (const schema of [undefined, null, 1, '2', 2.5]) assert.equal(svc.writerKeepsCanvas(old, schema), false, String(schema));
+    assert.equal(svc.writerKeepsCanvas(current, undefined), true, 'the props show a schema 2 editor');
+    // One widget without them is enough to doubt the writer.
+    const mixed = edited(current, (d) => delete d.pages[0].blocks[1].props.weight);
+    assert.equal(svc.writerKeepsCanvas(mixed, undefined), false);
+    // Without any shape, divider, text or image the doc tells nothing.
+    assert.equal(svc.writerKeepsCanvas(svc.sanitizeDoc(docWith([{ type: 'kpi' }, { type: 'icon' }])), undefined), false);
+    for (const junk of [null, 'doc', [], {}, { pages: 'x' }, { pages: [null, { blocks: [null, { type: 7 }] }] }]) {
+      assert.equal(svc.writerKeepsCanvas(junk, undefined), false, JSON.stringify(junk));
+    }
+  });
+
+  it('isOutdatedEditorWrite: an old editor stripping a doc that uses canvas features is refused', () => {
+    const stored = svc.sanitizeDoc(edited(svc.sanitizeDoc(PLAIN), (d) => {
+      d.pages[0].blocks[4].hidden = true;
+      d.pages[0].guides = [{ axis: 'y', pos: 300 }];
+    }));
+    // What a tab from before the upgrade sends after any edit: its normalizer
+    // dropped hidden, guides and the appended props.
+    const oldWrite = edited(preUpgradeStored(PLAIN), (d) => (d.pages[0].blocks[1].props.text = 'Monthly report (draft)'));
+    assert.equal(svc.isOutdatedEditorWrite(stored, oldWrite, svc.sanitizeDoc(oldWrite), undefined), true);
+    assert.equal(svc.isOutdatedEditorWrite(stored, oldWrite, svc.sanitizeDoc(oldWrite), 2), false, 'editorSchema 2 is trusted');
+    // Old editors keep working on docs without canvas features.
+    assert.equal(svc.isOutdatedEditorWrite(PLAIN, oldWrite, svc.sanitizeDoc(oldWrite), undefined), false);
+    assert.equal(svc.isOutdatedEditorWrite(null, oldWrite, svc.sanitizeDoc(oldWrite), undefined), false, 'a broken stored doc');
+  });
+
+  it('isOutdatedEditorWrite: the current editor may remove the last canvas feature, with or without editorSchema', () => {
+    const stored = svc.sanitizeDoc(edited(svc.sanitizeDoc(PLAIN), (d) => (d.pages[0].blocks[4].hidden = true)));
+    const unhidden = svc.sanitizeDoc(PLAIN); // every prop, as normalizeDoc sends it
+    assert.equal(svc.isOutdatedEditorWrite(stored, unhidden, svc.sanitizeDoc(unhidden), undefined), false);
+    assert.equal(svc.isOutdatedEditorWrite(stored, unhidden, svc.sanitizeDoc(unhidden), 2), false);
+  });
+
+  it('isOutdatedEditorWrite: a doc that tells nothing is refused only when it drops every canvas feature at once', () => {
+    const kpis = svc.sanitizeDoc(docWith([{ id: 'a', type: 'kpi' }, { id: 'b', type: 'kpi', hidden: true, name: 'Draft' }]));
+    const stripped = svc.sanitizeDoc(docWith([{ id: 'a', type: 'kpi' }, { id: 'b', type: 'kpi' }]));
+    assert.equal(svc.isOutdatedEditorWrite(kpis, stripped, stripped, undefined), true);
+    const keepsName = svc.sanitizeDoc(docWith([{ id: 'a', type: 'kpi' }, { id: 'b', type: 'kpi', name: 'Draft' }]));
+    assert.equal(svc.isOutdatedEditorWrite(kpis, keepsName, keepsName, undefined), false);
+    assert.equal(svc.isOutdatedEditorWrite(kpis, stripped, stripped, 2), false);
+  });
+
+  it('editorOutdatedError: 409 editor_outdated with the stored version, plain copy', () => {
+    for (const noun of ['report', 'template']) {
+      const err = svc.editorOutdatedError(7, noun);
+      assert.equal(err.status, 409);
+      assert.equal(err.code, 'editor_outdated');
+      assert.equal(err.version, 7);
+      assert.equal(err.message, `This ${noun} was saved by a newer version of the editor. Reload the page to keep editing.`);
+      assert.doesNotMatch(err.message, /[—;]/);
+    }
+    assert.equal(svc.editorOutdatedError(undefined).version, 1);
+  });
+});
+
+describe('linked designs across the canvas upgrade (hasLocalEdits, preCanvasDoc)', () => {
+  const synced = preUpgradeStored(PLAIN);
+  const sig = svc.docSignature(synced);
+  const linked = (doc, extra = {}) => ({ doc, orgTemplateId: 'tpl', orgTemplateDocSig: sig, ...extra });
+
+  it('preCanvasDoc gives back exactly what the old sanitizer stored, key order included, without mutating', () => {
+    const now = svc.sanitizeDoc(synced);
+    const before = JSON.stringify(now);
+    assert.equal(JSON.stringify(svc.preCanvasDoc(now)), JSON.stringify(synced));
+    assert.equal(JSON.stringify(now), before);
+    // Non-default appended props stay: that doc was changed after the upgrade.
+    const styled = edited(now, (d) => (d.pages[0].blocks[0].props.shadow = 'md'));
+    assert.equal(svc.preCanvasDoc(styled).pages[0].blocks[0].props.shadow, 'md');
+    assert.ok(!('kind' in svc.preCanvasDoc(styled).pages[0].blocks[0].props));
+  });
+
+  it('synced before the upgrade: untouched, saved again unchanged or duplicated, there are no local edits', () => {
+    assert.equal(svc.hasLocalEdits(linked(synced)), false);
+    assert.equal(svc.hasLocalEdits(linked(svc.sanitizeDoc(synced))), false, 'a no-op save writes default props');
+    assert.equal(svc.hasLocalEdits(linked(svc.sanitizeDoc(svc.sanitizeDoc(synced)))), false);
+  });
+
+  it('a real edit after the upgrade still counts: text, a new style, hidden, a guide', () => {
+    const now = svc.sanitizeDoc(synced);
+    const edits = {
+      text: (d) => (d.pages[0].blocks[1].props.text = 'Quarterly report'),
+      shadow: (d) => (d.pages[0].blocks[0].props.shadow = 'md'),
+      bold: (d) => (d.pages[0].blocks[1].props.weight = 'bold'),
+      hidden: (d) => (d.pages[0].blocks[4].hidden = true),
+      guide: (d) => (d.pages[0].guides = [{ axis: 'x', pos: 40 }]),
+    };
+    for (const [name, fn] of Object.entries(edits)) assert.equal(svc.hasLocalEdits(linked(edited(now, fn))), true, name);
+  });
+
+  it('synced after the upgrade: compared as stored; no signature is unknown (edited)', () => {
+    const now = svc.sanitizeDoc(PLAIN);
+    assert.equal(svc.hasLocalEdits({ doc: now, orgTemplateDocSig: svc.docSignature(now) }), false);
+    assert.equal(svc.hasLocalEdits({ doc: now, orgTemplateDocSig: null }), true);
+    assert.equal(svc.hasLocalEdits(null), true);
+  });
+});
+
+describe('publicSignature (what a client is shown)', () => {
+  const base = svc.sanitizeDoc({ ...PLAIN, pages: [...PLAIN.pages, { id: 'p2', name: 'Thanks', blocks: [{ id: 'h', type: 'heading' }] }] });
+  const sigOf = (fn) => svc.publicSignature(edited(base, fn));
+
+  it('editor-only edits keep it: a guide, a layer name, a group, a lock, a page rename', () => {
+    const same = svc.publicSignature(base);
+    assert.equal(sigOf((d) => (d.pages[0].guides = [{ axis: 'x', pos: 397 }])), same, 'guide');
+    assert.equal(sigOf((d) => (d.pages[0].blocks[4].name = 'Hero KPI')), same, 'layer name');
+    assert.equal(sigOf((d) => {
+      d.pages[0].blocks[3].groupId = 'g_pair';
+      d.pages[0].blocks[4].groupId = 'g_pair';
+    }), same, 'group');
+    assert.equal(sigOf((d) => (d.pages[0].blocks[4].locked = true)), same, 'lock');
+    assert.equal(sigOf((d) => delete d.pages[0].blocks[0].locked), same, 'unlock');
+    assert.equal(sigOf((d) => (d.pages[1].name = 'Closing')), same, 'page rename');
+  });
+
+  it('anything a client sees changes it: text, a hidden block, a new style, the theme, the order', () => {
+    const same = svc.publicSignature(base);
+    const changes = {
+      text: (d) => (d.pages[0].blocks[1].props.text = 'Quarterly report'),
+      hidden: (d) => (d.pages[0].blocks[4].hidden = true),
+      shadow: (d) => (d.pages[0].blocks[0].props.shadow = 'md'),
+      moved: (d) => (d.pages[0].blocks[4].x += 8),
+      accent: (d) => (d.theme.accent = '#112233'),
+      order: (d) => d.pages[0].blocks.reverse(),
+      page: (d) => d.pages.pop(),
+    };
+    for (const [name, fn] of Object.entries(changes)) assert.notEqual(sigOf(fn), same, name);
+  });
+
+  it('the same for a doc stored before the upgrade and the same layout saved after it', () => {
+    const old = preUpgradeStored(PLAIN);
+    assert.equal(svc.publicSignature(old), svc.publicSignature(svc.sanitizeDoc(old)));
+    assert.notEqual(svc.docSignature(old), svc.docSignature(svc.sanitizeDoc(old)), 'the raw signature does differ');
+  });
+
+  it('never mutates its input', () => {
+    const copy = JSON.parse(JSON.stringify(base));
+    svc.publicSignature(base);
+    assert.deepStrictEqual(base, copy);
   });
 });

@@ -101,7 +101,9 @@ const updateDesign = _handle('Update report design', 'Failed to save design', as
   const design = await reportDesignService.updateDesign(
     req.workspace._id,
     req.params.designId,
-    { version: body.version, name: body.name, doc: body.doc, isDefault: body.isDefault },
+    // editorSchema: the editor's marker that it keeps canvas features (the
+    // service refuses an older editor's write that would strip them).
+    { version: body.version, name: body.name, doc: body.doc, isDefault: body.isDefault, editorSchema: body.editorSchema },
     req.user?.userId || null
   );
 

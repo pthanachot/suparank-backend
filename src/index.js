@@ -32,6 +32,16 @@ require('./utils/requireEnv')({
     'B2_APP_KEY',
     'CHATGPT_API_KEY',
     'EXPECTED_DB_HOST',
+    // Publish (pub/SPEC.md D6): OAuth / app sign-in is offered only when both
+    // values are set; pasted keys and application passwords need none.
+    'HUBSPOT_CLIENT_ID',
+    'HUBSPOT_CLIENT_SECRET',
+    'WEBFLOW_CLIENT_ID',
+    'WEBFLOW_CLIENT_SECRET',
+    'SHOPIFY_CLIENT_ID',
+    'SHOPIFY_CLIENT_SECRET',
+    'WIX_APP_ID',
+    'WIX_APP_SECRET',
   ],
 });
 
@@ -91,6 +101,23 @@ connectDB()
     require('./services/indexNowService').resumePendingFlushes().then((n) => {
       if (n > 0) console.log(`[startup] rescheduled queued IndexNow addresses for ${n} site(s)`);
     });
+
+    // Publish jobs (pub/SPEC.md D14): a run whose heartbeat stopped is
+    // requeued when it had not written to the site yet, else failed as
+    // interrupted (never sent twice); then due jobs start. Heartbeat-aware, so
+    // a live run on another instance during a deploy overlap is left alone.
+    // Kill switch: PUBLISH_JOBS_ENABLED=false.
+    if (process.env.PUBLISH_JOBS_ENABLED !== 'false') {
+      try {
+        require('./services/publish/jobQueue').recoverOnBoot().then((r) => {
+          if (r && (r.requeued > 0 || r.failed > 0)) {
+            console.log(`[startup] publish jobs: ${r.requeued} requeued, ${r.failed} interrupted`);
+          }
+        }).catch((e) => console.error('[startup] publish job recovery failed:', e.message));
+      } catch (e) {
+        console.error('[startup] publish job recovery failed:', e.message);
+      }
+    }
 
     // Recover analyses stranded mid-run by a restart. A content doc sits at
     // 'analyzing' for the minutes the engine pipeline takes, and every re-run
@@ -298,6 +325,9 @@ app.use('/api/workspace', require('./routes/ga4Routes'));
 app.use('/api/workspace', require('./routes/bingRoutes'));
 app.use('/api/workspace', require('./routes/indexNowRoutes'));
 app.use('/api/workspace', sitemapRoutes);
+// Publish (pub/SPEC.md section 5): /:ws/publish/... Per-route auth, so it
+// never touches other /api/workspace requests. Must stay before workspaceRoutes.
+app.use('/api/workspace', require('./routes/publishRoutes'));
 // Static GSC OAuth callback (Google redirects here — workspace number is in the state param).
 // The org comes from the signed state; the controller checks the state's
 // signature, expiry, X-GSC-Nonce, user, and that the caller is still an
@@ -310,6 +340,11 @@ app.get('/api/gsc/callback', authForGsc, sitesController.handleGscCallback);
 // Same checks as GSC: signed state (product 'bing'), nonce, same user, still
 // an org-wide manager of the state's org.
 app.get('/api/bing/callback', authForGsc, require('./controllers/bingController').handleOAuthCallback);
+// Publish sign-in callbacks (the Next routes /api/publish/oauth/callback and
+// /api/publish/wordpress/callback POST here with the session and
+// X-Publish-Nonce). authenticateToken only: the workspace comes from the
+// signed state, and the controller re-checks the caller may still manage it.
+app.use('/api/publish', require('./routes/publishCallbackRoutes'));
 // S13: unauthenticated on purpose (the browser may have no platform session
 // yet). Verifies the state's HMAC and returns only { returnOrigin, workspaceNumber }.
 app.get('/api/gsc/state-origin', sitesController.getStateOrigin);
@@ -325,6 +360,17 @@ app.use('/api/org', orgRoutes);
 app.use('/api/organizations', organizationRoutes);
 app.use('/api/invites', require('./routes/inviteRoutes'));
 app.use('/api/tenant', require('./routes/tenantRoutes'));
+// Publish provider monitor for platform admins (pub/SPEC.md D17). The route
+// file gates every route like adminRoutes. Loaded defensively: a missing or
+// broken file must never stop the API from booting.
+try {
+  app.use('/api/admin/publishing', require('./routes/adminPublishingRoutes'));
+} catch (e) {
+  // Quiet only when the file itself is absent; a broken dependency is logged.
+  if (!(e && e.code === 'MODULE_NOT_FOUND' && /Cannot find module '\.\/routes\/adminPublishingRoutes'/.test(e.message || ''))) {
+    console.error('[boot] admin publishing routes failed to load:', e && e.message);
+  }
+}
 app.use('/api/admin', adminRoutes);
 app.use('/api/feedback', feedbackRoutes);
 app.use('/api/notifications', require('./routes/notificationRoutes'));
@@ -839,6 +885,94 @@ cron.schedule('20 * * * *', async () => {
 // team without anyone reading /health.
 require('./services/opsAlertChecks').scheduleOpsChecks(cron);
 
+// ─── Publish (pub/SPEC.md D14 to D17), all UTC ───────────────────────────────
+// Every replica runs these; safety comes from the database (fenced job
+// claims, one running job per site, one health check per connection and
+// round, compare-and-set sync writes, atomic health flips). Kill switches:
+// PUBLISH_JOBS_ENABLED=false stops the queue, the connection health checks
+// and the remote status sync (everything that calls customer sites);
+// PUBLISH_MONITOR_ENABLED=false stops the provider monitor.
+if (process.env.PUBLISH_JOBS_ENABLED !== 'false') {
+  // Queue tick every minute: stale runs swept, due jobs (scheduled go-lives,
+  // retries after back-off) run. jobQueue.tick runs one pass at a time.
+  cron.schedule('* * * * *', async () => {
+    if (require('mongoose').connection.readyState !== 1) return;
+    try {
+      await require('./services/publish/jobQueue').tick();
+    } catch (e) {
+      console.error('[cron] publish queue tick failed:', e.message);
+    }
+  }, { timezone: 'Etc/UTC' });
+
+  // Connection health every 6 hours (D15).
+  let publishHealthRunning = false;
+  cron.schedule('17 */6 * * *', async () => {
+    if (publishHealthRunning || require('mongoose').connection.readyState !== 1) return;
+    publishHealthRunning = true;
+    try {
+      const r = await require('./services/publish/healthService').runHealthChecks({ limit: 500 });
+      if (r.checked > 0) console.log(`[cron] publish health: ${r.checked} checked, ${r.failed} failing`);
+    } catch (e) {
+      console.error('[cron] publish health checks failed:', e.message);
+    } finally {
+      publishHealthRunning = false;
+    }
+  }, { timezone: 'Etc/UTC' });
+
+  // Remote status sync daily (D16): drafts a client published in their CMS
+  // get their live URL recorded.
+  let publishSyncRunning = false;
+  cron.schedule('50 4 * * *', async () => {
+    if (publishSyncRunning || require('mongoose').connection.readyState !== 1) return;
+    publishSyncRunning = true;
+    try {
+      const r = await require('./services/publish/healthService').syncRemoteStatuses({ limit: 1000 });
+      if (r.checked > 0) console.log(`[cron] publish sync: ${r.checked} checked, ${r.live} now live, ${r.missing} missing`);
+    } catch (e) {
+      console.error('[cron] publish remote status sync failed:', e.message);
+    } finally {
+      publishSyncRunning = false;
+    }
+  }, { timezone: 'Etc/UTC' });
+} else {
+  console.log('[cron] publish queue, health checks and remote sync disabled (PUBLISH_JOBS_ENABLED=false)');
+}
+
+if (process.env.PUBLISH_MONITOR_ENABLED !== 'false') {
+  // The monitor's error as a short line without secrets (never throws).
+  const publishMonitorError = (e) => {
+    try {
+      return require('./services/publish/errors').scrubSecrets(String((e && e.message) || e)).slice(0, 300);
+    } catch {
+      return 'unknown error';
+    }
+  };
+  // Provider monitor daily at 05:10 (D17). Loaded per run, so a missing or
+  // broken monitor module only logs.
+  cron.schedule('10 5 * * *', async () => {
+    if (require('mongoose').connection.readyState !== 1) return;
+    try {
+      await require('./services/publish/monitor/monitorService').runAll();
+    } catch (e) {
+      console.error('[cron] publish provider monitor failed:', publishMonitorError(e));
+    }
+  }, { timezone: 'Etc/UTC' });
+  // Status pages and connections that broke together, every 10 minutes
+  // (monitorService QUICK_SCHEDULE, runQuickChecks): the customer incident
+  // banner shows and clears within minutes. Replica safe (a provider checked
+  // by another replica in the last 5 minutes is skipped). Loaded per run too.
+  cron.schedule('*/10 * * * *', async () => {
+    if (require('mongoose').connection.readyState !== 1) return;
+    try {
+      await require('./services/publish/monitor/monitorService').runQuickChecks();
+    } catch (e) {
+      console.error('[cron] publish provider quick checks failed:', publishMonitorError(e));
+    }
+  }, { timezone: 'Etc/UTC' });
+} else {
+  console.log('[cron] publish provider monitor disabled (PUBLISH_MONITOR_ENABLED=false)');
+}
+
 // Health check. DB drives the status code (liveness). E8: the writing-engine is
 // probed too, but NON-FATALLY — its reachability is reported for observability
 // and never flips the backend's own health (the engine has its own liveness).
@@ -920,6 +1054,13 @@ const server = app.listen(PORT, () => {
 const cleanup = async () => {
   console.log('Shutting down...');
   server.close();
+  // Publish provider signals are buffered in memory (written once a minute):
+  // write what is left while the database is still open. Never throws.
+  try {
+    await require('./services/publish/signals').flush({ force: true });
+  } catch (e) {
+    console.error('[shutdown] publish signals flush failed:', e && e.message);
+  }
   const mongoose = require('mongoose');
   await mongoose.connection.close();
   process.exit(0);

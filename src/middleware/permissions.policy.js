@@ -101,7 +101,10 @@ const POLICY = {
   // ─── Sites & publishing ─────────────────────────────────────────────
   'sites.connect':                { roles: r(true, true),              resource: 'sites', note: 'connect site / GSC / CMS (OAuth)' },
   'sites.viewDashboards':         { roles: r(true, true, true, true),  resource: 'sites' },
-  'publishing.publish':           { roles: r(true, true, false),       resource: 'sites', roadmap: true, editorOptIn: true, note: 'publish/schedule to CMS — Editor opt-in per workspace; CMS publishing is roadmap' },
+  // Live (pub/SPEC.md D5): drafts need only publish:use; publishing live or
+  // scheduling is this action. Editor opt-in per connection
+  // (PublishConnection.editorsCanPublish), read by services/publish/publishService.
+  'publishing.publish':           { roles: r(true, true, false),       resource: 'publish', editorOptIn: true, note: 'publish live or schedule to a connected CMS; an editor only where the connection opts in' },
   'publishing.approveQueue':      { roles: r(true, true),              resource: 'sites', roadmap: true, note: 'approve autopilot queue (per-workspace on Agency)' },
 
   // ─── White-label & client reports ───────────────────────────────────

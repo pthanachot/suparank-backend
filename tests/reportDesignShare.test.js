@@ -86,6 +86,7 @@ const reportService = require('../src/services/reportService');
 const reportDesignService = require('../src/services/reportDesignService');
 const reportPdfService = require('../src/services/reportPdfService');
 const reportController = require('../src/controllers/reportController');
+const reportDesignController = require('../src/controllers/reportDesignController');
 const brandService = require('../src/services/brandService');
 const domainService = require('../src/services/domainService');
 const auditService = require('../src/services/auditService');
@@ -289,6 +290,47 @@ describe('resolvePublicReport design', () => {
     const stored = await ReportDesign.findById(insertedId).lean();
     assert.deepStrictEqual(stored.doc.pages.map((p) => p.name), ['Cover', 'Internal: do not show']);
     assert.equal(await reportDesignService.getDesignForShare(insertedId, OTHER_WS), null, 'tenant check');
+  });
+
+  it('canvas upgrade: hidden blocks, layer names, group ids and guides never reach the logged-out payload', async () => {
+    const snap = await seedSnapshot();
+    const { insertedId } = await ReportDesign.collection.insertOne({
+      workspaceId: WS,
+      name: 'Canvas deck',
+      version: 1,
+      doc: {
+        format: 'a4-portrait',
+        pages: [
+          {
+            id: 'p1',
+            name: 'Cover',
+            blocks: [
+              { id: 'band', type: 'shape', locked: true, name: 'Agency only label', props: { fill: 'accent' } },
+              { id: 'draft', type: 'text', hidden: true, props: { text: 'Internal draft note' } },
+              { id: 'm1', type: 'shape', groupId: 'g_secret01' },
+              { id: 'm2', type: 'icon', groupId: 'g_secret01', props: { glyph: 'trophy' } },
+            ],
+            guides: [{ axis: 'x', pos: 48 }, { axis: 'y', pos: 300 }],
+          },
+        ],
+      },
+    });
+    const { rawToken } = await reportService.rotateShare(snap._id, { designId: insertedId });
+    const resolved = await reportService.resolvePublicReport(rawToken);
+    const page = resolved.design.doc.pages[0];
+    assert.deepStrictEqual(Object.keys(page), ['id', 'name', 'background', 'blocks'], 'no guides key');
+    assert.deepStrictEqual(page.blocks.map((b) => b.id), ['band', 'm1', 'm2'], 'hidden block dropped');
+    for (const b of page.blocks) assert.ok(!('name' in b) && !('groupId' in b) && !('hidden' in b), b.id);
+    assert.equal(page.blocks[0].locked, true, 'locked still crosses, as before');
+    assert.equal(page.blocks[2].props.glyph, 'trophy');
+    const json = JSON.stringify(resolved);
+    for (const secret of ['Agency only label', 'Internal draft note', 'g_secret01', 'guides', 'Canvas deck']) {
+      assert.ok(!json.includes(secret), `leaked ${secret}`);
+    }
+    // The stored design keeps everything for the editor.
+    const stored = await ReportDesign.findById(insertedId).lean();
+    assert.equal(stored.doc.pages[0].guides.length, 2);
+    assert.equal(stored.doc.pages[0].blocks[1].hidden, true);
   });
 
   it('the rest of the payload is identical to a classic link', async () => {
@@ -649,5 +691,182 @@ describe('getDefaultDesignId (real DB)', () => {
     await reportDesignService.setDefault(WS, d._id);
     assert.equal(String(await reportDesignService.getDefaultDesignId(WS)), String(d._id));
     assert.equal(await reportDesignService.getDefaultDesignId(OTHER_WS), null);
+  });
+});
+
+// ─── Canvas upgrade: outdated editors and linked designs ────────
+// A tab opened before the canvas upgrade (or a rolled back frontend) saves
+// docs through a normalizer that knows none of the canvas keys. Its write
+// must never strip a doc that uses them: a hidden draft would go public.
+
+/** What the sanitizer stored before the canvas upgrade (no appended props). */
+function preUpgradeStored(raw) {
+  const d = reportDesignService.sanitizeDoc(raw);
+  for (const p of d.pages) for (const b of p.blocks) for (const k of reportDesignService.CANVAS_PROPS[b.type] || []) delete b.props[k];
+  return d;
+}
+
+/** The doc a pre-upgrade tab sends after one text edit: no guides, hidden, names, groups, icons or appended props. */
+function oldEditorWrite(doc) {
+  const d = JSON.parse(JSON.stringify(doc));
+  for (const p of d.pages) {
+    delete p.guides;
+    p.blocks = p.blocks.filter((b) => b.type !== 'icon');
+    for (const b of p.blocks) {
+      for (const k of ['hidden', 'name', 'groupId']) delete b[k];
+      for (const k of reportDesignService.CANVAS_PROPS[b.type] || []) delete b.props[k];
+      if (b.type === 'text' && b.props.size === 'xl') b.props.size = 'md';
+    }
+  }
+  d.pages[0].blocks[0].props.text = 'Monthly report, edited';
+  return d;
+}
+
+const CANVAS_DOC = {
+  format: 'a4-portrait',
+  pages: [
+    {
+      id: 'p1',
+      name: 'Cover',
+      blocks: [
+        { id: 'title', type: 'text', x: 40, y: 40, w: 500, h: 60, props: { text: 'Monthly report', size: 'xl', weight: 'bold' } },
+        { id: 'draft', type: 'text', x: 40, y: 120, w: 500, h: 40, hidden: true, name: 'Draft note', props: { text: 'Internal draft note' } },
+        { id: 'card', type: 'shape', x: 40, y: 200, w: 300, h: 120, groupId: 'g_card', props: { strokeWidth: 1, shadow: 'md' } },
+        { id: 'badge', type: 'icon', x: 60, y: 220, w: 48, h: 48, groupId: 'g_card', props: { glyph: 'trophy' } },
+      ],
+      guides: [{ axis: 'x', pos: 40 }],
+    },
+  ],
+};
+
+async function seedCanvasDesign() {
+  const doc = reportDesignService.sanitizeDoc(CANVAS_DOC);
+  const created = await ReportDesign.create({ workspaceId: WS, organizationId: ORG, name: 'Canvas report', doc, version: 3 });
+  return { id: String(created._id), doc };
+}
+
+describe('updateDesign: writes from an editor that would strip canvas features (real DB)', () => {
+  it('an old tab saving a doc that uses canvas features gets 409 editor_outdated; nothing is written', async () => {
+    const { id, doc } = await seedCanvasDesign();
+    await assert.rejects(
+      reportDesignService.updateDesign(WS, id, { version: 3, doc: oldEditorWrite(doc) }, USER),
+      (err) => err.status === 409 && err.code === 'editor_outdated' && err.version === 3
+    );
+    const stored = await ReportDesign.findById(id).lean();
+    assert.equal(stored.version, 3);
+    assert.equal(JSON.stringify(stored.doc), JSON.stringify(doc), 'hidden draft, icon, group, guide and styles kept');
+  });
+
+  it('through the controller: a 409 with code and version, which old editors show as "Reload"', async () => {
+    const { id, doc } = await seedCanvasDesign();
+    const res = mkRes();
+    await reportDesignController.updateDesign({ ...req({ body: { version: 3, doc: oldEditorWrite(doc) } }), params: { workspaceNumber: '7', designId: id } }, res);
+    assert.equal(res.statusCode, 409);
+    assert.deepStrictEqual(res.body, {
+      error: 'This report was saved by a newer version of the editor. Reload the page to keep editing.',
+      code: 'editor_outdated',
+      version: 3,
+    });
+    // The current editor's doc carries every prop (normalizeDoc), so its saves
+    // go through even without the editorSchema marker.
+    const current = JSON.parse(JSON.stringify(doc));
+    delete current.pages[0].blocks[1].hidden;
+    const ok = mkRes();
+    await reportDesignController.updateDesign({ ...req({ body: { version: 3, doc: current } }), params: { workspaceNumber: '7', designId: id } }, ok);
+    assert.equal(ok.statusCode, 200);
+    assert.equal(ok.body.design.version, 4);
+  });
+
+  it('the current editor may remove every canvas feature: editorSchema 2, or a doc with every appended prop', async () => {
+    const { id, doc } = await seedCanvasDesign();
+    const plain = reportDesignService.sanitizeDoc(oldEditorWrite(doc)); // every prop again, no canvas feature
+    assert.equal(reportDesignService.usesCanvasFeatures(plain), false);
+    const first = await reportDesignService.updateDesign(WS, id, { version: 3, doc: plain }, USER);
+    assert.equal(first.version, 4);
+    // A doc that tells nothing about its editor (no shape, divider, text or
+    // image), dropping everything at once: editorSchema 2 lets it through.
+    const { id: id2 } = await seedCanvasDesign();
+    const kpiOnly = { format: 'a4-portrait', pages: [{ id: 'p1', blocks: [{ id: 'k', type: 'kpi' }] }] };
+    await assert.rejects(reportDesignService.updateDesign(WS, id2, { version: 3, doc: kpiOnly }, USER), (err) => err.code === 'editor_outdated');
+    const second = await reportDesignService.updateDesign(WS, id2, { version: 3, doc: kpiOnly, editorSchema: 2 }, USER);
+    assert.equal(second.version, 4);
+  });
+
+  it('old tabs keep working on designs without canvas features, and can still rename any design', async () => {
+    const plainDoc = preUpgradeStored({ format: 'a4-portrait', pages: [{ id: 'p1', blocks: [{ id: 't', type: 'text', props: { text: 'Hi' } }] }] });
+    const plain = await ReportDesign.create({ workspaceId: WS, organizationId: ORG, name: 'Plain', doc: plainDoc, version: 1 });
+    const write = JSON.parse(JSON.stringify(plainDoc));
+    write.pages[0].blocks[0].props.text = 'Hello';
+    const saved = await reportDesignService.updateDesign(WS, String(plain._id), { version: 1, doc: write }, USER);
+    assert.equal(saved.version, 2);
+    assert.equal(saved.doc.pages[0].blocks[0].props.text, 'Hello');
+    const { id } = await seedCanvasDesign();
+    const renamed = await reportDesignService.updateDesign(WS, id, { version: 3, name: 'Renamed' }, USER);
+    assert.equal(renamed.name, 'Renamed');
+    assert.equal(renamed.doc.pages[0].blocks[1].hidden, true);
+  });
+
+  it('through the controller: the body editorSchema reaches the service (a doc that tells nothing about its editor)', async () => {
+    const { id } = await seedCanvasDesign();
+    const kpiOnly = { format: 'a4-portrait', pages: [{ id: 'p1', blocks: [{ id: 'k', type: 'kpi' }] }] };
+    const refused = mkRes();
+    await reportDesignController.updateDesign({ ...req({ body: { version: 3, doc: kpiOnly } }), params: { workspaceNumber: '7', designId: id } }, refused);
+    assert.equal(refused.statusCode, 409);
+    assert.equal(refused.body.code, 'editor_outdated');
+    const ok = mkRes();
+    await reportDesignController.updateDesign({ ...req({ body: { version: 3, doc: kpiOnly, editorSchema: 2 } }), params: { workspaceNumber: '7', designId: id } }, ok);
+    assert.equal(ok.statusCode, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.design.version, 4);
+  });
+
+  it('a missing design is still 404, a foreign one too', async () => {
+    const { id, doc } = await seedCanvasDesign();
+    const write = oldEditorWrite(doc);
+    await assert.rejects(reportDesignService.updateDesign(WS, String(new mongoose.Types.ObjectId()), { version: 3, doc: write }, USER), (err) => err.status === 404);
+    await assert.rejects(reportDesignService.updateDesign(OTHER_WS, id, { version: 3, doc: write }, USER), (err) => err.status === 404);
+  });
+});
+
+describe('linked designs synced before the canvas upgrade (real DB)', () => {
+  it('a no-op save, a duplicate and the list show no local edits; a real edit does', async () => {
+    const synced = preUpgradeStored({
+      format: 'a4-portrait',
+      pages: [
+        {
+          id: 'p1',
+          blocks: [
+            { id: 'band', type: 'shape', x: 0, y: 0, w: 794, h: 120, locked: true },
+            { id: 'title', type: 'text', x: 40, y: 40, w: 500, h: 50, props: { text: 'Monthly report' } },
+            { id: 'rule', type: 'divider', x: 40, y: 140, w: 700, h: 2 },
+            { id: 'logo', type: 'image', x: 600, y: 30, w: 150, h: 60 },
+          ],
+        },
+      ],
+    });
+    const linked = await ReportDesign.create({
+      workspaceId: WS,
+      organizationId: ORG,
+      name: 'Acme monthly',
+      doc: synced,
+      version: 1,
+      orgTemplateId: new mongoose.Types.ObjectId(),
+      orgTemplateDocVersion: 2,
+      orgTemplateDocSig: reportDesignService.docSignature(synced),
+    });
+    const id = String(linked._id);
+    const loaded = await reportDesignService.getDesign(WS, id);
+    assert.equal(loaded.orgTemplate.localEdits, false);
+    // The editor sends back what it loaded (an edit, then undo): default props now written.
+    const saved = await reportDesignService.updateDesign(WS, id, { version: 1, doc: loaded.doc, editorSchema: 2 }, USER);
+    assert.notEqual(reportDesignService.docSignature((await ReportDesign.findById(id).lean()).doc), linked.orgTemplateDocSig);
+    assert.equal(saved.orgTemplate.localEdits, false);
+    const copy = await reportDesignService.duplicateDesign(WS, id, { userId: USER });
+    assert.equal(copy.orgTemplate.localEdits, false);
+    const listed = await reportDesignService.listDesigns(WS);
+    assert.deepStrictEqual(listed.map((d) => d.orgTemplate.localEdits), [false, false]);
+    const changed = JSON.parse(JSON.stringify(loaded.doc));
+    changed.pages[0].blocks[1].props.text = 'Quarterly report';
+    const edited = await reportDesignService.updateDesign(WS, id, { version: 2, doc: changed, editorSchema: 2 }, USER);
+    assert.equal(edited.orgTemplate.localEdits, true);
   });
 });

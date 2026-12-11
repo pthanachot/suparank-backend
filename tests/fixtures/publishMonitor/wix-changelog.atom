@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Wix Developers Changelog</title>
+  <id>https://dev.wix.com/changelog</id>
+  <updated>2026-12-09T10:00:00Z</updated>
+  <link rel="self" href="https://dev.wix.com/changelog/rss"/>
+  <link rel="next" href="https://dev.wix.com/changelog/rss?offset=100"/>
+  <entry>
+    <title>Deprecated method: Blog Draft Posts Create Draft Post (Version 1.0.140)</title>
+    <id>wix-changelog-1001</id>
+    <link rel="alternate" href="https://dev.wix.com/docs/changelog/1001"/>
+    <published>2026-12-09T10:00:00Z</published>
+    <updated>2026-12-09T10:00:00Z</updated>
+    <category term="Deprecated" scheme="https://dev.wix.com/changelog/status"/>
+    <category term="Blog" scheme="https://dev.wix.com/changelog/categories"/>
+    <summary type="html">&lt;p&gt;The method will be removed on February 1, 2027.&lt;/p&gt;</summary>
+  </entry>
+  <entry>
+    <title>New: Bookings services query filter</title>
+    <id>wix-changelog-1000</id>
+    <link rel="alternate" href="https://dev.wix.com/docs/changelog/1000"/>
+    <updated>2026-12-08T10:00:00Z</updated>
+    <category term="New" scheme="https://dev.wix.com/changelog/status"/>
+    <category term="Bookings" scheme="https://dev.wix.com/changelog/categories"/>
+    <summary type="html">&lt;p&gt;Filter services by location.&lt;/p&gt;</summary>
+  </entry>
+</feed>

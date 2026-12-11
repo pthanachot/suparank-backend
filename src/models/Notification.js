@@ -25,6 +25,12 @@ const NOTIFICATION_TYPES = [
   // wl-fix CRT-3: a member who connected Search Console, GA4 or Bing left or
   // was removed. The owner is told to reconnect (services/connectorDeparture).
   'integration.reconnect',
+  // Publish (pub/SPEC.md D9, D15): a background publish (scheduled go-live,
+  // retry) went live or finally failed; a connected site needs a reconnect or
+  // failed its health checks (to the workspace's owners and admins).
+  'publish.succeeded',
+  'publish.failed',
+  'publish.connection_broken',
 ];
 
 const notificationSchema = new mongoose.Schema(

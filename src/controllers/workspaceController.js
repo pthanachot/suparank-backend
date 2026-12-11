@@ -812,6 +812,14 @@ const moveWorkspace = async (req, res) => {
         console.error('[workspace.move] default promotion failed:', err.message);
       }
     }
+    // Publish connections, records and jobs follow the workspace to its new
+    // organization (the org purge and audits key on it). The move is done:
+    // a failure here is logged, not returned.
+    try {
+      await require('../services/publish/connectionService').moveWorkspaceRows(workspace._id, targetOrg._id);
+    } catch (err) {
+      console.error('Move workspace: publish rows not moved:', err && err.message);
+    }
 
     auditWorkspace(req, sourceOrgId, workspace, 'workspace.move_out', {
       targetOrgId: String(targetOrg._id),

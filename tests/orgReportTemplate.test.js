@@ -685,6 +685,95 @@ describe('update (PATCH)', () => {
     assert.equal(stored.version, 1);
     assert.equal(stored.docVersion, 1);
   });
+
+  // ─── Canvas upgrade: outdated editors and pre-upgrade signatures ──
+
+  /** sanitizeDoc output without the props the canvas upgrade appended (what the old sanitizer stored). */
+  const preUpgrade = (raw) => {
+    const d = reportDesignService.sanitizeDoc(raw);
+    for (const p of d.pages) for (const b of p.blocks) for (const k of reportDesignService.CANVAS_PROPS[b.type] || []) delete b.props[k];
+    return d;
+  };
+
+  const HIDDEN_DOC = {
+    format: 'a4-portrait',
+    pages: [
+      {
+        id: 'p1',
+        name: 'Cover',
+        blocks: [
+          { id: 'title', type: 'text', x: 40, y: 40, w: 500, h: 60, props: { text: 'Monthly report' } },
+          { id: 'draft', type: 'text', x: 40, y: 120, w: 500, h: 40, hidden: true, props: { text: 'Internal draft note' } },
+        ],
+      },
+    ],
+  };
+
+  it('an old editor saving a template with a hidden block gets 409 editor_outdated and nothing is written; editorSchema 2 saves', async () => {
+    const t = await makeTemplate({ doc: HIDDEN_DOC });
+    const before = await OrgReportTemplate.findById(t.id).lean();
+    assert.equal(before.doc.pages[0].blocks[1].hidden, true);
+
+    // A pre-upgrade tab: its normalizer drops `hidden` and the appended props.
+    const old = preUpgrade(HIDDEN_DOC);
+    delete old.pages[0].blocks[1].hidden;
+    const refused = await patchT(U.OWNER_A, t.id, { version: 1, doc: old });
+    assert.equal(refused.statusCode, 409);
+    assert.deepStrictEqual(refused.body, {
+      error: 'This template was saved by a newer version of the editor. Reload the page to keep editing.',
+      code: 'editor_outdated',
+      version: 1,
+    });
+    const kept = await OrgReportTemplate.findById(t.id).lean();
+    assert.equal(kept.version, 1);
+    assert.equal(kept.docVersion, 1);
+    assert.equal(JSON.stringify(kept.doc), JSON.stringify(before.doc), 'hidden draft kept');
+    assert.equal(kept.docSig, before.docSig);
+
+    // The current editor sends editorSchema 2 (through the controller): the
+    // same doc, which unhides the draft, saves as a real layout change.
+    const saved = await patchT(U.OWNER_A, t.id, { version: 1, doc: old, editorSchema: 2 });
+    assert.equal(saved.statusCode, 200, JSON.stringify(saved.body));
+    assert.equal(saved.body.template.version, 2);
+    assert.equal(saved.body.template.docVersion, 2);
+    const after = await OrgReportTemplate.findById(t.id).lean();
+    assert.ok(!('hidden' in after.doc.pages[0].blocks[1]));
+  });
+
+  it('a template stored before the canvas upgrade, saved back unchanged from getTemplate, is no layout revision', async () => {
+    // A text and a shape: both gained props in the upgrade (a heading did not).
+    const raw = docOf();
+    raw.pages[0].blocks.push(
+      { id: 't1', type: 'text', x: 48, y: 160, w: 400, h: 60, props: { text: 'Summary' } },
+      { id: 's1', type: 'shape', x: 48, y: 260, w: 300, h: 120, props: {} }
+    );
+    const t = await makeTemplate({ doc: raw });
+    const legacyDoc = preUpgrade(raw);
+    await OrgReportTemplate.updateOne(
+      { _id: t.id },
+      { $set: { doc: legacyDoc, docSig: reportDesignService.docSignature(legacyDoc) } }
+    );
+
+    const loaded = await getT(U.OWNER_A, t.id);
+    assert.equal(loaded.statusCode, 200);
+    // getTemplate re-sanitizes, so the doc the editor holds now signs differently.
+    assert.notEqual(reportDesignService.docSignature(loaded.body.template.doc), reportDesignService.docSignature(legacyDoc));
+
+    const r = await templateService.updateTemplate(ORG_A, t.id, { version: 1, doc: loaded.body.template.doc, editorSchema: 2 }, String(U.OWNER_A));
+    assert.equal(r.docChanged, false);
+    assert.equal(r.template.version, 2);
+    assert.equal(r.template.docVersion, 1, 'no docVersion bump: linked designs see no update');
+    const stored = await OrgReportTemplate.findById(t.id).lean();
+    assert.equal(stored.docVersion, 1);
+    assert.equal(stored.docSig, reportDesignService.docSignature(legacyDoc), 'stored signature untouched');
+
+    // A real edit still bumps it.
+    const edited = JSON.parse(JSON.stringify(loaded.body.template.doc));
+    edited.pages[0].blocks[0].props.text = 'Edited headline';
+    const r2 = await templateService.updateTemplate(ORG_A, t.id, { version: 2, doc: edited, editorSchema: 2 }, String(U.OWNER_A));
+    assert.equal(r2.docChanged, true);
+    assert.equal(r2.template.docVersion, 2);
+  });
 });
 
 // ─── Delete ──────────────────────────────────────────────────────

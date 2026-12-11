@@ -500,6 +500,107 @@ describe('approval on', () => {
     assert.deepEqual(to(clientEmails()), ['ceo@acme.co']);
   });
 
+  // ─── Approval bound to what the client sees (designSig) ──────────
+
+  const TWO_TEXTS = {
+    format: 'a4-portrait',
+    pages: [
+      {
+        id: 'p1',
+        blocks: [
+          { id: 't1', type: 'text', x: 40, y: 40, w: 400, h: 60, props: { text: 'Monthly results' } },
+          { id: 't2', type: 'text', x: 40, y: 120, w: 400, h: 60, props: { text: 'Clicks grew' } },
+        ],
+      },
+    ],
+  };
+
+  /** A default design for `ws`, reviewed and approved at version 1. */
+  async function approvedWithDesign(ws, org) {
+    const design = await ReportDesign.create({ workspaceId: ws._id, organizationId: org._id, name: 'Look', doc: reportDesignService.sanitizeDoc(TWO_TEXTS), version: 1 });
+    await reportDesignService.setDefault(ws._id, design._id);
+    return design;
+  }
+  const approveSeen = (ws, design) =>
+    svc.approveDelivery({ workspaceId: ws._id, period: P, ...seen({ designId: String(design._id), designVersion: 1 }), now: at(REVIEW, 30) });
+  /** Save `edit(doc)` through the editor path (a new design version). */
+  async function editDesign(ws, design, edit) {
+    const stored = await ReportDesign.findById(design._id).lean();
+    const doc = JSON.parse(JSON.stringify(stored.doc));
+    edit(doc);
+    const saved = await reportDesignService.updateDesign(ws._id, String(design._id), { version: stored.version, doc, editorSchema: 2 }, null);
+    assert.equal(saved.version, stored.version + 1, 'a new design version');
+  }
+
+  it('edits no client sees after approval (a guide, a layer name, a group, a lock) keep it: the email sends', async () => {
+    const { wsA, org } = await setup();
+    const design = await approvedWithDesign(wsA, org);
+    await tick(REVIEW);
+    const d = await approveSeen(wsA, design);
+    assert.equal(d.approvedBinding.designSig, reportDesignService.publicSignature(reportDesignService.sanitizeDoc(TWO_TEXTS)));
+    await editDesign(wsA, design, (doc) => {
+      doc.pages[0].guides = [{ axis: 'x', pos: 40 }];
+      doc.pages[0].blocks[0].name = 'Headline';
+      doc.pages[0].blocks[0].groupId = 'g_card';
+      doc.pages[0].blocks[1].groupId = 'g_card';
+      doc.pages[0].blocks[1].locked = true;
+    });
+    const stored = (await ReportDesign.findById(design._id).lean()).doc;
+    assert.equal(stored.pages[0].guides.length, 1, 'the editor-only edits were saved');
+    assert.equal(stored.pages[0].blocks[0].groupId, 'g_card');
+    state.sent = [];
+    await tick(SEND);
+    assert.equal((await delivery(wsA)).status, 'sent');
+    assert.deepEqual(to(clientEmails()), ['ceo@acme.co']);
+  });
+
+  it('a text change or a newly hidden block after approval sends the email back to review', async () => {
+    const { wsA, wsB, org } = await setup();
+    const designA = await approvedWithDesign(wsA, org);
+    const designB = await approvedWithDesign(wsB, org);
+    await tick(REVIEW);
+    await approveSeen(wsA, designA);
+    await approveSeen(wsB, designB);
+    await editDesign(wsA, designA, (doc) => {
+      doc.pages[0].blocks[1].props.text = 'Clicks fell';
+    });
+    await editDesign(wsB, designB, (doc) => {
+      doc.pages[0].blocks[1].hidden = true;
+    });
+    state.sent = [];
+    await tick(SEND);
+    assert.equal(clientEmails().length, 0, 'nothing the reviewer did not see goes out');
+    for (const ws of [wsA, wsB]) {
+      const d = await delivery(ws);
+      assert.equal(d.status, 'ready_for_review');
+      assert.equal(d.changedAfterApproval, true);
+      assert.equal(d.approvedBinding, null);
+    }
+  });
+
+  it('an approval stamped before designSig existed still compares design versions', async () => {
+    const { wsA, wsB, org } = await setup();
+    const designA = await approvedWithDesign(wsA, org);
+    const designB = await approvedWithDesign(wsB, org);
+    await tick(REVIEW);
+    await approveSeen(wsA, designA);
+    await approveSeen(wsB, designB);
+    await ReportDelivery.updateMany({ workspaceId: { $in: [wsA._id, wsB._id] }, period: P }, { $unset: { 'approvedBinding.designSig': 1 } });
+    assert.equal((await delivery(wsA)).approvedBinding.designSig, undefined, 'a legacy binding');
+    // A guide only, but a new version: the legacy binding sees a change.
+    await editDesign(wsA, designA, (doc) => {
+      doc.pages[0].guides = [{ axis: 'y', pos: 200 }];
+    });
+    state.sent = [];
+    await tick(SEND);
+    const a = await delivery(wsA);
+    assert.equal(a.status, 'ready_for_review');
+    assert.equal(a.changedAfterApproval, true);
+    // The same version: the legacy binding still matches and sends.
+    assert.equal((await delivery(wsB)).status, 'sent');
+    assert.deepEqual(to(clientEmails()), ['ceo@bolt.co']);
+  });
+
   it('approval off: a change after the auto-approval re-binds and sends what is current', async () => {
     const o = await seedOrg();
     const ws = await seedWorkspace(o);

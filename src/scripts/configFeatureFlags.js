@@ -152,6 +152,18 @@ const FLAGS = [
     },
   },
   {
+    // pub/SPEC.md D4: every plan. No tier limit in v1 (10 connections per
+    // workspace is a constant in services/publish/connectionService.js).
+    key: 'publish',
+    displayName: 'Publish',
+    description: 'Publish articles to WordPress, Webflow, Shopify, HubSpot and Wix, and record the live URL.',
+    enabled: true,
+    implemented: true,
+    conditions: {
+      custom: {},
+    },
+  },
+  {
     key: 'statFormulaBreakdown',
     displayName: 'Stat Formula Breakdown',
     description: 'Show calculation formulas and breakdowns when clicking stat card info icons.',

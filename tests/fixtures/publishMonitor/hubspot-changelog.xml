@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Developer Changelog</title>
+    <link>https://developers.hubspot.com/changelog</link>
+    <description>HubSpot developer changelog</description>
+    <item>
+      <title>Sweeping changes to 2027.03 API endpoints</title>
+      <link>https://developers.hubspot.com/changelog/sweeping-changes-to-2027.03-api-endpoints</link>
+      <pubDate>Thu, 10 Dec 2026 15:00:00 GMT</pubDate>
+      <description>&lt;p&gt;Error payloads and headers change in 2027-03.&lt;/p&gt;</description>
+    </item>
+    <item>
+      <title>New sales workspace layouts</title>
+      <link>https://developers.hubspot.com/changelog/new-sales-workspace-layouts</link>
+      <pubDate>Tue, 08 Dec 2026 15:00:00 GMT</pubDate>
+      <description>&lt;p&gt;Sales reps can pick a layout.&lt;/p&gt;</description>
+    </item>
+  </channel>
+</rss>

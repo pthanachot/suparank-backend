@@ -7,6 +7,8 @@
  *   adminController cascades (org + user), deletionService (workspace + org).
  * Rows of other orgs / workspaces stay; IndexNow rows of a workspace that moved
  * to another org stay with it; a failing collection never stops the rest.
+ * Publish connections, records and jobs (pub/SPEC.md) go with their workspace
+ * or org, never with one site, and follow the same moved-workspace rule.
  *
  * In-memory Mongo, ga4Service's revoke stubbed (no network).
  *   node --test tests/integrationsPurge.test.js
@@ -374,5 +376,90 @@ describe('every deletion path calls integrationsPurge', () => {
     assert.deepEqual(await connsOf(u.orgId), { ga4: 0, bing: 0 });
     assert.equal(c2.bingConnections, 1);
     assert.equal(c2.ga4Connections, 1);
+  });
+});
+
+// ─── Publish (pub/SPEC.md): connections, records, jobs ────────────────────
+
+describe('Publish rows go with their workspace or org', () => {
+  const PublishConnection = require('../src/models/PublishConnection');
+  const PublishRecord = require('../src/models/PublishRecord');
+  const PublishJob = require('../src/models/PublishJob');
+
+  /** One connection (sealed credentials), one record and one job of `ws` (raw inserts). */
+  async function seedPublishRows(orgId, ws) {
+    const connectionId = new ObjectId();
+    const contentId = new ObjectId();
+    const base = { organizationId: orgId, workspaceId: ws._id };
+    await PublishConnection.collection.insertOne({
+      _id: connectionId, ...base, provider: 'wordpress', siteKey: `wp-${ws._id}`, authMethod: 'app_password', credentials: 'iv:tag:sealed',
+    });
+    await PublishRecord.collection.insertOne({ ...base, contentId, connectionId, provider: 'wordpress', remoteId: '7', remoteStatus: 'published' });
+    await PublishJob.collection.insertOne({ ...base, contentId, connectionId, provider: 'wordpress', state: 'queued', active: true, running: false });
+    return connectionId;
+  }
+
+  async function publishOf(filter) {
+    return {
+      connections: await PublishConnection.countDocuments(filter),
+      records: await PublishRecord.countDocuments(filter),
+      jobs: await PublishJob.countDocuments(filter),
+    };
+  }
+  const PUB_ONE = { connections: 1, records: 1, jobs: 1 };
+  const PUB_NONE = { connections: 0, records: 0, jobs: 0 };
+
+  test('a site delete keeps them; a workspace delete removes only that workspace\'s', async () => {
+    const t = await seedTenant('pubws');
+    const ws2 = await Workspace.create({ workspaceNumber: counter++, userId: t.userId, organizationId: t.orgId, name: 'Two' });
+    await seedPublishRows(t.orgId, t.ws);
+    await seedPublishRows(t.orgId, ws2);
+
+    await purge.deleteSiteIntegrations(t.site._id);
+    assert.deepEqual(await publishOf({ workspaceId: t.ws._id }), PUB_ONE, 'Publish rows are per workspace, not per site');
+
+    const counts = await purge.deleteWorkspaceIntegrations(t.ws._id);
+    assert.deepEqual(await publishOf({ workspaceId: t.ws._id }), PUB_NONE);
+    assert.deepEqual(await publishOf({ workspaceId: ws2._id }), PUB_ONE);
+    assert.equal(counts.publishConnections, 1);
+    assert.equal(counts.publishRecords, 1);
+    assert.equal(counts.publishJobs, 1);
+    assert.equal(counts.errors, undefined);
+  });
+
+  test('an org delete removes the org\'s rows; another org and a workspace that moved away keep theirs', async () => {
+    const a = await seedTenant('puba');
+    const b = await seedTenant('pubb');
+    const moved = await Workspace.create({ workspaceNumber: counter++, userId: a.userId, organizationId: a.orgId, name: 'Moved' });
+    await seedPublishRows(a.orgId, a.ws);
+    await seedPublishRows(a.orgId, moved);
+    await seedPublishRows(b.orgId, b.ws);
+    // An orphan still marked with org A (its workspace is gone).
+    await seedPublishRows(a.orgId, { _id: new ObjectId() });
+    // The workspace moved to org B; its rows still carry org A's id.
+    await Workspace.updateOne({ _id: moved._id }, { $set: { organizationId: b.orgId } });
+
+    const counts = await purge.deleteOrgIntegrations(a.orgId);
+    assert.deepEqual(await publishOf({ workspaceId: a.ws._id }), PUB_NONE);
+    assert.deepEqual(await publishOf({ workspaceId: moved._id }), PUB_ONE, 'a moved workspace keeps its connections');
+    assert.deepEqual(await publishOf({ organizationId: b.orgId }), PUB_ONE);
+    assert.deepEqual(await publishOf({ organizationId: a.orgId, workspaceId: { $ne: moved._id } }), PUB_NONE, 'orphans of the org go');
+    assert.equal(counts.publishConnections, 2);
+    assert.equal(counts.errors, undefined);
+  });
+
+  test('erasure (deletionService) removes them on both paths', async () => {
+    const t = await seedTenant('puberase');
+    await seedPublishRows(t.orgId, t.ws);
+    const c1 = await require('../src/services/deletionService').deleteWorkspaceData(t.ws._id);
+    assert.equal(c1.publishConnections, 1);
+    assert.deepEqual(await publishOf({ workspaceId: t.ws._id }), PUB_NONE);
+
+    const u = await seedTenant('puberase2');
+    await seedPublishRows(u.orgId, u.ws);
+    const c2 = await require('../src/services/deletionService').deleteOrgData(u.orgId);
+    assert.equal(c2.publishConnections, 1);
+    assert.equal(c2.publishRecords, 1);
+    assert.deepEqual(await publishOf({ organizationId: u.orgId }), PUB_NONE);
   });
 });

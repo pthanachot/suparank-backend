@@ -99,7 +99,9 @@ const updateTemplate = _handle('Update report template', 'Failed to save the tem
   const { template } = await orgReportTemplateService.updateTemplate(
     _orgOf(req),
     req.params.templateId,
-    { version: body.version, name: body.name, description: body.description, doc: body.doc },
+    // editorSchema: the editor's marker that it keeps canvas features (the
+    // service refuses an older editor's write that would strip them).
+    { version: body.version, name: body.name, description: body.description, doc: body.doc, editorSchema: body.editorSchema },
     _userOf(req)
   );
 

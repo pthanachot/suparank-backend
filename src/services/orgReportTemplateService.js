@@ -345,15 +345,27 @@ async function updateTemplate(organizationId, templateId, input = {}, userId = n
   }
   if (!_isId(templateId)) throw _notFound();
 
+  // The stored doc is read only for a doc write: the outdated-editor guard
+  // and the pre-upgrade signature check below need it, a rename does not.
   const current = await OrgReportTemplate.findOne({ _id: templateId, organizationId })
-    .select('version docSig')
+    .select(clean !== null ? 'version docSig doc' : 'version docSig')
     .lean();
   if (!current) throw _notFound();
+  // An editor from before the canvas upgrade (or a rolled back frontend)
+  // would strip the hidden blocks, groups, guides and styles the stored doc
+  // uses: refuse it with 409 editor_outdated, like a design write.
+  if (clean !== null && reportDesignService.isOutdatedEditorWrite(current.doc, body.doc, clean, body.editorSchema)) {
+    throw reportDesignService.editorOutdatedError(current.version, 'template');
+  }
 
   let docChanged = false;
   if (clean !== null) {
     const sig = docSignature(clean);
-    docChanged = sig !== current.docSig;
+    // A template stored before a spec change has a docSig over the old
+    // sanitizer's output. The same layout saved back (getTemplate re-sanitizes)
+    // signs differently but is no layout revision: compare with the stored
+    // doc re-sanitized too, so linked designs are not all flagged.
+    docChanged = sig !== current.docSig && sig !== docSignature(sanitizeDoc(current.doc));
     if (docChanged) {
       $set.doc = clean;
       $set.docSig = sig;

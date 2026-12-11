@@ -80,6 +80,12 @@ const bindingSchema = new mongoose.Schema(
     commentaryHash: { type: String, default: null },
     designId: { type: mongoose.Schema.Types.ObjectId, ref: 'ReportDesign', default: null },
     designVersion: { type: Number, default: null },
+    // reportDesignService.publicSignature of the design's doc: what a client
+    // is shown. When both bindings carry it, the send compares it instead of
+    // the version, so editor-only edits (a guide, a layer name, a group, a
+    // lock) after approval do not send the email back to review. Null in
+    // bindings stamped before it existed (they keep version semantics).
+    designSig: { type: String, default: null },
   },
   { _id: false }
 );

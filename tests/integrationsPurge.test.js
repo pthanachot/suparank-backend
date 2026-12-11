@@ -427,6 +427,20 @@ describe('Publish rows go with their workspace or org', () => {
     assert.equal(counts.errors, undefined);
   });
 
+  test('a workspace MOVE (keepPublish) drops the GA4/Bing/IndexNow links but keeps every Publish row', async () => {
+    const t = await seedTenant('pubmove');
+    await seedPublishRows(t.orgId, t.ws);
+    const counts = await purge.deleteWorkspaceIntegrations([t.ws._id], {}, { keepPublish: true });
+    assert.deepEqual(await publishOf({ workspaceId: t.ws._id }), PUB_ONE, 'connections, records and jobs follow the workspace');
+    assert.equal(counts.publishConnections, undefined);
+    assert.equal(await MODELS.Ga4SiteLink.countDocuments({ workspaceId: t.ws._id }), 0, 'the org-bound links are still removed');
+  });
+
+  test('the workspace move path passes keepPublish (review: a move deleted Publish connections)', () => {
+    const src = require('fs').readFileSync(require('path').join(__dirname, '../src/controllers/workspaceController.js'), 'utf8');
+    assert.match(src, /\['integrations', \(\) => require\('\.\.\/services\/integrationsPurge'\)\.deleteWorkspaceIntegrations\(\[wsId\], \{\}, \{ keepPublish: true \}\)\]/);
+  });
+
   test('an org delete removes the org\'s rows; another org and a workspace that moved away keep theirs', async () => {
     const a = await seedTenant('puba');
     const b = await seedTenant('pubb');

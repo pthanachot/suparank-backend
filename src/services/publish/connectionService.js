@@ -35,7 +35,8 @@ const { encryptionKeyProblem } = require('../../models/GscConnection');
 const { appUrl } = require('../../config/appUrl');
 const auditService = require('../auditService');
 const { withLock, LockBusyError } = require('../orgLock');
-const { resolveWorkspaceRole } = require('../../middleware/permissions');
+const { resolveWorkspaceRole, isOutsideTenant } = require('../../middleware/permissions');
+const { clientLockBlocks } = require('../clientBilling');
 const { roleHasPermission } = require('../../middleware/orgWideManage');
 const registry = require('./providers');
 const credentials = require('./credentials');
@@ -1081,9 +1082,14 @@ async function assertCanStillManage(payload, user) {
   const forbidden = () => new PublishError(CODES.FORBIDDEN, 'You can no longer manage publishing in this workspace.', { status: 403 });
   const workspace = await Workspace.findOne({ workspaceNumber: Number(payload.workspaceNumber) });
   if (!workspace || String(workspace.organizationId || '') !== String(payload.orgId)) throw forbidden();
-  if (workspace.locked || workspace.clientLocked) throw forbidden();
-  const role = await resolveWorkspaceRole(workspace, user.userId);
-  if (!role || !(await roleHasPermission(role, 'publish', 'manage'))) throw forbidden();
+  if (workspace.locked) throw forbidden();
+  // wl-fix D11: a session pinned to an agency's domain never acts in another org.
+  const tenantOrgId = user.tenantOrgId || null;
+  if (isOutsideTenant(workspace.organizationId, tenantOrgId)) throw forbidden();
+  const role = await resolveWorkspaceRole(workspace, user.userId, { tenantOrgId });
+  // wl-fix D27: a client-billing lock blocks only the external client role, never the agency's staff.
+  if (!role || clientLockBlocks(workspace, role)) throw forbidden();
+  if (!(await roleHasPermission(role, 'publish', 'manage'))) throw forbidden();
   const flag = await FeatureFlag.findOne({ key: 'publish' }).select('enabled implemented').lean();
   if (!flag || !flag.enabled || !flag.implemented) throw new PublishError(CODES.NOT_CONFIGURED);
   return workspace;
@@ -1265,6 +1271,7 @@ module.exports = {
   markNeedsReconnect,
   beginOAuth,
   completeOAuth,
+  _assertCanStillManage: assertCanStillManage, // tests
   beginWordpressAuthorize,
   completeWordpressAuthorize,
   normalizeShop,

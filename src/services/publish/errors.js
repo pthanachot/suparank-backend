@@ -104,7 +104,7 @@ const COPY = {
   [C.AUTH_FAILED]: (p) => `${p} did not accept the sign-in. Check it, or connect the site again.`,
   [C.FORBIDDEN]: (p) => `${p} refused this action. Check that the account can create and publish posts.`,
   [C.SITE_UNREACHABLE]: (p) => `We could not reach ${p === 'The site' ? 'the site' : p}. Try again in a few minutes.`,
-  [C.BLOCKED]: () => 'The site blocked our request. A firewall or security plugin may be in the way. Allow SupaRank, then try again.',
+  [C.BLOCKED]: () => 'The site blocked our request. A firewall or security plugin may be in the way. Allow our requests, then try again.',
   [C.NOT_FOUND]: (p) => `${p} could not find this post. It may have been deleted.`,
   [C.VALIDATION]: (p) => `${p} did not accept the post. Check the fields, then try again.`,
   [C.RATE_LIMITED]: (p) => `${p} asked us to slow down. We will try again shortly.`,

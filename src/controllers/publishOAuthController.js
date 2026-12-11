@@ -29,6 +29,7 @@ function actorOf(req) {
     email: req.user.email || '',
     ip: req.ip || null,
     impersonatedBy: req.user.impersonatedBy || null,
+    tenantOrgId: req.user.tenantOrgId || null, // wl-fix D11: the callback re-check honors the pin
   };
 }
 

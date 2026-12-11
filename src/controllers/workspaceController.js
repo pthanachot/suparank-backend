@@ -651,7 +651,7 @@ async function _rehomeMovedWorkspace(workspace, sourceOrgId, targetOrgId) {
       ? require('../models/Invite').updateMany({ organizationId: sourceOrgId, workspaceIds: wsId }, { $pull: { workspaceIds: wsId } })
       : null)],
     ['rows', () => workspaceRehome.rehomeRows(wsId, targetOrgId, { onError: logErr })],
-    ['integrations', () => require('../services/integrationsPurge').deleteWorkspaceIntegrations([wsId])],
+    ['integrations', () => require('../services/integrationsPurge').deleteWorkspaceIntegrations([wsId], {}, { keepPublish: true })],
   ];
   for (const [name, run] of steps) {
     try {

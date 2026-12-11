@@ -70,13 +70,16 @@ const RICOS_PLUGINS = Object.freeze([
 
 const GUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
-// Member statuses that cannot author a post. OFFLINE is a guest author and is fine.
-const UNSUITABLE_MEMBER_STATUS = new Set(['BLOCKED', 'UNKNOWN', 'PENDING', 'DELETED']);
+// Member statuses that cannot author a post. OFFLINE is a guest author and is
+// fine. UNKNOWN is fine too: the PUBLIC fieldset we list members with returns
+// status as UNKNOWN for every member (Wix List Members reference), so a known
+// APPROVED member is only preferred, never required.
+const UNSUITABLE_MEMBER_STATUS = new Set(['BLOCKED', 'PENDING', 'DELETED']);
 
 const COPY = {
   blogMissing: 'Add the Wix Blog app to this site first.',
   authFailed: 'Wix did not accept this API key and site ID. Check that the key comes from the Wix account that owns the site. Check that the site ID is right.',
-  permission: 'The Wix API key is missing a permission. Give the key access to Wix Blog, Media Manager and Members, then try again.',
+  permission: 'The Wix API key is missing a permission. Give the key access to Wix Blog, Ricos Documents, Media Manager and Members, then try again.',
   membersPermission: 'The Wix API key cannot read site members. Wix needs a site member as the post author. Give the key access to Members, then try again.',
   noMembers: 'This Wix site has no members. Wix needs a site member as the post author. Add a member in Wix, then try again.',
   noAuthor: 'Pick a post author for this Wix site. Open the connection settings and choose a member.',
@@ -1195,7 +1198,8 @@ function cleanSiteUrl(u) {
 function pickMember(members, post) {
   const authorOfPost = str(post && post.memberId);
   if (authorOfPost && (!members || members.some((m) => m && m.id === authorOfPost))) return authorOfPost;
-  const m = (members || []).find(suitableMember);
+  const list = (members || []).filter(suitableMember);
+  const m = list.find((x) => str(x.status).toUpperCase() === 'APPROVED') || list[0];
   return m ? String(m.id) : '';
 }
 
@@ -1546,6 +1550,7 @@ const adapter = {
   __resetTestDeps,
   _internals: {
     liveUrlFrom, splitHtml, fixRicosNodes, localFinalizeHtml, wixError, readCredentials, extractGuid, seoDataFor,
+    pickMember, suitableMember,
     RICOS_PLUGINS, COPY, WARN, WRITE_TIMEOUT_MS, RATE_LIMIT_WAIT_S,
   },
 };

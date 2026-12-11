@@ -314,6 +314,32 @@ describe('verify', () => {
     }
   });
 
+  test('no posts yet: members Wix lists with status UNKNOWN (PUBLIC fieldset) can author; the first one is picked', async () => {
+    // Wix's List Members reference: the PUBLIC fieldset returns status as
+    // UNKNOWN for every member. Refusing UNKNOWN refused every member.
+    const savedPosts = new Map(fake.state.posts);
+    fake.state.posts.clear();
+    try {
+      const listed = calls('GET', '/members/v1/members').length;
+      const out = await wix.verify({ method: 'api_key', fields: { apiKey: fake.state.apiKey, siteId: fake.state.siteId } }, ctx());
+      assert.equal(out.settings.memberId, fake.state.members[0].id);
+      const req = calls('GET', '/members/v1/members').slice(listed)[0];
+      assert.ok(req, 'members were listed');
+    } finally {
+      for (const [k, v] of savedPosts) fake.state.posts.set(k, v);
+    }
+  });
+
+  test('author pick: an existing post\'s author first, then a known APPROVED member, then the first usable one', () => {
+    const { pickMember } = wix._internals;
+    const hidden = { id: '0f0f0f0f-1111-4222-8333-444455556666', status: 'UNKNOWN' };
+    const approved = { id: '1e1e1e1e-1111-4222-8333-444455556666', status: 'APPROVED' };
+    assert.equal(pickMember([hidden, approved], null), approved.id);
+    assert.equal(pickMember([hidden], null), hidden.id);
+    assert.equal(pickMember([hidden, approved], { memberId: hidden.id }), hidden.id);
+    assert.equal(pickMember([{ ...hidden, status: 'BLOCKED' }, { ...approved, status: 'PENDING' }], null), '');
+  });
+
   test('Blog app missing: 428 BLOG_NOT_INSTALLED -> PLAN_REQUIRED', async () => {
     fake.setMode('blog_not_installed');
     const err = await rejectsWith(wix.verify({ method: 'api_key', fields: { apiKey: fake.state.apiKey, siteId: fake.state.siteId } }), CODES.PLAN_REQUIRED);
@@ -343,11 +369,16 @@ describe('healthCheck', () => {
 });
 
 describe('listDestinations', () => {
-  test('categories, tags and members (ids + names; blocked members left out)', async () => {
+  test('categories, tags and members (ids + names; every member Wix lists, since the PUBLIC fieldset hides status)', async () => {
     const out = await wix.listDestinations(conn(), ctx());
     assert.deepEqual(out.categories.map((c) => c.name), ['Running', 'Gear']);
     assert.ok(out.tags.some((t) => t.name === 'trail'));
-    assert.deepEqual(out.members, [{ id: fake.state.members[0].id, name: 'Dana Writer' }]);
+    // Wix returns status UNKNOWN under PUBLIC, so a blocked member cannot be
+    // told apart here; only a status Wix does show (BLOCKED, PENDING, DELETED) is left out.
+    assert.deepEqual(out.members, [
+      { id: fake.state.members[0].id, name: 'Dana Writer' },
+      { id: fake.state.members[1].id, name: 'Blocked Bob' },
+    ]);
     assert.deepEqual(out.authors, out.members);
     for (const c of out.categories) assert.deepEqual(Object.keys(c).sort(), ['id', 'name']);
   });

@@ -14,13 +14,18 @@
  * call signals.capture on every final response. Nothing here logs a header,
  * a body or a URL query string (tokens and passwords travel in them).
  *
- * Test seams (ignored when NODE_ENV === 'production'):
+ * Test seams. Never set any of them in production:
  *   PUBLISH_TEST_ALLOW_LOOPBACK=1  siteFetch may reach 127.0.0.1 / ::1 / localhost.
+ *                                  Ignored when NODE_ENV === 'production'.
  *   PUBLISH_TEST_HOST_MAP          JSON { "blog.example.test": "127.0.0.1:4010" }:
  *                                  siteFetch connects to the mapped address over
  *                                  plain http and sends the original Host header.
- *   PUBLISH_<PROVIDER>_API_BASE    apiBase() override; http allowed outside production.
- *   PUBLISH_MONITOR_URL_OVERRIDES  JSON { "<default url>": "<override url>" } (monitorUrl()).
+ *                                  Ignored when NODE_ENV === 'production'.
+ *   PUBLISH_<PROVIDER>_API_BASE    apiBase() override (also PUBLISH_HUBSPOT_AUTHORIZE_URL,
+ *                                  PUBLISH_WEBFLOW_AUTH_BASE). In production only an
+ *                                  https value is taken, so these still redirect calls.
+ *   PUBLISH_MONITOR_URL_OVERRIDES  JSON { "<default url>": "<override url>" } (monitorUrl());
+ *                                  https only in production.
  *   __setTestDeps({ fetchImpl, resolver, httpRequest, now }).
  */
 

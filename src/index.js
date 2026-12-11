@@ -889,9 +889,12 @@ require('./services/opsAlertChecks').scheduleOpsChecks(cron);
 // Every replica runs these; safety comes from the database (fenced job
 // claims, one running job per site, one health check per connection and
 // round, compare-and-set sync writes, atomic health flips). Kill switches:
-// PUBLISH_JOBS_ENABLED=false stops the queue, the connection health checks
-// and the remote status sync (everything that calls customer sites);
-// PUBLISH_MONITOR_ENABLED=false stops the provider monitor.
+// PUBLISH_JOBS_ENABLED=false stops the background work that calls customer
+// sites: the queue (sends, scheduled go-lives, retries wait), the connection
+// health checks and the remote status sync. Connect, Test connection,
+// destination lists and Refresh still call sites, and new sends still queue.
+// PUBLISH_MONITOR_ENABLED=false stops the provider monitor crons ("Run checks
+// now" still works).
 if (process.env.PUBLISH_JOBS_ENABLED !== 'false') {
   // Queue tick every minute: stale runs swept, due jobs (scheduled go-lives,
   // retries after back-off) run. jobQueue.tick runs one pass at a time.

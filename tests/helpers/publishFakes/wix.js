@@ -523,7 +523,12 @@ async function start(opts = {}) {
       const limit = pagingLimit(query.get('paging.limit'), res, 'paging.limit');
       if (limit == null) return undefined;
       const offset = Number(query.get('paging.offset') || 0);
-      const page = state.members.slice(offset, offset + limit).map(clone);
+      // Like Wix: the default PUBLIC fieldset returns status, privacyStatus and
+      // activityStatus as UNKNOWN; only EXTENDED or FULL show the real values.
+      const sets = query.getAll('fieldsets');
+      const detailed = sets.includes('EXTENDED') || sets.includes('FULL');
+      const page = state.members.slice(offset, offset + limit).map(clone)
+        .map((mem) => (detailed ? mem : { ...mem, status: 'UNKNOWN', privacyStatus: 'UNKNOWN', activityStatus: 'UNKNOWN' }));
       return ok({ members: page, metadata: { count: page.length, offset, total: state.members.length } });
     }
     if (method === 'GET' && (m = /^\/members\/v1\/members\/([^/]+)$/.exec(path))) {

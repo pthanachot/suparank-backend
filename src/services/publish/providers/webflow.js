@@ -37,7 +37,9 @@ const API_VERSION = 'v2';
 const DEFAULT_API_BASE = 'https://api.webflow.com/v2';
 const EU_API_BASE = 'https://api.eu.webflow.com/v2';
 const DEFAULT_AUTH_BASE = 'https://webflow.com';
-const OAUTH_SCOPES = ['sites:read', 'cms:read', 'cms:write', 'assets:write', 'authorized_user:read'];
+// Least privilege (Webflow Marketplace rule): only scopes an endpoint we call needs.
+// GET /token/introspect needs none; /token/authorized_by is never called.
+const OAUTH_SCOPES = ['sites:read', 'cms:read', 'cms:write', 'assets:write'];
 const REQUIRED_SCOPES = ['sites:read', 'cms:read', 'cms:write'];
 const MAX_UPLOAD_BYTES = 4 * 1024 * 1024; // Webflow's image limit
 const MAX_WARNINGS = 10;

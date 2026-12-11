@@ -84,7 +84,8 @@ async function workspaceManagerIds(workspace) {
   const wsRoles = new Map();
   if (assigned.length) {
     const rows = await WorkspaceMember.find({
-      workspaceId: workspace._id, userId: { $in: assigned.map((m) => m.userId) }, status: 'active', locked: { $ne: true },
+      // wl-fix MEM-10: only grants written by the workspace's current org count.
+      workspaceId: workspace._id, organizationId: workspace.organizationId, userId: { $in: assigned.map((m) => m.userId) }, status: 'active', locked: { $ne: true },
     }).select('userId role').lean();
     for (const r of rows) wsRoles.set(String(r.userId), r.role);
   }

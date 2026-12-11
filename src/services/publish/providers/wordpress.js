@@ -1074,7 +1074,7 @@ async function uploadMedia(s, resolved, img, warnings) {
     if (err.code === CODES.AUTH_FAILED) throw err;
     if (err.code === CODES.FORBIDDEN || code === 'rest_cannot_create') {
       s.cannotUpload = true;
-      addWarning(warnings, 'This WordPress user cannot upload images. Images point to SupaRank instead.');
+      addWarning(warnings, 'This WordPress user cannot upload images. Images point to our image storage instead.');
       return null;
     }
     addWarning(warnings, `${imageLabel(img)} could not be uploaded to the site.`);
@@ -1306,7 +1306,7 @@ async function planSeo(s, payload, warnings) {
   }
   if (plugin.id === 'rank-math') return { via: 'rankmath', plugin, values };
   if (plugin.id === 'seo-framework') {
-    addWarning(warnings, 'The SEO Framework needs the SupaRank Connector plugin before we can set SEO fields. They were not sent.');
+    addWarning(warnings, 'The SEO Framework needs the Connector plugin before we can set SEO fields. They were not sent.');
     return { via: 'none', values };
   }
   // Yoast and SEOPress register their keys for core REST. Older Yoast did
@@ -1321,7 +1321,7 @@ async function planSeo(s, payload, warnings) {
     else dropped.push(FIELD_LABELS[field]);
   }
   if (dropped.length) {
-    const hint = plugin.id === 'yoast' ? 'Update Yoast SEO to version 29 or later, or install the SupaRank Connector plugin.' : 'Install the SupaRank Connector plugin to fix this.';
+    const hint = plugin.id === 'yoast' ? 'Update Yoast SEO to version 29 or later, or install the Connector plugin.' : 'Install the Connector plugin to fix this.';
     addWarning(warnings, `${plugin.name} did not let us set the ${dropped.join(' and ')}. ${hint}`);
   }
   if (!Object.keys(keys).length) return { via: 'none', values };

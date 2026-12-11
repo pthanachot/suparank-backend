@@ -941,6 +941,27 @@ async function goLivePhase({ job, q, log, conn, adapter, record, ctx }) {
   };
 }
 
+// Organizations past their grace (wl-fix D5): nothing may keep acting for
+// them on outside sites. winding_down is still inside the grace and runs.
+const ORG_HALTED = new Set(['suspending', 'suspended', 'purging']);
+
+/**
+ * A queued or scheduled job must not go out once its workspace is
+ * downgrade-locked or its org is suspended (code review 2026-12-11): those
+ * jobs were queued before the lock. Fails the job, never retried. A client
+ * billing lock blocks only the client role (D27), so it does not stop jobs.
+ */
+async function assertWorkspaceMayPublish(workspaceId) {
+  const halted = (msg) => new PublishError(CODES.FORBIDDEN, msg, { status: 403, retryable: false });
+  const workspace = workspaceId ? await Workspace.findById(workspaceId).select('locked organizationId').lean() : null;
+  if (!workspace) throw new PublishError(CODES.NOT_FOUND, 'This workspace was deleted.', { retryable: false });
+  if (workspace.locked) throw halted('This workspace is locked, so the publish was stopped.');
+  if (workspace.organizationId) {
+    const org = await require('../../models/Organization').findById(workspace.organizationId).select('lifecycleStatus').lean();
+    if (!org || ORG_HALTED.has(org.lifecycleStatus)) throw halted('This organization is suspended, so the publish was stopped.');
+  }
+}
+
 /**
  * Runs one claimed job (called by jobQueue). `q` is the queue's run
  * context: { log(step, note, ok), markRemoteWrite(sent?) (fenced, throws when
@@ -964,6 +985,7 @@ async function runJob(job, q = {}) {
   const content = await Content.findById(job.contentId).select(RUN_CONTENT_FIELDS).lean();
   if (!content) throw new PublishError(CODES.NOT_FOUND, 'This article was deleted.');
   if (content.locked) throw contentLocked();
+  await assertWorkspaceMayPublish(job.workspaceId || content.workspaceId);
   const record = await PublishRecord.findOne({ contentId: content._id, connectionId: conn._id }).lean();
   const ctx = await connectionService.adapterContext(conn, {
     adapter,
@@ -1504,6 +1526,7 @@ module.exports = {
   MAX_ATTEMPTS,
   enqueueJob,
   runJob,
+  _assertWorkspaceMayPublish: assertWorkspaceMayPublish, // tests
   recordLive,
   onJobFailed,
   onJobLost,

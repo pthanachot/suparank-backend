@@ -778,7 +778,7 @@ describe('SEO fields per plugin', () => {
     fake.setSeo('tsf');
     fake.state.injections.push({ method: 'GET', route: '/', status: 200, json: { namespaces: ['wp/v2', 'autodescription'] }, times: 1 });
     let out = await wp.upsertPost(conn(EDITOR), payload({ images: [], featuredImage: null, html: '<p>x</p>' }), makeCtx());
-    assert.ok(out.warnings.some((w) => /SupaRank Connector/.test(w)));
+    assert.ok(out.warnings.some((w) => /Connector plugin/.test(w)));
     fake.setSeo('tsf', { companion: true });
     out = await wp.upsertPost(conn(EDITOR), payload({ slug: 'tsf-two', images: [], featuredImage: null, html: '<p>x</p>' }), makeCtx());
     const post = fake.state.posts.get(Number(out.remoteId));

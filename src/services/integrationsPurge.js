@@ -194,7 +194,7 @@ async function deleteSiteIntegrations(siteId, counts = {}) {
  * Matches by workspaceId and, while the sites still exist, by siteId too.
  * Never throws.
  */
-async function deleteWorkspaceIntegrations(workspaceIds, counts = {}) {
+async function deleteWorkspaceIntegrations(workspaceIds, counts = {}, { keepPublish = false } = {}) {
   const wsIds = _ids(workspaceIds);
   if (!wsIds.length) return counts;
   const Site = require('../models/Site');
@@ -204,7 +204,9 @@ async function deleteWorkspaceIntegrations(workspaceIds, counts = {}) {
   if (siteIds.length) or.push({ siteId: { $in: siteIds } });
   await _deleteRows(counts, SITE_MODELS, { $or: or });
   await _deleteRows(counts, CLAIM_MODELS, { workspaceId: { $in: wsIds } });
-  await _deleteRows(counts, PUBLISH_MODELS, { workspaceId: { $in: wsIds } });
+  // A workspace MOVE keeps its Publish rows: they follow the workspace to the
+  // new org (connectionService.moveWorkspaceRows). Only deletion purges them.
+  if (!keepPublish) await _deleteRows(counts, PUBLISH_MODELS, { workspaceId: { $in: wsIds } });
   return counts;
 }
 

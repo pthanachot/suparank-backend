@@ -63,7 +63,7 @@ describe('Review #1: scan-wide totals across an engine failure', () => {
     const { before, after } = pair({ latestPerplexityFails: true });
     const changes = computeChanges(after, before, [after, before], OPTS);
     assert.deepEqual(changes.filter((c) => /mentions_(down|up)|^mentions$/.test(c.kind || '')), []);
-    assert.ok(!changes.some((c) => /fewer|gained \d+ new mention/.test(c.detail)), JSON.stringify(changes.map((c) => c.detail)));
+    assert.ok(!changes.some((c) => /fewer|more\)|gained \d+ new mention/.test(c.detail)), JSON.stringify(changes.map((c) => c.detail)));
   });
 
   it('lists no phantom gains when the engine is back (the earlier scan had the failure)', () => {
@@ -79,8 +79,8 @@ describe('Review #1: scan-wide totals across an engine failure', () => {
     after.competitorResults[1].mentions = 6; // HubSpot 4 → 6
     after.competitorResults[2].mentions = 3; // Salesforce 4 → 3
     const changes = computeChanges(after, before, [after, before], OPTS).map((c) => c.detail);
-    assert.ok(changes.includes('HubSpot gained 2 new mentions'), JSON.stringify(changes));
-    assert.ok(changes.includes('Salesforce: 1 fewer mention (4 → 3)'), JSON.stringify(changes));
+    assert.ok(changes.includes('HubSpot mentions: 4 → 6 (2 more)'), JSON.stringify(changes));
+    assert.ok(changes.includes('Salesforce mentions: 4 → 3 (1 fewer)'), JSON.stringify(changes));
   });
 });
 
@@ -173,6 +173,6 @@ describe('Trace round: totals on the dashboard path (merged view)', () => {
     const latest = full('200000000000000000000072', '2026-12-08T02:00:00Z', ok, totals(30, 10));
     const details = run([latest, prev]).map((c) => c.detail);
     assert.ok(details.includes('Pipedrive mentions: 32 → 30 (2 fewer)'), JSON.stringify(details));
-    assert.ok(details.includes('Salesforce: 2 fewer mentions (12 → 10)'), JSON.stringify(details));
+    assert.ok(details.includes('Salesforce mentions: 12 → 10 (2 fewer)'), JSON.stringify(details));
   });
 });

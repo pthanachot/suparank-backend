@@ -829,8 +829,9 @@ const TEXT_ORDER_RULE_DATE = '7 Dec';
 // Scan-wide competitor totals with every spelling of a brand merged
 // (canonicalBrandName + isSameBrand: "HubSpot", "HubSpot CRM" and "HubSpot
 // Sales Hub" are one brand). Retest 3 (T4): the previous scan's stored totals
-// kept split names, so "HubSpot gained 8 new mentions" compared the merged 27
-// with the split 19 while HubSpot went 30 → 27. Memoised per scan object
+// kept split names, so a "HubSpot mentions: 19 → 27" gain compared the merged
+// 27 with the split 19 while HubSpot went 30 → 27. (UX audit H1, Dec 2026:
+// every total reads "before → after (n more/fewer)".) Memoised per scan object
 // (each scan is compared twice in the trend: as latest and as previous).
 // Fix round (VERIFY-1 #1, T3): the stored totals were written before the
 // non-competitor rules, so they still hold review sites ("TechRadar") and
@@ -960,6 +961,13 @@ function pagesNoLongerCited(pages, platformName) {
   return `Your pages ${brandList(pages.map((p) => ({ brandName: p.label })))} are no longer cited on ${platformName}`;
 }
 
+/** "29 → 31 (2 more)", "9 → 7 (2 fewer)" (UX audit H1; the frontend's
+ *  trackerFormat formatCountChange says the same). */
+function countChangeText(from, to) {
+  const d = to - from;
+  return `${from} → ${to} (${d > 0 ? `${d} more` : d < 0 ? `${-d} fewer` : 'no change'})`;
+}
+
 /**
  * The changes between each prompt's current answer and its previous
  * delivered answer, per engine. Retest 3 (T1, D-T1):
@@ -983,9 +991,12 @@ function pagesNoLongerCited(pages, platformName) {
  * Options: `ownBrand` (domain label, for the re-measure and to keep the own
  * brand out of competitor lists), `brandName` (display name for the rule
  * items), `resolveName` (brand → the competitor table's display name).
- * `refreshedIds` (Set, optional): prompts whose current answer came from a
- * single-prompt refresh after the latest full scan; their items carry
- * `fromRefresh: true` (QA retest 2, N22).
+ * `refreshedIds` (Set or Map, optional): prompts whose current answer came
+ * from a single-prompt refresh after the latest full scan; their items carry
+ * `fromRefresh: true` (QA retest 2, N22). UX audit M13 (Dec 2026): a Map
+ * (promptId → ISO time of that single-prompt scan) also adds `refreshedAt`.
+ * `totals` (default true): false leaves out the scan-wide totals block (the
+ * range-changes endpoint: the page derives totals from its table rows).
  * Retest 4 (T1): losses are listed like gains.
  *  - `domain` (the tracker's domain, optional): each answer's own cited
  *    pages are compared (ownCitedPages). A page cited before and not now is
@@ -1003,6 +1014,7 @@ function pagesNoLongerCited(pages, platformName) {
 function computeChanges(latestScan, previousScan, carryScans, {
   activeIds = null, hiddenNames = [], competitorMoves = true, refreshedIds = null,
   ownBrand = null, brandName = null, resolveName = null, domain = null, totalsScan = null,
+  totals = true,
 } = {}) {
   if (!latestScan) return [];
   // The scan whose stored competitorResults are the latest totals (trace
@@ -1056,9 +1068,11 @@ function computeChanges(latestScan, previousScan, carryScans, {
     if (!prevResult) continue;
     // The prompt each item belongs to, so the UI opens the right prompt (two
     // prompts can share a text), and whether a later refresh produced it.
+    const refreshedAt = refreshedIds instanceof Map ? refreshedIds.get(promptId) : null;
     const base = {
       prompt: result.prompt, promptId,
       ...(refreshedIds && refreshedIds.has(promptId) ? { fromRefresh: true } : {}),
+      ...(typeof refreshedAt === 'string' && refreshedAt ? { refreshedAt } : {}),
     };
 
     for (const plat of (result.platforms || [])) {
@@ -1296,7 +1310,7 @@ function computeChanges(latestScan, previousScan, carryScans, {
   // mentions" for every rival (and an engine back from an outage as phantom
   // gains). Competitor totals still compare across the 7 Dec counting-rule
   // change (retest 3); the own total does not (measuredAlike below).
-  if (latestScan.competitorResults && previousScan && previousScan.competitorResults
+  if (totals && latestScan.competitorResults && previousScan && previousScan.competitorResults
       && sameScannedPrompts(totalsOf, previousScan)
       && sameDeliveredAnswers(totalsOf, previousScan)
       && measuredAlike(totalsOf, previousScan, { rule: false })) {
@@ -1316,7 +1330,7 @@ function computeChanges(latestScan, previousScan, carryScans, {
       ownItems.push({
         type: up ? 'gained' : 'lost', kind: up ? 'mentions_up' : 'mentions_down', own: true,
         prompt: brandLabel, fromCount: ownBefore, toCount: ownNow,
-        detail: `${brandLabel} mentions: ${ownBefore} → ${ownNow} (${Math.abs(ownNow - ownBefore)} ${up ? 'more' : 'fewer'})`,
+        detail: `${brandLabel} mentions: ${countChangeText(ownBefore, ownNow)}`,
       });
     }
     for (const comp of currCompList) {
@@ -1328,26 +1342,30 @@ function computeChanges(latestScan, previousScan, carryScans, {
       const citationDelta = comp.citations - prevComp.citations;
       const mentionCounts = { fromCount: prevComp.mentions, toCount: comp.mentions };
       const citationCounts = { fromCount: prevComp.citations, toCount: comp.citations };
+      // UX audit H1 (Dec 2026): one wording for every total, net and always
+      // before → after ("HubSpot mentions: 29 → 31 (2 more)"). "gained 4 new
+      // mentions" hid the before and after, so it could not be checked
+      // against the competitor table. type, kind and the counts are unchanged.
       if (mentionDelta > 0) {
         totalItems.push({
           type: 'competitor', kind: 'mentions', prompt: name, ...mentionCounts,
-          detail: `${name} gained ${mentionDelta} new mention${mentionDelta > 1 ? 's' : ''}`,
+          detail: `${name} mentions: ${countChangeText(prevComp.mentions, comp.mentions)}`,
         });
       } else if (mentionDelta < 0) {
         totalItems.push({
           type: 'competitor', kind: 'mentions_down', prompt: name, ...mentionCounts,
-          detail: `${name}: ${plural(-mentionDelta, 'fewer mention')} (${prevComp.mentions} → ${comp.mentions})`,
+          detail: `${name} mentions: ${countChangeText(prevComp.mentions, comp.mentions)}`,
         });
       }
       if (citationDelta > 0) {
         totalItems.push({
           type: 'competitor', kind: 'citations', prompt: name, ...citationCounts,
-          detail: `${name} gained ${citationDelta} new citation${citationDelta > 1 ? 's' : ''}`,
+          detail: `${name} citations: ${countChangeText(prevComp.citations, comp.citations)}`,
         });
       } else if (citationDelta < 0) {
         totalItems.push({
           type: 'competitor', kind: 'citations_down', prompt: name, ...citationCounts,
-          detail: `${name}: ${plural(-citationDelta, 'fewer citation')} (${prevComp.citations} → ${comp.citations})`,
+          detail: `${name} citations: ${countChangeText(prevComp.citations, comp.citations)}`,
         });
       }
     }
@@ -1396,6 +1414,29 @@ function previousResultMap(latestScan, previousScan, carryScans, refreshedIds = 
 }
 
 /**
+ * Prompts whose current answer came from a single-prompt scan after
+ * `latestScan` (a full scan): promptId → that scan's completedAt (ISO). A
+ * Map, so `.has` / `.size` work like the Set it replaced (UX audit M13: the
+ * change rows say "From a single-prompt scan, Dec 9, 10:12 AM").
+ */
+function refreshedPromptTimes(carryScans, latestScan, activeIds = null) {
+  const refreshed = new Map();
+  const seen = new Set();
+  for (const scan of carryScans || []) {
+    for (const r of scan.results || []) {
+      const pid = r.promptId?.toString();
+      if (!pid || seen.has(pid) || (activeIds && !activeIds.has(pid)) || !promptDelivered(r)) continue;
+      seen.add(pid);
+      if (scan.trigger === 'single' && scan.completedAt > latestScan.completedAt) {
+        const at = scan.completedAt instanceof Date ? scan.completedAt.toISOString() : new Date(scan.completedAt).toISOString();
+        refreshed.set(pid, at);
+      }
+    }
+  }
+  return refreshed;
+}
+
+/**
  * "Changes since last scan" (QA retest 2 N22, Retest 3 T1/T10): the current
  * state (each active prompt's latest delivered answer, single refreshes
  * included: `effective`, buildEffectiveScan over `carryScans`) against each
@@ -1409,16 +1450,7 @@ function currentStateChanges(latestScan, previousScan, carryScans, effective, {
   activeIds = null, hiddenNames = [], ownBrand = null, brandName = null, resolveName = null, domain = null,
 } = {}) {
   if (!latestScan) return [];
-  const refreshedIds = new Set();
-  const seen = new Set();
-  for (const scan of carryScans || []) {
-    for (const r of scan.results || []) {
-      const pid = r.promptId?.toString();
-      if (!pid || seen.has(pid) || (activeIds && !activeIds.has(pid)) || !promptDelivered(r)) continue;
-      seen.add(pid);
-      if (scan.trigger === 'single' && scan.completedAt > latestScan.completedAt) refreshedIds.add(pid);
-    }
-  }
+  const refreshedIds = refreshedPromptTimes(carryScans, latestScan, activeIds);
   const currentView = effective
     ? { results: effective.results, completedAt: latestScan.completedAt, competitorResults: latestScan.competitorResults }
     : latestScan;
@@ -5878,6 +5910,115 @@ const getScanDetails = async (req, res) => {
   }
 };
 
+// ─── GET /:wn/ai-tracker[/monitors/:monitorId]/changes?from=ID&to=ID ─────────
+// UX audit H2 (Dec 2026): "What changed" for any comparison the dashboard's
+// range picker makes, not only the last scan against the one before. The
+// per-answer changes between two FULL scans of this tracker, by the same
+// computeChanges the dashboard uses:
+//  - start: the monitor as it stood right after `from` (each active prompt's
+//    latest delivered answer at or before it, buildEffectiveScan);
+//  - end: as it stood right after `to`; when `to` is the newest full scan,
+//    the current state instead (later single-prompt scans included), which is
+//    what the dashboard's cards and tables show for that range.
+// Scan-wide totals are left out (`totals: false`): the page derives brand
+// totals from its competitor table rows, so the two always agree (H1).
+// Bounded like scan-details: a 90-day window before `from`, at most 200
+// scans, and answer text read only for the scans the two views use.
+// Response: { from: { scanId, date }, to: { scanId, date }, changes }.
+const getRangeChanges = async (req, res) => {
+  try {
+    const workspace = req.workspace;
+    const from = typeof req.query.from === 'string' ? req.query.from : '';
+    const to = typeof req.query.to === 'string' ? req.query.to : '';
+    if (!from || !to) return res.status(400).json({ error: 'from and to scan ids are required' });
+    if (!isValidObjectId(from) || !isValidObjectId(to)) return res.status(400).json({ error: 'Invalid scan id' });
+    if (from === to) return res.status(400).json({ error: 'Pick two different scans' });
+
+    const tracker = req.params.monitorId
+      ? await resolveMonitor(req, workspace, res)
+      : await resolveTracker(workspace, res);
+    if (!tracker) return; // already answered
+
+    const [fromScan, toScan] = await Promise.all([
+      AiTrackerScan.findOne({ _id: from, trackerId: tracker._id, status: 'ready', ...FULL_SCAN }).select('_id completedAt').lean(),
+      AiTrackerScan.findOne({ _id: to, trackerId: tracker._id, status: 'ready', ...FULL_SCAN }).select('_id completedAt').lean(),
+    ]);
+    if (!fromScan || !toScan || !fromScan.completedAt || !toScan.completedAt) {
+      return res.status(404).json({ error: 'Scan not found' });
+    }
+    if (fromScan.completedAt >= toScan.completedAt) {
+      return res.status(400).json({ error: 'The first scan must be earlier than the second' });
+    }
+
+    const newestFull = await AiTrackerScan.findOne({ trackerId: tracker._id, status: 'ready', ...FULL_SCAN })
+      .sort({ completedAt: -1 }).select('_id').lean();
+    const toIsNewest = !!newestFull && String(newestFull._id) === String(toScan._id);
+
+    const prompts = await AiTrackerPrompt.find({ trackerId: tracker._id }).select('_id active locked').lean();
+    const activeIds = new Set(prompts.filter((p) => p.active !== false && !p.locked).map((p) => p._id.toString()));
+    const hidden = Array.isArray(tracker.dismissedCompetitors) ? tracker.dismissedCompetitors : [];
+    const ownBrand = extractBrand(tracker.domain);
+    const windowStart = new Date(fromScan.completedAt.getTime() - 90 * 24 * 60 * 60 * 1000);
+    const history = await AiTrackerScan.find({
+      trackerId: tracker._id, status: 'ready',
+      completedAt: toIsNewest ? { $gte: windowStart } : { $gte: windowStart, $lte: toScan.completedAt },
+    }).sort({ completedAt: -1 }).limit(200).select(SCAN_WITHOUT_ANSWERS).lean();
+
+    // The scans each view reads (each active prompt's latest delivered answer
+    // at or before the moment): only these get their answer text (the
+    // re-measure across the counting-rule change needs it) and are normalized.
+    const sourcesAt = (atOrBefore) => {
+      const sources = new Set();
+      const seen = new Set();
+      for (const s of history) {
+        if (atOrBefore && (!s.completedAt || s.completedAt > atOrBefore)) continue;
+        for (const r of s.results || []) {
+          const pid = r.promptId?.toString();
+          if (!pid || seen.has(pid) || !activeIds.has(pid) || !promptDelivered(r)) continue;
+          seen.add(pid);
+          sources.add(s);
+        }
+      }
+      return sources;
+    };
+    const endAt = toIsNewest ? null : toScan.completedAt;
+    const read = new Set([...sourcesAt(fromScan.completedAt), ...sourcesAt(endAt)]);
+    await patchAnswers([...read], new Set([...read].map((s) => String(s._id))));
+    normalizeScans([...read], ownBrand);
+
+    const startView = buildEffectiveScan(history, activeIds, ownBrand, hidden, { atOrBefore: fromScan.completedAt });
+    const endView = buildEffectiveScan(history, activeIds, ownBrand, hidden, endAt ? { atOrBefore: endAt } : {});
+    let changes = [];
+    if (startView && endView) {
+      const resolveName = tableNameResolver((endView.competitorResults || []).filter((c) => !c.isOwn).map((c) => c.name));
+      // Prompts whose end answer came from a single-prompt scan after `to`
+      // (only when `to` is the newest full scan): "From a single-prompt scan".
+      const refreshedIds = toIsNewest
+        ? refreshedPromptTimes(history, { completedAt: toScan.completedAt }, activeIds)
+        : null;
+      changes = computeChanges(
+        { results: endView.results, completedAt: toScan.completedAt },
+        { results: startView.results, completedAt: fromScan.completedAt },
+        null,
+        {
+          activeIds, hiddenNames: hidden, refreshedIds, ownBrand,
+          brandName: brandDisplayName(endView.results, tracker.domain), resolveName, domain: tracker.domain,
+          totals: false,
+        },
+      );
+    }
+
+    res.json({
+      from: { scanId: String(fromScan._id), date: fromScan.completedAt.toISOString() },
+      to: { scanId: String(toScan._id), date: toScan.completedAt.toISOString() },
+      changes,
+    });
+  } catch (err) {
+    console.error('getRangeChanges error:', err.message);
+    res.status(500).json({ error: 'Failed to fetch changes' });
+  }
+};
+
 // ─── Rec 11: "Track this keyword" — content-scoped opt-in tracking ─────────
 // Links a content's primary keyword (+ up to 2 stored fanout queries) to the
 // workspace's AiTracker as ordinary prompts, which the weekly scheduler then
@@ -6384,6 +6525,7 @@ module.exports = {
   dismissMonitorSuggestedCompetitor,
   // Shared (works for both legacy and multi-monitor via req.params.monitorId)
   getScanDetails,
+  getRangeChanges,
   // Report layer (client report "What's next" section, reportService):
   // pure function of a prompt's scan result vs its previous result —
   // safe to call at snapshot-generation time, no req/res involved.
@@ -6409,4 +6551,6 @@ module.exports.__test = {
   currentStateChanges, trendPointChanges, generateActionItems, carryAnchorOf,
   // UX audit (score lane, D1/D2)
   computePlatformStats, monitorVisibilities, legacySubjectOnlyScanIds,
+  // UX audit (changes lane): H1 wording, M13 refreshedAt
+  countChangeText, refreshedPromptTimes,
 };

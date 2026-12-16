@@ -109,12 +109,12 @@ describe('Retest 4 T1: scan 1, losses are listed alongside gains', () => {
       'own declined/citation_lost: Your page pipedrive.com/ is no longer cited on ChatGPT',
       'own lost/mentions_down: Pipedrive mentions: 32 → 30 (2 fewer)',
       '--- competitor/entered: New in the Perplexity answer: Nutshell',
-      '--- competitor/mentions: HubSpot gained 5 new mentions',
-      '--- competitor/mentions_down: Zoho: 1 fewer mention (14 → 13)',
-      '--- competitor/mentions_down: Salesforce: 2 fewer mentions (12 → 10)',
-      '--- competitor/citations_down: Salesforce: 1 fewer citation (2 → 1)',
-      '--- competitor/mentions_down: Copper: 1 fewer mention (3 → 2)',
-      '--- competitor/mentions_down: Bitrix24: 1 fewer mention (2 → 1)',
+      '--- competitor/mentions: HubSpot mentions: 20 → 25 (5 more)',
+      '--- competitor/mentions_down: Zoho mentions: 14 → 13 (1 fewer)',
+      '--- competitor/mentions_down: Salesforce mentions: 12 → 10 (2 fewer)',
+      '--- competitor/citations_down: Salesforce citations: 2 → 1 (1 fewer)',
+      '--- competitor/mentions_down: Copper mentions: 3 → 2 (1 fewer)',
+      '--- competitor/mentions_down: Bitrix24 mentions: 2 → 1 (1 fewer)',
     ]);
     // Close is hidden: neither its fall nor its name is listed.
     assert.ok(!changes.some((c) => /Close/.test(c.detail)));
@@ -196,8 +196,8 @@ describe('Retest 4 T1: scan 2, a new own page and small competitor falls', () =>
     const changes = computeChanges(after, before, [after, before], OPTS);
     assert.deepEqual(lines(changes), [
       'own new_citation: New citation from https://www.pipedrive.com/en/crm/solutions/crm-tool',
-      '--- competitor/mentions_down: Readyplanet R-CRM: 1 fewer mention (4 → 3)',
-      '--- competitor/mentions_down: Wisible: 1 fewer mention (4 → 3)',
+      '--- competitor/mentions_down: Readyplanet R-CRM mentions: 4 → 3 (1 fewer)',
+      '--- competitor/mentions_down: Wisible mentions: 4 → 3 (1 fewer)',
     ]);
     // An unchanged own total is no item.
     assert.ok(!changes.some((c) => c.kind === 'mentions_up' || c.kind === 'mentions_down' && c.own));
@@ -264,7 +264,7 @@ describe('Retest 4 T1: edge cases', () => {
     for (const r of before.results) for (const p of r.platforms) p.rankMethod = undefined;
     const changes = computeChanges(after, before, [after, before], OPTS);
     assert.ok(!changes.some((c) => c.kind === 'mentions_down' && c.own));
-    assert.ok(changes.some((c) => c.detail === 'Salesforce: 2 fewer mentions (12 → 10)'));
+    assert.ok(changes.some((c) => c.detail === 'Salesforce mentions: 12 → 10 (2 fewer)'));
   });
 
   it('an own total that rose is an own "more mentions" item', () => {

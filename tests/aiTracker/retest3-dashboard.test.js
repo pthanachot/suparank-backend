@@ -147,8 +147,8 @@ describe('T1: the change list after the first scan under the text-order rule', (
       '--- competitor/entered: New in the ChatGPT answer: HubSpot and Salesforce',
       // Retest 4 (T1): a fall is listed like a gain. Across the rule change
       // the own total (10 → 8) is not: the rule items above say why.
-      '--- competitor/mentions_down: HubSpot: 3 fewer mentions (30 → 27)',
-      '--- competitor/mentions: Zoho gained 2 new mentions',
+      '--- competitor/mentions_down: HubSpot mentions: 30 → 27 (3 fewer)',
+      '--- competitor/mentions: Zoho mentions: 5 → 7 (2 more)',
     ]);
     const rank = changes[0];
     assert.deepEqual([rank.fromRank, rank.toRank, rank.toRankTotal, rank.platform, rank.promptId], [1, 2, 7, 'Perplexity', P_CRM]);
@@ -424,7 +424,7 @@ describe('Fix round (VERIFY-1 #1, #2, #6)', () => {
     };
     assert.deepEqual(mergedCompetitorTotals(curr, OWN).map((c) => c.name), ['HubSpot', 'Zoho']);
     const changes = computeChanges(curr, prev, [curr, prev], { ownBrand: OWN });
-    assert.deepEqual(changes.map((c) => c.detail), ['Zoho gained 2 new mentions']);
+    assert.deepEqual(changes.map((c) => c.detail), ['Zoho mentions: 2 → 4 (2 more)']);
     // A scan without brand lists (legacy) keeps its names, review sites aside.
     const legacy = { results: result([plat('chatgpt', { mentioned: true })]), competitorResults: [{ name: 'Gmail', mentions: 1 }, { name: 'G2', mentions: 1 }] };
     assert.deepEqual(mergedCompetitorTotals(legacy, OWN).map((c) => c.name), ['Gmail']);

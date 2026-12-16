@@ -23,6 +23,7 @@ const Workspace = require('../../src/models/Workspace');
 const AiTracker = require('../../src/models/AiTracker');
 const AiTrackerPrompt = require('../../src/models/AiTrackerPrompt');
 const AiTrackerCompetitor = require('../../src/models/AiTrackerCompetitor');
+const AiTrackerScan = require('../../src/models/AiTrackerScan');
 const Content = require('../../src/models/Content');
 const aiTrackerController = require('../../src/controllers/aiTrackerController');
 
@@ -137,6 +138,14 @@ describe('monitor-scoped probes: tenant B context × tenant A monitorId', () => 
     assertNoLeak(res, leakFingerprints);
   });
 
+  probe('getRangeChanges: foreign monitorId', async () => {
+    const from = new mongoose.Types.ObjectId().toString();
+    const to = new mongoose.Types.ObjectId().toString();
+    const res = await run('getRangeChanges', { query: { from, to } });
+    assert.equal(res.statusCode, 404);
+    assertNoLeak(res, leakFingerprints);
+  });
+
   probe('getPromptHistory: foreign monitorId', async () => {
     const res = await run('getPromptHistory', { params: { promptId: String(A.prompt._id) } });
     assert.equal(res.statusCode, 404);
@@ -237,6 +246,19 @@ describe('legacy-route probes: tenant B workspace × foreign child ids', () => {
   probe('refreshPrompt legacy: foreign promptId', async () => {
     const res = await runLegacy('refreshPrompt', { params: { promptId: A.prompt._id.toString() } });
     assert.equal(res.statusCode, 404, 'workspace check must reject (controller :2617)');
+  });
+
+  probe('getRangeChanges legacy: foreign scan ids', async () => {
+    // Two ready full scans of tenant A, asked for from tenant B's workspace.
+    const mk = (at) => AiTrackerScan.create({
+      trackerId: A.tracker._id, status: 'ready', trigger: 'manual', completedAt: at,
+      results: [{ promptId: A.prompt._id, prompt: 'tenant A secret prompt', platforms: [{ platformId: 'chatgpt', mentioned: true }] }],
+    });
+    const s1 = await mk(new Date(Date.now() - 2 * 3600_000));
+    const s2 = await mk(new Date(Date.now() - 3600_000));
+    const res = await runLegacy('getRangeChanges', { query: { from: s1._id.toString(), to: s2._id.toString() } });
+    assert.equal(res.statusCode, 404);
+    assertNoLeak(res, leakFingerprints);
   });
 
   probe('legacy updatePrompt: foreign promptId', async () => {

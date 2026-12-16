@@ -82,6 +82,8 @@ router.post('/:workspaceNumber/ai-tracker/setup', ...rwrAiTracker, requirePermis
 
 // Historical scan details (shared handler — resolves legacy vs multi-monitor via req.params.monitorId)
 router.get('/:workspaceNumber/ai-tracker/scan-details', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getScanDetails);
+// UX audit H2: per-answer changes between two full scans (the range picker).
+router.get('/:workspaceNumber/ai-tracker/changes', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getRangeChanges);
 
 // Scan status & trigger
 router.get('/:workspaceNumber/ai-tracker/scan', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getScanStatus);
@@ -132,6 +134,7 @@ router.delete('/:workspaceNumber/ai-tracker/monitors/:monitorId', ...rwrAiTracke
 
 // Monitor-scoped historical scan details
 router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/scan-details', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getScanDetails);
+router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/changes', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getRangeChanges);
 // QA S6: a prompt's earlier answers, one entry per scan, newest first.
 router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptId/history', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getPromptHistory);
 

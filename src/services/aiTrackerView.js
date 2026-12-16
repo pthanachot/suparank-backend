@@ -9,6 +9,7 @@
 const {
   aggregateCompetitors, isSameBrand, extractBrand, canonicalBrandName,
   isNonCompetitorBrand, isPublisherName, isSourceSiteName, rankByAnswerText, ownMentionStats, preferDisplayName,
+  answerMentionSpans,
 } = require('./aiTrackerScanEngine');
 
 /**
@@ -268,6 +269,42 @@ function remeasurePlatform(plat, targetBrand) {
 }
 
 /**
+ * UX audit (Dec 2026, H8): the measured mention spans of one served answer
+ * (answerMentionSpans), for the answer highlights. `plat.brandRanking` must be
+ * the list the serializer maps one-to-one (normalized on read), so each
+ * span's `b` indexes the served brandRanking. `resolveName` (optional) is the
+ * serializer's display-name resolver: the served spelling is searched too.
+ * [] for an errored answer, no text, or nothing to find. Memoized per answer
+ * text + list + names in a bounded map (polling re-serves the same answers).
+ */
+const spanMemo = new Map(); // answer text → Map(list signature → spans)
+function mentionSpansOf(plat, ownBrand, resolveName = null) {
+  if (!plat || plat.error) return [];
+  const text = typeof plat.aiResponse === 'string' ? plat.aiResponse : '';
+  if (!text.trim()) return [];
+  const list = Array.isArray(plat.brandRanking) ? plat.brandRanking : [];
+  if (list.length === 0 && !ownBrand) return [];
+  const altNames = list.map((b) => (
+    b && !b.isTargetBrand && typeof b.brandName === 'string' && typeof resolveName === 'function' ? resolveName(b.brandName) : null
+  ));
+  let sig = `${ownBrand || ''}`;
+  list.forEach((b, i) => { sig += `\u0003${b && b.isTargetBrand ? 1 : 0}${b ? b.brandName : ''}\u0002${altNames[i] || ''}`; });
+  let perText = spanMemo.get(text);
+  if (perText === undefined) {
+    if (spanMemo.size >= ANSWER_MEMO_LIMIT) spanMemo.clear();
+    perText = new Map();
+    spanMemo.set(text, perText);
+  }
+  let spans = perText.get(sig);
+  if (spans === undefined) {
+    if (perText.size >= 20) perText.clear();
+    spans = answerMentionSpans(text, list, ownBrand, { altNames });
+    perText.set(sig, spans);
+  }
+  return spans.map((s) => ({ ...s }));
+}
+
+/**
  * One display name per brand for every name the API serves (QA retest 3,
  * T4): the canonical name ("Zoho CRM" → "Zoho"), mapped onto the first of
  * `tableNames` (the monitor's competitor table) that is the same brand, so a
@@ -391,4 +428,6 @@ module.exports = {
   normalizePlatformBrands, normalizeScansInPlace, remeasurePlatform, brandNameResolver,
   // QA retest 4 (T3, review round #4).
   rankBasisDiffers,
+  // UX audit (H8): mention spans for the answer highlights.
+  mentionSpansOf,
 };

@@ -682,6 +682,9 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
         ...realRankOf(pl),
         ownSubjectOnly: pl.ownSubjectOnly === true,
         aiResponse: pl.aiResponse || null,
+        // UX audit (H8): where each brand is named in aiResponse (offsets;
+        // `b` indexes brandRanking above), for the answer highlights.
+        mentions: aiTrackerView.mentionSpansOf(pl, ownBrand, resolveName),
         sentiment: pl.sentiment || null,
         sentimentScore: pl.sentimentScore ?? null,
         error: pl.error || false,
@@ -6069,6 +6072,8 @@ const getScanDetails = async (req, res) => {
         ...realRankOf(pl),
         ownSubjectOnly: pl.ownSubjectOnly === true,
         aiResponse: pl.aiResponse || '',
+        // UX audit (H8): mention spans into aiResponse (see formatTrackedPrompts).
+        mentions: aiTrackerView.mentionSpansOf(pl, ownBrand, resolveName),
         sentiment: pl.sentiment || null,
         sentimentScore: pl.sentimentScore ?? null,
         error: pl.error || false,
@@ -6286,6 +6291,8 @@ const getPromptHistory = async (req, res) => {
           sentiment: pl.sentiment || null,
           sentimentScore: pl.sentimentScore ?? null,
           aiResponse: pl.aiResponse || '',
+          // UX audit (H8): mention spans into aiResponse (see formatTrackedPrompts).
+          mentions: aiTrackerView.mentionSpansOf(pl, ownBrand, resolveName),
           citedUrls: pl.citedUrls || [],
           fanoutQueries: pl.fanoutQueries || [],
           brandRanking: (pl.brandRanking || []).map((b) => ({
@@ -6298,6 +6305,10 @@ const getPromptHistory = async (req, res) => {
           error: !!pl.error,
           analysisDegraded: !!pl.analysisDegraded,
           modelVariant: pl.modelVariant || null,
+          // Served on the dashboard and scan details already; the answer
+          // view reads them here too (place badges need text-order ranks).
+          ...(pl.rankMethod ? { rankMethod: pl.rankMethod } : {}),
+          ...(pl.fanoutUnavailable ? { fanoutUnavailable: true } : {}),
         })),
       });
       if (entries.length >= limit) break;

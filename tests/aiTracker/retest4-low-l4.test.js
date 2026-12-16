@@ -134,12 +134,15 @@ describe('N15: the notification names the top change; a refresh has its own word
       platforms: [answer('chatgpt', ['HubSpot', 'Pipedrive*', 'Salesforce']), answer('perplexity', ['HubSpot', 'Zoho']), { platformId: 'gemini', error: 'timeout' }],
     };
     const n = singleRefreshNotice('Pipedrive AI Visibility', result);
-    assert.equal(n.title, 'Refresh finished: best CRM software for sales teams');
-    assert.match(n.body, /^“Pipedrive AI Visibility”: “best CRM software for sales teams” was checked again\. Score \d+\/100 on 2 of 3 engines\.$/);
-    assert.ok(!/scan finished/i.test(n.title));
+    // UX audit M12: the verb is "Scan" (it was "Refresh finished: …").
+    assert.equal(n.title, 'Scan finished: best CRM software for sales teams');
+    assert.match(n.body, /^“Pipedrive AI Visibility”: “best CRM software for sales teams” was scanned again\. Score \d+\/100 on 2 of 3 engines\.$/);
+    // Never the full scan's title: it names the prompt.
+    assert.notEqual(n.title, 'AI Tracker scan finished');
+    assert.ok(!/refresh/i.test(n.title + n.body));
     assert.ok(!n.body.includes('—'));
     const long = singleRefreshNotice('M', { prompt: 'which CRM software is best for a sales team of twenty people that sells B2B software subscriptions', platforms: [] });
-    assert.ok(long.title.length <= 'Refresh finished: '.length + 60, long.title);
+    assert.ok(long.title.length <= 'Scan finished: '.length + 60, long.title);
     assert.ok(long.title.endsWith('…'));
   });
 });

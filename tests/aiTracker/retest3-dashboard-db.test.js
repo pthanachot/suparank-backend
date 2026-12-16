@@ -264,18 +264,36 @@ describe('POST competitors refuses the own brand and second spellings (R13/R14)'
 
 describe('GET monitors and scan status (UX4/UX5)', () => {
   it('monitor cards carry the score; scan status carries per-prompt progress while running', { timeout: 30_000 }, async () => {
-    const { ws, tracker, latest } = await seedReportMonitor();
+    const { ws, tracker, old, latest } = await seedReportMonitor();
     // UX audit (D1): a recorded score counts only at the current score version.
     await AiTrackerScan.updateOne({ _id: latest._id }, { $set: { recorded: { visibility: 61, scoreVersion: 2 } } });
+    await AiTrackerScan.updateOne({ _id: old._id }, { $set: { recorded: { visibility: 65, scoreVersion: 2 } } });
     const empty = await AiTracker.create({ workspaceId: ws._id, domain: 'example.com', name: 'No scans yet', defaultModels: ['chatgpt'] });
     const list = await call(controller.listMonitors, { workspace: ws });
     const byId = new Map(list.body.monitors.map((m) => [m.id, m]));
     assert.equal(byId.get(tracker._id.toString()).visibility, 61);
     assert.equal(byId.get(empty._id.toString()).visibility, null);
+    // UX audit M17: the card's score trend (recorded, oldest first) and its
+    // freshness inputs; additive fields.
+    const card = byId.get(tracker._id.toString());
+    assert.deepEqual([card.scoreHistory, card.visibilityDelta], [[65, 61], -4]);
+    assert.deepEqual([byId.get(empty._id.toString()).scoreHistory, byId.get(empty._id.toString()).visibilityDelta], [[], null]);
+    assert.equal(typeof card.scheduled, 'boolean');
+    assert.equal(card.scanCadence, card.scheduled ? 'weekly' : 'manual');
+    assert.deepEqual([card.nextScanAt, card.scanError, card.scanPromptsDone, card.scanPromptsTotal], [null, null, null, null]);
+    // At most 8 points, newest last.
+    for (let i = 0; i < 9; i++) {
+      await AiTrackerScan.create({ trackerId: empty._id, status: 'ready', trigger: 'refresh_all', startedAt: new Date(Date.now() - (20 - i) * 3600_000), completedAt: new Date(Date.now() - (20 - i) * 3600_000), recorded: { visibility: 40 + i, scoreVersion: 2 }, results: [] });
+    }
+    const capped = (await call(controller.listMonitors, { workspace: ws })).body.monitors.find((m) => m.id === empty._id.toString());
+    assert.deepEqual(capped.scoreHistory, [41, 42, 43, 44, 45, 46, 47, 48]);
+    assert.equal(capped.visibilityDelta, 1);
     // A scan from before scores were recorded: computed from its answers.
     await AiTrackerScan.updateOne({ _id: latest._id }, { $unset: { recorded: 1 } });
     const legacy = await call(controller.listMonitors, { workspace: ws });
     assert.ok(Number.isFinite(legacy.body.monitors.find((m) => m.id === tracker._id.toString()).visibility));
+    // M17: no trend when the newest full scan has no recorded score.
+    assert.deepEqual(legacy.body.monitors.find((m) => m.id === tracker._id.toString()).scoreHistory, []);
 
     const startedAt = new Date();
     await AiTracker.updateOne({ _id: tracker._id }, { $set: { scanStatus: 'scanning', scanPromptsDone: 2, scanPromptsTotal: 5, scanStartedAt: startedAt } });
@@ -327,7 +345,7 @@ describe('Fix round (VERIFY-1 #7, VERIFY-3 #5, #7)', () => {
       workspaceId: ws._id, domain: 'suparank.com', name: `Pending ${wsCounter}`, defaultModels: ['chatgpt'], scanStatus: 'ready',
       scanPromptsDone: 5, scanPromptsTotal: 5, scanStartedAt: new Date(Date.now() - 60 * 60 * 1000),
     });
-    await AiTrackerPrompt.create({ trackerId: tracker._id, prompt: 'first prompt', models: ['chatgpt'] });
+    const first = await AiTrackerPrompt.create({ trackerId: tracker._id, prompt: 'first prompt', models: ['chatgpt'] });
     let seen = null;
     const realUpdate = AiTracker.findByIdAndUpdate.bind(AiTracker);
     AiTracker.findByIdAndUpdate = async (id, update, ...rest) => {
@@ -340,7 +358,13 @@ describe('Fix round (VERIFY-1 #7, VERIFY-3 #5, #7)', () => {
     } finally {
       AiTracker.findByIdAndUpdate = realUpdate;
     }
-    assert.deepEqual([seen.scanPromptsDone, seen.scanPromptsTotal, seen.scanStartedAt], [null, null, null]);
+    // UX audit H6: the old "5 of 5" is replaced by THIS run's start ("0 of 1
+    // prompts", its prompt queued, no engine counts), not by nulls (which
+    // showed "0%" until the engine reached step 6).
+    assert.deepEqual([seen.scanPromptsDone, seen.scanPromptsTotal], [0, 1]);
+    assert.ok(seen.scanStartedAt instanceof Date);
+    assert.deepEqual(seen.scanPromptIds.map(String), [first._id.toString()]);
+    assert.deepEqual(seen.platformStatuses, []);
     for (let i = 0; i < 300; i++) {
       const t = await AiTracker.findById(tracker._id).lean();
       if (!['pending', 'scanning'].includes(t.scanStatus)) break;

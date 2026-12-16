@@ -155,7 +155,7 @@ describe('U17 on the real ledger: a member spending their own free credits (the 
 
   it('feature=tracker, editor and keywords split the rest', async () => {
     const t = await history(owner, { orgId: orgId.toString(), feature: 'tracker' });
-    assert.deepEqual(t.items.map((i) => i.label).sort(), ['AI Tracker scan (5 prompts)', 'AI Tracker single refresh']);
+    assert.deepEqual(t.items.map((i) => i.label).sort(), ['AI Tracker scan (5 prompts)', 'AI Tracker single-prompt scan']);
     const e = await history(owner, { orgId: orgId.toString(), feature: 'editor' });
     assert.deepEqual(e.items.map((i) => i.label), ['Editor AI command']);
     const k = await history(owner, { orgId: orgId.toString(), feature: 'keywords' });

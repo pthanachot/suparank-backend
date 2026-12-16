@@ -2245,7 +2245,7 @@ function competitorChangeWords(c) {
 }
 
 /**
- * Retest 4 (N15): a single-prompt refresh's notification. "Refresh finished:
+ * Retest 4 (N15): a single-prompt scan's notification. "Scan finished:
  * best CRM software for sales teams" and "Score 58/100 on 3 of 4 engines."
  * (the prompt's score over the engines that answered).
  */
@@ -2261,7 +2261,7 @@ function singleRefreshNotice(name, result) {
   const promptText = truncateWords(result?.prompt || 'your prompt', 80);
   const platforms = Array.isArray(result?.platforms) ? result.platforms : [];
   const answered = platforms.filter((p) => p && !p.error);
-  const parts = [`“${name}”: “${promptText}” was checked again.`];
+  const parts = [`“${name}”: “${promptText}” was scanned again.`];
   if (answered.length > 0) {
     // UX audit (D2): a prompt that names the brand only as the subject of
     // the question has no score.
@@ -2274,7 +2274,23 @@ function singleRefreshNotice(name, result) {
   } else {
     parts.push('Open it to see what changed.');
   }
-  return { title: `Refresh finished: ${truncateWords(result?.prompt || 'your prompt', 60)}`, body: parts.join(' ') };
+  return { title: `Scan finished: ${truncateWords(result?.prompt || 'your prompt', 60)}`, body: parts.join(' ') };
+}
+
+/**
+ * UX audit H6: where a scan notification takes the reader. Every link opens
+ * the monitor (`?monitor=<id>`, unchanged for old frontends). A delivered
+ * one-prompt scan adds `&prompt=<id>`; a delivered full scan the user started
+ * ('refresh_all') adds `#ait-changes`, which opens "Changes since last scan".
+ * A first scan (trigger 'manual': setup or its free re-run) has nothing to
+ * compare with, and a failed run opens the monitor so it can be scanned again.
+ */
+function scanReadyLink({ workspaceNumber, trackerId, trigger, nothingDelivered, singlePromptId }) {
+  if (!workspaceNumber) return '';
+  const base = `/workspace/${workspaceNumber}/ai-tracker?monitor=${trackerId}`;
+  if (nothingDelivered) return base;
+  if (singlePromptId) return `${base}&prompt=${singlePromptId}`;
+  return trigger === 'refresh_all' ? `${base}#ait-changes` : base;
 }
 
 /**
@@ -2350,8 +2366,12 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
           scanScope: singlePrompt ? 'single' : 'all',
           scanPromptId: singlePrompt && promptIds.length === 1 && isValidObjectId(String(promptIds[0])) ? promptIds[0] : null,
           // Retest 3 (UX5/R9): per-prompt progress; the total is set once the
-          // prompts of this run are known (step 6).
-          scanStartedAt: new Date(), scanPromptsDone: 0, scanPromptsTotal: null,
+          // prompts of this run are known (step 3 and step 6).
+          // UX audit H6: a manual run keeps the total and prompt list its
+          // trigger preset (the UI shows "0 of 5 prompts" from the click);
+          // a scheduled run starts from nothing. Engine counts always reset.
+          scanStartedAt: new Date(), scanPromptsDone: 0, platformStatuses: [],
+          ...(!force && !singlePrompt ? { scanPromptsTotal: null, scanPromptIds: [] } : {}),
         },
       },
       { new: true }
@@ -2468,6 +2488,15 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     const platformCount = tracker.defaultModels?.length || 0;
     const promptCount = prompts.length;
 
+    // UX audit H6: the run's prompts are known: "0 of 5 prompts" and every
+    // row Queued from here (covers the setup first scans and the cron, which
+    // no trigger preset). Step 6 writes them again after the lock re-check.
+    if (promptCount > 0) {
+      await AiTracker.findByIdAndUpdate(trackerId, {
+        $set: { scanPromptsTotal: promptCount, scanPromptsDone: 0, scanPromptIds: prompts.map((p) => p._id) },
+      });
+    }
+
     // ── 3c. Skip scan entirely if no prompts are due — but advance nextScanAt
     //        so the cron doesn't keep re-picking this tracker every cycle
     if (promptCount === 0) {
@@ -2582,7 +2611,9 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
 
     // Retest 3 (UX5/R9): the prompts of this run, for "2 of 5 prompts".
     const promptsTotal = prompts.length;
-    await AiTracker.findByIdAndUpdate(trackerId, { $set: { scanPromptsTotal: promptsTotal, scanPromptsDone: 0 } });
+    await AiTracker.findByIdAndUpdate(trackerId, {
+      $set: { scanPromptsTotal: promptsTotal, scanPromptsDone: 0, scanPromptIds: prompts.map((p) => p._id) },
+    });
 
     const { results, competitorResults, detectedBrands, availablePlatformIds, telemetry } = await runScan(
       tracker,
@@ -2590,7 +2621,14 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       [], // competitors auto-detected by scan engine
       async (progress, platformStatuses) => {
         await AiTracker.findByIdAndUpdate(trackerId, {
-          $set: { scanProgress: progress, platformStatuses, scanPromptsDone: promptsDoneOf(progress, promptsTotal) },
+          // UX audit H6: prompts EVERY engine has answered (the slowest
+          // engine), so the count equals the rows marked Scanned; the
+          // percent-based estimate is the fallback.
+          $set: {
+            scanProgress: progress,
+            platformStatuses,
+            scanPromptsDone: AiTracker.promptsDoneOfStatuses(platformStatuses, promptsTotal) ?? promptsDoneOf(progress, promptsTotal),
+          },
         });
       },
       costCtx
@@ -2811,7 +2849,13 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     if (scanTrigger !== 'cron' && engineRan) {
       // The person who started the scan (CRT-1: never the creator as such).
       const notifyUserId = userId || (ws ? await require('../services/workspaceRecipients').accountableUserId(ws).catch(() => null) : null);
-      const link = ws?.workspaceNumber ? `/workspace/${ws.workspaceNumber}/ai-tracker?monitor=${trackerId}` : '';
+      // UX audit H6: a full scan links to its changes, a one-prompt scan to
+      // that prompt's page. A first scan (trigger 'manual': setup or its
+      // free re-run) has nothing to compare with, so it opens the monitor.
+      const link = scanReadyLink({
+        workspaceNumber: ws?.workspaceNumber, trackerId, trigger: scanTrigger, nothingDelivered,
+        singlePromptId: singlePrompt && prompts.length === 1 ? prompts[0]._id : null,
+      });
       const name = tracker.name || tracker.domain || 'your monitor';
       const answered = deliveredPromptCount(results);
       // Retest 4 (N15): a one-prompt refresh names its prompt and score.
@@ -3283,7 +3327,7 @@ async function refreshAllCooldownUntil(trackerId) {
 function refreshAllCooldownBody(until) {
   const minutes = Math.max(1, Math.ceil((until.getTime() - Date.now()) / 60000));
   return {
-    error: `All prompts were refreshed less than an hour ago. You can refresh them all again in ${minutes} minute${minutes === 1 ? '' : 's'}.`,
+    error: `You scanned all prompts less than an hour ago. You can scan them all again in ${minutes} minute${minutes === 1 ? '' : 's'}.`,
     code: 'REFRESH_ALL_COOLDOWN',
     retryAt: until.toISOString(),
   };
@@ -4153,6 +4197,17 @@ function computeAvailablePlatformIds(tracker) {
 // The per-prompt progress of no run (set when a scan is queued).
 const CLEAR_SCAN_PROGRESS = { scanPromptsDone: null, scanPromptsTotal: null, scanStartedAt: null };
 
+/**
+ * UX audit H6: the progress a manual scan starts with, written when it is
+ * queued, so the first poll already reads "0 of 5 prompts" with every row
+ * Queued (it used to read "0%" until executeScan reached step 6).
+ * `promptIds` are the run's prompts in scan order.
+ */
+function queuedScanProgress(promptIds) {
+  const ids = Array.isArray(promptIds) ? promptIds : [];
+  return { scanPromptsDone: 0, scanPromptsTotal: ids.length, scanStartedAt: new Date(), scanPromptIds: ids, platformStatuses: [] };
+}
+
 function scanStatusBody(tracker) {
   const progress = AiTracker.scanProgressFields(tracker);
   return {
@@ -4165,6 +4220,9 @@ function scanStatusBody(tracker) {
     promptsDone: progress.scanPromptsDone,
     promptsTotal: progress.scanPromptsTotal,
     startedAt: progress.scanStartedAt,
+    // UX audit H6: [{ promptId, state: 'queued'|'scanning'|'done' }] while a
+    // scan runs, else null. Older clients ignore it.
+    promptStates: progress.scanPromptStates,
     // Retest 4 (S9): the same stamp as the dashboard's tracker.updatedAt. A
     // newer one tells a tab that a scan or refresh ran since it loaded.
     updatedAt: tracker.updatedAt ? new Date(tracker.updatedAt).toISOString() : null,
@@ -4185,6 +4243,16 @@ const getScanStatus = async (req, res) => {
     res.status(500).json({ error: 'Failed to fetch scan status' });
   }
 };
+
+/**
+ * UX audit H6: the prompts a full scan of this monitor runs (active and
+ * unlocked), in the order executeScan reads them (AiTrackerPrompt.find with
+ * no sort: natural order), as ObjectIds.
+ */
+async function runPromptIdsOf(trackerId) {
+  const rows = await AiTrackerPrompt.find({ trackerId, active: { $ne: false }, locked: { $ne: true } }).select('_id').lean();
+  return rows.map((r) => r._id);
+}
 
 // ─── POST /:workspaceNumber/ai-tracker/scan ───────────────────────────────
 
@@ -4238,11 +4306,7 @@ const triggerScan = async (req, res) => {
       // Actual deduction happens inside executeScan (shared with cron path).
       // Count only the prompts that will actually run (active + unlocked).
       if (req.creditContext?.deductionEnabled) {
-        const prompts = await AiTrackerPrompt.countDocuments({
-          trackerId: tracker._id,
-          active: { $ne: false },
-          locked: { $ne: true },
-        });
+        const prompts = (await runPromptIdsOf(tracker._id)).length;
         // Phase 6: on-demand refresh-all = 5 × active prompts (Table 2),
         // matching executeScan's deduction.
         const estimatedCredits = Math.max(1, resolveCredits('trackerRefreshAll', { activePrompts: prompts }));
@@ -4261,7 +4325,8 @@ const triggerScan = async (req, res) => {
     await AiTracker.findByIdAndUpdate(tracker._id, {
       // Fix round (VERIFY-3 #7): the previous run's progress is cleared, so a
       // poll before executeScan claims the monitor never reads "5 of 5".
-      $set: { scanStatus: 'pending', scanProgress: 0, scanError: null, scanScope: 'all', scanPromptId: null, ...CLEAR_SCAN_PROGRESS },
+      // UX audit H6: and this run's is preset ("0 of 5 prompts", all Queued).
+      $set: { scanStatus: 'pending', scanProgress: 0, scanError: null, scanScope: 'all', scanPromptId: null, ...queuedScanProgress(await runPromptIdsOf(tracker._id)) },
     });
 
     // executeScan handles its own errors via Phase H; the .catch here only
@@ -4308,10 +4373,10 @@ const refreshPrompt = async (req, res) => {
     }
     // Can't refresh a locked (downgrade) or inactive prompt.
     if (prompt.locked) {
-      return res.status(403).json({ error: 'This prompt is locked. Upgrade to re-enable it.' });
+      return res.status(403).json({ error: 'This prompt is locked. Upgrade to scan it again.' });
     }
     if (prompt.active === false) {
-      return res.status(400).json({ error: 'This prompt is paused. Re-activate it before refreshing.' });
+      return res.status(400).json({ error: 'This prompt is paused. Resume it before you scan it.' });
     }
 
     await recoverStuckScans(tracker.workspaceId);
@@ -4334,7 +4399,7 @@ const refreshPrompt = async (req, res) => {
     // dashboard and shows the refresh on that prompt only.
     await AiTracker.findByIdAndUpdate(tracker._id, {
       // Fix round (VERIFY-3 #7): see triggerScan.
-      $set: { scanStatus: 'pending', scanProgress: 0, scanError: null, scanScope: 'single', scanPromptId: prompt._id, ...CLEAR_SCAN_PROGRESS },
+      $set: { scanStatus: 'pending', scanProgress: 0, scanError: null, scanScope: 'single', scanPromptId: prompt._id, ...queuedScanProgress([prompt._id]) },
     });
 
     executeScan(tracker._id, req.user?.userId, {
@@ -4350,7 +4415,7 @@ const refreshPrompt = async (req, res) => {
     res.json({ scanStatus: 'pending', refreshing: prompt._id.toString() });
   } catch (err) {
     console.error('refreshPrompt error:', err.message);
-    res.status(500).json({ error: 'Failed to refresh prompt' });
+    res.status(500).json({ error: 'Failed to scan this prompt' });
   }
 };
 
@@ -5006,6 +5071,93 @@ async function headlineScoreOf(tracker) {
   return averagePromptVisibility(effective?.results || []).score;
 }
 
+/**
+ * UX audit M17 + D1: the score method the card trend may join. A recorded
+ * score is a trend point only when it was computed with the CURRENT method
+ * (`recorded.scoreVersion`, absent = 1), so the sparkline and the change chip
+ * never mix two methods. Read from services/aiTrackerVisibility at call time:
+ * once the shared SCORE_VERSION exists (score lane, 2) it applies here with
+ * no further edit; before that every recorded score is version 1.
+ */
+function currentScoreVersion() {
+  const v = require('../services/aiTrackerVisibility').SCORE_VERSION;
+  return Number.isFinite(v) ? v : 1;
+}
+function recordedScoreVersion(recorded) {
+  return Number.isFinite(recorded?.scoreVersion) ? recorded.scoreVersion : 1;
+}
+
+/**
+ * Pure: a monitor's trend points from its ready full scans (NEWEST FIRST, as
+ * read), oldest first. Walks back from the newest scan and stops at the first
+ * scan recorded with another score method: older points are never joined to
+ * newer ones. A current-method scan with no score ("not scored", or none
+ * recorded) is skipped; when it is the NEWEST scan there is no trend at all,
+ * so the card never shows an older change.
+ */
+function scoreHistoryPoints(scansNewestFirst, version = currentScoreVersion()) {
+  const scans = Array.isArray(scansNewestFirst) ? scansNewestFirst : [];
+  const points = [];
+  for (const s of scans) {
+    if (recordedScoreVersion(s?.recorded) !== version) break;
+    const score = s?.recorded?.visibility;
+    if (!Number.isFinite(score)) {
+      if (points.length === 0) break;
+      continue;
+    }
+    points.push({ at: s.completedAt ? new Date(s.completedAt).toISOString() : null, score, version });
+  }
+  return points.reverse();
+}
+
+/**
+ * UX audit M17: each monitor's recent full-scan scores for its card, newest
+ * last: the recorded score (`recorded.visibility`, the same numbers Scan
+ * History shows) of up to MONITOR_HISTORY_POINTS ready full scans, current
+ * score method only (scoreHistoryPoints). One small projected read per
+ * monitor on the { trackerId, status, completedAt } index. Map of
+ * trackerId → points.
+ */
+const MONITOR_HISTORY_POINTS = 8;
+async function monitorScoreHistories(trackerIds) {
+  const out = new Map();
+  if (!Array.isArray(trackerIds) || trackerIds.length === 0) return out;
+  const rows = await Promise.all(trackerIds.map((trackerId) => AiTrackerScan
+    .find({ trackerId, status: 'ready', ...FULL_SCAN })
+    .sort({ completedAt: -1 })
+    .limit(MONITOR_HISTORY_POINTS)
+    .select({ _id: 1, completedAt: 1, 'recorded.visibility': 1, 'recorded.scoreVersion': 1 })
+    .lean()));
+  const version = currentScoreVersion();
+  trackerIds.forEach((trackerId, i) => {
+    out.set(String(trackerId), scoreHistoryPoints(rows[i] || [], version));
+  });
+  return out;
+}
+
+/**
+ * UX audit M17: the card's sparkline values and its change. The change is
+ * the newest recorded score minus the one before (two full scans), rounded;
+ * null with fewer than two, or when the two were computed with different
+ * score methods. `latest` is the score the card shows (monitorVisibilities):
+ * when it is given and the history does not end with it (rounded), no trend
+ * is served, so the sparkline's last point and the card can never disagree.
+ */
+function monitorScoreTrend(points, latest) {
+  const valid = (Array.isArray(points) ? points : []).filter((p) => Number.isFinite(p?.score));
+  const none = { scoreHistory: [], visibilityDelta: null };
+  if (latest !== undefined && valid.length > 0) {
+    if (!Number.isFinite(latest)) return none;
+    if (Math.round(valid[valid.length - 1].score) !== Math.round(latest)) return none;
+  }
+  const scoreHistory = valid.map((p) => Math.round(p.score));
+  if (valid.length < 2) return { scoreHistory, visibilityDelta: null };
+  const lastPt = valid[valid.length - 1];
+  const prevPt = valid[valid.length - 2];
+  const sameMethod = (lastPt.version ?? 1) === (prevPt.version ?? 1);
+  return { scoreHistory, visibilityDelta: sameMethod ? Math.round(lastPt.score) - Math.round(prevPt.score) : null };
+}
+
 const listMonitors = async (req, res) => {
   try {
     const workspace = req.workspace;
@@ -5021,22 +5173,42 @@ const listMonitors = async (req, res) => {
       { $group: { _id: '$trackerId', count: { $sum: 1 } } },
     ]);
     const countMap = Object.fromEntries(promptCounts.map((p) => [p._id.toString(), p.count]));
-    const visibilityMap = await monitorVisibilities(trackers);
+    const [visibilityMap, historyMap, scheduled] = await Promise.all([
+      monitorVisibilities(trackers),
+      monitorScoreHistories(trackers.map((t) => t._id)),
+      // UX audit M17: Free (and org-less) monitors have no scheduled scans,
+      // so their freshness follows the manual rules on the card.
+      scheduledScansAllowed(workspace),
+    ]);
 
-    const monitors = trackers.map((t) => ({
-      id: t._id.toString(),
-      name: t.name || t.domain,
-      domain: t.domain,
-      scanStatus: t.scanStatus,
-      lastScanAt: t.lastScanAt ? t.lastScanAt.toISOString() : null,
-      createdAt: t.createdAt.toISOString(),
-      promptCount: countMap[t._id.toString()] || 0,
-      // Retest 3 (UX4): the score on the monitor card, null before a scan.
-      visibility: visibilityMap.has(t._id.toString()) ? visibilityMap.get(t._id.toString()) : null,
-      // UX audit review (D2): scanned, but no prompt is scored (every answer
-      // names the brand only as the subject): the card says "Not scored".
-      ...(visibilityMap.has(t._id.toString()) && visibilityMap.get(t._id.toString()) == null ? { notScored: true } : {}),
-    }));
+    const monitors = trackers.map((t) => {
+      const progress = AiTracker.scanProgressFields(t);
+      return {
+        id: t._id.toString(),
+        name: t.name || t.domain,
+        domain: t.domain,
+        scanStatus: t.scanStatus,
+        lastScanAt: t.lastScanAt ? t.lastScanAt.toISOString() : null,
+        createdAt: t.createdAt.toISOString(),
+        promptCount: countMap[t._id.toString()] || 0,
+        // Retest 3 (UX4): the score on the monitor card, null before a scan.
+        visibility: visibilityMap.has(t._id.toString()) ? visibilityMap.get(t._id.toString()) : null,
+        // UX audit review (D2): scanned, but no prompt is scored (every answer
+        // names the brand only as the subject): the card says "Not scored".
+        ...(visibilityMap.has(t._id.toString()) && visibilityMap.get(t._id.toString()) == null ? { notScored: true } : {}),
+        // UX audit M17 (all additive): freshness inputs, the running scan's
+        // progress ("Scanning 1 of 5"), and the recent full-scan scores.
+        scheduled,
+        scanCadence: scheduled ? (t.scanCadence || 'weekly') : 'manual',
+        nextScanAt: t.nextScanAt ? new Date(t.nextScanAt).toISOString() : null,
+        scanError: t.scanError || null,
+        scanPromptsDone: progress.scanPromptsDone,
+        scanPromptsTotal: progress.scanPromptsTotal,
+        scanStartedAt: progress.scanStartedAt,
+        // Same method as `visibility`, and its last point IS `visibility`.
+        ...monitorScoreTrend(historyMap.get(t._id.toString()), visibilityMap.has(t._id.toString()) ? visibilityMap.get(t._id.toString()) : null),
+      };
+    });
 
     res.json({ monitors });
   } catch (err) {
@@ -6558,7 +6730,7 @@ module.exports.__test = {
   recoverStuckScans,
   // Retest 3 (lane B): dashboard, change list and scan-summary seams
   formatTrackedPrompts, pooledMetrics, realRankOf, promptCompetitorChips, isOwnBrandName,
-  promptsDoneOf, scanReadyBody, topOwnChange, topScanChange, singleRefreshNotice, recordedStateChanges, scheduledScansAllowed, mergedCompetitorTotals, comparedAnswerScanIds,
+  promptsDoneOf, monitorScoreTrend, scoreHistoryPoints, queuedScanProgress, scanStatusBody, scanReadyBody, scanReadyLink, topOwnChange, topScanChange, singleRefreshNotice, recordedStateChanges, scheduledScansAllowed, mergedCompetitorTotals, comparedAnswerScanIds,
   recordFullScanMetrics,
   // Retest 3 (low lane): T10 and L13 seams
   currentStateChanges, trendPointChanges, generateActionItems, carryAnchorOf,

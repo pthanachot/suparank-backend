@@ -189,7 +189,7 @@ const SIMPLE_LABELS = {
   clusteringRun: 'Keyword clustering',
   // AI Tracker
   trackerRefreshAll: 'AI Tracker scan',
-  trackerRefreshSingle: 'AI Tracker single refresh',
+  trackerRefreshSingle: 'AI Tracker single-prompt scan',
   promptResearch: 'AI Tracker prompt ideas',
   extraPromptSlotDaily: 'Extra daily prompt slot',
   extraPromptSlotWeekly: 'Extra weekly prompt slot',
@@ -290,17 +290,18 @@ function labelFor(group, scanTrigger) {
     // row has once its monitor (and so its scans) is deleted.
     const scope = group.metadata?.scope;
     const count = Number(group.metadata?.promptCount);
-    if (scope === 'single') return 'AI Tracker single refresh';
+    if (scope === 'single') return 'AI Tracker single-prompt scan';
     if (scope === 'all') {
       const per0 = costOf('trackerRefreshAll') || 5;
       const n0 = Number.isFinite(count) && count > 0 ? Math.round(count) : Math.max(1, Math.round(held / per0));
       return `AI Tracker scan (${prompts(n0)})`;
     }
-    if (scanTrigger === 'single') return 'AI Tracker single refresh';
+    if (scanTrigger === 'single') return 'AI Tracker single-prompt scan';
     const per = costOf('trackerRefreshAll') || 5;
     const n = Math.max(1, Math.round(held / per));
-    if (scanTrigger === 'refresh_all' || scanTrigger === 'manual' || n > 1) return `AI Tracker scan (${prompts(n)})`;
-    return `AI Tracker refresh (${prompts(n)})`;
+    // UX audit M12: the verb is "scan" everywhere, on the Credits page too
+    // (a one-prompt run of unknown trigger read "AI Tracker refresh").
+    return `AI Tracker scan (${prompts(n)})`;
   }
   if (feature === 'aiChat' || feature === 'aiChatMessage' || feature === 'aiInlineEdit') {
     return held <= 1 ? 'Inline rewrite' : 'AI chat message';

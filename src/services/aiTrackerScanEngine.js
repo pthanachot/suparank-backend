@@ -2687,9 +2687,12 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   for (const p of availablePlatforms) {
     platformProgress.set(p.id, { completed: 0, status: 'scanning' });
   }
+  // UX audit H6: `completed` (prompts this engine has answered, in order)
+  // lets the server say which prompt rows are done, running or queued.
   const buildPlatformStatuses = () => availablePlatforms.map((p) => ({
     platformId: p.id,
     status: platformProgress.get(p.id).status,
+    completed: platformProgress.get(p.id).completed,
   }));
   const emitProgress = async () => {
     let done = 0;
@@ -2795,6 +2798,10 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
     platformProgress.get(platform.id).completed++;
     await emitProgress();
   };
+
+  // UX audit H6: report once before any answer, so the first prompt reads
+  // "Scanning" from second 0 (the first answer can take a minute or more).
+  await emitProgress();
 
   // Each platform runs its prompts sequentially; platforms run in parallel.
   const platformPromises = availablePlatforms.map(async (platform) => {

@@ -36,6 +36,8 @@ const { resolveCredits } = require('../config/creditRules');
 const { sendEmail } = require('../utils/emailService');
 const notificationService = require('../services/notificationService');
 const { applyCustomTemplate } = require('./emailPortalController');
+// UX pass (manage lane): prompt engine guard and subject-only suggestion rules.
+const promptRules = require('../services/aiTrackerPromptRules');
 
 // ─── Dev time scale (accelerate frequencies for testing, 1 = real time) ───
 // Set via POST /api/dev/set-time-scale { scale: 200 }
@@ -487,6 +489,8 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       trend: 'new',
       trendDelta: 0,
       models: p.models,
+      // UX pass (M10): "Added Dec 5" on Manage prompts. Additive field.
+      createdAt: p.createdAt ? new Date(p.createdAt).toISOString() : null,
       frequency: p.frequency,
       active: p.active,
       locked: p.locked || false,
@@ -713,6 +717,8 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       trendDelta,
       aiResponse: scanResult ? (scanResult.platforms || []).find((pl) => pl.aiResponse)?.aiResponse : undefined,
       models: p.models,
+      // UX pass (M10): "Added Dec 5" on Manage prompts. Additive field.
+      createdAt: p.createdAt ? new Date(p.createdAt).toISOString() : null,
       frequency: p.frequency,
       active: p.active,
       locked: p.locked || false,
@@ -3710,21 +3716,10 @@ const updateTracker = async (req, res) => {
 
 // ─── POST /:workspaceNumber/ai-tracker/suggest-prompts ────────────────────
 
-function buildDefaultSuggestions(domain) {
-  // extractBrand skips subdomains and multi-part TLDs (app.example.co.uk →
-  // "example"); split('.')[0] made "what is app".
-  const brand = (domain && extractBrand(domain)) || 'brand';
-  return [
-    { prompt: `what is ${brand}`, category: 'brand', reason: `Baseline: checks if AI knows about ${brand}` },
-    { prompt: `best ${brand} alternatives`, category: 'comparison', reason: 'Users comparing options in your category' },
-    { prompt: `${brand} vs competitors`, category: 'comparison', reason: 'Direct comparison queries' },
-    { prompt: `is ${brand} worth it`, category: 'brand', reason: 'Purchase-intent query about your brand' },
-    { prompt: `top tools like ${brand}`, category: 'industry', reason: 'Category-level discovery query' },
-    { prompt: `${brand} reviews and pricing`, category: 'feature', reason: 'Users evaluating your product' },
-    { prompt: `best free alternatives to ${brand}`, category: 'comparison', reason: 'Price-sensitive users exploring options' },
-    { prompt: `how does ${brand} work`, category: 'feature', reason: 'Users researching your product functionality' },
-  ];
-}
+// UX pass (M4): the deterministic ideas live in services/aiTrackerPromptRules
+// and no longer include "alternatives to <brand>" prompts (a mention of the
+// brand never counts in their answers).
+const { buildDefaultSuggestions } = promptRules;
 
 // Simple in-memory rate limiter for suggestPrompts (max 5 calls per 60s per workspace)
 const _suggestRateMap = new Map();
@@ -3806,8 +3801,12 @@ Examples for suparank.com (SEO/AI visibility tool):
     // Helper: validate and extract suggestions from raw parsed JSON
     const validateSuggestions = (parsed) => {
       const suggestions = Array.isArray(parsed?.suggestions) ? parsed.suggestions : Array.isArray(parsed) ? parsed : [];
-      return suggestions
-        .filter((s) => s && typeof s.prompt === 'string' && s.prompt.trim())
+      // UX pass (M4): drop "best <brand> alternatives"-style ideas the model
+      // writes despite the BAD example above.
+      return promptRules.dropSubjectOnlySuggestions(
+        suggestions.filter((s) => s && typeof s.prompt === 'string' && s.prompt.trim()),
+        domainTrimmed,
+      )
         .slice(0, 8)
         .map((s) => ({
           prompt: s.prompt.trim(),
@@ -4587,10 +4586,12 @@ const updatePrompt = async (req, res) => {
     if (Array.isArray(models)) {
       const kept = models.filter((m) => VALID_PLATFORMS.includes(m));
       // An empty list means "every engine" to the scan engine, so turning all
-      // engines off would have scanned on all four.
-      if (kept.length === 0) {
-        return res.status(400).json({ error: 'Pick at least one AI engine for this prompt.', code: 'NO_ENGINES' });
-      }
+      // engines off would have scanned on all four (NO_ENGINES). UX pass
+      // (H5): a list of only engines the monitor does not scan is refused
+      // too (NO_TRACKED_ENGINES): the prompt would stay Active and get no
+      // answers.
+      const enginesErr = promptRules.trackedEnginesError(kept, tracker.defaultModels);
+      if (enginesErr) return res.status(400).json(enginesErr);
       update.models = kept;
     }
     if (frequency !== undefined) {
@@ -5711,11 +5712,11 @@ const updateMonitorPrompt = async (req, res) => {
     const update = {};
     if (Array.isArray(models)) {
       const kept = models.filter((m) => VALID_PLATFORMS.includes(m));
-      // An empty list means "every engine" to the scan engine, so turning all
-      // engines off would have scanned on all four.
-      if (kept.length === 0) {
-        return res.status(400).json({ error: 'Pick at least one AI engine for this prompt.', code: 'NO_ENGINES' });
-      }
+      // NO_ENGINES for an empty list ("every engine" to the scan engine);
+      // NO_TRACKED_ENGINES for only engines this monitor does not scan (UX
+      // pass, H5; see updatePrompt).
+      const enginesErr = promptRules.trackedEnginesError(kept, tracker.defaultModels);
+      if (enginesErr) return res.status(400).json(enginesErr);
       update.models = kept;
     }
     if (frequency !== undefined) {

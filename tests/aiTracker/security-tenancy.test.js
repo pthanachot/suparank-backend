@@ -23,6 +23,7 @@ const Workspace = require('../../src/models/Workspace');
 const AiTracker = require('../../src/models/AiTracker');
 const AiTrackerPrompt = require('../../src/models/AiTrackerPrompt');
 const AiTrackerCompetitor = require('../../src/models/AiTrackerCompetitor');
+const AiTrackerActionState = require('../../src/models/AiTrackerActionState');
 const Content = require('../../src/models/Content');
 const aiTrackerController = require('../../src/controllers/aiTrackerController');
 
@@ -168,6 +169,13 @@ describe('monitor-scoped probes: tenant B context × tenant A monitorId', () => 
     assert.ok(a.dismissedCompetitors.includes('TenantAHidden'), "A's hidden list untouched");
     await AiTracker.updateOne({ _id: A.tracker._id }, { $pull: { dismissedCompetitors: 'TenantAHidden' } });
   });
+
+  probe('setActionItemState: foreign monitorId', async () => {
+    const res = await run('setActionItemState', { body: { key: `mention:${A.prompt._id}`, status: 'dismissed' } });
+    assert.equal(res.statusCode, 404);
+    assertNoLeak(res, leakFingerprints);
+    assert.equal(await AiTrackerActionState.countDocuments({ trackerId: A.tracker._id }), 0, 'nothing written for A');
+  });
 });
 
 describe('child-id probes: own monitor context × foreign child ids', () => {
@@ -261,6 +269,12 @@ describe('legacy-route probes: tenant B workspace × foreign child ids', () => {
     const res = await runLegacy('bulkUpdatePrompts', { body: { ids: [A.prompt._id.toString()], active: false } });
     assert.ok(res.statusCode === 200 || res.statusCode === 404, `got ${res.statusCode}`);
     assert.notEqual((await AiTrackerPrompt.findById(A.prompt._id).lean()).active, false, 'A prompt still active');
+  });
+
+  probe('setActionItemState legacy: foreign prompt key', async () => {
+    const res = await runLegacy('setActionItemState', { body: { key: `citation:${A.prompt._id}`, status: 'done' } });
+    assert.equal(res.statusCode, 404, 'a prompt of another monitor is not this monitor\'s item');
+    assert.equal(await AiTrackerActionState.countDocuments({}), 0, 'no state stored anywhere');
   });
 
   probe('legacy removeCompetitor: foreign competitorId', async () => {

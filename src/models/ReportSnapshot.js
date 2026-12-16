@@ -7,7 +7,8 @@ const mongoose = require('mongoose');
  * (idempotent). `data` is a denormalized, display-ready aggregate built by
  * reportService.generateSnapshot from Content, AiTracker/AiTrackerScan,
  * GscPeriodStat (Site.snapshotStats only as the approximate fallback),
- * ContentOutcome, Opportunity and earlier snapshots of the same workspace
+ * ContentOutcome, Opportunity, the AI Visits rollups (AiVisitSite,
+ * AiVisitDay, AiVisitPage) and earlier snapshots of the same workspace
  * (gsc.history gap fill). Report generation NEVER calls external APIs — it
  * only reads what is already in Mongo.
  *
@@ -78,6 +79,31 @@ const mongoose = require('mongoose');
  *                       // partial: the month's data ends before its last day.
  *                       history?: [{ period, clicks, impressions, ctr: number|null,
  *                                    position: number|null, partial?: true }] },
+ *     // AI Visits (services/aiVisitReportService): first-party counts of AI
+ *     // bots reading the tracked sites and of visitors AI assistants sent.
+ *     // Key ABSENT when the workspace tracks no site; null when no site's
+ *     // tracking covers a day of the month (aiVisitsReason says why).
+ *     // dataFrom..dataThrough: the days tracking covered (a partial month
+ *     // is labelled). A count is null when that input was never measured
+ *     // (no server tracker: crawlerHits/answerFetches; no visitor tag:
+ *     // referralVisits), never 0. Display safe and bounded: host names,
+ *     // company labels, URL paths only (no query, ≤200 chars), counts.
+ *     aiVisits?: null | { sites, hosts: [host] (≤5), dataFrom: 'YYYY-MM-DD',
+ *                         dataThrough: 'YYYY-MM-DD', lowerBound: true,
+ *                         crawlerHits: number|null, answerFetches: number|null,
+ *                         referralVisits: number|null,
+ *                         byCompany: [{ id, label, hits, answerFetches }],  // ≤8
+ *                         byPurpose: [{ purpose: 'user'|'search'|'agent'|'training',
+ *                                       hits }],
+ *                         // per input: the days it was measured (null: never)
+ *                         coverage: { bots: { from, through }|null, refs: { from, through }|null },
+ *                         cappedEvents: number,   // events the daily cap dropped
+ *                         // runs of 3+ days with no data inside a covered window
+ *                         gaps: [{ from, through, host? }],  // ≤10, earliest first
+ *                         // hits = every AI hit on the path; error-only paths are left
+ *                         // out; host only when the workspace tracks several sites
+ *                         topPages: [{ path, host?, hits, answerFetches, referrals }] },  // ≤10
+ *     aiVisitsReason?: 'not_installed'|'not_receiving'|'no_data',  // only with aiVisits null
  *     outcomes: null | { deltas: [{ title, contentNumber, positionDelta, clicksDelta,
  *                                   scoreDelta }] },  // ≤20; current state, not
  *                                                     // bounded by the period
@@ -88,14 +114,19 @@ const mongoose = require('mongoose');
  *       tracker: null | { visibility|mentionRate|shareOfVoice:
  *                           { current, previous, delta } },
  *       gsc:     null | { clicks|impressions: { current, previous, delta } },
- *       content: null | { createdInPeriod: { current, previous, delta } } },
+ *       content: null | { createdInPeriod: { current, previous, delta } },
+ *       // only when every tracked site covered every day of both months;
+ *       // a count either month did not measure is null
+ *       aiVisits?: { crawlerHits|answerFetches|referralVisits:
+ *                      null | { current, previous, delta } } },
  *     commentary?: string,  // Phase 5 — freelancer-written narrative, ≤1500
  *                           // chars, plain text. Edited via the commentary-only
  *                           // $set path (never re-aggregates a past period);
  *                           // full regenerates carry it forward.
  *     sourceErrors?: [{ source, error }]   // present only when a source failed:
  *                                          // content, tracker, gsc, gsc_history,
- *                                          // outcomes, opportunities, deltas.
+ *                                          // aiVisits, outcomes, opportunities,
+ *                                          // deltas.
  *                                          // gsc_history is builder-only: the
  *                                          // public payload's sourcesUnavailable
  *                                          // leaves it out (classic layout).

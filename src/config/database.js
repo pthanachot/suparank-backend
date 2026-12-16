@@ -87,6 +87,19 @@ const connectDB = async () => {
     const ClientCheckoutIntent = require('../models/ClientCheckoutIntent');
     await ClientCheckoutIntent.syncIndexes();
     console.log('[db] White-label indexes synced');
+    // AI Visits (aiv/SPEC.md): the unique {siteId, day} and {siteId, day,
+    // path} keys are what make the aggregator's $inc upserts safe when two
+    // replicas flush the same day; the unique key indexes keep every ingest
+    // key pointing at one site; TTLs expire day rows (400 d) and page rows (120 d).
+    const AiVisitSite = require('../models/AiVisitSite');
+    await AiVisitSite.syncIndexes();
+    const AiVisitDay = require('../models/AiVisitDay');
+    await AiVisitDay.syncIndexes();
+    const AiVisitPage = require('../models/AiVisitPage');
+    await AiVisitPage.syncIndexes();
+    const AiVisitIpRange = require('../models/AiVisitIpRange');
+    await AiVisitIpRange.syncIndexes();
+    console.log('[db] AI Visits indexes synced');
 
     return conn;
   } catch (error) {

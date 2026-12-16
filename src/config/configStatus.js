@@ -63,6 +63,9 @@ function configStatus() {
     publishWebflowOAuth: present('WEBFLOW_CLIENT_ID') && present('WEBFLOW_CLIENT_SECRET'),
     publishShopifyOAuth: present('SHOPIFY_CLIENT_ID') && present('SHOPIFY_CLIENT_SECRET'),
     publishWixApp: present('WIX_APP_ID') && present('WIX_APP_SECRET'),
+    // AI Visits (aiv/SPEC.md D18): false while the kill switch
+    // AI_VISITS_INGEST=off makes the public ingest answer 503.
+    aiVisitsIngestEnabled: String(process.env.AI_VISITS_INGEST || '').trim().toLowerCase() !== 'off',
   };
 }
 

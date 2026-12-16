@@ -48,6 +48,7 @@ that fails keeps its subscription row as the retry handle.
 | AI conversations | `AiThread`, `AiThreadMessage` | `workspaceId` / `threadId` | The user's prompts and replies per document |
 | Site / crawl data | `Site`, `GscPeriodStat`, `Opportunity`, `ContentOutcome`, `Sitemap`, `CrawlPage`, `SitemapRunSnapshot` | `workspaceId` / `sitemapId` | Search Console data, derived opportunities and outcomes, crawl + sitemap data |
 | Analytics links | `Ga4SiteLink`, `BingSiteLink`, `IndexNowConfig`, `IndexNowSubmission` | site of the workspace | GA4 / Bing Webmaster links and IndexNow submissions |
+| AI Visits | `AiVisitSite`, `AiVisitDay`, `AiVisitPage` | `workspaceId` (+ `siteId` = the tracked site) | Tracked websites (host, sealed server key, last 50 events: bot or assistant id, path, status), daily counts of AI bot hits and AI referred visits, and per page daily counts. Crawler and visitor IP addresses are used once to verify the bot and are **never stored**; user agents are reduced to a bot id. Deleted with the workspace or org through `integrationsPurge` (a workspace move keeps them). TTL: day rows 400 days, page rows 120 days. Exported without any key field |
 | Generation telemetry | `GenerationSnapshot` | `workspaceId` | Inputs and outputs of AI runs (no TTL) |
 | Cost ledger | `AiCostLedger` | `workspaceId` | Our AI cost accounting. Scrubbed (tenant ids removed), not deleted |
 | Stored files | B2 `images/<workspaceId>/`, `brand-voice/<workspaceId>/` | prefix | Uploaded article images, brand voice documents and avatar pictures. Deleted by the erase routes only |
@@ -76,6 +77,7 @@ that fails keeps its subscription row as the retry handle.
 |------|-------|--------------|
 | Audit log | `AuditLog` | Compliance/accountability trail (proof of the deletion itself). TTL-expires on its own schedule. |
 | Usage rollups | `ObservationDailyRollup`, `UserActivityRollup` | Aggregated product metrics keyed by org/user. Not yet scrubbed on erasure (open item). |
+| AI bot IP ranges | `AiVisitIpRange` | Public IP range files that AI operators publish (global, no tenant data). Refreshed daily. |
 | User account | `User` | The org owner may own or belong to other organizations; erasing an org must not delete the person. Delete a `User` only on a dedicated account-deletion request. |
 | Stripe / Cloudflare records | External | Erasure cancels Stripe subs and removes Cloudflare hostnames best-effort, but Stripe retains its own records per its retention policy. |
 

@@ -332,6 +332,11 @@ function skip(req) {
     // signed per send and is one indexed read. Signup (/subscribe) is NOT
     // skipped: it stays on the per-IP bucket.
     /^\/api\/public\/newsletter\/(?:o\/|c\/|view\/|unsubscribe|webhooks\/)/.test(url) ||
+    // AI Visits ingest (aiv/SPEC.md section 5): a customer's web server sends
+    // every AI bot hit of a site from one IP, and every visitor's beacon may
+    // arrive through one edge IP. Key-gated; own in-memory limiter keyed by
+    // the site key (controllers/aiVisitsIngestController).
+    /^\/api\/public\/ai-visits\//i.test(url) ||
     // Ghost-text autocomplete fires on every typing pause; own limiter
     // (workspaceRoutes autocompleteLimiter).
     /\/ai\/autocomplete(?:\?|$)/.test(url) ||

@@ -109,6 +109,28 @@ test('skip list: newsletter tracking, web version, unsubscribe and webhook; neve
   }
 });
 
+test('skip list: the AI Visits ingest (own per-key limiter), never a look-alike path or a query trick', () => {
+  for (const url of [
+    '/api/public/ai-visits/collect',
+    '/api/public/ai-visits/b',
+    '/api/public/ai-visits/t.js',
+    '/api/public/ai-visits/patterns',
+    '/api/public/ai-visits/collect?x=1',
+  ]) {
+    assert.equal(skip({ originalUrl: url }), true, url);
+  }
+  for (const url of [
+    '/api/public/ai-visitsx/collect',
+    '/api/public/ai-visits',
+    '/api/public/reports/abc',
+    '/api/auth/email-login?next=/api/public/ai-visits/collect',
+    '/api/workspace/1/ai-visits',
+    '/api/workspace/1/ai-visits/0123456789abcdef01234567/overview',
+  ]) {
+    assert.equal(skip({ originalUrl: url }), false, url);
+  }
+});
+
 test('re-auth routes count in the credential bucket: DELETE /me, and PUT /profile only with currentPassword', () => {
   const { bucketFor } = require('../src/middleware/apiRateLimit');
   const r = (method, originalUrl, body) => ({ method, originalUrl, headers: {}, ip: '203.0.113.9', body });
@@ -176,6 +198,23 @@ test('N5: /health config status is booleans only and never echoes a value', () =
     assert.equal(st.openRouterKeyConfigured, true);
     assert.equal(st.internalApiKeyConfigured, false);
     assert.doesNotMatch(JSON.stringify(st), /sk-or-secret-value/);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
+test('/health config: aiVisitsIngestEnabled follows the AI_VISITS_INGEST kill switch', () => {
+  const { configStatus } = require('../src/config/configStatus');
+  const saved = { AI_VISITS_INGEST: process.env.AI_VISITS_INGEST };
+  try {
+    delete process.env.AI_VISITS_INGEST;
+    assert.equal(configStatus().aiVisitsIngestEnabled, true);
+    process.env.AI_VISITS_INGEST = 'off';
+    assert.equal(configStatus().aiVisitsIngestEnabled, false);
+    process.env.AI_VISITS_INGEST = ' OFF ';
+    assert.equal(configStatus().aiVisitsIngestEnabled, false);
+    process.env.AI_VISITS_INGEST = 'on';
+    assert.equal(configStatus().aiVisitsIngestEnabled, true);
   } finally {
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }

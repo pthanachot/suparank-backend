@@ -113,6 +113,25 @@ test('new fields (clientViewers, supportTier) survive the TierConfig schema', ()
   assert.equal(doc.extraSeatPrice, 10);
 });
 
+test('AI Visits limits (aiv/SPEC.md D3) are set per tier and survive the TierConfig schema', () => {
+  // Not a Table 1 cell: the owner set these for the AI Visits launch. Strict
+  // mode would drop undeclared fields, so syncTiers would persist nothing.
+  const want = {
+    free: { maxAiVisitSites: 1, aiVisitsDailyEventCap: 2000 },
+    standard: { maxAiVisitSites: 3, aiVisitsDailyEventCap: 20000 },
+    professional: { maxAiVisitSites: 10, aiVisitsDailyEventCap: 100000 },
+    agency: { maxAiVisitSites: null, aiVisitsDailyEventCap: 250000 },
+  };
+  for (const [tier, fields] of Object.entries(want)) {
+    const cfg = TIERS.find((t) => t.tier === tier);
+    const doc = new TierConfig(cfg);
+    for (const [field, value] of Object.entries(fields)) {
+      assert.strictEqual(cfg[field], value, `${tier}.${field} in configTiers`);
+      assert.strictEqual(doc[field], value, `${tier}.${field} survives the schema`);
+    }
+  }
+});
+
 test('supportTier enum rejects an unknown value', () => {
   const doc = new TierConfig({ tier: 'free', displayName: 'Free', supportTier: 'carrier-pigeon' });
   const err = doc.validateSync();

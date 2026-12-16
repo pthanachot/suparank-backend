@@ -49,6 +49,9 @@ const TIERS = [
     sitesSyncFrequency: 'weekly',
     maxSitemaps: 2,
     maxCrawlPages: 100,
+    // AI Visits (aiv/SPEC.md D3): tracked sites per org, events per site per UTC day.
+    maxAiVisitSites: 1,
+    aiVisitsDailyEventCap: 2000,
     maxSeats: 1,
     extraSeatPrice: 0,
     clientViewers: 0,
@@ -97,6 +100,8 @@ const TIERS = [
     sitesSyncFrequency: 'weekly',
     maxSitemaps: 5,
     maxCrawlPages: 1000,
+    maxAiVisitSites: 3,
+    aiVisitsDailyEventCap: 20000,
     maxSeats: 2,
     extraSeatPrice: 0,
     clientViewers: 3,
@@ -141,6 +146,8 @@ const TIERS = [
     sitesSyncFrequency: 'daily',
     maxSitemaps: 15,
     maxCrawlPages: 5000,
+    maxAiVisitSites: 10,
+    aiVisitsDailyEventCap: 100000,
     maxSeats: 5,
     extraSeatPrice: 10,
     clientViewers: 10,
@@ -185,6 +192,8 @@ const TIERS = [
     sitesSyncFrequency: 'daily',
     maxSitemaps: 50,
     maxCrawlPages: 25000,
+    maxAiVisitSites: null,   // unlimited
+    aiVisitsDailyEventCap: 250000,
     maxSeats: 15,
     extraSeatPrice: 10,
     clientViewers: null,     // unlimited

@@ -436,9 +436,9 @@ describe('Publish rows go with their workspace or org', () => {
     assert.equal(await MODELS.Ga4SiteLink.countDocuments({ workspaceId: t.ws._id }), 0, 'the org-bound links are still removed');
   });
 
-  test('the workspace move path passes keepPublish (review: a move deleted Publish connections)', () => {
+  test('the workspace move path passes keepPublish and keepAiVisits (review: a move deleted Publish connections)', () => {
     const src = require('fs').readFileSync(require('path').join(__dirname, '../src/controllers/workspaceController.js'), 'utf8');
-    assert.match(src, /\['integrations', \(\) => require\('\.\.\/services\/integrationsPurge'\)\.deleteWorkspaceIntegrations\(\[wsId\], \{\}, \{ keepPublish: true \}\)\]/);
+    assert.match(src, /\['integrations', \(\) => require\('\.\.\/services\/integrationsPurge'\)\.deleteWorkspaceIntegrations\(\[wsId\], \{\}, \{ keepPublish: true, keepAiVisits: true \}\)\]/);
   });
 
   test('an org delete removes the org\'s rows; another org and a workspace that moved away keep theirs', async () => {

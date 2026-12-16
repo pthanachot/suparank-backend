@@ -65,6 +65,13 @@ describe('isDeniedForImpersonation: D29 routes are denied', () => {
     ['POST', '/api/invites/mine/65a1b2c3d4e5f60718293a4c/decline'],
     ['POST', `${ORG}/console/clients/w1/detach`],
     ['POST', `${ORG}/email-templates/member_invite/test`],
+    // AI Visits: the server key (read, replace, or a new site's key in the
+    // create answer) and deleting a tracked site.
+    ['POST', '/api/workspace/12/ai-visits'],
+    ['GET', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b/install'],
+    ['GET', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b/plugin.zip'],
+    ['POST', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b/rotate'],
+    ['DELETE', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b'],
   ];
   for (const [m, p] of denied) {
     it(`${m} ${p}`, () => assert.equal(isDeniedForImpersonation(m, p), true));
@@ -86,6 +93,11 @@ describe('isDeniedForImpersonation: support work stays open', () => {
     ['GET', '/api/invites/mine'],
     ['GET', `${ORG}/console/overview`],
     ['GET', '/api/workspace/12/report-email'],
+    // AI Visits dashboards and setup status stay open for support work.
+    ['GET', '/api/workspace/12/ai-visits'],
+    ['GET', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b/overview?range=28d'],
+    ['POST', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b/check'],
+    ['PATCH', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b'],
   ];
   for (const [m, p] of open) {
     it(`${m} ${p}`, () => assert.equal(isDeniedForImpersonation(m, p), false));

@@ -309,4 +309,12 @@ test('client role: reads reports + AI visibility, can never generate or share', 
   assert.equal(cell('members', 'manage'), false, 'client cannot share or revoke links');
   assert.equal(cell('aiTracker', 'read'), true, 'client sees AI visibility');
   assert.equal(cell('aiTracker', 'manage'), false, 'client cannot manage monitors');
+  assert.equal(cell('aiVisits', 'read'), true, 'client sees AI Visits (aiv/SPEC.md D2)');
+  assert.equal(cell('aiVisits', 'manage'), false, 'client cannot manage tracked sites or keys');
+});
+
+test('aiVisits rows (aiv/SPEC.md D2): everyone reads, only owner and admin manage', () => {
+  const row = (action) => MATRIX.find((r) => r[0] === 'aiVisits' && r[1] === action).slice(2);
+  assert.deepEqual(row('read'), [true, true, true, true, true]);
+  assert.deepEqual(row('manage'), [true, true, false, false, false]);
 });

@@ -12,6 +12,9 @@
  *   monthly-email.json                   — monthly report email schedule, sends, unsubscribes
  *   keyword-research.json
  *   brand-voices.json
+ *   ai-visits/sites.json, ai-visits/days.json (days-2.json, ...)
+ *                                          — AI Visits tracked websites (no keys)
+ *                                            and their daily rollups
  *
  * Per-org wraps each workspace under workspaces/<name>-<id>/… and adds org-level
  * files (organization.json, agency-plans.json, client-subscriptions.json,
@@ -64,6 +67,8 @@ const Invite = require('../models/Invite');
 const TriggerableEmailTemplate = require('../models/TriggerableEmailTemplate');
 const Domain = require('../models/Domain');
 const User = require('../models/User');
+const AiVisitSite = require('../models/AiVisitSite');
+const AiVisitDay = require('../models/AiVisitDay');
 
 const { blocksToMarkdown } = require('./blocksToMarkdown');
 const brandService = require('./brandService');
@@ -102,6 +107,10 @@ const GENERATED_BY = 'Data export'; // RBR-14: vendor neutral
 const SCAN_PART_SIZE = 200; // tracker scans per file (LIFE-7: bounded entries)
 const MEDIA_MAX_FILE = 5 * 1024 * 1024; // per image
 const MEDIA_MAX_TOTAL = 500 * 1024 * 1024; // per archive
+const AI_VISIT_DAY_PART_SIZE = 1000; // AI Visits day rows per file
+// AI Visits sites leave the server without any key material: no server key
+// hash or sealed copy, no hint, no public key, no pending check nonce.
+const AI_VISIT_SITE_EXPORT_SELECT = '-secretHash -secretSealed -secretHint -publicKey -check.nonce';
 
 /** Iterate a query's documents: a Mongo cursor when available (bounded
  *  memory), else the resolved array (tests stub queries with plain values). */
@@ -499,6 +508,34 @@ async function emitWorkspace(workspaceId, prefix, opts, emit) {
   if (sites.length) await emit(`${p}sites.json`, json(sites));
   if (sitemaps.length) await emit(`${p}sitemaps.json`, json(sitemaps));
 
+  // ── AI Visits (aiv/SPEC.md D13): tracked websites WITHOUT their keys, and
+  // the daily rollups (bot and referral counts; no IP address is ever stored).
+  // Days are read from a cursor in parts of AI_VISIT_DAY_PART_SIZE.
+  const aiVisitSites = await _optional('ai visits sites', readErrors, () =>
+    AiVisitSite.find({ workspaceId }).select(AI_VISIT_SITE_EXPORT_SELECT).lean());
+  let aiVisitDayCount = 0;
+  if (aiVisitSites.length) {
+    await emit(`${p}ai-visits/sites.json`, json(aiVisitSites));
+    let part = [];
+    let partNo = 1;
+    const flushDays = async () => {
+      await emit(`${p}ai-visits/${partNo === 1 ? 'days' : `days-${partNo}`}.json`, json(part));
+      partNo++;
+      part = [];
+    };
+    try {
+      await _each(AiVisitDay.find({ workspaceId }).sort({ siteId: 1, day: 1 }), async (d) => {
+        part.push(d);
+        aiVisitDayCount++;
+        if (part.length >= AI_VISIT_DAY_PART_SIZE) await flushDays();
+      });
+      if (part.length) await flushDays();
+    } catch (err) {
+      console.error('[export] ai visits days not exported:', err.message);
+      readErrors.push('ai visits days');
+    }
+  }
+
   // ── manifest ──
   await emit(`${p}manifest.json`, json({
     generatedBy: GENERATED_BY,
@@ -519,12 +556,15 @@ async function emitWorkspace(workspaceId, prefix, opts, emit) {
       avatars: avatars.length,
       sites: sites.length,
       sitemaps: sitemaps.length,
+      aiVisitSites: aiVisitSites.length,
+      aiVisitDays: aiVisitDayCount,
     },
     // LIFE-14: what is not inside the archive.
     notIncluded: [
       ...(bundle ? [] : ['Uploaded images (links point to the hosted copies)']),
       'Search Console history (re-imported from Google when the site is connected again)',
       'Sitemap crawl page lists (summary only)',
+      ...(aiVisitSites.length ? ['AI Visits tracking keys and per page rows (daily totals only)'] : []),
     ],
     ...(readErrors.length && { readErrors }),
   }));

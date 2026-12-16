@@ -22,6 +22,7 @@ const mongoose = require('mongoose');
 
 const reportService = require('../src/services/reportService');
 const outcomeService = require('../src/services/outcomeService');
+const aiVisitReport = require('../src/services/aiVisitReportService');
 const ReportSnapshot = require('../src/models/ReportSnapshot');
 const Workspace = require('../src/models/Workspace');
 const Content = require('../src/models/Content');
@@ -151,7 +152,8 @@ let store;
 const saved = [];
 const STUBS = [[Workspace, 'findById'], [Content, 'countDocuments'], [Content, 'aggregate'], [Content, 'find'], [AiTracker, 'find'],
   [AiTrackerPrompt, 'find'], [AiTrackerScan, 'find'], [AiTrackerScan, 'findOne'], [AiTrackerScan, 'countDocuments'], [Site, 'find'],
-  [GscPeriodStat, 'find'], [Opportunity, 'find'], [ReportSnapshot, 'findOne'], [ReportSnapshot, 'findOneAndUpdate'], [outcomeService, 'getReportDeltas']];
+  [GscPeriodStat, 'find'], [Opportunity, 'find'], [ReportSnapshot, 'findOne'], [ReportSnapshot, 'findOneAndUpdate'], [outcomeService, 'getReportDeltas'],
+  [aiVisitReport, 'aggregateForReport']];
 
 beforeEach(() => {
   for (const [o, k] of STUBS) saved.push([o, k, o[k]]);
@@ -174,6 +176,7 @@ beforeEach(() => {
   ReportSnapshot.findOne = () => fixed(null);
   ReportSnapshot.findOneAndUpdate = async (filter, update) => ({ data: clone(update.$set.data) });
   outcomeService.getReportDeltas = async () => [];
+  aiVisitReport.aggregateForReport = async () => undefined; // no AI Visits site
 });
 afterEach(() => { while (saved.length) { const [o, k, v] = saved.pop(); o[k] = v; } });
 

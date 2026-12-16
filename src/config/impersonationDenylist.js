@@ -80,6 +80,17 @@ const RULES = [
   // actions approve, pause, resume and resend, which release a report to
   // the client's recipients in the agency's name.
   [MUTATING, `${WS_NUM}/report-email(/.*)?`],
+  // ── AI Visits (aiv/SPEC.md): the server key is a persistent credential for
+  // the client's ingest, so a support session may not read it (install
+  // snippets, the pre-configured plugin zip) or replace it (rotate), and may
+  // not delete a tracked site with its data. Dashboards and setup status
+  // stay readable for support work. Adding a website is denied too: its
+  // answer carries the new site's server key.
+  [['POST'], `${WS_NUM}/ai-visits`],
+  [ANY, `${WS_NUM}/ai-visits/[^/]+/install`],
+  [ANY, `${WS_NUM}/ai-visits/[^/]+/plugin\\.zip`],
+  [MUTATING, `${WS_NUM}/ai-visits/[^/]+/rotate`],
+  [['DELETE'], `${WS_NUM}/ai-visits/[^/]+`],
 ].map(([methods, src]) => ({ methods: new Set(methods), re: new RegExp(`^${src}$`, 'i') }));
 
 /** Strip the query, collapse repeated slashes, drop trailing slashes. Returns

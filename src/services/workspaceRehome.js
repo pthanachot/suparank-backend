@@ -6,7 +6,8 @@
  * moves, those rows must follow it, or an org-level sweep of the OLD org
  * (erasure, account deletion, teardown) deletes the moved workspace's data.
  *
- *  - REHOME_MODELS rows (reports, sitemaps) get the workspace's current org.
+ *  - REHOME_MODELS rows (reports, sitemaps, AI Visits sites) get the
+ *    workspace's current org.
  *  - WorkspaceMember grants: a grant of a user who is an active member of the
  *    new org is re-homed (they keep their workspace access). Any other grant
  *    is deleted (the old org's people never reach the new org).
@@ -31,6 +32,9 @@ const REHOME_MODELS = [
   'ReportSchedule',
   'ReportDelivery',
   'ReportEmailSuppression',
+  // AI Visits (aiv/SPEC.md D13): tracked websites follow their workspace (their
+  // day and page rows carry only workspaceId and siteId).
+  'AiVisitSite',
 ];
 
 function modelFor(name) {

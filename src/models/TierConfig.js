@@ -89,6 +89,13 @@ const tierConfigSchema = new mongoose.Schema(
     maxSitemaps: { type: Number, default: 3 },
     maxCrawlPages: { type: Number, default: 100 },
 
+    // ── AI Visits (aiv/SPEC.md D3) ──
+    // Tracked websites per ORGANIZATION (null = unlimited) and the events one
+    // tracked site may record per UTC day (null = no cap). Top level on purpose:
+    // `custom` is redacted for viewers and clients in tier-info.
+    maxAiVisitSites: { type: Number, default: 1 },
+    aiVisitsDailyEventCap: { type: Number, default: 2000 },
+
     // ── Seats (organization members) ──
     maxSeats: { type: Number, default: 1 },
     extraSeatPrice: { type: Number, default: 0 }, // USD per extra seat per month ($10 on Pro/Agency)

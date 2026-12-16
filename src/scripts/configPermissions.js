@@ -35,6 +35,12 @@ const MATRIX = [
   ['aiTracker', 'manage', true, true, false, false, false],
   ['aiTracker', 'use', true, true, true, false, false],
 
+  // AI Visits (aiv/SPEC.md D2): everyone in the workspace reads it, agency
+  // clients included (it is a client-facing report); owners and admins manage
+  // tracked sites, keys and the install check.
+  ['aiVisits', 'read', true, true, true, true, true],
+  ['aiVisits', 'manage', true, true, false, false, false],
+
   // Keywords
   ['keywords', 'read', true, true, true, true, true],
   ['keywords', 'use', true, true, true, false, false],

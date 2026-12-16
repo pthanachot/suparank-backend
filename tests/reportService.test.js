@@ -15,6 +15,7 @@ const GscPeriodStat = require('../src/models/GscPeriodStat');
 const Opportunity = require('../src/models/Opportunity');
 const brandService = require('../src/services/brandService');
 const outcomeService = require('../src/services/outcomeService');
+const aiVisitReport = require('../src/services/aiVisitReportService');
 const reportService = require('../src/services/reportService');
 
 const { ObjectId } = mongoose.Types;
@@ -92,6 +93,9 @@ const originals = {
   shareDeleteMany: ReportShare.deleteMany,
   getBrandForOrg: brandService.getBrandForOrg,
   getReportDeltas: outcomeService.getReportDeltas,
+  aiVisitsAggregate: aiVisitReport.aggregateForReport,
+  aiVisitsReason: aiVisitReport.aiVisitsReason,
+  aiVisitsCompare: aiVisitReport.comparePreviousMonth,
 };
 
 let state;
@@ -383,6 +387,27 @@ beforeEach(() => {
     if (state.outcomeDeltasError) throw state.outcomeDeltasError;
     return state.outcomeDeltas;
   };
+
+  // AI Visits source: stubbed (its Mongo reads and the month-over-month
+  // rules are covered in aiVisitReport.test.js). undefined = no tracked site.
+  state.aiVisitsByPeriod = {};
+  state.aiVisitsCalls = [];
+  state.aiVisitsError = null;
+  state.aiVisitsReason = 'not_installed';
+  state.aiVisitsCompare = null;
+  state.aiVisitsCompareCalls = [];
+  state.aiVisitsCompareError = null;
+  aiVisitReport.aggregateForReport = async (wsId, period, bounds, opts) => {
+    state.aiVisitsCalls.push({ period, bounds, opts });
+    if (state.aiVisitsError) throw state.aiVisitsError;
+    return state.aiVisitsByPeriod[period];
+  };
+  aiVisitReport.aiVisitsReason = async () => state.aiVisitsReason;
+  aiVisitReport.comparePreviousMonth = async (wsId, current, period) => {
+    state.aiVisitsCompareCalls.push({ current, period });
+    if (state.aiVisitsCompareError) throw state.aiVisitsCompareError;
+    return state.aiVisitsCompare;
+  };
 });
 
 afterEach(() => {
@@ -407,6 +432,9 @@ afterEach(() => {
   ReportShare.deleteMany = originals.shareDeleteMany;
   brandService.getBrandForOrg = originals.getBrandForOrg;
   outcomeService.getReportDeltas = originals.getReportDeltas;
+  aiVisitReport.aggregateForReport = originals.aiVisitsAggregate;
+  aiVisitReport.aiVisitsReason = originals.aiVisitsReason;
+  aiVisitReport.comparePreviousMonth = originals.aiVisitsCompare;
 });
 
 // ─── generateSnapshot ────────────────────────────────────────────
@@ -2395,5 +2423,168 @@ describe('reportService AI-visibility actions', () => {
     assert.deepEqual(out, [
       'Pipedrive is named but not linked for “crm with email sync”. Next step: a page on pipedrive.com that answers this question, so AI answers can cite it.',
     ]);
+  });
+});
+
+// ─── AI Visits (aiv/SPEC.md D15) ─────────────────────────────────
+
+describe('reportService AI Visits section', () => {
+  const reportId = new ObjectId();
+
+  /** A display-ready section; full month unless dataFrom/dataThrough are overridden. */
+  function aiSection(period, overrides = {}) {
+    const [y, m] = period.split('-').map(Number);
+    const last = String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, '0');
+    return {
+      sites: 1,
+      hosts: ['acme.com'],
+      dataFrom: `${period}-01`,
+      dataThrough: `${period}-${last}`,
+      lowerBound: true,
+      crawlerHits: 1200,
+      answerFetches: 80,
+      referralVisits: 35,
+      byCompany: [{ id: 'openai', label: 'OpenAI', hits: 700, answerFetches: 60 }],
+      byPurpose: [
+        { purpose: 'user', hits: 80 },
+        { purpose: 'search', hits: 400 },
+        { purpose: 'agent', hits: 0 },
+        { purpose: 'training', hits: 720 },
+      ],
+      topPages: [{ path: '/pricing', hits: 90, answerFetches: 12, referrals: 9 }],
+      ...overrides,
+    };
+  }
+
+  it('lands the section under data.aiVisits, read for the period bounds, with no reason', async () => {
+    state.aiVisitsByPeriod = { '2026-06': aiSection('2026-06') };
+    const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+
+    assert.deepEqual(data.aiVisits, aiSection('2026-06'));
+    assert.equal('aiVisitsReason' in data, false);
+    assert.equal(data.sourceErrors, undefined);
+    const call = state.aiVisitsCalls[0];
+    assert.equal(call.period, '2026-06');
+    assert.equal(call.bounds.start.toISOString(), '2026-06-01T00:00:00.000Z');
+    assert.equal(call.bounds.end.toISOString(), '2026-07-01T00:00:00.000Z');
+  });
+
+  it('no tracked site: the key stays absent, so older layouts render as before', async () => {
+    const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+    assert.equal('aiVisits' in data, false);
+    assert.equal('aiVisitsReason' in data, false);
+    assert.equal(data.deltas.aiVisits, undefined);
+  });
+
+  it('sites without coverage of the month: null plus the reason', async () => {
+    state.aiVisitsByPeriod = { '2026-06': null };
+    state.aiVisitsReason = 'not_receiving';
+    const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+    assert.equal(data.aiVisits, null);
+    assert.equal(data.aiVisitsReason, 'not_receiving');
+    assert.equal(data.sourceErrors, undefined);
+  });
+
+  it('a failing AI Visits source lands as null + sourceErrors, the others survive', async () => {
+    state.contentTotal = 5;
+    state.aiVisitsError = new Error('aivisitdays unavailable');
+    const snapshot = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+    const { data } = snapshot;
+    assert.equal(data.aiVisits, null);
+    assert.equal('aiVisitsReason' in data, false);
+    assert.deepEqual(data.sourceErrors, [{ source: 'aiVisits', error: 'aivisitdays unavailable' }]);
+    assert.equal(data.content.total, 5);
+    assert.equal(state.upserts.length, 1);
+  });
+
+  it('deltas: the month-over-month change lands under deltas.aiVisits', async () => {
+    const change = {
+      crawlerHits: { current: 1200, previous: 1000, delta: 200 },
+      answerFetches: { current: 80, previous: 95, delta: -15 },
+      referralVisits: null,
+    };
+    state.aiVisitsByPeriod = { '2026-06': aiSection('2026-06') };
+    state.aiVisitsCompare = change;
+    const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+    assert.deepEqual(data.deltas.aiVisits, change);
+    // Asked with the section just built, for the report month.
+    assert.equal(state.aiVisitsCompareCalls.length, 1);
+    assert.deepEqual(state.aiVisitsCompareCalls[0].current, aiSection('2026-06'));
+    assert.equal(state.aiVisitsCompareCalls[0].period, '2026-06');
+  });
+
+  it('deltas: no comparison (partial month, sites changed) leaves the key out', async () => {
+    state.aiVisitsByPeriod = { '2026-06': aiSection('2026-06', { dataFrom: '2026-06-03' }) };
+    state.aiVisitsCompare = null;
+    const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+    assert.equal('aiVisits' in data.deltas, false);
+    assert.ok(data.deltas.content, 'the other deltas stay');
+  });
+
+  it('deltas: a null or absent section asks for no comparison', async () => {
+    state.aiVisitsByPeriod = { '2026-06': null };
+    await reportService.generateSnapshot(state.workspace._id, '2026-06');
+    state.aiVisitsByPeriod = {};
+    await reportService.generateSnapshot(state.workspace._id, '2026-06');
+    assert.equal(state.aiVisitsCompareCalls.length, 0);
+  });
+
+  it('deltas: a failed comparison drops only the AI Visits pair', async () => {
+    state.contentInPeriod = 4;
+    state.contentPrevInPeriod = 1;
+    state.aiVisitsByPeriod = { '2026-06': aiSection('2026-06') };
+    state.aiVisitsCompareError = new Error('previous month read failed');
+    const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+    assert.equal('aiVisits' in data.deltas, false);
+    assert.deepEqual(data.deltas.content.createdInPeriod, { current: 4, previous: 1, delta: 3 });
+    assert.equal(data.sourceErrors, undefined);
+    assert.equal(data.aiVisits.crawlerHits, 1200);
+  });
+
+  function seedSnapshot(data) {
+    state.snapshotById = {
+      _id: reportId,
+      workspaceId: new ObjectId(),
+      organizationId: new ObjectId(),
+      period: '2026-06',
+      generatedAt: new Date('2026-07-01T03:30:00Z'),
+      data,
+    };
+  }
+
+  it('the public payload keeps aiVisits, aiVisitsReason and the AI Visits deltas', async () => {
+    const deltas = {
+      tracker: null,
+      gsc: null,
+      content: null,
+      aiVisits: { crawlerHits: { current: 1200, previous: 1000, delta: 200 }, answerFetches: null, referralVisits: null },
+    };
+    seedSnapshot({ workspaceName: 'Acme SEO', content: null, tracker: null, gsc: null, aiVisits: aiSection('2026-06'), deltas });
+    let { rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+    let resolved = await reportService.resolvePublicReport(rawToken);
+    assert.deepEqual(resolved.report.aiVisits, aiSection('2026-06'));
+    assert.deepEqual(resolved.report.deltas.aiVisits, deltas.aiVisits);
+
+    seedSnapshot({ workspaceName: 'Acme SEO', content: null, tracker: null, gsc: null, aiVisits: null, aiVisitsReason: 'not_installed' });
+    ({ rawToken } = await reportService.createShare(reportId, { ttlDays: 90 }));
+    resolved = await reportService.resolvePublicReport(rawToken);
+    assert.equal(resolved.report.aiVisits, null);
+    assert.equal(resolved.report.aiVisitsReason, 'not_installed');
+  });
+
+  it('a failed AI Visits source reaches the public page by name only', async () => {
+    seedSnapshot({
+      workspaceName: 'Acme SEO',
+      content: null,
+      tracker: null,
+      gsc: null,
+      aiVisits: null,
+      sourceErrors: [{ source: 'aiVisits', error: 'connection to 10.0.0.5 refused' }],
+    });
+    const { rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+    const resolved = await reportService.resolvePublicReport(rawToken);
+    assert.equal(resolved.report.aiVisits, null);
+    assert.deepEqual(resolved.report.sourcesUnavailable, ['aiVisits']);
+    assert.ok(!JSON.stringify(resolved).includes('10.0.0.5'));
   });
 });

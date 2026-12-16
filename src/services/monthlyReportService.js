@@ -205,7 +205,8 @@ function isSnapshotStale(snapshot, period) {
 
 /**
  * True when the snapshot has anything to report: library content, Search
- * Console numbers, or at least one AI Search scan.
+ * Console numbers, at least one AI Search scan, or AI Visits counts (an AI
+ * crawler visit or a visitor referred by AI).
  */
 function snapshotHasData(data) {
   if (!data || typeof data !== 'object') return false;
@@ -214,6 +215,8 @@ function snapshotHasData(data) {
   if (data.gsc) return true;
   const t = data.tracker;
   if (t && (t.latest || (t.scansInPeriod || 0) > 0 || (Array.isArray(t.trend) && t.trend.length > 0))) return true;
+  const a = data.aiVisits;
+  if (a && ((a.crawlerHits || 0) > 0 || (a.referralVisits || 0) > 0)) return true;
   return false;
 }
 

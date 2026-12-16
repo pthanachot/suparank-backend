@@ -99,6 +99,22 @@ const FLAGS = [
     },
   },
   {
+    // aiv/SPEC.md D2/D3: every plan. Agency clients read it (permission row
+    // aiVisits:read includes the client role); owners and admins manage it.
+    key: 'aiVisits',
+    displayName: 'AI Visits',
+    description: 'See which AI platforms visit your websites, which pages they read, and how many people AI sends you.',
+    enabled: true,
+    implemented: true,
+    conditions: {
+      minimumPlan: null,
+      // Tier limits: maxAiVisitSites (tracked sites per org: free=1, standard=3,
+      // pro=10, agency=unlimited) and aiVisitsDailyEventCap (events per tracked
+      // site per UTC day).
+      custom: { tierLimitKey: 'maxAiVisitSites' },
+    },
+  },
+  {
     key: 'keywords',
     displayName: 'Keyword Research',
     description: 'Search keywords, view SERP details, and manage research history.',

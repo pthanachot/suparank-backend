@@ -27,6 +27,7 @@ const reportService = require('../src/services/reportService');
 const reportController = require('../src/controllers/reportController');
 const auditService = require('../src/services/auditService');
 const outcomeService = require('../src/services/outcomeService');
+const aiVisitReport = require('../src/services/aiVisitReportService');
 const ReportSnapshot = require('../src/models/ReportSnapshot');
 const Workspace = require('../src/models/Workspace');
 const Content = require('../src/models/Content');
@@ -263,7 +264,7 @@ const STUBBED = [
   [AiTracker, 'find'], [AiTrackerPrompt, 'find'], [AiTrackerScan, 'find'], [AiTrackerScan, 'findOne'],
   [AiTrackerScan, 'countDocuments'], [Site, 'find'], [GscPeriodStat, 'find'], [Opportunity, 'find'],
   [ReportSnapshot, 'findOne'], [ReportSnapshot, 'findOneAndUpdate'], [auditService, 'fromReq'],
-  [outcomeService, 'getReportDeltas'],
+  [outcomeService, 'getReportDeltas'], [aiVisitReport, 'aggregateForReport'],
 ];
 
 let store;
@@ -291,6 +292,7 @@ beforeEach(() => {
   GscPeriodStat.find = () => ({ lean: async () => [] });
   Opportunity.find = () => emptyChain([]);
   outcomeService.getReportDeltas = async () => [];
+  aiVisitReport.aggregateForReport = async () => undefined; // no AI Visits site
   auditService.fromReq = () => {};
   // The stored report: generate's read of the old commentary (.select().lean())
   // and the controller's GET (awaited document).

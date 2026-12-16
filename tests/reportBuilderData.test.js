@@ -23,6 +23,7 @@ const Site = require('../src/models/Site');
 const GscPeriodStat = require('../src/models/GscPeriodStat');
 const Opportunity = require('../src/models/Opportunity');
 const outcomeService = require('../src/services/outcomeService');
+const aiVisitReport = require('../src/services/aiVisitReportService');
 const reportService = require('../src/services/reportService');
 
 const { ObjectId } = mongoose.Types;
@@ -83,7 +84,7 @@ const STUBBED = [
   [AiTracker, 'find'], [AiTrackerScan, 'countDocuments'], [AiTrackerScan, 'findOne'], [AiTrackerScan, 'find'],
   [AiTrackerPrompt, 'find'], [Site, 'find'], [GscPeriodStat, 'find'], [Opportunity, 'find'],
   [ReportSnapshot, 'find'], [ReportSnapshot, 'findOne'], [ReportSnapshot, 'findOneAndUpdate'],
-  [outcomeService, 'getReportDeltas'],
+  [outcomeService, 'getReportDeltas'], [aiVisitReport, 'aggregateForReport'],
 ];
 const originals = new Map();
 
@@ -144,6 +145,8 @@ beforeEach(() => {
   Content.find = () => chainOf(async () => []);
   Opportunity.find = () => chainOf(async () => []);
   outcomeService.getReportDeltas = async () => [];
+  // AI Visits: no tracked site (the section key stays absent).
+  aiVisitReport.aggregateForReport = async () => undefined;
   Site.find = () => chainOf(async () => state.sites);
 
   GscPeriodStat.find = (query, projection) => {

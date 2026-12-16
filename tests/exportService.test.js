@@ -56,6 +56,9 @@ const EXTRA_MODELS = {
   TriggerableEmailTemplate: require('../src/models/TriggerableEmailTemplate'),
   Domain: require('../src/models/Domain'),
   User: require('../src/models/User'),
+  // AI Visits (aiv/SPEC.md D13).
+  AiVisitSite: require('../src/models/AiVisitSite'),
+  AiVisitDay: require('../src/models/AiVisitDay'),
 };
 
 const real = {};
@@ -181,6 +184,32 @@ describe('serializeWorkspace', () => {
     assert.equal(m.counts.reports, 1);
     assert.equal(m.counts.reportDesigns, 1);
     assert.equal(m.workspace.name, 'Acme Client');
+    assert.equal(m.counts.aiVisitSites, 0);
+    assert.equal(m.readErrors, undefined, 'every optional read is stubbed');
+  });
+
+  it('AI Visits: tracked sites leave without key fields, day rollups follow, both counted', async () => {
+    let selected = null;
+    EXTRA_MODELS.AiVisitSite.find = (f) => {
+      assert.deepEqual(f, { workspaceId: 'ws1' });
+      const o = q([{ _id: 'av1', workspaceId: 'ws1', host: 'acme.com', recent: [] }]);
+      o.select = (s) => { selected = s; return o; };
+      return o;
+    };
+    EXTRA_MODELS.AiVisitDay.find = () => q([
+      { siteId: 'av1', day: '2026-12-01', hits: 3, refs: 1, bots: { gptbot: { n: 3 } } },
+      { siteId: 'av1', day: '2026-12-02', hits: 5, refs: 0, bots: { claudebot: { n: 5 } } },
+    ]);
+    const entries = await exportService.serializeWorkspace('ws1');
+    for (const field of ['-secretHash', '-secretSealed', '-secretHint', '-publicKey']) {
+      assert.ok(selected.split(' ').includes(field), `select drops ${field}`);
+    }
+    assert.equal(JSON.parse(byName(entries, 'ai-visits/sites.json'))[0].host, 'acme.com');
+    assert.deepEqual(JSON.parse(byName(entries, 'ai-visits/days.json')).map((d) => d.hits), [3, 5]);
+    const m = JSON.parse(byName(entries, 'manifest.json'));
+    assert.equal(m.counts.aiVisitSites, 1);
+    assert.equal(m.counts.aiVisitDays, 2);
+    assert.ok(m.notIncluded.some((x) => /AI Visits/.test(x)));
   });
 
   it('prefix namespaces every entry (for org-level nesting)', async () => {

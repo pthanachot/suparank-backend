@@ -651,7 +651,9 @@ async function _rehomeMovedWorkspace(workspace, sourceOrgId, targetOrgId) {
       ? require('../models/Invite').updateMany({ organizationId: sourceOrgId, workspaceIds: wsId }, { $pull: { workspaceIds: wsId } })
       : null)],
     ['rows', () => workspaceRehome.rehomeRows(wsId, targetOrgId, { onError: logErr })],
-    ['integrations', () => require('../services/integrationsPurge').deleteWorkspaceIntegrations([wsId], {}, { keepPublish: true })],
+    // Publish rows and AI Visits sites (with their day and page rows) follow the
+    // workspace; AiVisitSite.organizationId moves with the 'rows' step above.
+    ['integrations', () => require('../services/integrationsPurge').deleteWorkspaceIntegrations([wsId], {}, { keepPublish: true, keepAiVisits: true })],
   ];
   for (const [name, run] of steps) {
     try {

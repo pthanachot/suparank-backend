@@ -20,6 +20,14 @@
  * Publish credentials are deleted, not revoked at the provider: a purge must
  * not wait on customer sites, and the encrypted copy is the only one we hold.
  *
+ * AI Visits (aiv/SPEC.md D13): tracked websites (AiVisitSite, with their
+ * sealed server keys) and their day and page rows (AiVisitDay, AiVisitPage)
+ * go with their workspace or org, never with one Site (a tracked website is
+ * not a Site). A workspace MOVE keeps them (keepAiVisits): the rows follow the
+ * workspace and workspaceRehome moves AiVisitSite.organizationId. Deleted
+ * sites are also dropped from the in-process ingest (aggregator buffer and key
+ * cache) so a later flush cannot re-create their rows.
+ *
  * None of them throws: a deletion must not stop half way because one
  * collection failed. Errors are logged and returned in counts.errors; a re-run
  * finishes the rest. Call them BEFORE the sites / workspaces are deleted when
@@ -45,6 +53,9 @@ const MODEL_PATHS = {
   PublishJob: '../models/PublishJob',
   PublishRecord: '../models/PublishRecord',
   PublishConnection: '../models/PublishConnection',
+  AiVisitSite: '../models/AiVisitSite',
+  AiVisitDay: '../models/AiVisitDay',
+  AiVisitPage: '../models/AiVisitPage',
 };
 
 /** The mongoose model `name`, or null when it is not defined in this build. */
@@ -73,6 +84,10 @@ const CLAIM_MODELS = ['IndexNowClaim'];
 // Publish rows are per workspace (a connection is one client site of one
 // workspace), never per Site. Jobs go first so nothing new is sent.
 const PUBLISH_MODELS = ['PublishJob', 'PublishRecord', 'PublishConnection'];
+// AI Visits: the tracked site row goes first (its keys stop working), then
+// its day and page rows (matched by workspace and by tracked site id).
+const AI_VISIT_SITE_MODELS = ['AiVisitSite'];
+const AI_VISIT_ROW_MODELS = ['AiVisitDay', 'AiVisitPage'];
 
 // counts keys, one per collection.
 const COUNT_KEYS = {
@@ -86,6 +101,9 @@ const COUNT_KEYS = {
   PublishJob: 'publishJobs',
   PublishRecord: 'publishRecords',
   PublishConnection: 'publishConnections',
+  AiVisitSite: 'aiVisitSites',
+  AiVisitDay: 'aiVisitDays',
+  AiVisitPage: 'aiVisitPages',
 };
 
 // ─── helpers ──────────────────────────────────────────────────────────────
@@ -132,6 +150,49 @@ async function _deleteRows(counts, names, filter) {
     if (!Model) continue;
     await _step(counts, COUNT_KEYS[name], () => Model.deleteMany(filter));
   }
+}
+
+/**
+ * Stop the in-process AI Visits ingest for these tracked sites (best effort):
+ * drop their buffered events (aggregator.forgetSite) and cached keys
+ * (keys.invalidate). Both modules are optional here.
+ */
+function _forgetAiVisitSites(siteIds) {
+  if (!siteIds.length) return;
+  for (const [path, fn] of [['./aiVisits/aggregator', 'forgetSite'], ['./aiVisits/keys', 'invalidate']]) {
+    let svc = null;
+    try {
+      svc = require(path);
+    } catch {
+      continue; // not built in this process
+    }
+    if (!svc || typeof svc[fn] !== 'function') continue;
+    for (const id of siteIds) {
+      try {
+        svc[fn](String(id));
+      } catch (err) {
+        console.error(`[integrationsPurge] AI Visits ${fn} failed for ${id}:`, err.message);
+      }
+    }
+  }
+}
+
+/**
+ * Delete AI Visits tracked sites matching any of `siteOr`, then their day and
+ * page rows (by tracked site id, and by workspace for `wsIds`).
+ */
+async function _deleteAiVisits(counts, siteOr, wsIds) {
+  const AiVisitSite = _model('AiVisitSite');
+  const siteIds = AiVisitSite
+    ? await _lookup(counts, 'aiVisitSiteLookup', async () =>
+      (await AiVisitSite.find({ $or: siteOr }).select('_id').lean()).map((s) => s._id))
+    : [];
+  await _deleteRows(counts, AI_VISIT_SITE_MODELS, { $or: siteOr });
+  _forgetAiVisitSites(siteIds);
+  const rowOr = [];
+  if (wsIds.length) rowOr.push({ workspaceId: { $in: wsIds } });
+  if (siteIds.length) rowOr.push({ siteId: { $in: siteIds } });
+  if (rowOr.length) await _deleteRows(counts, AI_VISIT_ROW_MODELS, { $or: rowOr });
 }
 
 /** Drop cached GA4 / Bing responses of the org (best effort). */
@@ -192,9 +253,10 @@ async function deleteSiteIntegrations(siteId, counts = {}) {
 /**
  * Workspaces are being deleted: remove the integration rows of their sites.
  * Matches by workspaceId and, while the sites still exist, by siteId too.
- * Never throws.
+ * A workspace MOVE passes keepPublish and keepAiVisits: those rows follow the
+ * workspace to its new org. Never throws.
  */
-async function deleteWorkspaceIntegrations(workspaceIds, counts = {}, { keepPublish = false } = {}) {
+async function deleteWorkspaceIntegrations(workspaceIds, counts = {}, { keepPublish = false, keepAiVisits = false } = {}) {
   const wsIds = _ids(workspaceIds);
   if (!wsIds.length) return counts;
   const Site = require('../models/Site');
@@ -207,6 +269,8 @@ async function deleteWorkspaceIntegrations(workspaceIds, counts = {}, { keepPubl
   // A workspace MOVE keeps its Publish rows: they follow the workspace to the
   // new org (connectionService.moveWorkspaceRows). Only deletion purges them.
   if (!keepPublish) await _deleteRows(counts, PUBLISH_MODELS, { workspaceId: { $in: wsIds } });
+  // AI Visits rows are the workspace's own first-party data: a move keeps them.
+  if (!keepAiVisits) await _deleteAiVisits(counts, [{ workspaceId: { $in: wsIds } }], wsIds);
   return counts;
 }
 
@@ -219,6 +283,8 @@ async function deleteWorkspaceIntegrations(workspaceIds, counts = {}, { keepPubl
  *     IndexNow send claims of the org's current workspaces,
  *   - the Publish jobs, records and connections of the org's workspaces (the
  *     same moved-workspace rule),
+ *   - the AI Visits tracked sites of the org's workspaces with their day and
+ *     page rows (the same moved-workspace rule),
  *   - the Ga4Connection (Google grant revoked first) and the BingConnection.
  * counts.ga4GrantRevoked is revokeGa4Grant's result. Never throws.
  */
@@ -245,7 +311,7 @@ async function deleteOrgIntegrations(orgId, counts = {}) {
   // workspace now belongs to another org (moved) are that org's now: keep them.
   const movedAway = await _lookup(counts, 'movedLookup', async () => {
     const rowWs = [...sites.map((s) => s.workspaceId)];
-    for (const name of [...INDEXNOW_MODELS, ...PUBLISH_MODELS]) {
+    for (const name of [...INDEXNOW_MODELS, ...PUBLISH_MODELS, ...AI_VISIT_SITE_MODELS]) {
       const Model = _model(name);
       if (Model) rowWs.push(...(await Model.distinct('workspaceId', { organizationId: org })));
     }
@@ -270,6 +336,13 @@ async function deleteOrgIntegrations(orgId, counts = {}) {
   ];
   if (wsIds.length) publishRows.push({ workspaceId: { $in: wsIds } });
   await _deleteRows(counts, PUBLISH_MODELS, { $or: publishRows });
+  // AI Visits: the org's workspaces, plus tracked sites still marked with the
+  // org whose workspace did not move to another org.
+  const aiVisitSites = [
+    movedAway.length ? { organizationId: org, workspaceId: { $nin: movedAway } } : { organizationId: org },
+  ];
+  if (wsIds.length) aiVisitSites.push({ workspaceId: { $in: wsIds } });
+  await _deleteAiVisits(counts, aiVisitSites, wsIds);
 
   counts.ga4GrantRevoked = await revokeGa4Grant(org);
   await _deleteRows(counts, ['Ga4Connection', 'BingConnection'], { organizationId: org });

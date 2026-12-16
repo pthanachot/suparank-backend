@@ -16,6 +16,10 @@
  *                       (trailing-28d-at-last-sync) flagged approximate: true.
  *                       Report generation NEVER calls Google APIs — no local
  *                       data at all → gsc: null.
+ *   - AI Visits:      the AiVisitDay / AiVisitPage rollups of the workspace's
+ *                       tracked sites (services/aiVisitReportService). Key
+ *                       absent when no site is tracked; null with
+ *                       aiVisitsReason when tracking covers no day of the month.
  *
  * Each source is wrapped individually: a failing source lands as null with
  * a note in data.sourceErrors, never a thrown partial.
@@ -1983,7 +1987,8 @@ async function _aggregateOpportunities(workspaceId, { sites = [], since = null }
  * sides are real: tracker needs the pre-period baseline scan, GSC needs
  * period rows on both sides (the approximate fallback is never compared —
  * trailing-28d vs a real month would be a fabricated trend), content always
- * has a previous count. null when no comparison is possible at all.
+ * has a previous count, AI Visits needs every tracked site over every day
+ * of both months. null when no comparison is possible at all.
  */
 async function _computeDeltas(data, workspaceId, period, { sites } = {}) {
   const prevPeriod = previousPeriod(periodBounds(period).start);
@@ -2043,8 +2048,23 @@ async function _computeDeltas(data, workspaceId, period, { sites } = {}) {
     content = { createdInPeriod: d(data.content.createdInPeriod, previousCreated) };
   }
 
-  if (!tracker && !gsc && !content && !gscComparison) return null;
-  return { tracker, gsc, content, ...(gscComparison ? { gscComparison } : {}) };
+  // AI Visits: compared only when every tracked site covered every day of
+  // both months (a partial month, or a site added in between, would show a
+  // fake rise or drop); otherwise the key is left out. Its own guard: a
+  // failed read of last month drops only this comparison, never the others.
+  let aiVisits = null;
+  if (data.aiVisits) {
+    try {
+      const aiVisitReport = require('./aiVisitReportService');
+      aiVisits = await aiVisitReport.comparePreviousMonth(workspaceId, data.aiVisits, period);
+    } catch (err) {
+      console.error('[reports] AI Visits comparison failed:', err.message);
+      aiVisits = null;
+    }
+  }
+
+  if (!tracker && !gsc && !content && !gscComparison && !aiVisits) return null;
+  return { tracker, gsc, content, ...(gscComparison ? { gscComparison } : {}), ...(aiVisits ? { aiVisits } : {}) };
 }
 
 // ─── Snapshot generation ────────────────────────────────────────
@@ -2113,6 +2133,20 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
     } catch (err) {
       sourceErrors.push({ source: 'gsc_history', error: err.message });
     }
+  }
+  // AI Visits: first-party AI crawler and AI referral counts, from the
+  // Mongo rollups only. The key stays absent when the workspace tracks no
+  // site; null plus aiVisitsReason when tracking covers no day of the month
+  // (namespace require so tests can stub it).
+  try {
+    const aiVisitReport = require('./aiVisitReportService');
+    const aiVisits = await aiVisitReport.aggregateForReport(workspaceId, period, bounds);
+    if (aiVisits !== undefined) data.aiVisits = aiVisits;
+    if (aiVisits === null) data.aiVisitsReason = await aiVisitReport.aiVisitsReason(workspaceId, period, bounds);
+  } catch (err) {
+    data.aiVisits = null;
+    delete data.aiVisitsReason;
+    sourceErrors.push({ source: 'aiVisits', error: err.message });
   }
   // Rec 14: per-content before/after deltas for contents with ≥2 outcome
   // snapshots ≥14 days apart (namespace require so tests can stub it).
@@ -2546,7 +2580,9 @@ async function resolvePublicReport(rawToken) {
   // HERE deliberately (spread-by-default is how internals leak). Keys keep
   // their stored value (including null: the UI renders "not included"
   // cards from null sections).
-  const PUBLIC_REPORT_KEYS = ['content', 'tracker', 'gsc', 'gscReason', 'outcomes', 'opportunities', 'deltas'];
+  const PUBLIC_REPORT_KEYS = [
+    'content', 'tracker', 'gsc', 'gscReason', 'aiVisits', 'aiVisitsReason', 'outcomes', 'opportunities', 'deltas',
+  ];
 
   // QA retest 3 (T11): old snapshots get the cover title and What's Next
   // every other surface shows (presentReportData).

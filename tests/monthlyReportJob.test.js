@@ -83,6 +83,19 @@ describe('snapshotHasData', () => {
     assert.equal(job.snapshotHasData({ tracker: { latest: { visibility: 10 } } }), true);
     assert.equal(job.snapshotHasData({ tracker: { scansInPeriod: 2 } }), true);
   });
+
+  it('AI Visits: an AI crawler visit or a visitor sent by AI is data', () => {
+    assert.equal(job.snapshotHasData({ aiVisits: { crawlerHits: 12, referralVisits: null } }), true);
+    assert.equal(job.snapshotHasData({ aiVisits: { crawlerHits: null, referralVisits: 3 } }), true);
+    assert.equal(job.snapshotHasData({ content: null, gsc: null, aiVisits: { crawlerHits: 1, referralVisits: 0 } }), true);
+  });
+
+  it('AI Visits: zero counts, unmeasured counts, a null section or a reason alone are not data', () => {
+    assert.equal(job.snapshotHasData({ aiVisits: { crawlerHits: 0, referralVisits: 0 } }), false);
+    assert.equal(job.snapshotHasData({ aiVisits: { crawlerHits: null, referralVisits: null } }), false);
+    assert.equal(job.snapshotHasData({ aiVisits: null, aiVisitsReason: 'not_installed' }), false);
+    assert.equal(job.snapshotHasData({ content: { total: 0, createdInPeriod: 0 }, aiVisits: { crawlerHits: 0, referralVisits: null } }), false);
+  });
 });
 
 describe('bindingMatches', () => {

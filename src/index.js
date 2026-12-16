@@ -102,6 +102,26 @@ connectDB()
       if (n > 0) console.log(`[startup] rescheduled queued IndexNow addresses for ${n} site(s)`);
     });
 
+    // AI Visits (aiv/SPEC.md section 5): load the last good copy of the AI
+    // operators' IP ranges, refresh them when that copy is older than 24 h
+    // (AI_VISITS_IP_REFRESH=off skips the network), then start the 15 s
+    // aggregator flush. Never blocks or fails the boot.
+    try {
+      const aiVisitIpRanges = require('./services/aiVisits/ipRanges');
+      aiVisitIpRanges.loadFromDb()
+        .then((info) => {
+          if (process.env.AI_VISITS_IP_REFRESH === 'off' || !aiVisitIpRanges.isStale(info)) return null;
+          return aiVisitIpRanges.refreshAll();
+        })
+        .then((r) => {
+          if (r && r.failed > 0) console.log(`[startup] AI Visits IP ranges: ${r.ok}/${r.total} refreshed, kept the last good copy of ${r.failed}`);
+        })
+        .catch((e) => console.error('[startup] AI Visits IP ranges failed to load:', e.message));
+      require('./services/aiVisits/aggregator').start();
+    } catch (e) {
+      console.error('[startup] AI Visits start failed:', e.message);
+    }
+
     // Publish jobs (pub/SPEC.md D14): a run whose heartbeat stopped is
     // requeued when it had not written to the site yet, else failed as
     // interrupted (never sent twice); then due jobs start. Heartbeat-aware, so
@@ -236,6 +256,12 @@ app.use(['/api/auth', '/api/invites'], express.json({ limit: '32kb' }));
 app.use(['/api/auth', '/api/invites'], express.urlencoded({ extended: true, limit: '32kb' }));
 // /api/users carries avatar data URLs (D11 caps new ones at 300 KB decoded).
 app.use('/api/users', express.json({ limit: '3mb' }));
+// AI Visits ingest (aiv/SPEC.md section 5): the visitor tag's sendBeacon
+// posts text/plain and server trackers post JSON. Both arrive as one string
+// of at most 64 KB that the controller parses and validates itself.
+app.use('/api/public/ai-visits', express.text({ type: ['text/plain', 'application/json'], limit: '64kb' }));
+// The beacon answers 204 even when its body cannot be read (too large, bad charset).
+app.use('/api/public/ai-visits/b', (err, req, res, _next) => res.status(204).end());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
@@ -328,6 +354,14 @@ app.use('/api/workspace', sitemapRoutes);
 // Publish (pub/SPEC.md section 5): /:ws/publish/... Per-route auth, so it
 // never touches other /api/workspace requests. Must stay before workspaceRoutes.
 app.use('/api/workspace', require('./routes/publishRoutes'));
+// AI Visits workspace API (aiv/SPEC.md section 6): /:ws/ai-visits/... with
+// per-route auth like ga4Routes. Loaded defensively: a missing or broken file
+// must never stop the API from booting.
+try {
+  app.use('/api/workspace', require('./routes/aiVisitsRoutes'));
+} catch (e) {
+  console.error('[boot] AI Visits routes failed to load:', e && e.message);
+}
 // Static GSC OAuth callback (Google redirects here — workspace number is in the state param).
 // The org comes from the signed state; the controller checks the state's
 // signature, expiry, X-GSC-Nonce, user, and that the caller is still an
@@ -396,6 +430,13 @@ app.use('/api/public/contact', require('./routes/publicContactRoutes'));
 // Exempt from maintenance mode (unsubscribe must always work) and, except
 // signup, from the global per-IP limiter (see the two middlewares).
 app.use('/api/public/newsletter', require('./routes/publicNewsletterRoutes'));
+
+// AI Visits ingest (aiv/SPEC.md section 5): server trackers (Bearer server
+// key), the visitor tag's beacon (public key, page host checked), the tag
+// script and the plugin's pattern list. Reached through the frontend rewrite
+// /api/public-ai-visits. The global per-IP limiter skips this prefix; the
+// controller limits per key. Not exempt from maintenance mode.
+app.use('/api/public/ai-visits', require('./routes/aiVisitsPublicRoutes'));
 
 // Internal API for the Go writing-engine (CFS reads, plan writes, skills
 // bridge). Gated by internalAuth middleware — NOT user-facing.
@@ -880,6 +921,34 @@ cron.schedule('20 * * * *', async () => {
   }
 }, { timezone: 'Etc/UTC' });
 
+// ─── AI Visits: IP ranges and the orphan sweep (daily, 02:10 UTC) ──────────
+// Re-fetches every file in catalog.IP_SOURCES (https only, 10 s, 2 MB); a
+// file that fails keeps its last good copy (aiv/SPEC.md D8). Every replica
+// refreshes its own in-memory copy; the stored rows are idempotent upserts.
+// AI_VISITS_IP_REFRESH=off makes it a no-op (refreshAll checks it).
+let aiVisitsIpRefreshRunning = false;
+cron.schedule('10 2 * * *', async () => {
+  if (aiVisitsIpRefreshRunning || require('mongoose').connection.readyState !== 1) return;
+  aiVisitsIpRefreshRunning = true;
+  try {
+    const r = await require('./services/aiVisits/ipRanges').refreshAll();
+    if (r && r.failed > 0) {
+      console.log(`[cron] AI Visits IP ranges: ${r.ok}/${r.total} refreshed, kept the last good copy of ${r.failures.map((f) => f.id).join(', ')}`);
+    }
+  } catch (e) {
+    console.error('[cron] AI Visits IP range refresh failed:', e.message);
+  }
+  // Tracked sites whose workspace is gone (a failed purge): delete them and their rows.
+  try {
+    const s = await require('./services/aiVisits/sites').sweepOrphanSites();
+    if (s.sites > 0) console.log(`[cron] AI Visits: removed ${s.sites} site(s) of deleted workspaces (${s.days} day rows, ${s.pages} page rows)`);
+  } catch (e) {
+    console.error('[cron] AI Visits orphan sweep failed:', e.message);
+  } finally {
+    aiVisitsIpRefreshRunning = false;
+  }
+}, { timezone: 'Etc/UTC' });
+
 // QA R9 item 2: every 15 minutes, the backend and SEO engine AI key checks
 // feed the ops alerts (services/opsAlertChecks), so a broken key alerts the
 // team without anyone reading /health.
@@ -1063,6 +1132,13 @@ const cleanup = async () => {
     await require('./services/publish/signals').flush({ force: true });
   } catch (e) {
     console.error('[shutdown] publish signals flush failed:', e && e.message);
+  }
+  // AI Visits counts are buffered in memory (flushed every 15 s): write what
+  // is left (best effort, at most 5 s). stop() never rejects.
+  try {
+    await require('./services/aiVisits/aggregator').stop({ timeoutMs: 5000 });
+  } catch (e) {
+    console.error('[shutdown] AI Visits flush failed:', e && e.message);
   }
   const mongoose = require('mongoose');
   await mongoose.connection.close();

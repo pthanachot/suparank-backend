@@ -60,6 +60,7 @@ const EXPECTED_GATES = {
   'DELETE /:workspaceNumber/ai-tracker/prompts/:promptId': { policy: 'tracker.managePrompts' },
   'POST /:workspaceNumber/ai-tracker/competitors/dismiss': { policy: 'tracker.managePrompts' },
   'POST /:workspaceNumber/ai-tracker/competitors/undismiss': { policy: 'tracker.managePrompts' },
+  'POST /:workspaceNumber/ai-tracker/action-items': { policy: 'tracker.managePrompts' },
   'POST /:workspaceNumber/ai-tracker/competitors': { policy: 'tracker.managePrompts' },
   'DELETE /:workspaceNumber/ai-tracker/competitors/:competitorId': { policy: 'tracker.managePrompts' },
   'GET /:workspaceNumber/ai-tracker/monitors': { legacy: 'aiTracker:read' },
@@ -80,6 +81,7 @@ const EXPECTED_GATES = {
   'DELETE /:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptId': { policy: 'tracker.managePrompts' },
   'POST /:workspaceNumber/ai-tracker/monitors/:monitorId/competitors/dismiss': { policy: 'tracker.managePrompts' },
   'POST /:workspaceNumber/ai-tracker/monitors/:monitorId/competitors/undismiss': { policy: 'tracker.managePrompts' },
+  'POST /:workspaceNumber/ai-tracker/monitors/:monitorId/action-items': { policy: 'tracker.managePrompts' },
   'POST /:workspaceNumber/ai-tracker/monitors/:monitorId/competitors': { policy: 'tracker.managePrompts' },
   'DELETE /:workspaceNumber/ai-tracker/monitors/:monitorId/competitors/:competitorId': { policy: 'tracker.managePrompts' },
 };
@@ -108,6 +110,7 @@ const TENANCY_COVERAGE = {
   'DELETE /:workspaceNumber/ai-tracker/prompts/:promptId': { probe: 'legacy removePrompt: foreign promptId' },
   'POST /:workspaceNumber/ai-tracker/competitors/dismiss': { exempt: 'dismiss takes a NAME (no id) and writes to the own-workspace tracker resolved by resolveTracker — verified at controller :3808-3814' },
   'POST /:workspaceNumber/ai-tracker/competitors/undismiss': { exempt: 'undismiss takes a NAME (no id) and writes only to the own-workspace tracker resolved by resolveTracker (resolveRouteTracker)' },
+  'POST /:workspaceNumber/ai-tracker/action-items': { probe: 'setActionItemState legacy: foreign prompt key' },
   'POST /:workspaceNumber/ai-tracker/competitors': { exempt: 'creates under own tracker' },
   'DELETE /:workspaceNumber/ai-tracker/competitors/:competitorId': { probe: 'legacy removeCompetitor: foreign competitorId' },
   'GET /:workspaceNumber/ai-tracker/monitors': { exempt: 'lists own workspace only' },
@@ -128,6 +131,7 @@ const TENANCY_COVERAGE = {
   'DELETE /:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptId': { probe: 'removeMonitorPrompt: foreign promptId survives' },
   'POST /:workspaceNumber/ai-tracker/monitors/:monitorId/competitors/dismiss': { probe: 'dismissMonitorSuggestedCompetitor: foreign monitorId' },
   'POST /:workspaceNumber/ai-tracker/monitors/:monitorId/competitors/undismiss': { probe: 'restoreSuggestedCompetitor: foreign monitorId' },
+  'POST /:workspaceNumber/ai-tracker/monitors/:monitorId/action-items': { probe: 'setActionItemState: foreign monitorId' },
   'POST /:workspaceNumber/ai-tracker/monitors/:monitorId/competitors': { probe: 'addMonitorCompetitor: foreign monitorId' },
   'DELETE /:workspaceNumber/ai-tracker/monitors/:monitorId/competitors/:competitorId': { probe: 'removeMonitorCompetitor: foreign competitorId survives' },
 };

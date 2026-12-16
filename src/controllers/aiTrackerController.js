@@ -147,6 +147,13 @@ const {
   computeWeightedVisibility, promptVisibility, averagePromptVisibility, averageAnswerVisibility, SCORE_VERSION,
   trendPointScore,
 } = require('../services/aiTrackerVisibility');
+// UX audit H7/H2: action items with stable keys, per-item uplift, per-engine
+// lists and the team's done / dismissed / started states.
+const AiTrackerActionState = require('../models/AiTrackerActionState');
+const {
+  generateActionItems, viewForEngine, applyActionStates, openActionItems, settledKeys, actionItemScopes,
+  ACTION_KEY_RE, ACTION_ITEMS_MAX, ENGINE_ORDER, promptIdOfKey,
+} = require('../services/aiTrackerActionItems');
 
 /**
  * The pooled headline numbers of a set of prompt results (every answer of
@@ -1818,169 +1825,8 @@ function pct(n, d) {
   return d > 0 ? Math.round((n / d) * 100) : 0;
 }
 
-const ACTION_PROMPTS_MAX = 3;
-const ACTION_CITATION_PROMPTS_MAX = 2;
-
-/**
- * Action items from the current answers (Retest 3, L13). Each item names the
- * prompt and the engines it is about, and its `impact` is the headline rate
- * it would move ("Mention rate 80% → 90%"), computed from these answers. It
- * used to say "+10% visibility" for every case.
- *
- * Advice the brand cannot act on is left out:
- *  - an answer that names the brand only as the subject of the question
- *    (`ownSubjectOnly`) is never a gap;
- *  - a prompt that names the brand itself ("best Pipedrive alternatives",
- *    "Pipedrive vs HubSpot") gets no "get mentioned" advice: the brand cannot
- *    publish its way into a list of its own alternatives. It still gets
- *    citation advice (the brand's page can be the cited source).
- *
- * Options: `domain` (own site, for the branded-prompt test and the copy),
- * `brandName` (display name), `promptTexts` (Map promptId → text, else the
- * text stored on the result), `hiddenNames` (competitors left out of the copy),
- * `resolveName` (brand → the competitor table's display name).
- * Shape (frontend ActionItem): id, priority, title, description, impact,
- * type, linkedPrompts, platformGap.
- */
-function generateActionItems(latestScan, {
-  domain = null, brandName = null, promptTexts = null, hiddenNames = [], resolveName = null,
-} = {}) {
-  if (!latestScan) return [];
-
-  // F6-03: alias guards `results`/`platforms` once.
-  const scanResults = (latestScan.results || []).filter((r) => r && Array.isArray(r.platforms));
-  const label = domain ? extractBrand(domain) : '';
-  const brand = brandName || (label ? label.charAt(0).toUpperCase() + label.slice(1) : 'your brand');
-  const site = domain ? String(domain).replace(/^(https?:\/\/)?(www\.)?/i, '').split('/')[0] : 'your site';
-  const hidden = (Array.isArray(hiddenNames) ? hiddenNames : []).filter((h) => typeof h === 'string' && h.trim());
-  const textOf = (r) => (promptTexts && r.promptId && promptTexts.get(r.promptId.toString())) || r.prompt || '';
-  const nameOf = (raw) => (typeof resolveName === 'function' ? resolveName(raw) : raw) || raw;
-  const branded = (r) => !!domain && isBrandedPrompt(textOf(r), domain);
-
-  // The headline rates the items move (pooled, as computeMetrics counts them).
-  let answers = 0;
-  let mentionedAnswers = 0;
-  let citedMentioned = 0;
-  for (const r of scanResults) {
-    for (const p of r.platforms) {
-      if (p.error) continue;
-      answers++;
-      if (p.mentioned) {
-        mentionedAnswers++;
-        if (p.cited) citedMentioned++;
-      }
-    }
-  }
-
-  // The competitors an answer names instead, most mentioned first.
-  const rivalsOf = (platforms) => {
-    const tally = [];
-    for (const p of platforms) {
-      for (const b of p.brandRanking || []) {
-        if (!b || b.isTargetBrand || typeof b.brandName !== 'string' || !b.brandName.trim()) continue;
-        if (label && isSameBrand(b.brandName, label)) continue;
-        if (hidden.some((h) => isSameBrand(h, b.brandName))) continue;
-        const name = nameOf(b.brandName);
-        const hit = tally.find((t) => isSameBrand(t.name, name));
-        const count = Number.isFinite(b.mentionCount) ? b.mentionCount : 1;
-        if (hit) hit.count += count;
-        else tally.push({ name, count });
-      }
-    }
-    return tally.sort((a, b) => b.count - a.count).map((t) => t.name);
-  };
-
-  const items = [];
-  let id = 0;
-
-  // ── 1. Not mentioned: one item per prompt, the engines that left the brand out.
-  const gaps = [];
-  for (const r of scanResults) {
-    if (!r.promptId || branded(r)) continue;
-    const missing = r.platforms.filter((p) => !p.error && !p.mentioned && p.ownSubjectOnly !== true);
-    if (missing.length === 0) continue;
-    gaps.push({ r, missing, rivals: rivalsOf(missing) });
-  }
-  gaps.sort((a, b) => b.missing.length - a.missing.length || b.rivals.length - a.rivals.length);
-  for (const { r, missing, rivals } of gaps.slice(0, ACTION_PROMPTS_MAX)) {
-    const engines = joinNames(missing.map((p) => engineName(p.platformId)));
-    const top = rivals.slice(0, 3);
-    items.push({
-      id: `ai_${id++}`,
-      priority: 'high',
-      title: `Get ${brand} into the ${engines} answer for ${quotePrompt(textOf(r))}`,
-      description: top.length > 0
-        ? `${engines} named ${joinNames(top)} for this prompt, but not ${brand}. Publish a page that answers this question and compares ${brand} with ${top.length === 1 ? 'it' : 'them'}.`
-        : `${engines} did not name ${brand} for this prompt. Publish a page that answers this question directly.`,
-      impact: `Mention rate ${pct(mentionedAnswers, answers)}% → ${pct(mentionedAnswers + missing.length, answers)}%`,
-      type: 'content',
-      linkedPrompts: [r.promptId.toString()],
-      platformGap: missing.map((p) => p.platformId),
-    });
-  }
-
-  // ── 2. Mentioned but not cited: one item per prompt, the engines that name
-  // the brand without linking to its site.
-  const uncited = [];
-  for (const r of scanResults) {
-    if (!r.promptId) continue;
-    const plats = r.platforms.filter((p) => !p.error && p.mentioned && !p.cited);
-    if (plats.length > 0) uncited.push({ r, plats });
-  }
-  uncited.sort((a, b) => b.plats.length - a.plats.length);
-  for (const { r, plats } of uncited.slice(0, ACTION_CITATION_PROMPTS_MAX)) {
-    const engines = joinNames(plats.map((p) => engineName(p.platformId)));
-    const sources = [...new Set(plats.flatMap((p) => (p.citedUrls || []).map((u) => {
-      try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return null; }
-    }).filter(Boolean)))].slice(0, 3);
-    items.push({
-      id: `ai_${id++}`,
-      priority: 'medium',
-      title: `Get ${site} cited on ${engines} for ${quotePrompt(textOf(r))}`,
-      description: `${engines} ${plats.length === 1 ? 'mentions' : 'mention'} ${brand} for this prompt but ${plats.length === 1 ? 'does' : 'do'} not link to ${site}.`
-        + (sources.length > 0 ? ` ${plats.length === 1 ? 'It cites' : 'They cite'} ${joinNames(sources)} instead.` : '')
-        + ' Give your page on this topic a direct answer near the top and FAQ schema.',
-      impact: `Citation rate ${pct(citedMentioned, mentionedAnswers)}% → ${pct(citedMentioned + plats.length, mentionedAnswers)}%`,
-      type: 'technical',
-      linkedPrompts: [r.promptId.toString()],
-    });
-  }
-
-  // ── 3. Engine gaps: an engine that names the brand in fewer than half of
-  // its answers (F13-01), with the prompts it can act on. An engine whose
-  // only misses are branded or subject-only prompts gets no item.
-  const PLATFORM_GAP_THRESHOLD = 0.5;
-  const perEngine = new Map(); // platformId → { mentioned, total, prompts: [result] }
-  for (const r of scanResults) {
-    for (const p of r.platforms) {
-      if (p.error) continue;
-      const stat = perEngine.get(p.platformId) || { mentioned: 0, total: 0, prompts: [] };
-      stat.total++;
-      if (p.mentioned) stat.mentioned++;
-      else if (r.promptId && p.ownSubjectOnly !== true && !branded(r)) stat.prompts.push(r);
-      perEngine.set(p.platformId, stat);
-    }
-  }
-  for (const [pid, s] of perEngine) {
-    if (s.total === 0 || s.mentioned / s.total >= PLATFORM_GAP_THRESHOLD || s.prompts.length === 0) continue;
-    const name = engineName(pid);
-    const named = s.prompts.slice(0, 2).map((r) => quotePrompt(textOf(r)));
-    const more = s.prompts.length - named.length;
-    items.push({
-      id: `ai_${id++}`,
-      priority: 'medium',
-      title: `Close the gap on ${name}`,
-      description: `${name} names ${brand} in ${s.mentioned} of ${s.total} prompts.`
-        + ` It leaves ${brand} out of ${more > 0 ? `${named.join(', ')} and ${more} more` : joinNames(named)}.`,
-      impact: `${name} mention rate ${pct(s.mentioned, s.total)}% → ${pct(s.mentioned + s.prompts.length, s.total)}%`,
-      type: 'strategy',
-      platformGap: [pid],
-      linkedPrompts: [...new Set(s.prompts.map((r) => r.promptId.toString()))],
-    });
-  }
-
-  return items;
-}
+// Action items (Retest 3 L13; UX audit H7/H2): services/aiTrackerActionItems.
+// generateActionItems keeps its name here for the scan email and the tests.
 
 // ─── Helper: relative date formatting ─────────────────────────────────────
 
@@ -2953,7 +2799,11 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
           const metrics = computeMetrics(fakeScan, allActivePrompts.length, undefined, tracker.domain) || {};
           // Platform stats reflect only current scan (represents actual API calls made this run)
           const platStats = computePlatformStats({ results, competitorResults: competitorResults || [] }, tracker.domain);
-          const actionItems = generateActionItems(fakeScan, { domain: tracker.domain });
+          // UX audit H7: items the team marked done or dismissed stay out of
+          // the email too (the email shows the top 5 of the rest).
+          const emailSettled = settledKeys(await loadActionStates(tracker._id));
+          const actionItems = generateActionItems(fakeScan, { domain: tracker.domain, limit: Infinity })
+            .filter((i) => !emailSettled.has(i.key));
           const sortedCompetitors = [...(competitorResults || [])].sort((a, b) => b.visibility - a.visibility);
 
           // Sentiment label
@@ -3566,10 +3416,42 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
   }
   // Retest 3 (L13): specific, prompt-linked items; prompts that name the
   // brand and subject-only answers give no "get mentioned" advice.
-  const actionItems = generateActionItems(effective, {
+  // UX audit H7/H2 (D8, D28): every item is generated (uncapped) so a gap
+  // that closed is told apart from an item past the cap; the team's states
+  // (AiTrackerActionState) hide done and dismissed items; one list per
+  // tracked engine follows the engine filter.
+  const actionOpts = {
     domain: tracker.domain, brandName: displayName, hiddenNames: hiddenCompetitors, resolveName,
     promptTexts: new Map(prompts.map((p) => [p._id.toString(), p.prompt])),
+    limit: Infinity,
+  };
+  const allActionItems = generateActionItems(effective, actionOpts);
+  const actionEngineIds = computeAvailablePlatformIds(tracker);
+  const actionStates = await loadActionStates(tracker._id);
+  const actionView = applyActionStates(allActionItems, actionStates, {
+    promptScannedAt: new Map(prompts.map((p) => [p._id.toString(), p.lastScannedAt])),
+    trackerScannedAt: tracker.lastScanAt,
+    activePromptIds: activeIds,
+    engineIds: new Set(actionEngineIds),
+    // "Fixed" needs proof in these answers (not just a missing item).
+    results: effective?.results || [],
   });
+  // Every open item first (the counts are uncapped), then each list capped.
+  const openAllActionItems = openActionItems(allActionItems, actionView.view, Infinity);
+  const actionItems = openAllActionItems.slice(0, ACTION_ITEMS_MAX);
+  const actionItemsByEngine = {};
+  const openByEngine = {};
+  if (effective) {
+    for (const engineId of actionEngineIds) {
+      openByEngine[engineId] = openActionItems(
+        generateActionItems(viewForEngine(effective, engineId), actionOpts),
+        actionView.view,
+        Infinity,
+      );
+      actionItemsByEngine[engineId] = openByEngine[engineId].slice(0, ACTION_ITEMS_MAX);
+    }
+  }
+  const actionScopes = actionItemScopes(openAllActionItems, openByEngine, actionEngineIds, ACTION_ITEMS_MAX);
   const platformStats = computePlatformStats(effective, tracker.domain);
   const refreshAllAt = await refreshAllCooldownUntil(tracker._id);
 
@@ -3606,6 +3488,17 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
     changes,
     trendData,
     actionItems,
+    // UX audit H2: the same items per tracked engine (keys shared with
+    // actionItems, so a state applies everywhere), and H7: the Done and
+    // Dismissed lists.
+    actionItemsByEngine,
+    actionItemsDone: actionView.done,
+    actionItemsDismissed: actionView.dismissed,
+    // The lists above stop at ACTION_ITEMS_MAX. How many are open in all
+    // ('all', each engine, each multi-engine filter as "chatgpt,gemini"),
+    // and the all-engine items past the cap a multi-engine filter needs.
+    actionItemsOpenCounts: actionScopes.counts,
+    actionItemsExtra: actionScopes.extra,
     platformStats,
     // When Refresh all is allowed again (one per hour per monitor), or null.
     refreshAllAvailableAt: refreshAllAt ? refreshAllAt.toISOString() : null,
@@ -4559,6 +4452,7 @@ const removePrompt = async (req, res) => {
     if (!deleted) {
       return res.status(404).json({ error: 'Prompt not found' });
     }
+    await dropActionStates(tracker._id, [promptId]);
 
     res.json({ success: true });
   } catch (err) {
@@ -4737,6 +4631,7 @@ const bulkDeletePrompts = async (req, res) => {
       _id: { $in: ids },
       trackerId: tracker._id,
     });
+    await dropActionStates(tracker._id, ids);
 
     res.json({ deleted: result.deletedCount });
   } catch (err) {
@@ -4926,6 +4821,94 @@ const restoreSuggestedCompetitor = async (req, res) => {
   } catch (err) {
     console.error('restoreSuggestedCompetitor error:', err.message);
     res.status(500).json({ error: 'Failed to show competitor' });
+  }
+};
+
+// ─── Action item states (UX audit H7, D28) ─────────────────────────────────
+
+const ACTION_STATUSES = ['done', 'dismissed', 'started'];
+
+/** Deleted prompts take their action item states with them (best effort:
+ *  a leftover state is never shown, its prompt is gone). */
+async function dropActionStates(trackerId, promptIds) {
+  try {
+    await AiTrackerActionState.deleteMany({ trackerId, promptId: { $in: promptIds } });
+  } catch (err) {
+    console.error('[ai-tracker] failed to drop action item states:', err.message);
+  }
+}
+
+/** A monitor's stored action item states, newest first ([] on a read error:
+ *  the items then show as open, never fail the dashboard). */
+async function loadActionStates(trackerId) {
+  try {
+    return await AiTrackerActionState.find({ trackerId }).sort({ at: -1 }).limit(500).lean();
+  } catch (err) {
+    console.error('[ai-tracker] failed to load action item states:', err.message);
+    return [];
+  }
+}
+
+// POST …/action-items {key, status, title?, contentNumber?}: mark an action
+// item done, dismiss it, record the draft it started, or reopen it
+// (status null or 'open' removes the state). Stored per monitor in its own
+// collection, so AiTracker.updatedAt (the "scan ran elsewhere" stamp) does
+// not move. A prompt key must name a prompt of this monitor; a started
+// draft must be this workspace's.
+const setActionItemState = async (req, res) => {
+  try {
+    const tracker = await resolveRouteTracker(req, res);
+    if (!tracker) return;
+    const body = req.body || {};
+    const key = typeof body.key === 'string' ? body.key.trim() : '';
+    if (!ACTION_KEY_RE.test(key)) return res.status(400).json({ error: 'Invalid action item' });
+    const status = body.status == null || body.status === 'open' ? null : body.status;
+    if (status !== null && !ACTION_STATUSES.includes(status)) {
+      return res.status(400).json({ error: 'Invalid action item status' });
+    }
+    const promptId = promptIdOfKey(key);
+    if (promptId) {
+      const owned = await AiTrackerPrompt.exists({ _id: promptId, trackerId: tracker._id });
+      if (!owned) return res.status(404).json({ error: 'Prompt not found' });
+    }
+    if (status === null) {
+      await AiTrackerActionState.deleteOne({ trackerId: tracker._id, key });
+      return res.json({ success: true, state: null });
+    }
+    let contentNumber = null;
+    if (status === 'started') {
+      const n = Number(body.contentNumber);
+      if (!Number.isInteger(n) || n <= 0) return res.status(400).json({ error: 'Invalid draft number' });
+      const draft = await Content.exists({ contentNumber: n, workspaceId: req.workspace._id });
+      if (!draft) return res.status(404).json({ error: 'Draft not found' });
+      contentNumber = n;
+    }
+    const title = typeof body.title === 'string' ? body.title.replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+    // The engines the card named (optional; "Fixed" then checks exactly
+    // those answers). Unknown ids are dropped; an engine key is its engine.
+    const engines = promptId
+      ? (Array.isArray(body.engines) ? [...new Set(body.engines.filter((e) => typeof e === 'string' && ENGINE_ORDER.includes(e)))] : [])
+      : [key.slice('engine:'.length)];
+    const at = new Date();
+    const set = {
+      status,
+      workspaceId: tracker.workspaceId || req.workspace?._id || null,
+      promptId: promptId || null,
+      contentNumber,
+      engines,
+      by: req.user?.userId && isValidObjectId(String(req.user.userId)) ? String(req.user.userId) : null,
+      at,
+    };
+    if (title) set.title = title;
+    await AiTrackerActionState.updateOne(
+      { trackerId: tracker._id, key },
+      { $set: set, $setOnInsert: { trackerId: tracker._id, key } },
+      { upsert: true },
+    );
+    res.json({ success: true, state: { key, status, contentNumber, at: at.toISOString() } });
+  } catch (err) {
+    console.error('setActionItemState error:', err.message);
+    res.status(500).json({ error: 'Failed to update action item' });
   }
 };
 
@@ -5488,6 +5471,7 @@ const deleteMonitor = async (req, res) => {
       AiTrackerScan.deleteMany({ trackerId: tracker._id }),
       AiTrackerPrompt.deleteMany({ trackerId: tracker._id }),
       AiTrackerCompetitor.deleteMany({ trackerId: tracker._id }),
+      AiTrackerActionState.deleteMany({ trackerId: tracker._id }),
     ]);
     await AiTracker.findByIdAndDelete(tracker._id);
 
@@ -5840,6 +5824,7 @@ const removeMonitorPrompt = async (req, res) => {
     if (!deleted) {
       return res.status(404).json({ error: 'Prompt not found' });
     }
+    await dropActionStates(tracker._id, [promptId]);
 
     res.json({ success: true });
   } catch (err) {
@@ -5866,6 +5851,7 @@ const bulkDeleteMonitorPrompts = async (req, res) => {
     }
 
     const result = await AiTrackerPrompt.deleteMany({ _id: { $in: ids }, trackerId: tracker._id });
+    await dropActionStates(tracker._id, ids);
     res.json({ deleted: result.deletedCount });
   } catch (err) {
     console.error('bulkDeleteMonitorPrompts error:', err.message);
@@ -6703,6 +6689,7 @@ module.exports = {
   removeCompetitor,
   dismissSuggestedCompetitor,
   restoreSuggestedCompetitor,
+  setActionItemState,
   bulkUpdatePrompts,
   executeScan,
   // Multi-monitor

@@ -116,6 +116,9 @@ router.delete('/:workspaceNumber/ai-tracker/prompts/:promptId', ...rwrAiTracker,
 router.post('/:workspaceNumber/ai-tracker/competitors/dismiss', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.dismissSuggestedCompetitor);
 // Show a hidden (dismissed) competitor again.
 router.post('/:workspaceNumber/ai-tracker/competitors/undismiss', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.restoreSuggestedCompetitor);
+// UX audit H7: mark an action item done, dismiss it, record its draft, or
+// reopen it (status null). Same role gate as the other tracker writes.
+router.post('/:workspaceNumber/ai-tracker/action-items', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.setActionItemState);
 router.post('/:workspaceNumber/ai-tracker/competitors', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.addCompetitor);
 router.delete('/:workspaceNumber/ai-tracker/competitors/:competitorId', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.removeCompetitor);
 
@@ -155,6 +158,7 @@ router.delete('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptI
 // Monitor-scoped competitors → Editor+ (tracker.managePrompts)
 router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/competitors/dismiss', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.dismissMonitorSuggestedCompetitor);
 router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/competitors/undismiss', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.restoreSuggestedCompetitor);
+router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/action-items', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.setActionItemState);
 router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/competitors', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.addMonitorCompetitor);
 router.delete('/:workspaceNumber/ai-tracker/monitors/:monitorId/competitors/:competitorId', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.removeMonitorCompetitor);
 

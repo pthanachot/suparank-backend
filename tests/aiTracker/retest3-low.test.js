@@ -131,8 +131,22 @@ describe('L13: specific, prompt-linked action items', () => {
     assert.equal(content[0].priority, 'high');
     assert.equal(content[0].title, 'Get Pipedrive into the Perplexity answer for "best CRM for startups"');
     assert.equal(content[0].description, 'Perplexity named HubSpot, Attio and Folk for this prompt, but not Pipedrive. Publish a page that answers this question and compares Pipedrive with them.');
-    // 3 of 6 answers mention Pipedrive; this one would make it 4 of 6.
-    assert.equal(content[0].impact, 'Mention rate 50% → 67%');
+    // UX audit H7 (D28): the impact is the outcome plus the item's own
+    // score estimate (it used to be the pooled "Mention rate 50% → 67%").
+    // The score is the average of the 2 scored prompts (the subject-only one
+    // is left out): 75. Named last and unlinked this prompt drops to 64.7
+    // (-3 overall); named first and linked it reaches 100 (+14 overall).
+    assert.equal(content[0].impact, '+1 answer names you. Score: up to +14 pts');
+    assert.equal(content[0].key, `mention:${P_STARTUP}`);
+    assert.equal(content[0].id, content[0].key);
+    assert.deepEqual(content[0].engines, ['perplexity']);
+    assert.equal(content[0].outcome, '+1 answer names you');
+    assert.deepEqual(content[0].scoreUplift, { low: -3, high: 14 });
+    assert.ok(content[0].scoreUplift.low <= content[0].scoreUplift.high);
+    assert.equal(content[0].promptId, P_STARTUP);
+    assert.equal(content[0].promptText, 'best CRM for startups');
+    assert.equal(content[0].titleLead, 'Get Pipedrive into the Perplexity answer for');
+    assert.deepEqual(content[0].competitors, ['HubSpot', 'Attio', 'Folk']);
     assert.deepEqual(content[0].linkedPrompts, [P_STARTUP]);
     assert.deepEqual(content[0].platformGap, ['perplexity']);
     assert.ok(!items.some((i) => i.linkedPrompts?.includes(P_ALT)));
@@ -142,7 +156,14 @@ describe('L13: specific, prompt-linked action items', () => {
     const cite = items.find((i) => i.type === 'technical');
     assert.equal(cite.title, 'Get pipedrive.com cited on Perplexity for "best CRM software for sales teams"');
     assert.equal(cite.description, 'Perplexity mentions Pipedrive for this prompt but does not link to pipedrive.com. It cites g2.com and capterra.com instead. Give your page on this topic a direct answer near the top and FAQ schema.');
-    assert.equal(cite.impact, 'Citation rate 67% → 100%');
+    // Exact: linking this answer takes the prompt from 78.6 to 100 (+11 overall).
+    assert.equal(cite.impact, '+1 answer cites your pages. Score: +11 pts');
+    assert.equal(cite.key, `citation:${P_CRM}`);
+    assert.deepEqual(cite.engines, ['perplexity']);
+    assert.deepEqual(cite.scoreUplift, { low: 11, high: 11 });
+    assert.equal(cite.priority, 'high');
+    assert.deepEqual(cite.sources, ['g2.com', 'capterra.com']);
+    assert.match(cite.brief, /^Goal: get pipedrive\.com cited by Perplexity for "best CRM software for sales teams"\./);
   });
 
   it('keeps the ActionItem shape, no generic "+N%" and no em dash', () => {

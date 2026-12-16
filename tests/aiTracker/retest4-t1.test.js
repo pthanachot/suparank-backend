@@ -112,7 +112,7 @@ describe('Retest 4 T1: scan 1, losses are listed alongside gains', () => {
       '--- competitor/mentions: HubSpot mentions: 20 → 25 (5 more)',
       '--- competitor/mentions_down: Zoho mentions: 14 → 13 (1 fewer)',
       '--- competitor/mentions_down: Salesforce mentions: 12 → 10 (2 fewer)',
-      '--- competitor/citations_down: Salesforce citations: 2 → 1 (1 fewer)',
+      '--- competitor/citations_down: Salesforce, answers citing its site: 2 → 1 (1 fewer)',
       '--- competitor/mentions_down: Copper mentions: 3 → 2 (1 fewer)',
       '--- competitor/mentions_down: Bitrix24 mentions: 2 → 1 (1 fewer)',
     ]);

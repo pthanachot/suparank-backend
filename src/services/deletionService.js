@@ -81,6 +81,9 @@ const AiTracker = require('../models/AiTracker');
 const AiTrackerScan = require('../models/AiTrackerScan');
 const AiTrackerPrompt = require('../models/AiTrackerPrompt');
 const AiTrackerCompetitor = require('../models/AiTrackerCompetitor');
+// Action Items' done / dismissed states (UX audit H7): prompt text, brand
+// names and user ids, so they go with the monitor.
+const AiTrackerActionState = require('../models/AiTrackerActionState');
 const AiThread = require('../models/AiThread');
 const AiThreadMessage = require('../models/AiThreadMessage');
 const AiCostLedger = require('../models/AiCostLedger');
@@ -292,6 +295,7 @@ async function deleteWorkspaceData(workspaceId, counts = {}, opts = {}) {
     await _del(counts, 'aiTrackerScans', AiTrackerScan, { trackerId: { $in: trackerIds } });
     await _del(counts, 'aiTrackerPrompts', AiTrackerPrompt, { trackerId: { $in: trackerIds } });
     await _del(counts, 'aiTrackerCompetitors', AiTrackerCompetitor, { trackerId: { $in: trackerIds } });
+    await _del(counts, 'aiTrackerActionStates', AiTrackerActionState, { trackerId: { $in: trackerIds } });
   }
   await _del(counts, 'aiTrackers', AiTracker, { workspaceId });
 

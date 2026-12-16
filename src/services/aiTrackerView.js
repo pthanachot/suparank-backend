@@ -276,6 +276,9 @@ function remeasurePlatform(plat, targetBrand) {
  * serializer's display-name resolver: the served spelling is searched too.
  * [] for an errored answer, no text, or nothing to find. Memoized per answer
  * text + list + names in a bounded map (polling re-serves the same answers).
+ * Review fix: least recently used out (it was cleared whole when full, so one
+ * large read emptied it for everyone). Served only with one prompt's answers
+ * (the prompt history), never for every prompt of a dashboard or scan.
  */
 const spanMemo = new Map(); // answer text → Map(list signature → spans)
 function mentionSpansOf(plat, ownBrand, resolveName = null) {
@@ -291,10 +294,12 @@ function mentionSpansOf(plat, ownBrand, resolveName = null) {
   list.forEach((b, i) => { sig += `\u0003${b && b.isTargetBrand ? 1 : 0}${b ? b.brandName : ''}\u0002${altNames[i] || ''}`; });
   let perText = spanMemo.get(text);
   if (perText === undefined) {
-    if (spanMemo.size >= ANSWER_MEMO_LIMIT) spanMemo.clear();
+    while (spanMemo.size >= ANSWER_MEMO_LIMIT) spanMemo.delete(spanMemo.keys().next().value);
     perText = new Map();
-    spanMemo.set(text, perText);
+  } else {
+    spanMemo.delete(text); // re-inserted below as the most recent
   }
+  spanMemo.set(text, perText);
   let spans = perText.get(sig);
   if (spans === undefined) {
     if (perText.size >= 20) perText.clear();
@@ -403,6 +408,14 @@ function legacySubjectOnlyScanIds(scans, ownBrand) {
 }
 
 /**
+ * How far before a trend point's scan its carry-forward reaches (a monthly
+ * prompt's last answer). One reach for the dashboard trend (loadDashboardScans,
+ * while a point is recomputed from its answers) and the client report
+ * (reportService._loadTrendCarry), so both score a scan alike.
+ */
+const TREND_CARRY_MS = 35 * 24 * 60 * 60 * 1000;
+
+/**
  * Each prompt's latest DELIVERED result at or before `cutoff` (null: no
  * cutoff) across `scansDesc` (newest first), for the prompt ids `include`
  * accepts. The carry-forward the dashboard's trend points use
@@ -423,7 +436,7 @@ function resultsAsOf(scansDesc, include, cutoff = null) {
 module.exports = {
   promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt,
   // UX audit (score lane, D1/D2): shared by the dashboard and the report.
-  legacySubjectOnlyScanIds, resultsAsOf,
+  legacySubjectOnlyScanIds, resultsAsOf, TREND_CARRY_MS,
   // QA retest 3 (T1, T3, T4, T6, R1): read-time normalization of stored scans.
   normalizePlatformBrands, normalizeScansInPlace, remeasurePlatform, brandNameResolver,
   // QA retest 4 (T3, review round #4).

@@ -255,7 +255,7 @@ describe('POST competitors refuses the own brand and second spellings (R13/R14)'
     assert.equal(first.statusCode, 201);
     const dup = await call(controller.addMonitorCompetitor, req('salesflare'));
     assert.equal(dup.statusCode, 409);
-    assert.deepEqual(dup.body, { error: 'Salesflare is already tracked.', code: 'ALREADY_TRACKED' });
+    assert.deepEqual(dup.body, { error: 'Salesflare is already pinned.', code: 'ALREADY_TRACKED' });
     const alias = await call(controller.addMonitorCompetitor, req('Salesflare CRM'));
     assert.equal(alias.statusCode, 409);
     assert.equal(await AiTrackerCompetitor.countDocuments({ trackerId: tracker._id }), 1);
@@ -291,9 +291,15 @@ describe('GET monitors and scan status (UX4/UX5)', () => {
     // A scan from before scores were recorded: computed from its answers.
     await AiTrackerScan.updateOne({ _id: latest._id }, { $unset: { recorded: 1 } });
     const legacy = await call(controller.listMonitors, { workspace: ws });
-    assert.ok(Number.isFinite(legacy.body.monitors.find((m) => m.id === tracker._id.toString()).visibility));
-    // M17: no trend when the newest full scan has no recorded score.
-    assert.deepEqual(legacy.body.monitors.find((m) => m.id === tracker._id.toString()).scoreHistory, []);
+    const legacyCard = legacy.body.monitors.find((m) => m.id === tracker._id.toString());
+    assert.ok(Number.isFinite(legacyCard.visibility));
+    // Review fix (M17/D1): the trend too is computed from the answers, as the
+    // dashboard chart computes it; it is served only when it ends with the
+    // card's score (a paused prompt's answer can make the two differ).
+    const legacyDash = await call(controller.getMonitor, { workspace: ws, params: { monitorId: tracker._id.toString() } });
+    assert.equal(legacyCard.visibility, legacyDash.body.metrics.visibility);
+    const chart = legacyDash.body.trendData.map((p) => p.recordedValue);
+    assert.deepEqual(legacyCard.scoreHistory, chart[chart.length - 1] === legacyCard.visibility ? chart : []);
 
     const startedAt = new Date();
     await AiTracker.updateOne({ _id: tracker._id }, { $set: { scanStatus: 'scanning', scanPromptsDone: 2, scanPromptsTotal: 5, scanStartedAt: startedAt } });

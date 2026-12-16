@@ -227,6 +227,27 @@ describe('POST …/action-items', () => {
     assert.equal(delMonitor.statusCode, 200);
     assert.equal(await AiTrackerActionState.countDocuments({ trackerId: s.tracker._id }), 0);
   });
+
+  it('review fix: deleting the workspace deletes its monitors\' states too', async () => {
+    const Organization = require('../../src/models/Organization');
+    const { deleteWorkspace } = require('../../src/controllers/workspaceController');
+    const userId = new mongoose.Types.ObjectId();
+    const orgId = new mongoose.Types.ObjectId();
+    const wsId = new mongoose.Types.ObjectId();
+    await Organization.collection.insertOne({ _id: orgId, ownerId: userId, name: 'Org' });
+    await Workspace.collection.insertOne({ _id: wsId, organizationId: orgId, name: 'W', isDefault: false, createdAt: new Date() });
+    const tracker = await AiTracker.create({ workspaceId: wsId, domain: 'pipedrive.com', name: 'Erase me', defaultModels: ['chatgpt'] });
+    await AiTrackerActionState.create({ trackerId: tracker._id, workspaceId: wsId, key: 'engine:chatgpt', status: 'dismissed', title: 'Pipedrive on ChatGPT', by: userId, at: new Date() });
+    const other = await seed();
+    await call(controller.setActionItemState, req(other, { body: { key: 'engine:chatgpt', status: 'dismissed' } }));
+
+    await deleteWorkspace({ params: { workspaceId: String(wsId) }, user: { userId, email: 'o@test' }, ip: '127.0.0.1' }, makeRes());
+
+    assert.equal(await AiTracker.countDocuments({ _id: tracker._id }), 0);
+    assert.equal(await AiTrackerActionState.countDocuments({ trackerId: tracker._id }), 0);
+    // Another workspace's states stay.
+    assert.equal(await AiTrackerActionState.countDocuments({ trackerId: other.tracker._id }), 1);
+  });
 });
 
 describe('Content createdVia ai_tracker (H7 "Write this page")', () => {

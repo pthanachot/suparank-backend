@@ -49,7 +49,7 @@ const { promptVisibility, averagePromptVisibility, averageAnswerVisibility, tren
 // alone (a one-prompt refresh made the report describe one prompt).
 const {
   promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt, normalizeScansInPlace,
-  legacySubjectOnlyScanIds, resultsAsOf,
+  legacySubjectOnlyScanIds, resultsAsOf, TREND_CARRY_MS,
 } = require('./aiTrackerView');
 
 const PERIOD_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
@@ -195,9 +195,9 @@ const SCAN_METRICS_PROJECTION =
   'results.platforms.brandRanking results.platforms.excludedBrands results.platforms.sentimentScore ' +
   'results.platforms.ownSubjectOnly competitorResults recorded.visibility recorded.scoreVersion';
 
-// The carry-forward behind each trend point reaches this far before the
-// oldest point (a monthly prompt's last answer), like the dashboard's window.
-const TREND_CARRY_MS = 35 * 24 * 60 * 60 * 1000;
+// The carry-forward behind each trend point reaches TREND_CARRY_MS (shared
+// with the dashboard, aiTrackerView) before the oldest point (a monthly
+// prompt's last answer).
 const TREND_CARRY_CAP = 500;
 
 // Defensive cap: real cadences produce ≤31 in-period scans, but the dev

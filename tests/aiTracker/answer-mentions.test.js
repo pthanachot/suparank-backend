@@ -142,7 +142,10 @@ describe('payloads carry mentions', () => {
   before(async () => { await db.connect(); await db.clear(); }, { timeout: 300_000 });
   after(async () => { await db.disconnect(); });
 
-  it('dashboard, scan details and prompt history serve mention spans (history also rankMethod)', { timeout: 60_000 }, async () => {
+  // Review fix (performance): spans are measured only where one prompt's
+  // answers are shown (the prompt history, which the answer view reads), not
+  // for every prompt x engine of the dashboard or a scan's details.
+  it('prompt history serves mention spans (and rankMethod); the dashboard and scan details do not', { timeout: 60_000 }, async () => {
     const ws = await Workspace.create({
       workspaceNumber: 884001, userId: new mongoose.Types.ObjectId(),
       organizationId: new mongoose.Types.ObjectId(), name: 'H8 spans',
@@ -169,11 +172,12 @@ describe('payloads carry mentions', () => {
 
     const dash = await call(controller.getMonitor, { workspace: ws, params: { monitorId: tracker._id.toString() } });
     assert.equal(dash.statusCode, 200);
-    expectSpans(dash.body.trackedPrompts[0].platforms[0], 'dashboard');
+    assert.equal(dash.body.trackedPrompts[0].platforms[0].aiResponse, answer);
+    assert.equal(dash.body.trackedPrompts[0].platforms[0].mentions, undefined, 'dashboard: no spans');
 
     const details = await call(controller.getScanDetails, { workspace: ws, params: { monitorId: tracker._id.toString() }, query: { scanId: scan._id.toString() } });
     assert.equal(details.statusCode, 200);
-    expectSpans(details.body.promptPlatforms[p._id.toString()][0], 'scan details');
+    assert.equal(details.body.promptPlatforms[p._id.toString()][0].mentions, undefined, 'scan details: no spans');
 
     const hist = await call(controller.getPromptHistory, { workspace: ws, params: { monitorId: tracker._id.toString(), promptId: p._id.toString() }, query: {} });
     assert.equal(hist.statusCode, 200);

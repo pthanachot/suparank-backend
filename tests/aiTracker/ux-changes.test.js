@@ -69,7 +69,7 @@ describe('H1: totals read before → after', () => {
     const sf = byDetail['Salesforce mentions: 9 → 7 (2 fewer)'];
     assert.ok(sf);
     assert.equal(sf.kind, 'mentions_down');
-    const cit = byDetail['HubSpot citations: 0 → 1 (1 more)'];
+    const cit = byDetail['HubSpot, answers citing its site: 0 → 1 (1 more)'];
     assert.ok(cit);
     assert.equal(cit.kind, 'citations');
     const own = byDetail['Pipedrive mentions: 33 → 32 (1 fewer)'];

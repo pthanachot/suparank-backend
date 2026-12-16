@@ -256,8 +256,9 @@ describe('computeMetrics', () => {
     assert.deepEqual(
       Object.keys(m).sort(),
       // UX audit (D1): + the scored / not-scored prompt counts and the score version;
-      // review fix (D2): + visibilityScored.
-      ['averagePosition', 'avgSentiment', 'citationRate', 'mentionRate', 'notScoredPromptCount', 'promptCount', 'scoreVersion', 'scoredPromptCount', 'shareOfVoice', 'totalCitationCount', 'visibility', 'visibilityScored'],
+      // review fix (D2): + visibilityScored. UX audit M5: ownPagesCited,
+      // answersCitingYou and answersMeasured added (totalCitationCount kept for older clients).
+      ['answersCitingYou', 'answersMeasured', 'averagePosition', 'avgSentiment', 'citationRate', 'mentionRate', 'notScoredPromptCount', 'ownPagesCited', 'promptCount', 'scoreVersion', 'scoredPromptCount', 'shareOfVoice', 'totalCitationCount', 'visibility', 'visibilityScored'],
     );
     assert.equal(m.promptCount, 5);
   });

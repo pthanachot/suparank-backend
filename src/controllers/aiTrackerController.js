@@ -630,6 +630,10 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
     let lastResult = null;
     const effectiveResults = [];
     const pointDates = [];
+    // UX audit (M12): what started each point's scan ('single' = a
+    // single-prompt scan of this prompt), so the prompt charts can draw those
+    // points hollow. Aligned with pointDates.
+    const pointTriggers = [];
     scanResultMaps.forEach((m, i) => {
       const result = m.get(pid) || scanResultMapsByText[i]?.get(textKey);
       if (result) lastResult = result;
@@ -638,6 +642,7 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       effectiveResults.push(lastResult);
       const d = scan.completedAt || scan.startedAt;
       pointDates.push(d ? new Date(d).toISOString() : null);
+      pointTriggers.push(scan.trigger || null);
     });
 
     // Weighted visibility for current and previous scans
@@ -763,6 +768,8 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       }),
       // One date per point above (T7: refreshes of other prompts left out).
       trendDates: pointDates,
+      // UX audit (M12): one trigger per point, same length as trendDates.
+      trendTriggers: pointTriggers,
     };
   });
 }

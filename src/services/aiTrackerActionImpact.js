@@ -62,27 +62,42 @@ function scoreOfResults(results) {
 }
 
 /**
- * Score uplift { low, high } in whole points for one item.
- * `targets` is a Set of the answer objects (from `results`) the item fixes.
- * mode 'citation': the targets link to the site. mode 'mention': the targets
- * name the brand (low: last, unlinked; high: first, linked).
- * Only the prompts holding a target are re-scored (the score is an average
- * of prompt scores), so this stays cheap for every item of a large monitor.
+ * The scores every estimate starts from, computed once per list of results:
+ * each prompt's score, their sum and count, and which result holds each
+ * answer object. generateActionItems builds it once and hands it to every
+ * estimateUplift call, so a pass over N items and P prompts costs O(N + P)
+ * prompt scorings instead of O(N x P).
  */
-function estimateUplift(results, targets, mode) {
-  if (!targets || targets.size === 0) return { low: 0, high: 0 };
+function scoreBase(results) {
   const list = (results || []).filter((r) => r && Array.isArray(r.platforms));
   let sum = 0;
   let n = 0;
-  const scores = list.map((r) => {
+  const resultOf = new Map();
+  const scores = list.map((r, i) => {
+    for (const p of r.platforms) if (p && typeof p === 'object') resultOf.set(p, i);
     const s = promptScoreRaw(r.platforms);
     if (s != null) { sum += s; n += 1; }
     return s;
   });
-  const affected = [];
-  list.forEach((r, i) => { if (r.platforms.some((p) => targets.has(p))) affected.push(i); });
+  return { list, scores, sum, n, resultOf };
+}
+
+/**
+ * Score uplift { low, high } in whole points for one item.
+ * `targets` is a Set of the answer objects (from `results`) the item fixes.
+ * mode 'citation': the targets link to the site. mode 'mention': the targets
+ * name the brand (low: last, unlinked; high: first, linked).
+ * `base` (optional): scoreBase(results), shared by every item of one pass.
+ * Only the prompts holding a target are re-scored (the score is an average
+ * of prompt scores).
+ */
+function estimateUplift(results, targets, mode, base = null) {
+  if (!targets || targets.size === 0) return { low: 0, high: 0 };
+  const { list, scores, sum, n, resultOf } = base || scoreBase(results);
+  const affected = [...new Set([...targets].map((p) => resultOf.get(p)).filter((i) => i !== undefined))]
+    .sort((a, b) => a - b);
   if (affected.length === 0) return { low: 0, high: 0 };
-  const base = n > 0 ? sum / n : 0;
+  const baseScore = n > 0 ? sum / n : 0;
   const scoreWith = (patch) => {
     let s2 = sum;
     let n2 = n;
@@ -91,7 +106,7 @@ function estimateUplift(results, targets, mode) {
       const next = promptScoreRaw(list[i].platforms.map((p) => (targets.has(p) ? { ...p, ...patch } : p)));
       if (next != null) { s2 += next; n2 += 1; }
     }
-    return (n2 > 0 ? s2 / n2 : 0) - base;
+    return (n2 > 0 ? s2 / n2 : 0) - baseScore;
   };
   if (mode === 'citation') {
     const d = Math.round(scoreWith({ cited: true }));
@@ -179,6 +194,7 @@ module.exports = {
   BRIEF_MAX,
   promptScoreRaw,
   scoreOfResults,
+  scoreBase,
   estimateUplift,
   formatUpliftText,
   priorityFromUplift,

@@ -8,8 +8,9 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const {
-  promptScoreRaw, scoreOfResults, estimateUplift, formatUpliftText, priorityFromUplift, buildBrief, cleanBrief, BRIEF_MAX,
+  promptScoreRaw, scoreOfResults, scoreBase, estimateUplift, formatUpliftText, priorityFromUplift, buildBrief, cleanBrief, BRIEF_MAX,
 } = require('../../src/services/aiTrackerActionImpact');
+const { generateActionItems } = require('../../src/services/aiTrackerActionItems');
 const { computeWeightedVisibility } = require('../../src/services/aiTrackerVisibility');
 
 const plat = (platformId, over) => ({ platformId, mentioned: false, cited: false, error: false, position: null, citedUrls: [], brandRanking: [], ...over });
@@ -85,6 +86,33 @@ describe('estimateUplift', () => {
     const up = estimateUplift(r, targets, 'mention');
     const after = r.map((x) => ({ ...x, platforms: x.platforms.map((p) => (targets.has(p) ? { ...p, mentioned: true, cited: true, position: 1 } : p)) }));
     assert.equal(up.high, Math.round(scoreOfResults(after) - scoreOfResults(r)));
+  });
+
+  it('a shared scoreBase gives the same estimates', () => {
+    const r = results();
+    const base = scoreBase(r);
+    for (const [targets, mode] of [
+      [new Set([r[0].platforms[1]]), 'citation'],
+      [new Set([r[1].platforms[1]]), 'mention'],
+      [new Set([r[1].platforms[1], r[2].platforms[0], r[2].platforms[1]]), 'mention'],
+    ]) {
+      assert.deepEqual(estimateUplift(r, targets, mode, base), estimateUplift(r, targets, mode));
+    }
+  });
+
+  it('review fix: one generation pass reads each prompt a bounded number of times (O(items + prompts), not O(items x prompts))', () => {
+    const N = 200;
+    let reads = 0;
+    const results = Array.from({ length: N }, (_, n) => {
+      const platforms = [plat('chatgpt', { mentioned: n % 2 === 0, position: 2 }), plat('perplexity')];
+      const r = { promptId: n.toString(16).padStart(24, '0'), prompt: `question ${n}` };
+      Object.defineProperty(r, 'platforms', { get() { reads += 1; return platforms; }, enumerable: true });
+      return r;
+    });
+    const items = generateActionItems({ results }, { domain: 'pipedrive.com', limit: Infinity });
+    assert.ok(items.length > N, `items ${items.length}`);
+    // Re-scoring every prompt for every item would read N x items (> 40000) times.
+    assert.ok(reads < 30 * N, `reads ${reads}`);
   });
 });
 

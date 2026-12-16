@@ -21,6 +21,10 @@ const aiTrackerActionStateSchema = new mongoose.Schema({
   title: { type: String, maxlength: 300, default: '' },
   // The draft a "Write this page" click started (status 'started').
   contentNumber: { type: Number, default: null },
+  // The engines the item was about when it was marked (as the card showed
+  // them). "Fixed" checks exactly these answers; empty = every engine that
+  // answered the prompt (rows from before this field).
+  engines: { type: [String], default: [] },
   by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   at: { type: Date, required: true },
 }, { timestamps: true });

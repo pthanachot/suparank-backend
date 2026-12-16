@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 
 const {
   generateActionItems, viewForEngine, applyActionStates, openActionItems, promptIdOfKey, settledKeys, ACTION_KEY_RE,
+  gapClosed, actionItemScopes, engineSetKey,
 } = require('../../src/services/aiTrackerActionItems');
 
 const brands = (...names) => names.map((n) => ({ brandName: n.replace('*', ''), isTargetBrand: n.endsWith('*'), mentionCount: 1 }));
@@ -152,11 +153,22 @@ describe('applyActionStates (D28: done, dismissed, fixed, reopened)', () => {
     assert.equal(r.done.length, 0);
   });
 
-  it('done and the gap closed (no longer generated): fixed, with the stored title', () => {
+  it('done and the gap closed (no longer generated, the answers prove it): fixed, with the stored title', () => {
+    const scan = new Date('2026-12-12T10:00:00Z');
+    // The next scan: ChatGPT now links for P2.
+    const after = view();
+    after.results[1].platforms[0] = plat('chatgpt', { mentioned: true, cited: true, position: 2 });
+    const gen = generateActionItems(after, opts);
+    assert.ok(!gen.some((i) => i.key === citeKey));
+    const r = applyActionStates(gen, [{ key: citeKey, status: 'done', at: marked, title: 'Get pipedrive.com cited' }], { ...ctx(scan), results: after.results });
+    assert.deepEqual(r.done.map((d) => [d.key, d.status, d.title, d.checkedAt]), [[citeKey, 'fixed', 'Get pipedrive.com cited', scan.toISOString()]]);
+  });
+
+  it('an item that is simply missing, with no answers to prove a fix, is never "fixed"', () => {
     const scan = new Date('2026-12-12T10:00:00Z');
     const closed = items.filter((i) => i.key !== citeKey);
     const r = applyActionStates(closed, [{ key: citeKey, status: 'done', at: marked, title: 'Get pipedrive.com cited' }], ctx(scan));
-    assert.deepEqual(r.done.map((d) => [d.key, d.status, d.title, d.checkedAt]), [[citeKey, 'fixed', 'Get pipedrive.com cited', scan.toISOString()]]);
+    assert.deepEqual(r.done.map((d) => [d.key, d.status, d.checkedAt]), [[citeKey, 'waiting', scan.toISOString()]]);
   });
 
   it('started: stays open with the draft number', () => {
@@ -196,5 +208,126 @@ describe('applyActionStates (D28: done, dismissed, fixed, reopened)', () => {
     assert.equal(promptIdOfKey('engine:chatgpt'), null);
     assert.equal(promptIdOfKey('mention:nope'), null);
     assert.deepEqual([...settledKeys([{ key: 'a', status: 'done' }, { key: 'b', status: 'started' }, { key: 'c', status: 'dismissed' }])], ['a', 'c']);
+  });
+});
+
+describe('review fix: "Fixed" only on positive evidence (D28)', () => {
+  const P = 'cccccccccccccccccccccccc';
+  const marked = new Date('2026-12-10T10:00:00Z');
+  const scan = new Date('2026-12-12T10:00:00Z');
+  const ctxFor = (results) => ({
+    promptScannedAt: new Map([[P, scan]]), trackerScannedAt: scan,
+    activePromptIds: new Set([P]), engineIds: new Set(['chatgpt', 'perplexity']), results,
+  });
+  const scanOf = (...platforms) => ({ results: [{ promptId: P, prompt: 'best crm for startups', platforms }] });
+  const statusOf = (after, state) => {
+    const gen = generateActionItems(after, opts);
+    return applyActionStates(gen, [state], ctxFor(after.results)).done.map((d) => d.status);
+  };
+  const citeDone = { key: `citation:${P}`, status: 'done', at: marked, title: 'Get pipedrive.com cited on Perplexity' };
+  const mentionDone = { key: `mention:${P}`, status: 'done', at: marked, title: 'Get Pipedrive into the Perplexity answer' };
+
+  it('(A) citation marked done, then the engine stops naming the brand: a mention item, not "fixed"', () => {
+    const after = scanOf(plat('chatgpt', { mentioned: true, cited: true, position: 1 }), plat('perplexity'));
+    const gen = generateActionItems(after, opts);
+    assert.ok(gen.some((i) => i.key === `mention:${P}`));
+    assert.ok(!gen.some((i) => i.key === `citation:${P}`));
+    assert.deepEqual(statusOf(after, citeDone), ['waiting']);
+    assert.deepEqual(statusOf(after, { ...citeDone, engines: ['perplexity'] }), ['waiting']);
+  });
+
+  it('(B) citation marked done, then the engine\'s answer failed: not "fixed"', () => {
+    const after = scanOf(plat('chatgpt', { mentioned: true, cited: true, position: 1 }), plat('perplexity', { error: 'timeout' }));
+    assert.equal(generateActionItems(after, opts).length, 0);
+    assert.deepEqual(statusOf(after, citeDone), ['waiting']);
+    assert.deepEqual(statusOf(after, { ...citeDone, engines: ['perplexity'] }), ['waiting']);
+  });
+
+  it('a mention item whose missing engine failed is not "fixed" either', () => {
+    const after = scanOf(plat('chatgpt', { mentioned: true, position: 1 }), plat('perplexity', { error: 'rate limited' }));
+    assert.ok(!generateActionItems(after, opts).some((i) => i.key === `mention:${P}`));
+    assert.deepEqual(statusOf(after, mentionDone), ['waiting']);
+    assert.deepEqual(statusOf(after, { ...mentionDone, engines: ['perplexity'] }), ['waiting']);
+  });
+
+  it('fixed when every targeted answer names (and for citations links to) the brand', () => {
+    const named = scanOf(plat('chatgpt', { mentioned: true, position: 1 }), plat('perplexity', { mentioned: true, position: 2 }));
+    assert.deepEqual(statusOf(named, mentionDone), ['fixed']);
+    const linked = scanOf(plat('chatgpt', { mentioned: true, cited: true, position: 1 }), plat('perplexity', { mentioned: true, cited: true, position: 2 }));
+    assert.deepEqual(statusOf(linked, citeDone), ['fixed']);
+  });
+
+  it('stored engines: only the answers the card named are checked', () => {
+    // ChatGPT failed, but the item was about Perplexity only, which now links.
+    const after = scanOf(plat('chatgpt', { error: 'timeout' }), plat('perplexity', { mentioned: true, cited: true, position: 1 }));
+    assert.deepEqual(statusOf(after, { ...citeDone, engines: ['perplexity'] }), ['fixed']);
+    // Without stored engines every answer must prove it.
+    assert.deepEqual(statusOf(after, citeDone), ['waiting']);
+  });
+
+  it('an item marked done 8+ days ago that is gone without proof stays waiting (never reopened, it has no card)', () => {
+    const after = scanOf(plat('chatgpt', { mentioned: true, cited: true, position: 1 }), plat('perplexity', { error: 'x' }));
+    const gen = generateActionItems(after, opts);
+    const late = new Date('2026-12-20T10:00:00Z');
+    const r = applyActionStates(gen, [citeDone], { ...ctxFor(after.results), promptScannedAt: new Map([[P, late]]) });
+    assert.deepEqual(r.done.map((d) => [d.status, d.checkedAt]), [['waiting', late.toISOString()]]);
+    assert.equal(r.view.get(citeDone.key).hide, true);
+  });
+
+  it('engine keys: fixed only when at least half of all its answers name the brand (failures count as misses)', () => {
+    const Q = 'dddddddddddddddddddddddd';
+    const results = [
+      { promptId: P, platforms: [plat('perplexity', { mentioned: true })] },
+      { promptId: Q, platforms: [plat('perplexity', { error: 'x' })] },
+    ];
+    assert.equal(gapClosed('engine:perplexity', { results }), true);
+    results.push({ promptId: 'eeeeeeeeeeeeeeeeeeeeeeee', platforms: [plat('perplexity', { error: 'x' })] });
+    assert.equal(gapClosed('engine:perplexity', { results }), false);
+    assert.equal(gapClosed('engine:gemini', { results }), false, 'no answers is no proof');
+  });
+});
+
+describe('review fix: counts past the cap and the multi-engine narrowing', () => {
+  const ENG = ['chatgpt', 'gemini', 'claude', 'perplexity'];
+  // 30 open all-engine items; the first 20 are about ChatGPT only, so the
+  // top 10 overall never shows a Gemini item.
+  const all = Array.from({ length: 30 }, (_, n) => ({
+    key: `mention:${String(n).padStart(24, 'f')}`,
+    engines: n < 20 ? ['chatgpt'] : n < 25 ? ['gemini'] : ['claude', 'perplexity'],
+    scoreUplift: { low: 0, high: 30 - n },
+  }));
+  const byEngine = { chatgpt: all.slice(0, 20), gemini: all.slice(20, 25), claude: all.slice(25), perplexity: all.slice(25) };
+
+  it('counts every open item per scope: all, each engine, each multi-engine filter', () => {
+    const { counts } = actionItemScopes(all, byEngine, ENG, 10);
+    assert.equal(counts.all, 30);
+    assert.equal(counts.chatgpt, 20);
+    assert.equal(counts.gemini, 5);
+    assert.equal(counts['chatgpt,gemini'], 25);
+    assert.equal(counts['gemini,perplexity'], 10);
+    assert.equal(counts['chatgpt,gemini,claude'], 30);
+    assert.equal(counts['chatgpt,gemini,claude,perplexity'], undefined, 'every engine is the "all" scope');
+    assert.equal(Object.keys(counts).length, 1 + 4 + 6 + 4);
+  });
+
+  it('extra holds what a multi-engine filter needs past the cap, so its top 10 is exact', () => {
+    const { extra } = actionItemScopes(all, byEngine, ENG, 10);
+    const pool = [...all.slice(0, 10), ...extra];
+    for (const set of [['gemini', 'perplexity'], ['chatgpt', 'gemini'], ['gemini', 'claude', 'perplexity']]) {
+      const exact = all.filter((i) => i.engines.some((e) => set.includes(e))).slice(0, 10).map((i) => i.key);
+      const fromPool = pool.filter((i) => i.engines.some((e) => set.includes(e))).slice(0, 10).map((i) => i.key);
+      assert.deepEqual(fromPool, exact, set.join(','));
+    }
+    assert.ok(extra.length <= 3 * 10);
+  });
+
+  it('two tracked engines need no extra (no multi-engine filter short of all)', () => {
+    const r = actionItemScopes(all, { chatgpt: all, gemini: [] }, ['chatgpt', 'gemini'], 10);
+    assert.deepEqual(r.extra, []);
+    assert.deepEqual(Object.keys(r.counts).sort(), ['all', 'chatgpt', 'gemini']);
+  });
+
+  it('engineSetKey uses MODELS order', () => {
+    assert.equal(engineSetKey(['perplexity', 'chatgpt']), 'chatgpt,perplexity');
   });
 });

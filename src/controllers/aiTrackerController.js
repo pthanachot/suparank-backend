@@ -142,8 +142,8 @@ const { computeWeightedVisibility } = require('../services/aiTrackerVisibility')
 // lists and the team's done / dismissed / started states.
 const AiTrackerActionState = require('../models/AiTrackerActionState');
 const {
-  generateActionItems, viewForEngine, applyActionStates, openActionItems, settledKeys,
-  ACTION_KEY_RE, promptIdOfKey,
+  generateActionItems, viewForEngine, applyActionStates, openActionItems, settledKeys, actionItemScopes,
+  ACTION_KEY_RE, ACTION_ITEMS_MAX, ENGINE_ORDER, promptIdOfKey,
 } = require('../services/aiTrackerActionItems');
 
 /**
@@ -3279,17 +3279,25 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
     trackerScannedAt: tracker.lastScanAt,
     activePromptIds: activeIds,
     engineIds: new Set(actionEngineIds),
+    // "Fixed" needs proof in these answers (not just a missing item).
+    results: effective?.results || [],
   });
-  const actionItems = openActionItems(allActionItems, actionView.view);
+  // Every open item first (the counts are uncapped), then each list capped.
+  const openAllActionItems = openActionItems(allActionItems, actionView.view, Infinity);
+  const actionItems = openAllActionItems.slice(0, ACTION_ITEMS_MAX);
   const actionItemsByEngine = {};
+  const openByEngine = {};
   if (effective) {
     for (const engineId of actionEngineIds) {
-      actionItemsByEngine[engineId] = openActionItems(
+      openByEngine[engineId] = openActionItems(
         generateActionItems(viewForEngine(effective, engineId), actionOpts),
         actionView.view,
+        Infinity,
       );
+      actionItemsByEngine[engineId] = openByEngine[engineId].slice(0, ACTION_ITEMS_MAX);
     }
   }
+  const actionScopes = actionItemScopes(openAllActionItems, openByEngine, actionEngineIds, ACTION_ITEMS_MAX);
   const platformStats = computePlatformStats(effective, tracker.domain);
   const refreshAllAt = await refreshAllCooldownUntil(tracker._id);
 
@@ -3332,6 +3340,11 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
     actionItemsByEngine,
     actionItemsDone: actionView.done,
     actionItemsDismissed: actionView.dismissed,
+    // The lists above stop at ACTION_ITEMS_MAX. How many are open in all
+    // ('all', each engine, each multi-engine filter as "chatgpt,gemini"),
+    // and the all-engine items past the cap a multi-engine filter needs.
+    actionItemsOpenCounts: actionScopes.counts,
+    actionItemsExtra: actionScopes.extra,
     platformStats,
     // When Refresh all is allowed again (one per hour per monitor), or null.
     refreshAllAvailableAt: refreshAllAt ? refreshAllAt.toISOString() : null,
@@ -4701,12 +4714,18 @@ const setActionItemState = async (req, res) => {
       contentNumber = n;
     }
     const title = typeof body.title === 'string' ? body.title.replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+    // The engines the card named (optional; "Fixed" then checks exactly
+    // those answers). Unknown ids are dropped; an engine key is its engine.
+    const engines = promptId
+      ? (Array.isArray(body.engines) ? [...new Set(body.engines.filter((e) => typeof e === 'string' && ENGINE_ORDER.includes(e)))] : [])
+      : [key.slice('engine:'.length)];
     const at = new Date();
     const set = {
       status,
       workspaceId: tracker.workspaceId || req.workspace?._id || null,
       promptId: promptId || null,
       contentNumber,
+      engines,
       by: req.user?.userId && isValidObjectId(String(req.user.userId)) ? String(req.user.userId) : null,
       at,
     };

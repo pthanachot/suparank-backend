@@ -182,6 +182,39 @@ describe('POST …/action-items', () => {
     assert.equal(engine.statusCode, 200);
   });
 
+  it('review fix: done stores the card\'s engines; "Fixed" needs proof in those answers', async () => {
+    const s = await seed();
+    const key = `citation:${s.pCite._id}`;
+    const res = await call(controller.setActionItemState, req(s, { body: { key, status: 'done', title: 'Get pipedrive.com cited', engines: ['chatgpt', 'bing', 'chatgpt', 7] } }));
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual((await AiTrackerActionState.findOne({ trackerId: s.tracker._id, key }).lean()).engines, ['chatgpt']);
+    await call(controller.setActionItemState, req(s, { body: { key: 'engine:perplexity', status: 'dismissed', engines: ['chatgpt'] } }));
+    assert.deepEqual((await AiTrackerActionState.findOne({ trackerId: s.tracker._id, key: 'engine:perplexity' }).lean()).engines, ['perplexity']);
+
+    // A later scan: ChatGPT's answer failed. The item is gone, but that is no fix.
+    const later = new Date(Date.now() + 60e3);
+    await AiTrackerPrompt.updateOne({ _id: s.pCite._id }, { $set: { lastScannedAt: later } });
+    await AiTrackerScan.updateOne({ trackerId: s.tracker._id }, { $set: { 'results.1.platforms.0': plat('chatgpt', { error: true }) } });
+    let dash = await dashboard(s);
+    assert.ok(!dash.body.actionItems.some((i) => i.key === key));
+    assert.deepEqual(dash.body.actionItemsDone.map((d) => [d.key, d.status]), [[key, 'waiting']]);
+
+    // Then ChatGPT names and links the site: fixed.
+    await AiTrackerScan.updateOne({ trackerId: s.tracker._id }, { $set: { 'results.1.platforms.0': plat('chatgpt', { mentioned: true, cited: true, position: 1, citedUrls: ['https://pipedrive.com/pipeline'] }) } });
+    dash = await dashboard(s);
+    assert.deepEqual(dash.body.actionItemsDone.map((d) => [d.key, d.status]), [[key, 'fixed']]);
+  });
+
+  it('review fix: uncapped open counts per scope and no extra for two engines', async () => {
+    const s = await seed();
+    const dash = await dashboard(s);
+    const { actionItems, actionItemsByEngine, actionItemsOpenCounts, actionItemsExtra } = dash.body;
+    assert.equal(actionItemsOpenCounts.all, actionItems.length);
+    assert.equal(actionItemsOpenCounts.chatgpt, actionItemsByEngine.chatgpt.length);
+    assert.equal(actionItemsOpenCounts.perplexity, actionItemsByEngine.perplexity.length);
+    assert.deepEqual(actionItemsExtra, []);
+  });
+
   it('deleting a prompt or the monitor deletes its states', async () => {
     const s = await seed();
     await call(controller.setActionItemState, req(s, { body: { key: `mention:${s.pGap._id}`, status: 'done' } }));

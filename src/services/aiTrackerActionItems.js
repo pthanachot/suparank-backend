@@ -27,7 +27,7 @@
 const { isSameBrand, extractBrand } = require('./aiTrackerScanEngine');
 const { isBrandedPrompt } = require('./aiTrackerView');
 const {
-  estimateUplift, formatUpliftText, priorityFromUplift, buildBrief,
+  estimateUplift, scoreBase, formatUpliftText, priorityFromUplift, buildBrief,
 } = require('./aiTrackerActionImpact');
 
 /** Open items returned per list (the card shows the first few, then "Show all"). */
@@ -121,6 +121,8 @@ function generateActionItems(latestScan, {
   };
 
   const items = [];
+  // Every estimate of this pass starts from the same prompt scores.
+  const base = scoreBase(scanResults);
 
   // ── 1. Not mentioned: one item per prompt, the engines that left the brand out.
   for (const r of scanResults) {
@@ -133,7 +135,7 @@ function generateActionItems(latestScan, {
     const engines = joinNames(engineIds.map(engineName));
     const rivals = rivalsOf(missing).slice(0, 3);
     const sources = sourcesOf(missing, site);
-    const scoreUplift = estimateUplift(scanResults, new Set(missing), 'mention');
+    const scoreUplift = estimateUplift(scanResults, new Set(missing), 'mention', base);
     const outcome = missing.length === 1 ? '+1 answer names you' : `+${missing.length} answers name you`;
     const titleLead = `Get ${brand} into the ${engines} ${answersWord(engineIds.length)} for`;
     const key = `mention:${promptId}`;
@@ -172,7 +174,7 @@ function generateActionItems(latestScan, {
     const engineIds = orderEngines(plats.map((p) => p.platformId));
     const engines = joinNames(engineIds.map(engineName));
     const sources = sourcesOf(plats, site);
-    const scoreUplift = estimateUplift(scanResults, new Set(plats), 'citation');
+    const scoreUplift = estimateUplift(scanResults, new Set(plats), 'citation', base);
     const outcome = plats.length === 1 ? '+1 answer cites your pages' : `+${plats.length} answers cite your pages`;
     const titleLead = `Get ${site} cited on ${engines} for`;
     const key = `citation:${promptId}`;
@@ -223,7 +225,7 @@ function generateActionItems(latestScan, {
     const name = engineName(pid);
     const named = s.prompts.slice(0, 2).map((r) => quotePrompt(textOf(r)));
     const more = s.prompts.length - named.length;
-    const scoreUplift = estimateUplift(scanResults, new Set(s.targets), 'mention');
+    const scoreUplift = estimateUplift(scanResults, new Set(s.targets), 'mention', base);
     const n = s.targets.length;
     const outcome = `+${n} ${name} ${answersWord(n)} ${n === 1 ? 'names' : 'name'} you`;
     const key = `engine:${pid}`;
@@ -281,25 +283,78 @@ function promptIdOfKey(key) {
 }
 
 /**
+ * Whether the latest answers prove that the gap of a done item closed (UX
+ * audit H7, D28: "Fixed" only on positive evidence). An item also stops
+ * being generated when things get worse (an engine stops naming the brand,
+ * so the citation item turns into a mention item) or when an engine's
+ * answer failed; neither is a fix.
+ *  - mention:<pid>: every targeted engine answered without an error and
+ *    names the brand.
+ *  - citation:<pid>: every targeted engine answered without an error, names
+ *    the brand and links to the site.
+ *  - engine:<id>: the engine answered at least one prompt, and at least half
+ *    of all its answers (failed ones count as misses) name the brand.
+ * The targeted engines are the ones stored when the item was marked
+ * (`engines`, still tracked), else every engine that answered the prompt.
+ */
+function gapClosed(key, { stateEngines = [], resultsByPrompt = new Map(), results = [], engineIds = null } = {}) {
+  const promptId = promptIdOfKey(key);
+  if (!promptId) {
+    const engineId = key.slice('engine:'.length);
+    let answers = 0;
+    let named = 0;
+    let ok = 0;
+    for (const r of results) {
+      for (const p of (r && Array.isArray(r.platforms) ? r.platforms : [])) {
+        if (!p || p.platformId !== engineId) continue;
+        answers += 1;
+        if (p.error) continue;
+        ok += 1;
+        if (p.mentioned) named += 1;
+      }
+    }
+    return ok > 0 && named / answers >= PLATFORM_GAP_THRESHOLD;
+  }
+  const platforms = (resultsByPrompt.get(promptId) || []).filter(Boolean);
+  if (platforms.length === 0) return false;
+  const tracked = (id) => !engineIds || engineIds.has(id);
+  const stored = (Array.isArray(stateEngines) ? stateEngines : []).filter((e) => typeof e === 'string' && tracked(e));
+  const targets = stored.length > 0 ? [...new Set(stored)] : [...new Set(platforms.map((p) => p.platformId).filter(tracked))];
+  if (targets.length === 0) return false;
+  const citation = key.startsWith('citation:');
+  return targets.every((engineId) => {
+    const answer = platforms.find((p) => p.platformId === engineId);
+    if (!answer || answer.error || answer.mentioned !== true) return false;
+    return citation ? answer.cited === true : true;
+  });
+}
+
+/**
  * Folds the stored states into the generated items.
  * `generated`: every all-engine item (uncapped). `states`: AiTrackerActionState
  * rows. Context: `promptScannedAt` (Map promptId → lastScannedAt),
  * `trackerScannedAt` (the monitor's lastScanAt, for engine keys),
  * `activePromptIds` and `engineIds` (Sets; a state for a paused, locked or
- * deleted prompt or an engine no longer scanned is left out).
+ * deleted prompt or an engine no longer scanned is left out), `results`
+ * (the answers the items were generated from, for the "fixed" evidence).
  * Returns { view: Map key → { hide, state }, done, dismissed }:
  *  - dismissed: hidden; listed under Dismissed while the item still exists.
- *  - done, gap closed (no longer generated): listed as 'fixed'.
+ *  - done, no longer generated and the answers prove the gap closed
+ *    (gapClosed): listed as 'fixed'.
  *  - done, still generated, a scan more than ACTION_DONE_GRACE_DAYS after
  *    marking: back in the open list with state 'reopened'.
- *  - done, still generated otherwise: hidden, listed as 'waiting'
- *    (checkedAt = a scan after marking that did not pick it up yet, or null).
+ *  - done otherwise (still generated, or gone without proof, e.g. an engine
+ *    failed or stopped naming the brand): hidden, listed as 'waiting'
+ *    (checkedAt = a scan after marking that did not show the fix, or null).
  *  - started: stays open with state 'started' and the draft's number.
  */
 function applyActionStates(generated, states, {
-  promptScannedAt = new Map(), trackerScannedAt = null, activePromptIds = null, engineIds = null,
+  promptScannedAt = new Map(), trackerScannedAt = null, activePromptIds = null, engineIds = null, results = [],
 } = {}) {
   const byKey = new Map((generated || []).map((i) => [i.key, i]));
+  const resultList = (Array.isArray(results) ? results : []).filter((r) => r && Array.isArray(r.platforms));
+  const resultsByPrompt = new Map();
+  for (const r of resultList) if (r.promptId) resultsByPrompt.set(r.promptId.toString(), r.platforms);
   const view = new Map();
   const done = [];
   const dismissed = [];
@@ -323,11 +378,11 @@ function applyActionStates(generated, states, {
     if (s.status !== 'done') continue;
     const checked = toDate(promptId ? promptScannedAt.get(promptId) : trackerScannedAt);
     const scannedSince = !!checked && checked.getTime() > at.getTime();
-    if (!item) {
+    if (!item && gapClosed(s.key, { stateEngines: s.engines, resultsByPrompt, results: resultList, engineIds })) {
       done.push({ ...record, status: 'fixed', checkedAt: iso(checked) });
       continue;
     }
-    if (scannedSince && checked.getTime() > at.getTime() + ACTION_DONE_GRACE_DAYS * DAY_MS) {
+    if (item && scannedSince && checked.getTime() > at.getTime() + ACTION_DONE_GRACE_DAYS * DAY_MS) {
       view.set(s.key, { hide: false, state: { status: 'reopened', doneAt: iso(at), checkedAt: iso(checked) } });
       continue;
     }
@@ -342,7 +397,8 @@ function applyActionStates(generated, states, {
   };
 }
 
-/** The open items of one list: hidden keys left out, states attached, capped. */
+/** The open items of one list: hidden keys left out, states attached, capped
+ *  (Infinity: every open item, for the counts). */
 function openActionItems(list, view, limit = ACTION_ITEMS_MAX) {
   const out = [];
   for (const item of list || []) {
@@ -352,6 +408,47 @@ function openActionItems(list, view, limit = ACTION_ITEMS_MAX) {
     if (out.length >= limit) break;
   }
   return out;
+}
+
+/** "chatgpt,perplexity": a set of engines as one key, in MODELS order. */
+const engineSetKey = (ids) => orderEngines(ids).join(',');
+
+/**
+ * What the engine filter needs beyond the capped lists (UX audit H2/H7):
+ *  - `counts`: how many items are open, uncapped, per scope: 'all' (the
+ *    all-engine list), each engine id (that engine's own list) and each set
+ *    of two or more tracked engines that is not all of them ("chatgpt,gemini":
+ *    all-engine items about any of them, the list a multi-engine filter shows);
+ *  - `extra`: the all-engine open items past the cap that a multi-engine
+ *    filter can still need. For each engine, the first `limit` all-engine
+ *    items about it are kept; the first `limit` items about any set of
+ *    engines are always among them, so the narrowed list is exact.
+ * `openAll`: every open all-engine item, in order. `openByEngine`: engine id
+ * → every open item of that engine's own list.
+ */
+function actionItemScopes(openAll, openByEngine, engineIds, limit = ACTION_ITEMS_MAX) {
+  const all = Array.isArray(openAll) ? openAll : [];
+  const tracked = orderEngines(engineIds || []);
+  const counts = { all: all.length };
+  for (const e of tracked) counts[e] = Array.isArray(openByEngine?.[e]) ? openByEngine[e].length : 0;
+  // Every set of 2 or more tracked engines that is not all of them.
+  for (let mask = 1; mask < (1 << tracked.length) - 1; mask++) {
+    const set = tracked.filter((_, i) => mask & (1 << i));
+    if (set.length < 2) continue;
+    counts[engineSetKey(set)] = all.filter((i) => (i.engines || []).some((e) => set.includes(e))).length;
+  }
+  const keep = new Set();
+  if (tracked.length > 2) {
+    for (const e of tracked) {
+      let n = 0;
+      for (const item of all) {
+        if (n >= limit) break;
+        if ((item.engines || []).includes(e)) { keep.add(item.key); n += 1; }
+      }
+    }
+  }
+  const extra = all.slice(limit).filter((i) => keep.has(i.key));
+  return { counts, extra };
 }
 
 /** Keys the team marked done or dismissed (the scan email leaves them out). */
@@ -367,7 +464,10 @@ module.exports = {
   generateActionItems,
   viewForEngine,
   applyActionStates,
+  gapClosed,
   openActionItems,
+  actionItemScopes,
+  engineSetKey,
   promptIdOfKey,
   settledKeys,
   joinNames,

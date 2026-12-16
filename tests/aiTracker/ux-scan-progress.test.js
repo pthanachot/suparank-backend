@@ -15,7 +15,7 @@ const controller = require('../../src/controllers/aiTrackerController');
 const creditController = require('../../src/controllers/creditController');
 
 const { promptStatesOf, promptsDoneOfStatuses, scanProgressFields } = AiTracker;
-const { monitorScoreTrend, queuedScanProgress, scanStatusBody, singleRefreshNotice } = controller.__test;
+const { monitorScoreTrend, scoreHistoryPoints, queuedScanProgress, scanStatusBody, singleRefreshNotice, scanReadyLink } = controller.__test;
 const { labelFor } = creditController._history;
 
 const ids = (n) => Array.from({ length: n }, () => new mongoose.Types.ObjectId());
@@ -109,6 +109,65 @@ describe('monitorScoreTrend (M17)', () => {
     assert.deepEqual(monitorScoreTrend(pts(65, 61)), { scoreHistory: [65, 61], visibilityDelta: -4 });
     assert.deepEqual(monitorScoreTrend(pts(60.6, 61.4, 62.4)), { scoreHistory: [61, 61, 62], visibilityDelta: 1 });
     assert.equal(monitorScoreTrend(pts(50, 50)).visibilityDelta, 0);
+  });
+  // Review fix (D1): the sparkline's last point is the card's score.
+  it('with the card score: served only when the history ends with it', () => {
+    assert.deepEqual(monitorScoreTrend(pts(65, 61), 61), { scoreHistory: [65, 61], visibilityDelta: -4 });
+    assert.deepEqual(monitorScoreTrend(pts(65, 61.4), 61), { scoreHistory: [65, 61], visibilityDelta: -4 });
+    assert.deepEqual(monitorScoreTrend(pts(65, 62), 58), { scoreHistory: [], visibilityDelta: null });
+    assert.deepEqual(monitorScoreTrend(pts(65, 62), null), { scoreHistory: [], visibilityDelta: null });
+    assert.deepEqual(monitorScoreTrend([], 58), { scoreHistory: [], visibilityDelta: null });
+  });
+  it('no change across two score methods', () => {
+    const mixed = [{ at: 'a', score: 62, version: 1 }, { at: 'b', score: 58, version: 2 }];
+    assert.deepEqual(monitorScoreTrend(mixed), { scoreHistory: [62, 58], visibilityDelta: null });
+  });
+});
+
+describe('scoreHistoryPoints (M17 + D1): one score method per trend', () => {
+  const at = (h) => new Date(Date.UTC(2026, 11, 10, h));
+  const scan = (h, recorded) => ({ completedAt: at(h), recorded });
+  it('oldest first, current method only; absent version is 1', () => {
+    const newestFirst = [scan(3, { visibility: 62 }), scan(2, { visibility: 61, scoreVersion: 1 }), scan(1, { visibility: 65 })];
+    assert.deepEqual(scoreHistoryPoints(newestFirst, 1).map((p) => p.score), [65, 61, 62]);
+  });
+  it('stops at the first scan of an older method (never joins 58 to the old 62)', () => {
+    const newestFirst = [scan(4, { visibility: 58, scoreVersion: 2 }), scan(3, { visibility: 62 }), scan(2, { visibility: 61 })];
+    const pts = scoreHistoryPoints(newestFirst, 2);
+    assert.deepEqual(pts.map((p) => [p.score, p.version]), [[58, 2]]);
+    assert.deepEqual(monitorScoreTrend(pts, 58), { scoreHistory: [58], visibilityDelta: null });
+  });
+  it('newest scan of an older method: no trend (the card recomputes its score)', () => {
+    assert.deepEqual(scoreHistoryPoints([scan(3, { visibility: 62 }), scan(2, { visibility: 61 })], 2), []);
+  });
+  it('newest scan without a score: no trend; an older one without a score is skipped', () => {
+    assert.deepEqual(scoreHistoryPoints([scan(3, {}), scan(2, { visibility: 61 })], 1), []);
+    assert.deepEqual(scoreHistoryPoints([scan(3, { visibility: null, scoreVersion: 2 }), scan(2, { visibility: 61, scoreVersion: 2 })], 2), []);
+    assert.deepEqual(scoreHistoryPoints([scan(3, { visibility: 60 }), scan(2, undefined), scan(1, { visibility: 55 })], 1).map((p) => p.score), [55, 60]);
+  });
+  it('uses the shared SCORE_VERSION by default (1 until the score service defines it)', () => {
+    const shared = require('../../src/services/aiTrackerVisibility').SCORE_VERSION;
+    const current = Number.isFinite(shared) ? shared : 1;
+    assert.deepEqual(scoreHistoryPoints([scan(2, { visibility: 61, scoreVersion: current })]).map((p) => p.score), [61]);
+  });
+});
+
+describe('scanReadyLink (H6): where a scan notification goes', () => {
+  const base = '/workspace/7/ai-tracker?monitor=m1';
+  const link = (over) => scanReadyLink({ workspaceNumber: 7, trackerId: 'm1', trigger: 'refresh_all', nothingDelivered: false, singlePromptId: null, ...over });
+  it('a full scan the user started opens its changes', () => {
+    assert.equal(link(), `${base}#ait-changes`);
+  });
+  it('a first scan (setup or its re-run) has nothing to compare: the monitor', () => {
+    assert.equal(link({ trigger: 'manual' }), base);
+  });
+  it('a one-prompt scan opens that prompt', () => {
+    assert.equal(link({ trigger: 'single', singlePromptId: 'p9' }), `${base}&prompt=p9`);
+  });
+  it('a failed run opens the monitor; no workspace number, no link', () => {
+    assert.equal(link({ nothingDelivered: true }), base);
+    assert.equal(link({ nothingDelivered: true, trigger: 'single', singlePromptId: 'p9' }), base);
+    assert.equal(link({ workspaceNumber: null }), '');
   });
 });
 

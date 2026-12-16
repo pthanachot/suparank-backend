@@ -2197,6 +2197,22 @@ function singleRefreshNotice(name, result) {
 }
 
 /**
+ * UX audit H6: where a scan notification takes the reader. Every link opens
+ * the monitor (`?monitor=<id>`, unchanged for old frontends). A delivered
+ * one-prompt scan adds `&prompt=<id>`; a delivered full scan the user started
+ * ('refresh_all') adds `#ait-changes`, which opens "Changes since last scan".
+ * A first scan (trigger 'manual': setup or its free re-run) has nothing to
+ * compare with, and a failed run opens the monitor so it can be scanned again.
+ */
+function scanReadyLink({ workspaceNumber, trackerId, trigger, nothingDelivered, singlePromptId }) {
+  if (!workspaceNumber) return '';
+  const base = `/workspace/${workspaceNumber}/ai-tracker?monitor=${trackerId}`;
+  if (nothingDelivered) return base;
+  if (singlePromptId) return `${base}&prompt=${singlePromptId}`;
+  return trigger === 'refresh_all' ? `${base}#ait-changes` : base;
+}
+
+/**
  * The scan_ready notification body (UX5). "“Pipedrive AI Visibility”: 5 of 5
  * prompts answered. Visibility 61/100, down 5. Top change: rank dropped on
  * Perplexity for “best CRM software for sales teams”." The summary is left
@@ -2751,12 +2767,12 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       // The person who started the scan (CRT-1: never the creator as such).
       const notifyUserId = userId || (ws ? await require('../services/workspaceRecipients').accountableUserId(ws).catch(() => null) : null);
       // UX audit H6: a full scan links to its changes, a one-prompt scan to
-      // that prompt's page.
-      const linkBase = ws?.workspaceNumber ? `/workspace/${ws.workspaceNumber}/ai-tracker?monitor=${trackerId}` : '';
-      const link = !linkBase ? ''
-        : nothingDelivered ? linkBase
-          : singlePrompt && prompts.length === 1 ? `${linkBase}&prompt=${prompts[0]._id}`
-            : `${linkBase}#ait-changes`;
+      // that prompt's page. A first scan (trigger 'manual': setup or its
+      // free re-run) has nothing to compare with, so it opens the monitor.
+      const link = scanReadyLink({
+        workspaceNumber: ws?.workspaceNumber, trackerId, trigger: scanTrigger, nothingDelivered,
+        singlePromptId: singlePrompt && prompts.length === 1 ? prompts[0]._id : null,
+      });
       const name = tracker.name || tracker.domain || 'your monitor';
       const answered = deliveredPromptCount(results);
       // Retest 4 (N15): a one-prompt refresh names its prompt and score.
@@ -4917,11 +4933,51 @@ async function monitorVisibilities(trackerIds) {
 }
 
 /**
+ * UX audit M17 + D1: the score method the card trend may join. A recorded
+ * score is a trend point only when it was computed with the CURRENT method
+ * (`recorded.scoreVersion`, absent = 1), so the sparkline and the change chip
+ * never mix two methods. Read from services/aiTrackerVisibility at call time:
+ * once the shared SCORE_VERSION exists (score lane, 2) it applies here with
+ * no further edit; before that every recorded score is version 1.
+ */
+function currentScoreVersion() {
+  const v = require('../services/aiTrackerVisibility').SCORE_VERSION;
+  return Number.isFinite(v) ? v : 1;
+}
+function recordedScoreVersion(recorded) {
+  return Number.isFinite(recorded?.scoreVersion) ? recorded.scoreVersion : 1;
+}
+
+/**
+ * Pure: a monitor's trend points from its ready full scans (NEWEST FIRST, as
+ * read), oldest first. Walks back from the newest scan and stops at the first
+ * scan recorded with another score method: older points are never joined to
+ * newer ones. A current-method scan with no score ("not scored", or none
+ * recorded) is skipped; when it is the NEWEST scan there is no trend at all,
+ * so the card never shows an older change.
+ */
+function scoreHistoryPoints(scansNewestFirst, version = currentScoreVersion()) {
+  const scans = Array.isArray(scansNewestFirst) ? scansNewestFirst : [];
+  const points = [];
+  for (const s of scans) {
+    if (recordedScoreVersion(s?.recorded) !== version) break;
+    const score = s?.recorded?.visibility;
+    if (!Number.isFinite(score)) {
+      if (points.length === 0) break;
+      continue;
+    }
+    points.push({ at: s.completedAt ? new Date(s.completedAt).toISOString() : null, score, version });
+  }
+  return points.reverse();
+}
+
+/**
  * UX audit M17: each monitor's recent full-scan scores for its card, newest
  * last: the recorded score (`recorded.visibility`, the same numbers Scan
- * History shows) of up to MONITOR_HISTORY_POINTS ready full scans. One small
- * projected read per monitor on the { trackerId, status, completedAt } index.
- * Scans without a recorded score are left out. Map of trackerId → points.
+ * History shows) of up to MONITOR_HISTORY_POINTS ready full scans, current
+ * score method only (scoreHistoryPoints). One small projected read per
+ * monitor on the { trackerId, status, completedAt } index. Map of
+ * trackerId → points.
  */
 const MONITOR_HISTORY_POINTS = 8;
 async function monitorScoreHistories(trackerIds) {
@@ -4931,35 +4987,36 @@ async function monitorScoreHistories(trackerIds) {
     .find({ trackerId, status: 'ready', ...FULL_SCAN })
     .sort({ completedAt: -1 })
     .limit(MONITOR_HISTORY_POINTS)
-    .select({ _id: 1, completedAt: 1, 'recorded.visibility': 1 })
+    .select({ _id: 1, completedAt: 1, 'recorded.visibility': 1, 'recorded.scoreVersion': 1 })
     .lean()));
+  const version = currentScoreVersion();
   trackerIds.forEach((trackerId, i) => {
-    const scans = rows[i] || [];
-    // The newest full scan has no recorded score (a scan from before scores
-    // were recorded): no trend, so the card never shows an older change.
-    if (scans.length > 0 && !Number.isFinite(scans[0]?.recorded?.visibility)) { out.set(String(trackerId), []); return; }
-    const points = scans
-      .filter((s) => Number.isFinite(s?.recorded?.visibility))
-      .map((s) => ({ at: s.completedAt ? new Date(s.completedAt).toISOString() : null, score: s.recorded.visibility }))
-      .reverse();
-    out.set(String(trackerId), points);
+    out.set(String(trackerId), scoreHistoryPoints(rows[i] || [], version));
   });
   return out;
 }
 
 /**
- * UX audit M17: the card's sparkline values and its change. `latest` is the
- * score the card shows (monitorVisibilities); when the newest history point is
- * the same scan, the history already ends with it. The change is the newest
- * recorded score minus the one before (two full scans), rounded; null with
- * fewer than two.
+ * UX audit M17: the card's sparkline values and its change. The change is
+ * the newest recorded score minus the one before (two full scans), rounded;
+ * null with fewer than two, or when the two were computed with different
+ * score methods. `latest` is the score the card shows (monitorVisibilities):
+ * when it is given and the history does not end with it (rounded), no trend
+ * is served, so the sparkline's last point and the card can never disagree.
  */
-function monitorScoreTrend(points) {
-  const scores = (Array.isArray(points) ? points : []).map((p) => p.score).filter((v) => Number.isFinite(v));
-  if (scores.length < 2) return { scoreHistory: scores.map((v) => Math.round(v)), visibilityDelta: null };
-  const last = Math.round(scores[scores.length - 1]);
-  const prev = Math.round(scores[scores.length - 2]);
-  return { scoreHistory: scores.map((v) => Math.round(v)), visibilityDelta: last - prev };
+function monitorScoreTrend(points, latest) {
+  const valid = (Array.isArray(points) ? points : []).filter((p) => Number.isFinite(p?.score));
+  const none = { scoreHistory: [], visibilityDelta: null };
+  if (latest !== undefined && valid.length > 0) {
+    if (!Number.isFinite(latest)) return none;
+    if (Math.round(valid[valid.length - 1].score) !== Math.round(latest)) return none;
+  }
+  const scoreHistory = valid.map((p) => Math.round(p.score));
+  if (valid.length < 2) return { scoreHistory, visibilityDelta: null };
+  const lastPt = valid[valid.length - 1];
+  const prevPt = valid[valid.length - 2];
+  const sameMethod = (lastPt.version ?? 1) === (prevPt.version ?? 1);
+  return { scoreHistory, visibilityDelta: sameMethod ? Math.round(lastPt.score) - Math.round(prevPt.score) : null };
 }
 
 const listMonitors = async (req, res) => {
@@ -5006,7 +5063,8 @@ const listMonitors = async (req, res) => {
         scanPromptsDone: progress.scanPromptsDone,
         scanPromptsTotal: progress.scanPromptsTotal,
         scanStartedAt: progress.scanStartedAt,
-        ...monitorScoreTrend(historyMap.get(t._id.toString())),
+        // Same method as `visibility`, and its last point IS `visibility`.
+        ...monitorScoreTrend(historyMap.get(t._id.toString()), visibilityMap.has(t._id.toString()) ? visibilityMap.get(t._id.toString()) : null),
       };
     });
 
@@ -6418,7 +6476,7 @@ module.exports.__test = {
   recoverStuckScans,
   // Retest 3 (lane B): dashboard, change list and scan-summary seams
   formatTrackedPrompts, pooledMetrics, realRankOf, promptCompetitorChips, isOwnBrandName,
-  promptsDoneOf, monitorScoreTrend, queuedScanProgress, scanStatusBody, scanReadyBody, topOwnChange, topScanChange, singleRefreshNotice, recordedStateChanges, scheduledScansAllowed, mergedCompetitorTotals, comparedAnswerScanIds,
+  promptsDoneOf, monitorScoreTrend, scoreHistoryPoints, queuedScanProgress, scanStatusBody, scanReadyBody, scanReadyLink, topOwnChange, topScanChange, singleRefreshNotice, recordedStateChanges, scheduledScansAllowed, mergedCompetitorTotals, comparedAnswerScanIds,
   recordFullScanMetrics,
   // Retest 3 (low lane): T10 and L13 seams
   currentStateChanges, trendPointChanges, generateActionItems, carryAnchorOf,

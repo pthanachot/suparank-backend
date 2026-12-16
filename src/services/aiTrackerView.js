@@ -341,8 +341,52 @@ function isBrandedPrompt(promptText, domain) {
   return new RegExp(`(^|[^\\p{L}\\p{N}])${escaped}($|[^\\p{L}\\p{N}])`, 'u').test(text);
 }
 
+/**
+ * UX audit (D2): ids of the scans that hold an answer stored before the
+ * subject-only flag existed (ownSubjectOnly missing), which does not name the
+ * brand, to a prompt whose text names it (the only prompts where the brand
+ * can be the subject). Their answer text lets normalizeScansInPlace derive
+ * the flag, so old points leave those answers out of the score like new ones.
+ * Needs `results.prompt` and the platforms' mentioned/error/ownSubjectOnly.
+ * Shared by the dashboard (aiTrackerController) and the client report.
+ */
+function legacySubjectOnlyScanIds(scans, ownBrand) {
+  const key = String(ownBrand || '').toLowerCase().replace(/[\s-]/g, '');
+  const ids = new Set();
+  if (key.length < 3) return ids;
+  for (const scan of scans || []) {
+    const hit = (scan?.results || []).some((r) => {
+      const text = String(r?.prompt || '').toLowerCase().replace(/[\s-]/g, '');
+      if (!text.includes(key)) return false;
+      return (r.platforms || []).some((p) => p && !p.error && !p.mentioned && p.ownSubjectOnly == null);
+    });
+    if (hit && scan._id) ids.add(scan._id.toString());
+  }
+  return ids;
+}
+
+/**
+ * Each prompt's latest DELIVERED result at or before `cutoff` (null: no
+ * cutoff) across `scansDesc` (newest first), for the prompt ids `include`
+ * accepts. The carry-forward the dashboard's trend points use
+ * (aiTrackerController computeTrendData), shared with the client report.
+ */
+function resultsAsOf(scansDesc, include, cutoff = null) {
+  const byPrompt = new Map();
+  for (const scan of scansDesc || []) {
+    if (!scan?.completedAt || (cutoff && scan.completedAt > cutoff)) continue;
+    for (const r of scan.results || []) {
+      const pid = r?.promptId?.toString();
+      if (pid && !byPrompt.has(pid) && include(pid) && promptDelivered(r)) byPrompt.set(pid, { result: r, scan });
+    }
+  }
+  return [...byPrompt.values()];
+}
+
 module.exports = {
   promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt,
+  // UX audit (score lane, D1/D2): shared by the dashboard and the report.
+  legacySubjectOnlyScanIds, resultsAsOf,
   // QA retest 3 (T1, T3, T4, T6, R1): read-time normalization of stored scans.
   normalizePlatformBrands, normalizeScansInPlace, remeasurePlatform, brandNameResolver,
   // QA retest 4 (T3, review round #4).

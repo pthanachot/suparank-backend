@@ -214,7 +214,8 @@ function fullScan(iso, trigger, { winMentioned = true, recorded = null } = {}) {
     status: 'ready',
     trigger,
     completedAt: new Date(iso),
-    ...(recorded != null ? { recorded: { visibility: recorded } } : {}),
+    // UX audit (score lane): a recorded score is trusted at scoreVersion 2.
+    ...(recorded != null ? { recorded: { visibility: recorded, scoreVersion: 2 } } : {}),
     results: [
       result(P_WIN, 'what is pipedrive crm', { mentioned: winMentioned, cited: winMentioned, aiResponse: CHATGPT_WIN_ANSWER }),
       result(P_RIVAL, 'best crm for small sales teams', { mentioned: false, cited: false, aiResponse: RIVAL_ANSWER, rival: 'HubSpot CRM' }),
@@ -401,6 +402,63 @@ describe('U14: the Visibility Trend survives a refresh', () => {
     assert.equal(reloaded.tracker.trend[0].baseline, true);
     assert.equal(reloaded.tracker.scansInPeriod, 0);
     assert.equal(reloaded.tracker.funnel.prompts, 2);
+  });
+});
+
+// ─── UX audit review (score lane): report trend = dashboard chart ──
+
+describe('UX audit review: the report trend shows the dashboard chart value for older scans', () => {
+  const P_SUBJ = new ObjectId();
+  const SUBJ_TEXT = 'If you are looking for Pipedrive alternatives, HubSpot is a strong pick.';
+  const subjectOnly = () => ({
+    promptId: P_SUBJ,
+    prompt: 'best pipedrive alternatives',
+    platforms: [{
+      platformId: 'chatgpt', mentioned: false, cited: false, position: null, sentimentScore: null, citedUrls: [],
+      // Stored before Dec 8: no ownSubjectOnly flag.
+      brandRanking: [{ brandName: 'HubSpot', position: 1, mentionCount: 2, isTargetBrand: false }],
+      aiResponse: SUBJ_TEXT, error: false,
+    }],
+  });
+  // Pre-score-v2 scans: a pooled recorded score with no scoreVersion.
+  const legacy = (iso, trigger, recorded, { failRival = false } = {}) => {
+    const s = fullScan(iso, trigger);
+    s.recorded = { visibility: recorded };
+    s.results.push(subjectOnly());
+    if (failRival) s.results[1].platforms[0] = { platformId: 'chatgpt', error: true };
+    return s;
+  };
+
+  it('pre-flag subject-only answers and skipped prompts score like the dashboard', async () => {
+    const { computeTrendData } = require('../src/controllers/aiTrackerController').__test;
+    const { normalizeScansInPlace } = require('../src/services/aiTrackerView');
+    store.prompts.push({ _id: P_SUBJ, trackerId: TRACKER_ID, active: true, locked: false, lastScannedAt: new Date('2026-12-04T09:00:00Z') });
+    store.scans = [
+      legacy('2026-11-28T09:00:00Z', 'cron', 61),
+      legacy('2026-12-02T09:00:00Z', 'cron', 61),
+      // A run whose rival prompt failed: carried forward from Dec 2.
+      legacy('2026-12-03T09:00:00Z', 'cron', 40, { failRival: true }),
+      singleRefresh('2026-12-03T12:00:00Z'),
+      legacy('2026-12-04T09:00:00Z', 'refresh_all', 61),
+    ];
+    const { reloaded } = await refreshThenReload();
+    const trend = reloaded.tracker.trend;
+
+    // The dashboard: every run with its answers, normalized on read.
+    const all = clone(store.scans).sort((a, b) => b.completedAt - a.completedAt);
+    normalizeScansInPlace(all, 'pipedrive');
+    const full = all.filter((s) => s.trigger !== 'single');
+    const ids = new Set([String(P_WIN), String(P_RIVAL), String(P_SUBJ)]);
+    const dash = computeTrendData(full, all, ids, [], 'pipedrive.com', { recordedIds: ids });
+
+    assert.deepEqual(trend.map((p) => p.date), dash.map((p) => p.date));
+    assert.deepEqual(trend.map((p) => p.visibility), dash.map((p) => p.recordedValue));
+    // The subject-only prompt is left out: the average of 100 and 0 is 50
+    // (33 if it counted as a miss), and the run whose rival prompt failed
+    // keeps that prompt's last answer (100 without the carry-forward).
+    assert.deepEqual(trend.map((p) => p.visibility), [50, 50, 50, 50]);
+    assert.equal(trend[0].baseline, true);
+    assert.equal(reloaded.tracker.baseline.visibility, 50);
   });
 });
 

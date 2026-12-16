@@ -103,6 +103,10 @@ const recordedMetricsSchema = new mongoose.Schema({
   totalCitationCount: { type: Number, default: undefined },
   promptCount: { type: Number, default: undefined },
   pausedCount: { type: Number, default: undefined },
+  // AI Tracker UX audit (D1): the score method this `visibility` was computed
+  // with (services/aiTrackerVisibility SCORE_VERSION). Absent = version 1
+  // (pooled), which readers recompute from the stored answers.
+  scoreVersion: { type: Number, default: undefined },
 }, { _id: false });
 
 const aiTrackerScanSchema = new mongoose.Schema({

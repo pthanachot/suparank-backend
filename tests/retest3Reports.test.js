@@ -198,11 +198,24 @@ describe('trend points use the score the scan recorded (dashboard parity, T13)',
     ],
     competitorResults: [],
   });
+  // UX audit (score lane, D1): only a score recorded with the current method
+  // (scoreVersion 2) is trusted; the fixture records one.
   it('prefers recorded.visibility; older scans keep the computed value', () => {
-    const withRec = reportService._scanTrendPoint(scan({ visibility: 66 }), { activeIds: new Set(['a']) });
+    const withRec = reportService._scanTrendPoint(scan({ visibility: 66, scoreVersion: 2 }), { activeIds: new Set(['a']) });
     assert.equal(withRec.visibility, 66);
     const without = reportService._scanTrendPoint(scan(null), { activeIds: new Set(['a']) });
     assert.notEqual(without.visibility, 66);
     assert.equal(typeof without.visibility, 'number');
+  });
+
+  // UX audit review: a score recorded before score version 2 (pooled, no
+  // scoreVersion) is recomputed, with the value the dashboard chart shows.
+  it('a recorded score with no version is recomputed with the dashboard value', () => {
+    const { computeTrendData } = require('../src/controllers/aiTrackerController').__test;
+    const old = scan({ visibility: 66 });
+    const point = reportService._scanTrendPoint(old, { activeIds: new Set(['a']) });
+    const [dash] = computeTrendData([old], null, new Set(['a']));
+    assert.equal(point.visibility, 70); // prompt a: mentioned 1st, not cited
+    assert.equal(point.visibility, dash.recordedValue);
   });
 });

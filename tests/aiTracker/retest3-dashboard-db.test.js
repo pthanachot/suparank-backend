@@ -265,7 +265,8 @@ describe('POST competitors refuses the own brand and second spellings (R13/R14)'
 describe('GET monitors and scan status (UX4/UX5)', () => {
   it('monitor cards carry the score; scan status carries per-prompt progress while running', { timeout: 30_000 }, async () => {
     const { ws, tracker, latest } = await seedReportMonitor();
-    await AiTrackerScan.updateOne({ _id: latest._id }, { $set: { recorded: { visibility: 61 } } });
+    // UX audit (D1): a recorded score counts only at the current score version.
+    await AiTrackerScan.updateOne({ _id: latest._id }, { $set: { recorded: { visibility: 61, scoreVersion: 2 } } });
     const empty = await AiTracker.create({ workspaceId: ws._id, domain: 'example.com', name: 'No scans yet', defaultModels: ['chatgpt'] });
     const list = await call(controller.listMonitors, { workspace: ws });
     const byId = new Map(list.body.monitors.map((m) => [m.id, m]));

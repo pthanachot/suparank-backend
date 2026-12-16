@@ -159,7 +159,7 @@ describe('Retest 4 T1: scan 1, losses are listed alongside gains', () => {
     const top = topOwnChange(totalOnly);
     assert.equal(top.kind, 'mentions_down');
     const body = scanReadyBody('Pipedrive AI Visibility', 2, 2, { recorded: { visibility: 61 }, previousVisibility: 63, topChange: top });
-    assert.equal(body, '“Pipedrive AI Visibility”: 2 of 2 prompts answered. Visibility 61/100, down 2. Top change: 2 fewer mentions (32 → 30).');
+    assert.equal(body, '“Pipedrive AI Visibility”: 2 of 2 prompts answered. Visibility 61/100, down 2 pts. Top change: 2 fewer mentions (32 → 30).');
     assert.ok(!/—/.test(body));
   });
 });

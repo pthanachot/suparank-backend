@@ -42,7 +42,7 @@ const brandService = require('./brandService');
 // Brand/URL matching reused from the scan engine so report numbers dedup
 // and attribute exactly like the AI-tracker dashboard.
 const { isSameBrand, extractBrand, urlMatchesDomain, isPublisherName, canonicalBrandName } = require('./aiTrackerScanEngine');
-const { computeWeightedVisibility } = require('./aiTrackerVisibility');
+const { promptVisibility, averagePromptVisibility, averageAnswerVisibility, SCORE_VERSION } = require('./aiTrackerVisibility');
 // The dashboard's read-side view (QA retest 2, N7): the report describes the
 // same answers the AI Tracker page shows, each active prompt's latest
 // delivered result minus hidden competitors, never the latest scan document
@@ -143,8 +143,10 @@ async function _aggregateContent(workspaceId, { start, end }) {
 }
 
 /**
- * Weighted visibility from stored platform results — the dashboard's own
- * formula (services/aiTrackerVisibility) so report numbers match it.
+ * The visibility score from stored platform results, the dashboard's own
+ * method (services/aiTrackerVisibility) so report numbers match it: the
+ * average of the prompt scores (UX audit D1; each result is one prompt).
+ * Mention rate stays pooled over every answer.
  */
 function _computeScanMetrics(scan, isHidden = null) {
   const platforms = (scan.results || []).flatMap((r) => r.platforms || []);
@@ -153,7 +155,7 @@ function _computeScanMetrics(scan, isHidden = null) {
 
   const mentioned = valid.filter((p) => p.mentioned);
   const mentionRate = (mentioned.length / valid.length) * 100;
-  const visibility = computeWeightedVisibility(valid);
+  const visibility = averagePromptVisibility(scan.results || []).score ?? 0;
 
   // Share of voice: own mentions vs all brand mentions in competitorResults.
   // Denominator construction keeps the ratio bounded in [0,1] even when the
@@ -185,7 +187,7 @@ const SCAN_METRICS_PROJECTION =
   'completedAt results.promptId results.platforms.platformId results.platforms.mentioned ' +
   'results.platforms.cited results.platforms.position results.platforms.error ' +
   'results.platforms.brandRanking results.platforms.excludedBrands results.platforms.sentimentScore ' +
-  'competitorResults recorded.visibility';
+  'results.platforms.ownSubjectOnly competitorResults recorded.visibility recorded.scoreVersion';
 
 // Defensive cap: real cadences produce ≤31 in-period scans, but the dev
 // time-scale can flood a month with hundreds. monitorsDetail.scansInPeriod
@@ -216,8 +218,11 @@ function _scanTrendPoint(scan, { activeIds = null, isHidden = null } = {}) {
   // QA retest 3 (T13 parity): the score the full scan recorded when it
   // finished, the value the dashboard chart and Scan History show ("66/100"),
   // so pausing a prompt later never rewrites a past point. Older scans have
-  // no recorded score and keep the computed one.
-  const recordedVisibility = Number.isFinite(scan.recorded?.visibility) ? scan.recorded.visibility : null;
+  // no recorded score and keep the computed one. UX audit (D1): a score
+  // recorded with an older method (no scoreVersion) is recomputed too.
+  const recordedVisibility = Number.isFinite(scan.recorded?.visibility) && scan.recorded.scoreVersion === SCORE_VERSION
+    ? scan.recorded.visibility
+    : null;
   return {
     date: scan.completedAt ? scan.completedAt.toISOString() : null,
     visibility: recordedVisibility ?? metrics.visibility,
@@ -569,10 +574,14 @@ function _excerptAround(text, needle) {
   return `${start > 0 ? '…' : ''}${clean.slice(start, end).trim()}${end < clean.length ? '…' : ''}`;
 }
 
-/** Weighted visibility of ONE prompt's platform results (scan-roll-up formula). */
+/** The score of ONE prompt's platform results, or null when it is not scored
+ *  (every answer names the brand only as the subject: UX audit D2). */
 function _promptVisibility(platforms) {
-  return _computeScanMetrics({ results: [{ platforms }], competitorResults: [] }).visibility;
+  return promptVisibility(platforms);
 }
+
+/** Sort key for a prompt score: a not-scored prompt sorts below every score. */
+const _visKey = (v) => (v == null ? -1 : v);
 
 // ─── What's next: AI-visibility actions (QA retest 2, N7) ────────
 //
@@ -692,7 +701,7 @@ function _aiVisibilityActions(scored) {
       });
     }
   }
-  cands.sort((a, b) => a.tier - b.tier || a.vis - b.vis || a.prompt.localeCompare(b.prompt));
+  cands.sort((a, b) => a.tier - b.tier || _visKey(a.vis) - _visKey(b.vis) || a.prompt.localeCompare(b.prompt));
   const seen = new Set();
   const out = [];
   for (const c of cands) {
@@ -914,7 +923,8 @@ function _trackerEnrichment(perMonitor) {
       prompts: ps.length,
       mentioned: ps.filter((p) => p.mentioned).length,
       cited: ps.filter((p) => p.cited).length,
-      visibility: _computeScanMetrics({ results: [{ platforms: ps }], competitorResults: [] }).visibility,
+      // UX audit (D1): the average of this engine's prompt scores.
+      visibility: averageAnswerVisibility(ps).score ?? 0,
     }));
 
   // ── Funnel: prompt-level mention → citation (named vs linked) ──
@@ -1003,7 +1013,7 @@ function _trackerEnrichment(perMonitor) {
   // win: best-visibility prompt where an engine mentioned AND cited us
   const wins = scored
     .filter(({ e }) => e.platforms.some((p) => p.mentioned && p.cited && p.aiResponse))
-    .sort((a, b) => b.vis - a.vis || a.e.prompt.localeCompare(b.e.prompt));
+    .sort((a, b) => _visKey(b.vis) - _visKey(a.vis) || a.e.prompt.localeCompare(b.e.prompt));
   for (const { e } of wins) {
     const p = e.platforms.find((pl) => pl.mentioned && pl.cited && pl.aiResponse);
     const excerpt = e.ownBrand ? _excerptAround(p.aiResponse, e.ownBrand) : null;
@@ -1065,12 +1075,15 @@ function _trackerEnrichment(perMonitor) {
 
   // ── Prompt detail: capped table, best-visibility first, never silent ──
   const rows = [...scored]
-    .sort((a, b) => b.vis - a.vis || a.e.prompt.localeCompare(b.e.prompt))
+    .sort((a, b) => _visKey(b.vis) - _visKey(a.vis) || a.e.prompt.localeCompare(b.e.prompt))
     .slice(0, PROMPT_ROWS_CAP)
     .map(({ e, vis }) => ({
       prompt: _truncate(e.prompt, 200),
       ...(multi ? { monitor: e.monitorName } : {}),
+      // UX audit (D2): null + notScored when every answer names the brand
+      // only as the subject of the question (left out of every average).
       visibility: vis,
+      ...(vis == null ? { notScored: true } : {}),
       engines: e.platforms.map((p) => ({
         platformId: p.platformId,
         mentioned: !!p.mentioned,

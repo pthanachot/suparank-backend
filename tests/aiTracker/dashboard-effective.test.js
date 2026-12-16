@@ -229,7 +229,9 @@ describe('dashboard carry-forward view (problem 7 + one-prompt refresh)', () => 
 
     const res = await call(aiTrackerController.getMonitor, { workspace: ws, params: { monitorId: tracker._id.toString() } });
     for (const c of res.body.competitors) assert.equal(c.visibilityDelta, 0, `${c.name} unchanged`);
-    assert.deepEqual(res.body.trendData.map((t) => t.value), [50, 50]);
+    // UX audit (D1): the average of the prompt scores, 70 and 0 (the pooled
+    // method gave 50).
+    assert.deepEqual(res.body.trendData.map((t) => t.value), [35, 35]);
     assert.ok(res.body.trackedPrompts.every((p) => p.trend === 'stable'));
     assert.equal(res.body.changes.length, 0);
   });

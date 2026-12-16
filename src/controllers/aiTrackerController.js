@@ -6,6 +6,7 @@ const AiTrackerScan = require('../models/AiTrackerScan');
 const Workspace = require('../models/Workspace');
 const User = require('../models/User');
 const { runScan, aggregateCompetitors, isSameBrand, normalizeBrandKey, canonicalBrandName, getAvailablePlatformIdsSilent, urlMatchesDomain, extractBrand, normalizeCitationUrl, isNonCompetitorBrand, isPublisherName } = require('../services/aiTrackerScanEngine');
+const { ownCitationTotals } = require('../services/aiTrackerCitations');
 // The read-side view shared with the client report (QA retest 2, N7).
 const aiTrackerView = require('../services/aiTrackerView');
 const { promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt } = aiTrackerView;
@@ -233,7 +234,10 @@ function pooledMetrics(results, competitorResults, domain) {
     }
   }
 
-  return { mentionRate, citationRate, shareOfVoice, avgSentiment, averagePosition, totalCitationCount };
+  // UX audit M5: `totalCitationCount` above is the old per-answer sum (kept
+  // for older clients and the CSV). The dashboard now shows unique own pages
+  // and the answers citing you (services/aiTrackerCitations.js).
+  return { mentionRate, citationRate, shareOfVoice, avgSentiment, averagePosition, totalCitationCount, ...ownCitationTotals(allPlatforms, domain) };
 }
 
 function computeMetrics(latestScan, promptCount, carryScans, domain) {
@@ -762,6 +766,11 @@ function formatCompetitors(latestScan, previousScan, domain) {
       isOwn,
       visibility: cr.visibility,
       visibilityDelta: cr.visibility - prevVisibility,
+      // UX audit M1: the brand's "In answers" share in the previous scan, or
+      // null when that scan did not name it (the table then says "New", not
+      // a jump of its whole value). Absent when there is no earlier scan to
+      // compare with. `visibilityDelta` keeps its old meaning.
+      ...(prevResults.length > 0 ? { previousVisibility: prev ? prev.visibility : null } : {}),
       mentions: cr.mentions,
       citations: cr.citations,
       shareOfVoice,
@@ -2075,6 +2084,9 @@ async function recordFullScanMetrics(tracker, scanId, { summary = true } = {}) {
       averagePosition: metrics.averagePosition,
       avgSentiment: metrics.avgSentiment,
       totalCitationCount: metrics.totalCitationCount,
+      ownPagesCited: metrics.ownPagesCited,
+      answersCitingYou: metrics.answersCitingYou,
+      answersMeasured: metrics.answersMeasured,
       promptCount: activeIds.size,
       pausedCount,
     };
@@ -3395,6 +3407,7 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
     Object.assign(lastPoint, {
       mentionRate: metrics.mentionRate, citationRate: metrics.citationRate, shareOfVoice: metrics.shareOfVoice,
       avgSentiment: metrics.avgSentiment, averagePosition: metrics.averagePosition, totalCitationCount: metrics.totalCitationCount,
+      ownPagesCited: metrics.ownPagesCited, answersCitingYou: metrics.answersCitingYou, answersMeasured: metrics.answersMeasured,
     });
   }
   // Retest 3 (T10): the newest point IS the current state (N22: its score
@@ -6309,3 +6322,5 @@ module.exports.__test = {
   // Retest 3 (low lane): T10 and L13 seams
   currentStateChanges, trendPointChanges, generateActionItems, carryAnchorOf,
 };
+// UX audit (tables lane): the competitor table rows (previousVisibility, M1).
+module.exports.__test.formatCompetitors = formatCompetitors;

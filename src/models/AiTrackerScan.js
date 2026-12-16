@@ -101,6 +101,11 @@ const recordedMetricsSchema = new mongoose.Schema({
   averagePosition: { type: Number, default: undefined },
   avgSentiment: { type: Number, default: undefined },
   totalCitationCount: { type: Number, default: undefined },
+  // UX audit M5: unique own pages cited, answers linking to your site, and
+  // the answers measured (non-error). Absent on scans recorded before.
+  ownPagesCited: { type: Number, default: undefined },
+  answersCitingYou: { type: Number, default: undefined },
+  answersMeasured: { type: Number, default: undefined },
   promptCount: { type: Number, default: undefined },
   pausedCount: { type: Number, default: undefined },
 }, { _id: false });

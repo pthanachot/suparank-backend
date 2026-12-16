@@ -125,11 +125,18 @@ describe('D1: trend points and recorded scores', () => {
     assert.deepEqual(points.map((p) => p.recordedValue), [50, 61]);
   });
 
-  it('falls back to the recorded number only when no stored answer can be scored', () => {
-    const empty = { _id: 'aaaaaaaaaaaaaaaaaaaaaaa3', completedAt: new Date('2026-12-05T10:00:00Z'), recorded: { visibility: 44 }, results: [{ promptId: P3, platforms: [subjectOnly('chatgpt')] }], competitorResults: [] };
+  // Review fix (D2): a point whose every prompt is subject-only is "not
+  // scored" (0 for old clients + notScored), not the old pooled number. The
+  // recorded number is the fallback only when no answer is left at all.
+  it('falls back to the recorded number only when no stored answer is left', () => {
+    const subj = { _id: 'aaaaaaaaaaaaaaaaaaaaaaa3', completedAt: new Date('2026-12-05T10:00:00Z'), recorded: { visibility: 44 }, results: [{ promptId: P3, platforms: [subjectOnly('chatgpt')] }], competitorResults: [] };
     const ids = new Set([P3]);
-    const [point] = computeTrendData([empty], [empty], ids, [], 'pipedrive.com', { recordedIds: ids });
-    assert.equal(point.recordedValue, 44);
+    const [point] = computeTrendData([subj], [subj], ids, [], 'pipedrive.com', { recordedIds: ids });
+    assert.equal(point.recordedValue, 0);
+    assert.equal(point.notScored, true);
+    const none = { ...subj, results: [{ promptId: P3, platforms: [plat('chatgpt', { error: true })] }] };
+    const [gone] = computeTrendData([none], [none], ids, [], 'pipedrive.com', { recordedIds: ids });
+    assert.equal(gone.recordedValue, 44);
   });
 });
 
@@ -176,5 +183,70 @@ describe('client report (reportService)', () => {
     assert.equal(report._scanTrendPoint({ ...base, recorded: { visibility: 61, scoreVersion: vis.SCORE_VERSION } }).visibility, 61);
     assert.match(report.SCAN_METRICS_PROJECTION, /results\.platforms\.ownSubjectOnly/);
     assert.match(report.SCAN_METRICS_PROJECTION, /recorded\.scoreVersion/);
+  });
+});
+
+// ─── Review fixes (score lane) ──────────────────────────────────────
+
+describe('review fixes: one trend-point rule, "not scored" is not 0', () => {
+  const allSubject = [
+    { promptId: P3, prompt: 'best Pipedrive alternatives', platforms: [subjectOnly('chatgpt'), subjectOnly('perplexity')] },
+  ];
+
+  it('trendPointScore: v2 recorded wins (null = not scored); older ones are recomputed', () => {
+    const results = fixtureResults();
+    assert.equal(vis.trendPointScore({ visibility: 61, scoreVersion: vis.SCORE_VERSION }, results), 61);
+    assert.equal(vis.trendPointScore({ visibility: null, scoreVersion: vis.SCORE_VERSION }, results), null);
+    assert.equal(vis.trendPointScore({ visibility: 65 }, results), 50);
+    // The newest point after a single refresh never trusts the record.
+    assert.equal(vis.trendPointScore({ visibility: 61, scoreVersion: vis.SCORE_VERSION }, results, { useRecorded: false }), 50);
+    // Every prompt subject-only: not scored, even with an old pooled 0.
+    assert.equal(vis.trendPointScore({ visibility: 0 }, allSubject), null);
+    // No answer left at all: the old recorded number is the fallback.
+    assert.equal(vis.trendPointScore({ visibility: 40 }, []), 40);
+    assert.equal(vis.trendPointScore(null, []), null);
+  });
+
+  it('computeMetrics flags a headline with no scored prompt; visibility stays 0 for old clients', () => {
+    const m = computeMetrics({ results: allSubject, competitorResults: [] }, 1, null, 'pipedrive.com');
+    assert.equal(m.visibility, 0);
+    assert.equal(m.visibilityScored, false);
+    const ok = computeMetrics({ results: fixtureResults(), competitorResults: [] }, 4, null, 'pipedrive.com');
+    assert.equal(ok.visibilityScored, true);
+  });
+
+  it('a trend point with no scored prompt is flagged notScored (value kept at 0)', () => {
+    const scan = { _id: 's1', completedAt: new Date('2026-12-07T10:00:00Z'), results: allSubject, competitorResults: [] };
+    const [pt] = computeTrendData([scan], null, new Set([P3]));
+    assert.equal(pt.recordedValue, 0);
+    assert.equal(pt.notScored, true);
+    assert.equal(pt.valueNotScored, true);
+    const [rp] = [report._scanTrendPoint(scan, { activeIds: new Set([P3]) })];
+    assert.equal(rp.visibility, 0);
+    assert.equal(rp.notScored, true);
+  });
+
+  it('report and dashboard agree on a pre-flag scan once its text is read back', () => {
+    const { normalizeScansInPlace } = require('../../src/services/aiTrackerView');
+    const scan = {
+      _id: 'old1',
+      completedAt: new Date('2026-12-06T11:00:00Z'),
+      recorded: { visibility: 61 },
+      results: [
+        { promptId: P1, prompt: 'best crm for startups', platforms: [named('chatgpt', { brandRanking: [{ brandName: 'Pipedrive', isTargetBrand: true }] })] },
+        { promptId: P2, prompt: 'top sales crm', platforms: [named('chatgpt', { position: 3, brandRanking: [{ brandName: 'Pipedrive', isTargetBrand: true }] })] },
+        {
+          promptId: P3, prompt: 'best Pipedrive alternatives',
+          platforms: [plat('chatgpt', { brandRanking: [{ brandName: 'HubSpot', isTargetBrand: false }], aiResponse: 'If you are looking for Pipedrive alternatives, HubSpot is a strong pick.' })],
+        },
+      ],
+      competitorResults: [],
+    };
+    normalizeScansInPlace([scan], 'pipedrive');
+    const ids = new Set([P1, P2, P3]);
+    const [dash] = computeTrendData([scan], [scan], ids, [], 'pipedrive.com', { recordedIds: ids });
+    const point = report._scanTrendPoint(scan, { activeIds: ids, recordedIds: ids, carryDesc: [scan] });
+    assert.equal(point.visibility, dash.recordedValue);
+    assert.equal(point.visibility, 67); // (70 + 63) / 2; the subject-only prompt left out
   });
 });

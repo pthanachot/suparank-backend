@@ -145,8 +145,32 @@ function averageAnswerVisibility(platforms) {
   return averagePromptVisibility((Array.isArray(platforms) ? platforms : []).map((p) => ({ platforms: [p] })));
 }
 
+/**
+ * The score one past scan shows as a trend point: the dashboard chart, Scan
+ * History and the client report trend all call this, so they agree.
+ *  - `recorded`: the scan's `recorded` block. Trusted only when it was
+ *    written with the current method (scoreVersion), and only when
+ *    `useRecorded` (false for the newest point after a single refresh).
+ *    A current-version `visibility: null` means "not scored".
+ *  - `results`: each prompt's latest delivered result at that scan (the
+ *    carry-forward view over the non-deleted prompts).
+ * Returns the score, or null when no prompt is scored. A score recorded with
+ * an older method is used only when no answer is left to score at all.
+ */
+function trendPointScore(recorded, results, { useRecorded = true } = {}) {
+  const rec = useRecorded && recorded && typeof recorded === 'object' ? recorded : null;
+  if (rec && rec.scoreVersion === SCORE_VERSION && (rec.visibility === null || Number.isFinite(rec.visibility))) {
+    return rec.visibility;
+  }
+  const avg = averagePromptVisibility(results);
+  if (avg.score != null) return avg.score;
+  if (avg.notScored > 0) return null;
+  return rec && Number.isFinite(rec.visibility) ? rec.visibility : null;
+}
+
 module.exports = {
   W_MENTION, W_POSITION, W_CITATION, SCORE_VERSION,
   positionScoreOf, isScorableAnswer, computeWeightedVisibility,
   promptVisibility, allAnswersSubjectOnly, averagePromptVisibility, averageAnswerVisibility,
+  trendPointScore,
 };

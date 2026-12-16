@@ -142,6 +142,7 @@ async function isDailyFrequencyAllowed(workspace) {
 // scorable. Every score below goes through these helpers.
 const {
   computeWeightedVisibility, promptVisibility, averagePromptVisibility, averageAnswerVisibility, SCORE_VERSION,
+  trendPointScore,
 } = require('../services/aiTrackerVisibility');
 
 /**
@@ -267,6 +268,9 @@ function computeMetrics(latestScan, promptCount, carryScans, domain) {
   return {
     visibility, ...pooled, promptCount,
     scoredPromptCount: avg.scored, notScoredPromptCount: avg.notScored, scoreVersion: SCORE_VERSION,
+    // Review fix (D2): false when no prompt is scored (all subject-only);
+    // `visibility` stays 0 then for older frontends.
+    visibilityScored: !(avg.score == null && avg.notScored > 0),
   };
 }
 
@@ -1626,14 +1630,14 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
     // the stored answers over the non-deleted prompts (T13 still holds:
     // pausing a prompt never rewrites a past point). The recorded number is
     // the fallback only when no stored answer can be scored.
-    let recordedValue;
-    const recordedNow = Number.isFinite(scan.recorded?.visibility) && !refreshedAt;
-    if (recordedNow && scan.recorded.scoreVersion === SCORE_VERSION) {
-      recordedValue = scan.recorded.visibility;
-    } else {
-      const rec = sameSets ? pointAvg : averagePromptVisibility(resultsFor(countsRecorded));
-      recordedValue = rec.score ?? (recordedNow ? scan.recorded.visibility : 0);
-    }
+    // Review fix: trendPointScore is the one rule the client report's trend
+    // uses too (reportService), so both show the same number for a scan.
+    // Null (no prompt scored) is sent as 0 for older frontends, with
+    // `notScored: true` so the chart can leave a gap.
+    const recordedScore = trendPointScore(
+      scan.recorded, sameSets ? pointResults : resultsFor(countsRecorded), { useRecorded: !refreshedAt },
+    );
+    const recordedValue = recordedScore ?? 0;
 
     const d = scan.completedAt || scan.startedAt;
     const month = d.toLocaleString('en-US', { month: 'short' });
@@ -1670,6 +1674,10 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
     // page whose date filter was local). `changes` stays [] for older clients.
     return {
       week: `${month} ${day}${time}`, value, recordedValue, date: d.toISOString(),
+      // UX audit review (D2): no prompt scored at this point. The numbers
+      // above stay 0 for older frontends; newer ones draw a gap / "Not scored".
+      ...(recordedScore == null ? { notScored: true } : {}),
+      ...(pointAvg.score == null ? { valueNotScored: true } : {}),
       scanId: scan._id ? scan._id.toString() : null,
       trigger: scan.trigger || null,
       changes: [], changeCount, unranked,
@@ -1718,6 +1726,7 @@ function computePlatformStats(latestScan, _domain) {
       }
     }
 
+    const engineAvg = averageAnswerVisibility(platformResults);
     return {
       platformId: p.platformId,
       name: p.name,
@@ -1726,8 +1735,10 @@ function computePlatformStats(latestScan, _domain) {
       bgColor: p.bgColor,
       borderColor: p.borderColor,
       // UX audit (D1): the average of this engine's prompt scores (one answer
-      // per prompt), so the cards match the headline's method.
-      visibility: averageAnswerVisibility(platformResults).score ?? 0,
+      // per prompt), so the cards match the headline's method. Review fix
+      // (D2): 0 for older clients when nothing is scored, flagged.
+      visibility: engineAvg.score ?? 0,
+      ...(engineAvg.score == null && engineAvg.notScored > 0 ? { visibilityScored: false } : {}),
       mentionCount,
       citationCount,
       totalCitationUrls,
@@ -2088,7 +2099,9 @@ async function recordFullScanMetrics(tracker, scanId, { summary = true } = {}) {
     const metrics = computeMetrics(effective, activeIds.size, null, tracker.domain);
     if (!metrics) return null;
     const recorded = {
-      visibility: metrics.visibility,
+      // Review fix (D2): null, not 0, when no prompt is scored (every answer
+      // names the brand only as the subject), read as "Not scored".
+      visibility: metrics.visibilityScored === false ? null : metrics.visibility,
       mentionRate: metrics.mentionRate,
       citationRate: metrics.citationRate,
       shareOfVoice: metrics.shareOfVoice,
@@ -3104,25 +3117,12 @@ async function loadDashboardScans(trackerId, oldestNeeded, { ownBrand = null, vi
 }
 
 /**
- * UX audit (D2): ids of the scans that hold an answer stored before the
- * subject-only flag existed (ownSubjectOnly missing), which does not name the
- * brand, to a prompt whose text names it (the only prompts where the brand
- * can be the subject). Their text lets normalizeScansInPlace derive the flag,
- * so old trend points leave those answers out of the score like new ones.
+ * UX audit (D2): the scans whose answer text is needed to derive the
+ * subject-only flag of answers stored before it existed (shared with the
+ * client report: services/aiTrackerView legacySubjectOnlyScanIds).
  */
 function legacySubjectOnlyScanIds(scans, ownBrand) {
-  const key = String(ownBrand || '').toLowerCase().replace(/[\s-]/g, '');
-  const ids = new Set();
-  if (key.length < 3) return ids;
-  for (const scan of scans || []) {
-    const hit = (scan.results || []).some((r) => {
-      const text = String(r?.prompt || '').toLowerCase().replace(/[\s-]/g, '');
-      if (!text.includes(key)) return false;
-      return (r.platforms || []).some((p) => p && !p.error && !p.mentioned && p.ownSubjectOnly == null);
-    });
-    if (hit && scan._id) ids.add(scan._id.toString());
-  }
-  return ids;
+  return aiTrackerView.legacySubjectOnlyScanIds(scans, ownBrand);
 }
 
 /**
@@ -4894,9 +4894,16 @@ const bulkUpdatePrompts = async (req, res) => {
  * (a full scan asks every active prompt). Monitors with no full scan are left
  * out (null on the card). Map of trackerId → score.
  */
-async function monitorVisibilities(trackerIds) {
+async function monitorVisibilities(trackersOrIds) {
   const out = new Map();
-  if (!Array.isArray(trackerIds) || trackerIds.length === 0) return out;
+  if (!Array.isArray(trackersOrIds) || trackersOrIds.length === 0) return out;
+  // Tracker docs (domain, hidden competitors) or bare ids (older callers).
+  const trackerById = new Map();
+  const trackerIds = trackersOrIds.map((t) => {
+    const id = t && t._id ? t._id : t;
+    if (t && t._id) trackerById.set(String(id), t);
+    return id;
+  });
   // Review round (REVIEW-BE #5): one indexed point read per monitor
   // ({ trackerId, status, completedAt } index, newest first, stops at the
   // first full scan), projecting only the recorded score. The aggregation
@@ -4910,21 +4917,48 @@ async function monitorVisibilities(trackerIds) {
   const missing = [];
   for (const l of latest) {
     if (!l) continue;
-    // UX audit (D1): only a score recorded with the current method; older
-    // ones are recomputed from that scan's answers (no backfill needed).
-    if (Number.isFinite(l.recorded?.visibility) && l.recorded.scoreVersion === SCORE_VERSION) {
-      out.set(String(l.trackerId), l.recorded.visibility);
-    } else missing.push(l._id);
+    // UX audit (D1): only a score recorded with the current method (null =
+    // not scored); older ones are recomputed (no backfill needed).
+    const rec = l.recorded;
+    if (rec && rec.scoreVersion === SCORE_VERSION && (rec.visibility === null || Number.isFinite(rec.visibility))) {
+      out.set(String(l.trackerId), rec.visibility);
+    } else missing.push(l);
   }
-  if (missing.length > 0) {
-    const scans = await AiTrackerScan.find({ _id: { $in: missing } }).select(SCAN_WITHOUT_ANSWERS).lean();
-    for (const s of scans) {
-      const avg = averagePromptVisibility((s.results || []).filter(promptDelivered));
-      // Every prompt not scored (subject-only): no score on the card.
-      out.set(String(s.trackerId), avg.score);
+  // Review fix (C2 parity): a scan recorded before score version 2 is
+  // recomputed with the dashboard headline's own read (loadDashboardScans +
+  // buildEffectiveScan over the active, unlocked prompts, carry-forward and
+  // the legacy subject-only text included), so the card and the headline
+  // agree. A few monitors at a time; each one heals at its next full scan.
+  const queue = [...missing];
+  const worker = async () => {
+    while (queue.length > 0) {
+      const l = queue.shift();
+      try {
+        out.set(String(l.trackerId), await headlineScoreOf(trackerById.get(String(l.trackerId)) || { _id: l.trackerId }));
+      } catch (err) {
+        console.error('monitorVisibilities: headline score failed:', err.message);
+      }
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
   return out;
+}
+
+/**
+ * Review fix (C2 parity): a monitor's headline Visibility score as the
+ * dashboard computes it (buildDashboardResponse), or null when no prompt is
+ * scored. Used for monitor cards whose latest scan has no current-version
+ * recorded score.
+ */
+async function headlineScoreOf(tracker) {
+  const prompts = await AiTrackerPrompt.find({ trackerId: tracker._id }).select('_id active locked lastScannedAt').lean();
+  const activeIds = new Set((prompts || []).filter((p) => p.active !== false && !p.locked).map((p) => p._id.toString()));
+  if (activeIds.size === 0) return null;
+  const ownBrand = tracker.domain ? extractBrand(tracker.domain) : null;
+  const { carryScans } = await loadDashboardScans(tracker._id, carryAnchorOf(prompts), { ownBrand, viewOnly: true });
+  const hidden = Array.isArray(tracker.dismissedCompetitors) ? tracker.dismissedCompetitors : [];
+  const effective = buildEffectiveScan(carryScans, activeIds, ownBrand, hidden);
+  return averagePromptVisibility(effective?.results || []).score;
 }
 
 const listMonitors = async (req, res) => {
@@ -4942,7 +4976,7 @@ const listMonitors = async (req, res) => {
       { $group: { _id: '$trackerId', count: { $sum: 1 } } },
     ]);
     const countMap = Object.fromEntries(promptCounts.map((p) => [p._id.toString(), p.count]));
-    const visibilityMap = await monitorVisibilities(trackers.map((t) => t._id));
+    const visibilityMap = await monitorVisibilities(trackers);
 
     const monitors = trackers.map((t) => ({
       id: t._id.toString(),
@@ -4954,6 +4988,9 @@ const listMonitors = async (req, res) => {
       promptCount: countMap[t._id.toString()] || 0,
       // Retest 3 (UX4): the score on the monitor card, null before a scan.
       visibility: visibilityMap.has(t._id.toString()) ? visibilityMap.get(t._id.toString()) : null,
+      // UX audit review (D2): scanned, but no prompt is scored (every answer
+      // names the brand only as the subject): the card says "Not scored".
+      ...(visibilityMap.has(t._id.toString()) && visibilityMap.get(t._id.toString()) == null ? { notScored: true } : {}),
     }));
 
     res.json({ monitors });

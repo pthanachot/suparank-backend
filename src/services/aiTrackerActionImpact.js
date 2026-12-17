@@ -6,17 +6,20 @@
  * priority that follows from it, and the plain-text brief handed to the
  * Content Editor.
  *
- * The score (D1): the AVERAGE OF THE PROMPT SCORES, each prompt counting
- * once. A prompt score is mention rate x 40% + rank score x 30% + citation
- * rate x 30% over that prompt's scorable answers (an unmeasured rank is left
- * out and its weight shared; a citation counts only when the answer names
- * the brand). Errored answers and subject-only answers (the prompt names the
- * brand, D2) are not scorable; a prompt with no scorable answer is left out.
- * The weights and the rank score come from services/aiTrackerVisibility.js,
- * so the estimate moves with the headline formula. If the score lane exports
- * a shared "average of prompt scores" helper, scoreOfResults should call it.
+ * The score (D1) is the headline Visibility score of services/
+ * aiTrackerVisibility.js, used as is: no weights and no scorable rule live
+ * here. A prompt score is promptVisibility (the shared formula over the
+ * prompt's scorable answers, rounded, as the prompt table shows it); the
+ * headline is averagePromptVisibility: the mean of the rounded prompt scores,
+ * rounded, with the not-scored prompts left out.
  *
- * An estimate re-scores the latest answers as if only this one item were done:
+ * An estimate re-scores the latest answers as if only this one item were
+ * done, and is the move of the HEADLINE in whole points:
+ *   uplift = headline(after) - headline(before)
+ * with both headlines rounded exactly as averagePromptVisibility rounds them
+ * (a headline with no scored prompt counts as 0). So "Score: +3 pts" is the
+ * number the dashboard would move by, not an unrounded average that the
+ * headline may never show.
  *  - citation items: the target answers link to the site (exact);
  *  - mention items: low end = named last and not linked, high end = named
  *    first and linked. The low end can be below zero (being named last and
@@ -25,48 +28,25 @@
  * Items are estimated one at a time, so they do not add up.
  */
 
-const { W_MENTION, W_POSITION, W_CITATION, positionScoreOf } = require('./aiTrackerVisibility');
+const { promptVisibility } = require('./aiTrackerVisibility');
 
 const ACTION_HIGH_PTS = 8;
 const ACTION_MEDIUM_PTS = 4;
 const BRIEF_MAX = 4000;
 
-const isScorable = (p) => !!p && !p.error && p.ownSubjectOnly !== true;
-
-/** One prompt's score (0-100, unrounded) from its answers, or null when none is scorable. */
-function promptScoreRaw(platforms) {
-  const valid = (platforms || []).filter(isScorable);
-  if (valid.length === 0) return null;
-  const mentioned = valid.filter((p) => p.mentioned);
-  const citedMentioned = mentioned.filter((p) => p.cited);
-  const mentionRate = (mentioned.length / valid.length) * 100;
-  const citationRate = mentioned.length > 0 ? (citedMentioned.length / mentioned.length) * 100 : 0;
-  const positions = mentioned.map(positionScoreOf).filter((v) => v != null);
-  const positionScore = positions.length > 0 ? positions.reduce((s, v) => s + v, 0) / positions.length : 0;
-  const positionWeight = mentioned.length > 0 ? W_POSITION * (positions.length / mentioned.length) : 0;
-  return (mentionRate * W_MENTION + positionScore * positionWeight + citationRate * W_CITATION)
-    / (W_MENTION + positionWeight + W_CITATION);
-}
-
-/** The score of a set of results (D1): the average of the prompt scores, or null. */
-function scoreOfResults(results) {
-  let sum = 0;
-  let n = 0;
-  for (const r of results || []) {
-    const s = promptScoreRaw(r && r.platforms);
-    if (s == null) continue;
-    sum += s;
-    n += 1;
-  }
-  return n > 0 ? sum / n : null;
-}
+/** The headline from the sum and count of the rounded prompt scores, the
+ *  way averagePromptVisibility rounds it; 0 when no prompt is scored. */
+const headlineOf = (sum, n) => (n > 0 ? Math.round(sum / n) : 0);
 
 /**
  * The scores every estimate starts from, computed once per list of results:
- * each prompt's score, their sum and count, and which result holds each
- * answer object. generateActionItems builds it once and hands it to every
- * estimateUplift call, so a pass over N items and P prompts costs O(N + P)
- * prompt scorings instead of O(N x P).
+ * each prompt's score (promptVisibility: rounded, or null when not scored),
+ * their sum and count, and which result holds each answer object.
+ * generateActionItems builds it once and hands it to every estimateUplift
+ * call, so a pass over N items and P prompts costs O(N + P) prompt scorings
+ * instead of O(N x P). The rounded scores are integers, so the sum is exact
+ * and taking one prompt out and putting its new score in gives the same
+ * headline as averagePromptVisibility over the changed results.
  */
 function scoreBase(results) {
   const list = (results || []).filter((r) => r && Array.isArray(r.platforms));
@@ -75,7 +55,7 @@ function scoreBase(results) {
   const resultOf = new Map();
   const scores = list.map((r, i) => {
     for (const p of r.platforms) if (p && typeof p === 'object') resultOf.set(p, i);
-    const s = promptScoreRaw(r.platforms);
+    const s = promptVisibility(r.platforms);
     if (s != null) { sum += s; n += 1; }
     return s;
   });
@@ -83,7 +63,8 @@ function scoreBase(results) {
 }
 
 /**
- * Score uplift { low, high } in whole points for one item.
+ * Score uplift { low, high } in whole points for one item: how far the
+ * headline would move (headline after minus headline before).
  * `targets` is a Set of the answer objects (from `results`) the item fixes.
  * mode 'citation': the targets link to the site. mode 'mention': the targets
  * name the brand (low: last, unlinked; high: first, linked).
@@ -97,23 +78,23 @@ function estimateUplift(results, targets, mode, base = null) {
   const affected = [...new Set([...targets].map((p) => resultOf.get(p)).filter((i) => i !== undefined))]
     .sort((a, b) => a - b);
   if (affected.length === 0) return { low: 0, high: 0 };
-  const baseScore = n > 0 ? sum / n : 0;
-  const scoreWith = (patch) => {
+  const before = headlineOf(sum, n);
+  const moveWith = (patch) => {
     let s2 = sum;
     let n2 = n;
     for (const i of affected) {
       if (scores[i] != null) { s2 -= scores[i]; n2 -= 1; }
-      const next = promptScoreRaw(list[i].platforms.map((p) => (targets.has(p) ? { ...p, ...patch } : p)));
+      const next = promptVisibility(list[i].platforms.map((p) => (targets.has(p) ? { ...p, ...patch } : p)));
       if (next != null) { s2 += next; n2 += 1; }
     }
-    return (n2 > 0 ? s2 / n2 : 0) - baseScore;
+    return headlineOf(s2, n2) - before;
   };
   if (mode === 'citation') {
-    const d = Math.round(scoreWith({ cited: true }));
+    const d = moveWith({ cited: true });
     return { low: d, high: d };
   }
-  const low = Math.round(scoreWith({ mentioned: true, cited: false, ownSubjectOnly: false, position: 10 }));
-  const high = Math.round(scoreWith({ mentioned: true, cited: true, ownSubjectOnly: false, position: 1 }));
+  const low = moveWith({ mentioned: true, cited: false, ownSubjectOnly: false, position: 10 });
+  const high = moveWith({ mentioned: true, cited: true, ownSubjectOnly: false, position: 1 });
   return { low: Math.min(low, high), high: Math.max(low, high) };
 }
 
@@ -192,8 +173,6 @@ module.exports = {
   ACTION_HIGH_PTS,
   ACTION_MEDIUM_PTS,
   BRIEF_MAX,
-  promptScoreRaw,
-  scoreOfResults,
   scoreBase,
   estimateUplift,
   formatUpliftText,

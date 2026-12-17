@@ -4,7 +4,9 @@
  * The AI Tracker visibility score, shared by every surface that shows it: the
  * dashboard (aiTrackerController: headline, Unbranded line, platform cards,
  * trend points, Scan History, monitor list, scan emails and notifications)
- * and the client report (reportService). They all feed it the same answers:
+ * and the client report (reportService). The Action Items estimate
+ * (aiTrackerActionImpact) re-scores answers through promptVisibility and the
+ * same headline rounding, so it keeps no copy. They all feed it the same answers:
  * each active prompt's latest delivered answer (services/aiTrackerView
  * buildEffectiveScan). The frontend mirrors it in utils.ts (weightedVisibility,
  * promptScore, averagePromptScore).
@@ -75,14 +77,16 @@ function isScorableAnswer(p) {
 }
 
 /**
- * Weighted visibility 0-100 of a set of answers (one prompt's, normally).
- * Only scorable answers count; 0 when none is (use promptVisibility to tell
- * "not scored" from a real 0).
+ * THE prompt score formula, the one place it is written (every other score
+ * helper here, and the Action Items estimate in aiTrackerActionImpact, goes
+ * through it): weighted visibility 0-100 of a set of answers (one prompt's,
+ * normally) over its scorable answers (isScorableAnswer), NOT rounded.
+ * Null when no answer is scorable.
  */
-function computeWeightedVisibility(platforms) {
-  if (!platforms || platforms.length === 0) return 0;
+function promptScoreRaw(platforms) {
+  if (!platforms || platforms.length === 0) return null;
   const valid = platforms.filter(isScorableAnswer);
-  if (valid.length === 0) return 0;
+  if (valid.length === 0) return null;
   const mentioned = valid.filter((p) => p.mentioned);
   const citedMentioned = mentioned.filter((p) => p.cited);
 
@@ -94,18 +98,25 @@ function computeWeightedVisibility(platforms) {
     ? positionValues.reduce((sum, v) => sum + v, 0) / positionValues.length
     : 0;
   const positionWeight = mentioned.length > 0 ? W_POSITION * (positionValues.length / mentioned.length) : 0;
-  return Math.round(
-    (mentionRate * W_MENTION + positionScore * positionWeight + citationRate * W_CITATION)
-      / (W_MENTION + positionWeight + W_CITATION),
-  );
+  return (mentionRate * W_MENTION + positionScore * positionWeight + citationRate * W_CITATION)
+    / (W_MENTION + positionWeight + W_CITATION);
+}
+
+/**
+ * Weighted visibility 0-100 of a set of answers (one prompt's, normally),
+ * rounded. Only scorable answers count; 0 when none is (use promptVisibility
+ * to tell "not scored" from a real 0).
+ */
+function computeWeightedVisibility(platforms) {
+  const raw = promptScoreRaw(platforms);
+  return raw == null ? 0 : Math.round(raw);
 }
 
 /** One prompt's score (0-100, an integer), or null when none of its answers
  *  is scorable ("not scored"). */
 function promptVisibility(platforms) {
-  const list = Array.isArray(platforms) ? platforms : [];
-  if (!list.some(isScorableAnswer)) return null;
-  return computeWeightedVisibility(list);
+  const raw = promptScoreRaw(Array.isArray(platforms) ? platforms : []);
+  return raw == null ? null : Math.round(raw);
 }
 
 /** True when the prompt has an answer and every answered engine named the
@@ -170,7 +181,7 @@ function trendPointScore(recorded, results, { useRecorded = true } = {}) {
 
 module.exports = {
   W_MENTION, W_POSITION, W_CITATION, SCORE_VERSION,
-  positionScoreOf, isScorableAnswer, computeWeightedVisibility,
+  positionScoreOf, isScorableAnswer, promptScoreRaw, computeWeightedVisibility,
   promptVisibility, allAnswersSubjectOnly, averagePromptVisibility, averageAnswerVisibility,
   trendPointScore,
 };

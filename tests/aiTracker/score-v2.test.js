@@ -70,6 +70,42 @@ describe('D2: which answers are scorable', () => {
   });
 });
 
+describe('one prompt score core (promptScoreRaw)', () => {
+  it('is unrounded, null when no answer is scorable; the other helpers are its rounding', () => {
+    const cases = [
+      [named('chatgpt', { cited: true, position: 2 }), named('perplexity', { position: 5 })],
+      [named('chatgpt', { position: null }), plat('gemini')],
+      [plat('chatgpt'), plat('gemini', { error: true })],
+      [named('chatgpt', { cited: true })],
+      [subjectOnly('chatgpt'), named('perplexity')],
+      [named('chatgpt', { ownSubjectOnly: true }), plat('perplexity')],
+    ];
+    for (const platforms of cases) {
+      const raw = vis.promptScoreRaw(platforms);
+      assert.equal(typeof raw, 'number');
+      assert.equal(vis.computeWeightedVisibility(platforms), Math.round(raw));
+      assert.equal(vis.promptVisibility(platforms), Math.round(raw));
+    }
+    // 2 of 3 named, ranks 2 and 5 (scaled 88.9 and 55.6), 1 of 2 linked:
+    // 66.7 x 0.4 + 72.2 x 0.3 + 50 x 0.3 = 63.3, not a whole number.
+    const raw = vis.promptScoreRaw([named('chatgpt', { cited: true, position: 2 }), named('perplexity', { position: 5 }), plat('gemini')]);
+    assert.ok(Math.abs(raw - 63.333) < 0.001, String(raw));
+    // 62.5 on paper: one unranked mention and one 2nd of 9 in a stored brand
+    // list (87.5, weight 15%). The divisor 0.4 + 0.15 + 0.3 is a hair above
+    // 0.85, so the score is 62.4999... → 62. The frontend mirror (utils.ts
+    // weightedVisibility, scoreV2.test.tsx) adds it up in the same order.
+    const list = (n, at) => Array.from({ length: n }, (_, i) => ({ brandName: i === at ? 'Pipedrive' : `Rival ${i}`, isTargetBrand: i === at }));
+    const half = [named('chatgpt', { position: null }), named('perplexity', { position: null, brandRanking: list(9, 1) })];
+    assert.ok(Math.abs(vis.promptScoreRaw(half) - 62.5) < 1e-9);
+    assert.equal(vis.promptVisibility(half), 62);
+    for (const none of [[], null, undefined, [subjectOnly('chatgpt'), plat('gemini', { error: true })]]) {
+      assert.equal(vis.promptScoreRaw(none), null);
+      assert.equal(vis.computeWeightedVisibility(none), 0);
+      assert.equal(vis.promptVisibility(none), null);
+    }
+  });
+});
+
 describe('D1: the score is the average of the prompt scores', () => {
   it('averages the rounded prompt scores and counts the not-scored prompts', () => {
     const avg = vis.averagePromptVisibility(fixtureResults());

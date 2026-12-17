@@ -185,6 +185,37 @@ const getReport = async (req, res) => {
   }
 };
 
+// ─── MANUAL VALUES (crq M13) ─────────────────────────────────────
+
+// PUT /:workspaceNumber/reports/:period/manual-values  analysis:use
+// Body { leads?, revenue?, currency? }: a number 0..1e12 or null to clear;
+// currency one of reportService.MANUAL_CURRENCIES. Never re-aggregates.
+// 200 { report } (same shape as GET /reports/:period); 400 { error, code:
+// 'invalid_manual_value' | 'invalid_period' }; 404 { error, code:
+// 'report_not_found' }.
+const saveManualValues = async (req, res) => {
+  try {
+    let snapshot;
+    try {
+      snapshot = await reportService.saveManualValues(req.workspace._id, req.params.period, req.body);
+    } catch (err) {
+      if (err.status === 400 || err.status === 404) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      throw err;
+    }
+    auditService.fromReq(req, {
+      action: 'report.manual_values',
+      resourceId: snapshot._id,
+      meta: { period: snapshot.period, fields: Object.keys(reportService.parseManualValues(req.body)) },
+    });
+    res.json({ report: _serialize(snapshot) });
+  } catch (error) {
+    console.error('Save report manual values error:', error);
+    res.status(500).json({ error: 'Could not save the values.' });
+  }
+};
+
 // ─── SHARE ───────────────────────────────────────────────────────
 
 const createShareLink = async (req, res) => {
@@ -452,6 +483,7 @@ module.exports = {
   listReports,
   generateReport,
   getReport,
+  saveManualValues,
   createShareLink,
   revokeShareLink,
   downloadPdf,

@@ -583,10 +583,17 @@ describe('list + get', () => {
     assert.deepStrictEqual(r.body.templates.map((t) => t.name), ['A2', 'B']);
     const [ta, tb] = r.body.templates;
     assert.deepStrictEqual(Object.keys(ta).sort(), [
-      'baseTemplateKey', 'description', 'docVersion', 'format', 'id', 'name', 'pageCount', 'updatedAt', 'usedIn', 'version',
+      'appliedWorkspaceIds', 'baseTemplateKey', 'description', 'docVersion', 'format', 'id', 'name', 'pageCount', 'updatedAt', 'usedIn', 'version',
     ]);
     assert.equal(ta.format, 'a4-landscape');
     assert.equal(ta.usedIn, 2, 'two workspaces (three designs)');
+    // crq M20: which workspaces, same rule as the count (no ghost workspace, each once).
+    assert.deepStrictEqual(ta.appliedWorkspaceIds, [String(WS.A1._id), String(WS.A2._id)].sort());
+    assert.deepStrictEqual(r.body.templates[1].appliedWorkspaceIds, [String(WS.A1._id)]);
+    assert.deepStrictEqual(
+      Object.fromEntries(await templateService.usageWorkspaces(ORG_A, [new ObjectId(a.id), new ObjectId(b.id)])),
+      { [a.id]: [String(WS.A1._id), String(WS.A2._id)].sort(), [b.id]: [String(WS.A1._id)] }
+    );
     assert.equal((await getT(U.OWNER_A, a.id)).body.template.usedIn, 2, 'get one counts the same way');
     assert.deepStrictEqual(
       Object.fromEntries(await templateService.usageCounts(ORG_A, [new ObjectId(a.id), new ObjectId(b.id)])),
@@ -600,6 +607,7 @@ describe('list + get', () => {
 
     const editorView = await listT(U.EDITOR);
     assert.ok(editorView.body.templates.every((t) => !('usedIn' in t)));
+    assert.ok(editorView.body.templates.every((t) => !('appliedWorkspaceIds' in t)), 'which workspaces: managers only');
   });
 
   it('get: 404 template_gone for a missing id, a malformed id, or another org', async () => {

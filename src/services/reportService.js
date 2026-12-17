@@ -1,7 +1,8 @@
 /**
  * Monthly workspace reporting engine (Phase 14).
  *
- * generateSnapshot aggregates ONLY data that already lives in Mongo:
+ * generateSnapshot aggregates data that already lives in Mongo (GA4 and
+ * Bing, at the end of this list, are the only API reads):
  *   - Content:        score / wordCount / status / title / contentNumber
  *   - AiTracker(+Scan): per-monitor scans-in-period + current-view metrics
  *                       (visibility / mentionRate / shareOfVoice over each
@@ -20,12 +21,20 @@
  *                       tracked sites (services/aiVisitReportService). Key
  *                       absent when no site is tracked; null with
  *                       aiVisitsReason when tracking covers no day of the month.
+ *   - GA4 and Bing (crq M13): the ONLY sources read from a provider's API
+ *                       at generation time (nothing stores a calendar month
+ *                       of them in Mongo). One GA4 property and one Bing site
+ *                       per workspace; a failure is a status with null
+ *                       numbers (_aggregateGa4, _aggregateBing).
+ *   - Manual values (crq M13): leads and revenue typed in by the agency,
+ *                       carried across regenerates like the commentary.
  *
  * Each source is wrapped individually: a failing source lands as null with
  * a note in data.sourceErrors, never a thrown partial.
  */
 
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 const ReportSnapshot = require('../models/ReportSnapshot');
 const ReportShare = require('../models/ReportShare');
 const Workspace = require('../models/Workspace');
@@ -37,6 +46,8 @@ const Site = require('../models/Site');
 const GscPeriodStat = require('../models/GscPeriodStat');
 const GscConnection = require('../models/GscConnection');
 const Opportunity = require('../models/Opportunity');
+const Ga4SiteLink = require('../models/Ga4SiteLink');
+const BingSiteLink = require('../models/BingSiteLink');
 const siteResolver = require('./gscSiteResolver');
 const brandService = require('./brandService');
 // Brand/URL matching reused from the scan engine so report numbers dedup
@@ -640,13 +651,13 @@ function _aiVisibilityActions(scored) {
         cands.push({
           tier: 0, vis, prompt: e.prompt,
           text: `${brand} is not mentioned by ${engines} for ${q}; ${rival} is named first there. ` +
-            `Next step: a page that answers this question directly and compares ${brand} with ${rival}.`,
+            `Next step: publish a page that answers this question directly and compares ${brand} with ${rival}.`,
         });
       } else {
         cands.push({
           tier: 1, vis, prompt: e.prompt,
           text: `${brand} is not mentioned by ${engines} for ${q}. ` +
-            `Next step: a page that answers this question directly, so AI answers have a source that names ${brand}.`,
+            `Next step: publish a page that answers this question directly. AI answers then have a source that names ${brand}.`,
         });
       }
       continue;
@@ -679,7 +690,7 @@ function _aiVisibilityActions(scored) {
       cands.push({
         tier: 3, vis, prompt: e.prompt,
         text: `${brand} is named after ${first.r.brandName.trim()} by ${_joinEngines(named.map((p) => p.platformId), 'and')} for ${q}. ` +
-          `Next step: open the page that answers this question with what sets ${brand} apart from ${first.r.brandName.trim()}.`,
+          `Next step: start the page that answers this question with what sets ${brand} apart from ${first.r.brandName.trim()}.`,
       });
       continue;
     }
@@ -688,7 +699,7 @@ function _aiVisibilityActions(scored) {
       cands.push({
         tier: 4, vis, prompt: e.prompt,
         text: `${brand} is named but not linked for ${q}. ` +
-          `Next step: a page on ${e.domain || 'your site'} that answers this question, so AI answers can cite it.`,
+          `Next step: publish a page on ${e.domain || 'your site'} that answers this question. AI answers can then cite it.`,
       });
     }
   }
@@ -2067,6 +2078,376 @@ async function _computeDeltas(data, workspaceId, period, { sites } = {}) {
   return { tracker, gsc, content, ...(gscComparison ? { gscComparison } : {}), ...(aiVisits ? { aiVisits } : {}) };
 }
 
+// ─── Google Analytics 4 and Bing (crq M13) ──────────────────────
+//
+// data.ga4 / data.bing (contract: crq/SPEC-M.md):
+//   null  no site of the workspace is linked (Sites page links);
+//   { status, ... }  status 'ok' | 'not_connected' | 'no_property' |
+//         'needs_reconnect' | 'error'. A number is null unless the provider
+//         answered for it: never a 0 that was not measured.
+// Read when the report is generated: the month (cut at yesterday, UTC, while
+// it is in progress: dataThrough) and the whole previous month (previous).
+// One GA4 property and one Bing site per workspace: the link of the
+// workspace's oldest site that has one (Site _id order), so every regenerate
+// reads the same one. A link made under another org (a moved workspace)
+// does not count, like on the Sites page.
+
+const ANALYTICS_DAY_MS = 24 * 60 * 60 * 1000;
+const GA4_MONTH_METRICS = ['sessions', 'totalUsers', 'keyEvents', 'totalRevenue'];
+const GA4_STATUS_BY_CODE = {
+  GA4_NOT_CONNECTED: 'not_connected',
+  GA4_REVOKED: 'needs_reconnect',
+  GA4_PROPERTY_FORBIDDEN: 'no_property',
+  GA4_NOT_LINKED: 'no_property',
+};
+const BING_STATUS_BY_CODE = {
+  BING_NOT_CONNECTED: 'not_connected',
+  BING_INVALID_KEY: 'needs_reconnect',
+  BING_REVOKED: 'needs_reconnect',
+  BING_SITE_NOT_VERIFIED: 'no_property',
+  BING_NOT_LINKED: 'no_property',
+};
+
+// Test seam: tests replace members, the app never does. `connected` keeps
+// unit tests that stub models without a database from waiting on mongoose's
+// command buffer (no database: no GA4 or Bing block at all).
+const analyticsDeps = {
+  connected: () => mongoose.connection.readyState === 1,
+  now: () => new Date(),
+  timeoutMs: 10 * 1000,
+  /**
+   * ga4Service.runReport for each body (one auth context): the Sites page's
+   * quota block, low-quota log and coded errors (a revoked grant is flagged
+   * needs_reconnect there). Returns the response data.
+   */
+  async ga4Reports(orgId, propertyId, bodies) {
+    const ga4Service = require('./ga4Service');
+    const ctx = await ga4Service.getAuthContext(orgId);
+    return Promise.all(bodies.map((body) => ga4Service.runReport(ctx, propertyId, body, { timeout: analyticsDeps.timeoutMs })));
+  },
+  // Errors from ga4Service are already coded; classify passes them through
+  // and codes anything else (GA4_UPSTREAM).
+  ga4ErrorCode: (err) => require('./ga4Service').classifyGa4Error(err),
+  /** Bing's daily traffic for its last 12 months (bingService caches it 10 min). */
+  bingOverview: (orgId, bingSiteUrl) => require('./bingService').getOverview(orgId, bingSiteUrl, '12m'),
+};
+
+// A provider that does not answer in time (analyticsDeps.timeoutMs) is an
+// 'error' block, never a report that hangs (googleapis sets no timeout).
+function _withTimeout(promise, ms = analyticsDeps.timeoutMs) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error('timed out'), { code: 'TIMEOUT' })), ms);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+let analyticsSkipWarned = false;
+
+/** First and last day of a 'YYYY-MM' month as 'YYYY-MM-DD'. */
+function _monthDays(period) {
+  return { start: `${period}-01`, end: `${period}-${String(_monthLength(period)).padStart(2, '0')}` };
+}
+
+function _yesterdayUtc(now) {
+  return new Date(now.getTime() - ANALYTICS_DAY_MS).toISOString().slice(0, 10);
+}
+
+/** The link of the workspace's oldest linked site (same org), or null. */
+async function _analyticsLink(Model, workspace, sites) {
+  const orgId = workspace && workspace.organizationId;
+  const ids = (sites || []).filter((s) => s && s._id).map((s) => s._id);
+  if (!orgId || ids.length === 0) return null;
+  const links = await Model.find({ siteId: { $in: ids }, organizationId: orgId }).lean();
+  if (!Array.isArray(links) || links.length === 0) return null;
+  return links.sort((a, b) => String(a.siteId).localeCompare(String(b.siteId)))[0];
+}
+
+function _rounded(v, digits = 0) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  const f = 10 ** digits;
+  return Math.round(n * f) / f;
+}
+
+async function _aggregateGa4(workspace, period, sites) {
+  const link = await _analyticsLink(Ga4SiteLink, workspace, sites);
+  if (!link) return null;
+  const block = {
+    status: 'ok',
+    propertyName: link.displayName || null,
+    sessions: null,
+    users: null,
+    keyEvents: null,
+    revenue: null,
+    currency: null,
+    aiSessions: null,
+    dataThrough: null,
+    previous: null,
+  };
+  const cur = _monthDays(period);
+  const prev = _monthDays(_shiftPeriod(period, -1));
+  const now = analyticsDeps.now();
+  const yesterday = _yesterdayUtc(now);
+  // GA4 processes a day for 24 to 48 hours: the month in progress counts
+  // through 2 days ago (UTC), so a fresh month says how far its data goes.
+  const lastSettled = _yesterdayUtc(new Date(now.getTime() - ANALYTICS_DAY_MS));
+  const curEnd = cur.end < lastSettled ? cur.end : lastSettled;
+  const ranges = [];
+  if (curEnd >= cur.start) ranges.push({ startDate: cur.start, endDate: curEnd, name: 'current' });
+  if (prev.end <= yesterday) ranges.push({ startDate: prev.start, endDate: prev.end, name: 'previous' });
+  if (ranges.length === 0) return block;
+
+  let totalsRes;
+  let aiRes;
+  try {
+    [totalsRes, aiRes] = await _withTimeout(analyticsDeps.ga4Reports(String(workspace.organizationId), link.propertyId, [
+      { dateRanges: ranges, metrics: GA4_MONTH_METRICS.map((name) => ({ name })) },
+      // AI-assistant referrals: the Sites page's filter (a lower bound).
+      {
+        dateRanges: ranges,
+        metrics: [{ name: 'sessions' }],
+        dimensionFilter: require('./aiReferrers').ga4AiFilterExpression(),
+      },
+    ]));
+  } catch (err) {
+    const code = err && err.code === 'TIMEOUT' ? 'TIMEOUT' : analyticsDeps.ga4ErrorCode(err);
+    console.warn(`[reports] GA4 read failed (${code}) for workspace ${workspace._id}`);
+    block.status = GA4_STATUS_BY_CODE[code] || 'error';
+    return block;
+  }
+
+  const { parseRows } = require('./ga4Service');
+  const asked = (name) => ranges.some((r) => r.name === name);
+  // One date range comes back without a dateRange column.
+  const rowOf = (res, name) => {
+    const rows = parseRows(res);
+    if (ranges.length === 1) return ranges[0].name === name ? rows[0] || null : null;
+    return rows.find((r) => r.dateRange === name) || null;
+  };
+  const numbers = (name) => {
+    const t = rowOf(totalsRes, name) || {};
+    const a = rowOf(aiRes, name) || {};
+    return {
+      sessions: _rounded(t.sessions),
+      users: _rounded(t.totalUsers),
+      keyEvents: _rounded(t.keyEvents, 2),
+      revenue: _rounded(t.totalRevenue, 2),
+      aiSessions: _rounded(a.sessions),
+    };
+  };
+  // Like the Sites page: the month asked for reads 0 when GA4 has no row;
+  // a previous month without a row has no comparison.
+  const current = asked('current') ? numbers('current') : null;
+  const previous = asked('previous') && rowOf(totalsRes, 'previous') ? numbers('previous') : null;
+  if (current) {
+    Object.assign(block, current);
+    block.dataThrough = curEnd;
+  }
+  block.previous = previous;
+  // A property that tracks no revenue reads "no data", not 0.
+  const hasRevenue = [current && current.revenue, previous && previous.revenue].some((v) => typeof v === 'number' && v !== 0);
+  if (!hasRevenue) {
+    block.revenue = null;
+    if (block.previous) block.previous.revenue = null;
+  }
+  const currency = (totalsRes && totalsRes.metadata && totalsRes.metadata.currencyCode)
+    || (aiRes && aiRes.metadata && aiRes.metadata.currencyCode);
+  block.currency = typeof currency === 'string' && /^[A-Z]{3}$/.test(currency) ? currency : null;
+  return block;
+}
+
+// bingService.buildOverview's stale note: "Bing's latest data is from YYYY-MM-DD, ..."
+// (a test runs the real buildOverview so a copy change is caught).
+const BING_LATEST_RE = /latest data is from (\d{4}-\d{2}-\d{2})/;
+
+async function _aggregateBing(workspace, period, sites) {
+  const link = await _analyticsLink(BingSiteLink, workspace, sites);
+  if (!link) return null;
+  const block = { status: 'ok', clicks: null, impressions: null, dataThrough: null, previous: null };
+  let overview;
+  try {
+    overview = await _withTimeout(analyticsDeps.bingOverview(String(workspace.organizationId), link.bingSiteUrl));
+  } catch (err) {
+    const code = (err && err.code) || 'BING_UPSTREAM';
+    console.warn(`[reports] Bing read failed (${code}) for workspace ${workspace._id}`);
+    block.status = BING_STATUS_BY_CODE[code] || 'error';
+    return block;
+  }
+  const ts = overview && overview.timeSeries;
+  const dates = ts && Array.isArray(ts.dates) ? ts.dates : [];
+  if (dates.length === 0) return block; // Bing has no data for the site yet
+  const clicks = Array.isArray(ts.clicks) ? ts.clicks : [];
+  const impressions = Array.isArray(ts.impressions) ? ts.impressions : [];
+  // Bing's last data day: the window's end, unless bingService.buildOverview
+  // said Bing's latest data is from an earlier day (its stale note; a note
+  // about a short history does not move the end).
+  let latest = (overview.range && overview.range.endDate) || dates[dates.length - 1];
+  const stale = typeof overview.note === 'string' ? BING_LATEST_RE.exec(overview.note) : null;
+  if (stale && stale[1] < latest) latest = stale[1];
+  if (!latest) return block;
+  const first = dates[0];
+  const sum = (from, to) => {
+    let c = 0;
+    let im = 0;
+    dates.forEach((d, i) => {
+      if (d >= from && d <= to) {
+        c += Number(clicks[i]) || 0;
+        im += Number(impressions[i]) || 0;
+      }
+    });
+    return { clicks: c, impressions: im };
+  };
+  // A month counts only when Bing's data covers its first day (and, for the
+  // previous month, its last day too): a part of a month is never shown as
+  // the month.
+  const cur = _monthDays(period);
+  if (first <= cur.start && latest >= cur.start) {
+    const through = cur.end < latest ? cur.end : latest;
+    Object.assign(block, sum(cur.start, through));
+    block.dataThrough = through;
+  }
+  const prev = _monthDays(_shiftPeriod(period, -1));
+  if (first <= prev.start && latest >= prev.end) block.previous = sum(prev.start, prev.end);
+  return block;
+}
+
+/** A source that threw before its provider was asked: status error, no numbers. */
+function _analyticsErrorBlock(kind) {
+  return kind === 'ga4'
+    ? {
+      status: 'error', propertyName: null, sessions: null, users: null, keyEvents: null, revenue: null,
+      currency: null, aiSessions: null, dataThrough: null, previous: null,
+    }
+    : { status: 'error', clicks: null, impressions: null, dataThrough: null, previous: null };
+}
+
+// ─── Manual values (crq M13) ────────────────────────────────────
+//
+// Leads and revenue the agency types in for a month: a fact of the month,
+// shared by every report of the workspace (data.manual on the month's
+// snapshot). data.manualPrevious is the month before's values, filled when
+// the month is generated and refreshed when the month before is saved.
+
+const MANUAL_CURRENCIES = ['USD', 'EUR', 'GBP', 'THB', 'AUD', 'CAD', 'SGD', 'JPY', 'INR'];
+const MANUAL_DEFAULT_CURRENCY = 'USD';
+const MANUAL_VALUE_MAX = 1e12;
+
+/** A valid typed-in value (-0 reads 0), or null. Leads are whole numbers. */
+function _manualNumber(v, { integer = false } = {}) {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > MANUAL_VALUE_MAX) return null;
+  if (integer && !Number.isInteger(v)) return null;
+  return v === 0 ? 0 : v;
+}
+
+function _isoOrNull(v) {
+  if (!v) return null;
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+/** A stored data.manual read whole: { leads, revenue, currency, updatedAt }. */
+function _manualValues(m) {
+  const src = m && typeof m === 'object' ? m : {};
+  return {
+    leads: _manualNumber(src.leads, { integer: true }),
+    revenue: _manualNumber(src.revenue),
+    currency: MANUAL_CURRENCIES.includes(src.currency) ? src.currency : MANUAL_DEFAULT_CURRENCY,
+    updatedAt: _isoOrNull(src.updatedAt),
+  };
+}
+
+/** The next month's manualPrevious from a month's data.manual; null when it holds no value. */
+function _manualPreviousOf(manual) {
+  if (!manual || typeof manual !== 'object') return null;
+  const v = _manualValues(manual);
+  if (v.leads === null && v.revenue === null) return null;
+  return { leads: v.leads, revenue: v.revenue, currency: v.currency };
+}
+
+function _manualError(message) {
+  const err = new Error(message);
+  err.status = 400;
+  err.code = 'invalid_manual_value';
+  return err;
+}
+
+const _has = (o, k) => Object.prototype.hasOwnProperty.call(o, k) && o[k] !== undefined;
+
+/**
+ * The body of PUT .../manual-values: { leads?, revenue?, currency? }. A
+ * number from 0 to 1e12, or null to clear; currency one of
+ * MANUAL_CURRENCIES. At least one of them. Other keys are ignored. Throws a
+ * 400 invalid_manual_value error.
+ */
+function parseManualValues(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw _manualError('Send leads, revenue or currency.');
+  }
+  const out = {};
+  for (const key of ['leads', 'revenue']) {
+    if (!_has(body, key)) continue;
+    const v = body[key];
+    if (v === null) {
+      out[key] = null;
+      continue;
+    }
+    const n = _manualNumber(v, { integer: key === 'leads' });
+    if (n === null) {
+      throw _manualError(key === 'leads'
+        ? 'Leads must be a whole number from 0 to 1,000,000,000,000.'
+        : 'Revenue must be a number from 0 to 1,000,000,000,000.');
+    }
+    out[key] = n;
+  }
+  if (_has(body, 'currency')) {
+    if (!MANUAL_CURRENCIES.includes(body.currency)) {
+      throw _manualError(`Currency must be one of ${MANUAL_CURRENCIES.join(', ')}.`);
+    }
+    out.currency = body.currency;
+  }
+  if (Object.keys(out).length === 0) throw _manualError('Send leads, revenue or currency.');
+  return out;
+}
+
+/**
+ * Save a month's manual values (crq M13). Sets only the fields sent (one
+ * $set per field, so two saves of different fields both land) and never
+ * re-aggregates. Refreshes the next month's manualPrevious when that
+ * snapshot exists. Returns the updated snapshot; throws 400 (bad period or
+ * value) or 404 report_not_found (no snapshot for the month).
+ */
+async function saveManualValues(workspaceId, period, body, { now = new Date() } = {}) {
+  if (!isValidPeriod(period)) {
+    const err = new Error('Invalid period: expected YYYY-MM');
+    err.status = 400;
+    err.code = 'invalid_period';
+    throw err;
+  }
+  const values = parseManualValues(body);
+  const $set = { 'data.manual.updatedAt': now };
+  for (const [key, value] of Object.entries(values)) $set[`data.manual.${key}`] = value;
+  const updated = await ReportSnapshot.findOneAndUpdate({ workspaceId, period }, { $set }, { new: true });
+  if (!updated) {
+    const err = new Error('No report for this month. Generate it first.');
+    err.status = 404;
+    err.code = 'report_not_found';
+    throw err;
+  }
+  const forNext = _manualPreviousOf(updated.data && updated.data.manual);
+  try {
+    await ReportSnapshot.updateOne(
+      { workspaceId, period: _shiftPeriod(period, 1) },
+      forNext ? { $set: { 'data.manualPrevious': forNext } } : { $unset: { 'data.manualPrevious': '' } }
+    );
+  } catch (err) {
+    // The save itself landed; the next month picks it up on its next generate.
+    console.warn(`[reports] manualPrevious refresh failed for ${period}:`, err.message);
+  }
+  return updated;
+}
+
 // ─── Snapshot generation ────────────────────────────────────────
 
 /**
@@ -2181,6 +2562,55 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
     data.deltas = null;
     sourceErrors.push({ source: 'deltas', error: err.message });
   }
+  // crq M13: GA4 and Bing for the month, side by side. A failure is the
+  // block's status (null numbers), never a failed snapshot.
+  if (!analyticsDeps.connected()) {
+    if (!analyticsSkipWarned) {
+      analyticsSkipWarned = true;
+      console.warn('[reports] Mongo is not connected: GA4 and Bing are left out of report snapshots');
+    }
+  } else {
+    const [ga4, bing] = await Promise.all([
+      ['ga4', _aggregateGa4],
+      ['bing', _aggregateBing],
+    ].map(async ([kind, aggregate]) => {
+      try {
+        const sites = gscSites || (await _loadGscSites(workspaceId));
+        return await aggregate({ ...workspace, _id: workspaceId }, period, sites);
+      } catch (err) {
+        console.warn(`[reports] ${kind} source failed for workspace ${workspaceId}:`, err.message);
+        return _analyticsErrorBlock(kind);
+      }
+    }));
+    data.ga4 = ga4;
+    data.bing = bing;
+  }
+
+  // crq review fix: a failed GA4 / Bing read is a builder-only source error
+  // (the classic public page never shows these sources).
+  for (const kind of ['ga4', 'bing']) {
+    const block = data[kind];
+    // Only a failed read ('error': 5xx, timeout, quota): not_connected,
+    // no_property and needs_reconnect are states, not failures (the monthly
+    // email would otherwise retry an empty month forever).
+    if (block && typeof block === 'object' && block.status === 'error') {
+      sourceErrors.push({ source: kind, error: block.status });
+    }
+  }
+
+  // crq M13: the month before's manual values, for the comparison.
+  try {
+    const before = await ReportSnapshot.findOne({ workspaceId, period: _shiftPeriod(period, -1) })
+      .select('data.manual')
+      .lean();
+    const manualPrevious = _manualPreviousOf(before?.data?.manual);
+    if (manualPrevious) data.manualPrevious = manualPrevious;
+  } catch (err) {
+    console.warn(`[reports] manualPrevious read failed for ${period}:`, err.message);
+  }
+
+  if (sourceErrors.length > 0) data.sourceErrors = sourceErrors;
+  const freshAnalytics = { ga4: data.ga4, bing: data.bing };
 
   // Phase 5: a provided commentary wins; otherwise carry the existing
   // snapshot's text forward — a full regenerate must never wipe the human
@@ -2189,28 +2619,62 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
   // above isn't stomped by a stale pre-read; the residual race window is
   // one event-loop tick. Carried-forward legacy text is deliberately NOT
   // re-validated — regeneration must never brick on old data.
-  const existing = await ReportSnapshot.findOne({ workspaceId, period })
-    .select('data.commentary')
-    .lean();
-  const commentaryValue = commentary !== undefined ? commentary : existing?.data?.commentary;
-  if (typeof commentaryValue === 'string' && commentaryValue.trim() !== '') {
-    data.commentary = commentaryValue;
+  // crq M13 (review fix): the stored manual values are carried the same
+  // way, but the upsert only lands while they are still what was read
+  // (compare-and-set on data.manual); a save in between makes the upsert
+  // miss (duplicate key on the unique month) and the read is redone.
+  for (let attempt = 0; ; attempt += 1) {
+    const existing = await ReportSnapshot.findOne({ workspaceId, period })
+      .select('data.commentary data.manual data.ga4 data.bing')
+      .lean();
+    const commentaryValue = commentary !== undefined ? commentary : existing?.data?.commentary;
+    if (typeof commentaryValue === 'string' && commentaryValue.trim() !== '') {
+      data.commentary = commentaryValue;
+    } else {
+      delete data.commentary;
+    }
+    const storedManual = existing?.data?.manual;
+    if (storedManual && typeof storedManual === 'object') data.manual = storedManual;
+    else delete data.manual;
+    // crq review fix: a failed read (5xx, timeout, quota, revoked grant, a
+    // month outside Bing's window) never replaces real numbers stored by an
+    // earlier generate of the same month.
+    for (const kind of ['ga4', 'bing']) {
+      const fresh = freshAnalytics[kind];
+      const old = existing?.data?.[kind];
+      data[kind] = fresh && typeof fresh === 'object' && !_analyticsHasNumbers(fresh) && _analyticsHasNumbers(old)
+        ? old
+        : fresh;
+      if (data[kind] === undefined) delete data[kind];
+    }
+
+    const filter = { workspaceId, period };
+    if (existing) filter['data.manual'] = storedManual === undefined ? { $exists: false } : storedManual;
+    try {
+      return await ReportSnapshot.findOneAndUpdate(
+        filter,
+        {
+          $set: {
+            data,
+            generatedAt: new Date(),
+            organizationId: workspace.organizationId || null,
+          },
+          $setOnInsert: { workspaceId, period },
+        },
+        { new: true, upsert: true }
+      );
+    } catch (err) {
+      if (err && err.code === 11000 && attempt < 3) continue;
+      throw err;
+    }
   }
+}
 
-  if (sourceErrors.length > 0) data.sourceErrors = sourceErrors;
-
-  return ReportSnapshot.findOneAndUpdate(
-    { workspaceId, period },
-    {
-      $set: {
-        data,
-        generatedAt: new Date(),
-        organizationId: workspace.organizationId || null,
-      },
-      $setOnInsert: { workspaceId, period },
-    },
-    { new: true, upsert: true }
-  );
+/** An "ok" GA4 / Bing block with at least one real number (previous left out). */
+function _analyticsHasNumbers(block) {
+  if (!block || typeof block !== 'object' || block.status !== 'ok') return false;
+  return ['sessions', 'users', 'keyEvents', 'revenue', 'aiSessions', 'clicks', 'impressions']
+    .some((k) => typeof block[k] === 'number' && Number.isFinite(block[k]));
 }
 
 // Names a workspace gets when nobody chose one (models/Workspace.js default,
@@ -2290,6 +2754,25 @@ function _isAiVisibilityAction(text) {
   return typeof text === 'string' && text.includes(AI_ACTION_MARKER);
 }
 
+// crq M12: the next steps stored before 17 Dec had no verb ("Next step: a
+// page on x.com that answers this question, so AI answers can cite it.").
+// Each pattern maps one old sentence to the words _aiVisibilityActions
+// writes now; anything else is left as stored.
+const OLD_ACTION_COPY = [
+  [/Next step: a page that answers this question directly and compares /, 'Next step: publish a page that answers this question directly and compares '],
+  [/Next step: a page that answers this question directly, so AI answers have a source that names (.+)\.$/, 'Next step: publish a page that answers this question directly. AI answers then have a source that names $1.'],
+  [/Next step: a page on (.+?) that answers this question, so AI answers can cite it\.$/, 'Next step: publish a page on $1 that answers this question. AI answers can then cite it.'],
+  [/Next step: open the page that answers this question with /, 'Next step: start the page that answers this question with '],
+];
+
+function _currentActionCopy(text) {
+  if (typeof text !== 'string') return text;
+  for (const [re, to] of OLD_ACTION_COPY) {
+    if (re.test(text)) return text.replace(re, to);
+  }
+  return text;
+}
+
 /**
  * AI-visibility actions rebuilt from a snapshot's stored prompt rows (the
  * answers are not in the snapshot, so no rival is named: tiers "absent",
@@ -2344,11 +2827,15 @@ function presentReportData(data) {
   if (tracker && Array.isArray(tracker.promptSuggestions)) {
     const kept = tracker.promptSuggestions.filter(_isAiVisibilityAction);
     if (kept.length !== tracker.promptSuggestions.length) {
-      const actions = kept.length > 0 ? kept : _actionsFromPromptRows(tracker);
+      const actions = kept.length > 0 ? kept.map(_currentActionCopy) : _actionsFromPromptRows(tracker);
       const next = { ...tracker };
       if (actions.length > 0) next.promptSuggestions = actions;
       else delete next.promptSuggestions;
       out.tracker = next;
+    } else {
+      // crq M12: actions stored before 17 Dec read in today's words.
+      const reworded = kept.map(_currentActionCopy);
+      if (reworded.some((t, i) => t !== kept[i])) out.tracker = { ...tracker, promptSuggestions: reworded };
     }
   }
 
@@ -2369,6 +2856,8 @@ function presentReportData(data) {
   }
 
   if ('opportunities' in data) out.opportunities = _reportOpportunities(data.opportunities, data.gsc);
+  // crq M13: a save sets one field at a time, so the block is read whole.
+  if (data.manual && typeof data.manual === 'object') out.manual = _manualValues(data.manual);
   return out;
 }
 
@@ -2858,7 +3347,7 @@ async function createInternalDesignShare(shareLean) {
  * charts and sparklines, never the classic layout. resolvePublicReport keeps
  * them out of sourcesUnavailable; the snapshot still records them.
  */
-const BUILDER_ONLY_SOURCES = new Set(['gsc_history']);
+const BUILDER_ONLY_SOURCES = new Set(['gsc_history', 'ga4', 'bing']);
 
 /**
  * Offboarding states in which an org's report links stop answering (BRD-12,
@@ -3290,17 +3779,108 @@ async function resolvePublicReport(rawToken, { password } = {}) {
     });
   }
 
-  const report = _publicReportBody(snapshot, note);
+  const report = _publicReportBody(snapshot, note, design ? design.doc : null);
   if (kind === 'design') return { report, brand, design, link: { kind: 'design' } };
   return design ? { report, brand, design } : { report, brand };
+}
+
+// crq M13: the public fields of the GA4 / Bing / manual blocks, PER METRIC
+// (revenue and leads are sensitive and links get forwarded). A block's
+// metric field crosses only when the rendered doc shows that metric key;
+// status and dataThrough cross with any shown field; currency only with a
+// shown revenue; `previous` / manualPrevious carry the same fields.
+const PUBLIC_METRIC_FIELDS = {
+  ga4: { 'ga4.sessions': 'sessions', 'ga4.users': 'users', 'ga4.keyEvents': 'keyEvents', 'ga4.revenue': 'revenue', 'ga4.aiSessions': 'aiSessions' },
+  bing: { 'bing.clicks': 'clicks', 'bing.impressions': 'impressions' },
+  manual: { 'manual.leads': 'leads', 'manual.revenue': 'revenue' },
+};
+// The metric source of each public block.
+const PUBLIC_BLOCK_SOURCE = { ga4: 'ga4', bing: 'bing', manual: 'manual', manualPrevious: 'manual' };
+
+// Per widget type, the props that hold metric keys: every prop whose spec
+// says valuesFrom "metrics" (today kpi.metric and scorecard.metrics).
+const METRIC_PROPS_BY_TYPE = (() => {
+  const spec = require('../config/reportWidgetSpec.json');
+  const out = {};
+  for (const [type, widget] of Object.entries((spec && spec.widgets) || {})) {
+    for (const [prop, def] of Object.entries((widget && widget.props) || {})) {
+      if (def && def.valuesFrom === 'metrics') (out[type] = out[type] || []).push(prop);
+    }
+  }
+  return out;
+})();
+
+/**
+ * The metric keys ('ga4.revenue', 'gsc.clicks', ...) a design doc shows
+ * through its KPI and scorecard widgets (hidden blocks left out). Empty for
+ * no doc. The frontend has no text token for GA4, Bing or manual values
+ * (dataTokens.ts), so text props are not read.
+ */
+function _docMetricKeys(doc) {
+  const keys = new Set();
+  const pages = doc && typeof doc === 'object' && Array.isArray(doc.pages) ? doc.pages : [];
+  for (const page of pages) {
+    const blocks = page && Array.isArray(page.blocks) ? page.blocks : [];
+    for (const b of blocks) {
+      if (!b || b.hidden === true) continue;
+      const props = METRIC_PROPS_BY_TYPE[b.type];
+      if (!props || !b.props || typeof b.props !== 'object') continue;
+      for (const prop of props) {
+        const value = b.props[prop];
+        for (const key of Array.isArray(value) ? value : [value]) {
+          if (typeof key === 'string' && key.indexOf('.') > 0) keys.add(key);
+        }
+      }
+    }
+  }
+  return keys;
+}
+
+/** The metric sources ('ga4', 'bing', 'manual', 'gsc', ...) a doc shows. */
+function _docMetricSources(doc) {
+  return new Set([..._docMetricKeys(doc)].map((k) => k.slice(0, k.indexOf('.'))));
+}
+
+const _publicScalar = (v) => (typeof v === 'number' || typeof v === 'string' ? v : null);
+
+/**
+ * The public copy of one GA4 / Bing / manual block: only `fields` (the
+ * shown metrics), plus status / dataThrough (ga4, bing), currency with a
+ * shown revenue, and `previous` with the same fields. undefined when the
+ * doc shows none of its metrics (the key is then left out).
+ */
+function _publicMetricBlock(key, block, shownKeys) {
+  const source = PUBLIC_BLOCK_SOURCE[key];
+  const fields = Object.entries(PUBLIC_METRIC_FIELDS[source])
+    .filter(([metric]) => shownKeys.has(metric))
+    .map(([, field]) => field);
+  if (fields.length === 0) return undefined;
+  if (!block || typeof block !== 'object') return null;
+  const pick = (src) => {
+    const o = {};
+    for (const f of fields) o[f] = _publicScalar(src[f]);
+    if (fields.includes('revenue') && (key === 'manual' || key === 'manualPrevious')) o.currency = _publicScalar(src.currency);
+    return o;
+  };
+  if (key === 'manualPrevious') return pick(block);
+  if (key === 'manual') return { ...pick(block), updatedAt: null };
+  const out = { status: _publicScalar(block.status), ...pick(block), dataThrough: _publicScalar(block.dataThrough) };
+  if (key === 'ga4') {
+    out.propertyName = null;
+    if (fields.includes('revenue')) out.currency = _publicScalar(block.currency);
+  }
+  out.previous = block.previous && typeof block.previous === 'object' ? pick(block.previous) : null;
+  return out;
 }
 
 /**
  * The public `report` of a snapshot. `note` (crq): the design's note for
  * the month when the link renders a design; undefined keeps the snapshot's
- * shared note. Empty notes are left out.
+ * shared note. Empty notes are left out. `doc` (crq M13): the design doc the
+ * link renders (published, frozen or live design), null for the classic
+ * layout; it decides which GA4 / Bing / manual blocks cross.
  */
-function _publicReportBody(snapshot, note) {
+function _publicReportBody(snapshot, note, doc = null) {
   // Phase 5: deny-by-default. Only keys the public page is designed to
   // render cross the auth boundary — a future baked field must be added
   // HERE deliberately (spread-by-default is how internals leak). Keys keep
@@ -3322,6 +3902,17 @@ function _publicReportBody(snapshot, note) {
   };
   for (const key of PUBLIC_REPORT_KEYS) {
     if (key in data) report[key] = data[key];
+  }
+  // crq M13: GA4, Bing and manual values cross as numbers only (named keys).
+  // The GA4 property's own name and when a value was typed stay in the app.
+  // A block crosses only when the rendered doc shows one of its metrics
+  // (revenue and leads are sensitive and links get forwarded); a link with
+  // no doc (classic layout) gets none of them.
+  const shown = _docMetricKeys(doc);
+  for (const key of Object.keys(PUBLIC_BLOCK_SOURCE)) {
+    if (!(key in data)) continue;
+    const block = _publicMetricBlock(key, data[key], shown);
+    if (block !== undefined) report[key] = block;
   }
   const commentary = note !== undefined ? note : data.commentary;
   if (typeof commentary === 'string' && commentary.trim() !== '') {
@@ -3483,6 +4074,18 @@ module.exports = {
   generateSnapshot,
   updateCommentary,
   COMMENTARY_MAX_LENGTH,
+  // crq M13: manual values, GA4 / Bing (analyticsDeps is a test seam)
+  saveManualValues,
+  parseManualValues,
+  MANUAL_CURRENCIES,
+  MANUAL_VALUE_MAX,
+  _analyticsDeps: analyticsDeps,
+  _aggregateGa4,
+  _aggregateBing,
+  _currentActionCopy,
+  _publicReportBody,
+  _docMetricSources,
+  _docMetricKeys,
   getSnapshots,
   createShare,
   rotateShare,

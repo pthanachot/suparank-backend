@@ -263,6 +263,8 @@ router.get('/:workspaceNumber/reports/:period', rwr, rp('analysis', 'read'), rep
 router.post('/:workspaceNumber/reports/:period/share', rwr, rp('members', 'manage'), reportController.createShareLink);
 router.delete('/:workspaceNumber/reports/:period/share', rwr, rp('members', 'manage'), reportController.revokeShareLink);
 router.get('/:workspaceNumber/reports/:period/pdf', rwr, rp('analysis', 'read'), reportController.downloadPdf);
+// crq M13: manual values for the month (leads, revenue), shared by every report in the workspace.
+router.put('/:workspaceNumber/reports/:period/manual-values', rwr, rp('analysis', 'use'), reportController.saveManualValues);
 
 // Report Builder designs: /api/workspace/:workspaceNumber/report-designs.
 // A design is a canvas LAYOUT; its numbers come from the monthly snapshot,

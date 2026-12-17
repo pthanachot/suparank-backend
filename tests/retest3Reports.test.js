@@ -111,7 +111,7 @@ describe('presentReportData (old snapshots read like new ones)', () => {
   });
 
   it('leaves a new snapshot as generated', () => {
-    const action = 'Pipedrive is not mentioned by ChatGPT for “best crm”. Next step: a page that answers this question directly.';
+    const action = 'Pipedrive is not mentioned by ChatGPT for “best crm”. Next step: publish a page that answers this question directly. AI answers then have a source that names Pipedrive.';
     const data = {
       workspaceName: 'My Workspace',
       reportTitle: 'Pipedrive',

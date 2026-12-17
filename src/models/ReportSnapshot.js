@@ -9,8 +9,9 @@ const mongoose = require('mongoose');
  * GscPeriodStat (Site.snapshotStats only as the approximate fallback),
  * ContentOutcome, Opportunity, the AI Visits rollups (AiVisitSite,
  * AiVisitDay, AiVisitPage) and earlier snapshots of the same workspace
- * (gsc.history gap fill). Report generation NEVER calls external APIs — it
- * only reads what is already in Mongo.
+ * (gsc.history gap fill). Report generation calls no external API except
+ * GA4 and Bing (crq M13: ga4 / bing below, one property / site per
+ * workspace, failures land as a status); the rest is read from Mongo.
  *
  * data shape:
  *   {
@@ -119,6 +120,25 @@ const mongoose = require('mongoose');
  *       // a count either month did not measure is null
  *       aiVisits?: { crawlerHits|answerFetches|referralVisits:
  *                      null | { current, previous, delta } } },
+ *     // crq M13 (reportService._aggregateGa4 / _aggregateBing). Read from the
+ *     // providers' APIs when the report is generated (the only sources that
+ *     // are). Key absent on older snapshots; null when no site of the
+ *     // workspace is linked. A number is null unless the provider answered
+ *     // for it (never a 0 that was not measured). dataThrough: last day read.
+ *     ga4?: null | { status: 'ok'|'not_connected'|'no_property'|'needs_reconnect'|'error',
+ *                    propertyName, sessions, users, keyEvents, revenue (null: no
+ *                    revenue tracked), currency, aiSessions, dataThrough,
+ *                    previous: null | { sessions, users, keyEvents, revenue, aiSessions } },
+ *     bing?: null | { status, clicks, impressions, dataThrough,
+ *                     previous: null | { clicks, impressions } },
+ *     // crq M13: typed-in values of the month, shared by every report of the
+ *     // workspace. Set one field at a time by PUT .../manual-values (read
+ *     // whole through presentReportData: currency defaults to 'USD');
+ *     // carried across regenerates like the commentary.
+ *     manual?: { leads: number|null, revenue: number|null, currency, updatedAt },
+ *     // The month before's manual values; absent when it has none. Filled at
+ *     // generation, refreshed when the month before is saved.
+ *     manualPrevious?: { leads, revenue, currency },
  *     commentary?: string,  // Phase 5 — freelancer-written narrative, ≤1500
  *                           // chars, plain text. Edited via the commentary-only
  *                           // $set path (never re-aggregates a past period);

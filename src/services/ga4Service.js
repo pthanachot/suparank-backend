@@ -906,11 +906,16 @@ function logLowQuota(propertyId, quota, now = Date.now()) {
   return true;
 }
 
-async function runReport(ctx, propertyId, body) {
+async function runReport(ctx, propertyId, body, requestOptions = null) {
   const blocked = quotaBlockError(ctx.orgId, propertyId);
   if (blocked) throw blocked;
   try {
-    const res = await ctx.data.properties.runReport({ property: propertyId, requestBody: body });
+    // crq M13: optional gaxios request options (e.g. { timeout }) for callers
+    // that must not wait on Google; absent keeps the call as it was.
+    const params = { property: propertyId, requestBody: body };
+    const res = requestOptions
+      ? await ctx.data.properties.runReport(params, requestOptions)
+      : await ctx.data.properties.runReport(params);
     const data = res?.data || {};
     if (data.propertyQuota) logLowQuota(propertyId, data.propertyQuota);
     return data;
@@ -1447,6 +1452,7 @@ module.exports = {
   suggestedSiteIdsFor,
   suggestPropertyForSite,
   // Data
+  runReport, // crq M13: reportService reads calendar months through it (quota block, coded errors)
   getOverview,
   getAiTraffic,
   getLandingPages,

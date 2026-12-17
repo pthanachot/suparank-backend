@@ -58,7 +58,16 @@
     "ai.scans",
     "content.total",
     "content.created",
-    "content.avgScore"
+    "content.avgScore",
+    "ga4.sessions",
+    "ga4.users",
+    "ga4.keyEvents",
+    "ga4.revenue",
+    "ga4.aiSessions",
+    "bing.clicks",
+    "bing.impressions",
+    "manual.leads",
+    "manual.revenue"
   ],
   "widgets": {
     "heading": {

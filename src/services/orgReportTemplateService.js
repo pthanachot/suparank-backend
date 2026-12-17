@@ -150,16 +150,28 @@ function serializeTemplate(t, { withDoc = false, usedIn } = {}) {
  */
 async function usageCounts(organizationId, templateIds) {
   const counts = new Map();
-  if (!templateIds.length) return counts;
+  for (const [id, wsIds] of await usageWorkspaces(organizationId, templateIds)) counts.set(id, wsIds.length);
+  return counts;
+}
+
+/**
+ * crq M20: templateId -> the ids (strings, sorted) of the org's LIVE
+ * workspaces with at least one design linked to it. Same rule as
+ * usageCounts (which counts these), so "Used in N workspaces" and the Apply
+ * dialog's "Already has this template" always agree.
+ */
+async function usageWorkspaces(organizationId, templateIds) {
+  const out = new Map();
+  if (!templateIds.length) return out;
   const wsIds = await Workspace.distinct('_id', { organizationId });
-  if (!wsIds.length) return counts;
+  if (!wsIds.length) return out;
   const rows = await ReportDesign.aggregate([
     { $match: { orgTemplateId: { $in: templateIds }, workspaceId: { $in: wsIds } } },
     { $group: { _id: { t: '$orgTemplateId', w: '$workspaceId' } } },
-    { $group: { _id: '$_id.t', n: { $sum: 1 } } },
+    { $group: { _id: '$_id.t', ws: { $push: '$_id.w' } } },
   ]);
-  for (const r of rows) counts.set(String(r._id), r.n);
-  return counts;
+  for (const r of rows) out.set(String(r._id), r.ws.map(String).sort());
+  return out;
 }
 
 async function _serializeWithUsage(organizationId, t) {
@@ -204,8 +216,13 @@ async function listTemplates(organizationId, { withUsage = false } = {}) {
     .sort({ updatedAt: -1, _id: -1 })
     .lean();
   if (!withUsage) return rows.map((t) => serializeTemplate(t));
-  const usage = await usageCounts(organizationId, rows.map((t) => t._id));
-  return rows.map((t) => serializeTemplate(t, { usedIn: usage.get(String(t._id)) || 0 }));
+  // crq M20: managers also get WHICH workspaces have it (the Apply dialog
+  // marks them before submit). Managers see every workspace of the org.
+  const usage = await usageWorkspaces(organizationId, rows.map((t) => t._id));
+  return rows.map((t) => {
+    const applied = usage.get(String(t._id)) || [];
+    return { ...serializeTemplate(t, { usedIn: applied.length }), appliedWorkspaceIds: applied };
+  });
 }
 
 /** One template with its doc, or 404 template_gone (missing or another org). */
@@ -679,6 +696,7 @@ module.exports = {
   canManageTemplates,
   serializeTemplate,
   usageCounts,
+  usageWorkspaces,
   listTemplates,
   getTemplate,
   createTemplate,

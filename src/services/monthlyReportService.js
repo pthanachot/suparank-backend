@@ -217,8 +217,37 @@ function snapshotHasData(data) {
   if (t && (t.latest || (t.scansInPeriod || 0) > 0 || (Array.isArray(t.trend) && t.trend.length > 0))) return true;
   const a = data.aiVisits;
   if (a && ((a.crawlerHits || 0) > 0 || (a.referralVisits || 0) > 0)) return true;
+  // crq M13: a report built on GA4, Bing or typed-in values has data too.
+  for (const block of [data.ga4, data.bing]) {
+    if (block && block.status === 'ok' && ['sessions', 'users', 'keyEvents', 'revenue', 'aiSessions', 'clicks', 'impressions']
+      .some((k) => typeof block[k] === 'number' && Number.isFinite(block[k]))) return true;
+  }
+  const m = data.manual;
+  if (m && typeof m === 'object' && [m.leads, m.revenue].some((v) => typeof v === 'number' && Number.isFinite(v))) return true;
   return false;
 }
+
+/**
+ * crq M13: a hash of the month's typed-in values (data.manual and
+ * data.manualPrevious: leads, revenue, currency; never updatedAt), so a
+ * changed value sends an approved email back to review. No values at all
+ * hashes to EMPTY_MANUAL_HASH, which is also what a binding stamped before
+ * this field existed counts as (old approvals stay valid).
+ */
+function manualHash(data) {
+  const pick = (v) => {
+    if (!v || typeof v !== 'object') return null;
+    const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : null);
+    const leads = num(v.leads);
+    const revenue = num(v.revenue);
+    if (leads === null && revenue === null) return null;
+    return { leads, revenue, currency: typeof v.currency === 'string' ? v.currency : 'USD' };
+  };
+  const d = data && typeof data === 'object' ? data : {};
+  const payload = JSON.stringify({ manual: pick(d.manual), previous: pick(d.manualPrevious) });
+  return require('crypto').createHash('sha256').update(payload).digest('hex').slice(0, 32);
+}
+const EMPTY_MANUAL_HASH = manualHash(null);
 
 function _time(d) {
   return d ? new Date(d).getTime() : null;
@@ -237,6 +266,7 @@ function bindingMatches(a, b) {
   return (
     _time(a.snapshotGeneratedAt) === _time(b.snapshotGeneratedAt) &&
     (a.commentaryHash || null) === (b.commentaryHash || null) &&
+    (a.manualHash || EMPTY_MANUAL_HASH) === (b.manualHash || EMPTY_MANUAL_HASH) &&
     String(a.designId || '') === String(b.designId || '') &&
     (typeof a.designSig === 'string' && typeof b.designSig === 'string'
       ? a.designSig === b.designSig
@@ -376,6 +406,7 @@ async function _bindingState(workspaceId, snapshot, period) {
       designId: design ? design._id : null,
       designVersion: design ? (typeof design.version === 'number' ? design.version : 1) : null,
       designSig: design ? reportDesignService.publicSignature(design.doc) : null,
+      manualHash: manualHash(snapshot && snapshot.data),
     },
   };
 }
@@ -1400,8 +1431,14 @@ async function approveDelivery({ workspaceId, period, snapshotGeneratedAt, desig
   const d = await ReportDelivery.findOne({ workspaceId, period }).lean();
   if (!d) throw _notFound();
   if (d.status !== 'ready_for_review' || new Date(d.expireAt) <= now) throw _invalidState();
-  const snapshot = await ReportSnapshot.findOne({ workspaceId, period }).select('_id generatedAt data.commentary').lean();
+  const snapshot = await ReportSnapshot.findOne({ workspaceId, period })
+    .select('_id generatedAt data.commentary data.manual data.manualPrevious')
+    .lean();
   const binding = snapshot ? await currentBinding(workspaceId, snapshot, period) : null;
+  // crq M13: the review page sends no manual values; it shows the live ones,
+  // so the reviewed binding takes the live manualHash (a later change still
+  // sends the email back to review, see the send check).
+  if (binding) reviewed.manualHash = binding.manualHash;
   if (!binding || !bindingMatches(reviewed, binding)) {
     throw _error(409, 'This report changed since you opened it. Reload to review the latest version.', 'stale_review');
   }
@@ -1731,6 +1768,8 @@ module.exports = {
   isSnapshotStale,
   snapshotHasData,
   bindingMatches,
+  manualHash,
+  EMPTY_MANUAL_HASH,
   lifecycleAllowsWorkspace: _lifecycleAllows,
   settleStatus,
   nextTickAt,

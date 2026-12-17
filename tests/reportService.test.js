@@ -1585,7 +1585,7 @@ describe('reportService trend + deltas + recommendations (Phase 4)', () => {
     assert.equal(
       suggestions[0],
       'Acme is not mentioned by ChatGPT or Gemini for “best crm for sales teams”; HubSpot is named first there. ' +
-        'Next step: a page that answers this question directly and compares Acme with HubSpot.'
+        'Next step: publish a page that answers this question directly and compares Acme with HubSpot.'
     );
     assert.ok(suggestions.every((s) => !s.includes('—')), 'no em dashes in client copy');
     // The hidden competitor never reaches the competitor table either.
@@ -2427,7 +2427,7 @@ describe('reportService AI-visibility actions', () => {
       entry('crm with email sync', [p('chatgpt', { mentioned: true, brandRanking: [{ brandName: 'Pipedrive', isTargetBrand: true }] })]),
     ]);
     assert.deepEqual(out, [
-      'Pipedrive is named but not linked for “crm with email sync”. Next step: a page on pipedrive.com that answers this question, so AI answers can cite it.',
+      'Pipedrive is named but not linked for “crm with email sync”. Next step: publish a page on pipedrive.com that answers this question. AI answers can then cite it.',
     ]);
   });
 });

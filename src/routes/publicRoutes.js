@@ -15,6 +15,19 @@ router.get('/reports/:token', reportController.publicReport);
 // Link-preview metadata (title + display brand). Never records an open, so
 // the page head and chat-app preview bots can call it freely.
 router.get('/reports/:token/meta', reportController.publicReportMeta);
+// crq: the client downloads the PDF of what the link shows. Expensive (a
+// headless render), so a tight per-IP limit on top of the renderer's own
+// concurrency cap.
+const PUBLIC_PDF_WINDOW_MS = 10 * 60 * 1000;
+const publicPdfLimiter = rateLimit({
+  windowMs: PUBLIC_PDF_WINDOW_MS,
+  max: 10,
+  keyGenerator: (req) => `rpdf:${req.ip || req.socket?.remoteAddress || 'unknown'}`,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: makeHandler(PUBLIC_PDF_WINDOW_MS, 'report-public-pdf'),
+});
+router.get('/reports/:token/pdf', publicPdfLimiter, reportController.publicReportPdf);
 
 // Monthly report email unsubscribe (Report Builder v2). The token is a
 // signed { workspace, email } pair (reportEmailService). GET shows the page,

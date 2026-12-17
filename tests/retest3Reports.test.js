@@ -146,6 +146,7 @@ describe('read paths serve the presented data', () => {
     originals.findOne = ReportSnapshot.findOne;
     originals.findById = ReportSnapshot.findById;
     originals.findValidByToken = ReportShare.findValidByToken;
+    originals.findByToken = ReportShare.findByToken;
     originals.getBrandForOrg = brandService.getBrandForOrg;
     originals.wsFindById = Workspace.findById;
   });
@@ -153,6 +154,7 @@ describe('read paths serve the presented data', () => {
     ReportSnapshot.findOne = originals.findOne;
     ReportSnapshot.findById = originals.findById;
     ReportShare.findValidByToken = originals.findValidByToken;
+    ReportShare.findByToken = originals.findByToken;
     brandService.getBrandForOrg = originals.getBrandForOrg;
     Workspace.findById = originals.wsFindById;
   });
@@ -174,7 +176,9 @@ describe('read paths serve the presented data', () => {
   it('public link (and the PDF, which renders it): same title and actions', async () => {
     const snap = { _id: new ObjectId(), period: '2026-12', generatedAt: new Date('2026-12-06T16:02:00Z'), organizationId: null, data: oldPipedriveData() };
     // internal: true (the PDF renderer's own token) skips the open counter.
-    ReportShare.findValidByToken = async () => ({ _id: new ObjectId(), reportId: snap._id, workspaceId: new ObjectId(), internal: true });
+    // crq: the resolver reads the row in its TTL window (findByToken) and
+    // classifies it (live / revoked / expired) itself.
+    ReportShare.findByToken = async () => ({ _id: new ObjectId(), reportId: snap._id, workspaceId: new ObjectId(), internal: true });
     // The share's workspace still exists (an org-less legacy workspace).
     Workspace.findById = () => ({ select: () => ({ lean: async () => ({ organizationId: null }) }) });
     ReportSnapshot.findById = () => ({ lean: async () => snap });

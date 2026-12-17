@@ -691,8 +691,15 @@ describe('docTooLarge and serializeDesign', () => {
       id: _id, name: 'Monthly', templateKey: 'seo-monthly', isDefault: true, format: 'slide-16x9',
       pageCount: 2, version: 4, createdAt: stored.createdAt, updatedAt: stored.updatedAt,
       orgTemplate: null,
+      // crq: a design stored before per-report notes (no noteSync) syncs.
+      noteSync: true,
+      published: null,
+      // crq wave 2: summaries carry the template update "Undo" state too.
+      templateUndo: null,
     });
     const full = svc.serializeDesign(stored, { withDoc: true });
+    assert.deepStrictEqual(full.notes, {});
+    assert.equal(full.templateUndo, null);
     assert.deepStrictEqual(full.doc, svc.sanitizeDoc(stored.doc));
     assert.equal(full.doc.theme.accent, '#ABCDEF');
     assert.equal(full.pageCount, 2);

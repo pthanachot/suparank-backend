@@ -227,6 +227,34 @@ function _eligibility({ paid, org, ws }) {
   return { eligible: true };
 }
 
+/**
+ * The same eligibility for one workspace, loaded on its own (crq H4: PATCH
+ * report-designs isDefault true is refused when this is not eligible).
+ * `ws` needs _id, organizationId and clientProvisionedSubId.
+ */
+async function emailEligibility(ws) {
+  const orgId = ws && ws.organizationId ? ws.organizationId : null;
+  const [paid, org] = await Promise.all([
+    orgId
+      ? Subscription.exists({ organizationId: orgId, status: { $in: ['active', 'trialing'] }, planId: { $ne: 'free' } })
+      : Promise.resolve(null),
+    orgId ? Organization.findById(orgId).select('lifecycleStatus').lean() : Promise.resolve(null),
+  ]);
+  return _eligibility({ paid, org, ws });
+}
+
+/**
+ * crq C4: the note the monthly email would send for `period`, as a
+ * snapshot-like { data: { commentary } } for serializeDelivery: the default
+ * design's effective note (its own note when its note sync is off), the
+ * shared note with no default design. Approve sends it back, and the
+ * binding hashes the same note (monthlyReportService.bindingNote).
+ */
+async function _liveNote(workspaceId, period, snapshot) {
+  if (!snapshot) return null;
+  return { data: { commentary: await monthlyReportService.bindingNote(workspaceId, period, snapshot) } };
+}
+
 /** Statuses after which a month's email no longer heads the panel. */
 const HEADLINE_DONE = new Set(['sent', 'partially_sent', 'skipped', 'expired', 'failed']);
 
@@ -273,6 +301,7 @@ const getReportEmail = _handle('Get report email', 'Failed to load the monthly e
     legacySent: Boolean(thisSnapshot && thisSnapshot.reportEmailedAt),
   });
   const liveDesignId = await _liveDesignId(ws._id, current);
+  const liveNote = current ? await _liveNote(ws._id, current.period, currentSnapshot) : null;
 
   res.json({
     schedule: serializeSchedule(row, { canManage, suppressed }),
@@ -284,7 +313,7 @@ const getReportEmail = _handle('Get report email', 'Failed to load the monthly e
           // an approval names) what would go out now.
           liveSnapshotGeneratedAt: currentSnapshot ? currentSnapshot.generatedAt : current.snapshotGeneratedAt,
           liveDesignId,
-          liveCommentary: currentSnapshot || null,
+          liveCommentary: liveNote,
         })
       : null,
     history: history.map((d) => serializeDelivery(d, { canManage })),
@@ -520,7 +549,7 @@ async function _deliveryResponse(req, delivery) {
     canManage: true,
     liveSnapshotGeneratedAt: live ? live.generatedAt : delivery.snapshotGeneratedAt,
     liveDesignId: await _liveDesignId(req.workspace._id, delivery),
-    liveCommentary: live || null,
+    liveCommentary: await _liveNote(req.workspace._id, delivery.period, live),
   });
 }
 
@@ -698,6 +727,8 @@ module.exports = {
   resend,
   publicUnsubscribeInfo,
   publicUnsubscribe,
+  // crq H4: the report-designs PATCH refuses isDefault true without it.
+  emailEligibility,
   // Exposed for unit tests.
   clock,
   canManageRole,

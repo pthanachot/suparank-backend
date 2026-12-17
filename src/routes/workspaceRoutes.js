@@ -15,6 +15,7 @@ const contextController = require('../controllers/contextController');
 const reportController = require('../controllers/reportController');
 const reportDeliveryController = require('../controllers/reportDeliveryController');
 const reportDesignController = require('../controllers/reportDesignController');
+const reportShareController = require('../controllers/reportShareController');
 const orgReportTemplateController = require('../controllers/orgReportTemplateController');
 const exportController = require('../controllers/exportController');
 const erasureController = require('../controllers/erasureController');
@@ -276,6 +277,19 @@ router.patch('/:workspaceNumber/report-designs/:designId', rwr, rp('analysis', '
 router.delete('/:workspaceNumber/report-designs/:designId', rwr, rp('analysis', 'use'), reportDesignController.deleteDesign);
 router.post('/:workspaceNumber/report-designs/:designId/duplicate', rwr, rp('analysis', 'use'), reportDesignController.duplicateDesign);
 router.post('/:workspaceNumber/report-designs/:designId/update-from-template', rwr, rp('analysis', 'use'), reportDesignController.updateFromTemplate);
+// Client Reports QA (crq): undo the last "Update from template".
+router.post('/:workspaceNumber/report-designs/:designId/undo-template-update', rwr, rp('analysis', 'use'), reportDesignController.undoTemplateUpdate);
+// crq: each report keeps its own note per month (or syncs to the shared month note).
+router.put('/:workspaceNumber/report-designs/:designId/notes/:period', rwr, rp('analysis', 'use'), reportDesignController.saveNote);
+// crq: publish = what clients see on the report's link (layout, month, note).
+// Owners and admins, like sharing.
+router.post('/:workspaceNumber/report-designs/:designId/publish', rwr, rp('members', 'manage'), reportDesignController.publishDesign);
+// crq: one stable client link per report (design). Owners and admins.
+router.get('/:workspaceNumber/report-designs/:designId/share', rwr, rp('members', 'manage'), reportShareController.getDesignShare);
+router.post('/:workspaceNumber/report-designs/:designId/share', rwr, rp('members', 'manage'), reportShareController.createDesignShare);
+router.patch('/:workspaceNumber/report-designs/:designId/share', rwr, rp('members', 'manage'), reportShareController.updateDesignShare);
+router.delete('/:workspaceNumber/report-designs/:designId/share', rwr, rp('members', 'manage'), reportShareController.revokeDesignShare);
+router.post('/:workspaceNumber/report-designs/:designId/share/restore', rwr, rp('members', 'manage'), reportShareController.restoreDesignShare);
 
 // Agency templates (Report Builder v2): org-wide layouts reached through any
 // workspace of the org (the org is the live req.workspace.organizationId).

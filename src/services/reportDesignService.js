@@ -25,6 +25,7 @@
 const crypto = require('crypto');
 const mongoose = require('mongoose');
 const ReportDesign = require('../models/ReportDesign');
+const ReportSnapshot = require('../models/ReportSnapshot');
 const OrgReportTemplate = require('../models/OrgReportTemplate');
 const SPEC = require('../config/reportWidgetSpec.json');
 
@@ -500,7 +501,100 @@ function preCanvasDoc(doc) {
  * listDesigns works out local edits for linked designs).
  */
 const SUMMARY_PROJECTION =
-  'name templateKey isDefault version createdAt updatedAt doc.format doc.pages.id orgTemplateId orgTemplateDocVersion';
+  'name templateKey isDefault version createdAt updatedAt doc.format doc.pages.id orgTemplateId orgTemplateDocVersion ' +
+  'noteSync published.period published.at published.version templateUndo.toVersion templateUndo.at';
+
+// ─── Notes, publish state (crq C3/C4, H3) ───────────────────────
+
+/** Max characters of a report note (same cap as the shared month note). */
+const NOTE_MAX = 1500;
+const PERIOD_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+function isValidPeriod(period) {
+  return typeof period === 'string' && PERIOD_RE.test(period);
+}
+
+/** 'YYYY-MM' of `now` (UTC), the month in progress. */
+function _currentPeriod(now = new Date()) {
+  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+/** True when the month has not started yet (UTC). */
+function isFuturePeriod(period, now = new Date()) {
+  return isValidPeriod(period) && period > _currentPeriod(now);
+}
+
+/** '2026-11' -> 'November 2026'. */
+function periodLabel(period) {
+  if (!isValidPeriod(period)) return String(period || '');
+  const [y, m] = period.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, 1)).toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+}
+
+/** A design's own notes as a clean { period: text } map (valid periods, non-empty strings). */
+function _cleanNotes(notes) {
+  const out = {};
+  if (!notes || typeof notes !== 'object' || Array.isArray(notes)) return out;
+  for (const [period, text] of Object.entries(notes)) {
+    if (isValidPeriod(period) && typeof text === 'string' && text !== '') out[period] = text;
+  }
+  return out;
+}
+
+/** noteSync as it applies: absent (a design from before per-report notes) = true. */
+function _noteSyncOf(design) {
+  return !design || design.noteSync !== false;
+}
+
+/**
+ * The note a design shows for `period` (sync, pure): the workspace's shared
+ * month note (snapshot.data.commentary) while noteSync is on or absent, else
+ * the design's own note for the month. '' when none. A null design (the
+ * classic layout) shows the shared note.
+ */
+function effectiveNote(design, period, snapshot) {
+  if (_noteSyncOf(design)) {
+    const c = snapshot && snapshot.data ? snapshot.data.commentary : null;
+    return typeof c === 'string' ? c : '';
+  }
+  const notes = design.notes && typeof design.notes === 'object' && !Array.isArray(design.notes) ? design.notes : {};
+  const own = isValidPeriod(period) && _hasOwn(notes, period) ? notes[period] : null;
+  return typeof own === 'string' ? own : '';
+}
+
+function _iso(d) {
+  if (!d) return null;
+  const t = new Date(d);
+  return Number.isFinite(t.getTime()) ? t.toISOString() : null;
+}
+
+/**
+ * The API `published` of a design, or null. `doc` (the design's sanitized
+ * doc, full designs only) adds the published note and layoutChanged (the
+ * client-visible pages differ from what was published).
+ */
+function _serializePublished(published, doc) {
+  if (!published || typeof published !== 'object' || !isValidPeriod(published.period)) return null;
+  const out = {
+    period: published.period,
+    at: _iso(published.at),
+    version: typeof published.version === 'number' ? published.version : 1,
+  };
+  if (doc) {
+    out.note = typeof published.note === 'string' ? published.note : '';
+    out.layoutChanged = publicSignature(doc) !== publicSignature(published.doc);
+  }
+  return out;
+}
+
+/** The API `templateUndo`: { toVersion, at } while an undo is possible, else null. */
+function _serializeTemplateUndo(d) {
+  const u = d && d.templateUndo;
+  if (!u || typeof u !== 'object' || !Number.isInteger(u.toVersion)) return null;
+  const version = typeof d.version === 'number' ? d.version : 1;
+  if (u.toVersion !== version) return null;
+  return { toVersion: u.toVersion, at: _iso(u.at) };
+}
 
 /**
  * Format and page count of a stored doc WITHOUT sanitizing it (works on a
@@ -552,8 +646,16 @@ function _serializeLink(d, localEdits) {
  * `orgTemplate` is the agency-template link or null. With the doc, its
  * localEdits is computed from the stored doc; a summary carries it only when
  * the caller passes `localEdits` (listDesigns does, for linked designs).
+ *
+ * crq: every design carries noteSync (absent = true), published
+ * ({ period, at, version } | null; full designs add note and layoutChanged)
+ * and templateUndo ({ toVersion, at } | null, only while an undo is
+ * possible; summaries too since wave 2, so the Reports home card can offer
+ * "Undo update"). Full designs add notes ({ period: text }). `share`
+ * (summaries, from listDesigns) is the design link's { active, expiresAt,
+ * hasPassword } | null.
  */
-function serializeDesign(d, { withDoc = false, localEdits } = {}) {
+function serializeDesign(d, { withDoc = false, localEdits, share } = {}) {
   const raw = d && d.doc && typeof d.doc === 'object' && !Array.isArray(d.doc) ? d.doc : null;
   let doc = null;
   let format;
@@ -576,8 +678,15 @@ function serializeDesign(d, { withDoc = false, localEdits } = {}) {
     createdAt: d.createdAt || null,
     updatedAt: d.updatedAt || null,
     orgTemplate: _serializeLink(d, withDoc && d.orgTemplateId ? hasLocalEdits(d) : localEdits),
+    noteSync: _noteSyncOf(d),
+    published: _serializePublished(d.published, withDoc ? doc : null),
+    templateUndo: _serializeTemplateUndo(d),
   };
-  if (withDoc) out.doc = doc;
+  if (withDoc) {
+    out.notes = _cleanNotes(d.notes);
+    out.doc = doc;
+  }
+  if (share !== undefined) out.share = share;
   return out;
 }
 
@@ -639,16 +748,69 @@ async function loadOrgTemplate(organizationId, templateId) {
   return t;
 }
 
-/** The three link fields of a design synced to `template` with `doc`. */
-function _linkFields(template, doc) {
+/** Every block id of a sanitized doc, in doc order. */
+function _blockIds(doc) {
+  const out = [];
+  for (const p of doc && Array.isArray(doc.pages) ? doc.pages : []) {
+    for (const b of Array.isArray(p.blocks) ? p.blocks : []) out.push(b.id);
+  }
+  return out;
+}
+
+/**
+ * { blockId: sha1 } of a sanitized doc's blocks (crq wave 2): each block
+ * hashed like docSignature hashes a doc, i.e. its JSON as sanitizeDoc writes
+ * it (fixed key order: id, type, position, size, props, then the flags). The
+ * page it sits on is not part of it. `onlyIds` (optional) keeps those ids
+ * only. Built with Object.fromEntries so every valid id (even "__proto__")
+ * is an own key; read it with _baseSig.
+ */
+function blockSignatures(doc, onlyIds = null) {
+  const keep = Array.isArray(onlyIds) ? new Set(onlyIds) : null;
+  const entries = [];
+  for (const p of doc && Array.isArray(doc.pages) ? doc.pages : []) {
+    for (const b of Array.isArray(p.blocks) ? p.blocks : []) {
+      if (!keep || keep.has(b.id)) entries.push([b.id, docSignature(b)]);
+    }
+  }
+  return Object.fromEntries(entries);
+}
+
+function _isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+/** The stored sync signature of block `id`, or null (unknown). */
+function _baseSig(sigs, id) {
+  if (!_isPlainObject(sigs) || !_hasOwn(sigs, id)) return null;
+  return typeof sigs[id] === 'string' ? sigs[id] : null;
+}
+
+/**
+ * The link fields of a design synced to `template` with `doc` (the doc
+ * written). `templateDoc` (default `doc`) is the template's sanitized doc
+ * at this sync: its block ids are kept (orgTemplateBlockIds), so the next
+ * keepLocal update can tell a block the agency added in the report from one
+ * the template has since removed, and so are its block signatures
+ * (orgTemplateBlockSigs), so it can tell who changed a template widget since.
+ */
+function _linkFields(template, doc, templateDoc = doc) {
   return {
     orgTemplateId: template._id,
     orgTemplateDocVersion: Number.isInteger(template.docVersion) ? template.docVersion : 1,
     orgTemplateDocSig: docSignature(doc),
+    orgTemplateBlockIds: _blockIds(templateDoc),
+    orgTemplateBlockSigs: blockSignatures(templateDoc),
   };
 }
 
-const UNLINKED = { orgTemplateId: null, orgTemplateDocVersion: null, orgTemplateDocSig: null };
+const UNLINKED = {
+  orgTemplateId: null,
+  orgTemplateDocVersion: null,
+  orgTemplateDocSig: null,
+  orgTemplateBlockIds: null,
+  orgTemplateBlockSigs: null,
+};
 
 /**
  * Unlink every design from a template (template deleted). No version bump and
@@ -720,7 +882,36 @@ async function listDesigns(workspaceId) {
       .lean();
     for (const l of linked) edits.set(String(l._id), hasLocalEdits(l));
   }
-  return rows.map((d) => serializeDesign(d, d.orgTemplateId ? { localEdits: edits.get(String(d._id)) } : {}));
+  const shares = rows.length > 0 ? await _designShareSummaries(workspaceId) : new Map();
+  return rows.map((d) => {
+    const id = String(d._id);
+    const opts = { share: _shareSummary(shares.get(id)) };
+    if (d.orgTemplateId) opts.localEdits = edits.get(id);
+    return serializeDesign(d, opts);
+  });
+}
+
+/**
+ * The workspace's design links (A1: reportService.designShareSummaries ->
+ * Map<designId, { active, expiresAt, hasPassword }>). Required lazily
+ * (reportService requires this module). A failed lookup never fails the
+ * list: the cards then show no link state (logged).
+ */
+async function _designShareSummaries(workspaceId) {
+  try {
+    const reportService = require('./reportService');
+    if (typeof reportService.designShareSummaries !== 'function') return new Map();
+    const map = await reportService.designShareSummaries(workspaceId);
+    return map instanceof Map ? map : new Map();
+  } catch (err) {
+    console.error('[report-designs] design link summaries failed:', err && err.message);
+    return new Map();
+  }
+}
+
+function _shareSummary(s) {
+  if (!s || typeof s !== 'object') return null;
+  return { active: s.active === true, expiresAt: _iso(s.expiresAt), hasPassword: s.hasPassword === true };
 }
 
 async function getDesign(workspaceId, designId) {
@@ -773,6 +964,9 @@ async function createDesign({
     doc: clean,
     isDefault: false,
     version: 1,
+    // crq C4: a new report keeps its own note per month.
+    noteSync: false,
+    notes: {},
     createdBy: userId || null,
     updatedBy: userId || null,
   });
@@ -812,6 +1006,9 @@ async function createDesignFromOrgTemplate({
     isDefault: false,
     version: 1,
     ..._linkFields(template, clean),
+    // crq C4: own note per month (the bulk apply creates through here too).
+    noteSync: false,
+    notes: {},
     applyId: typeof applyId === 'string' ? applyId : null,
     createdBy: userId || null,
     updatedBy: userId || null,
@@ -835,23 +1032,73 @@ async function updateFromTemplate(workspaceId, organizationId, designId, input =
   const body = input && typeof input === 'object' ? input : {};
   const { version } = body;
   if (!Number.isInteger(version)) throw _error(400, 'version must be an integer');
+  if (body.keepLocal !== undefined && typeof body.keepLocal !== 'boolean') {
+    throw _error(400, 'keepLocal must be true or false');
+  }
+  if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+    throw _error(400, 'dryRun must be true or false');
+  }
+  if (body.resultSig !== undefined && typeof body.resultSig !== 'string') {
+    throw _error(400, 'resultSig must be a string');
+  }
+  // crq C5: keep what the agency added in this report unless told not to.
+  const keepLocal = body.keepLocal !== false;
   if (!_isId(workspaceId) || !_isId(designId)) throw _notFound();
 
   const current = await ReportDesign.findOne({ _id: designId, workspaceId })
-    .select('orgTemplateId version')
+    .select('orgTemplateId orgTemplateDocVersion orgTemplateDocSig orgTemplateBlockIds orgTemplateBlockSigs version doc')
     .lean();
   if (!current) throw _notFound();
   if (!current.orgTemplateId) throw _templateGone();
   const template = await loadOrgTemplate(organizationId, current.orgTemplateId);
-  const clean = sanitizeDoc(template.doc);
+  const templateDoc = sanitizeDoc(template.doc);
+  const currentDoc = sanitizeDoc(current.doc);
+  // The preview and the write run this same merge on the same inputs, and
+  // the counts are taken on `clean`, the exact doc the write stores.
+  const merged = mergeKeepLocal(templateDoc, currentDoc, current.orgTemplateBlockIds, current.orgTemplateBlockSigs, { keepLocal });
+  const clean = sanitizeDoc(merged.doc);
   if (docTooLarge(clean)) throw _tooLargeError();
+  const resultSig = docSignature(clean);
+
+  if (body.dryRun === true) {
+    // The preview compares against the version the client holds.
+    if (current.version !== version) throw _versionConflict(current.version);
+    return { preview: { ...templateUpdatePreview(currentDoc, clean, merged), resultSig } };
+  }
+  if (body.resultSig !== undefined) {
+    // crq wave 2: the client sends back the preview's resultSig, so the
+    // update writes exactly the doc it previewed. The design is pinned by
+    // its version; a template edited (or a design re-linked) since the
+    // preview answers 409 template_changed and nothing is written.
+    if (current.version !== version) throw _versionConflict(current.version);
+    if (body.resultSig !== resultSig) throw _templateChanged();
+  }
 
   const updated = await ReportDesign.findOneAndUpdate(
     // The link is part of the filter: a design re-linked or unlinked since
     // it was read is not overwritten with the wrong template.
     { _id: designId, workspaceId, version, orgTemplateId: current.orgTemplateId },
     {
-      $set: { doc: clean, ..._linkFields(template, clean), updatedBy: userId || null },
+      $set: {
+        doc: clean,
+        ..._linkFields(template, clean, templateDoc),
+        // The state before this update, for "Undo" (crq C5): the stored doc
+        // as it was (so its old sync signature still matches) and the link.
+        templateUndo: {
+          doc: current.doc,
+          linkFields: {
+            orgTemplateId: current.orgTemplateId,
+            orgTemplateDocVersion: Number.isInteger(current.orgTemplateDocVersion) ? current.orgTemplateDocVersion : null,
+            orgTemplateDocSig: typeof current.orgTemplateDocSig === 'string' ? current.orgTemplateDocSig : null,
+            orgTemplateBlockIds: Array.isArray(current.orgTemplateBlockIds) ? current.orgTemplateBlockIds : null,
+            orgTemplateBlockSigs: _isPlainObject(current.orgTemplateBlockSigs) ? current.orgTemplateBlockSigs : null,
+          },
+          fromVersion: version,
+          toVersion: version + 1,
+          at: new Date(),
+        },
+        updatedBy: userId || null,
+      },
       $inc: { version: 1 },
     },
     { new: true }
@@ -862,16 +1109,221 @@ async function updateFromTemplate(workspaceId, organizationId, designId, input =
     if (!now) throw _notFound();
     // Same version but no link: the template was deleted meanwhile.
     if (now.version === version && !now.orgTemplateId) throw _templateGone();
-    const err = _error(
-      409,
-      'This design changed in another tab. Reload to see the latest version.',
-      'version_conflict'
-    );
-    err.version = now.version;
-    throw err;
+    throw _versionConflict(now.version);
   }
   if (await _unlinkIfTemplateGone(template._id)) Object.assign(updated, UNLINKED);
   return serializeDesign(updated, { withDoc: true });
+}
+
+function _versionConflict(version) {
+  const err = _error(409, 'This design changed in another tab. Reload to see the latest version.', 'version_conflict');
+  err.version = typeof version === 'number' ? version : 1;
+  return err;
+}
+
+function _templateChanged() {
+  return _error(409, 'The template changed since you reviewed this update. Review it again.', 'template_changed');
+}
+
+/**
+ * "Update from template" (crq C5, wave 2). The result is the template doc
+ * (its theme, format and pages win).
+ *
+ * A block of BOTH docs (a template widget) is compared with its signature
+ * at the design's last sync (`baseSigs`, orgTemplateBlockSigs; see
+ * blockSignatures): designChanged = the design's block differs from it,
+ * templateChanged = the template's block differs from it.
+ *   - design not changed                -> the template's version
+ *   - design changed, keepLocal         -> the design's version, in the
+ *     template block's place (localEditKept; a conflict as well when the
+ *     template changed it too)
+ *   - design changed, keepLocal false   -> the template's version
+ *     (localEditReplaced)
+ *   - no signature for it (a link made before wave 2) -> the template's
+ *     version; an unknownEdit when the two differ (nobody can tell who
+ *     changed it)
+ *
+ * With keepLocal, every block of the design that is LOCAL is then appended:
+ * to the page with the same id when the template has it, else on a copy of
+ * the design's page holding only its local blocks, appended at the end. A
+ * block is local when its id is not anywhere in the template doc and, when
+ * known (`baseBlockIds`: the template's block ids at the design's last
+ * sync), was not a template block then either: a widget the template has
+ * since removed is not kept. Without keepLocal the result is the template
+ * doc as it is.
+ *
+ * Both docs are sanitized; the caller sanitizes the result again (caps, ids).
+ * Returns { doc, localBlockIds, localPageIds, keptEditIds, replacedEditIds,
+ * conflictIds, unknownEditIds } (block ids; the preview counts those that
+ * survive in the written doc).
+ */
+function mergeKeepLocal(templateDoc, designDoc, baseBlockIds = null, baseSigs = null, { keepLocal = true } = {}) {
+  const templateIds = new Set(_blockIds(templateDoc));
+  const base = new Set(Array.isArray(baseBlockIds) ? baseBlockIds : []);
+  const designBlocks = new Map();
+  for (const p of designDoc.pages) for (const b of p.blocks) designBlocks.set(b.id, b);
+
+  const keptEditIds = [];
+  const replacedEditIds = [];
+  const conflictIds = [];
+  const unknownEditIds = [];
+  const resolve = (tb) => {
+    const db = designBlocks.get(tb.id);
+    if (!db) return tb;
+    const designSig = docSignature(db);
+    const templateSig = docSignature(tb);
+    const baseSig = _baseSig(baseSigs, tb.id);
+    if (baseSig === null) {
+      if (designSig !== templateSig) unknownEditIds.push(tb.id);
+      return tb;
+    }
+    if (designSig === baseSig) return tb;
+    if (!keepLocal) {
+      replacedEditIds.push(tb.id);
+      return tb;
+    }
+    keptEditIds.push(tb.id);
+    if (templateSig !== baseSig) conflictIds.push(tb.id);
+    return db;
+  };
+  const pages = templateDoc.pages.map((p) => ({ ...p, blocks: p.blocks.map(resolve) }));
+  const edits = { keptEditIds, replacedEditIds, conflictIds, unknownEditIds };
+  if (!keepLocal) return { doc: { ...templateDoc, pages }, localBlockIds: [], localPageIds: [], ...edits };
+
+  const pageById = new Map(pages.map((p) => [p.id, p]));
+  const localBlockIds = [];
+  const localPageIds = [];
+  for (const page of designDoc.pages) {
+    const local = page.blocks.filter((b) => !templateIds.has(b.id) && !base.has(b.id));
+    if (local.length === 0) continue;
+    const target = pageById.get(page.id);
+    if (target) {
+      target.blocks.push(...local);
+    } else {
+      const copy = { ...page, blocks: local };
+      pages.push(copy);
+      pageById.set(page.id, copy);
+      localPageIds.push(page.id);
+    }
+    for (const b of local) localBlockIds.push(b.id);
+  }
+  return { doc: { ...templateDoc, pages }, localBlockIds, localPageIds, ...edits };
+}
+
+/**
+ * What an update would change, comparing the design's current doc with the
+ * doc that would be written (both sanitized): pages and blocks by id
+ * (blocksUpdated: same id, anything different, including a move), theme and
+ * format. localBlocksKept / localPagesKept: the local blocks and pages the
+ * merge kept that survive in the written doc (0 without keepLocal; the
+ * removed counts then include them).
+ * Wave 2, the agency's edits to template widgets (see mergeKeepLocal), each
+ * counting blocks of the written doc: localEditsKept (the report's version
+ * stays), localEditsReplaced (keepLocal false: the template's version
+ * replaces it), conflicts (kept although the template changed it too; also
+ * in localEditsKept) and unknownEdits (a link from before wave 2: the
+ * template's version replaces a block that differs, nobody can tell who
+ * changed it).
+ */
+function templateUpdatePreview(currentDoc, nextDoc, merged = {}) {
+  const blocksOf = (doc) => {
+    const m = new Map();
+    for (const p of doc.pages) for (const b of p.blocks) m.set(b.id, { page: p.id, json: JSON.stringify(b) });
+    return m;
+  };
+  const curPages = new Set(currentDoc.pages.map((p) => p.id));
+  const nextPages = new Set(nextDoc.pages.map((p) => p.id));
+  const cur = blocksOf(currentDoc);
+  const next = blocksOf(nextDoc);
+  let blocksUpdated = 0;
+  let blocksAdded = 0;
+  for (const [id, b] of next) {
+    const was = cur.get(id);
+    if (!was) blocksAdded += 1;
+    else if (was.json !== b.json || was.page !== b.page) blocksUpdated += 1;
+  }
+  let blocksRemoved = 0;
+  for (const id of cur.keys()) if (!next.has(id)) blocksRemoved += 1;
+  const written = (ids) => (Array.isArray(ids) ? ids : []).filter((id) => next.has(id)).length;
+  return {
+    pagesAdded: [...nextPages].filter((id) => !curPages.has(id)).length,
+    pagesRemoved: [...curPages].filter((id) => !nextPages.has(id)).length,
+    blocksUpdated,
+    blocksAdded,
+    blocksRemoved,
+    localBlocksKept: written(merged.localBlockIds),
+    localPagesKept: (merged.localPageIds || []).filter((id) => nextPages.has(id)).length,
+    themeChanged: JSON.stringify(currentDoc.theme) !== JSON.stringify(nextDoc.theme),
+    formatChanged: currentDoc.format !== nextDoc.format,
+    localEditsKept: written(merged.keptEditIds),
+    localEditsReplaced: written(merged.replacedEditIds),
+    conflicts: written(merged.conflictIds),
+    unknownEdits: written(merged.unknownEditIds),
+  };
+}
+
+function _undoUnavailable() {
+  return _error(409, 'This update can no longer be undone.', 'undo_unavailable');
+}
+
+/**
+ * Undo the last "Update from template" (crq C5): restores the doc and the
+ * link fields stored in templateUndo, bumps the version and clears the
+ * record. Allowed only while nothing else was saved since: the body's
+ * `version`, templateUndo.toVersion and the stored version are all equal,
+ * and the design is still linked to the same template (or was unlinked by
+ * its deletion meanwhile; it is unlinked again after the write). Otherwise
+ * 409 undo_unavailable.
+ */
+async function undoTemplateUpdate(workspaceId, designId, input = {}, userId = null) {
+  const body = input && typeof input === 'object' ? input : {};
+  const { version } = body;
+  if (!Number.isInteger(version)) throw _error(400, 'version must be an integer');
+  if (!_isId(workspaceId) || !_isId(designId)) throw _notFound();
+
+  const d = await ReportDesign.findOne({ _id: designId, workspaceId }).select('version templateUndo orgTemplateId').lean();
+  if (!d) throw _notFound();
+  const u = d.templateUndo;
+  const link = u && u.linkFields && typeof u.linkFields === 'object' ? u.linkFields : null;
+  if (
+    !u || !link || !Number.isInteger(u.toVersion) ||
+    u.toVersion !== version || d.version !== version ||
+    !u.doc || typeof u.doc !== 'object' || Array.isArray(u.doc)
+  ) {
+    throw _undoUnavailable();
+  }
+  const oldTemplateId = link.orgTemplateId || null;
+  if (d.orgTemplateId && String(d.orgTemplateId) !== String(oldTemplateId)) throw _undoUnavailable();
+
+  const restored = await ReportDesign.findOneAndUpdate(
+    {
+      _id: designId,
+      workspaceId,
+      version,
+      'templateUndo.toVersion': version,
+      orgTemplateId: { $in: [null, oldTemplateId] },
+    },
+    {
+      $set: {
+        doc: u.doc,
+        orgTemplateId: oldTemplateId,
+        orgTemplateDocVersion: Number.isInteger(link.orgTemplateDocVersion) ? link.orgTemplateDocVersion : null,
+        orgTemplateDocSig: typeof link.orgTemplateDocSig === 'string' ? link.orgTemplateDocSig : null,
+        orgTemplateBlockIds: Array.isArray(link.orgTemplateBlockIds) ? link.orgTemplateBlockIds : null,
+        orgTemplateBlockSigs: _isPlainObject(link.orgTemplateBlockSigs) ? link.orgTemplateBlockSigs : null,
+        templateUndo: null,
+        updatedBy: userId || null,
+      },
+      $inc: { version: 1 },
+    },
+    { new: true }
+  ).lean();
+  if (!restored) {
+    if (!(await ReportDesign.exists({ _id: designId, workspaceId }))) throw _notFound();
+    throw _undoUnavailable();
+  }
+  if (oldTemplateId && (await _unlinkIfTemplateGone(oldTemplateId))) Object.assign(restored, UNLINKED);
+  return serializeDesign(restored, { withDoc: true });
 }
 
 /**
@@ -881,6 +1333,9 @@ async function updateFromTemplate(workspaceId, organizationId, designId, input =
  * never none. No version bump and no updatedAt change on the others: the
  * flag is not a layout edit, and bumping would hand an open editor on another
  * design a false conflict.
+ * crq wave 2: a report with its own notes then gets the shared note of each
+ * month where its own note is empty (_fillEmptyNotesForEmail). Returns how
+ * many months that filled.
  */
 async function setDefault(workspaceId, designId) {
   await ReportDesign.updateMany(
@@ -893,6 +1348,47 @@ async function setDefault(workspaceId, designId) {
     { $set: { isDefault: true } },
     { timestamps: false }
   );
+  return _fillEmptyNotesForEmail(workspaceId, designId);
+}
+
+/**
+ * A report with its own notes (noteSync false) that becomes the monthly
+ * email design (crq wave 2): for every month that has a snapshot with a
+ * shared note, an EMPTY own note is set to it, so the next email does not
+ * silently go out without the note the classic layout would have sent. An
+ * own note is never overwritten (each month is written only while it is
+ * still empty, so a note saved meanwhile wins), and nothing happens once
+ * sync is on (a synced report shows the shared note anyway). No version
+ * bump, no updatedAt change. Best effort: the switch has landed, so a
+ * failure is logged, never thrown. Returns how many months it filled.
+ */
+async function _fillEmptyNotesForEmail(workspaceId, designId) {
+  try {
+    const own = await ReportDesign.exists({ _id: designId, workspaceId, noteSync: false });
+    if (!own) return 0;
+    const snapshots = await ReportSnapshot.find({ workspaceId, 'data.commentary': { $nin: [null, ''] } })
+      .select('period data.commentary')
+      .lean();
+    const ops = [];
+    for (const s of snapshots) {
+      const text = s && s.data && typeof s.data.commentary === 'string' ? s.data.commentary.slice(0, NOTE_MAX) : '';
+      if (!isValidPeriod(s.period) || text === '') continue;
+      const key = `notes.${s.period}`;
+      ops.push({
+        updateOne: {
+          filter: { _id: designId, workspaceId, noteSync: false, $or: [{ [key]: { $exists: false } }, { [key]: null }, { [key]: '' }] },
+          update: { $set: { [key]: text } },
+          timestamps: false,
+        },
+      });
+    }
+    if (ops.length === 0) return 0;
+    const res = await ReportDesign.bulkWrite(ops, { ordered: false });
+    return res && typeof res.modifiedCount === 'number' ? res.modifiedCount : 0;
+  } catch (err) {
+    console.error(`[report-designs] filling the empty notes of monthly design ${String(designId)} failed:`, err && err.message);
+    return 0;
+  }
 }
 
 /**
@@ -926,6 +1422,9 @@ async function updateDesign(workspaceId, designId, input = {}, userId = null) {
   if (body.isDefault !== undefined && typeof body.isDefault !== 'boolean') {
     throw _error(400, 'isDefault must be true or false');
   }
+  if (body.noteSync !== undefined && typeof body.noteSync !== 'boolean') {
+    throw _error(400, 'noteSync must be true or false');
+  }
   if (body.doc !== undefined) {
     // A PATCH replaces the stored layout, so a doc that is not an object
     // (null, a string) is refused rather than normalized into an empty
@@ -938,7 +1437,7 @@ async function updateDesign(workspaceId, designId, input = {}, userId = null) {
     if (docTooLarge(clean)) throw _tooLargeError();
     $set.doc = clean;
   }
-  if ($set.name === undefined && $set.doc === undefined && body.isDefault === undefined) {
+  if ($set.name === undefined && $set.doc === undefined && body.isDefault === undefined && body.noteSync === undefined) {
     throw _error(400, 'Nothing to update');
   }
   if (!_isId(workspaceId) || !_isId(designId)) throw _notFound();
@@ -946,22 +1445,38 @@ async function updateDesign(workspaceId, designId, input = {}, userId = null) {
   $set.updatedBy = userId || null;
 
   if ($set.name === undefined && $set.doc === undefined) {
-    // Flag only: no version filter, no $inc. This write is also the
-    // existence check, and it runs BEFORE setDefault: setDefault clears the
-    // other defaults first, so an id that is not in this workspace must
-    // never reach it.
-    const flagged = await ReportDesign.findOneAndUpdate(
-      { _id: designId, workspaceId },
-      { $set },
-      { new: true }
-    ).lean();
+    // Flag only (isDefault, noteSync): no version filter, no $inc. This
+    // write is also the existence check, and it runs BEFORE setDefault:
+    // setDefault clears the other defaults first, so an id that is not in
+    // this workspace must never reach it.
+    // A noteSync-only PATCH writes nothing else (no updatedAt change, so the
+    // Reports home order stays); _setNoteSync is then the existence check.
+    let flagged = null;
+    if (body.isDefault !== undefined) {
+      flagged = await ReportDesign.findOneAndUpdate(
+        { _id: designId, workspaceId },
+        { $set },
+        { new: true }
+      ).lean();
+      if (!flagged) throw _notFound();
+    }
+    if (body.noteSync !== undefined) {
+      if (!(await _setNoteSync(workspaceId, designId, body.noteSync))) throw _notFound();
+      flagged = (await ReportDesign.findOne({ _id: designId, workspaceId }).lean()) || flagged;
+    }
     if (!flagged) throw _notFound();
     if (body.isDefault === true) {
-      await setDefault(workspaceId, designId);
+      // Re-read when own notes were filled for the monthly email (wave 2).
+      if ((await setDefault(workspaceId, designId)) > 0) {
+        flagged = (await ReportDesign.findOne({ _id: designId, workspaceId }).lean()) || flagged;
+      }
       flagged.isDefault = true;
     }
     return serializeDesign(flagged, { withDoc: true });
   }
+  // A layout write ends the "Undo" of a template update (it needs the
+  // version the update wrote, so it is no longer possible anyway).
+  $set.templateUndo = null;
 
   if ($set.doc !== undefined && !writerKeepsCanvas(body.doc, body.editorSchema)) {
     // Maybe an editor from before the canvas upgrade: refuse a save that
@@ -992,21 +1507,277 @@ async function updateDesign(workspaceId, designId, input = {}, userId = null) {
     throw err;
   }
 
+  let out = updated;
+  if (body.noteSync !== undefined) {
+    // Not a layout edit: applied after the versioned write, like the flag.
+    await _setNoteSync(workspaceId, designId, body.noteSync);
+    out = (await ReportDesign.findOne({ _id: designId, workspaceId }).lean()) || updated;
+  }
   if (body.isDefault === true) {
-    await setDefault(workspaceId, designId);
-    updated.isDefault = true;
+    if ((await setDefault(workspaceId, designId)) > 0) {
+      out = (await ReportDesign.findOne({ _id: designId, workspaceId }).lean()) || out;
+    }
+    out.isDefault = true;
+  }
+  return serializeDesign(out, { withDoc: true });
+}
+
+/**
+ * Turn a design's note sync on or off (crq C4). No version bump and no
+ * updatedAt change: it is not a layout edit. Turning it OFF from on (or
+ * absent, a legacy design) makes the own notes what the report showed while
+ * synced (_copySharedNotes), so nothing a client sees changes. Turning it ON
+ * keeps the own notes (stored, not shown). Returns false when the design is
+ * gone.
+ */
+async function _setNoteSync(workspaceId, designId, sync) {
+  const prev = await ReportDesign.findOneAndUpdate(
+    { _id: designId, workspaceId },
+    { $set: { noteSync: sync } },
+    { new: false, timestamps: false, projection: { noteSync: 1, notes: 1 } }
+  ).lean();
+  if (!prev) return false;
+  if (sync === false && prev.noteSync !== false) await _copySharedNotes(workspaceId, designId, prev.notes);
+  return true;
+}
+
+/**
+ * Sync was just turned off (crq wave 2): for EVERY month that has a
+ * snapshot, the own note becomes that month's shared note (the key is
+ * removed when the shared note is empty), so the report shows exactly what
+ * it showed while synced. An older own note typed before sync was turned on
+ * never comes back. Months without a snapshot keep their own notes.
+ * Race-safe: `prevNotes` are the own notes read by the switch's own write,
+ * and each month is written only while its own note is still that value and
+ * sync is still off, so an own note saved in another tab right after the
+ * switch wins.
+ */
+async function _copySharedNotes(workspaceId, designId, prevNotes) {
+  const before = _isPlainObject(prevNotes) ? prevNotes : {};
+  const snapshots = await ReportSnapshot.find({ workspaceId }).select('period data.commentary').lean();
+  const ops = [];
+  for (const s of snapshots) {
+    if (!s || !isValidPeriod(s.period)) continue;
+    const text = s.data && typeof s.data.commentary === 'string' ? s.data.commentary.slice(0, NOTE_MAX) : '';
+    const had = _hasOwn(before, s.period) && before[s.period] !== null && before[s.period] !== undefined;
+    if (text === '' ? !had : had && before[s.period] === text) continue; // already what it showed
+    const key = `notes.${s.period}`;
+    ops.push({
+      updateOne: {
+        // null matches a missing key too.
+        filter: { _id: designId, workspaceId, noteSync: false, [key]: had ? before[s.period] : null },
+        update: text === '' ? { $unset: { [key]: '' } } : { $set: { [key]: text } },
+        timestamps: false,
+      },
+    });
+  }
+  if (ops.length > 0) await ReportDesign.bulkWrite(ops, { ordered: false });
+}
+
+function _needsAdmin() {
+  return _error(
+    403,
+    'Only owners and admins can delete a report that has a client link or sends the monthly email.',
+    'needs_admin'
+  );
+}
+
+/**
+ * True when the design has a live client link (A1:
+ * reportService.designShareSummaries, active). Required lazily
+ * (reportService requires this module). A failing lookup throws: a delete
+ * is never let through on a guess.
+ */
+async function _hasLiveDesignLink(workspaceId, designId) {
+  const reportService = require('./reportService');
+  if (typeof reportService.designShareSummaries !== 'function') return false;
+  const map = await reportService.designShareSummaries(workspaceId);
+  const s = map instanceof Map ? map.get(String(designId)) : null;
+  return Boolean(s && s.active === true);
+}
+
+/**
+ * Deletes the design; returns { id, name, isDefault } of what was removed.
+ * crq wave 2: `canDeleteProtected` false (a caller without members:manage,
+ * e.g. an editor) may delete only a design that has no live client link and
+ * is not the monthly email design; otherwise 403 needs_admin. The delete
+ * itself then also requires isDefault to still be off, so a design made the
+ * monthly design meanwhile is not deleted (403 as well).
+ */
+async function deleteDesign(workspaceId, designId, { canDeleteProtected = true } = {}) {
+  if (!_isId(workspaceId) || !_isId(designId)) throw _notFound();
+  const filter = { _id: designId, workspaceId };
+  if (canDeleteProtected !== true) {
+    const d = await ReportDesign.findOne(filter).select('isDefault').lean();
+    if (!d) throw _notFound();
+    if (d.isDefault === true || (await _hasLiveDesignLink(workspaceId, designId))) throw _needsAdmin();
+    filter.isDefault = { $ne: true };
+  }
+  const removed = await ReportDesign.findOneAndDelete(filter)
+    .select('name isDefault')
+    .lean();
+  if (!removed) {
+    if (canDeleteProtected !== true && (await ReportDesign.exists({ _id: designId, workspaceId }))) throw _needsAdmin();
+    throw _notFound();
+  }
+  // crq H3: the design's client links stop working (soft revoke, A1). The
+  // public page already answers "report deleted" for a gone design, so a
+  // failure here is logged, never surfaced.
+  try {
+    const reportService = require('./reportService');
+    if (typeof reportService.revokeDesignShares === 'function') await reportService.revokeDesignShares(removed._id);
+  } catch (err) {
+    console.error(`[report-designs] revoking the links of deleted design ${String(removed._id)} failed:`, err && err.message);
+  }
+  return { id: String(removed._id), name: removed.name, isDefault: removed.isDefault === true };
+}
+
+// ─── Per-report notes and publishing (crq C3/C4, H3) ────────────
+
+/**
+ * Save a report's note for `period` (PUT notes/:period). `text` is trimmed,
+ * at most NOTE_MAX characters, '' clears. With the design's note sync on
+ * (or absent), the workspace's shared month note is written through
+ * reportService.updateCommentary (every synced report and the classic
+ * layout show it); a month without a snapshot is generated with the note.
+ * With sync off, only this design's notes[period] changes (no version bump,
+ * no updatedAt change: a note is not a layout edit).
+ * crq wave 2: `sync` (optional boolean) is the mode the note was typed in.
+ * When given and the design's mode differs (another tab switched "Same note
+ * in all reports"), nothing is written: 409 note_mode_changed with the
+ * current mode (err.sync). The own-note write is conditional on the mode,
+ * so a switch landing in between is caught too. The shared note lives on
+ * the snapshot, so a switch to own notes that lands WHILE it is written
+ * cannot be undone: it is re-checked after the write and answers the same
+ * 409 (the shared note was written, this report now shows its own note).
+ * Without `sync` the note follows the current mode (as before).
+ * Returns { note: { period, text, sync }, snapshot?, name } (snapshot only
+ * when the shared note was written).
+ */
+async function saveNote(workspaceId, designId, period, text, { now = new Date(), sync } = {}) {
+  if (!isValidPeriod(period)) throw _error(400, 'Invalid period: expected YYYY-MM');
+  if (isFuturePeriod(period, now)) throw _error(400, 'That month has not started yet.');
+  if (typeof text !== 'string') throw _error(400, 'text must be a string');
+  const clean = text.trim();
+  if (clean.length > NOTE_MAX) throw _error(400, `The note must be at most ${NOTE_MAX} characters.`);
+  if (sync !== undefined && typeof sync !== 'boolean') throw _error(400, 'sync must be true or false');
+  if (!_isId(workspaceId) || !_isId(designId)) throw _notFound();
+
+  // Two tries: the sync flag can flip between the read and the own-note write.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const d = await ReportDesign.findOne({ _id: designId, workspaceId }).select('name noteSync').lean();
+    if (!d) throw _notFound();
+    const mode = _noteSyncOf(d);
+    if (sync !== undefined && sync !== mode) throw _noteModeChanged(mode);
+    if (mode) {
+      const reportService = require('./reportService');
+      let snapshot = await reportService.updateCommentary(workspaceId, period, clean);
+      if (!snapshot) snapshot = await reportService.generateSnapshot(workspaceId, period, { commentary: clean });
+      if (sync === true) {
+        const after = await ReportDesign.findOne({ _id: designId, workspaceId }).select('noteSync').lean();
+        if (after && !_noteSyncOf(after)) throw _noteModeChanged(false);
+      }
+      return { note: { period, text: clean, sync: true }, snapshot, name: d.name };
+    }
+    const key = `notes.${period}`;
+    const written = await ReportDesign.updateOne(
+      { _id: designId, workspaceId, noteSync: false },
+      clean === '' ? { $unset: { [key]: '' } } : { $set: { [key]: clean } },
+      { timestamps: false }
+    );
+    if (written.matchedCount === 1) return { note: { period, text: clean, sync: false }, name: d.name };
+  }
+  throw _error(409, 'This report changed in another tab. Reload to see the latest version.', 'version_conflict');
+}
+
+/** 409 for a note typed in the other mode; err.sync = the design's mode now. */
+function _noteModeChanged(sync) {
+  const where = sync ? 'all reports' : 'this report only';
+  const err = _error(409, `This note changed to ${where} in another tab. Reload to see it.`, 'note_mode_changed');
+  err.sync = sync;
+  return err;
+}
+
+function _notGenerated(period) {
+  return _error(409, `Generate ${periodLabel(period)} before you publish it.`, 'not_generated');
+}
+
+/**
+ * Publish a design (POST publish, crq H3): its client link then shows this
+ * layout, `period`'s data and the design's effective note for that month,
+ * until the next publish. `version` must be the stored version (the editor
+ * flushes its autosave first): 409 version_conflict otherwise. The month
+ * must have a snapshot (409 not_generated) and must have started (400).
+ * No version bump and no updatedAt change. Returns the full design.
+ */
+async function publishDesign(workspaceId, designId, input = {}, userId = null, { now = new Date() } = {}) {
+  const body = input && typeof input === 'object' ? input : {};
+  const { version, period } = body;
+  if (!Number.isInteger(version)) throw _error(400, 'version must be an integer');
+  if (!isValidPeriod(period)) throw _error(400, 'Invalid period: expected YYYY-MM');
+  if (isFuturePeriod(period, now)) throw _error(400, 'That month has not started yet.');
+  if (!_isId(workspaceId) || !_isId(designId)) throw _notFound();
+
+  const d = await ReportDesign.findOne({ _id: designId, workspaceId }).select('version doc noteSync notes').lean();
+  if (!d) throw _notFound();
+  if (d.version !== version) throw _versionConflict(d.version);
+  const snapshot = await ReportSnapshot.findOne({ workspaceId, period }).select('_id data.commentary').lean();
+  if (!snapshot) throw _notGenerated(period);
+
+  const published = {
+    doc: sanitizeDoc(d.doc),
+    period,
+    note: effectiveNote(d, period, snapshot),
+    at: now,
+    by: userId || null,
+    version,
+  };
+  const updated = await ReportDesign.findOneAndUpdate(
+    { _id: designId, workspaceId, version },
+    { $set: { published } },
+    { new: true, timestamps: false }
+  ).lean();
+  if (!updated) {
+    const current = await ReportDesign.findOne({ _id: designId, workspaceId }).select('version').lean();
+    if (!current) throw _notFound();
+    throw _versionConflict(current.version);
   }
   return serializeDesign(updated, { withDoc: true });
 }
 
-/** Deletes the design; returns { id, name, isDefault } of what was removed. */
-async function deleteDesign(workspaceId, designId) {
-  if (!_isId(workspaceId) || !_isId(designId)) throw _notFound();
-  const removed = await ReportDesign.findOneAndDelete({ _id: designId, workspaceId })
-    .select('name isDefault')
-    .lean();
-  if (!removed) throw _notFound();
-  return { id: String(removed._id), name: removed.name, isDefault: removed.isDefault === true };
+/**
+ * The note a period share bound to `designId` shows for `period` (A1, the
+ * public link): the design's effective note, or null when the design is
+ * gone (tenant check: it must live in `workspaceId`).
+ */
+async function noteForShare(designId, workspaceId, period, snapshot) {
+  if (!_isId(designId) || !_isId(workspaceId)) return null;
+  const d = await ReportDesign.findOne({ _id: designId, workspaceId }).select('noteSync notes').lean();
+  if (!d) return null;
+  return effectiveNote(d, period, snapshot);
+}
+
+/**
+ * What a design link shows (A1): null when the design is gone (or in another
+ * workspace), { published: null } when it was never published, else
+ * { published: { doc, period, note, at } } with the doc made public like
+ * getDesignForShare (hidden blocks and editor labels removed, page names
+ * blanked).
+ */
+async function getPublishedForShare(designId, workspaceId) {
+  if (!_isId(designId) || !_isId(workspaceId)) return null;
+  const d = await ReportDesign.findOne({ _id: designId, workspaceId }).select('published').lean();
+  if (!d) return null;
+  const p = d.published;
+  if (!p || typeof p !== 'object' || !isValidPeriod(p.period)) return { published: null };
+  return {
+    published: {
+      doc: publicDoc(sanitizeDoc(p.doc)),
+      period: p.period,
+      note: typeof p.note === 'string' ? p.note : '',
+      at: _iso(p.at),
+    },
+  };
 }
 
 /**
@@ -1035,7 +1806,13 @@ async function duplicateDesign(workspaceId, designId, { userId = null, organizat
       orgTemplateId: src.orgTemplateId,
       orgTemplateDocVersion: Number.isInteger(src.orgTemplateDocVersion) ? src.orgTemplateDocVersion : null,
       orgTemplateDocSig: typeof src.orgTemplateDocSig === 'string' ? src.orgTemplateDocSig : null,
+      ...(Array.isArray(src.orgTemplateBlockIds) && { orgTemplateBlockIds: src.orgTemplateBlockIds }),
+      ...(_isPlainObject(src.orgTemplateBlockSigs) && { orgTemplateBlockSigs: src.orgTemplateBlockSigs }),
     }),
+    // crq C4: the copy shows the same notes (noteSync absent stays absent:
+    // a legacy source keeps showing the shared note in its copy too).
+    ...(typeof src.noteSync === 'boolean' && { noteSync: src.noteSync }),
+    notes: _cleanNotes(src.notes),
     createdBy: userId || null,
     updatedBy: userId || null,
   });
@@ -1133,6 +1910,20 @@ module.exports = {
   getDefaultDesignId,
   getDesignForShare,
   getDesignFormat,
+  // crq: per-report notes, publishing, template update merge and undo.
+  NOTE_MAX,
+  isValidPeriod,
+  isFuturePeriod,
+  periodLabel,
+  effectiveNote,
+  noteForShare,
+  getPublishedForShare,
+  saveNote,
+  publishDesign,
+  mergeKeepLocal,
+  templateUpdatePreview,
+  undoTemplateUpdate,
+  blockSignatures,
   // Shared with orgReportTemplateService (same name rule as designs).
   cleanName: _cleanName,
   // Exposed for unit tests.

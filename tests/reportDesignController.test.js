@@ -17,6 +17,7 @@ const mongoose = require('mongoose');
 const { connect, clear, disconnect } = require('./helpers/memoryMongo');
 
 const ReportDesign = require('../src/models/ReportDesign');
+const Subscription = require('../src/models/Subscription');
 const controller = require('../src/controllers/reportDesignController');
 const reportDesignService = require('../src/services/reportDesignService');
 const auditService = require('../src/services/auditService');
@@ -40,6 +41,9 @@ after(async () => {
 });
 beforeEach(async () => {
   await clear();
+  // crq H4: "Use for monthly emails" needs a paid plan (the org pays here;
+  // tests/reportDesignNotesPublish.test.js covers the refusal).
+  await Subscription.create({ organizationId: ORG, planId: 'agency-monthly', status: 'active', stripeSubscriptionId: 'sub_rdc_paid' });
   audits = [];
   auditService.fromReq = (req, entry) => {
     audits.push(entry);
@@ -186,8 +190,15 @@ describe('list + get', () => {
     assert.equal(second.id, b.id);
     for (const d of r.body.designs) {
       assert.ok(!('doc' in d), 'summaries carry no doc');
-      assert.deepStrictEqual(Object.keys(d).sort(), ['createdAt', 'format', 'id', 'isDefault', 'name', 'orgTemplate', 'pageCount', 'templateKey', 'updatedAt', 'version']);
+      assert.deepStrictEqual(Object.keys(d).sort(), [
+        'createdAt', 'format', 'id', 'isDefault', 'name', 'noteSync', 'orgTemplate', 'pageCount', 'published', 'share',
+        'templateKey', 'templateUndo', 'updatedAt', 'version',
+      ]);
       assert.equal(d.orgTemplate, null, 'not linked to an agency template');
+      assert.equal(d.noteSync, false, 'crq: a new report keeps its own notes');
+      assert.equal(d.published, null);
+      assert.equal(d.share, null);
+      assert.equal(d.templateUndo, null, 'crq wave 2: no template update to undo');
     }
   });
 

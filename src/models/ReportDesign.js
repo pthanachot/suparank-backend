@@ -48,6 +48,35 @@ const mongoose = require('mongoose');
  * client id for another template is a new apply. The partial unique index below makes a
  * retried or double-submitted apply create at most one design per workspace.
  * Deleting a template unlinks its designs (the three link fields go null).
+ *   orgTemplateBlockIds    block ids of the TEMPLATE doc at that sync (crq C5),
+ *                          or absent/null (unknown: linked before it existed).
+ *                          "Save as template" sets it too (wave 2). "Update from template" with
+ *                          keepLocal keeps a design block only when its id is in
+ *                          neither the new template doc nor this list, so a
+ *                          widget the template removed is not kept as "added".
+ *   orgTemplateBlockSigs   { blockId: sha1 of the block's JSON } of the
+ *                          TEMPLATE blocks at that sync (crq wave 2), or
+ *                          absent/null (unknown). "Update from template"
+ *                          compares a block of both docs with it: the design
+ *                          changed it (keepLocal keeps the design's version)
+ *                          and/or the template changed it (a conflict when
+ *                          both did). Set and cleared with orgTemplateBlockIds.
+ *
+ * Client Reports QA pass (crq, 2026-12-16), all outside `doc` (sanitizeDoc
+ * is unchanged):
+ *   notes         { 'YYYY-MM': string } this report's own note per month
+ *                 (max 1500 characters each). Used when noteSync is false.
+ *   noteSync      true: the report shows the workspace's shared month note
+ *                 (ReportSnapshot.data.commentary). ABSENT on designs made
+ *                 before this pass = true (the old behavior, so no note a
+ *                 client sees disappears). New designs are created false.
+ *                 No schema default on purpose: absent must stay absent.
+ *   published     { doc, period, note, at, by, version } | null: what the
+ *                 design's client link shows (doc sanitized at publish, the
+ *                 month, the effective note then, the design version).
+ *   templateUndo  { doc, linkFields, fromVersion, toVersion, at } | null:
+ *                 the state before the last "Update from template". Undo
+ *                 works only while version === toVersion.
  */
 const reportDesignSchema = new mongoose.Schema(
   {
@@ -76,7 +105,13 @@ const reportDesignSchema = new mongoose.Schema(
     },
     orgTemplateDocVersion: { type: Number, default: null },
     orgTemplateDocSig: { type: String, default: null },
+    orgTemplateBlockIds: { type: [String], default: undefined },
+    orgTemplateBlockSigs: { type: mongoose.Schema.Types.Mixed, default: undefined },
     applyId: { type: String, default: null },
+    notes: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
+    noteSync: { type: Boolean },
+    published: { type: mongoose.Schema.Types.Mixed, default: null },
+    templateUndo: { type: mongoose.Schema.Types.Mixed, default: null },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',

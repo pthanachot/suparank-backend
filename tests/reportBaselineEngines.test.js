@@ -539,8 +539,12 @@ describe('tracker.baseline.engines compares like with like (review #22)', () => 
 
   const BASELINE_SELECT =
     'completedAt results.promptId results.platforms.platformId results.platforms.mentioned results.platforms.cited results.platforms.error';
-  /** The view reads: no trigger filter, not the answers read by _id. */
-  const viewReads = () => state.reads.filter((r) => !r.one && !('trigger' in r.q) && !r.q._id);
+  /** The view reads: no trigger filter, not the answers read by _id, not the
+   *  trend's carry-forward read (UX audit review: its own metrics-projection
+   *  read, one per monitor with trend points; see trendCarryReads). */
+  const isCarryRead = (r) => r.select === reportService.SCAN_METRICS_PROJECTION;
+  const viewReads = () => state.reads.filter((r) => !r.one && !('trigger' in r.q) && !r.q._id && !isCarryRead(r));
+  const trendCarryReads = () => state.reads.filter((r) => !r.one && !('trigger' in r.q) && !r.q._id && isCarryRead(r));
 
   it('the current window is read from its own start; the baseline with one slim read of the 90 days before it', async () => {
     const t = new ObjectId();
@@ -573,6 +577,12 @@ describe('tracker.baseline.engines compares like with like (review #22)', () => 
     assert.deepEqual(baseRead.sort, { completedAt: -1 });
     assert.equal(baseRead.limit, windowRead.limit);
     assert.equal(baseRead.limit, 500);
+    // UX audit review (C2 parity): one carry-forward read for the trend,
+    // from 35 days before the baseline scan, without answer text.
+    const carry = trendCarryReads();
+    assert.equal(carry.length, 1);
+    assert.deepEqual(carry[0].q.completedAt, { $gte: new Date('2026-04-20T00:00:00Z'), $lt: new Date('2026-07-01T00:00:00Z') });
+    assert.ok(!carry[0].select.includes('aiResponse'));
   });
 
   it('no baseline scan: no baseline read', async () => {

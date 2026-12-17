@@ -560,7 +560,8 @@ const contentSchema = new mongoose.Schema(
     // the import-url success path when still 'blank' (import is a separate
     // POST onto existing content, not a create-time fact). Client-supplied
     // values are enum-validated in the controller; default 'blank'.
-    createdVia: { type: String, enum: ['blank', 'url', 'keyword', 'template'], default: 'blank' },
+    // 'ai_tracker': AI Tracker Action Items "Write this page" (UX audit H7).
+    createdVia: { type: String, enum: ['blank', 'url', 'keyword', 'template', 'ai_tracker'], default: 'blank' },
 
     // Plan mode (v4 spec). mode is the persistent source of truth — frontend
     // reads it on load and disables incompatible UI. Per-request mode is NOT

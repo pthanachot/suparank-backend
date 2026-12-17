@@ -23,6 +23,8 @@ const Workspace = require('../../src/models/Workspace');
 const AiTracker = require('../../src/models/AiTracker');
 const AiTrackerPrompt = require('../../src/models/AiTrackerPrompt');
 const AiTrackerCompetitor = require('../../src/models/AiTrackerCompetitor');
+const AiTrackerScan = require('../../src/models/AiTrackerScan');
+const AiTrackerActionState = require('../../src/models/AiTrackerActionState');
 const Content = require('../../src/models/Content');
 const aiTrackerController = require('../../src/controllers/aiTrackerController');
 
@@ -137,6 +139,14 @@ describe('monitor-scoped probes: tenant B context × tenant A monitorId', () => 
     assertNoLeak(res, leakFingerprints);
   });
 
+  probe('getRangeChanges: foreign monitorId', async () => {
+    const from = new mongoose.Types.ObjectId().toString();
+    const to = new mongoose.Types.ObjectId().toString();
+    const res = await run('getRangeChanges', { query: { from, to } });
+    assert.equal(res.statusCode, 404);
+    assertNoLeak(res, leakFingerprints);
+  });
+
   probe('getPromptHistory: foreign monitorId', async () => {
     const res = await run('getPromptHistory', { params: { promptId: String(A.prompt._id) } });
     assert.equal(res.statusCode, 404);
@@ -167,6 +177,13 @@ describe('monitor-scoped probes: tenant B context × tenant A monitorId', () => 
     const a = await AiTracker.findById(A.tracker._id).lean();
     assert.ok(a.dismissedCompetitors.includes('TenantAHidden'), "A's hidden list untouched");
     await AiTracker.updateOne({ _id: A.tracker._id }, { $pull: { dismissedCompetitors: 'TenantAHidden' } });
+  });
+
+  probe('setActionItemState: foreign monitorId', async () => {
+    const res = await run('setActionItemState', { body: { key: `mention:${A.prompt._id}`, status: 'dismissed' } });
+    assert.equal(res.statusCode, 404);
+    assertNoLeak(res, leakFingerprints);
+    assert.equal(await AiTrackerActionState.countDocuments({ trackerId: A.tracker._id }), 0, 'nothing written for A');
   });
 });
 
@@ -239,6 +256,19 @@ describe('legacy-route probes: tenant B workspace × foreign child ids', () => {
     assert.equal(res.statusCode, 404, 'workspace check must reject (controller :2617)');
   });
 
+  probe('getRangeChanges legacy: foreign scan ids', async () => {
+    // Two ready full scans of tenant A, asked for from tenant B's workspace.
+    const mk = (at) => AiTrackerScan.create({
+      trackerId: A.tracker._id, status: 'ready', trigger: 'manual', completedAt: at,
+      results: [{ promptId: A.prompt._id, prompt: 'tenant A secret prompt', platforms: [{ platformId: 'chatgpt', mentioned: true }] }],
+    });
+    const s1 = await mk(new Date(Date.now() - 2 * 3600_000));
+    const s2 = await mk(new Date(Date.now() - 3600_000));
+    const res = await runLegacy('getRangeChanges', { query: { from: s1._id.toString(), to: s2._id.toString() } });
+    assert.equal(res.statusCode, 404);
+    assertNoLeak(res, leakFingerprints);
+  });
+
   probe('legacy updatePrompt: foreign promptId', async () => {
     const res = await runLegacy('updatePrompt', { params: { promptId: A.prompt._id.toString() }, body: { frequency: 'Monthly' } });
     assert.equal(res.statusCode, 404);
@@ -261,6 +291,12 @@ describe('legacy-route probes: tenant B workspace × foreign child ids', () => {
     const res = await runLegacy('bulkUpdatePrompts', { body: { ids: [A.prompt._id.toString()], active: false } });
     assert.ok(res.statusCode === 200 || res.statusCode === 404, `got ${res.statusCode}`);
     assert.notEqual((await AiTrackerPrompt.findById(A.prompt._id).lean()).active, false, 'A prompt still active');
+  });
+
+  probe('setActionItemState legacy: foreign prompt key', async () => {
+    const res = await runLegacy('setActionItemState', { body: { key: `citation:${A.prompt._id}`, status: 'done' } });
+    assert.equal(res.statusCode, 404, 'a prompt of another monitor is not this monitor\'s item');
+    assert.equal(await AiTrackerActionState.countDocuments({}), 0, 'no state stored anywhere');
   });
 
   probe('legacy removeCompetitor: foreign competitorId', async () => {

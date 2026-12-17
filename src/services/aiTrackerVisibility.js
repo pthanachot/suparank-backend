@@ -1,13 +1,33 @@
 'use strict';
 
 /**
- * The AI Tracker visibility score formula, shared by the dashboard
- * (aiTrackerController) and the client report (reportService). Both feed it
- * the same answers: each active prompt's latest delivered answer
- * (services/aiTrackerView buildEffectiveScan). The frontend mirrors the
- * formula in utils.ts weightedVisibility.
+ * The AI Tracker visibility score, shared by every surface that shows it: the
+ * dashboard (aiTrackerController: headline, Unbranded line, platform cards,
+ * trend points, Scan History, monitor list, scan emails and notifications)
+ * and the client report (reportService). The Action Items estimate
+ * (aiTrackerActionImpact) re-scores answers through promptVisibility and the
+ * same headline rounding, so it keeps no copy. They all feed it the same answers:
+ * each active prompt's latest delivered answer (services/aiTrackerView
+ * buildEffectiveScan). The frontend mirrors it in utils.ts (weightedVisibility,
+ * promptScore, averagePromptScore).
  *
- * Formula: mentionRate × 0.4 + positionScore × 0.3 + citationRate × 0.3
+ * SCORE VERSION 2 (AI Tracker UX audit, 17 Dec 2026, decisions D1 and D2):
+ *  - The Visibility score is the AVERAGE OF THE PROMPT SCORES: each prompt
+ *    counts once (averagePromptVisibility). It used to pool every answer of
+ *    every prompt into one formula, so the headline (61) could not be
+ *    reconciled with the prompt table under it (average 52).
+ *  - A prompt score = mention rate x 0.4 + rank score x 0.3 + citation rate x
+ *    0.3 over that prompt's SCORABLE answers (computeWeightedVisibility).
+ *  - An answer is not scorable when it failed (error) or when it names the
+ *    brand only as the subject of the question ("best Pipedrive
+ *    alternatives": ownSubjectOnly and not mentioned). A prompt with no
+ *    scorable answer is "not scored" (promptVisibility null) and is left out
+ *    of every average. Mention rate, citation rate, average rank and mention
+ *    share stay pooled over every answer (aiTrackerController.pooledMetrics).
+ *  - Per-engine scores (Platform Breakdown, report engines) are the average of
+ *    that engine's answer scores, one per prompt (averageAnswerVisibility).
+ *  - Scans record `recorded.scoreVersion = SCORE_VERSION`; a recorded score of
+ *    an older version is recomputed on read from the stored answers.
  *
  * QA (AI Tracker report, H7): a mentioned answer whose rank was never measured
  * used to count as position score 50, so every unranked mention silently added
@@ -15,18 +35,20 @@
  * rank, and the position weight shrinks with the share of mentioned answers
  * that have one (0.3 when all are ranked, 0 when none is); the score is
  * divided by the weights in use, so it stays on 0-100. With no rank at all
- * that is mention 0.4/0.7 and citation 0.3/0.7. (A fixed 0.3 let a single
- * ranked answer outweigh nine unranked ones.)
+ * that is mention 0.4/0.7 and citation 0.3/0.7.
  *
  * A citation counts toward the citation rate only when the same answer
  * mentions the brand: the rate is "of the answers that mention you, how many
- * link to you", so it can never pass 100 (an answer can cite your site
- * without naming you).
+ * link to you", so it can never pass 100.
  */
 
 const W_MENTION = 0.4;
 const W_POSITION = 0.3;
 const W_CITATION = 0.3;
+
+/** Bumped when the score's method changes (2: average of prompt scores,
+ *  subject-only answers not scorable). */
+const SCORE_VERSION = 2;
 
 /**
  * Position score (0-100) of one mentioned answer, or null when its rank was
@@ -46,13 +68,25 @@ function positionScoreOf(p) {
 }
 
 /**
- * Weighted visibility 0-100 from platform results. Errored platforms are left
- * out (an API failure is not "not mentioned").
+ * Can this answer be scored? Not when it failed (an API failure is not "not
+ * mentioned"), and not when it names the brand only as the subject of the
+ * question (a mention there cannot count, so it is not a miss either).
  */
-function computeWeightedVisibility(platforms) {
-  if (!platforms || platforms.length === 0) return 0;
-  const valid = platforms.filter((p) => !p.error);
-  if (valid.length === 0) return 0;
+function isScorableAnswer(p) {
+  return !!p && !p.error && !(p.ownSubjectOnly === true && !p.mentioned);
+}
+
+/**
+ * THE prompt score formula, the one place it is written (every other score
+ * helper here, and the Action Items estimate in aiTrackerActionImpact, goes
+ * through it): weighted visibility 0-100 of a set of answers (one prompt's,
+ * normally) over its scorable answers (isScorableAnswer), NOT rounded.
+ * Null when no answer is scorable.
+ */
+function promptScoreRaw(platforms) {
+  if (!platforms || platforms.length === 0) return null;
+  const valid = platforms.filter(isScorableAnswer);
+  if (valid.length === 0) return null;
   const mentioned = valid.filter((p) => p.mentioned);
   const citedMentioned = mentioned.filter((p) => p.cited);
 
@@ -64,10 +98,90 @@ function computeWeightedVisibility(platforms) {
     ? positionValues.reduce((sum, v) => sum + v, 0) / positionValues.length
     : 0;
   const positionWeight = mentioned.length > 0 ? W_POSITION * (positionValues.length / mentioned.length) : 0;
-  return Math.round(
-    (mentionRate * W_MENTION + positionScore * positionWeight + citationRate * W_CITATION)
-      / (W_MENTION + positionWeight + W_CITATION),
-  );
+  return (mentionRate * W_MENTION + positionScore * positionWeight + citationRate * W_CITATION)
+    / (W_MENTION + positionWeight + W_CITATION);
 }
 
-module.exports = { W_MENTION, W_POSITION, W_CITATION, positionScoreOf, computeWeightedVisibility };
+/**
+ * Weighted visibility 0-100 of a set of answers (one prompt's, normally),
+ * rounded. Only scorable answers count; 0 when none is (use promptVisibility
+ * to tell "not scored" from a real 0).
+ */
+function computeWeightedVisibility(platforms) {
+  const raw = promptScoreRaw(platforms);
+  return raw == null ? 0 : Math.round(raw);
+}
+
+/** One prompt's score (0-100, an integer), or null when none of its answers
+ *  is scorable ("not scored"). */
+function promptVisibility(platforms) {
+  const raw = promptScoreRaw(Array.isArray(platforms) ? platforms : []);
+  return raw == null ? null : Math.round(raw);
+}
+
+/** True when the prompt has an answer and every answered engine named the
+ *  brand only as the subject of the question (the "Not scored" reason). */
+function allAnswersSubjectOnly(platforms) {
+  const answered = (Array.isArray(platforms) ? platforms : []).filter((p) => p && !p.error);
+  return answered.length > 0 && !answered.some(isScorableAnswer);
+}
+
+/**
+ * The Visibility score of a set of prompt results: the mean of the (rounded)
+ * prompt scores, then rounded, so the prompt table averages exactly to it.
+ * Prompts with no scorable answer are left out (notScored); a prompt with no
+ * answer at all (every engine failed) is skipped without being counted.
+ * Returns { score (null when no prompt is scored), scored, notScored }.
+ */
+function averagePromptVisibility(results) {
+  let sum = 0;
+  let scored = 0;
+  let notScored = 0;
+  for (const r of Array.isArray(results) ? results : []) {
+    const platforms = r?.platforms || [];
+    const v = promptVisibility(platforms);
+    if (v == null) {
+      if (allAnswersSubjectOnly(platforms)) notScored++;
+      continue;
+    }
+    sum += v;
+    scored++;
+  }
+  return { score: scored > 0 ? Math.round(sum / scored) : null, scored, notScored };
+}
+
+/** The average of single-answer scores, each answer as its own prompt: an
+ *  engine's score over its answers to every prompt (Platform Breakdown). */
+function averageAnswerVisibility(platforms) {
+  return averagePromptVisibility((Array.isArray(platforms) ? platforms : []).map((p) => ({ platforms: [p] })));
+}
+
+/**
+ * The score one past scan shows as a trend point: the dashboard chart, Scan
+ * History and the client report trend all call this, so they agree.
+ *  - `recorded`: the scan's `recorded` block. Trusted only when it was
+ *    written with the current method (scoreVersion), and only when
+ *    `useRecorded` (false for the newest point after a single refresh).
+ *    A current-version `visibility: null` means "not scored".
+ *  - `results`: each prompt's latest delivered result at that scan (the
+ *    carry-forward view over the non-deleted prompts).
+ * Returns the score, or null when no prompt is scored. A score recorded with
+ * an older method is used only when no answer is left to score at all.
+ */
+function trendPointScore(recorded, results, { useRecorded = true } = {}) {
+  const rec = useRecorded && recorded && typeof recorded === 'object' ? recorded : null;
+  if (rec && rec.scoreVersion === SCORE_VERSION && (rec.visibility === null || Number.isFinite(rec.visibility))) {
+    return rec.visibility;
+  }
+  const avg = averagePromptVisibility(results);
+  if (avg.score != null) return avg.score;
+  if (avg.notScored > 0) return null;
+  return rec && Number.isFinite(rec.visibility) ? rec.visibility : null;
+}
+
+module.exports = {
+  W_MENTION, W_POSITION, W_CITATION, SCORE_VERSION,
+  positionScoreOf, isScorableAnswer, promptScoreRaw, computeWeightedVisibility,
+  promptVisibility, allAnswersSubjectOnly, averagePromptVisibility, averageAnswerVisibility,
+  trendPointScore,
+};

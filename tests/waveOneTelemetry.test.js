@@ -101,9 +101,10 @@ test('AgentUsageLog carries the run-record telemetry fields', () => {
   }
 });
 
-test('Content carries createdVia (blank|url|keyword|template, default blank)', () => {
+test('Content carries createdVia (blank|url|keyword|template|ai_tracker, default blank)', () => {
   const Content = require('../src/models/Content');
   const createdVia = Content.schema.path('createdVia');
-  assert.deepEqual(createdVia.enumValues.sort(), ['blank', 'keyword', 'template', 'url']);
+  // UX audit H7: AI Tracker Action Items "Write this page" adds 'ai_tracker'.
+  assert.deepEqual(createdVia.enumValues.sort(), ['ai_tracker', 'blank', 'keyword', 'template', 'url']);
   assert.equal(createdVia.defaultValue, 'blank');
 });

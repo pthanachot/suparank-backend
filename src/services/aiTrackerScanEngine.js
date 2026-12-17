@@ -1527,18 +1527,27 @@ function termRegex(term) {
   });
 }
 
-function termOffsets(text, term, { firstLetterCase = false } = {}) {
-  if (!term) return [];
+/**
+ * Every whole-word match of `term` in `text` as { at, len } (UTF-16 offsets;
+ * `len` is the matched text's length, which can differ from the term's:
+ * "Hub Spot" matches "Hub-Spot", "Hub  Spot"). Same rules as termOffsets.
+ */
+function termMatches(text, term, { firstLetterCase = false } = {}) {
+  if (!term || typeof text !== 'string') return [];
   const capital = firstLetterCase && /^[A-Z]/.test(term) ? term[0] : null;
   const re = termRegex(term);
   re.lastIndex = 0;
   const out = [];
   let m;
   while ((m = re.exec(text)) !== null) {
-    if (!capital || m[0][0] === capital) out.push(m.index);
+    if (!capital || m[0][0] === capital) out.push({ at: m.index, len: m[0].length });
     if (m[0].length === 0) re.lastIndex++;
   }
   return out;
+}
+
+function termOffsets(text, term, opts) {
+  return termMatches(text, term, opts).map((m) => m.at);
 }
 
 /**
@@ -1674,6 +1683,74 @@ function targetSpellingsOf(brandRanking, targetBrand) {
     if (b && b.isTargetBrand && typeof b.brandName === 'string' && b.brandName.trim()) out.add(b.brandName);
   }
   return [...out];
+}
+
+/**
+ * UX audit (Dec 2026, H8): where the answer names each brand, measured with
+ * the SAME rules as the rank and the mention count (prose only: no cited
+ * domain, URL or footnote; ASCII word boundaries, so "Pipedriveเป็น" counts;
+ * a capital first letter for competitors, so "close the deal" is not
+ * "Close"; "alternatives to X" names the own brand only as the subject).
+ * Returns [{ at, len, b, own?, counted? }] sorted by `at`, non-overlapping,
+ * at most MAX_MENTION_SPANS:
+ *  - `at`/`len`: UTF-16 offsets into `answerText` itself (answerProse keeps
+ *    lengths, and a link label keeps its offset);
+ *  - `b`: the index of the brand in `brandRanking` (-1 = the own brand is not
+ *    in the list, e.g. named only as the subject);
+ *  - own spans carry `own: true` and `counted` (false = only the subject).
+ * `altNames[i]` (optional): a second spelling for entry i (the competitor
+ * table's display name, which the API serves).
+ */
+const MAX_MENTION_SPANS = 400;
+const COMBINING_MARK = /\p{M}/u;
+function answerMentionSpans(answerText, brandRanking, targetBrand, { altNames = null } = {}) {
+  if (typeof answerText !== 'string' || !answerText) return [];
+  const prose = proseOf(answerText);
+  if (!prose.trim()) return [];
+  const list = Array.isArray(brandRanking) ? brandRanking : [];
+  const found = [];
+
+  // The own brand: every spelling, counted or only the subject.
+  const spellings = targetSpellingsOf(list, targetBrand);
+  const counted = new Set(ownMentionOffsets(prose, spellings));
+  const targetIdx = list.findIndex((b) => b && b.isTargetBrand);
+  for (const s of spellings) {
+    for (const term of new Set([s, s.replace(/\s+/g, '')])) {
+      if (!term || term.length < 3) continue;
+      for (const m of termMatches(prose, term)) {
+        found.push({ at: m.at, len: m.len, b: targetIdx, own: true, counted: counted.has(m.at) });
+      }
+    }
+  }
+
+  // Competitors: the same spellings firstOffset (the rank) looks for.
+  list.forEach((entry, i) => {
+    if (!entry || entry.isTargetBrand || typeof entry.brandName !== 'string' || !entry.brandName.trim()) return;
+    const terms = new Set(brandSearchTerms(entry.brandName));
+    const alt = Array.isArray(altNames) ? altNames[i] : null;
+    if (typeof alt === 'string' && alt.trim() && alt !== entry.brandName) {
+      for (const t of brandSearchTerms(alt)) terms.add(t);
+    }
+    for (const term of terms) {
+      for (const m of termMatches(prose, term, { firstLetterCase: true })) found.push({ at: m.at, len: m.len, b: i });
+    }
+  });
+
+  // A span never ends inside a grapheme (Thai vowel and tone marks).
+  for (const s of found) {
+    while (s.at + s.len < answerText.length && COMBINING_MARK.test(answerText[s.at + s.len])) s.len++;
+  }
+  // Overlaps: the earliest first, then the longest, then the own brand.
+  found.sort((x, y) => (x.at - y.at) || (y.len - x.len) || ((y.own ? 1 : 0) - (x.own ? 1 : 0)));
+  const out = [];
+  let end = 0;
+  for (const s of found) {
+    if (s.len <= 0 || s.at < end || s.at + s.len > answerText.length) continue;
+    out.push(s.own ? { at: s.at, len: s.len, b: s.b, own: true, counted: s.counted } : { at: s.at, len: s.len, b: s.b });
+    end = s.at + s.len;
+    if (out.length >= MAX_MENTION_SPANS) break;
+  }
+  return out;
 }
 
 /**
@@ -2687,9 +2764,12 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   for (const p of availablePlatforms) {
     platformProgress.set(p.id, { completed: 0, status: 'scanning' });
   }
+  // UX audit H6: `completed` (prompts this engine has answered, in order)
+  // lets the server say which prompt rows are done, running or queued.
   const buildPlatformStatuses = () => availablePlatforms.map((p) => ({
     platformId: p.id,
     status: platformProgress.get(p.id).status,
+    completed: platformProgress.get(p.id).completed,
   }));
   const emitProgress = async () => {
     let done = 0;
@@ -2796,6 +2876,10 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
     await emitProgress();
   };
 
+  // UX audit H6: report once before any answer, so the first prompt reads
+  // "Scanning" from second 0 (the first answer can take a minute or more).
+  await emitProgress();
+
   // Each platform runs its prompts sequentially; platforms run in parallel.
   const platformPromises = availablePlatforms.map(async (platform) => {
     for (const prompt of prompts) {
@@ -2878,6 +2962,8 @@ module.exports = {
   // answers (aiTrackerView) and the changes diff uses (T1, T3, T4, T6).
   rankByAnswerText,
   ownMentionStats,
+  // UX audit (H8): where each brand is named, for the answer highlights.
+  answerMentionSpans,
   isNonCompetitorBrand,
   isPublisherName,
   isSourceSiteName,

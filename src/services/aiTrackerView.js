@@ -9,6 +9,7 @@
 const {
   aggregateCompetitors, isSameBrand, extractBrand, canonicalBrandName,
   isNonCompetitorBrand, isPublisherName, isSourceSiteName, rankByAnswerText, ownMentionStats, preferDisplayName,
+  answerMentionSpans,
 } = require('./aiTrackerScanEngine');
 
 /**
@@ -268,6 +269,47 @@ function remeasurePlatform(plat, targetBrand) {
 }
 
 /**
+ * UX audit (Dec 2026, H8): the measured mention spans of one served answer
+ * (answerMentionSpans), for the answer highlights. `plat.brandRanking` must be
+ * the list the serializer maps one-to-one (normalized on read), so each
+ * span's `b` indexes the served brandRanking. `resolveName` (optional) is the
+ * serializer's display-name resolver: the served spelling is searched too.
+ * [] for an errored answer, no text, or nothing to find. Memoized per answer
+ * text + list + names in a bounded map (polling re-serves the same answers).
+ * Review fix: least recently used out (it was cleared whole when full, so one
+ * large read emptied it for everyone). Served only with one prompt's answers
+ * (the prompt history), never for every prompt of a dashboard or scan.
+ */
+const spanMemo = new Map(); // answer text → Map(list signature → spans)
+function mentionSpansOf(plat, ownBrand, resolveName = null) {
+  if (!plat || plat.error) return [];
+  const text = typeof plat.aiResponse === 'string' ? plat.aiResponse : '';
+  if (!text.trim()) return [];
+  const list = Array.isArray(plat.brandRanking) ? plat.brandRanking : [];
+  if (list.length === 0 && !ownBrand) return [];
+  const altNames = list.map((b) => (
+    b && !b.isTargetBrand && typeof b.brandName === 'string' && typeof resolveName === 'function' ? resolveName(b.brandName) : null
+  ));
+  let sig = `${ownBrand || ''}`;
+  list.forEach((b, i) => { sig += `\u0003${b && b.isTargetBrand ? 1 : 0}${b ? b.brandName : ''}\u0002${altNames[i] || ''}`; });
+  let perText = spanMemo.get(text);
+  if (perText === undefined) {
+    while (spanMemo.size >= ANSWER_MEMO_LIMIT) spanMemo.delete(spanMemo.keys().next().value);
+    perText = new Map();
+  } else {
+    spanMemo.delete(text); // re-inserted below as the most recent
+  }
+  spanMemo.set(text, perText);
+  let spans = perText.get(sig);
+  if (spans === undefined) {
+    if (perText.size >= 20) perText.clear();
+    spans = answerMentionSpans(text, list, ownBrand, { altNames });
+    perText.set(sig, spans);
+  }
+  return spans.map((s) => ({ ...s }));
+}
+
+/**
  * One display name per brand for every name the API serves (QA retest 3,
  * T4): the canonical name ("Zoho CRM" → "Zoho"), mapped onto the first of
  * `tableNames` (the monitor's competitor table) that is the same brand, so a
@@ -341,10 +383,64 @@ function isBrandedPrompt(promptText, domain) {
   return new RegExp(`(^|[^\\p{L}\\p{N}])${escaped}($|[^\\p{L}\\p{N}])`, 'u').test(text);
 }
 
+/**
+ * UX audit (D2): ids of the scans that hold an answer stored before the
+ * subject-only flag existed (ownSubjectOnly missing), which does not name the
+ * brand, to a prompt whose text names it (the only prompts where the brand
+ * can be the subject). Their answer text lets normalizeScansInPlace derive
+ * the flag, so old points leave those answers out of the score like new ones.
+ * Needs `results.prompt` and the platforms' mentioned/error/ownSubjectOnly.
+ * Shared by the dashboard (aiTrackerController) and the client report.
+ */
+function legacySubjectOnlyScanIds(scans, ownBrand) {
+  const key = String(ownBrand || '').toLowerCase().replace(/[\s-]/g, '');
+  const ids = new Set();
+  if (key.length < 3) return ids;
+  for (const scan of scans || []) {
+    const hit = (scan?.results || []).some((r) => {
+      const text = String(r?.prompt || '').toLowerCase().replace(/[\s-]/g, '');
+      if (!text.includes(key)) return false;
+      return (r.platforms || []).some((p) => p && !p.error && !p.mentioned && p.ownSubjectOnly == null);
+    });
+    if (hit && scan._id) ids.add(scan._id.toString());
+  }
+  return ids;
+}
+
+/**
+ * How far before a trend point's scan its carry-forward reaches (a monthly
+ * prompt's last answer). One reach for the dashboard trend (loadDashboardScans,
+ * while a point is recomputed from its answers) and the client report
+ * (reportService._loadTrendCarry), so both score a scan alike.
+ */
+const TREND_CARRY_MS = 35 * 24 * 60 * 60 * 1000;
+
+/**
+ * Each prompt's latest DELIVERED result at or before `cutoff` (null: no
+ * cutoff) across `scansDesc` (newest first), for the prompt ids `include`
+ * accepts. The carry-forward the dashboard's trend points use
+ * (aiTrackerController computeTrendData), shared with the client report.
+ */
+function resultsAsOf(scansDesc, include, cutoff = null) {
+  const byPrompt = new Map();
+  for (const scan of scansDesc || []) {
+    if (!scan?.completedAt || (cutoff && scan.completedAt > cutoff)) continue;
+    for (const r of scan.results || []) {
+      const pid = r?.promptId?.toString();
+      if (pid && !byPrompt.has(pid) && include(pid) && promptDelivered(r)) byPrompt.set(pid, { result: r, scan });
+    }
+  }
+  return [...byPrompt.values()];
+}
+
 module.exports = {
   promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt,
+  // UX audit (score lane, D1/D2): shared by the dashboard and the report.
+  legacySubjectOnlyScanIds, resultsAsOf, TREND_CARRY_MS,
   // QA retest 3 (T1, T3, T4, T6, R1): read-time normalization of stored scans.
   normalizePlatformBrands, normalizeScansInPlace, remeasurePlatform, brandNameResolver,
   // QA retest 4 (T3, review round #4).
   rankBasisDiffers,
+  // UX audit (H8): mention spans for the answer highlights.
+  mentionSpansOf,
 };

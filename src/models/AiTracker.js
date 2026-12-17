@@ -3,6 +3,10 @@ const mongoose = require('mongoose');
 const platformStatusSchema = new mongoose.Schema({
   platformId: { type: String, required: true },
   status: { type: String, enum: ['completed', 'scanning', 'queued'], default: 'queued' },
+  // UX audit H6: prompts this engine has answered so far in the running
+  // scan (in the run's prompt order). Must be in the schema: strict mode
+  // drops unknown subdocument keys silently.
+  completed: { type: Number, min: 0 },
 }, { _id: false });
 
 const aiTrackerSchema = new mongoose.Schema({
@@ -37,8 +41,49 @@ const aiTrackerSchema = new mongoose.Schema({
   scanPromptsDone: { type: Number, default: null, min: 0 },
   scanPromptsTotal: { type: Number, default: null, min: 0 },
   scanStartedAt: { type: Date, default: null },
+  // UX audit H6: the prompts of the running scan, in the order the engines
+  // ask them, so each row can say Queued / Scanning / Scanned. Set when a
+  // scan is queued (manual) or when its prompts are known (scheduled).
+  scanPromptIds: { type: [mongoose.Schema.Types.ObjectId], default: undefined },
   dismissedCompetitors: { type: [String], default: [] },
 }, { timestamps: true });
+
+/**
+ * UX audit H6: each prompt's place in the running scan. Every engine asks the
+ * run's prompts in the same order (aiTrackerScanEngine.runScan), and
+ * `platformStatuses[].completed` says how many each engine has answered. A
+ * prompt every engine has answered is 'done'; one that at least one engine
+ * is on (or has passed) is 'scanning'; the rest are 'queued'. Before any
+ * engine reports (pending, or a server without `completed`), every prompt is
+ * 'queued'. Null when the run's prompts are unknown.
+ * Examples (5 prompts): [0,0] → scanning, queued ×4; [2,2] → done ×2,
+ * scanning, queued ×2; [5,3] → done ×3, scanning ×2; [5,5] → done ×5.
+ */
+function promptStatesOf(promptIds, platformStatuses, scanStatus) {
+  if (!Array.isArray(promptIds) || promptIds.length === 0) return null;
+  const counts = (Array.isArray(platformStatuses) ? platformStatuses : [])
+    .map((s) => (s && Number.isFinite(s.completed) ? s.completed : null))
+    .filter((n) => n != null);
+  const ids = promptIds.map((id) => String(id));
+  if (scanStatus === 'pending' || counts.length === 0) return ids.map((promptId) => ({ promptId, state: 'queued' }));
+  const lo = Math.min(...counts);
+  const hi = Math.max(...counts);
+  return ids.map((promptId, i) => ({ promptId, state: i < lo ? 'done' : i <= hi ? 'scanning' : 'queued' }));
+}
+
+/**
+ * UX audit H6: prompts every engine has answered (the slowest engine's
+ * count), clamped to the run's total; null when no engine reports a count.
+ * "2 of 5 prompts" then equals the rows marked Scanned.
+ */
+function promptsDoneOfStatuses(platformStatuses, total) {
+  const counts = (Array.isArray(platformStatuses) ? platformStatuses : [])
+    .map((s) => (s && Number.isFinite(s.completed) ? s.completed : null))
+    .filter((n) => n != null);
+  if (counts.length === 0) return null;
+  const min = Math.max(0, Math.min(...counts));
+  return Number.isFinite(total) && total >= 0 ? Math.min(total, min) : min;
+}
 
 /** The running scan's progress fields, or nulls when no scan runs. */
 function scanProgressFields(doc) {
@@ -47,6 +92,8 @@ function scanProgressFields(doc) {
     scanPromptsDone: running && Number.isFinite(doc.scanPromptsDone) ? doc.scanPromptsDone : null,
     scanPromptsTotal: running && Number.isFinite(doc.scanPromptsTotal) ? doc.scanPromptsTotal : null,
     scanStartedAt: running && doc.scanStartedAt ? new Date(doc.scanStartedAt).toISOString() : null,
+    // UX audit H6: per-prompt states of the running scan (null when idle).
+    scanPromptStates: running ? promptStatesOf(doc.scanPromptIds, doc.platformStatuses, doc.scanStatus) : null,
   };
 }
 
@@ -91,4 +138,6 @@ aiTrackerSchema.methods.toTrackerState = function ({ scheduled = true } = {}) {
 
 const AiTracker = mongoose.model('AiTracker', aiTrackerSchema);
 AiTracker.scanProgressFields = scanProgressFields;
+AiTracker.promptStatesOf = promptStatesOf;
+AiTracker.promptsDoneOfStatuses = promptsDoneOfStatuses;
 module.exports = AiTracker;

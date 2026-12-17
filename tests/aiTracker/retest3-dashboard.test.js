@@ -147,8 +147,8 @@ describe('T1: the change list after the first scan under the text-order rule', (
       '--- competitor/entered: New in the ChatGPT answer: HubSpot and Salesforce',
       // Retest 4 (T1): a fall is listed like a gain. Across the rule change
       // the own total (10 → 8) is not: the rule items above say why.
-      '--- competitor/mentions_down: HubSpot: 3 fewer mentions (30 → 27)',
-      '--- competitor/mentions: Zoho gained 2 new mentions',
+      '--- competitor/mentions_down: HubSpot mentions: 30 → 27 (3 fewer)',
+      '--- competitor/mentions: Zoho mentions: 5 → 7 (2 more)',
     ]);
     const rank = changes[0];
     assert.deepEqual([rank.fromRank, rank.toRank, rank.toRankTotal, rank.platform, rank.promptId], [1, 2, 7, 'Perplexity', P_CRM]);
@@ -247,7 +247,8 @@ describe('T13: trend points keep the score as recorded', () => {
   const p2 = 'ccccccccccccccccccccccc2';
   const row = (mentioned) => plat('chatgpt', { mentioned, brandRanking: mentioned ? brands('Pipedrive*') : [] });
   const legacy = { _id: 's1', completedAt: new Date('2026-12-05T10:00:00Z'), results: [{ promptId: p1, platforms: [row(true)] }, { promptId: p2, platforms: [row(false)] }], competitorResults: [] };
-  const recorded = { _id: 's2', completedAt: new Date('2026-12-06T10:00:00Z'), recorded: { visibility: 61 }, results: [{ promptId: p1, platforms: [row(true)] }, { promptId: p2, platforms: [row(false)] }], competitorResults: [] };
+  // UX audit (D1): a recorded score is trusted at the current score version.
+  const recorded = { _id: 's2', completedAt: new Date('2026-12-06T10:00:00Z'), recorded: { visibility: 61, scoreVersion: 2 }, results: [{ promptId: p1, platforms: [row(true)] }, { promptId: p2, platforms: [row(false)] }], competitorResults: [] };
 
   it('pausing p2 changes the like-for-like value, never the recorded value', () => {
     const scans = [recorded, legacy];
@@ -257,11 +258,12 @@ describe('T13: trend points keep the score as recorded', () => {
     // value: only p1 (mentioned, 1st of 1) counts: 100 × 0.4 + 100 × 0.3 + 0 × 0.3.
     assert.deepEqual(points.map((p) => p.value), [70, 70]);
     // recorded: the stored score; the legacy scan over every non-deleted
-    // prompt (mention rate 50: 50 × 0.4 + 100 × 0.3 + 0 × 0.3 = 50).
-    assert.deepEqual(points.map((p) => p.recordedValue), [50, 61]);
+    // prompt. UX audit (D1): the average of the prompt scores, p1 70 and
+    // p2 0 = 35 (the pooled method gave 50).
+    assert.deepEqual(points.map((p) => p.recordedValue), [35, 61]);
     const resumed = computeTrendData(scans, scans, nonDeleted, [], 'pipedrive.com', { recordedIds: nonDeleted });
-    assert.deepEqual(resumed.map((p) => p.value), [50, 50]);
-    assert.deepEqual(resumed.map((p) => p.recordedValue), [50, 61]);
+    assert.deepEqual(resumed.map((p) => p.value), [35, 35]);
+    assert.deepEqual(resumed.map((p) => p.recordedValue), [35, 61]);
   });
 });
 
@@ -353,7 +355,7 @@ describe('R13 / UX5 helpers', () => {
       { type: 'declined', own: true, platform: 'Perplexity', prompt: 'best CRM software for sales teams' },
     ]);
     const body = scanReadyBody('Pipedrive AI Visibility', 5, 5, { recorded: { visibility: 61 }, previousVisibility: 66, topChange: top });
-    assert.equal(body, '“Pipedrive AI Visibility”: 5 of 5 prompts answered. Visibility 61/100, down 5. Top change: rank dropped on Perplexity for “best CRM software for sales teams”.');
+    assert.equal(body, '“Pipedrive AI Visibility”: 5 of 5 prompts answered. Visibility 61/100, down 5 pts. Top change: rank dropped on Perplexity for “best CRM software for sales teams”.');
     assert.equal(scanReadyBody('M', 1, 1, null), '“M”: 1 of 1 prompt answered. Open it to see what changed.');
   });
 
@@ -424,7 +426,7 @@ describe('Fix round (VERIFY-1 #1, #2, #6)', () => {
     };
     assert.deepEqual(mergedCompetitorTotals(curr, OWN).map((c) => c.name), ['HubSpot', 'Zoho']);
     const changes = computeChanges(curr, prev, [curr, prev], { ownBrand: OWN });
-    assert.deepEqual(changes.map((c) => c.detail), ['Zoho gained 2 new mentions']);
+    assert.deepEqual(changes.map((c) => c.detail), ['Zoho mentions: 2 → 4 (2 more)']);
     // A scan without brand lists (legacy) keeps its names, review sites aside.
     const legacy = { results: result([plat('chatgpt', { mentioned: true })]), competitorResults: [{ name: 'Gmail', mentions: 1 }, { name: 'G2', mentions: 1 }] };
     assert.deepEqual(mergedCompetitorTotals(legacy, OWN).map((c) => c.name), ['Gmail']);

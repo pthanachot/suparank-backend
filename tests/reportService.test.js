@@ -1632,6 +1632,7 @@ describe('reportService trend + deltas + recommendations (Phase 4)', () => {
   it('paused or deleted prompts drop out of the report', async () => {
     const t1 = new ObjectId();
     const pA = new ObjectId();
+    const pPaused = new ObjectId();
     state.trackers = [{ _id: t1, name: 'Main', domain: 'acme.com' }];
     state.scansByTracker = { [String(t1)]: 1 };
     state.latestScanByTracker = {
@@ -1639,19 +1640,23 @@ describe('reportService trend + deltas + recommendations (Phase 4)', () => {
         completedAt: new Date('2026-06-10T00:00:00Z'), trigger: 'manual',
         results: [
           { promptId: pA, prompt: 'kept', platforms: [{ platformId: 'chatgpt', mentioned: true, cited: true, position: 1, brandRanking: [], citedUrls: [], error: false }] },
-          { promptId: new ObjectId(), prompt: 'paused one', platforms: [{ platformId: 'chatgpt', mentioned: false, cited: false, position: null, brandRanking: [], citedUrls: [], error: false }] },
+          { promptId: pPaused, prompt: 'paused one', platforms: [{ platformId: 'chatgpt', mentioned: false, cited: false, position: null, brandRanking: [], citedUrls: [], error: false }] },
+          { promptId: new ObjectId(), prompt: 'deleted one', platforms: [{ platformId: 'chatgpt', mentioned: false, cited: false, position: null, brandRanking: [], citedUrls: [], error: false }] },
         ],
         competitorResults: [],
       },
     };
-    state.promptsByTracker = { [String(t1)]: [{ _id: String(pA), lastScannedAt: null }] };
+    // UX audit review (C2 parity): the report reads the unlocked prompts,
+    // paused ones included (the trend's score counts them, like the
+    // dashboard chart), and keeps only the active ones everywhere else.
+    state.promptsByTracker = { [String(t1)]: [{ _id: String(pA), lastScannedAt: null }, { _id: String(pPaused), active: false, lastScannedAt: null }] };
 
     const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
 
     assert.equal(data.tracker.promptsDetail.totalTracked, 1);
     assert.equal(data.tracker.promptsDetail.rows[0].prompt, 'kept');
     assert.equal(data.tracker.latest.mentionRate, 100);
-    assert.deepEqual(state.promptQueries[0].active, { $ne: false });
+    assert.equal(state.promptQueries[0].active, undefined);
     assert.deepEqual(state.promptQueries[0].locked, { $ne: true });
   });
 });
@@ -1972,7 +1977,11 @@ describe('reportService worst case (Phase 9 hardening)', () => {
     // one answers read per monitor, plus (review #22) one baseline read per
     // monitor with a baseline (all of them here).
     assert.equal(state.promptQueries.length, MONITORS);
-    assert.ok(state.scanViewQueries.length <= MONITORS * 4);
+    // UX audit review (C2 parity): + one trend carry-forward read per monitor
+    // (metrics projection, no answer text).
+    assert.ok(state.scanViewQueries.length <= MONITORS * 5);
+    const carryReads = state.scanViewSelects.filter((s) => s.proj === reportService.SCAN_METRICS_PROJECTION);
+    assert.equal(carryReads.length, MONITORS);
     // Regression review (finding 14): the baseline read is its own slim
     // query, up to the baseline scan; the window read never reaches back
     // for it, and neither read fetches answer text.
@@ -1983,8 +1992,10 @@ describe('reportService worst case (Phase 9 hardening)', () => {
       assert.equal(typeof proj, 'string');
       assert.ok(!proj.includes('aiResponse') && !proj.includes('brandRanking') && !proj.includes('citedUrls'));
     }
-    const windowReads = state.scanViewSelects.filter((s) => s.query.completedAt && s.query.completedAt.$gte && s.query.completedAt.$lt);
+    const windowReads = state.scanViewSelects.filter((s) => s.query.completedAt && s.query.completedAt.$gte && s.query.completedAt.$lt
+      && s.proj !== reportService.SCAN_METRICS_PROJECTION);
     assert.equal(windowReads.length, MONITORS);
+    for (const { proj } of carryReads) assert.ok(!proj.includes('aiResponse'));
     for (const { query } of windowReads) {
       // The 90-day floor before the period end (no prompt lastScannedAt here).
       assert.equal(query.completedAt.$gte.toISOString(), new Date(Date.UTC(2026, 6, 1) - 90 * 86400000).toISOString());

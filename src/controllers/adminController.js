@@ -21,6 +21,7 @@ const AiTracker = require('../models/AiTracker');
 const AiTrackerCompetitor = require('../models/AiTrackerCompetitor');
 const AiTrackerPrompt = require('../models/AiTrackerPrompt');
 const AiTrackerScan = require('../models/AiTrackerScan');
+const AiTrackerActionState = require('../models/AiTrackerActionState');
 const AgentUsageLog = require('../models/AgentUsageLog');
 const KeywordResearchHistory = require('../models/KeywordResearchHistory');
 const Sitemap = require('../models/Sitemap');
@@ -1786,6 +1787,8 @@ async function cascadeDeleteWorkspaces(workspaceIds) {
       AiTrackerCompetitor.deleteMany({ trackerId: { $in: trackerIds } }),
       AiTrackerPrompt.deleteMany({ trackerId: { $in: trackerIds } }),
       AiTrackerScan.deleteMany({ trackerId: { $in: trackerIds } }),
+      // Action Items' done / dismissed states (UX audit H7).
+      AiTrackerActionState.deleteMany({ trackerId: { $in: trackerIds } }),
     ]);
   }
 

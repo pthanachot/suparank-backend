@@ -255,7 +255,10 @@ describe('computeMetrics', () => {
     const m = computeMetrics(scanWith([]), 5, null, 'suparank.com');
     assert.deepEqual(
       Object.keys(m).sort(),
-      ['averagePosition', 'avgSentiment', 'citationRate', 'mentionRate', 'promptCount', 'shareOfVoice', 'totalCitationCount', 'visibility'],
+      // UX audit (D1): + the scored / not-scored prompt counts and the score version;
+      // review fix (D2): + visibilityScored. UX audit M5: ownPagesCited,
+      // answersCitingYou and answersMeasured added (totalCitationCount kept for older clients).
+      ['answersCitingYou', 'answersMeasured', 'averagePosition', 'avgSentiment', 'citationRate', 'mentionRate', 'notScoredPromptCount', 'ownPagesCited', 'promptCount', 'scoreVersion', 'scoredPromptCount', 'shareOfVoice', 'totalCitationCount', 'visibility', 'visibilityScored'],
     );
     assert.equal(m.promptCount, 5);
   });

@@ -82,6 +82,8 @@ router.post('/:workspaceNumber/ai-tracker/setup', ...rwrAiTracker, requirePermis
 
 // Historical scan details (shared handler — resolves legacy vs multi-monitor via req.params.monitorId)
 router.get('/:workspaceNumber/ai-tracker/scan-details', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getScanDetails);
+// UX audit H2: per-answer changes between two full scans (the range picker).
+router.get('/:workspaceNumber/ai-tracker/changes', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getRangeChanges);
 
 // Scan status & trigger
 router.get('/:workspaceNumber/ai-tracker/scan', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getScanStatus);
@@ -114,6 +116,9 @@ router.delete('/:workspaceNumber/ai-tracker/prompts/:promptId', ...rwrAiTracker,
 router.post('/:workspaceNumber/ai-tracker/competitors/dismiss', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.dismissSuggestedCompetitor);
 // Show a hidden (dismissed) competitor again.
 router.post('/:workspaceNumber/ai-tracker/competitors/undismiss', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.restoreSuggestedCompetitor);
+// UX audit H7: mark an action item done, dismiss it, record its draft, or
+// reopen it (status null). Same role gate as the other tracker writes.
+router.post('/:workspaceNumber/ai-tracker/action-items', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.setActionItemState);
 router.post('/:workspaceNumber/ai-tracker/competitors', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.addCompetitor);
 router.delete('/:workspaceNumber/ai-tracker/competitors/:competitorId', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.removeCompetitor);
 
@@ -132,6 +137,7 @@ router.delete('/:workspaceNumber/ai-tracker/monitors/:monitorId', ...rwrAiTracke
 
 // Monitor-scoped historical scan details
 router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/scan-details', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getScanDetails);
+router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/changes', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getRangeChanges);
 // QA S6: a prompt's earlier answers, one entry per scan, newest first.
 router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptId/history', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getPromptHistory);
 
@@ -152,6 +158,7 @@ router.delete('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptI
 // Monitor-scoped competitors → Editor+ (tracker.managePrompts)
 router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/competitors/dismiss', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.dismissMonitorSuggestedCompetitor);
 router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/competitors/undismiss', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.restoreSuggestedCompetitor);
+router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/action-items', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.setActionItemState);
 router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/competitors', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.addMonitorCompetitor);
 router.delete('/:workspaceNumber/ai-tracker/monitors/:monitorId/competitors/:competitorId', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.removeMonitorCompetitor);
 

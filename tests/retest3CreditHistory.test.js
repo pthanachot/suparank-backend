@@ -78,11 +78,11 @@ describe('stateFor / labelFor (pure)', () => {
     assert.equal(labelFor(scan, 'refresh_all'), 'AI Tracker scan (5 prompts)');
     assert.equal(labelFor(scan, null), 'AI Tracker scan (5 prompts)');
     const one = { type: 'deduction', metadata: { feature: 'aiTrackerScan', estimatedTotal: 5 } };
-    assert.equal(labelFor(one, 'single'), 'AI Tracker single refresh');
-    assert.equal(labelFor(one, null), 'AI Tracker refresh (1 prompt)');
+    assert.equal(labelFor(one, 'single'), 'AI Tracker single-prompt scan');
+    assert.equal(labelFor(one, null), 'AI Tracker scan (1 prompt)');
   });
   it('fix round D3: metadata.scope wins over the scan match (a deleted monitor has no scans)', () => {
-    assert.equal(labelFor({ type: 'deduction', metadata: { feature: 'aiTrackerScan', estimatedTotal: 5, scope: 'single' } }, null), 'AI Tracker single refresh');
+    assert.equal(labelFor({ type: 'deduction', metadata: { feature: 'aiTrackerScan', estimatedTotal: 5, scope: 'single' } }, null), 'AI Tracker single-prompt scan');
     assert.equal(labelFor({ type: 'deduction', metadata: { feature: 'aiTrackerScan', estimatedTotal: 25, scope: 'all', promptCount: 5 } }, null), 'AI Tracker scan (5 prompts)');
     assert.equal(labelFor({ type: 'deduction', metadata: { feature: 'aiTrackerScan', estimatedTotal: 5, scope: 'all', promptCount: 1 } }, null), 'AI Tracker scan (1 prompt)');
   });
@@ -189,8 +189,8 @@ describe('GET /api/org/credits/history on the real ledger (report case, shared Q
     assert.equal(charged25.reserved, 25);
   });
 
-  it('the single refresh reads "AI Tracker single refresh", charged 5', () => {
-    const it1 = body.items.find((i) => i.label === 'AI Tracker single refresh');
+  it('the single refresh reads "AI Tracker single-prompt scan", charged 5', () => {
+    const it1 = body.items.find((i) => i.label === 'AI Tracker single-prompt scan');
     assert.ok(it1);
     assert.equal(it1.state, 'charged');
     assert.equal(it1.credits, 5);
@@ -331,7 +331,7 @@ describe('fix round (VERIFY-3): scope label, locked and restricted members, 13-m
   }, { timeout: 300_000 });
 
   it('D3: scope on the hold names the run, and trackerName survives a deleted monitor', () => {
-    const single = owners.items.find((i) => i.label === 'AI Tracker single refresh');
+    const single = owners.items.find((i) => i.label === 'AI Tracker single-prompt scan');
     assert.ok(single, JSON.stringify(owners.items.map((i) => i.label)));
     assert.equal(single.detail, 'Pipedrive AI Visibility');
     const all = owners.items.find((i) => i.label === 'AI Tracker scan (5 prompts)');

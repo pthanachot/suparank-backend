@@ -55,6 +55,8 @@ const DELETE_MODELS = {
   AiTrackerScan: require('../src/models/AiTrackerScan'),
   AiTrackerPrompt: require('../src/models/AiTrackerPrompt'),
   AiTrackerCompetitor: require('../src/models/AiTrackerCompetitor'),
+  // AI Tracker UX review fix: Action Items' done / dismissed states
+  AiTrackerActionState: require('../src/models/AiTrackerActionState'),
   // Threads P5
   AiThread: require('../src/models/AiThread'),
   AiThreadMessage: require('../src/models/AiThreadMessage'),
@@ -227,6 +229,10 @@ describe('deleteWorkspaceData', () => {
     assert.deepEqual(filterFor('AiTrackerScan'), { trackerId: { $in: ['t1', 't2'] } });
     // ordering: scans deleted before the parent tracker
     assert.ok(n.indexOf('AiTrackerScan') < n.indexOf('AiTracker'));
+    // AI Tracker UX review fix: Action Items' states (prompt text, brand
+    // names, user ids) go with the monitor, before it.
+    assert.deepEqual(filterFor('AiTrackerActionState'), { trackerId: { $in: ['t1', 't2'] } });
+    assert.ok(n.indexOf('AiTrackerActionState') < n.indexOf('AiTracker'));
   });
 
   // Threads P5 review: with the default empty AiThread.find stub, the message

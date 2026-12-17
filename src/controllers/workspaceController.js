@@ -469,6 +469,9 @@ const deleteWorkspace = async (req, res) => {
       if (AiTrackerPrompt) await AiTrackerPrompt.deleteMany({ trackerId: { $in: trackerIds } });
       if (AiTrackerCompetitor) await AiTrackerCompetitor.deleteMany({ trackerId: { $in: trackerIds } });
       if (AiTrackerScan) await AiTrackerScan.deleteMany({ trackerId: { $in: trackerIds } });
+      // Action Items' done / dismissed states (UX audit H7) go with the monitor.
+      const AiTrackerActionState = mongoose.models.AiTrackerActionState || require('../models/AiTrackerActionState');
+      await AiTrackerActionState.deleteMany({ trackerId: { $in: trackerIds } });
       await AiTracker.deleteMany({ workspaceId });
     }
     // Sitemap children (CrawlPage is scoped by sitemapId, not workspaceId) must

@@ -203,7 +203,8 @@ const SYSTEM_TRIGGERS = [
   // AI Tracker
   {
     id: 'scan_completed',
-    preheader: '{{visibility}}% visibility across {{promptsScanned}}.',
+    // A score, not a percentage, and it can read "Not scored" (D2).
+    preheader: 'Visibility score {{visibility}} across {{promptsScanned}}.',
     name: 'AI Scan Completed',
     description: 'Sent to the workspace owner when an AI Tracker scan finishes',
     category: 'ai-tracker',

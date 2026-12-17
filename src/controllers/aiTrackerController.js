@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const AiTracker = require('../models/AiTracker');
 const AiTrackerPrompt = require('../models/AiTrackerPrompt');
 const Content = require('../models/Content');
@@ -6,6 +7,7 @@ const AiTrackerScan = require('../models/AiTrackerScan');
 const Workspace = require('../models/Workspace');
 const User = require('../models/User');
 const { runScan, aggregateCompetitors, isSameBrand, normalizeBrandKey, canonicalBrandName, getAvailablePlatformIdsSilent, urlMatchesDomain, extractBrand, normalizeCitationUrl, isNonCompetitorBrand, isPublisherName } = require('../services/aiTrackerScanEngine');
+const { ownCitationTotals } = require('../services/aiTrackerCitations');
 // The read-side view shared with the client report (QA retest 2, N7).
 const aiTrackerView = require('../services/aiTrackerView');
 const { promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt } = aiTrackerView;
@@ -35,6 +37,8 @@ const { resolveCredits } = require('../config/creditRules');
 const { sendEmail } = require('../utils/emailService');
 const notificationService = require('../services/notificationService');
 const { applyCustomTemplate } = require('./emailPortalController');
+// UX pass (manage lane): prompt engine guard and subject-only suggestion rules.
+const promptRules = require('../services/aiTrackerPromptRules');
 
 // ─── Dev time scale (accelerate frequencies for testing, 1 = real time) ───
 // Set via POST /api/dev/set-time-scale { scale: 200 }
@@ -137,7 +141,20 @@ async function isDailyFrequencyAllowed(workspace) {
 // The visibility score (and its weights) live in services/aiTrackerVisibility,
 // shared with the client report so both show the same number (QA H7: an
 // unmeasured rank no longer counts as position score 50).
-const { computeWeightedVisibility } = require('../services/aiTrackerVisibility');
+// AI Tracker UX audit (D1/D2): the Visibility score is the average of the
+// prompt scores (averagePromptVisibility); subject-only answers are not
+// scorable. Every score below goes through these helpers.
+const {
+  computeWeightedVisibility, promptVisibility, averagePromptVisibility, averageAnswerVisibility, SCORE_VERSION,
+  trendPointScore,
+} = require('../services/aiTrackerVisibility');
+// UX audit H7/H2: action items with stable keys, per-item uplift, per-engine
+// lists and the team's done / dismissed / started states.
+const AiTrackerActionState = require('../models/AiTrackerActionState');
+const {
+  generateActionItems, viewForEngine, applyActionStates, openActionItems, settledKeys, actionItemScopes,
+  ACTION_KEY_RE, ACTION_ITEMS_MAX, ENGINE_ORDER, promptIdOfKey,
+} = require('../services/aiTrackerActionItems');
 
 /**
  * The pooled headline numbers of a set of prompt results (every answer of
@@ -233,7 +250,10 @@ function pooledMetrics(results, competitorResults, domain) {
     }
   }
 
-  return { mentionRate, citationRate, shareOfVoice, avgSentiment, averagePosition, totalCitationCount };
+  // UX audit M5: `totalCitationCount` above is the old per-answer sum (kept
+  // for older clients and the CSV). The dashboard now shows unique own pages
+  // and the answers citing you (services/aiTrackerCitations.js).
+  return { mentionRate, citationRate, shareOfVoice, avgSentiment, averagePosition, totalCitationCount, ...ownCitationTotals(allPlatforms, domain) };
 }
 
 function computeMetrics(latestScan, promptCount, carryScans, domain) {
@@ -253,11 +273,19 @@ function computeMetrics(latestScan, promptCount, carryScans, domain) {
   } else {
     results = latestScan.results || [];
   }
-  // Weighted visibility across all prompts
-  const allPlatforms = results.flatMap((r) => r.platforms || []);
-  const visibility = allPlatforms.length > 0 ? computeWeightedVisibility(allPlatforms) : 0;
+  // UX audit (D1): the average of the prompt scores (each prompt counts
+  // once; prompts with no scorable answer are left out and counted). The
+  // rates below stay pooled over every answer.
+  const avg = averagePromptVisibility(results);
+  const visibility = avg.score ?? 0;
   const pooled = pooledMetrics(results, latestScan.competitorResults || [], domain);
-  return { visibility, ...pooled, promptCount };
+  return {
+    visibility, ...pooled, promptCount,
+    scoredPromptCount: avg.scored, notScoredPromptCount: avg.notScored, scoreVersion: SCORE_VERSION,
+    // Review fix (D2): false when no prompt is scored (all subject-only);
+    // `visibility` stays 0 then for older frontends.
+    visibilityScored: !(avg.score == null && avg.notScored > 0),
+  };
 }
 
 function generatePromptSuggestions(scanResult, prevResult) {
@@ -469,6 +497,8 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       trend: 'new',
       trendDelta: 0,
       models: p.models,
+      // UX pass (M10): "Added Dec 5" on Manage prompts. Additive field.
+      createdAt: p.createdAt ? new Date(p.createdAt).toISOString() : null,
       frequency: p.frequency,
       active: p.active,
       locked: p.locked || false,
@@ -601,6 +631,10 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
     let lastResult = null;
     const effectiveResults = [];
     const pointDates = [];
+    // UX audit (M12): what started each point's scan ('single' = a
+    // single-prompt scan of this prompt), so the prompt charts can draw those
+    // points hollow. Aligned with pointDates.
+    const pointTriggers = [];
     scanResultMaps.forEach((m, i) => {
       const result = m.get(pid) || scanResultMapsByText[i]?.get(textKey);
       if (result) lastResult = result;
@@ -609,15 +643,16 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       effectiveResults.push(lastResult);
       const d = scan.completedAt || scan.startedAt;
       pointDates.push(d ? new Date(d).toISOString() : null);
+      pointTriggers.push(scan.trigger || null);
     });
 
     // Weighted visibility for current and previous scans
-    const currentVisibility = scanResult
-      ? computeWeightedVisibility(scanResult.platforms)
-      : 0;
-    const prevVisibility = prevResult
-      ? computeWeightedVisibility(prevResult.platforms)
-      : 0;
+    // UX audit (D2): a prompt with no scorable answer (subject-only) has no
+    // score; its trend stays 'stable' rather than a fake move to or from 0.
+    const currentScore = scanResult ? promptVisibility(scanResult.platforms) : null;
+    const prevScore = prevResult ? promptVisibility(prevResult.platforms) : null;
+    const currentVisibility = currentScore ?? 0;
+    const prevVisibility = currentScore == null ? currentVisibility : (prevScore ?? currentVisibility);
 
     let trend = 'stable';
     if (!prevResult) trend = 'new';
@@ -664,6 +699,10 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
         ...realRankOf(pl),
         ownSubjectOnly: pl.ownSubjectOnly === true,
         aiResponse: pl.aiResponse || null,
+        // UX audit (H8): the mention spans are served with one prompt's
+        // answers only (GET …/prompts/:id/history, which the answer view
+        // reads). Review fix: measuring every prompt x engine here cost about
+        // 1 s of CPU per cold dashboard read at 100 prompts.
         sentiment: pl.sentiment || null,
         sentimentScore: pl.sentimentScore ?? null,
         error: pl.error || false,
@@ -692,12 +731,16 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       trendDelta,
       aiResponse: scanResult ? (scanResult.platforms || []).find((pl) => pl.aiResponse)?.aiResponse : undefined,
       models: p.models,
+      // UX pass (M10): "Added Dec 5" on Manage prompts. Additive field.
+      createdAt: p.createdAt ? new Date(p.createdAt).toISOString() : null,
       frequency: p.frequency,
       active: p.active,
       locked: p.locked || false,
       suggestions: generatePromptSuggestions(scanResult, prevResult),
+      // UX audit (D2): null = not scored at that point (every answer named
+      // the brand only as the subject); 0 still means no answer yet.
       trendHistory: effectiveResults.map((r) =>
-        r ? computeWeightedVisibility(r.platforms) : 0
+        r ? promptVisibility(r.platforms) : 0
       ),
       // Retest 3 (T16/D-T16): null when no answer names the brand (a rate of
       // nothing; it was 0, drawn as a real 0%). Only cited answers that also
@@ -727,6 +770,8 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       }),
       // One date per point above (T7: refreshes of other prompts left out).
       trendDates: pointDates,
+      // UX audit (M12): one trigger per point, same length as trendDates.
+      trendTriggers: pointTriggers,
     };
   });
 }
@@ -762,6 +807,11 @@ function formatCompetitors(latestScan, previousScan, domain) {
       isOwn,
       visibility: cr.visibility,
       visibilityDelta: cr.visibility - prevVisibility,
+      // UX audit M1: the brand's "In answers" share in the previous scan, or
+      // null when that scan did not name it (the table then says "New", not
+      // a jump of its whole value). Absent when there is no earlier scan to
+      // compare with. `visibilityDelta` keeps its old meaning.
+      ...(prevResults.length > 0 ? { previousVisibility: prev ? prev.visibility : null } : {}),
       mentions: cr.mentions,
       citations: cr.citations,
       shareOfVoice,
@@ -813,8 +863,9 @@ const TEXT_ORDER_RULE_DATE = '7 Dec';
 // Scan-wide competitor totals with every spelling of a brand merged
 // (canonicalBrandName + isSameBrand: "HubSpot", "HubSpot CRM" and "HubSpot
 // Sales Hub" are one brand). Retest 3 (T4): the previous scan's stored totals
-// kept split names, so "HubSpot gained 8 new mentions" compared the merged 27
-// with the split 19 while HubSpot went 30 → 27. Memoised per scan object
+// kept split names, so a "HubSpot mentions: 19 → 27" gain compared the merged
+// 27 with the split 19 while HubSpot went 30 → 27. (UX audit H1, Dec 2026:
+// every total reads "before → after (n more/fewer)".) Memoised per scan object
 // (each scan is compared twice in the trend: as latest and as previous).
 // Fix round (VERIFY-1 #1, T3): the stored totals were written before the
 // non-competitor rules, so they still hold review sites ("TechRadar") and
@@ -944,6 +995,13 @@ function pagesNoLongerCited(pages, platformName) {
   return `Your pages ${brandList(pages.map((p) => ({ brandName: p.label })))} are no longer cited on ${platformName}`;
 }
 
+/** "29 → 31 (2 more)", "9 → 7 (2 fewer)" (UX audit H1; the frontend's
+ *  trackerFormat formatCountChange says the same). */
+function countChangeText(from, to) {
+  const d = to - from;
+  return `${from} → ${to} (${d > 0 ? `${d} more` : d < 0 ? `${-d} fewer` : 'no change'})`;
+}
+
 /**
  * The changes between each prompt's current answer and its previous
  * delivered answer, per engine. Retest 3 (T1, D-T1):
@@ -967,9 +1025,12 @@ function pagesNoLongerCited(pages, platformName) {
  * Options: `ownBrand` (domain label, for the re-measure and to keep the own
  * brand out of competitor lists), `brandName` (display name for the rule
  * items), `resolveName` (brand → the competitor table's display name).
- * `refreshedIds` (Set, optional): prompts whose current answer came from a
- * single-prompt refresh after the latest full scan; their items carry
- * `fromRefresh: true` (QA retest 2, N22).
+ * `refreshedIds` (Set or Map, optional): prompts whose current answer came
+ * from a single-prompt refresh after the latest full scan; their items carry
+ * `fromRefresh: true` (QA retest 2, N22). UX audit M13 (Dec 2026): a Map
+ * (promptId → ISO time of that single-prompt scan) also adds `refreshedAt`.
+ * `totals` (default true): false leaves out the scan-wide totals block (the
+ * range-changes endpoint: the page derives totals from its table rows).
  * Retest 4 (T1): losses are listed like gains.
  *  - `domain` (the tracker's domain, optional): each answer's own cited
  *    pages are compared (ownCitedPages). A page cited before and not now is
@@ -987,6 +1048,7 @@ function pagesNoLongerCited(pages, platformName) {
 function computeChanges(latestScan, previousScan, carryScans, {
   activeIds = null, hiddenNames = [], competitorMoves = true, refreshedIds = null,
   ownBrand = null, brandName = null, resolveName = null, domain = null, totalsScan = null,
+  totals = true,
 } = {}) {
   if (!latestScan) return [];
   // The scan whose stored competitorResults are the latest totals (trace
@@ -1040,9 +1102,11 @@ function computeChanges(latestScan, previousScan, carryScans, {
     if (!prevResult) continue;
     // The prompt each item belongs to, so the UI opens the right prompt (two
     // prompts can share a text), and whether a later refresh produced it.
+    const refreshedAt = refreshedIds instanceof Map ? refreshedIds.get(promptId) : null;
     const base = {
       prompt: result.prompt, promptId,
       ...(refreshedIds && refreshedIds.has(promptId) ? { fromRefresh: true } : {}),
+      ...(typeof refreshedAt === 'string' && refreshedAt ? { refreshedAt } : {}),
     };
 
     for (const plat of (result.platforms || [])) {
@@ -1280,7 +1344,7 @@ function computeChanges(latestScan, previousScan, carryScans, {
   // mentions" for every rival (and an engine back from an outage as phantom
   // gains). Competitor totals still compare across the 7 Dec counting-rule
   // change (retest 3); the own total does not (measuredAlike below).
-  if (latestScan.competitorResults && previousScan && previousScan.competitorResults
+  if (totals && latestScan.competitorResults && previousScan && previousScan.competitorResults
       && sameScannedPrompts(totalsOf, previousScan)
       && sameDeliveredAnswers(totalsOf, previousScan)
       && measuredAlike(totalsOf, previousScan, { rule: false })) {
@@ -1300,7 +1364,7 @@ function computeChanges(latestScan, previousScan, carryScans, {
       ownItems.push({
         type: up ? 'gained' : 'lost', kind: up ? 'mentions_up' : 'mentions_down', own: true,
         prompt: brandLabel, fromCount: ownBefore, toCount: ownNow,
-        detail: `${brandLabel} mentions: ${ownBefore} → ${ownNow} (${Math.abs(ownNow - ownBefore)} ${up ? 'more' : 'fewer'})`,
+        detail: `${brandLabel} mentions: ${countChangeText(ownBefore, ownNow)}`,
       });
     }
     for (const comp of currCompList) {
@@ -1312,26 +1376,32 @@ function computeChanges(latestScan, previousScan, carryScans, {
       const citationDelta = comp.citations - prevComp.citations;
       const mentionCounts = { fromCount: prevComp.mentions, toCount: comp.mentions };
       const citationCounts = { fromCount: prevComp.citations, toCount: comp.citations };
+      // UX audit H1 (Dec 2026): one wording for every total, net and always
+      // before → after ("HubSpot mentions: 29 → 31 (2 more)"). "gained 4 new
+      // mentions" hid the before and after, so it could not be checked
+      // against the competitor table. type, kind and the counts are unchanged.
+      // Review fix (D14): a citation total is named after the table's
+      // "Answers citing" column, never "citations" alone.
       if (mentionDelta > 0) {
         totalItems.push({
           type: 'competitor', kind: 'mentions', prompt: name, ...mentionCounts,
-          detail: `${name} gained ${mentionDelta} new mention${mentionDelta > 1 ? 's' : ''}`,
+          detail: `${name} mentions: ${countChangeText(prevComp.mentions, comp.mentions)}`,
         });
       } else if (mentionDelta < 0) {
         totalItems.push({
           type: 'competitor', kind: 'mentions_down', prompt: name, ...mentionCounts,
-          detail: `${name}: ${plural(-mentionDelta, 'fewer mention')} (${prevComp.mentions} → ${comp.mentions})`,
+          detail: `${name} mentions: ${countChangeText(prevComp.mentions, comp.mentions)}`,
         });
       }
       if (citationDelta > 0) {
         totalItems.push({
           type: 'competitor', kind: 'citations', prompt: name, ...citationCounts,
-          detail: `${name} gained ${citationDelta} new citation${citationDelta > 1 ? 's' : ''}`,
+          detail: `${name}, answers citing its site: ${countChangeText(prevComp.citations, comp.citations)}`,
         });
       } else if (citationDelta < 0) {
         totalItems.push({
           type: 'competitor', kind: 'citations_down', prompt: name, ...citationCounts,
-          detail: `${name}: ${plural(-citationDelta, 'fewer citation')} (${prevComp.citations} → ${comp.citations})`,
+          detail: `${name}, answers citing its site: ${countChangeText(prevComp.citations, comp.citations)}`,
         });
       }
     }
@@ -1380,6 +1450,29 @@ function previousResultMap(latestScan, previousScan, carryScans, refreshedIds = 
 }
 
 /**
+ * Prompts whose current answer came from a single-prompt scan after
+ * `latestScan` (a full scan): promptId → that scan's completedAt (ISO). A
+ * Map, so `.has` / `.size` work like the Set it replaced (UX audit M13: the
+ * change rows say "From a single-prompt scan, Dec 9, 10:12 AM").
+ */
+function refreshedPromptTimes(carryScans, latestScan, activeIds = null) {
+  const refreshed = new Map();
+  const seen = new Set();
+  for (const scan of carryScans || []) {
+    for (const r of scan.results || []) {
+      const pid = r.promptId?.toString();
+      if (!pid || seen.has(pid) || (activeIds && !activeIds.has(pid)) || !promptDelivered(r)) continue;
+      seen.add(pid);
+      if (scan.trigger === 'single' && scan.completedAt > latestScan.completedAt) {
+        const at = scan.completedAt instanceof Date ? scan.completedAt.toISOString() : new Date(scan.completedAt).toISOString();
+        refreshed.set(pid, at);
+      }
+    }
+  }
+  return refreshed;
+}
+
+/**
  * "Changes since last scan" (QA retest 2 N22, Retest 3 T1/T10): the current
  * state (each active prompt's latest delivered answer, single refreshes
  * included: `effective`, buildEffectiveScan over `carryScans`) against each
@@ -1393,16 +1486,7 @@ function currentStateChanges(latestScan, previousScan, carryScans, effective, {
   activeIds = null, hiddenNames = [], ownBrand = null, brandName = null, resolveName = null, domain = null,
 } = {}) {
   if (!latestScan) return [];
-  const refreshedIds = new Set();
-  const seen = new Set();
-  for (const scan of carryScans || []) {
-    for (const r of scan.results || []) {
-      const pid = r.promptId?.toString();
-      if (!pid || seen.has(pid) || (activeIds && !activeIds.has(pid)) || !promptDelivered(r)) continue;
-      seen.add(pid);
-      if (scan.trigger === 'single' && scan.completedAt > latestScan.completedAt) refreshedIds.add(pid);
-    }
-  }
+  const refreshedIds = refreshedPromptTimes(carryScans, latestScan, activeIds);
   const currentView = effective
     ? { results: effective.results, completedAt: latestScan.completedAt, competitorResults: latestScan.competitorResults }
     : latestScan;
@@ -1504,7 +1588,9 @@ function sameDeliveredAnswers(a, b) {
 // was recomputed over the CURRENT active set, so pausing a prompt rewrote
 // every past point (61 / 63 / 69 / 66 became 62 / 65 / 73 / 69). `value` and
 // the pooled fields stay like-for-like (active set) for deltas.
-function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [], domain = null, { recordedIds = null } = {}) {
+// Review fix (M17/D1): `scoresOnly` (the monitor card) returns each point's
+// date, scan id and scores only: no change count, no pooled numbers.
+function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [], domain = null, { recordedIds = null, scoresOnly = false } = {}) {
   const counts = (pid) => !activeIds || activeIds.has(pid);
   const countsRecorded = (pid) => !recordedIds || recordedIds.has(pid);
   // Same prompt set: the recorded fallback is the like-for-like value.
@@ -1596,8 +1682,10 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
       return [...effectiveMap.values()];
     };
     const pointResults = resultsFor(counts);
-    const allPlatforms = pointResults.flatMap((r) => r.platforms || []);
-    const value = allPlatforms.length > 0 ? computeWeightedVisibility(allPlatforms) : 0;
+    // UX audit (D1): each point is the average of its prompt scores, from the
+    // answers stored on the scans (the same method as the headline).
+    const pointAvg = averagePromptVisibility(pointResults);
+    const value = pointAvg.score ?? 0;
     // Single-prompt refreshes after the newest point, which its numbers include.
     let refreshedAt = null;
     if (idx === 0 && carryDesc) {
@@ -1607,17 +1695,29 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
     // Retest 3 (T13): the score as recorded (see the note above). The newest
     // point after a single-prompt refresh is the current state (N22), so it
     // is computed over the non-deleted prompts, refresh included.
-    let recordedValue;
-    if (Number.isFinite(scan.recorded?.visibility) && !refreshedAt) {
-      recordedValue = scan.recorded.visibility;
-    } else if (sameSets) {
-      recordedValue = value;
-    } else {
-      const recPlatforms = resultsFor(countsRecorded).flatMap((r) => r.platforms || []);
-      recordedValue = recPlatforms.length > 0 ? computeWeightedVisibility(recPlatforms) : 0;
-    }
+    // UX audit (D1): a recorded score is trusted only when it was computed
+    // with the current method (scoreVersion); older ones are recomputed from
+    // the stored answers over the non-deleted prompts (T13 still holds:
+    // pausing a prompt never rewrites a past point). The recorded number is
+    // the fallback only when no stored answer can be scored.
+    // Review fix: trendPointScore is the one rule the client report's trend
+    // uses too (reportService), so both show the same number for a scan.
+    // Null (no prompt scored) is sent as 0 for older frontends, with
+    // `notScored: true` so the chart can leave a gap.
+    const recordedScore = trendPointScore(
+      scan.recorded, sameSets ? pointResults : resultsFor(countsRecorded), { useRecorded: !refreshedAt },
+    );
+    const recordedValue = recordedScore ?? 0;
 
     const d = scan.completedAt || scan.startedAt;
+    if (scoresOnly) {
+      return {
+        date: d.toISOString(), value, recordedValue,
+        ...(recordedScore == null ? { notScored: true } : {}),
+        ...(pointAvg.score == null ? { valueNotScored: true } : {}),
+        scanId: scan._id ? scan._id.toString() : null,
+      };
+    }
     const month = d.toLocaleString('en-US', { month: 'short' });
     const day = d.getDate();
 
@@ -1652,6 +1752,10 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
     // page whose date filter was local). `changes` stays [] for older clients.
     return {
       week: `${month} ${day}${time}`, value, recordedValue, date: d.toISOString(),
+      // UX audit review (D2): no prompt scored at this point. The numbers
+      // above stay 0 for older frontends; newer ones draw a gap / "Not scored".
+      ...(recordedScore == null ? { notScored: true } : {}),
+      ...(pointAvg.score == null ? { valueNotScored: true } : {}),
       scanId: scan._id ? scan._id.toString() : null,
       trigger: scan.trigger || null,
       changes: [], changeCount, unranked,
@@ -1700,6 +1804,7 @@ function computePlatformStats(latestScan, _domain) {
       }
     }
 
+    const engineAvg = averageAnswerVisibility(platformResults);
     return {
       platformId: p.platformId,
       name: p.name,
@@ -1707,7 +1812,11 @@ function computePlatformStats(latestScan, _domain) {
       color: p.color,
       bgColor: p.bgColor,
       borderColor: p.borderColor,
-      visibility: computeWeightedVisibility(platformResults),
+      // UX audit (D1): the average of this engine's prompt scores (one answer
+      // per prompt), so the cards match the headline's method. Review fix
+      // (D2): 0 for older clients when nothing is scored, flagged.
+      visibility: engineAvg.score ?? 0,
+      ...(engineAvg.score == null && engineAvg.notScored > 0 ? { visibilityScored: false } : {}),
       mentionCount,
       citationCount,
       totalCitationUrls,
@@ -1737,169 +1846,8 @@ function pct(n, d) {
   return d > 0 ? Math.round((n / d) * 100) : 0;
 }
 
-const ACTION_PROMPTS_MAX = 3;
-const ACTION_CITATION_PROMPTS_MAX = 2;
-
-/**
- * Action items from the current answers (Retest 3, L13). Each item names the
- * prompt and the engines it is about, and its `impact` is the headline rate
- * it would move ("Mention rate 80% → 90%"), computed from these answers. It
- * used to say "+10% visibility" for every case.
- *
- * Advice the brand cannot act on is left out:
- *  - an answer that names the brand only as the subject of the question
- *    (`ownSubjectOnly`) is never a gap;
- *  - a prompt that names the brand itself ("best Pipedrive alternatives",
- *    "Pipedrive vs HubSpot") gets no "get mentioned" advice: the brand cannot
- *    publish its way into a list of its own alternatives. It still gets
- *    citation advice (the brand's page can be the cited source).
- *
- * Options: `domain` (own site, for the branded-prompt test and the copy),
- * `brandName` (display name), `promptTexts` (Map promptId → text, else the
- * text stored on the result), `hiddenNames` (competitors left out of the copy),
- * `resolveName` (brand → the competitor table's display name).
- * Shape (frontend ActionItem): id, priority, title, description, impact,
- * type, linkedPrompts, platformGap.
- */
-function generateActionItems(latestScan, {
-  domain = null, brandName = null, promptTexts = null, hiddenNames = [], resolveName = null,
-} = {}) {
-  if (!latestScan) return [];
-
-  // F6-03: alias guards `results`/`platforms` once.
-  const scanResults = (latestScan.results || []).filter((r) => r && Array.isArray(r.platforms));
-  const label = domain ? extractBrand(domain) : '';
-  const brand = brandName || (label ? label.charAt(0).toUpperCase() + label.slice(1) : 'your brand');
-  const site = domain ? String(domain).replace(/^(https?:\/\/)?(www\.)?/i, '').split('/')[0] : 'your site';
-  const hidden = (Array.isArray(hiddenNames) ? hiddenNames : []).filter((h) => typeof h === 'string' && h.trim());
-  const textOf = (r) => (promptTexts && r.promptId && promptTexts.get(r.promptId.toString())) || r.prompt || '';
-  const nameOf = (raw) => (typeof resolveName === 'function' ? resolveName(raw) : raw) || raw;
-  const branded = (r) => !!domain && isBrandedPrompt(textOf(r), domain);
-
-  // The headline rates the items move (pooled, as computeMetrics counts them).
-  let answers = 0;
-  let mentionedAnswers = 0;
-  let citedMentioned = 0;
-  for (const r of scanResults) {
-    for (const p of r.platforms) {
-      if (p.error) continue;
-      answers++;
-      if (p.mentioned) {
-        mentionedAnswers++;
-        if (p.cited) citedMentioned++;
-      }
-    }
-  }
-
-  // The competitors an answer names instead, most mentioned first.
-  const rivalsOf = (platforms) => {
-    const tally = [];
-    for (const p of platforms) {
-      for (const b of p.brandRanking || []) {
-        if (!b || b.isTargetBrand || typeof b.brandName !== 'string' || !b.brandName.trim()) continue;
-        if (label && isSameBrand(b.brandName, label)) continue;
-        if (hidden.some((h) => isSameBrand(h, b.brandName))) continue;
-        const name = nameOf(b.brandName);
-        const hit = tally.find((t) => isSameBrand(t.name, name));
-        const count = Number.isFinite(b.mentionCount) ? b.mentionCount : 1;
-        if (hit) hit.count += count;
-        else tally.push({ name, count });
-      }
-    }
-    return tally.sort((a, b) => b.count - a.count).map((t) => t.name);
-  };
-
-  const items = [];
-  let id = 0;
-
-  // ── 1. Not mentioned: one item per prompt, the engines that left the brand out.
-  const gaps = [];
-  for (const r of scanResults) {
-    if (!r.promptId || branded(r)) continue;
-    const missing = r.platforms.filter((p) => !p.error && !p.mentioned && p.ownSubjectOnly !== true);
-    if (missing.length === 0) continue;
-    gaps.push({ r, missing, rivals: rivalsOf(missing) });
-  }
-  gaps.sort((a, b) => b.missing.length - a.missing.length || b.rivals.length - a.rivals.length);
-  for (const { r, missing, rivals } of gaps.slice(0, ACTION_PROMPTS_MAX)) {
-    const engines = joinNames(missing.map((p) => engineName(p.platformId)));
-    const top = rivals.slice(0, 3);
-    items.push({
-      id: `ai_${id++}`,
-      priority: 'high',
-      title: `Get ${brand} into the ${engines} answer for ${quotePrompt(textOf(r))}`,
-      description: top.length > 0
-        ? `${engines} named ${joinNames(top)} for this prompt, but not ${brand}. Publish a page that answers this question and compares ${brand} with ${top.length === 1 ? 'it' : 'them'}.`
-        : `${engines} did not name ${brand} for this prompt. Publish a page that answers this question directly.`,
-      impact: `Mention rate ${pct(mentionedAnswers, answers)}% → ${pct(mentionedAnswers + missing.length, answers)}%`,
-      type: 'content',
-      linkedPrompts: [r.promptId.toString()],
-      platformGap: missing.map((p) => p.platformId),
-    });
-  }
-
-  // ── 2. Mentioned but not cited: one item per prompt, the engines that name
-  // the brand without linking to its site.
-  const uncited = [];
-  for (const r of scanResults) {
-    if (!r.promptId) continue;
-    const plats = r.platforms.filter((p) => !p.error && p.mentioned && !p.cited);
-    if (plats.length > 0) uncited.push({ r, plats });
-  }
-  uncited.sort((a, b) => b.plats.length - a.plats.length);
-  for (const { r, plats } of uncited.slice(0, ACTION_CITATION_PROMPTS_MAX)) {
-    const engines = joinNames(plats.map((p) => engineName(p.platformId)));
-    const sources = [...new Set(plats.flatMap((p) => (p.citedUrls || []).map((u) => {
-      try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return null; }
-    }).filter(Boolean)))].slice(0, 3);
-    items.push({
-      id: `ai_${id++}`,
-      priority: 'medium',
-      title: `Get ${site} cited on ${engines} for ${quotePrompt(textOf(r))}`,
-      description: `${engines} ${plats.length === 1 ? 'mentions' : 'mention'} ${brand} for this prompt but ${plats.length === 1 ? 'does' : 'do'} not link to ${site}.`
-        + (sources.length > 0 ? ` ${plats.length === 1 ? 'It cites' : 'They cite'} ${joinNames(sources)} instead.` : '')
-        + ' Give your page on this topic a direct answer near the top and FAQ schema.',
-      impact: `Citation rate ${pct(citedMentioned, mentionedAnswers)}% → ${pct(citedMentioned + plats.length, mentionedAnswers)}%`,
-      type: 'technical',
-      linkedPrompts: [r.promptId.toString()],
-    });
-  }
-
-  // ── 3. Engine gaps: an engine that names the brand in fewer than half of
-  // its answers (F13-01), with the prompts it can act on. An engine whose
-  // only misses are branded or subject-only prompts gets no item.
-  const PLATFORM_GAP_THRESHOLD = 0.5;
-  const perEngine = new Map(); // platformId → { mentioned, total, prompts: [result] }
-  for (const r of scanResults) {
-    for (const p of r.platforms) {
-      if (p.error) continue;
-      const stat = perEngine.get(p.platformId) || { mentioned: 0, total: 0, prompts: [] };
-      stat.total++;
-      if (p.mentioned) stat.mentioned++;
-      else if (r.promptId && p.ownSubjectOnly !== true && !branded(r)) stat.prompts.push(r);
-      perEngine.set(p.platformId, stat);
-    }
-  }
-  for (const [pid, s] of perEngine) {
-    if (s.total === 0 || s.mentioned / s.total >= PLATFORM_GAP_THRESHOLD || s.prompts.length === 0) continue;
-    const name = engineName(pid);
-    const named = s.prompts.slice(0, 2).map((r) => quotePrompt(textOf(r)));
-    const more = s.prompts.length - named.length;
-    items.push({
-      id: `ai_${id++}`,
-      priority: 'medium',
-      title: `Close the gap on ${name}`,
-      description: `${name} names ${brand} in ${s.mentioned} of ${s.total} prompts.`
-        + ` It leaves ${brand} out of ${more > 0 ? `${named.join(', ')} and ${more} more` : joinNames(named)}.`,
-      impact: `${name} mention rate ${pct(s.mentioned, s.total)}% → ${pct(s.mentioned + s.prompts.length, s.total)}%`,
-      type: 'strategy',
-      platformGap: [pid],
-      linkedPrompts: [...new Set(s.prompts.map((r) => r.promptId.toString()))],
-    });
-  }
-
-  return items;
-}
+// Action items (Retest 3 L13; UX audit H7/H2): services/aiTrackerActionItems.
+// generateActionItems keeps its name here for the scan email and the tests.
 
 // ─── Helper: relative date formatting ─────────────────────────────────────
 
@@ -2049,6 +1997,27 @@ function advanceLastScannedAt(p, { scanStart, now, timeScale, singlePrompt = fal
  * change. Returns null when the scan is not the newest full scan (another one
  * finished meanwhile) or there is nothing to record. Never throws.
  */
+/**
+ * Review fix (D1/D2): the scan summary email's headline numbers. A full scan
+ * uses what it just recorded (`summary.recorded`, recordFullScanMetrics: the
+ * same numbers as the in-app notification, Scan History and the monitor
+ * card), and "Not scored" when no prompt could be scored. Other runs (a
+ * single-prompt scan, or nothing recorded) use the email's own read
+ * (`metrics`, computeMetrics). Rates are whole percentages, 0 when unknown.
+ */
+function scanEmailNumbers(metrics, summary) {
+  const rec = summary && summary.recorded && typeof summary.recorded === 'object' ? summary.recorded : null;
+  const m = rec || metrics || {};
+  const notScored = rec ? rec.visibility === null : m.visibilityScored === false;
+  return {
+    visibility: notScored ? 'Not scored' : (Number.isFinite(m.visibility) ? m.visibility : 0),
+    mentionRate: m.mentionRate || 0,
+    shareOfVoice: m.shareOfVoice || 0,
+    citationRate: m.citationRate || 0,
+    avgSentiment: m.avgSentiment ?? null,
+  };
+}
+
 // Review round (REVIEW-BE #2): `summary: false` (a scheduled scan, which
 // sends no notification) records the score only: the scans are loaded and
 // normalized for the headline view alone, and no change list is built.
@@ -2060,7 +2029,8 @@ async function recordFullScanMetrics(tracker, scanId, { summary = true } = {}) {
     // The dashboard's window anchor (buildDashboardResponse).
     const oldestNeeded = carryAnchorOf(prompts);
     const ownBrand = extractBrand(tracker.domain);
-    const { recentScans, carryScans } = await loadDashboardScans(tracker._id, oldestNeeded, { ownBrand, viewOnly: !summary });
+    // No trend points are built here, so no older carry (trendCarry).
+    const { recentScans, carryScans } = await loadDashboardScans(tracker._id, oldestNeeded, { ownBrand, viewOnly: !summary, trendCarry: false });
     const latest = recentScans[0];
     if (!latest || String(latest._id) !== String(scanId)) return null;
     const hidden = Array.isArray(tracker.dismissedCompetitors) ? tracker.dismissedCompetitors : [];
@@ -2068,15 +2038,22 @@ async function recordFullScanMetrics(tracker, scanId, { summary = true } = {}) {
     const metrics = computeMetrics(effective, activeIds.size, null, tracker.domain);
     if (!metrics) return null;
     const recorded = {
-      visibility: metrics.visibility,
+      // Review fix (D2): null, not 0, when no prompt is scored (every answer
+      // names the brand only as the subject), read as "Not scored".
+      visibility: metrics.visibilityScored === false ? null : metrics.visibility,
       mentionRate: metrics.mentionRate,
       citationRate: metrics.citationRate,
       shareOfVoice: metrics.shareOfVoice,
       averagePosition: metrics.averagePosition,
       avgSentiment: metrics.avgSentiment,
       totalCitationCount: metrics.totalCitationCount,
+      ownPagesCited: metrics.ownPagesCited,
+      answersCitingYou: metrics.answersCitingYou,
+      answersMeasured: metrics.answersMeasured,
       promptCount: activeIds.size,
       pausedCount,
+      // UX audit (D1): readers trust `visibility` only at this version.
+      scoreVersion: SCORE_VERSION,
     };
     await AiTrackerScan.updateOne({ _id: scanId }, { $set: { recorded } });
     if (!summary) return { recorded, previousVisibility: null, topChange: null };
@@ -2087,8 +2064,7 @@ async function recordFullScanMetrics(tracker, scanId, { summary = true } = {}) {
     const before = previous
       ? buildEffectiveScan(carryScans, activeIds, ownBrand, hidden, { atOrBefore: previous.completedAt })
       : null;
-    const beforePlatforms = before ? before.results.flatMap((r) => r.platforms || []) : [];
-    const previousVisibility = beforePlatforms.length > 0 ? computeWeightedVisibility(beforePlatforms) : null;
+    const previousVisibility = before ? averagePromptVisibility(before.results).score : null;
     const tableNames = (effective.competitorResults || []).filter((c) => !c.isOwn).map((c) => c.name);
     const changes = computeChanges(
       { results: effective.results, completedAt: latest.completedAt, competitorResults: latest.competitorResults },
@@ -2167,7 +2143,7 @@ function competitorChangeWords(c) {
 }
 
 /**
- * Retest 4 (N15): a single-prompt refresh's notification. "Refresh finished:
+ * Retest 4 (N15): a single-prompt scan's notification. "Scan finished:
  * best CRM software for sales teams" and "Score 58/100 on 3 of 4 engines."
  * (the prompt's score over the engines that answered).
  */
@@ -2183,17 +2159,36 @@ function singleRefreshNotice(name, result) {
   const promptText = truncateWords(result?.prompt || 'your prompt', 80);
   const platforms = Array.isArray(result?.platforms) ? result.platforms : [];
   const answered = platforms.filter((p) => p && !p.error);
-  const parts = [`“${name}”: “${promptText}” was checked again.`];
+  const parts = [`“${name}”: “${promptText}” was scanned again.`];
   if (answered.length > 0) {
-    const score = computeWeightedVisibility(answered);
+    // UX audit (D2): a prompt that names the brand only as the subject of
+    // the question has no score.
+    const score = promptVisibility(answered);
     const engines = answered.length === platforms.length
       ? `${answered.length} engine${answered.length === 1 ? '' : 's'}`
       : `${answered.length} of ${platforms.length} engines`;
-    parts.push(`Score ${score}/100 on ${engines}.`);
+    if (score == null) parts.push('Not scored: your brand is only the subject of this question.');
+    else parts.push(`Score ${score}/100 on ${engines}.`);
   } else {
     parts.push('Open it to see what changed.');
   }
-  return { title: `Refresh finished: ${truncateWords(result?.prompt || 'your prompt', 60)}`, body: parts.join(' ') };
+  return { title: `Scan finished: ${truncateWords(result?.prompt || 'your prompt', 60)}`, body: parts.join(' ') };
+}
+
+/**
+ * UX audit H6: where a scan notification takes the reader. Every link opens
+ * the monitor (`?monitor=<id>`, unchanged for old frontends). A delivered
+ * one-prompt scan adds `&prompt=<id>`; a delivered full scan the user started
+ * ('refresh_all') adds `#ait-changes`, which opens "Changes since last scan".
+ * A first scan (trigger 'manual': setup or its free re-run) has nothing to
+ * compare with, and a failed run opens the monitor so it can be scanned again.
+ */
+function scanReadyLink({ workspaceNumber, trackerId, trigger, nothingDelivered, singlePromptId }) {
+  if (!workspaceNumber) return '';
+  const base = `/workspace/${workspaceNumber}/ai-tracker?monitor=${trackerId}`;
+  if (nothingDelivered) return base;
+  if (singlePromptId) return `${base}&prompt=${singlePromptId}`;
+  return trigger === 'refresh_all' ? `${base}#ait-changes` : base;
 }
 
 /**
@@ -2209,7 +2204,9 @@ function scanReadyBody(name, answered, total, summary) {
     const prev = summary.previousVisibility;
     const delta = Number.isFinite(prev) ? v - prev : null;
     // Retest 4 (N15): "no change" read as "nothing changed" next to 9 changes.
-    const move = delta == null ? '' : delta > 0 ? `, up ${delta}` : delta < 0 ? `, down ${-delta}` : ', same as last scan';
+    // UX audit (M22/D6): a score change is in points, pluralised.
+    const pts = (n) => `${n} ${n === 1 ? 'pt' : 'pts'}`;
+    const move = delta == null ? '' : delta > 0 ? `, up ${pts(delta)}` : delta < 0 ? `, down ${pts(-delta)}` : ', same as last scan';
     parts.push(`Visibility ${v}/100${move}.`);
   }
   const c = summary?.topChange;
@@ -2267,8 +2264,12 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
           scanScope: singlePrompt ? 'single' : 'all',
           scanPromptId: singlePrompt && promptIds.length === 1 && isValidObjectId(String(promptIds[0])) ? promptIds[0] : null,
           // Retest 3 (UX5/R9): per-prompt progress; the total is set once the
-          // prompts of this run are known (step 6).
-          scanStartedAt: new Date(), scanPromptsDone: 0, scanPromptsTotal: null,
+          // prompts of this run are known (step 3 and step 6).
+          // UX audit H6: a manual run keeps the total and prompt list its
+          // trigger preset (the UI shows "0 of 5 prompts" from the click);
+          // a scheduled run starts from nothing. Engine counts always reset.
+          scanStartedAt: new Date(), scanPromptsDone: 0, platformStatuses: [],
+          ...(!force && !singlePrompt ? { scanPromptsTotal: null, scanPromptIds: [] } : {}),
         },
       },
       { new: true }
@@ -2385,6 +2386,15 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     const platformCount = tracker.defaultModels?.length || 0;
     const promptCount = prompts.length;
 
+    // UX audit H6: the run's prompts are known: "0 of 5 prompts" and every
+    // row Queued from here (covers the setup first scans and the cron, which
+    // no trigger preset). Step 6 writes them again after the lock re-check.
+    if (promptCount > 0) {
+      await AiTracker.findByIdAndUpdate(trackerId, {
+        $set: { scanPromptsTotal: promptCount, scanPromptsDone: 0, scanPromptIds: prompts.map((p) => p._id) },
+      });
+    }
+
     // ── 3c. Skip scan entirely if no prompts are due — but advance nextScanAt
     //        so the cron doesn't keep re-picking this tracker every cycle
     if (promptCount === 0) {
@@ -2499,7 +2509,9 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
 
     // Retest 3 (UX5/R9): the prompts of this run, for "2 of 5 prompts".
     const promptsTotal = prompts.length;
-    await AiTracker.findByIdAndUpdate(trackerId, { $set: { scanPromptsTotal: promptsTotal, scanPromptsDone: 0 } });
+    await AiTracker.findByIdAndUpdate(trackerId, {
+      $set: { scanPromptsTotal: promptsTotal, scanPromptsDone: 0, scanPromptIds: prompts.map((p) => p._id) },
+    });
 
     const { results, competitorResults, detectedBrands, availablePlatformIds, telemetry } = await runScan(
       tracker,
@@ -2507,7 +2519,14 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       [], // competitors auto-detected by scan engine
       async (progress, platformStatuses) => {
         await AiTracker.findByIdAndUpdate(trackerId, {
-          $set: { scanProgress: progress, platformStatuses, scanPromptsDone: promptsDoneOf(progress, promptsTotal) },
+          // UX audit H6: prompts EVERY engine has answered (the slowest
+          // engine), so the count equals the rows marked Scanned; the
+          // percent-based estimate is the fallback.
+          $set: {
+            scanProgress: progress,
+            platformStatuses,
+            scanPromptsDone: AiTracker.promptsDoneOfStatuses(platformStatuses, promptsTotal) ?? promptsDoneOf(progress, promptsTotal),
+          },
         });
       },
       costCtx
@@ -2728,7 +2747,13 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     if (scanTrigger !== 'cron' && engineRan) {
       // The person who started the scan (CRT-1: never the creator as such).
       const notifyUserId = userId || (ws ? await require('../services/workspaceRecipients').accountableUserId(ws).catch(() => null) : null);
-      const link = ws?.workspaceNumber ? `/workspace/${ws.workspaceNumber}/ai-tracker?monitor=${trackerId}` : '';
+      // UX audit H6: a full scan links to its changes, a one-prompt scan to
+      // that prompt's page. A first scan (trigger 'manual': setup or its
+      // free re-run) has nothing to compare with, so it opens the monitor.
+      const link = scanReadyLink({
+        workspaceNumber: ws?.workspaceNumber, trackerId, trigger: scanTrigger, nothingDelivered,
+        singlePromptId: singlePrompt && prompts.length === 1 ? prompts[0]._id : null,
+      });
       const name = tracker.name || tracker.domain || 'your monitor';
       const answered = deliveredPromptCount(results);
       // Retest 4 (N15): a one-prompt refresh names its prompt and score.
@@ -2794,12 +2819,17 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
               _id: { $ne: scan._id },
               completedAt: { $gte: oldestNeeded },
             }).sort({ completedAt: -1 }).lean();
+            // Review fix (D1/D2): read like the dashboard: brand lists and the
+            // subject-only flag of older answers derived on read, and each
+            // prompt's last DELIVERED answer (a run where every engine failed
+            // is not its last answer).
+            normalizeScans(prevScans, tracker.domain ? extractBrand(tracker.domain) : null);
             const notScannedIds = new Set(notScannedPrompts.map((p) => p._id.toString()));
             const carryMap = new Map();
             for (const prevScan of prevScans) {
               for (const r of (prevScan.results || [])) {
                 const pid = r.promptId?.toString();
-                if (pid && notScannedIds.has(pid) && !carryMap.has(pid)) {
+                if (pid && notScannedIds.has(pid) && !carryMap.has(pid) && promptDelivered(r)) {
                   carryMap.set(pid, { ...r, _isCarryForward: true, _carryDate: prevScan.completedAt });
                 }
               }
@@ -2814,10 +2844,17 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
           ];
 
           const fakeScan = { results: allEmailResults, competitorResults: competitorResults || [] };
-          const metrics = computeMetrics(fakeScan, allActivePrompts.length, undefined, tracker.domain) || {};
+          // Review fix (D1/D2): a full scan's headline numbers are the ones it
+          // just recorded (the notification, Scan History and the monitor
+          // card show them); the email's own read only for other runs.
+          const metrics = scanEmailNumbers(computeMetrics(fakeScan, allActivePrompts.length, undefined, tracker.domain), summary);
           // Platform stats reflect only current scan (represents actual API calls made this run)
           const platStats = computePlatformStats({ results, competitorResults: competitorResults || [] }, tracker.domain);
-          const actionItems = generateActionItems(fakeScan, { domain: tracker.domain });
+          // UX audit H7: items the team marked done or dismissed stay out of
+          // the email too (the email shows the top 5 of the rest).
+          const emailSettled = settledKeys(await loadActionStates(tracker._id));
+          const actionItems = generateActionItems(fakeScan, { domain: tracker.domain, limit: Infinity })
+            .filter((i) => !emailSettled.has(i.key));
           const sortedCompetitors = [...(competitorResults || [])].sort((a, b) => b.visibility - a.visibility);
 
           // Sentiment label
@@ -2873,10 +2910,10 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
               promptsScanned: results.length === allActivePrompts.length
                 ? `${results.length} scanned`
                 : `${results.length} scanned, ${carryForwardResults.length} from history`,
-              visibility: metrics.visibility || 0,
-              mentionRate: metrics.mentionRate || 0,
-              shareOfVoice: metrics.shareOfVoice || 0,
-              citationRate: metrics.citationRate || 0,
+              visibility: metrics.visibility,
+              mentionRate: metrics.mentionRate,
+              shareOfVoice: metrics.shareOfVoice,
+              citationRate: metrics.citationRate,
               avgSentiment: avgSentimentLabel,
               platformRows,
               promptRows,
@@ -3003,7 +3040,9 @@ const FULL_SCAN = { trigger: { $ne: 'single' } };
 // scheduled scan) loads and normalizes only what the headline reads: the
 // scans holding each prompt's latest delivered answer. No compared answers
 // (no change list is built) and no other scan is normalized.
-async function loadDashboardScans(trackerId, oldestNeeded, { ownBrand = null, viewOnly = false } = {}) {
+// `trendCarry` (default: the full read): reach further back for the trend
+// points that are recomputed from their answers (see olderCarryScans).
+async function loadDashboardScans(trackerId, oldestNeeded, { ownBrand = null, viewOnly = false, trendCarry = !viewOnly } = {}) {
   // recentScans: the TREND_POINTS most recent FULL scans (legacy scans have
   // no trigger and count as full). A monitor whose only delivered runs are
   // single refreshes (its first scan failed) falls back to every run.
@@ -3026,8 +3065,17 @@ async function loadDashboardScans(trackerId, oldestNeeded, { ownBrand = null, vi
     ? await AiTrackerScan.find({ trackerId, status: 'ready', completedAt: { $gte: floor } })
         .sort({ completedAt: -1 }).select(SCAN_WITHOUT_ANSWERS).lean()
     : [];
+  // Review fix (D1 parity with the client report): a trend point with no
+  // current-version recorded score is recomputed from the answers carried
+  // forward to it. The report carries TREND_CARRY_MS back from its oldest
+  // point; without the same reach the oldest points here left out a slower
+  // prompt's earlier answer and showed another number than the report.
+  const olderCarry = trendCarry && oldestRecent && recentScans.some((s) => !hasCurrentRecordedScore(s))
+    ? await olderCarryScans(trackerId, floor, oldestRecent, windowScans)
+    : [];
+  const olderIds = new Set(olderCarry.map((s) => s._id.toString()));
   const byScanId = new Map();
-  for (const s of [...windowScans, ...recentScans]) {
+  for (const s of [...windowScans, ...recentScans, ...olderCarry]) {
     if (!byScanId.has(s._id.toString())) byScanId.set(s._id.toString(), s);
   }
   const carryScans = [...byScanId.values()].sort((a, b) => b.completedAt - a.completedAt);
@@ -3043,6 +3091,8 @@ async function loadDashboardScans(trackerId, oldestNeeded, { ownBrand = null, vi
   const seenIds = new Set();
   const seenText = new Set();
   for (const scan of carryScans) {
+    // The older carry only scores old points: no answer text is shown from it.
+    if (olderIds.has(scan._id.toString())) continue;
     for (const r of scan.results || []) {
       if (!promptDelivered(r)) continue;
       const pid = r.promptId?.toString();
@@ -3060,6 +3110,12 @@ async function loadDashboardScans(trackerId, oldestNeeded, { ownBrand = null, vi
   // rule (no "Gmail left" because only one side was cleaned). The same for a
   // trend point whose answers cross the rule change, so its changeCount and
   // GET scan-details?scanId= count alike.
+  // UX audit (D2): a subject-only answer is not scorable. Scans stored before
+  // the flag existed (Dec 8) lack it, and normalizeScansInPlace can only
+  // derive it from the answer text, so the scans holding an unflagged miss on
+  // a prompt that names the brand are read back with answers too. Bounded:
+  // new scans always store the flag, so this shrinks to nothing over time.
+  if (ownBrand) for (const id of legacySubjectOnlyScanIds(carryScans, ownBrand)) needAnswers.add(id);
   if (viewOnly) {
     if (needAnswers.size > 0) await patchAnswers(carryScans, needAnswers);
     if (ownBrand) normalizeScans(carryScans.filter((s) => needAnswers.has(s._id.toString())), ownBrand);
@@ -3069,6 +3125,63 @@ async function loadDashboardScans(trackerId, oldestNeeded, { ownBrand = null, vi
   if (needAnswers.size > 0) await patchAnswers(new Set([...carryScans, ...recentScans]), needAnswers);
   if (ownBrand) normalizeScans([...new Set([...carryScans, ...recentScans])], ownBrand);
   return { recentScans, carryScans };
+}
+
+/** True when the scan recorded its score with the current method (D1), so
+ *  its trend point is that number and needs no answers carried to it. */
+function hasCurrentRecordedScore(scan) {
+  const rec = scan?.recorded;
+  return !!rec && rec.scoreVersion === SCORE_VERSION && (rec.visibility === null || Number.isFinite(rec.visibility));
+}
+
+// The most runs read before the window (the client report's cap too).
+const OLDER_CARRY_CAP = 500;
+
+/**
+ * Review fix (D1 parity): the runs before the dashboard's window that a trend
+ * point can still carry an answer from: up to TREND_CARRY_MS before the
+ * oldest recent full scan (the client report's reach), newest first, keeping
+ * only, for each prompt with no delivered answer in the window at or before
+ * that scan, the run holding its newest delivered answer. Every later point
+ * finds the same answer, so nothing else from before the window is needed.
+ * Read without answers.
+ */
+async function olderCarryScans(trackerId, floor, oldestRecent, windowScans) {
+  const from = new Date(new Date(oldestRecent).getTime() - aiTrackerView.TREND_CARRY_MS);
+  const until = floor || oldestRecent;
+  if (until <= from) return [];
+  const covered = new Set();
+  for (const s of windowScans || []) {
+    if (!s.completedAt || s.completedAt > oldestRecent) continue;
+    for (const r of s.results || []) {
+      const pid = r.promptId?.toString();
+      if (pid && promptDelivered(r)) covered.add(pid);
+    }
+  }
+  const older = await AiTrackerScan.find({ trackerId, status: 'ready', completedAt: { $gte: from, $lt: until } })
+    .sort({ completedAt: -1 }).limit(OLDER_CARRY_CAP).select(SCAN_WITHOUT_ANSWERS).lean();
+  const keep = [];
+  for (const s of older || []) {
+    let used = false;
+    for (const r of s.results || []) {
+      const pid = r.promptId?.toString();
+      if (pid && !covered.has(pid) && promptDelivered(r)) {
+        covered.add(pid);
+        used = true;
+      }
+    }
+    if (used) keep.push(s);
+  }
+  return keep;
+}
+
+/**
+ * UX audit (D2): the scans whose answer text is needed to derive the
+ * subject-only flag of answers stored before it existed (shared with the
+ * client report: services/aiTrackerView legacySubjectOnlyScanIds).
+ */
+function legacySubjectOnlyScanIds(scans, ownBrand) {
+  return aiTrackerView.legacySubjectOnlyScanIds(scans, ownBrand);
 }
 
 /**
@@ -3185,7 +3298,7 @@ async function refreshAllCooldownUntil(trackerId) {
 function refreshAllCooldownBody(until) {
   const minutes = Math.max(1, Math.ceil((until.getTime() - Date.now()) / 60000));
   return {
-    error: `All prompts were refreshed less than an hour ago. You can refresh them all again in ${minutes} minute${minutes === 1 ? '' : 's'}.`,
+    error: `You scanned all prompts less than an hour ago. You can scan them all again in ${minutes} minute${minutes === 1 ? '' : 's'}.`,
     code: 'REFRESH_ALL_COOLDOWN',
     retryAt: until.toISOString(),
   };
@@ -3312,11 +3425,13 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
     const brandedIds = new Set(prompts.filter((p) => activeIds.has(p._id.toString()) && isBrandedPrompt(p.prompt, tracker.domain)).map((p) => p._id.toString()));
     metrics.brandedPromptCount = brandedIds.size;
     const unbrandedResults = (effective?.results || []).filter((r) => !brandedIds.has(r.promptId?.toString()));
-    const unbrandedPlatforms = unbrandedResults.flatMap((r) => r.platforms || []);
+    // UX audit (D1): the average of the unbranded prompts' scores.
+    const unbrandedAvg = averagePromptVisibility(unbrandedResults);
     metrics.unbranded = unbrandedResults.length > 0 && brandedIds.size > 0
       ? {
         promptCount: unbrandedResults.length,
-        visibility: computeWeightedVisibility(unbrandedPlatforms),
+        visibility: unbrandedAvg.score ?? 0,
+        scoredPromptCount: unbrandedAvg.scored,
         mentionRate: pooledMetrics(unbrandedResults, [], tracker.domain).mentionRate,
       }
       : null;
@@ -3395,6 +3510,7 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
     Object.assign(lastPoint, {
       mentionRate: metrics.mentionRate, citationRate: metrics.citationRate, shareOfVoice: metrics.shareOfVoice,
       avgSentiment: metrics.avgSentiment, averagePosition: metrics.averagePosition, totalCitationCount: metrics.totalCitationCount,
+      ownPagesCited: metrics.ownPagesCited, answersCitingYou: metrics.answersCitingYou, answersMeasured: metrics.answersMeasured,
     });
   }
   // Retest 3 (T10): the newest point IS the current state (N22: its score
@@ -3412,10 +3528,42 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
   }
   // Retest 3 (L13): specific, prompt-linked items; prompts that name the
   // brand and subject-only answers give no "get mentioned" advice.
-  const actionItems = generateActionItems(effective, {
+  // UX audit H7/H2 (D8, D28): every item is generated (uncapped) so a gap
+  // that closed is told apart from an item past the cap; the team's states
+  // (AiTrackerActionState) hide done and dismissed items; one list per
+  // tracked engine follows the engine filter.
+  const actionOpts = {
     domain: tracker.domain, brandName: displayName, hiddenNames: hiddenCompetitors, resolveName,
     promptTexts: new Map(prompts.map((p) => [p._id.toString(), p.prompt])),
+    limit: Infinity,
+  };
+  const allActionItems = generateActionItems(effective, actionOpts);
+  const actionEngineIds = computeAvailablePlatformIds(tracker);
+  const actionStates = await loadActionStates(tracker._id);
+  const actionView = applyActionStates(allActionItems, actionStates, {
+    promptScannedAt: new Map(prompts.map((p) => [p._id.toString(), p.lastScannedAt])),
+    trackerScannedAt: tracker.lastScanAt,
+    activePromptIds: activeIds,
+    engineIds: new Set(actionEngineIds),
+    // "Fixed" needs proof in these answers (not just a missing item).
+    results: effective?.results || [],
   });
+  // Every open item first (the counts are uncapped), then each list capped.
+  const openAllActionItems = openActionItems(allActionItems, actionView.view, Infinity);
+  const actionItems = openAllActionItems.slice(0, ACTION_ITEMS_MAX);
+  const actionItemsByEngine = {};
+  const openByEngine = {};
+  if (effective) {
+    for (const engineId of actionEngineIds) {
+      openByEngine[engineId] = openActionItems(
+        generateActionItems(viewForEngine(effective, engineId), actionOpts),
+        actionView.view,
+        Infinity,
+      );
+      actionItemsByEngine[engineId] = openByEngine[engineId].slice(0, ACTION_ITEMS_MAX);
+    }
+  }
+  const actionScopes = actionItemScopes(openAllActionItems, openByEngine, actionEngineIds, ACTION_ITEMS_MAX);
   const platformStats = computePlatformStats(effective, tracker.domain);
   const refreshAllAt = await refreshAllCooldownUntil(tracker._id);
 
@@ -3452,6 +3600,17 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
     changes,
     trendData,
     actionItems,
+    // UX audit H2: the same items per tracked engine (keys shared with
+    // actionItems, so a state applies everywhere), and H7: the Done and
+    // Dismissed lists.
+    actionItemsByEngine,
+    actionItemsDone: actionView.done,
+    actionItemsDismissed: actionView.dismissed,
+    // The lists above stop at ACTION_ITEMS_MAX. How many are open in all
+    // ('all', each engine, each multi-engine filter as "chatgpt,gemini"),
+    // and the all-engine items past the cap a multi-engine filter needs.
+    actionItemsOpenCounts: actionScopes.counts,
+    actionItemsExtra: actionScopes.extra,
     platformStats,
     // When Refresh all is allowed again (one per hour per monitor), or null.
     refreshAllAvailableAt: refreshAllAt ? refreshAllAt.toISOString() : null,
@@ -3562,21 +3721,10 @@ const updateTracker = async (req, res) => {
 
 // ─── POST /:workspaceNumber/ai-tracker/suggest-prompts ────────────────────
 
-function buildDefaultSuggestions(domain) {
-  // extractBrand skips subdomains and multi-part TLDs (app.example.co.uk →
-  // "example"); split('.')[0] made "what is app".
-  const brand = (domain && extractBrand(domain)) || 'brand';
-  return [
-    { prompt: `what is ${brand}`, category: 'brand', reason: `Baseline: checks if AI knows about ${brand}` },
-    { prompt: `best ${brand} alternatives`, category: 'comparison', reason: 'Users comparing options in your category' },
-    { prompt: `${brand} vs competitors`, category: 'comparison', reason: 'Direct comparison queries' },
-    { prompt: `is ${brand} worth it`, category: 'brand', reason: 'Purchase-intent query about your brand' },
-    { prompt: `top tools like ${brand}`, category: 'industry', reason: 'Category-level discovery query' },
-    { prompt: `${brand} reviews and pricing`, category: 'feature', reason: 'Users evaluating your product' },
-    { prompt: `best free alternatives to ${brand}`, category: 'comparison', reason: 'Price-sensitive users exploring options' },
-    { prompt: `how does ${brand} work`, category: 'feature', reason: 'Users researching your product functionality' },
-  ];
-}
+// UX pass (M4): the deterministic ideas live in services/aiTrackerPromptRules
+// and no longer include "alternatives to <brand>" prompts (a mention of the
+// brand never counts in their answers).
+const { buildDefaultSuggestions } = promptRules;
 
 // Simple in-memory rate limiter for suggestPrompts (max 5 calls per 60s per workspace)
 const _suggestRateMap = new Map();
@@ -3658,8 +3806,12 @@ Examples for suparank.com (SEO/AI visibility tool):
     // Helper: validate and extract suggestions from raw parsed JSON
     const validateSuggestions = (parsed) => {
       const suggestions = Array.isArray(parsed?.suggestions) ? parsed.suggestions : Array.isArray(parsed) ? parsed : [];
-      return suggestions
-        .filter((s) => s && typeof s.prompt === 'string' && s.prompt.trim())
+      // UX pass (M4): drop "best <brand> alternatives"-style ideas the model
+      // writes despite the BAD example above.
+      return promptRules.dropSubjectOnlySuggestions(
+        suggestions.filter((s) => s && typeof s.prompt === 'string' && s.prompt.trim()),
+        domainTrimmed,
+      )
         .slice(0, 8)
         .map((s) => ({
           prompt: s.prompt.trim(),
@@ -4052,6 +4204,17 @@ function computeAvailablePlatformIds(tracker) {
 // The per-prompt progress of no run (set when a scan is queued).
 const CLEAR_SCAN_PROGRESS = { scanPromptsDone: null, scanPromptsTotal: null, scanStartedAt: null };
 
+/**
+ * UX audit H6: the progress a manual scan starts with, written when it is
+ * queued, so the first poll already reads "0 of 5 prompts" with every row
+ * Queued (it used to read "0%" until executeScan reached step 6).
+ * `promptIds` are the run's prompts in scan order.
+ */
+function queuedScanProgress(promptIds) {
+  const ids = Array.isArray(promptIds) ? promptIds : [];
+  return { scanPromptsDone: 0, scanPromptsTotal: ids.length, scanStartedAt: new Date(), scanPromptIds: ids, platformStatuses: [] };
+}
+
 function scanStatusBody(tracker) {
   const progress = AiTracker.scanProgressFields(tracker);
   return {
@@ -4064,6 +4227,9 @@ function scanStatusBody(tracker) {
     promptsDone: progress.scanPromptsDone,
     promptsTotal: progress.scanPromptsTotal,
     startedAt: progress.scanStartedAt,
+    // UX audit H6: [{ promptId, state: 'queued'|'scanning'|'done' }] while a
+    // scan runs, else null. Older clients ignore it.
+    promptStates: progress.scanPromptStates,
     // Retest 4 (S9): the same stamp as the dashboard's tracker.updatedAt. A
     // newer one tells a tab that a scan or refresh ran since it loaded.
     updatedAt: tracker.updatedAt ? new Date(tracker.updatedAt).toISOString() : null,
@@ -4084,6 +4250,16 @@ const getScanStatus = async (req, res) => {
     res.status(500).json({ error: 'Failed to fetch scan status' });
   }
 };
+
+/**
+ * UX audit H6: the prompts a full scan of this monitor runs (active and
+ * unlocked), in the order executeScan reads them (AiTrackerPrompt.find with
+ * no sort: natural order), as ObjectIds.
+ */
+async function runPromptIdsOf(trackerId) {
+  const rows = await AiTrackerPrompt.find({ trackerId, active: { $ne: false }, locked: { $ne: true } }).select('_id').lean();
+  return rows.map((r) => r._id);
+}
 
 // ─── POST /:workspaceNumber/ai-tracker/scan ───────────────────────────────
 
@@ -4137,11 +4313,7 @@ const triggerScan = async (req, res) => {
       // Actual deduction happens inside executeScan (shared with cron path).
       // Count only the prompts that will actually run (active + unlocked).
       if (req.creditContext?.deductionEnabled) {
-        const prompts = await AiTrackerPrompt.countDocuments({
-          trackerId: tracker._id,
-          active: { $ne: false },
-          locked: { $ne: true },
-        });
+        const prompts = (await runPromptIdsOf(tracker._id)).length;
         // Phase 6: on-demand refresh-all = 5 × active prompts (Table 2),
         // matching executeScan's deduction.
         const estimatedCredits = Math.max(1, resolveCredits('trackerRefreshAll', { activePrompts: prompts }));
@@ -4160,7 +4332,8 @@ const triggerScan = async (req, res) => {
     await AiTracker.findByIdAndUpdate(tracker._id, {
       // Fix round (VERIFY-3 #7): the previous run's progress is cleared, so a
       // poll before executeScan claims the monitor never reads "5 of 5".
-      $set: { scanStatus: 'pending', scanProgress: 0, scanError: null, scanScope: 'all', scanPromptId: null, ...CLEAR_SCAN_PROGRESS },
+      // UX audit H6: and this run's is preset ("0 of 5 prompts", all Queued).
+      $set: { scanStatus: 'pending', scanProgress: 0, scanError: null, scanScope: 'all', scanPromptId: null, ...queuedScanProgress(await runPromptIdsOf(tracker._id)) },
     });
 
     // executeScan handles its own errors via Phase H; the .catch here only
@@ -4207,10 +4380,10 @@ const refreshPrompt = async (req, res) => {
     }
     // Can't refresh a locked (downgrade) or inactive prompt.
     if (prompt.locked) {
-      return res.status(403).json({ error: 'This prompt is locked. Upgrade to re-enable it.' });
+      return res.status(403).json({ error: 'This prompt is locked. Upgrade to scan it again.' });
     }
     if (prompt.active === false) {
-      return res.status(400).json({ error: 'This prompt is paused. Re-activate it before refreshing.' });
+      return res.status(400).json({ error: 'This prompt is paused. Resume it before you scan it.' });
     }
 
     await recoverStuckScans(tracker.workspaceId);
@@ -4233,7 +4406,7 @@ const refreshPrompt = async (req, res) => {
     // dashboard and shows the refresh on that prompt only.
     await AiTracker.findByIdAndUpdate(tracker._id, {
       // Fix round (VERIFY-3 #7): see triggerScan.
-      $set: { scanStatus: 'pending', scanProgress: 0, scanError: null, scanScope: 'single', scanPromptId: prompt._id, ...CLEAR_SCAN_PROGRESS },
+      $set: { scanStatus: 'pending', scanProgress: 0, scanError: null, scanScope: 'single', scanPromptId: prompt._id, ...queuedScanProgress([prompt._id]) },
     });
 
     executeScan(tracker._id, req.user?.userId, {
@@ -4249,7 +4422,7 @@ const refreshPrompt = async (req, res) => {
     res.json({ scanStatus: 'pending', refreshing: prompt._id.toString() });
   } catch (err) {
     console.error('refreshPrompt error:', err.message);
-    res.status(500).json({ error: 'Failed to refresh prompt' });
+    res.status(500).json({ error: 'Failed to scan this prompt' });
   }
 };
 
@@ -4391,6 +4564,7 @@ const removePrompt = async (req, res) => {
     if (!deleted) {
       return res.status(404).json({ error: 'Prompt not found' });
     }
+    await dropActionStates(tracker._id, [promptId]);
 
     res.json({ success: true });
   } catch (err) {
@@ -4418,10 +4592,12 @@ const updatePrompt = async (req, res) => {
     if (Array.isArray(models)) {
       const kept = models.filter((m) => VALID_PLATFORMS.includes(m));
       // An empty list means "every engine" to the scan engine, so turning all
-      // engines off would have scanned on all four.
-      if (kept.length === 0) {
-        return res.status(400).json({ error: 'Pick at least one AI engine for this prompt.', code: 'NO_ENGINES' });
-      }
+      // engines off would have scanned on all four (NO_ENGINES). UX pass
+      // (H5): a list of only engines the monitor does not scan is refused
+      // too (NO_TRACKED_ENGINES): the prompt would stay Active and get no
+      // answers.
+      const enginesErr = promptRules.trackedEnginesError(kept, tracker.defaultModels);
+      if (enginesErr) return res.status(400).json(enginesErr);
       update.models = kept;
     }
     if (frequency !== undefined) {
@@ -4567,6 +4743,7 @@ const bulkDeletePrompts = async (req, res) => {
       _id: { $in: ids },
       trackerId: tracker._id,
     });
+    await dropActionStates(tracker._id, ids);
 
     res.json({ deleted: result.deletedCount });
   } catch (err) {
@@ -4663,7 +4840,7 @@ const addCompetitor = async (req, res) => {
     const same = tracked.find((c) => typeof c.name === 'string'
       && (c.name.toLowerCase() === name.toLowerCase() || isSameBrand(c.name, name) || isSameBrand(canonicalBrandName(c.name), canonicalBrandName(name))));
     if (same) {
-      return res.status(409).json({ error: `${same.name} is already tracked.`, code: 'ALREADY_TRACKED' });
+      return res.status(409).json({ error: `${same.name} is already pinned.`, code: 'ALREADY_TRACKED' });
     }
 
     const doc = await AiTrackerCompetitor.create({ trackerId: tracker._id, name, isOwn: false });
@@ -4674,7 +4851,7 @@ const addCompetitor = async (req, res) => {
     res.status(201).json({ id: doc._id.toString(), name: doc.name });
   } catch (err) {
     if (err.code === 11000) {
-      return res.status(409).json({ error: `${(req.body?.name || 'This competitor').toString().trim().slice(0, COMPETITOR_NAME_MAX)} is already tracked.`, code: 'ALREADY_TRACKED' });
+      return res.status(409).json({ error: `${(req.body?.name || 'This competitor').toString().trim().slice(0, COMPETITOR_NAME_MAX)} is already pinned.`, code: 'ALREADY_TRACKED' });
     }
     console.error('addCompetitor error:', err.message);
     res.status(500).json({ error: 'Failed to add competitor' });
@@ -4759,6 +4936,94 @@ const restoreSuggestedCompetitor = async (req, res) => {
   }
 };
 
+// ─── Action item states (UX audit H7, D28) ─────────────────────────────────
+
+const ACTION_STATUSES = ['done', 'dismissed', 'started'];
+
+/** Deleted prompts take their action item states with them (best effort:
+ *  a leftover state is never shown, its prompt is gone). */
+async function dropActionStates(trackerId, promptIds) {
+  try {
+    await AiTrackerActionState.deleteMany({ trackerId, promptId: { $in: promptIds } });
+  } catch (err) {
+    console.error('[ai-tracker] failed to drop action item states:', err.message);
+  }
+}
+
+/** A monitor's stored action item states, newest first ([] on a read error:
+ *  the items then show as open, never fail the dashboard). */
+async function loadActionStates(trackerId) {
+  try {
+    return await AiTrackerActionState.find({ trackerId }).sort({ at: -1 }).limit(500).lean();
+  } catch (err) {
+    console.error('[ai-tracker] failed to load action item states:', err.message);
+    return [];
+  }
+}
+
+// POST …/action-items {key, status, title?, contentNumber?}: mark an action
+// item done, dismiss it, record the draft it started, or reopen it
+// (status null or 'open' removes the state). Stored per monitor in its own
+// collection, so AiTracker.updatedAt (the "scan ran elsewhere" stamp) does
+// not move. A prompt key must name a prompt of this monitor; a started
+// draft must be this workspace's.
+const setActionItemState = async (req, res) => {
+  try {
+    const tracker = await resolveRouteTracker(req, res);
+    if (!tracker) return;
+    const body = req.body || {};
+    const key = typeof body.key === 'string' ? body.key.trim() : '';
+    if (!ACTION_KEY_RE.test(key)) return res.status(400).json({ error: 'Invalid action item' });
+    const status = body.status == null || body.status === 'open' ? null : body.status;
+    if (status !== null && !ACTION_STATUSES.includes(status)) {
+      return res.status(400).json({ error: 'Invalid action item status' });
+    }
+    const promptId = promptIdOfKey(key);
+    if (promptId) {
+      const owned = await AiTrackerPrompt.exists({ _id: promptId, trackerId: tracker._id });
+      if (!owned) return res.status(404).json({ error: 'Prompt not found' });
+    }
+    if (status === null) {
+      await AiTrackerActionState.deleteOne({ trackerId: tracker._id, key });
+      return res.json({ success: true, state: null });
+    }
+    let contentNumber = null;
+    if (status === 'started') {
+      const n = Number(body.contentNumber);
+      if (!Number.isInteger(n) || n <= 0) return res.status(400).json({ error: 'Invalid draft number' });
+      const draft = await Content.exists({ contentNumber: n, workspaceId: req.workspace._id });
+      if (!draft) return res.status(404).json({ error: 'Draft not found' });
+      contentNumber = n;
+    }
+    const title = typeof body.title === 'string' ? body.title.replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+    // The engines the card named (optional; "Fixed" then checks exactly
+    // those answers). Unknown ids are dropped; an engine key is its engine.
+    const engines = promptId
+      ? (Array.isArray(body.engines) ? [...new Set(body.engines.filter((e) => typeof e === 'string' && ENGINE_ORDER.includes(e)))] : [])
+      : [key.slice('engine:'.length)];
+    const at = new Date();
+    const set = {
+      status,
+      workspaceId: tracker.workspaceId || req.workspace?._id || null,
+      promptId: promptId || null,
+      contentNumber,
+      engines,
+      by: req.user?.userId && isValidObjectId(String(req.user.userId)) ? String(req.user.userId) : null,
+      at,
+    };
+    if (title) set.title = title;
+    await AiTrackerActionState.updateOne(
+      { trackerId: tracker._id, key },
+      { $set: set, $setOnInsert: { trackerId: tracker._id, key } },
+      { upsert: true },
+    );
+    res.json({ success: true, state: { key, status, contentNumber, at: at.toISOString() } });
+  } catch (err) {
+    console.error('setActionItemState error:', err.message);
+    res.status(500).json({ error: 'Failed to update action item' });
+  }
+};
+
 // ─── POST /:wn/ai-tracker[/monitors/:monitorId]/prompts/bulk-update ──────
 // Pause or resume many prompts in one write: { ids: [...], active: bool }.
 // The Manage Prompts bulk Pause used to fire one PUT per prompt, and the
@@ -4831,40 +5096,226 @@ const bulkUpdatePrompts = async (req, res) => {
 // ─── GET /:wn/ai-tracker/monitors ────────────────────────────────────────
 
 /**
- * Retest 3 (UX4): each monitor's visibility score for its card: the score
- * its latest full scan recorded at completion (`recorded.visibility`, the
- * dashboard headline of that moment). A scan from before scores were
- * recorded falls back to the weighted visibility of that scan's own answers
- * (a full scan asks every active prompt). Monitors with no full scan are left
- * out (null on the card). Map of trackerId → score.
+ * Each monitor's card numbers (Retest 3 UX4, UX audit M17 + D1/D2). Map of
+ * trackerId → { visibility, notScored, points } for the monitors that have a
+ * ready full scan (others are left out: no score on the card).
+ *  - visibility: the score the newest full scan recorded at completion (the
+ *    dashboard headline of that moment) when it was recorded with the current
+ *    method; null with notScored = no prompt could be scored.
+ *  - points: the recorded scores of up to MONITOR_HISTORY_POINTS recent full
+ *    scans (scoreHistoryPoints), the same numbers Scan History shows.
+ * Review fixes: when the newest scan, or any of those recent scans, was
+ * recorded with an older method (every scan before this release), the card is
+ * computed from the stored answers the way the dashboard does it
+ * (monitorCardFromAnswers: the headline, and each point as the trend chart
+ * scores it), so a card is never left without its change and sparkline until
+ * new scans come in. That work is memoized, so the list's 10 s poll reuses it.
  */
-async function monitorVisibilities(trackerIds) {
+async function monitorCards(trackers) {
   const out = new Map();
-  if (!Array.isArray(trackerIds) || trackerIds.length === 0) return out;
-  // Review round (REVIEW-BE #5): one indexed point read per monitor
-  // ({ trackerId, status, completedAt } index, newest first, stops at the
-  // first full scan), projecting only the recorded score. The aggregation
-  // ($match on the unindexed trigger, $sort, $group $first) fetched EVERY
-  // ready full scan of every monitor, answers included, on each list load.
-  const latest = await Promise.all(trackerIds.map((trackerId) => AiTrackerScan
-    .findOne({ trackerId, status: 'ready', ...FULL_SCAN })
+  if (!Array.isArray(trackers) || trackers.length === 0) return out;
+  const version = currentScoreVersion();
+  // One small projected read per monitor on the { trackerId, status,
+  // completedAt } index (REVIEW-BE #5): the recorded scores only.
+  const rows = await Promise.all(trackers.map((t) => AiTrackerScan
+    .find({ trackerId: t._id, status: 'ready', ...FULL_SCAN })
     .sort({ completedAt: -1 })
-    .select({ _id: 1, trackerId: 1, 'recorded.visibility': 1 })
+    .limit(MONITOR_HISTORY_POINTS)
+    .select({ _id: 1, completedAt: 1, 'recorded.visibility': 1, 'recorded.scoreVersion': 1 })
     .lean()));
-  const missing = [];
-  for (const l of latest) {
-    if (!l) continue;
-    if (Number.isFinite(l.recorded?.visibility)) out.set(String(l.trackerId), l.recorded.visibility);
-    else missing.push(l._id);
-  }
-  if (missing.length > 0) {
-    const scans = await AiTrackerScan.find({ _id: { $in: missing } }).select(SCAN_WITHOUT_ANSWERS).lean();
-    for (const s of scans) {
-      const platforms = (s.results || []).filter(promptDelivered).flatMap((r) => r.platforms || []);
-      out.set(String(s.trackerId), platforms.length > 0 ? computeWeightedVisibility(platforms) : 0);
+  const fromAnswers = [];
+  trackers.forEach((t, i) => {
+    const scans = rows[i] || [];
+    if (scans.length === 0) return;
+    const newestOk = hasCurrentRecordedScore(scans[0]);
+    const historyOk = scans.every((s) => recordedScoreVersion(s?.recorded) === version);
+    const card = {
+      visibility: newestOk ? scans[0].recorded.visibility : null,
+      notScored: newestOk && scans[0].recorded.visibility === null,
+      points: historyOk ? scoreHistoryPoints(scans, version) : [],
+    };
+    out.set(String(t._id), card);
+    if (!newestOk || !historyOk) fromAnswers.push({ tracker: t, card, newestOk, historyOk, scans });
+  });
+  // A few monitors at a time; each one heals as its new scans are recorded.
+  const queue = [...fromAnswers];
+  const worker = async () => {
+    while (queue.length > 0) {
+      const job = queue.shift();
+      try {
+        const computed = await monitorCardFromAnswers(job.tracker);
+        if (!computed) continue;
+        if (!job.newestOk) {
+          job.card.visibility = computed.score;
+          job.card.notScored = computed.notScored;
+        }
+        if (!job.historyOk) job.card.points = computed.points;
+      } catch (err) {
+        console.error('monitorCards: card from answers failed:', err.message);
+        // The recorded numbers that can be read (older method included):
+        // the card keeps a score, with no trend across methods.
+        if (!job.newestOk) {
+          const v = job.scans[0]?.recorded?.visibility;
+          job.card.visibility = Number.isFinite(v) ? v : null;
+        }
+        if (!job.historyOk) job.card.points = scoreHistoryPoints(job.scans, version);
+      }
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
   return out;
+}
+
+// Memo of monitorCardFromAnswers: key → Promise<card>. Bounded (least
+// recently used first out); a key covers everything that moves the numbers.
+const CARD_MEMO_LIMIT = 500;
+const cardMemo = new Map();
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Review fix (performance, D1): the memo key of a monitor's card from its
+ * answers: the monitor (domain, hidden competitors), the newest ready run of
+ * any kind (a single-prompt scan moves the headline), the prompts that count
+ * (active / locked / last scanned) and the day (the carry window's 90-day
+ * clamp moves with the clock).
+ */
+function monitorCardKey(tracker, prompts, newestRun) {
+  const promptSig = (prompts || [])
+    .map((p) => `${p._id}:${p.active === false ? 0 : 1}${p.locked ? 1 : 0}:${p.lastScannedAt ? new Date(p.lastScannedAt).getTime() : ''}`)
+    .sort()
+    .join(',');
+  const hidden = Array.isArray(tracker.dismissedCompetitors) ? [...tracker.dismissedCompetitors].map(String).sort().join('|') : '';
+  const raw = [
+    String(tracker._id), tracker.domain || '', hidden,
+    newestRun ? `${newestRun._id}@${new Date(newestRun.completedAt).getTime()}` : '',
+    promptSig, SCORE_VERSION, Math.floor(Date.now() / DAY_MS),
+  ].join('#');
+  return crypto.createHash('sha1').update(raw).digest('hex');
+}
+
+/**
+ * Review fix (C2 parity, M17, D2): a monitor's card computed from its stored
+ * answers, as the dashboard computes them: `score` is the headline
+ * (buildDashboardResponse: the active, unlocked prompts' latest answers,
+ * carry-forward and the legacy subject-only text included; 0 when nothing is
+ * scored for another reason, like the dashboard), `notScored` only when
+ * prompts were left out as subject-only, and `points` the trend chart's
+ * recorded values (computeTrendData) of the recent full scans. Null when the
+ * monitor has no ready run. Memoized (monitorCardKey).
+ */
+async function monitorCardFromAnswers(tracker) {
+  const [prompts, newestRun] = await Promise.all([
+    AiTrackerPrompt.find({ trackerId: tracker._id }).select('_id active locked lastScannedAt').lean(),
+    AiTrackerScan.findOne({ trackerId: tracker._id, status: 'ready' }).sort({ completedAt: -1 }).select({ _id: 1, completedAt: 1 }).lean(),
+  ]);
+  if (!newestRun) return null;
+  const key = monitorCardKey(tracker, prompts, newestRun);
+  const hit = cardMemo.get(key);
+  if (hit) {
+    cardMemo.delete(key);
+    cardMemo.set(key, hit);
+    return hit;
+  }
+  const pending = computeMonitorCardFromAnswers(tracker, prompts || []);
+  cardMemo.set(key, pending);
+  while (cardMemo.size > CARD_MEMO_LIMIT) cardMemo.delete(cardMemo.keys().next().value);
+  try {
+    return await pending;
+  } catch (err) {
+    cardMemo.delete(key);
+    throw err;
+  }
+}
+
+async function computeMonitorCardFromAnswers(tracker, prompts) {
+  const activeIds = new Set(prompts.filter((p) => p.active !== false && !p.locked).map((p) => p._id.toString()));
+  const recordedIds = new Set(prompts.filter((p) => !p.locked).map((p) => p._id.toString()));
+  const ownBrand = tracker.domain ? extractBrand(tracker.domain) : null;
+  const hidden = Array.isArray(tracker.dismissedCompetitors) ? tracker.dismissedCompetitors : [];
+  const { recentScans, carryScans } = await loadDashboardScans(tracker._id, carryAnchorOf(prompts), { ownBrand, viewOnly: true, trendCarry: true });
+  // The headline, as buildDashboardResponse computes it (avg.score ?? 0,
+  // "not scored" only when prompts were left out as subject-only).
+  const effective = buildEffectiveScan(carryScans, activeIds, ownBrand, hidden);
+  const avg = averagePromptVisibility(effective?.results || []);
+  const notScored = avg.score == null && avg.notScored > 0;
+  // The trend chart's points (recordedValue, what Scan History shows), newest
+  // first, as scoreHistoryPoints reads recorded scans.
+  const version = currentScoreVersion();
+  const trend = computeTrendData(recentScans, carryScans, activeIds, hidden, tracker.domain, { recordedIds, scoresOnly: true });
+  const asRecorded = trend.slice(-MONITOR_HISTORY_POINTS).reverse().map((p) => ({
+    completedAt: p.date,
+    recorded: { visibility: p.notScored ? null : p.recordedValue, scoreVersion: version },
+  }));
+  return {
+    score: notScored ? null : (avg.score ?? 0),
+    notScored,
+    points: scoreHistoryPoints(asRecorded, version),
+  };
+}
+
+/**
+ * UX audit M17 + D1: the score method the card trend may join. A recorded
+ * score is a trend point only when it was computed with the CURRENT method
+ * (`recorded.scoreVersion`, absent = 1), so the sparkline and the change chip
+ * never mix two methods. Read from services/aiTrackerVisibility at call time:
+ * once the shared SCORE_VERSION exists (score lane, 2) it applies here with
+ * no further edit; before that every recorded score is version 1.
+ */
+function currentScoreVersion() {
+  const v = require('../services/aiTrackerVisibility').SCORE_VERSION;
+  return Number.isFinite(v) ? v : 1;
+}
+function recordedScoreVersion(recorded) {
+  return Number.isFinite(recorded?.scoreVersion) ? recorded.scoreVersion : 1;
+}
+
+/**
+ * Pure: a monitor's trend points from its ready full scans (NEWEST FIRST, as
+ * read), oldest first. Walks back from the newest scan and stops at the first
+ * scan recorded with another score method: older points are never joined to
+ * newer ones. A current-method scan with no score ("not scored", or none
+ * recorded) is skipped; when it is the NEWEST scan there is no trend at all,
+ * so the card never shows an older change.
+ */
+function scoreHistoryPoints(scansNewestFirst, version = currentScoreVersion()) {
+  const scans = Array.isArray(scansNewestFirst) ? scansNewestFirst : [];
+  const points = [];
+  for (const s of scans) {
+    if (recordedScoreVersion(s?.recorded) !== version) break;
+    const score = s?.recorded?.visibility;
+    if (!Number.isFinite(score)) {
+      if (points.length === 0) break;
+      continue;
+    }
+    points.push({ at: s.completedAt ? new Date(s.completedAt).toISOString() : null, score, version });
+  }
+  return points.reverse();
+}
+
+/** UX audit M17: the most recent full scans a monitor card's trend shows. */
+const MONITOR_HISTORY_POINTS = 8;
+
+/**
+ * UX audit M17: the card's sparkline values and its change. The change is
+ * the newest recorded score minus the one before (two full scans), rounded;
+ * null with fewer than two, or when the two were computed with different
+ * score methods. `latest` is the score the card shows (monitorCards):
+ * when it is given and the history does not end with it (rounded), no trend
+ * is served, so the sparkline's last point and the card can never disagree.
+ */
+function monitorScoreTrend(points, latest) {
+  const valid = (Array.isArray(points) ? points : []).filter((p) => Number.isFinite(p?.score));
+  const none = { scoreHistory: [], visibilityDelta: null };
+  if (latest !== undefined && valid.length > 0) {
+    if (!Number.isFinite(latest)) return none;
+    if (Math.round(valid[valid.length - 1].score) !== Math.round(latest)) return none;
+  }
+  const scoreHistory = valid.map((p) => Math.round(p.score));
+  if (valid.length < 2) return { scoreHistory, visibilityDelta: null };
+  const lastPt = valid[valid.length - 1];
+  const prevPt = valid[valid.length - 2];
+  const sameMethod = (lastPt.version ?? 1) === (prevPt.version ?? 1);
+  return { scoreHistory, visibilityDelta: sameMethod ? Math.round(lastPt.score) - Math.round(prevPt.score) : null };
 }
 
 const listMonitors = async (req, res) => {
@@ -4882,19 +5333,44 @@ const listMonitors = async (req, res) => {
       { $group: { _id: '$trackerId', count: { $sum: 1 } } },
     ]);
     const countMap = Object.fromEntries(promptCounts.map((p) => [p._id.toString(), p.count]));
-    const visibilityMap = await monitorVisibilities(trackers.map((t) => t._id));
+    const [cards, scheduled] = await Promise.all([
+      monitorCards(trackers),
+      // UX audit M17: Free (and org-less) monitors have no scheduled scans,
+      // so their freshness follows the manual rules on the card.
+      scheduledScansAllowed(workspace),
+    ]);
 
-    const monitors = trackers.map((t) => ({
-      id: t._id.toString(),
-      name: t.name || t.domain,
-      domain: t.domain,
-      scanStatus: t.scanStatus,
-      lastScanAt: t.lastScanAt ? t.lastScanAt.toISOString() : null,
-      createdAt: t.createdAt.toISOString(),
-      promptCount: countMap[t._id.toString()] || 0,
-      // Retest 3 (UX4): the score on the monitor card, null before a scan.
-      visibility: visibilityMap.has(t._id.toString()) ? visibilityMap.get(t._id.toString()) : null,
-    }));
+    const monitors = trackers.map((t) => {
+      const progress = AiTracker.scanProgressFields(t);
+      const card = cards.get(t._id.toString()) || null;
+      return {
+        id: t._id.toString(),
+        name: t.name || t.domain,
+        domain: t.domain,
+        scanStatus: t.scanStatus,
+        lastScanAt: t.lastScanAt ? t.lastScanAt.toISOString() : null,
+        createdAt: t.createdAt.toISOString(),
+        promptCount: countMap[t._id.toString()] || 0,
+        // Retest 3 (UX4): the score on the monitor card, null before a scan.
+        visibility: card ? card.visibility : null,
+        // UX audit review (D2): scanned, but no prompt is scored (every answer
+        // names the brand only as the subject): the card says "Not scored".
+        // Review fix: only then (a monitor whose prompts are all paused is
+        // not "subject only"; it reads 0, like its dashboard).
+        ...(card && card.notScored ? { notScored: true } : {}),
+        // UX audit M17 (all additive): freshness inputs, the running scan's
+        // progress ("Scanning 1 of 5"), and the recent full-scan scores.
+        scheduled,
+        scanCadence: scheduled ? (t.scanCadence || 'weekly') : 'manual',
+        nextScanAt: t.nextScanAt ? new Date(t.nextScanAt).toISOString() : null,
+        scanError: t.scanError || null,
+        scanPromptsDone: progress.scanPromptsDone,
+        scanPromptsTotal: progress.scanPromptsTotal,
+        scanStartedAt: progress.scanStartedAt,
+        // Same method as `visibility`, and its last point IS `visibility`.
+        ...monitorScoreTrend(card ? card.points : [], card ? card.visibility : null),
+      };
+    });
 
     res.json({ monitors });
   } catch (err) {
@@ -5170,6 +5646,7 @@ const deleteMonitor = async (req, res) => {
       AiTrackerScan.deleteMany({ trackerId: tracker._id }),
       AiTrackerPrompt.deleteMany({ trackerId: tracker._id }),
       AiTrackerCompetitor.deleteMany({ trackerId: tracker._id }),
+      AiTrackerActionState.deleteMany({ trackerId: tracker._id }),
     ]);
     await AiTracker.findByIdAndDelete(tracker._id);
 
@@ -5394,11 +5871,11 @@ const updateMonitorPrompt = async (req, res) => {
     const update = {};
     if (Array.isArray(models)) {
       const kept = models.filter((m) => VALID_PLATFORMS.includes(m));
-      // An empty list means "every engine" to the scan engine, so turning all
-      // engines off would have scanned on all four.
-      if (kept.length === 0) {
-        return res.status(400).json({ error: 'Pick at least one AI engine for this prompt.', code: 'NO_ENGINES' });
-      }
+      // NO_ENGINES for an empty list ("every engine" to the scan engine);
+      // NO_TRACKED_ENGINES for only engines this monitor does not scan (UX
+      // pass, H5; see updatePrompt).
+      const enginesErr = promptRules.trackedEnginesError(kept, tracker.defaultModels);
+      if (enginesErr) return res.status(400).json(enginesErr);
       update.models = kept;
     }
     if (frequency !== undefined) {
@@ -5522,6 +5999,7 @@ const removeMonitorPrompt = async (req, res) => {
     if (!deleted) {
       return res.status(404).json({ error: 'Prompt not found' });
     }
+    await dropActionStates(tracker._id, [promptId]);
 
     res.json({ success: true });
   } catch (err) {
@@ -5548,6 +6026,7 @@ const bulkDeleteMonitorPrompts = async (req, res) => {
     }
 
     const result = await AiTrackerPrompt.deleteMany({ _id: { $in: ids }, trackerId: tracker._id });
+    await dropActionStates(tracker._id, ids);
     res.json({ deleted: result.deletedCount });
   } catch (err) {
     console.error('bulkDeleteMonitorPrompts error:', err.message);
@@ -5693,6 +6172,8 @@ const getScanDetails = async (req, res) => {
         }
       }
     }
+    // UX audit (D2): older answers need their text to derive subject-only.
+    if (ownBrand) for (const id of legacySubjectOnlyScanIds([...read], ownBrand)) textIds.add(id);
     await patchAnswers(history, textIds);
     // Retest 3 (T4): canonical, merged names; non-competitors dropped; rank,
     // rankTotal and ownSubjectOnly derived. The view is built after, so the
@@ -5753,6 +6234,8 @@ const getScanDetails = async (req, res) => {
         ...realRankOf(pl),
         ownSubjectOnly: pl.ownSubjectOnly === true,
         aiResponse: pl.aiResponse || '',
+        // UX audit (H8): no mention spans here (every prompt of the scan);
+        // the prompt history serves them (see formatTrackedPrompts).
         sentiment: pl.sentiment || null,
         sentimentScore: pl.sentimentScore ?? null,
         error: pl.error || false,
@@ -5776,6 +6259,115 @@ const getScanDetails = async (req, res) => {
   } catch (err) {
     console.error('getScanDetails error:', err.message);
     res.status(500).json({ error: 'Failed to fetch scan details' });
+  }
+};
+
+// ─── GET /:wn/ai-tracker[/monitors/:monitorId]/changes?from=ID&to=ID ─────────
+// UX audit H2 (Dec 2026): "What changed" for any comparison the dashboard's
+// range picker makes, not only the last scan against the one before. The
+// per-answer changes between two FULL scans of this tracker, by the same
+// computeChanges the dashboard uses:
+//  - start: the monitor as it stood right after `from` (each active prompt's
+//    latest delivered answer at or before it, buildEffectiveScan);
+//  - end: as it stood right after `to`; when `to` is the newest full scan,
+//    the current state instead (later single-prompt scans included), which is
+//    what the dashboard's cards and tables show for that range.
+// Scan-wide totals are left out (`totals: false`): the page derives brand
+// totals from its competitor table rows, so the two always agree (H1).
+// Bounded like scan-details: a 90-day window before `from`, at most 200
+// scans, and answer text read only for the scans the two views use.
+// Response: { from: { scanId, date }, to: { scanId, date }, changes }.
+const getRangeChanges = async (req, res) => {
+  try {
+    const workspace = req.workspace;
+    const from = typeof req.query.from === 'string' ? req.query.from : '';
+    const to = typeof req.query.to === 'string' ? req.query.to : '';
+    if (!from || !to) return res.status(400).json({ error: 'from and to scan ids are required' });
+    if (!isValidObjectId(from) || !isValidObjectId(to)) return res.status(400).json({ error: 'Invalid scan id' });
+    if (from === to) return res.status(400).json({ error: 'Pick two different scans' });
+
+    const tracker = req.params.monitorId
+      ? await resolveMonitor(req, workspace, res)
+      : await resolveTracker(workspace, res);
+    if (!tracker) return; // already answered
+
+    const [fromScan, toScan] = await Promise.all([
+      AiTrackerScan.findOne({ _id: from, trackerId: tracker._id, status: 'ready', ...FULL_SCAN }).select('_id completedAt').lean(),
+      AiTrackerScan.findOne({ _id: to, trackerId: tracker._id, status: 'ready', ...FULL_SCAN }).select('_id completedAt').lean(),
+    ]);
+    if (!fromScan || !toScan || !fromScan.completedAt || !toScan.completedAt) {
+      return res.status(404).json({ error: 'Scan not found' });
+    }
+    if (fromScan.completedAt >= toScan.completedAt) {
+      return res.status(400).json({ error: 'The first scan must be earlier than the second' });
+    }
+
+    const newestFull = await AiTrackerScan.findOne({ trackerId: tracker._id, status: 'ready', ...FULL_SCAN })
+      .sort({ completedAt: -1 }).select('_id').lean();
+    const toIsNewest = !!newestFull && String(newestFull._id) === String(toScan._id);
+
+    const prompts = await AiTrackerPrompt.find({ trackerId: tracker._id }).select('_id active locked').lean();
+    const activeIds = new Set(prompts.filter((p) => p.active !== false && !p.locked).map((p) => p._id.toString()));
+    const hidden = Array.isArray(tracker.dismissedCompetitors) ? tracker.dismissedCompetitors : [];
+    const ownBrand = extractBrand(tracker.domain);
+    const windowStart = new Date(fromScan.completedAt.getTime() - 90 * 24 * 60 * 60 * 1000);
+    const history = await AiTrackerScan.find({
+      trackerId: tracker._id, status: 'ready',
+      completedAt: toIsNewest ? { $gte: windowStart } : { $gte: windowStart, $lte: toScan.completedAt },
+    }).sort({ completedAt: -1 }).limit(200).select(SCAN_WITHOUT_ANSWERS).lean();
+
+    // The scans each view reads (each active prompt's latest delivered answer
+    // at or before the moment): only these get their answer text (the
+    // re-measure across the counting-rule change needs it) and are normalized.
+    const sourcesAt = (atOrBefore) => {
+      const sources = new Set();
+      const seen = new Set();
+      for (const s of history) {
+        if (atOrBefore && (!s.completedAt || s.completedAt > atOrBefore)) continue;
+        for (const r of s.results || []) {
+          const pid = r.promptId?.toString();
+          if (!pid || seen.has(pid) || !activeIds.has(pid) || !promptDelivered(r)) continue;
+          seen.add(pid);
+          sources.add(s);
+        }
+      }
+      return sources;
+    };
+    const endAt = toIsNewest ? null : toScan.completedAt;
+    const read = new Set([...sourcesAt(fromScan.completedAt), ...sourcesAt(endAt)]);
+    await patchAnswers([...read], new Set([...read].map((s) => String(s._id))));
+    normalizeScans([...read], ownBrand);
+
+    const startView = buildEffectiveScan(history, activeIds, ownBrand, hidden, { atOrBefore: fromScan.completedAt });
+    const endView = buildEffectiveScan(history, activeIds, ownBrand, hidden, endAt ? { atOrBefore: endAt } : {});
+    let changes = [];
+    if (startView && endView) {
+      const resolveName = tableNameResolver((endView.competitorResults || []).filter((c) => !c.isOwn).map((c) => c.name));
+      // Prompts whose end answer came from a single-prompt scan after `to`
+      // (only when `to` is the newest full scan): "From a single-prompt scan".
+      const refreshedIds = toIsNewest
+        ? refreshedPromptTimes(history, { completedAt: toScan.completedAt }, activeIds)
+        : null;
+      changes = computeChanges(
+        { results: endView.results, completedAt: toScan.completedAt },
+        { results: startView.results, completedAt: fromScan.completedAt },
+        null,
+        {
+          activeIds, hiddenNames: hidden, refreshedIds, ownBrand,
+          brandName: brandDisplayName(endView.results, tracker.domain), resolveName, domain: tracker.domain,
+          totals: false,
+        },
+      );
+    }
+
+    res.json({
+      from: { scanId: String(fromScan._id), date: fromScan.completedAt.toISOString() },
+      to: { scanId: String(toScan._id), date: toScan.completedAt.toISOString() },
+      changes,
+    });
+  } catch (err) {
+    console.error('getRangeChanges error:', err.message);
+    res.status(500).json({ error: 'Failed to fetch changes' });
   }
 };
 
@@ -5861,6 +6453,8 @@ const getPromptHistory = async (req, res) => {
           sentiment: pl.sentiment || null,
           sentimentScore: pl.sentimentScore ?? null,
           aiResponse: pl.aiResponse || '',
+          // UX audit (H8): mention spans into aiResponse (see formatTrackedPrompts).
+          mentions: aiTrackerView.mentionSpansOf(pl, ownBrand, resolveName),
           citedUrls: pl.citedUrls || [],
           fanoutQueries: pl.fanoutQueries || [],
           brandRanking: (pl.brandRanking || []).map((b) => ({
@@ -5873,6 +6467,10 @@ const getPromptHistory = async (req, res) => {
           error: !!pl.error,
           analysisDegraded: !!pl.analysisDegraded,
           modelVariant: pl.modelVariant || null,
+          // Served on the dashboard and scan details already; the answer
+          // view reads them here too (place badges need text-order ranks).
+          ...(pl.rankMethod ? { rankMethod: pl.rankMethod } : {}),
+          ...(pl.fanoutUnavailable ? { fanoutUnavailable: true } : {}),
         })),
       });
       if (entries.length >= limit) break;
@@ -6266,6 +6864,7 @@ module.exports = {
   removeCompetitor,
   dismissSuggestedCompetitor,
   restoreSuggestedCompetitor,
+  setActionItemState,
   bulkUpdatePrompts,
   executeScan,
   // Multi-monitor
@@ -6285,6 +6884,7 @@ module.exports = {
   dismissMonitorSuggestedCompetitor,
   // Shared (works for both legacy and multi-monitor via req.params.monitorId)
   getScanDetails,
+  getRangeChanges,
   // Report layer (client report "What's next" section, reportService):
   // pure function of a prompt's scan result vs its previous result —
   // safe to call at snapshot-generation time, no req/res involved.
@@ -6304,8 +6904,19 @@ module.exports.__test = {
   recoverStuckScans,
   // Retest 3 (lane B): dashboard, change list and scan-summary seams
   formatTrackedPrompts, pooledMetrics, realRankOf, promptCompetitorChips, isOwnBrandName,
-  promptsDoneOf, scanReadyBody, topOwnChange, topScanChange, singleRefreshNotice, recordedStateChanges, scheduledScansAllowed, mergedCompetitorTotals, comparedAnswerScanIds,
+  promptsDoneOf, monitorScoreTrend, scoreHistoryPoints, queuedScanProgress, scanStatusBody, scanReadyBody, scanReadyLink, topOwnChange, topScanChange, singleRefreshNotice, recordedStateChanges, scheduledScansAllowed, mergedCompetitorTotals, comparedAnswerScanIds,
   recordFullScanMetrics,
   // Retest 3 (low lane): T10 and L13 seams
   currentStateChanges, trendPointChanges, generateActionItems, carryAnchorOf,
+  // UX audit (score lane, D1/D2)
+  computePlatformStats, monitorCards, legacySubjectOnlyScanIds,
+  // UX audit (changes lane): H1 wording, M13 refreshedAt
+  countChangeText, refreshedPromptTimes,
+  // Review fixes: monitor cards from answers (memo), the older trend carry,
+  // the scan email's numbers.
+  monitorCardFromAnswers, loadDashboardScans, scanEmailNumbers,
+  clearMonitorCardMemo: () => cardMemo.clear(),
+  monitorCardMemoSize: () => cardMemo.size,
 };
+// UX audit (tables lane): the competitor table rows (previousVisibility, M1).
+module.exports.__test.formatCompetitors = formatCompetitors;

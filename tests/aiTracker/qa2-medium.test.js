@@ -188,6 +188,12 @@ describe('S2 / M3: pooled numbers on every trend point', () => {
     const pts = res.body.trendData;
     assert.equal(pts.length, 2);
     assert.deepEqual(pts.map((p) => p.totalCitationCount), [6, 5], 'the citation count drop is visible');
+    // UX audit M5: unique own pages (page-0..3 in both scans) and the answers
+    // that link to the site, each answer once.
+    assert.deepEqual(pts.map((p) => p.ownPagesCited), [4, 4]);
+    assert.deepEqual(pts.map((p) => p.answersCitingYou), [2, 2]);
+    assert.deepEqual(pts.map((p) => p.answersMeasured), [2, 2]);
+    assert.equal(res.body.metrics.ownPagesCited, pts[pts.length - 1].ownPagesCited);
     assert.deepEqual(pts.map((p) => p.mentionRate), [100, 50]);
     assert.deepEqual(pts.map((p) => p.citationRate), [100, 100]);
     // Share of voice A: own 3 of 3 + Ahrefs 2 + Moz 1 = 50%. B: own 2 of 2 + 2 + 3 = 29%.

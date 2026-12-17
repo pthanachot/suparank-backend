@@ -228,7 +228,17 @@ const getContent = async (req, res) => {
 // It writes nothing, so it has no quota, credit or usage effect. Two clicks
 // at the same instant can still both create a draft.
 const QUOTA_CTX_KEYS = ['orgId', 'userId', 'isUserLevel', 'orgCounted', 'lifetime', 'quotaSource', 'workspaceId'];
-const CREATED_VIA = ['blank', 'url', 'keyword', 'template'];
+// 'ai_tracker' (UX audit H7): AI Tracker Action Items "Write this page".
+const CREATED_VIA = ['blank', 'url', 'keyword', 'template', 'ai_tracker'];
+// UX audit H7: a create may carry the wizard's "Context & Instructions"
+// (the AI Tracker brief). Plain text: control characters other than newline
+// and tab dropped, trimmed, capped. Anything that is not a string is ignored.
+const CONTENT_CONTEXT_MAX = 4000;
+function cleanContentContext(value) {
+  if (typeof value !== 'string') return '';
+  // eslint-disable-next-line no-control-regex
+  return value.replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '').trim().slice(0, CONTENT_CONTEXT_MAX);
+}
 // Wave 1 (§4c-5): entry-path attribution, enum-guarded (client-supplied).
 const createdViaOf = (body) => (CREATED_VIA.includes(body.createdVia) ? body.createdVia : 'blank');
 const storedAs = (value, fallback) => (value === fallback ? { $in: [fallback, null] } : value);
@@ -491,6 +501,7 @@ const createContent = async (req, res) => {
         ? { articleQuotaState: 'pending', articleQuotaCtx }
         : { articleQuotaState: 'exempt' }),
       createdVia, // createdViaOf: enum-guarded (client-supplied)
+      ...(cleanContentContext(req.body.contentContext) ? { contentContext: cleanContentContext(req.body.contentContext) } : {}),
       ...(voiceChoice ? { voiceChoice } : {}),
     });
 

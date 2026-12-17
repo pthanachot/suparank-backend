@@ -44,6 +44,7 @@ const WorkspaceMember = require('../src/models/WorkspaceMember');
 const Permission = require('../src/models/Permission');
 const ReportDesign = require('../src/models/ReportDesign');
 const OrgReportTemplate = require('../src/models/OrgReportTemplate');
+const Subscription = require('../src/models/Subscription');
 const { MATRIX, ROLE_NAMES } = require('../src/scripts/configPermissions');
 const { clearPermissionCache } = require('../src/middleware/permissions');
 const validateIdParams = require('../src/middleware/validateIdParams');
@@ -90,6 +91,8 @@ async function seedWorld() {
     { _id: ORG_A, name: 'Agency A', slug: 'agency-a', ownerId: U.OWNER_A },
     { _id: ORG_B, name: 'Agency B', slug: 'agency-b', ownerId: U.OWNER_B },
   ]);
+  // crq H4: agency A pays, so "Use for monthly emails" (isDefault) is allowed.
+  await Subscription.create({ organizationId: ORG_A, planId: 'agency-monthly', status: 'active', stripeSubscriptionId: 'sub_tpl_a' });
   await Workspace.insertMany([
     { _id: WS.A1._id, workspaceNumber: WS.A1.n, userId: U.OWNER_A, organizationId: ORG_A, name: 'Acme' },
     { _id: WS.A2._id, workspaceNumber: WS.A2.n, userId: U.OWNER_A, organizationId: ORG_A, name: 'Globex' },
@@ -924,11 +927,13 @@ describe('update-from-template', () => {
     assert.deepStrictEqual(audit.meta, { name: 'Acme monthly', orgTemplateId: t.id, docVersion: 2 });
   });
 
-  it('discards local edits (the client warns first)', async () => {
+  it('keepLocal false discards local edits to template widgets (the default keeps them, crq wave 2)', async () => {
     const { d } = await linkedDesign();
     await patchD(U.EDITOR, d.id, { version: 1, doc: docOf('My own words') });
     assert.equal((await getD(U.EDITOR, d.id)).body.design.orgTemplate.localEdits, true);
-    const r = await updFromT(U.EDITOR, d.id, { version: 2 });
+    const preview = (await updFromT(U.EDITOR, d.id, { version: 2, dryRun: true })).body.preview;
+    assert.equal(preview.localEditsKept, 1, 'by default the edited widget stays');
+    const r = await updFromT(U.EDITOR, d.id, { version: 2, keepLocal: false });
     assert.equal(r.body.design.doc.pages[0].blocks[0].props.text, 'Template v2');
     assert.equal(r.body.design.orgTemplate.localEdits, false);
   });

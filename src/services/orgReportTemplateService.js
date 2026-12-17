@@ -294,6 +294,11 @@ async function createTemplate({ organizationId, workspaceId, userId = null, body
     // change, and an editor open on this design must not get a false 409.
     // The sync signature is the design's OWN stored doc: it has no local
     // edits relative to what it was saved from.
+    // crq wave 2: the sync's block ids are the new template's, and the block
+    // signatures are the design's own blocks (so none counts as edited in
+    // the report; a block the editor swapped to {{client}} in the template
+    // counts as a template change). Never a previous template's lists.
+    const templateBlockIds = doc.pages.flatMap((p) => p.blocks.map((b) => b.id));
     const linked = await ReportDesign.updateOne(
       { _id: design._id, workspaceId },
       {
@@ -301,6 +306,8 @@ async function createTemplate({ organizationId, workspaceId, userId = null, body
           orgTemplateId: created._id,
           orgTemplateDocVersion: created.docVersion,
           orgTemplateDocSig: docSignature(design.doc),
+          orgTemplateBlockIds: templateBlockIds,
+          orgTemplateBlockSigs: reportDesignService.blockSignatures(sanitizeDoc(design.doc), templateBlockIds),
         },
       },
       { timestamps: false }

@@ -12,8 +12,11 @@
  *          optional ?designId= (Report Builder layout)
  *
  * Public (no auth, mounted under /api/public):
- *   GET /reports/:token
+ *   GET /reports/:token        (header x-report-password for password links)
  *   GET /reports/:token/meta   (link previews; never records an open)
+ *   GET /reports/:token/pdf    (crq: the PDF of what the link shows)
+ *
+ * Design links (one per Report Builder design) live in reportShareController.
  */
 
 const ReportSnapshot = require('../models/ReportSnapshot');
@@ -105,6 +108,11 @@ const listReports = async (req, res) => {
 const generateReport = async (req, res) => {
   try {
     const period = req.body?.period || reportService.currentPeriod();
+    // crq C2: a month that has not started has no data yet (YYYY-MM strings
+    // compare in calendar order; a malformed period is refused below).
+    if (reportService.isValidPeriod(period) && period > reportService.currentPeriod()) {
+      return res.status(400).json({ error: 'That month has not started yet.' });
+    }
     const regenerate = req.body?.regenerate === true;
     let commentary = req.body?.commentary;
     if (commentary !== undefined) {
@@ -281,8 +289,21 @@ const downloadPdf = async (req, res) => {
 // retrying a 503 (BRD-11: a brand lookup failed; never show the wrong brand).
 const PUBLIC_REPORT_RETRY_AFTER_S = 30;
 
-/** 503 + Retry-After for a retryable resolver error, else 500. */
+// Seconds a client should wait after 429 too_many_attempts (the password
+// window of reportService is 15 minutes).
+const PASSWORD_RETRY_AFTER_S = 15 * 60;
+
+/**
+ * crq: a branded refusal (resolver publicRefusal errors): 401
+ * password_required / password_invalid, 410 link_revoked / link_expired /
+ * report_deleted, 429 too_many_attempts. Body { error, code, brand }.
+ * 503 + Retry-After for a retryable resolver error, else 500.
+ */
 function _publicReportError(res, error, label) {
+  if (error && error.publicRefusal && [401, 410, 429].includes(error.status)) {
+    if (error.status === 429) res.setHeader('Retry-After', String(PASSWORD_RETRY_AFTER_S));
+    return res.status(error.status).json({ error: error.message, code: error.code, brand: error.brand || null });
+  }
   if (error && error.status === 503) {
     res.setHeader('Retry-After', String(PUBLIC_REPORT_RETRY_AFTER_S));
     return res.status(503).json({
@@ -296,11 +317,22 @@ function _publicReportError(res, error, label) {
 
 const INVALID_LINK = 'This report link is invalid or has expired';
 
+/**
+ * The x-report-password header (crq M16), or undefined. Passed as sent:
+ * raw text or `b64.<base64url of the UTF-8 password>` (crq wave 2: a header
+ * cannot carry non-Latin-1 text); reportService decodes it.
+ */
+function _linkPassword(req) {
+  const raw = req.headers ? req.headers['x-report-password'] : undefined;
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return typeof value === 'string' ? value : undefined;
+}
+
 const publicReport = async (req, res) => {
   // Tokenized public data — must never be cached by intermediaries
   res.setHeader('Cache-Control', 'no-store');
   try {
-    const resolved = await reportService.resolvePublicReport(req.params.token);
+    const resolved = await reportService.resolvePublicReport(req.params.token, { password: _linkPassword(req) });
     if (!resolved) {
       return res.status(404).json({ error: INVALID_LINK });
     }
@@ -310,9 +342,10 @@ const publicReport = async (req, res) => {
   }
 };
 
-// GET /api/public/reports/:token/meta: title + display brand for link
-// previews and the page head. Never records an open (preview bots and chat
-// apps fetch it). 404 for unknown, revoked or expired tokens.
+// GET /api/public/reports/:token/meta: title, description + display brand
+// for link previews and the page head. Never records an open (preview bots
+// and chat apps fetch it). 404 for unknown, revoked or expired tokens and
+// every refused state (no leak).
 const publicReportMeta = async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
@@ -326,6 +359,95 @@ const publicReportMeta = async (req, res) => {
   }
 };
 
+/** "<client>-<YYYY-MM>.pdf" with only safe characters. */
+function publicPdfFilename(clientName, period) {
+  const client = String(clientName || '')
+    .normalize('NFKD')
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '')
+    .slice(0, 80)
+    .replace(/[-.]+$/g, '');
+  const month = reportService.isValidPeriod(period) ? period : 'report';
+  return `${client || 'report'}-${month}.pdf`;
+}
+
+// crq wave 2: the public PDF never shows a renderer's own message (Chrome
+// and puppeteer errors carry server paths and URLs). Fixed text per status;
+// the real error goes to the server log only.
+const PUBLIC_PDF_ERRORS = {
+  unavailable: { status: 501, code: 'pdf_unavailable', error: 'PDF download is not available right now.' },
+  busy: { code: 'pdf_busy', error: 'The PDF is busy. Try again in a minute.' },
+  failed: { status: 500, code: 'pdf_failed', error: 'Could not make the PDF.' },
+};
+const PUBLIC_PDF_BUSY_STATUSES = new Set([429, 503, 504]);
+
+/** Answer a failed public PDF render with a fixed, display-safe body. */
+function _publicPdfError(res, err) {
+  const status = err && err.status;
+  if (status === 501) {
+    console.warn('[reports] public PDF unavailable:', err.message);
+    const { error, code } = PUBLIC_PDF_ERRORS.unavailable;
+    return res.status(501).json({ error, code });
+  }
+  if (PUBLIC_PDF_BUSY_STATUSES.has(status)) {
+    console.warn(`[reports] public PDF ${status}:`, err.message);
+    res.setHeader('Retry-After', String(PUBLIC_REPORT_RETRY_AFTER_S));
+    const { error, code } = PUBLIC_PDF_ERRORS.busy;
+    return res.status(status).json({ error, code });
+  }
+  console.error('Public report PDF error:', err);
+  const { error, code } = PUBLIC_PDF_ERRORS.failed;
+  return res.status(500).json({ error, code });
+}
+
+// GET /api/public/reports/:token/pdf (crq M17): the PDF of what the link
+// shows. x-report-password is honored like the page; the same refusals.
+// Render errors answer fixed texts (_publicPdfError). A monthly email's
+// link prints the state it froze (crq wave 2), never later edits.
+const publicReportPdf = async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  let target;
+  try {
+    target = await reportService.resolvePublicPdf(req.params.token, { password: _linkPassword(req) });
+    if (!target) {
+      return res.status(404).json({ error: INVALID_LINK });
+    }
+  } catch (error) {
+    return _publicReportError(res, error, 'Public report PDF');
+  }
+
+  try {
+    let buffer;
+    try {
+      buffer =
+        target.kind === 'design'
+          ? await reportPdfService.generateDesignLinkPdf(target.share)
+          : await reportPdfService.generatePdf(target.reportId, {
+              designId: target.designId || null,
+              ...(target.frozen ? { frozen: target.frozen } : {}),
+            });
+    } catch (err) {
+      // 501 unavailable, 429 concurrency cap, 503 render error, 504 timeout,
+      // anything else 500: fixed texts only.
+      return _publicPdfError(res, err);
+    }
+
+    const { recordObservation } = require('./observeController');
+    recordObservation('report_pdf_exported', {
+      public: true,
+      period: target.period,
+      orgId: target.orgId || null,
+    });
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${publicPdfFilename(target.clientName, target.period)}"`);
+    res.send(buffer);
+  } catch (error) {
+    _publicPdfError(res, error);
+  }
+};
+
 module.exports = {
   listReports,
   generateReport,
@@ -335,5 +457,8 @@ module.exports = {
   downloadPdf,
   publicReport,
   publicReportMeta,
+  publicReportPdf,
+  publicPdfFilename,
   PUBLIC_REPORT_RETRY_AFTER_S,
+  PUBLIC_PDF_ERRORS,
 };

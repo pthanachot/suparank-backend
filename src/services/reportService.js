@@ -2535,16 +2535,22 @@ function getSnapshots(workspaceId) {
 
 // ─── Share links ────────────────────────────────────────────────
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
 /**
  * Mint a share token for a report. Only the hash is stored — the raw token
  * exists solely in the returned URL. `ttlDays` may be fractional (the PDF
  * renderer mints 15-minute internal tokens). `designId` (Report Builder)
  * binds the link to a ReportDesign layout; callers validate that it belongs
  * to the report's workspace, and resolvePublicReport re-checks the tenant.
+ * Always a 'period' link (crq: design links go through createDesignShare).
+ * `frozen` (crq wave 2): { doc, note, at } the link shows instead of the
+ * live design and note (the monthly email's link, and the internal row of
+ * its public PDF).
  */
 async function createShare(
   reportId,
-  { ttlDays = DEFAULT_SHARE_TTL_DAYS, internal = false, createdBy = null, designId = null } = {}
+  { ttlDays = DEFAULT_SHARE_TTL_DAYS, internal = false, createdBy = null, designId = null, frozen = null } = {}
 ) {
   const report = await ReportSnapshot.findById(reportId).select('workspaceId organizationId').lean();
   if (!report) {
@@ -2555,16 +2561,408 @@ async function createShare(
 
   const rawToken = crypto.randomBytes(32).toString('hex');
   const share = await ReportShare.create({
+    kind: 'period',
     reportId,
     workspaceId: report.workspaceId,
     organizationId: report.organizationId || null,
     tokenHash: ReportShare.hashToken(rawToken),
-    expiresAt: new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000),
+    expiresAt: new Date(Date.now() + ttlDays * DAY_MS),
     createdBy,
     internal,
     designId: designId || null,
+    ...(frozen && typeof frozen === 'object' ? { frozen } : {}),
   });
 
+  return { share, rawToken };
+}
+
+// ─── Design links (crq C1, H6, M16) ─────────────────────────────
+// One stable link per Report Builder design, showing its PUBLISHED state.
+// A period rotate (the monthly email, a classic re-share) never touches a
+// design link, and a design link never revokes a period link.
+
+// How long a turned-off or expired design link still shows the branded
+// "turned off / expired" page (and can be restored, when turned off).
+const DESIGN_LINK_GRACE_DAYS = 30;
+// expiresAt (the TTL field) of a design link that never expires.
+const NEVER_EXPIRES_AT = new Date(Date.UTC(2100, 0, 1));
+const DESIGN_LINK_EXPIRY_DAYS = Object.freeze([30, 90, 365, 0]);
+const DESIGN_LINK_DEFAULT_EXPIRY_DAYS = 90;
+const SHARE_PASSWORD_MIN = 4;
+const SHARE_PASSWORD_MAX = 128;
+const SHARE_PASSWORD_BCRYPT_ROUNDS = 10;
+// Internal design-kind token of the public PDF (15 minutes).
+const INTERNAL_DESIGN_TOKEN_MS = 15 * 60 * 1000;
+
+function _shareError(status, code, message, extra = {}) {
+  const err = new Error(message);
+  err.status = status;
+  err.code = code;
+  Object.assign(err, extra);
+  return err;
+}
+
+function _isObjectId(v) {
+  return require('mongoose').isObjectIdOrHexString(v);
+}
+
+/** TTL date of a design link: validUntil + 30 days, or 2100-01-01 when it never expires. */
+function _designExpiresAt(validUntil) {
+  return validUntil ? new Date(new Date(validUntil).getTime() + DESIGN_LINK_GRACE_DAYS * DAY_MS) : NEVER_EXPIRES_AT;
+}
+
+/** validUntil for an expiry choice (0 = never), counted from `now`. */
+function _validUntilFor(expiresInDays, now = new Date()) {
+  return expiresInDays === 0 ? null : new Date(now.getTime() + expiresInDays * DAY_MS);
+}
+
+function isValidExpiryChoice(v) {
+  return Number.isInteger(v) && DESIGN_LINK_EXPIRY_DAYS.includes(v);
+}
+
+/** null when the password is acceptable (4..128 chars), else the error text. */
+function sharePasswordError(password) {
+  if (typeof password !== 'string') return 'Password must be text.';
+  if (password.length < SHARE_PASSWORD_MIN) return `Use at least ${SHARE_PASSWORD_MIN} characters for the password.`;
+  if (password.length > SHARE_PASSWORD_MAX) return `Use at most ${SHARE_PASSWORD_MAX} characters for the password.`;
+  return null;
+}
+
+function _bcrypt() {
+  // eslint-disable-next-line global-require
+  return require('bcrypt');
+}
+
+function hashSharePassword(password) {
+  return _bcrypt().hash(password, SHARE_PASSWORD_BCRYPT_ROUNDS);
+}
+
+async function _passwordMatches(password, hash) {
+  if (typeof password !== 'string' || !password || typeof hash !== 'string' || !hash) return false;
+  try {
+    return await _bcrypt().compare(password, hash);
+  } catch {
+    return false;
+  }
+}
+
+/** Sealed raw token, or null when no sealing secret is configured (the link is then not revealable). */
+function _sealToken(rawToken) {
+  try {
+    // Lazy: reportEmailService requires this module at load time.
+    return require('./reportEmailService').sealSecret(rawToken);
+  } catch (err) {
+    console.error('[reports] could not seal a design link token:', err.message);
+    return null;
+  }
+}
+
+/** The raw token of a row when it can be revealed (opens AND hashes to tokenHash), else null. */
+function _revealToken(row) {
+  if (!row || !row.tokenEnc) return null;
+  const raw = require('./reportEmailService').openSecret(row.tokenEnc);
+  return raw && ReportShare.hashToken(raw) === row.tokenHash ? raw : null;
+}
+
+const DESIGN_LINK_FILTER = { kind: 'design', internal: { $ne: true } };
+
+/** Live design links of a design (not revoked, not past validUntil), newest first. */
+function _liveDesignLinks(workspaceId, designId, now = new Date()) {
+  return ReportShare.find({
+    ...DESIGN_LINK_FILTER,
+    workspaceId,
+    designId,
+    revokedAt: null,
+    expiresAt: { $gt: now },
+    $or: [{ validUntil: null }, { validUntil: { $gt: now } }],
+  })
+    .sort({ createdAt: -1, _id: -1 })
+    .lean();
+}
+
+/** The design (lean, `published` summary only) in this workspace, or null. */
+async function _designForShare(workspaceId, designId) {
+  if (!_isObjectId(workspaceId) || !_isObjectId(designId)) return null;
+  // A1 reads ReportDesign only (A2 owns its writes).
+  const ReportDesign = require('../models/ReportDesign');
+  return ReportDesign.findOne({ _id: designId, workspaceId }).select('_id published.period published.at').lean();
+}
+
+function _publishedSummary(design) {
+  const p = design && design.published;
+  if (!p || typeof p.period !== 'string' || !isValidPeriod(p.period)) return null;
+  return { period: p.period, at: p.at ? new Date(p.at).toISOString() : null };
+}
+
+/**
+ * ShareInfo of a design link: { url, revealable, createdAt, expiresAt
+ * (= validUntil, null = never), hasPassword, period (published month) }.
+ */
+function designShareInfo(row, { baseUrl, period = null } = {}) {
+  const raw = _revealToken(row);
+  return {
+    url: raw ? `${baseUrl}/r/${raw}` : null,
+    revealable: Boolean(raw),
+    createdAt: row.createdAt ? new Date(row.createdAt).toISOString() : null,
+    expiresAt: row.validUntil ? new Date(row.validUntil).toISOString() : null,
+    hasPassword: Boolean(row.passwordHash),
+    period: period || null,
+  };
+}
+
+async function _baseUrl(organizationId) {
+  const domainService = require('./domainService');
+  return domainService.resolveBaseUrl(organizationId || null);
+}
+
+/**
+ * GET /report-designs/:designId/share: { share: ShareInfo | null,
+ * published: { period, at } | null }. 404 when the design is not in the
+ * workspace. Only a LIVE link is returned (an expired or turned-off one is
+ * not: the owner makes a new one).
+ */
+async function getDesignShare({ workspaceId, organizationId, designId }) {
+  const design = await _designForShare(workspaceId, designId);
+  if (!design) throw _shareError(404, 'not_found', 'Report not found');
+  const published = _publishedSummary(design);
+  const [live] = await _liveDesignLinks(workspaceId, design._id);
+  if (!live) return { share: null, published };
+  const baseUrl = await _baseUrl(organizationId);
+  return { share: designShareInfo(live, { baseUrl, period: published && published.period }), published };
+}
+
+/**
+ * POST /report-designs/:designId/share. The design must exist (404) and be
+ * published (409 not_published). A live link and no `replace` answers 409
+ * share_exists with that link's ShareInfo; with `replace` the old link stops
+ * working (turned off, never restorable: a newer link exists) and a new one
+ * is made. Returns { share: ShareInfo, row }.
+ */
+async function createDesignShare({
+  workspaceId,
+  organizationId = null,
+  designId,
+  expiresInDays = DESIGN_LINK_DEFAULT_EXPIRY_DAYS,
+  password = null,
+  replace = false,
+  createdBy = null,
+}) {
+  if (!isValidExpiryChoice(expiresInDays)) throw _shareError(400, 'invalid_expiry', 'Choose 30 days, 90 days, 1 year or no expiry.');
+  if (password !== null && password !== undefined) {
+    const problem = sharePasswordError(password);
+    if (problem) throw _shareError(400, 'invalid_password', problem);
+  }
+  const design = await _designForShare(workspaceId, designId);
+  if (!design) throw _shareError(404, 'not_found', 'Report not found');
+  const published = _publishedSummary(design);
+  if (!published) throw _shareError(409, 'not_published', 'Publish this report before you share it.');
+
+  const baseUrl = await _baseUrl(organizationId);
+  const period = published.period;
+  const now = new Date();
+  const live = await _liveDesignLinks(workspaceId, design._id, now);
+  if (live.length > 0 && replace !== true) {
+    throw _shareError(409, 'share_exists', 'This report already has a link.', {
+      share: designShareInfo(live[0], { baseUrl, period }),
+    });
+  }
+
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const validUntil = _validUntilFor(expiresInDays, now);
+  const passwordHash = password ? await hashSharePassword(password) : null;
+  const created = await ReportShare.create({
+    kind: 'design',
+    workspaceId,
+    organizationId: organizationId || null,
+    designId: design._id,
+    tokenHash: ReportShare.hashToken(rawToken),
+    tokenEnc: _sealToken(rawToken),
+    passwordHash,
+    validUntil,
+    revokedAt: null,
+    expiresAt: _designExpiresAt(validUntil),
+    createdBy: createdBy || null,
+    internal: false,
+  });
+
+  // Replace: every other live link of the design stops working (shows the
+  // branded "turned off" page). Also closes the race of two creates at once
+  // without replace: the later one steps back and answers share_exists.
+  const others = (await _liveDesignLinks(workspaceId, design._id, now)).filter((r) => String(r._id) !== String(created._id));
+  if (others.length > 0) {
+    if (replace === true) {
+      await ReportShare.updateMany(
+        { _id: { $in: others.map((r) => r._id) } },
+        { $set: { revokedAt: now, expiresAt: new Date(now.getTime() + DESIGN_LINK_GRACE_DAYS * DAY_MS) } }
+      );
+    } else {
+      await ReportShare.deleteOne({ _id: created._id });
+      throw _shareError(409, 'share_exists', 'This report already has a link.', {
+        share: designShareInfo(others[0], { baseUrl, period }),
+      });
+    }
+  }
+
+  const row = created.toObject ? created.toObject() : created;
+  return { share: { ...designShareInfo(row, { baseUrl, period }), url: `${baseUrl}/r/${rawToken}` }, row };
+}
+
+/**
+ * PATCH /report-designs/:designId/share { expiresInDays?, password? }: the
+ * live link keeps its URL. expiresInDays counts from now (0 = never);
+ * password: a string sets it, null removes it. 404 no_share when the design
+ * has no live link.
+ */
+async function updateDesignShare({ workspaceId, organizationId = null, designId, expiresInDays, password }) {
+  if (expiresInDays !== undefined && !isValidExpiryChoice(expiresInDays)) {
+    throw _shareError(400, 'invalid_expiry', 'Choose 30 days, 90 days, 1 year or no expiry.');
+  }
+  if (password !== undefined && password !== null) {
+    const problem = sharePasswordError(password);
+    if (problem) throw _shareError(400, 'invalid_password', problem);
+  }
+  const design = await _designForShare(workspaceId, designId);
+  if (!design) throw _shareError(404, 'not_found', 'Report not found');
+  const now = new Date();
+  const [live] = await _liveDesignLinks(workspaceId, design._id, now);
+  if (!live) throw _shareError(404, 'no_share', 'This report has no link.');
+
+  const set = {};
+  if (expiresInDays !== undefined) {
+    set.validUntil = _validUntilFor(expiresInDays, now);
+    set.expiresAt = _designExpiresAt(set.validUntil);
+  }
+  if (password !== undefined) set.passwordHash = password === null ? null : await hashSharePassword(password);
+  const row = Object.keys(set).length
+    ? await ReportShare.findOneAndUpdate({ _id: live._id, revokedAt: null }, { $set: set }, { new: true }).lean()
+    : live;
+  if (!row) throw _shareError(404, 'no_share', 'This report has no link.');
+  const baseUrl = await _baseUrl(organizationId);
+  const published = _publishedSummary(design);
+  return { share: designShareInfo(row, { baseUrl, period: published && published.period }), row };
+}
+
+/**
+ * DELETE /report-designs/:designId/share: soft revoke of the live link (the
+ * client sees the branded "turned off" page; restoreDesignShare brings the
+ * same URL back for 30 days). { restorable } is false when there was no
+ * live link (nothing to undo).
+ */
+async function revokeDesignShare({ workspaceId, designId }) {
+  const design = await _designForShare(workspaceId, designId);
+  if (!design) throw _shareError(404, 'not_found', 'Report not found');
+  const now = new Date();
+  const live = await _liveDesignLinks(workspaceId, design._id, now);
+  if (live.length === 0) return { revoked: 0, restorable: false };
+  const res = await ReportShare.updateMany(
+    { _id: { $in: live.map((r) => r._id) }, revokedAt: null },
+    { $set: { revokedAt: now, expiresAt: new Date(now.getTime() + DESIGN_LINK_GRACE_DAYS * DAY_MS) } }
+  );
+  return { revoked: res.modifiedCount || 0, restorable: true };
+}
+
+/**
+ * POST /report-designs/:designId/share/restore: the latest turned-off link
+ * comes back with the same URL when it was turned off less than 30 days ago,
+ * has not passed its validUntil, and no link was made since (a replaced
+ * link never comes back). Else 409 restore_unavailable.
+ */
+async function restoreDesignShare({ workspaceId, organizationId = null, designId }) {
+  const design = await _designForShare(workspaceId, designId);
+  if (!design) throw _shareError(404, 'not_found', 'Report not found');
+  const unavailable = () => _shareError(409, 'restore_unavailable', 'This link can no longer be turned back on.');
+  const now = new Date();
+  const latest = await ReportShare.findOne({ ...DESIGN_LINK_FILTER, workspaceId, designId: design._id, revokedAt: { $ne: null } })
+    .sort({ revokedAt: -1, _id: -1 })
+    .lean();
+  if (!latest) throw unavailable();
+  if (now.getTime() - new Date(latest.revokedAt).getTime() >= DESIGN_LINK_GRACE_DAYS * DAY_MS) throw unavailable();
+  if (latest.validUntil && new Date(latest.validUntil).getTime() <= now.getTime()) throw unavailable();
+  const newer = await ReportShare.exists({
+    ...DESIGN_LINK_FILTER,
+    workspaceId,
+    designId: design._id,
+    _id: { $ne: latest._id },
+    createdAt: { $gte: latest.revokedAt },
+  });
+  if (newer) throw unavailable();
+  if ((await _liveDesignLinks(workspaceId, design._id, now)).length > 0) throw unavailable();
+
+  const row = await ReportShare.findOneAndUpdate(
+    { _id: latest._id, revokedAt: latest.revokedAt },
+    { $set: { revokedAt: null, expiresAt: _designExpiresAt(latest.validUntil) } },
+    { new: true }
+  ).lean();
+  if (!row) throw unavailable();
+  const baseUrl = await _baseUrl(organizationId);
+  const published = _publishedSummary(design);
+  return { share: designShareInfo(row, { baseUrl, period: published && published.period }), row };
+}
+
+/**
+ * A2 contract (listDesigns): Map<designIdString, { active, expiresAt
+ * (validUntil ISO, null = never), hasPassword }> of the workspace's design
+ * links. Per design: its live link (active true), else its latest expired
+ * one that was not turned off (active false). Turned-off links are left out.
+ */
+async function designShareSummaries(workspaceId) {
+  const out = new Map();
+  if (!_isObjectId(workspaceId)) return out;
+  const now = new Date();
+  const rows = await ReportShare.find({ ...DESIGN_LINK_FILTER, workspaceId, revokedAt: null, expiresAt: { $gt: now } })
+    .select('designId validUntil passwordHash createdAt revokedAt expiresAt')
+    .sort({ createdAt: -1, _id: -1 })
+    .lean();
+  for (const r of rows) {
+    if (!r.designId) continue;
+    const key = String(r.designId);
+    const active = ReportShare.linkState(r, now) === 'live';
+    const prev = out.get(key);
+    if (prev && (prev.active || !active)) continue;
+    out.set(key, {
+      active,
+      expiresAt: r.validUntil ? new Date(r.validUntil).toISOString() : null,
+      hasPassword: Boolean(r.passwordHash),
+    });
+  }
+  return out;
+}
+
+/**
+ * A2 contract (deleteDesign): soft-revoke every live link of a design. The
+ * public page answers 410 report_deleted for a deleted design anyway; this
+ * also starts the 30-day TTL clock. `workspaceId` is optional (narrows the
+ * query). Returns the number of links turned off.
+ */
+async function revokeDesignShares(designId, workspaceId = null) {
+  if (!_isObjectId(designId)) return 0;
+  const now = new Date();
+  const filter = { ...DESIGN_LINK_FILTER, designId, revokedAt: null };
+  if (workspaceId && _isObjectId(workspaceId)) filter.workspaceId = workspaceId;
+  const res = await ReportShare.updateMany(filter, {
+    $set: { revokedAt: now, expiresAt: new Date(now.getTime() + DESIGN_LINK_GRACE_DAYS * DAY_MS) },
+  });
+  return res.modifiedCount || 0;
+}
+
+/**
+ * The public PDF of a design link: an INTERNAL design-kind token (same
+ * design and workspace, 15 minutes, no password) so the renderer loads the
+ * published state. reportPdfService deletes it after the render.
+ */
+async function createInternalDesignShare(shareLean) {
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const share = await ReportShare.create({
+    kind: 'design',
+    workspaceId: shareLean.workspaceId,
+    organizationId: shareLean.organizationId || null,
+    designId: shareLean.designId,
+    tokenHash: ReportShare.hashToken(rawToken),
+    validUntil: null,
+    revokedAt: null,
+    expiresAt: new Date(Date.now() + INTERNAL_DESIGN_TOKEN_MS),
+    internal: true,
+  });
   return { share, rawToken };
 }
 
@@ -2583,25 +2981,36 @@ const BUILDER_ONLY_SOURCES = new Set(['gsc_history']);
 const SHARE_BLOCKED_LIFECYCLE = new Set(['suspending', 'suspended', 'purging', 'restoring']);
 
 /**
- * A raw share token's live share, its snapshot, and the CURRENT org of the
- * share's workspace (BRD-12: a moved workspace brands from its new org, not
- * from the org stamped on the snapshot). null when the token is unknown or
- * expired, the snapshot or the workspace is gone (WSP-4), or the org is gone
- * or offboarded (ISO-8, LIFE-2). Lookup errors propagate (the controller
- * answers 500).
+ * A raw share token's row, its state, and the CURRENT org of the share's
+ * workspace (BRD-12: a moved workspace brands from its new org, not from the
+ * org stamped on the snapshot). Returns { share, kind, state, snapshot,
+ * orgId }: state 'live' | 'revoked' | 'expired' (crq: a design link keeps a
+ * branded page for 30 days after it is turned off or expires). A period
+ * link's snapshot is loaded here; a design link's (its published month) is
+ * loaded by the caller (snapshot null). null when the token is unknown or
+ * past its TTL, a period link is not live or its snapshot is gone, the
+ * workspace is gone (WSP-4), or the org is gone or offboarded (ISO-8,
+ * LIFE-2). Lookup errors propagate (the controller answers 500).
  */
-async function _resolveLiveShare(rawToken, snapshotSelect = null) {
+async function _resolveShare(rawToken, snapshotSelect = null) {
   if (!rawToken || typeof rawToken !== 'string') return null;
 
-  const share = await ReportShare.findValidByToken(rawToken);
+  const share = await ReportShare.findByToken(rawToken);
   if (!share) return null;
+  const kind = ReportShare.kindOf(share);
+  const state = ReportShare.linkState(share);
 
-  let snapshotQuery = ReportSnapshot.findById(share.reportId);
-  if (snapshotSelect) snapshotQuery = snapshotQuery.select(snapshotSelect);
-  const snapshot = await snapshotQuery.lean();
-  if (!snapshot) return null;
+  let snapshot = null;
+  if (kind === 'period') {
+    // Period links are deleted when revoked: no branded states.
+    if (state !== 'live') return null;
+    let snapshotQuery = ReportSnapshot.findById(share.reportId);
+    if (snapshotSelect) snapshotQuery = snapshotQuery.select(snapshotSelect);
+    snapshot = await snapshotQuery.lean();
+    if (!snapshot) return null;
+  }
 
-  const workspaceId = share.workspaceId || snapshot.workspaceId || null;
+  const workspaceId = share.workspaceId || (snapshot && snapshot.workspaceId) || null;
   if (!workspaceId) return null;
   const workspace = await Workspace.findById(workspaceId).select('organizationId').lean();
   if (!workspace) return null;
@@ -2612,12 +3021,311 @@ async function _resolveLiveShare(rawToken, snapshotSelect = null) {
     const org = await Organization.findById(orgId).select('lifecycleStatus').lean();
     if (!org || SHARE_BLOCKED_LIFECYCLE.has(org.lifecycleStatus)) return null;
   }
-  return { share, snapshot, orgId };
+  return { share, kind, state, snapshot, orgId };
+}
+
+// ─── Public refusals (crq H3, M16, UX5) ─────────────────────────
+
+const PUBLIC_REFUSAL_MESSAGES = {
+  link_revoked: 'This link was turned off.',
+  link_expired: 'This link has expired.',
+  report_deleted: 'This report is no longer available.',
+  password_required: 'This report needs a password.',
+  password_invalid: 'That password is not right.',
+  too_many_attempts: 'Too many tries. Wait 15 minutes and try again.',
+};
+
+/**
+ * A refusal the public page shows as a branded card: status 401, 410 or 429
+ * with { code, brand }. The controller answers it as is (publicRefusal).
+ */
+function _publicRefusal(status, code, brand) {
+  const err = new Error(PUBLIC_REFUSAL_MESSAGES[code] || 'This report is not available.');
+  err.status = status;
+  err.code = code;
+  err.brand = brand || null;
+  err.publicRefusal = true;
+  return err;
+}
+
+/** A failed design lookup: retry (never show the client another layout instead). */
+function _designUnavailable(cause) {
+  const err = new Error('This report is temporarily unavailable. Try again in a moment.', { cause });
+  err.status = 503;
+  err.code = 'REPORT_UNAVAILABLE';
+  err.retryable = true;
+  return err;
+}
+
+// Wrong passwords per link (keyed by tokenHash, never the raw token):
+// more than 10 in 15 minutes locks the link's password check until the
+// window ends. In-memory, per instance (best effort, like auditService).
+// crq wave 2 (race): a try is counted BEFORE the slow bcrypt compare, in
+// the same tick as the lock check, and given back when the password
+// matches. Before, 50 concurrent wrong tries all passed the check while
+// none was counted yet (50 x 401, no 429). Now at most 10 tries are failed
+// or still being checked per window. A try that finds every slot taken
+// while some are still being checked waits for those and looks again (so a
+// right password is never refused because of a check in flight); with
+// every slot taken by wrong tries it answers 429.
+const PASSWORD_WINDOW_MS = 15 * 60 * 1000;
+const PASSWORD_MAX_FAILS = 10;
+const PASSWORD_FAILS_MAX_KEYS = 10000;
+const _passwordFails = new Map();
+
+/**
+ * Count one try of the link's password. Returns the window entry the try
+ * was counted in ({ count, resetAt, pending: Set of compares in flight }),
+ * or null when all 10 slots of this window are taken (wrong tries, or
+ * tries still being checked).
+ */
+function _takePasswordAttempt(key, now) {
+  let entry = _passwordFails.get(key);
+  if (entry && entry.resetAt <= now) {
+    _passwordFails.delete(key);
+    entry = null;
+  }
+  if (entry) {
+    if (entry.count >= PASSWORD_MAX_FAILS) return null;
+    entry.count += 1;
+    return entry;
+  }
+  if (_passwordFails.size >= PASSWORD_FAILS_MAX_KEYS) {
+    for (const [k, v] of _passwordFails) if (v.resetAt <= now) _passwordFails.delete(k);
+    while (_passwordFails.size >= PASSWORD_FAILS_MAX_KEYS) _passwordFails.delete(_passwordFails.keys().next().value);
+  }
+  entry = { count: 1, resetAt: now + PASSWORD_WINDOW_MS, pending: new Set() };
+  _passwordFails.set(key, entry);
+  return entry;
+}
+
+/** The compares still in flight for a link (each settles; none rejects). */
+function _passwordComparesInFlight(key) {
+  const entry = _passwordFails.get(key);
+  return entry && entry.pending ? [...entry.pending] : [];
+}
+
+/** A try that opened the link is not a wrong try: give it back (same window only). */
+function _givePasswordAttemptBack(key, entry) {
+  if (_passwordFails.get(key) !== entry) return;
+  entry.count -= 1;
+  if (entry.count <= 0) _passwordFails.delete(key);
+}
+
+/** For tests: forget every wrong-password count. */
+function _resetPasswordAttempts() {
+  _passwordFails.clear();
+}
+
+// crq wave 2: a header cannot carry characters outside Latin-1, so the
+// public page sends a password as `b64.<base64url of its UTF-8 bytes>`
+// (raw text still works). A b64 value longer than this cannot hold a
+// 128-character password.
+const LINK_PASSWORD_B64_PREFIX = 'b64.';
+const LINK_PASSWORD_B64_MAX = 1024;
+const LINK_PASSWORD_B64_RE = /^[A-Za-z0-9_+/-]+={0,2}$/;
+
+/**
+ * The password an x-report-password header value carries: the raw text, or
+ * the decoded `b64.` form (base64url, standard base64 accepted too).
+ * undefined when there is no header, '' when it is empty, null when a `b64.`
+ * value does not decode to UTF-8 text (it opens nothing: a wrong try).
+ */
+function decodeLinkPassword(value) {
+  if (typeof value !== 'string') return undefined;
+  if (!value.startsWith(LINK_PASSWORD_B64_PREFIX)) return value;
+  const body = value.slice(LINK_PASSWORD_B64_PREFIX.length);
+  if (body === '') return '';
+  if (body.length > LINK_PASSWORD_B64_MAX || !LINK_PASSWORD_B64_RE.test(body)) return null;
+  // A single base64 character left over after the groups of 4 is never valid.
+  if (body.replace(/=+$/, '').length % 4 === 1) return null;
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(body, 'base64'));
+  } catch {
+    return null;
+  }
+  // bcrypt stops at a NUL byte: such a value is never a password.
+  return text === '' || text.includes('\u0000') ? null : text;
+}
+
+/**
+ * Throws 401 password_required / password_invalid or 429 too_many_attempts
+ * unless the password opens the link. `password` is the x-report-password
+ * header value (raw text or the b64. form).
+ */
+async function _checkSharePassword(share, password, brand) {
+  if (!share.passwordHash) return;
+  const candidate = decodeLinkPassword(password);
+  if (candidate === undefined || candidate === '') throw _publicRefusal(401, 'password_required', brand);
+  const key = share.tokenHash;
+  // Counted before the compare (see above): concurrent tries cannot all pass.
+  let attempt = _takePasswordAttempt(key, Date.now());
+  while (!attempt) {
+    const inFlight = _passwordComparesInFlight(key);
+    // Every slot holds a wrong try: locked until the window ends.
+    if (inFlight.length === 0) throw _publicRefusal(429, 'too_many_attempts', brand);
+    // Some are still being checked: a right one gives its slot back.
+    await Promise.allSettled(inFlight);
+    attempt = _takePasswordAttempt(key, Date.now());
+  }
+  const compare = candidate === null ? Promise.resolve(false) : _passwordMatches(candidate, share.passwordHash);
+  attempt.pending.add(compare);
+  let matches;
+  try {
+    matches = await compare;
+  } finally {
+    attempt.pending.delete(compare);
+  }
+  if (matches) {
+    _givePasswordAttemptBack(key, attempt);
+    return;
+  }
+  throw _publicRefusal(401, 'password_invalid', brand);
+}
+
+/** The state a monthly email froze on its period link (crq wave 2), or null. */
+function _frozenOf(share) {
+  const f = share && share.frozen;
+  return f && typeof f === 'object' && !Array.isArray(f) ? f : null;
+}
+
+/**
+ * Everything a public request may see behind a token, after every check:
+ * the state (410 link_revoked / link_expired / report_deleted with the
+ * brand), the password (401 / 429) and the content (design link: its
+ * published month, doc and note; period link: its snapshot, plus the
+ * design's current doc and effective note when it carries a designId, or
+ * the doc and note a monthly email froze on it, see _frozenOf).
+ * null answers 404 (unknown, gone, never published, snapshot gone).
+ * Throws the 503 brand / design errors. Records nothing.
+ * Returns { share, kind, orgId, brand, snapshot, design ({ doc } | null), note (string | undefined) }.
+ */
+async function _authorizePublicShare(rawToken, { password } = {}) {
+  const resolved = await _resolveShare(rawToken);
+  if (!resolved) return null;
+  const { share, kind, state, orgId } = resolved;
+
+  // Resolve the brand BEFORE counting the open: a 503 is retried, and the
+  // retry must not count a second open.
+  const brand = await _publicReportBrand(orgId);
+  const reportDesignService = require('./reportDesignService');
+
+  if (kind === 'design') {
+    let found;
+    try {
+      found = await reportDesignService.getPublishedForShare(share.designId, share.workspaceId);
+    } catch (err) {
+      console.error('[reports] published design lookup failed for public report:', err.message);
+      throw _designUnavailable(err);
+    }
+    // H3: a deleted report never silently shows something else.
+    if (!found) throw _publicRefusal(410, 'report_deleted', brand);
+    if (state !== 'live') throw _publicRefusal(410, state === 'revoked' ? 'link_revoked' : 'link_expired', brand);
+    if (!found.published) return null;
+    await _checkSharePassword(share, password, brand);
+    const published = found.published;
+    if (!isValidPeriod(published.period)) return null;
+    const snapshot = await ReportSnapshot.findOne({ workspaceId: share.workspaceId, period: published.period }).lean();
+    if (!snapshot) return null;
+    return {
+      share,
+      kind,
+      orgId,
+      brand,
+      snapshot,
+      design: { doc: published.doc },
+      note: typeof published.note === 'string' ? published.note : '',
+    };
+  }
+
+  // Period link (state is live here).
+  const snapshot = resolved.snapshot;
+  let design = null;
+  let note;
+  const frozen = _frozenOf(share);
+  if (frozen) {
+    // crq wave 2 (H3/UX1): the monthly email's link shows what was sent
+    // (the approved layout and note), never later edits. A deleted design
+    // still stops the link (410 report_deleted, as the delete dialog says).
+    if (share.designId) {
+      let exists;
+      try {
+        exists = await reportDesignService.designExists(share.workspaceId, share.designId);
+      } catch (err) {
+        console.error('[reports] design lookup failed for public report:', err.message);
+        throw _designUnavailable(err);
+      }
+      if (!exists) throw _publicRefusal(410, 'report_deleted', brand);
+    }
+    // Re-sanitized on the way out, like getPublishedForShare.
+    if (frozen.doc && typeof frozen.doc === 'object' && !Array.isArray(frozen.doc)) {
+      design = { doc: reportDesignService.publicDoc(reportDesignService.sanitizeDoc(frozen.doc)) };
+    }
+    note = typeof frozen.note === 'string' ? frozen.note : '';
+  } else if (share.designId) {
+    // Report Builder: a link minted for a design renders that layout with
+    // the design's own note for the month. Tenant check: the design must
+    // live in the share's own workspace. Explicit allowlist { doc } (no
+    // design name, no ids, no authors); getDesignForShare re-sanitizes the
+    // doc on the way out and blanks every page name. A deleted design
+    // answers 410 report_deleted (crq H3: never the classic layout).
+    let found;
+    try {
+      note = await reportDesignService.noteForShare(share.designId, share.workspaceId, snapshot.period, snapshot);
+      found = note === null ? null : await reportDesignService.getDesignForShare(share.designId, share.workspaceId);
+    } catch (err) {
+      console.error('[reports] design lookup failed for public report:', err.message);
+      throw _designUnavailable(err);
+    }
+    if (note === null || !found) throw _publicRefusal(410, 'report_deleted', brand);
+    design = { doc: found.doc };
+  }
+  await _checkSharePassword(share, password, brand);
+  return { share, kind, orgId, brand, snapshot, design, note };
+}
+
+/** The client name a snapshot shows (report title, else the workspace name). */
+function _clientName(snapshot) {
+  const data = presentReportData((snapshot && snapshot.data) || {}) || {};
+  const baked = typeof data.reportTitle === 'string' ? data.reportTitle.trim() : '';
+  const wsName = typeof data.workspaceName === 'string' ? data.workspaceName.trim() : '';
+  return baked || wsName || 'Workspace';
+}
+
+// crq wave 2 (UX "agency contact" button): the agency's own address is
+// shown on its public report. A conservative charset only (it renders as
+// text and in a mailto: link).
+const CONTACT_EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/;
+const CONTACT_EMAIL_MAX = 254;
+
+/**
+ * The agency contact address of a resolved brand, or null: only a CUSTOM
+ * brand's own valid supportEmail, never the platform's support address
+ * (nor any address at a platform domain).
+ */
+function _agencyContactEmail(b) {
+  if (!b || b.isCustom !== true || typeof b.supportEmail !== 'string') return null;
+  const email = b.supportEmail.trim();
+  if (!email || email.length > CONTACT_EMAIL_MAX || !CONTACT_EMAIL_RE.test(email)) return null;
+  const lower = email.toLowerCase();
+  const domain = lower.slice(lower.lastIndexOf('@') + 1);
+  const platform = String((brandService.HARDCODED_DEFAULTS && brandService.HARDCODED_DEFAULTS.supportEmail) || '').toLowerCase();
+  if (platform && (lower === platform || domain === platform.slice(platform.lastIndexOf('@') + 1))) return null;
+  let hosts = [];
+  try {
+    hosts = [...brandService.platformHostnames()];
+  } catch {
+    return null;
+  }
+  if (hosts.some((h) => h === domain || h.endsWith(`.${domain}`))) return null;
+  return email;
 }
 
 /**
  * The display-safe brand of a public report (no support email, no legal or
- * internal fields).
+ * internal fields). crq wave 2: `contactEmail` only for a custom (agency)
+ * brand with its own valid support address (_agencyContactEmail).
  *
  * BRD-11: an org's report must never fall back to the platform brand
  * because a lookup failed. Strict resolution throws on any brand, flag or
@@ -2631,6 +3339,7 @@ async function _publicReportBrand(orgId) {
     const resolved = await brandService.getBrandForOrg(orgId || null, { strict: Boolean(orgId) });
     const b = resolved.brand || {};
     const isCustom = Boolean(b.isCustom);
+    const contactEmail = _agencyContactEmail(b);
     return {
       // Custom brands always carry a product name (D6). The SupaRank
       // fallback is for the platform brand only.
@@ -2641,6 +3350,7 @@ async function _publicReportBrand(orgId) {
       primaryColor: b.primaryColor || '#2B5BE8',
       hideAttribution: Boolean(b.hideAttribution),
       isCustom,
+      ...(contactEmail ? { contactEmail } : {}),
     };
   } catch (err) {
     console.error('[reports] brand lookup failed for public report:', err.message);
@@ -2660,26 +3370,31 @@ async function _publicReportBrand(orgId) {
  * only: no ObjectIds, no token hashes, no org internals. Brand comes from
  * brandService (the workspace's CURRENT org) so white-label tenants'
  * clients see the agency identity.
- * Returns { report, brand, design? } (design { doc } only for a share bound
- * to a live Report Builder design), or null for invalid/expired tokens and
- * for shares whose workspace or org is gone or offboarded (controller maps
- * to 404). Throws an Error with status 503 and code BRAND_UNAVAILABLE when
- * an org's brand cannot be resolved.
+ *
+ * Returns, for a period link, { report, brand, design? } (design { doc }
+ * only for a share bound to a Report Builder design; report.commentary is
+ * then the design's own note for the month), and for a design link (crq)
+ * { report, brand, design: { doc }, link: { kind: 'design' } } built from
+ * the design's PUBLISHED state (doc, month, note). null for unknown links,
+ * shares whose workspace or org is gone or offboarded, an unpublished
+ * design or a missing snapshot (controller maps to 404).
+ * Throws a publicRefusal error (status 401 / 410 / 429, code, brand) for a
+ * turned-off, expired or deleted report and for the password checks
+ * (`password` = the x-report-password header), and an Error with status
+ * 503 (BRAND_UNAVAILABLE / REPORT_UNAVAILABLE) when an org's brand or the
+ * design cannot be read. Only a successful, non-internal open is counted.
  */
-async function resolvePublicReport(rawToken) {
-  const live = await _resolveLiveShare(rawToken);
-  if (!live) return null;
-  const { share, snapshot, orgId } = live;
-
-  // Resolve the brand BEFORE counting the open: a 503 is retried, and the
-  // retry must not count a second open.
-  const brand = await _publicReportBrand(orgId);
+async function resolvePublicReport(rawToken, { password } = {}) {
+  const authorized = await _authorizePublicShare(rawToken, { password });
+  if (!authorized) return null;
+  const { share, kind, orgId, brand, snapshot, design, note } = authorized;
 
   // Wave 1 (§4b): the ONLY place an end-client open can be measured — the
   // public page is logged out, so the client observe pipeline can never see
   // it. internal:true shares are the PDF renderer's own headless loads and
   // MUST be excluded or every PDF export inflates the open count. shareId
   // enables opens-per-link. Fire-and-forget; no user identity exists here.
+  // crq: refusals (401 / 410 / 429) never reach this point.
   if (!share.internal) {
     const { recordObservation } = require('../controllers/observeController');
     recordObservation('report_share_opened', {
@@ -2688,6 +3403,17 @@ async function resolvePublicReport(rawToken) {
     });
   }
 
+  const report = _publicReportBody(snapshot, note);
+  if (kind === 'design') return { report, brand, design, link: { kind: 'design' } };
+  return design ? { report, brand, design } : { report, brand };
+}
+
+/**
+ * The public `report` of a snapshot. `note` (crq): the design's note for
+ * the month when the link renders a design; undefined keeps the snapshot's
+ * shared note. Empty notes are left out.
+ */
+function _publicReportBody(snapshot, note) {
   // Phase 5: deny-by-default. Only keys the public page is designed to
   // render cross the auth boundary — a future baked field must be added
   // HERE deliberately (spread-by-default is how internals leak). Keys keep
@@ -2710,8 +3436,9 @@ async function resolvePublicReport(rawToken) {
   for (const key of PUBLIC_REPORT_KEYS) {
     if (key in data) report[key] = data[key];
   }
-  if (typeof data.commentary === 'string' && data.commentary.trim() !== '') {
-    report.commentary = data.commentary;
+  const commentary = note !== undefined ? note : data.commentary;
+  if (typeof commentary === 'string' && commentary.trim() !== '') {
+    report.commentary = commentary;
   }
 
   // sourceErrors carries raw err.message text (stack-adjacent internals) —
@@ -2726,53 +3453,59 @@ async function resolvePublicReport(rawToken) {
         .filter((source) => source && !BUILDER_ONLY_SOURCES.has(source))
     : [];
   if (sourcesUnavailable.length > 0) report.sourcesUnavailable = sourcesUnavailable;
-
-  // Report Builder: a link minted for a design renders that layout. Tenant
-  // check: the design must live in the share's own workspace. Explicit
-  // allowlist { doc } (no design name, no ids, no authors); getDesignForShare
-  // re-sanitizes the doc on the way out and blanks every page name (editor
-  // labels the page never renders). A deleted design, or a failed lookup,
-  // leaves the key off and the page renders the classic layout.
-  let design = null;
-  if (share.designId) {
-    try {
-      const reportDesignService = require('./reportDesignService');
-      const found = await reportDesignService.getDesignForShare(share.designId, share.workspaceId);
-      if (found) design = { doc: found.doc };
-    } catch (err) {
-      console.error('[reports] design lookup failed for public report:', err.message);
-    }
-  }
-
-  return design ? { report, brand, design } : { report, brand };
+  return report;
 }
 
 /**
  * Link-preview metadata for a share token (GET /api/public/reports/:token/meta).
  * Never records report_share_opened: chat apps, preview bots and the page's
- * own head render call it. Same refusals as resolvePublicReport (null for
- * unknown, revoked or expired tokens and for gone or offboarded
- * workspaces/orgs). Same 503 on a failed org brand lookup.
- * Returns { title, brand: { productName, faviconUrl, logoIconUrl, primaryColor, isCustom } | null }.
- * The title matches the page's tab title: "<client> · <Month YYYY> report".
+ * own head render call it. null (404, no leak) for unknown links, gone or
+ * offboarded workspaces/orgs, and every state the page shows as a refusal
+ * (turned off, expired, deleted report, never published). Same 503 on a
+ * failed org brand lookup. Never checks a password.
+ * Returns { title, description, brand: { productName, faviconUrl,
+ * logoIconUrl, primaryColor, isCustom } | null }. The title matches the
+ * page's tab title: "<client> · <Month YYYY> report"; a password link's is
+ * "<productName> report" (no client name). description: "<Month YYYY>
+ * report prepared by <productName>." (crq M17).
  */
 async function resolvePublicReportMeta(rawToken) {
-  const live = await _resolveLiveShare(
-    rawToken,
-    'workspaceId organizationId period data.reportTitle data.workspaceName data.tracker.monitorsDetail'
-  );
-  if (!live) return null;
-  const brand = await _publicReportBrand(live.orgId);
+  const META_FIELDS = 'workspaceId organizationId period data.reportTitle data.workspaceName data.tracker.monitorsDetail';
+  const resolved = await _resolveShare(rawToken, META_FIELDS);
+  if (!resolved || resolved.state !== 'live') return null;
+  const { share, kind, orgId } = resolved;
 
-  const data = presentReportData(live.snapshot.data || {}) || {};
-  const baked = typeof data.reportTitle === 'string' ? data.reportTitle.trim() : '';
-  const wsName = typeof data.workspaceName === 'string' ? data.workspaceName.trim() : '';
-  const name = baked || wsName || 'Workspace';
-  const period = formatPeriodLabel(live.snapshot.period);
-  const title = period ? `${name} · ${period} report` : `${name} report`;
+  let snapshot = resolved.snapshot;
+  if (share.designId) {
+    // A1 reads ReportDesign only: the design must still exist (H3) and a
+    // design link shows its published month.
+    const design = await _designForShare(share.workspaceId, share.designId);
+    if (!design) return null;
+    if (kind === 'design') {
+      const published = _publishedSummary(design);
+      if (!published) return null;
+      snapshot = await ReportSnapshot.findOne({ workspaceId: share.workspaceId, period: published.period })
+        .select(META_FIELDS)
+        .lean();
+      if (!snapshot) return null;
+    }
+  }
+  const brand = await _publicReportBrand(orgId);
+  const productName = (brand && brand.productName) || 'SupaRank';
+  const period = formatPeriodLabel(snapshot.period);
+
+  let title;
+  if (share.passwordHash) {
+    title = `${productName} report`;
+  } else {
+    const name = _clientName(snapshot);
+    title = period ? `${name} · ${period} report` : `${name} report`;
+  }
+  const description = period ? `${period} report prepared by ${productName}.` : `Report prepared by ${productName}.`;
 
   return {
     title,
+    description,
     brand: brand
       ? {
           productName: brand.productName,
@@ -2785,16 +3518,55 @@ async function resolvePublicReportMeta(rawToken) {
   };
 }
 
-/** Revoke every user-facing share for a report (internal PDF rows survive). */
+/**
+ * What GET /api/public/reports/:token/pdf prints, after the same checks as
+ * the page (state, deleted report, password; same refusals and 503s).
+ * Records nothing. null answers 404.
+ * Returns { kind: 'period', reportId, designId | null, period, clientName, orgId, frozen? }
+ * or { kind: 'design', share (lean: workspaceId, organizationId, designId), period, clientName, orgId }.
+ * `frozen` (crq wave 2): the state a monthly email froze on the link; the
+ * PDF prints it (reportPdfService copies it onto its internal row).
+ */
+async function resolvePublicPdf(rawToken, { password } = {}) {
+  const authorized = await _authorizePublicShare(rawToken, { password });
+  if (!authorized) return null;
+  const { share, kind, orgId, snapshot } = authorized;
+  const base = { kind, period: snapshot.period, clientName: _clientName(snapshot), orgId: orgId || null };
+  if (kind === 'design') {
+    return {
+      ...base,
+      share: {
+        workspaceId: share.workspaceId,
+        organizationId: share.organizationId || null,
+        designId: share.designId,
+      },
+    };
+  }
+  const frozen = _frozenOf(share);
+  return {
+    ...base,
+    reportId: share.reportId,
+    designId: share.designId ? String(share.designId) : null,
+    ...(frozen ? { frozen: { doc: frozen.doc || null, note: typeof frozen.note === 'string' ? frozen.note : '', at: frozen.at || null } } : {}),
+  };
+}
+
+// Period links only: a design link never matches (crq C1). The kind
+// filter also guards a null reportId, which would match every design row.
+const PERIOD_LINK_FILTER = { kind: { $ne: 'design' }, internal: { $ne: true } };
+
+/** Revoke every user-facing PERIOD share for a report (internal PDF rows and design links survive). */
 function revokeShares(reportId) {
-  return ReportShare.deleteMany({ reportId, internal: { $ne: true } });
+  if (!reportId) return Promise.resolve({ deletedCount: 0 });
+  return ReportShare.deleteMany({ reportId, ...PERIOD_LINK_FILTER });
 }
 
 /**
- * Invariant: ONE live public link per report. Revokes all non-internal
- * shares, then mints a fresh one — every caller that creates a user-facing
- * share (controller re-share, monthly cron) must go through this so DELETE
- * /share reliably kills all access. `opts` pass through to createShare
+ * Invariant: ONE live public PERIOD link per report. Revokes all
+ * non-internal period shares, then mints a fresh one — every caller that
+ * creates a user-facing period share (controller re-share, monthly email)
+ * must go through this so DELETE /share reliably kills all access. A
+ * design link is never touched (crq C1). `opts` pass through to createShare
  * unchanged, including the Report Builder `designId`.
  */
 async function rotateShare(reportId, opts = {}) {
@@ -2802,16 +3574,16 @@ async function rotateShare(reportId, opts = {}) {
   return createShare(reportId, opts);
 }
 
-/** Set of reportIds (as strings) that currently have a live public share. */
+/** Set of reportIds (as strings) that currently have a live public PERIOD share. */
 async function findSharedReportIds(workspaceId) {
   const rows = await ReportShare.find({
     workspaceId,
-    internal: { $ne: true },
+    ...PERIOD_LINK_FILTER,
     expiresAt: { $gt: new Date() },
   })
     .select('reportId')
     .lean();
-  return new Set(rows.map((r) => String(r.reportId)));
+  return new Set(rows.filter((r) => r.reportId).map((r) => String(r.reportId)));
 }
 
 module.exports = {
@@ -2829,9 +3601,34 @@ module.exports = {
   rotateShare,
   resolvePublicReport,
   resolvePublicReportMeta,
+  resolvePublicPdf,
   revokeShares,
   findSharedReportIds,
   DEFAULT_SHARE_TTL_DAYS,
+  // crq design links (reportShareController, reportPdfService, A2).
+  getDesignShare,
+  createDesignShare,
+  updateDesignShare,
+  revokeDesignShare,
+  restoreDesignShare,
+  designShareSummaries,
+  revokeDesignShares,
+  createInternalDesignShare,
+  designShareInfo,
+  isValidExpiryChoice,
+  sharePasswordError,
+  hashSharePassword,
+  DESIGN_LINK_EXPIRY_DAYS,
+  DESIGN_LINK_DEFAULT_EXPIRY_DAYS,
+  DESIGN_LINK_GRACE_DAYS,
+  NEVER_EXPIRES_AT,
+  SHARE_PASSWORD_MIN,
+  SHARE_PASSWORD_MAX,
+  PASSWORD_MAX_FAILS,
+  _resetPasswordAttempts,
+  // crq wave 2: the x-report-password header (raw text or b64.<base64url UTF-8>).
+  decodeLinkPassword,
+  LINK_PASSWORD_B64_PREFIX,
   reportTitleFor,
   presentReportData,
   // Exposed for unit tests (pure functions).

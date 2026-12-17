@@ -345,7 +345,9 @@ describe('resolvePublicReport design', () => {
     assert.deepStrictEqual(b.brand, a.brand);
   });
 
-  it('a deleted design, or one from another workspace, leaves the key off (classic layout)', async () => {
+  // crq H3: deleting a report never silently changes what the client's link
+  // shows (it used to fall back to the classic layout).
+  it('a deleted design, or one from another workspace, answers 410 report_deleted with the brand (never the classic layout)', async () => {
     const snap = await seedSnapshot();
     const gone = await seedDesign();
     const foreign = await seedDesign({ workspaceId: OTHER_WS, name: 'Other tenant' });
@@ -353,14 +355,18 @@ describe('resolvePublicReport design', () => {
     const s2 = await reportService.createShare(snap._id, { designId: foreign._id });
     await ReportDesign.deleteOne({ _id: gone._id });
 
-    const r1 = await reportService.resolvePublicReport(s1.rawToken);
-    const r2 = await reportService.resolvePublicReport(s2.rawToken);
-    assert.ok(r1 && !('design' in r1));
-    assert.ok(r2 && !('design' in r2));
-    assert.ok(!JSON.stringify(r2).includes('Other tenant'));
+    for (const { rawToken } of [s1, s2]) {
+      await assert.rejects(reportService.resolvePublicReport(rawToken), (err) => {
+        assert.equal(err.status, 410);
+        assert.equal(err.code, 'report_deleted');
+        assert.equal(err.brand.productName, 'Agency');
+        assert.ok(!JSON.stringify(err.brand).includes('Other tenant'));
+        return true;
+      });
+    }
   });
 
-  it('a failing design lookup never breaks the public link', async () => {
+  it('a failing design lookup answers 503 (retry), never another layout', async () => {
     const snap = await seedSnapshot();
     const design = await seedDesign();
     const { rawToken } = await reportService.createShare(snap._id, { designId: design._id });
@@ -371,9 +377,7 @@ describe('resolvePublicReport design', () => {
     };
     console.error = () => {};
     try {
-      const resolved = await reportService.resolvePublicReport(rawToken);
-      assert.ok(resolved.report);
-      assert.ok(!('design' in resolved));
+      await assert.rejects(reportService.resolvePublicReport(rawToken), (err) => err.status === 503 && err.code === 'REPORT_UNAVAILABLE');
     } finally {
       reportDesignService.getDesignForShare = realGet;
       console.error = realError;

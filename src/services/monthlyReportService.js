@@ -329,30 +329,109 @@ async function _orgIsPaid(orgId) {
 
 // ─── Binding ────────────────────────────────────────────────────
 
+/** The workspace's default design (lean, with the fields a binding reads), or null. */
+async function _defaultDesign(workspaceId, fields) {
+  const designId = await reportDesignService.getDefaultDesignId(workspaceId);
+  if (!designId) return null;
+  return ReportDesign.findOne({ _id: designId, workspaceId }).select(fields).lean();
+}
+
+/**
+ * The note a send of `period` would show (crq C4): the default design's
+ * effective note (its own note for the month when its note sync is off,
+ * else the shared month note); the shared note with no default design.
+ */
+async function bindingNote(workspaceId, period, snapshot) {
+  const design = await _defaultDesign(workspaceId, 'noteSync notes');
+  return reportDesignService.effectiveNote(design, period || (snapshot && snapshot.period), snapshot);
+}
+
 /**
  * What a send would deliver right now: the snapshot's generatedAt, its
  * note's hash, and the workspace's default design (id, version and public
- * signature, see bindingMatches). A failed design lookup throws: the phase
- * retries rather than binding the wrong layout.
+ * signature, see bindingMatches). The note is the default design's
+ * EFFECTIVE note for `period` (crq C4; the snapshot's shared note when the
+ * design syncs it or there is no default design), the same one the client
+ * link shows. A failed design lookup throws: the phase retries rather than
+ * binding the wrong layout.
  */
-async function currentBinding(workspaceId, snapshot) {
-  let designId = await reportDesignService.getDefaultDesignId(workspaceId);
-  let designVersion = null;
-  let designSig = null;
-  if (designId) {
-    const design = await ReportDesign.findOne({ _id: designId, workspaceId }).select('version doc').lean();
-    if (design) {
-      designVersion = typeof design.version === 'number' ? design.version : 1;
-      designSig = reportDesignService.publicSignature(design.doc);
-    } else designId = null;
-  }
+async function currentBinding(workspaceId, snapshot, period) {
+  return (await _bindingState(workspaceId, snapshot, period)).binding;
+}
+
+/**
+ * currentBinding plus the default design it was read from (lean: _id,
+ * version, doc, noteSync, notes; null = classic layout), so a send freezes
+ * and publishes exactly the design it checked (one read, no race).
+ */
+async function _bindingState(workspaceId, snapshot, period) {
+  const design = await _defaultDesign(workspaceId, 'version doc noteSync notes');
   return {
-    snapshotGeneratedAt: snapshot.generatedAt,
-    commentaryHash: reportEmailService.commentaryHash(snapshot.data && snapshot.data.commentary),
-    designId: designId || null,
-    designVersion,
-    designSig,
+    design,
+    binding: {
+      snapshotGeneratedAt: snapshot.generatedAt,
+      commentaryHash: reportEmailService.commentaryHash(
+        reportDesignService.effectiveNote(design, period || snapshot.period, snapshot)
+      ),
+      designId: design ? design._id : null,
+      designVersion: design ? (typeof design.version === 'number' ? design.version : 1) : null,
+      designSig: design ? reportDesignService.publicSignature(design.doc) : null,
+    },
   };
+}
+
+/**
+ * crq wave 2 (H3/UX1): what a send shows on its period link, frozen on the
+ * share row: { doc: the public doc of the design sent (null = classic
+ * layout), note: the effective note sent, at }. `design` is lean with doc,
+ * noteSync and notes, or null.
+ */
+function _frozenState(design, period, snapshot, now) {
+  return {
+    doc: design ? reportDesignService.publicDoc(reportDesignService.sanitizeDoc(design.doc)) : null,
+    note: reportDesignService.effectiveNote(design, period, snapshot),
+    at: now,
+  };
+}
+
+/**
+ * crq wave 2 (UX1, "the client link always opens the latest approved
+ * month"): the first successful send of a delivery publishes the default
+ * design it sent, for the delivery's month, when the design was never
+ * published or shows an older month. Never moves it backwards and never
+ * over a newer (or same-month) manual publish. A direct conditional write:
+ * no version bump, no updatedAt change. A failure is only logged (the
+ * emails already went out).
+ */
+async function _publishSentDesign(workspaceId, period, design, note, now) {
+  if (!design || !design._id) return false;
+  try {
+    const r = await ReportDesign.updateOne(
+      {
+        _id: design._id,
+        workspaceId,
+        isDefault: true,
+        $or: [{ published: null }, { 'published.period': { $lt: period } }],
+      },
+      {
+        $set: {
+          published: {
+            doc: reportDesignService.sanitizeDoc(design.doc),
+            period,
+            note: typeof note === 'string' ? note : '',
+            at: now,
+            by: null,
+            version: typeof design.version === 'number' ? design.version : 1,
+          },
+        },
+      },
+      { timestamps: false }
+    );
+    return Boolean(r && r.modifiedCount);
+  } catch (err) {
+    console.error(`[report-email] publishing the sent design for ${period} failed:`, err.message);
+    return false;
+  }
 }
 
 // ─── Phase 1: sweep ─────────────────────────────────────────────
@@ -573,7 +652,7 @@ async function prepareDelivery(d, { now = new Date(), result = {} } = {}) {
     return 'skipped';
   }
 
-  const binding = await currentBinding(workspace._id, snapshot);
+  const binding = await currentBinding(workspace._id, snapshot, d.period);
   const $set = {
     preparedAt: now,
     snapshotId: snapshot._id,
@@ -746,8 +825,15 @@ async function notifyPhase({ now = new Date(), result = {} } = {}) {
  * new link from the Share modal replaced it (rotateShare deletes the old
  * row). A retry or a resend never publishes the report again then, and
  * never revokes the agency's own new link.
+ *
+ * crq wave 2 (H3/UX1): `frozen` ({ doc, note, at }, _frozenState) is what
+ * this send shows; it is stored on the link with the designId, so the link
+ * shows it instead of the live design and note. A new link gets it at once.
+ * A reused link gets it when it has none yet (rows from before), or, with
+ * `refreeze` (nobody can have the email yet), replaces it. Otherwise the
+ * link keeps what the first send showed, designId included.
  */
-async function _ensureShareLink(delivery, snapshot, designId, now) {
+async function _ensureShareLink(delivery, snapshot, designId, now, { frozen = null, refreeze = false } = {}) {
   if (delivery.shareId) {
     const share = await ReportShare.findOne({
       _id: delivery.shareId,
@@ -755,12 +841,18 @@ async function _ensureShareLink(delivery, snapshot, designId, now) {
       internal: { $ne: true },
       expiresAt: { $gt: now },
     })
-      .select('tokenHash designId')
+      .select('tokenHash designId frozen')
       .lean();
     if (!share) return null;
     const raw = delivery.shareTokenEnc ? reportEmailService.openSecret(delivery.shareTokenEnc) : null;
     if (raw && ReportShare.hashToken(raw) === share.tokenHash) {
-      if (String(share.designId || '') !== String(designId || '')) {
+      const hasFrozen = Boolean(share.frozen && typeof share.frozen === 'object');
+      if (frozen && (refreeze || !hasFrozen)) {
+        await ReportShare.updateOne(
+          refreeze ? { _id: share._id } : { _id: share._id, frozen: null },
+          { $set: { designId: designId || null, frozen } }
+        );
+      } else if (!hasFrozen && String(share.designId || '') !== String(designId || '')) {
         await ReportShare.updateOne({ _id: share._id }, { $set: { designId: designId || null } });
       }
       return raw;
@@ -770,6 +862,7 @@ async function _ensureShareLink(delivery, snapshot, designId, now) {
   const { share, rawToken } = await reportService.rotateShare(snapshot._id, {
     ttlDays: SHARE_TTL_DAYS,
     ...(designId ? { designId } : {}),
+    ...(frozen ? { frozen } : {}),
   });
   await ReportDelivery.updateOne(
     { _id: delivery._id },
@@ -1041,7 +1134,7 @@ async function sendDelivery(d, { now = new Date(), result = {}, prevStatus = 'ap
     return 'scheduled';
   }
 
-  const live = await currentBinding(workspace._id, snapshot);
+  const { binding: live, design: liveDesign } = await _bindingState(workspace._id, snapshot, d.period);
   const reviewFields = { snapshotId: snapshot._id, snapshotGeneratedAt: snapshot.generatedAt, designId: live.designId };
   if (schedule.requireApproval && d.autoApproved) {
     // Approval was turned on after the auto-approval: a human decides.
@@ -1107,7 +1200,14 @@ async function sendDelivery(d, { now = new Date(), result = {}, prevStatus = 'ap
   // Nobody left to send to (everyone removed or done): no link is minted.
   if (todo.length === 0) return _settle(d._id, { now, expectStatus: 'sending', owner: LEASE_OWNER });
 
-  const rawToken = await _ensureShareLink(fresh, snapshot, binding.designId, now);
+  // crq wave 2: what this send shows, frozen on its link. The binding
+  // matched the live default design read above (approved, or current with
+  // no approval step), so that design and its note ARE what goes out.
+  const sentDesign = binding.designId && liveDesign && String(liveDesign._id) === String(binding.designId) ? liveDesign : null;
+  const frozen = binding.designId && !sentDesign ? null : _frozenState(sentDesign, d.period, snapshot, now);
+  const reachedBefore = fresh.recipients.some((r) => REACHED_ROW_STATUSES.has(r.status));
+  const sentBefore = fresh.recipients.some((r) => r.status === 'sent');
+  const rawToken = await _ensureShareLink(fresh, snapshot, binding.designId, now, { frozen, refreeze: !reachedBefore });
   if (!rawToken) {
     // The agency revoked (or replaced) the delivery's link. Nothing is
     // published again. Nobody can have it yet: back to review, never ended.
@@ -1139,10 +1239,18 @@ async function sendDelivery(d, { now = new Date(), result = {}, prevStatus = 'ap
     reportUrl: `${baseUrl}/r/${rawToken}`,
     baseUrl,
   };
+  let sentNow = false;
   for (const row of todo) {
     const outcome = await _sendOne(d._id, row, sendCtx);
-    if (outcome === 'sent') result.emailed = (result.emailed || 0) + 1;
-    else if (outcome === 'failed') result.emailFailures = (result.emailFailures || 0) + 1;
+    if (outcome === 'sent') {
+      sentNow = true;
+      result.emailed = (result.emailed || 0) + 1;
+    } else if (outcome === 'failed') result.emailFailures = (result.emailFailures || 0) + 1;
+  }
+  // UX1: the first successful send moves the design's published month
+  // forward to this month (never backwards).
+  if (sentNow && !sentBefore && sentDesign) {
+    await _publishSentDesign(workspace._id, d.period, sentDesign, frozen.note, now);
   }
   return _settle(d._id, { now, expectStatus: 'sending', owner: LEASE_OWNER });
 }
@@ -1293,7 +1401,7 @@ async function approveDelivery({ workspaceId, period, snapshotGeneratedAt, desig
   if (!d) throw _notFound();
   if (d.status !== 'ready_for_review' || new Date(d.expireAt) <= now) throw _invalidState();
   const snapshot = await ReportSnapshot.findOne({ workspaceId, period }).select('_id generatedAt data.commentary').lean();
-  const binding = snapshot ? await currentBinding(workspaceId, snapshot) : null;
+  const binding = snapshot ? await currentBinding(workspaceId, snapshot, period) : null;
   if (!binding || !bindingMatches(reviewed, binding)) {
     throw _error(409, 'This report changed since you opened it. Reload to review the latest version.', 'stale_review');
   }
@@ -1476,7 +1584,14 @@ async function resendRecipient({ workspaceId, period, email, now = new Date() })
   // Everything that can fail runs before the claim, so a failure here never
   // leaves the row stuck in 'sending'.
   const designId = (d.approvedBinding && d.approvedBinding.designId) || d.designId || null;
-  const rawToken = await _ensureShareLink(d, snapshot, designId, now);
+  // crq wave 2: a link with no frozen state yet (made before) gets the
+  // design and note as they are now; a frozen one keeps what the first
+  // send showed (never refrozen here: a resend checks no binding).
+  const sentDesign = designId
+    ? await ReportDesign.findOne({ _id: designId, workspaceId }).select('version doc noteSync notes').lean()
+    : null;
+  const frozen = designId && !sentDesign ? null : _frozenState(sentDesign, period, snapshot, now);
+  const rawToken = await _ensureShareLink(d, snapshot, designId, now, { frozen, refreeze: false });
   if (!rawToken) {
     // Turned off, or replaced in the Share modal: never published again here.
     if (await _resendLinkGone(d, clean, now)) {
@@ -1621,6 +1736,7 @@ module.exports = {
   nextTickAt,
   nextSendInfo,
   currentBinding,
+  bindingNote,
   // constants
   SHARE_TTL_DAYS,
   LEASE_MS,

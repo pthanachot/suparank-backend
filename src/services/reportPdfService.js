@@ -467,8 +467,77 @@ async function fetchExternalImage(rawUrl, deps = {}) {
  * TimeoutError, never an unexplained 500).
  * `designId` (optional, already validated against the report's workspace by
  * the caller) prints that Report Builder design.
+ * `frozen` (crq wave 2, the PUBLIC PDF of a monthly email's link only):
+ * { doc, note, at } the link froze when the email went out. It is copied
+ * onto the internal row, so the page prints that state (pages sized by the
+ * frozen doc), never later edits. The signed-in editor PDF passes none and
+ * prints the live draft on purpose.
  */
-async function generatePdf(reportId, { designId = null } = {}) {
+async function generatePdf(reportId, { designId = null, frozen = null } = {}) {
+  const frozenState = frozen && typeof frozen === 'object' && !Array.isArray(frozen) ? frozen : null;
+  let format = null;
+  if (frozenState) {
+    // The frozen doc decides (null = the classic A4 layout was sent).
+    const doc = frozenState.doc && typeof frozenState.doc === 'object' ? frozenState.doc : null;
+    if (doc) format = () => _docFormat(doc);
+  } else if (designId) {
+    // Report Builder: the design's page size, looked up in the share's
+    // workspace (the same tenant check the public page applies). A design
+    // deleted meanwhile has no format: the page then refuses (410) and
+    // the render fails with 503.
+    format = (share) => reportDesignService.getDesignFormat(designId, share.workspaceId);
+  }
+  return _withPdfSlot(() =>
+    _generatePdf({
+      // Internal 15-minute token so the headless browser can load the page
+      // without auth. Marked internal so it never shows up as a "shared"
+      // state and survives share revocation semantics.
+      mint: () =>
+        reportService.createShare(reportId, {
+          ttlDays: INTERNAL_TOKEN_TTL_DAYS,
+          internal: true,
+          ...(designId ? { designId } : {}),
+          ...(frozenState ? { frozen: frozenState } : {}),
+        }),
+      format,
+    })
+  );
+}
+
+/** A doc's page format (a known one, else the default). */
+function _docFormat(doc) {
+  const f = doc && typeof doc.format === 'string' ? doc.format : undefined;
+  return typeof f === 'string' && Object.prototype.hasOwnProperty.call(reportDesignService.FORMATS, f)
+    ? f
+    : reportDesignService.DEFAULT_FORMAT;
+}
+
+/**
+ * crq (M17): the PDF of a DESIGN link (what the client sees on it: the
+ * published layout, month and note). Mints an INTERNAL design-kind token
+ * (same design and workspace, 15 minutes, no password) so the renderer
+ * loads the published state, and sizes the pages by the PUBLISHED doc's
+ * format. `shareLean` = { workspaceId, organizationId, designId } of the
+ * client's link. Same errors, cap and cleanup as generatePdf.
+ */
+async function generateDesignLinkPdf(shareLean) {
+  return _withPdfSlot(() =>
+    _generatePdf({
+      mint: () => reportService.createInternalDesignShare(shareLean),
+      format: async () => {
+        const found = await reportDesignService.getPublishedForShare(shareLean.designId, shareLean.workspaceId);
+        const f = found && found.published && found.published.doc ? found.published.doc.format : undefined;
+        if (!found || !found.published) return null;
+        return typeof f === 'string' && Object.prototype.hasOwnProperty.call(reportDesignService.FORMATS, f)
+          ? f
+          : reportDesignService.DEFAULT_FORMAT;
+      },
+    })
+  );
+}
+
+/** The concurrency cap and the timeout mapping around one render. */
+async function _withPdfSlot(render) {
   if (_activePdfCount >= MAX_CONCURRENT_PDF) {
     const err = new Error('PDF generation busy. Try again shortly.');
     err.status = 429;
@@ -476,7 +545,7 @@ async function generatePdf(reportId, { designId = null } = {}) {
   }
   _activePdfCount++;
   try {
-    return await _generatePdf(reportId, { designId });
+    return await render();
   } catch (err) {
     // The browser and the internal token are already cleaned up here.
     if (_isTimeoutError(err)) {
@@ -489,7 +558,12 @@ async function generatePdf(reportId, { designId = null } = {}) {
   }
 }
 
-async function _generatePdf(reportId, { designId = null } = {}) {
+/**
+ * One render. `mint()` makes the internal token ({ share, rawToken });
+ * `format(share)` (optional) answers the design's page format, or null for
+ * the classic A4 page.
+ */
+async function _generatePdf({ mint, format = null }) {
   if (!(await isAvailable())) throw _unavailableError(_loadError);
   const puppeteer = _loadPuppeteer();
 
@@ -521,24 +595,15 @@ async function _generatePdf(reportId, { designId = null } = {}) {
   });
   const onRequest = createPdfRequestHandler({ appOrigin, images });
 
-  // Internal 15-minute token so the headless browser can load the page
-  // without auth. Marked internal so it never shows up as a "shared" state
-  // and survives share revocation semantics.
-  const { share, rawToken } = await reportService.createShare(reportId, {
-    ttlDays: INTERNAL_TOKEN_TTL_DAYS,
-    internal: true,
-    ...(designId ? { designId } : {}),
-  });
+  const { share, rawToken } = await mint();
 
   let browser = null;
   try {
-    // Report Builder: the design's page size, looked up in the share's
-    // workspace (the same tenant check the public page applies). A design
-    // deleted meanwhile renders the classic layout, so it prints as before.
+    // Report Builder: one design page per viewport (null = classic A4).
     let designPage = null;
-    if (designId) {
-      const format = await reportDesignService.getDesignFormat(designId, share.workspaceId);
-      if (format) designPage = reportDesignService.pageSize(format);
+    if (format) {
+      const f = await format(share);
+      if (f) designPage = reportDesignService.pageSize(f);
     }
 
     try {
@@ -621,6 +686,7 @@ async function _generatePdf(reportId, { designId = null } = {}) {
 module.exports = {
   isAvailable,
   generatePdf,
+  generateDesignLinkPdf,
   // Request interception and the guarded image fetch, for unit tests.
   classifyPdfRequest,
   createExternalImages,

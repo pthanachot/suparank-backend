@@ -279,18 +279,9 @@ const REQUEST_TIMING_MIN_MS = parseInt(process.env.REQUEST_TIMING_MIN_MS || '250
 // AFTER body parsing on purpose: raw-body's stream callbacks would drop the
 // AsyncLocalStorage context it runs requests in.
 app.use('/api/', requestTiming.middleware);
-app.use((req, res, next) => {
-  const t0 = Date.now();
-  res.on('finish', () => {
-    const ms = Date.now() - t0;
-    if (ms >= REQUEST_TIMING_MIN_MS) {
-      const db = req._srTiming ? ` db=${req._srTiming.dbMs.toFixed(0)}ms/${req._srTiming.dbOps}q` : '';
-      // Path only: the query string can carry a reset token.
-      console.log(`[timing] ${req.method} ${String(req.originalUrl || '').split('?')[0]} ${res.statusCode} ${ms}ms${db}`);
-    }
-  });
-  next();
-});
+// Path only, long segments masked (crq wave 2: public report links carry
+// the raw share token in the path); never the query string.
+app.use(require('./middleware/slowRequestLog').slowRequestLog({ minMs: REQUEST_TIMING_MIN_MS }));
 
 // Rate limiting — see middleware/apiRateLimit (QA N2/B36): keyed per USER
 // when a valid access token is present, per IP otherwise, with a JSON 429

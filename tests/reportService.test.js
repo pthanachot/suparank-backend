@@ -1771,13 +1771,17 @@ describe('reportService shares', () => {
     assert.ok(ttlMs > 14 * 60 * 1000 && ttlMs < 16 * 60 * 1000);
   });
 
-  it('revokeShares deletes only user-facing (non-internal) shares', async () => {
+  it('revokeShares deletes only user-facing (non-internal) PERIOD shares (crq C1: never a design link)', async () => {
     await reportService.revokeShares(reportId);
     assert.equal(state.deletedShareFilters.length, 1);
     assert.deepEqual(state.deletedShareFilters[0], {
       reportId,
+      kind: { $ne: 'design' },
       internal: { $ne: true },
     });
+    // A null reportId would match every design row (no reportId): refused.
+    await reportService.revokeShares(null);
+    assert.equal(state.deletedShareFilters.length, 1);
   });
 
   it('rotateShare revokes non-internal shares BEFORE minting the new one', async () => {
@@ -1801,7 +1805,7 @@ describe('reportService shares', () => {
       const { share, rawToken } = await reportService.rotateShare(reportId, { ttlDays: 90 });
 
       assert.deepEqual(events, ['revoke', 'create']); // one-live-link invariant
-      assert.deepEqual(state.deletedShareFilters[0], { reportId, internal: { $ne: true } });
+      assert.deepEqual(state.deletedShareFilters[0], { reportId, kind: { $ne: 'design' }, internal: { $ne: true } });
       assert.equal(rawToken.length, 64);
       assert.equal(share.internal, false);
     } finally {
@@ -2311,6 +2315,8 @@ describe('resolvePublicReportMeta (link previews)', () => {
     const meta = await reportService.resolvePublicReportMeta(rawToken);
     assert.deepEqual(meta, {
       title: 'Acme SEO · June 2026 report',
+      // crq M17: link previews get a description.
+      description: 'June 2026 report prepared by Acme Insights.',
       brand: {
         productName: 'Acme Insights',
         faviconUrl: 'https://cdn.acme.com/fav.png',

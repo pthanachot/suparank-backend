@@ -403,6 +403,12 @@ const contentSchema = new mongoose.Schema(
     // article while it never reached ready. After FIRST_ATTEMPT_CAP (3) the
     // next run is the paid re-analysis (refunded if it does not complete).
     analysisFirstAttempts: { type: Number, default: undefined },
+    // Pricing launch A2 (review): when the stored keyword, related-search and
+    // term volumes were fetched from DataForSEO (the engine's date, a cache
+    // hit's included). A delta run that reuses them carries it forward; it is
+    // never reset to the run's own date, so reuse stops 30 days after the
+    // real fetch. Absent on rows analysed before the field (analyzedAt then).
+    volumesFetchedAt: { type: Date, default: undefined },
 
     // Per-URL competitor-crawl failures surfaced by the engine's /analyze
     // (SSRF rejection, timeout, 4xx, empty body) — these explain WHY a

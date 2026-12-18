@@ -21,6 +21,8 @@ const {
 } = require('../services/analysisErrors');
 // Pricing launch A2/A4: what a re-score or a free retry may reuse.
 const analysisDelta = require('../services/analysisDelta');
+// Pricing launch A6: engine vendor fees on discover answers.
+const engineDataCosts = require('../services/engineDataCosts');
 // QA R9 item 2: the free re-score of legacy rows' stored AI answers.
 const aiSearchRescore = require('../services/aiSearchRescore');
 const { claimArticleSlot } = require('../services/articleQuotaService');
@@ -937,32 +939,14 @@ const NO_FORMAT_DATA = Object.freeze({ noFormatData: true });
 const REUSED_FORMAT = Object.freeze({ reused: true });
 
 // Pricing launch A6: discover's billed vendor calls (Serper searches, the
-// DataForSEO volume task) as ledger rows. Best effort, never throws. An
-// older engine sends no data_costs and records nothing.
+// DataForSEO volume task) as ledger rows (services/engineDataCosts, shared
+// with the drift sweep). Best effort, never throws. An older engine sends no
+// data_costs and records nothing.
 function recordDiscoverDataCosts(discoverData, { orgId, tier, content }) {
-  try {
-    const rows = Array.isArray(discoverData && discoverData.data_costs) ? discoverData.data_costs : [];
-    for (const r of rows) {
-      const cost = Number(r && r.cost);
-      if (!r || !r.model || !Number.isFinite(cost) || cost <= 0) continue;
-      // LEDGER-FEES: a vendor data fee (step data:serper or
-      // data:dataforseo_volume) booked through costUsdOverride. Convert to
-      // `fees: [{ vendor, kind, units, unitUsd, usd }]` (contract K7).
-      costLedger.record({
-        action: 'analyze',
-        organizationId: orgId,
-        workspaceId: content.workspaceId,
-        tier,
-        model: String(r.model),
-        tokensIn: 0,
-        tokensOut: 0,
-        costUsdOverride: cost,
-        metadata: { contentId: content._id?.toString(), step: String(r.step || ''), call: 'discover' },
-      });
-    }
-  } catch (e) {
-    console.warn('[costLedger] discover data costs skipped:', e && e.message);
-  }
+  return engineDataCosts.recordDiscoverDataCosts(discoverData, {
+    action: 'analyze', orgId, workspaceId: content.workspaceId, tier,
+    metadata: { contentId: content._id?.toString() },
+  });
 }
 const ENGINE_FAILED = ['error', 'rate_limited', 'timeout'];
 const AI_SEARCH_STATUSES = ['ok', 'no_conversations', 'engines_unavailable', 'failed', 'timeout'];
@@ -1203,6 +1187,8 @@ async function runAnalysis(contentId, opts = {}) {
     // Step 1: Discover (SERP data, related searches, PAA, volumes)
     let discoverData = {};
     let discoverOk = false; // AI Search audit D3: the `discover` part
+    // A2 review: the stored volumes are dated no later than this ask.
+    const discoverAskedAt = new Date();
     try {
       const discoverRes = await engineFetch('/api/discover', {
         // A2: skip_volumes when the stored volumes are reused.
@@ -1218,6 +1204,8 @@ async function runAnalysis(contentId, opts = {}) {
         if (reuse && reuse.volumes) discoverData = analysisDelta.withStoredVolumes(discoverData, content);
       } else {
         console.error(`[analysis] discover returned ${discoverRes.status}`);
+        // A6 review: the searches billed before the failure are on the error body.
+        recordDiscoverDataCosts(await engineDataCosts.errorBodyOf(discoverRes), { orgId, tier, content });
       }
     } catch (err) {
       console.error('[analysis] discover failed:', err.message);
@@ -1563,8 +1551,11 @@ async function runAnalysis(contentId, opts = {}) {
           relatedSearches: discoverData.related_searches || [],
           peopleAlsoAsk: discoverData.people_also_ask || [],
           keywordVolumes: discoverData.keyword_volumes || [],
+          // A2 review: when these volumes were fetched; a reuse carries the
+          // date forward (analysisDelta.volumesFetchedAtOf).
+          volumesFetchedAt: analysisDelta.volumesFetchedAtOf({ reuse, discoverData, askedAt: discoverAskedAt }),
         },
-        { competitors: [], relatedSearches: [], peopleAlsoAsk: [], keywordVolumes: [] },
+        { competitors: [], relatedSearches: [], peopleAlsoAsk: [], keywordVolumes: [], volumesFetchedAt: null },
       ],
       format: [{ aiFormatData: curatedAiFormat || partialAiFormat }, { aiFormatData: partialAiFormat }],
       outline: [{ recommendedOutline: curateRecommendedOutline(outlineRaw) }, { recommendedOutline: null }],

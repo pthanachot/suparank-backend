@@ -47,6 +47,13 @@
  *    unavailable the run keeps inlineAction and the engine's completion
  *    `request` field counts the article after the run (aiController
  *    backstop). The client never supplies the kind.
+ *    Review: the classifier reads the article the run starts on (the
+ *    server's blocks, never the client's wordCount) and the session the run
+ *    will use (a Continue). The engine reports what the run did, so a
+ *    Continue that writes a new article and a draft on a stub are counted;
+ *    on a stub a message read as "other" (or not read) is checked against
+ *    the limit first (typedStubNeedsGate). A whole-article run that slipped
+ *    past the pre-run check is counted even past the limit, with an alert.
  */
 
 // Price table only — creditCosts requires nothing, so this stays acyclic.
@@ -138,6 +145,27 @@ function typedRunNeedsKind(body = {}, runGate = {}, draftRun = false) {
   if (!runGate || runGate.mode !== 'freeform' || draftRun) return false;
   if (body.intent === 'auto-write') return false;
   return typeof body.goal === 'string' && body.goal.trim() !== '';
+}
+
+// A5 review: below this many words an article is a stub (the writing
+// engine's articleStubWords), where a message that names no part may write
+// the whole article.
+const TYPED_STUB_WORDS = 150;
+
+/**
+ * A5 review: does a typed run on this reading need the article allowance
+ * checked before it starts, while it keeps its edit price? `typed` is
+ * { kind, stub } from the engine's pre-run reading (kind null when the
+ * classifier failed). On a stub, a message the classifier reads as nothing
+ * in particular ("other"), or could not read, may still write the whole
+ * article (a message not in English, wording the patterns miss): the engine
+ * then reports "whole" after the run. Fail closed: at the article limit the
+ * run is refused before it starts, and it counts only when the engine
+ * reports a whole-article run.
+ */
+function typedStubNeedsGate(typed) {
+  if (!typed || typed.stub !== true) return false;
+  return typed.kind == null || typed.kind === 'other';
 }
 
 function classifyAgentRun(body = {}, content = null, { requestKind = null } = {}) {
@@ -659,5 +687,5 @@ module.exports = {
   IMAGE_BUDGET_PER_RUN, DEFAULT_DISABLED_AGENT_COMMANDS,
   RETIRED_AGENT_COMMANDS, withoutRetiredCommands,
   classifyAgentRun, isPlanArticleWrite, resolveAgentRun, canonicalMode,
-  TYPED_ARTICLE_KINDS, typedRunNeedsKind, // pricing launch A5
+  TYPED_ARTICLE_KINDS, typedRunNeedsKind, TYPED_STUB_WORDS, typedStubNeedsGate, // pricing launch A5
 };

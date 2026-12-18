@@ -4,7 +4,9 @@
  * Pricing launch A2 / A4: the delta re-score and the partial free retry.
  *
  * A re-score is "against a fresh SERP": the SERP, crawl and brief steps run
- * again. What rarely changes is reused when it is recent and was complete:
+ * again (a deliberate departure from SPEC A2's wording "reuse SERP", see the
+ * lane NOTES: a re-score is asked for to see the current Google results).
+ * What rarely changes is reused when it is recent and was complete:
  *   - the AI answers (conversations, answer analysis, format data) up to
  *     RESCORE_AI_MAX_AGE_DAYS old (default 14), for the same primary keyword,
  *     country and language. The engine is asked for no AI search
@@ -86,16 +88,23 @@ function deltaReuseOf(content, now = Date.now()) {
     // Volumes: every keyword, country and language the same (discover asks
     // volumes for all keywords and their related searches), within the
     // engine's cache TTL, discover not degraded, and volumes stored.
+    // Review (A2 medium): dated by when they were FETCHED (volumesFetchedAt,
+    // which a reuse carries forward), never by analyzedAt, which every run
+    // resets: chained re-scores could renew the 30 days forever. A row from
+    // before this field has only full runs behind it, so its analyzedAt is
+    // that date.
     let volumes = false;
     let volumesAt = null;
     const kv = Array.isArray(content.keywordVolumes) ? content.keywordVolumes : [];
+    const fetchedMs = toMs(content.volumesFetchedAt);
+    const volumesMs = Number.isFinite(fetchedMs) ? fetchedMs : analyzedMs;
     if (
-      now - analyzedMs <= VOLUME_MAX_AGE_DAYS * DAY_MS &&
+      now - volumesMs <= VOLUME_MAX_AGE_DAYS * DAY_MS && volumesMs <= now + 60 * 1000 &&
       !parts.includes('discover') && kv.length > 0 &&
       sameAnalysisInputs(current, content.analyzedInputs, { withContentType: false })
     ) {
       volumes = true;
-      volumesAt = new Date(analyzedMs);
+      volumesAt = new Date(volumesMs);
     }
     return { ai, volumes, aiAt, volumesAt };
   } catch {
@@ -164,6 +173,24 @@ function withStoredVolumes(discoverData, content) {
   return data;
 }
 
+/**
+ * Review (A2 medium): when the volumes a run stores were fetched, for
+ * Content.volumesFetchedAt. A run that reused the stored volumes carries
+ * their date forward (never reset). A run that asked for volumes takes the
+ * engine's date (discover `volumes_fetched_at`: the oldest volume it
+ * returned, a cache hit can be up to 30 days old), never later than when it
+ * asked; an older engine that reports none is dated when it was asked.
+ * null when no volume came back.
+ */
+function volumesFetchedAtOf({ reuse = null, discoverData = null, askedAt = null } = {}) {
+  if (reuse && reuse.volumes && Number.isFinite(toMs(reuse.volumesAt))) return new Date(toMs(reuse.volumesAt));
+  const asked = toMs(askedAt);
+  const reported = toMs(discoverData && discoverData.volumes_fetched_at);
+  if (Number.isFinite(reported)) return new Date(Number.isFinite(asked) ? Math.min(reported, asked) : reported);
+  const kv = discoverData && Array.isArray(discoverData.keyword_volumes) ? discoverData.keyword_volumes : [];
+  return kv.length > 0 && Number.isFinite(asked) ? new Date(asked) : null;
+}
+
 /** The extra /api/discover body fields of a run with `reuse`. */
 function deltaDiscoverFields(reuse) {
   return reuse && reuse.volumes ? { skip_volumes: true } : {};
@@ -213,6 +240,7 @@ module.exports = {
   rescoreAiMaxAgeDays,
   deltaEnabled,
   deltaReuseOf,
+  volumesFetchedAtOf,
   knownVolumesOf,
   withStoredVolumes,
   deltaDiscoverFields,

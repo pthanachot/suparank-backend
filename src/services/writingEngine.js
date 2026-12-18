@@ -447,19 +447,29 @@ async function compact({ messages, previousSummary, maxTokens }, signal) {
 const REQUEST_KINDS = new Set(['whole', 'rewrite', 'narrow', 'chat_only', 'continue', 'other']);
 const REQUEST_KIND_TIMEOUT_MS = 1500;
 
+// The engine route's body cap (4 MB) holds these slices JSON-escaped.
+const REQUEST_KIND_GOAL_CHARS = 20000;
+const REQUEST_KIND_ARTICLE_CHARS = 200000;
+
 /**
  * Pricing launch A5: what a typed message asks for, read by the engine's own
- * request classifier (the one a typed run applies at its start). Stateless,
- * no model call. Throws on any failure (the caller keeps the edit price);
- * an answer outside the known kinds is "other".
+ * request classifier (the one a typed run applies at its start). No model
+ * call. `article` is the document the run will start on (markdown from the
+ * server's blocks: its word count decides a stub); `sessionId` is the session
+ * the run will reuse, if any (its conversation decides a Continue).
+ * Returns { kind, articleWords, stub } (articleWords/stub null when the engine
+ * did not say). Throws on any failure (the caller decides); an answer outside
+ * the known kinds is "other".
  */
-async function requestKind({ goal, articleWords = 0, previousKind = '' }, signal) {
+async function requestKind({ goal, article = '', articleWords = 0, sessionId = '', previousKind = '' }, signal) {
   const res = await fetch(`${WRITING_ENGINE_URL}/api/request-kind`, {
     method: 'POST',
     headers: engineHeaders(),
     body: JSON.stringify({
-      goal: String(goal || '').slice(0, 20000),
+      goal: String(goal || '').slice(0, REQUEST_KIND_GOAL_CHARS),
+      article: String(article || '').slice(0, REQUEST_KIND_ARTICLE_CHARS),
       article_words: Math.max(0, Math.round(Number(articleWords) || 0)),
+      session_id: sessionId ? String(sessionId) : '',
       previous_kind: previousKind || '',
     }),
     signal: signal ?? AbortSignal.timeout(REQUEST_KIND_TIMEOUT_MS),
@@ -471,7 +481,12 @@ async function requestKind({ goal, articleWords = 0, previousKind = '' }, signal
   }
   const data = await res.json();
   const kind = data && typeof data.kind === 'string' ? data.kind : '';
-  return REQUEST_KINDS.has(kind) ? kind : 'other';
+  const words = Number(data && data.article_words);
+  return {
+    kind: REQUEST_KINDS.has(kind) ? kind : 'other',
+    articleWords: Number.isFinite(words) && words >= 0 ? words : null,
+    stub: data && typeof data.stub === 'boolean' ? data.stub : null,
+  };
 }
 
 // ─── M5: plan-mode push methods ─────────────────────────────────────────

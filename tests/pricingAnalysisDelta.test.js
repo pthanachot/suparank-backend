@@ -87,6 +87,34 @@ describe('deltaReuseOf (A2 conditions)', () => {
     const r = delta.deltaReuseOf(analysedContent());
     assert.equal(r.ai || r.volumes, false);
   });
+
+  // Review (A2 medium): volumes are dated by when they were fetched, not by
+  // the last run (every run resets analyzedAt).
+  test('volumes are dated by volumesFetchedAt, not analyzedAt', () => {
+    const now = Date.now();
+    const old = analysedContent({ analyzedAt: new Date(now - DAY), volumesFetchedAt: new Date(now - 31 * DAY) });
+    assert.equal(delta.deltaReuseOf(old).volumes, false, 'fetched 31 days ago: not reused, however recent the last run');
+    const recent = analysedContent({ analyzedAt: new Date(now - DAY), volumesFetchedAt: new Date(now - 10 * DAY) });
+    const r = delta.deltaReuseOf(recent);
+    assert.equal(r.volumes, true);
+    assert.equal(+r.volumesAt, now - 10 * DAY, 'known_volumes_at is the fetch date');
+    // A row from before the field: its last (full) run.
+    const legacy = analysedContent({ analyzedAt: new Date(now - 3 * DAY) });
+    assert.equal(+delta.deltaReuseOf(legacy).volumesAt, now - 3 * DAY);
+    // A date in the future is not trusted.
+    assert.equal(delta.deltaReuseOf(analysedContent({ volumesFetchedAt: new Date(now + 2 * DAY) })).volumes, false);
+  });
+});
+
+test('volumesFetchedAtOf: carried on reuse, the engine\'s date otherwise, never later than the ask', () => {
+  const asked = new Date('2026-12-18T02:00:00Z');
+  const carried = new Date('2026-12-01T00:00:00Z');
+  assert.equal(+delta.volumesFetchedAtOf({ reuse: { volumes: true, volumesAt: carried }, discoverData: { volumes_fetched_at: '2026-12-17T00:00:00Z' }, askedAt: asked }), +carried, 'a reuse never resets it');
+  assert.equal(+delta.volumesFetchedAtOf({ discoverData: { volumes_fetched_at: '2026-11-20T00:00:00Z', keyword_volumes: [{}] }, askedAt: asked }), Date.parse('2026-11-20T00:00:00Z'), 'a cache hit keeps its age');
+  assert.equal(+delta.volumesFetchedAtOf({ discoverData: { volumes_fetched_at: '2026-12-19T00:00:00Z' }, askedAt: asked }), +asked, 'never later than the ask');
+  assert.equal(+delta.volumesFetchedAtOf({ discoverData: { keyword_volumes: [{ keyword: 'crm' }] }, askedAt: asked }), +asked, 'an older engine: the ask');
+  assert.equal(delta.volumesFetchedAtOf({ discoverData: { keyword_volumes: [] }, askedAt: asked }), null, 'no volumes, no date');
+  assert.equal(delta.volumesFetchedAtOf(), null);
 });
 
 test('knownVolumesOf: positive volumes only, deduped, engine wire shape', () => {
@@ -158,9 +186,18 @@ function stubRun(content, engine) {
     // synchronous /api/analyze, which needs no polling.
     if (path === '/api/analyze/jobs') return { ok: false, status: 404, json: async () => ({}), text: async () => '' };
     const data = engine(path, body);
+    // An engine error answer: { __status, body }.
+    if (data && data.__status) return { ok: false, status: data.__status, json: async () => data.body, text: async () => JSON.stringify(data.body) };
     return { ok: true, status: 200, json: async () => data, text: async () => JSON.stringify(data) };
   };
   return { writes, bodies, ledger };
+}
+
+// The Content row after a run's writes (what the next re-score reads).
+function applyRun(content, writes) {
+  const done = writes.find((w) => w && w.analysisStatus === 'ready');
+  assert.ok(done, 'the run delivered');
+  return { ...content, ...done };
 }
 
 describe('runAnalysis delta re-score', () => {
@@ -253,6 +290,57 @@ describe('runAnalysis delta re-score', () => {
     assert.equal(done.aiSearchState.reusedAt, undefined);
   });
 
+  // Review (A2 medium): chained re-scores. Day 0 a full run fetched the
+  // volumes; day 25 a re-score reuses them and keeps their date; day 50 they
+  // are 50 days old, so that re-score asks for volumes again, although the
+  // last run (day 25) is only 25 days old.
+  test('chained re-scores: a reuse keeps the fetch date, so reuse stops 30 days after the fetch', async () => {
+    const now = Date.now();
+    const day0 = new Date(now - 25 * DAY);
+    let content = analysedContent({ analyzedAt: day0, volumesFetchedAt: day0, aiSearchState: { status: 'ok', at: new Date(now - DAY) } });
+
+    // Day 25: reuse.
+    const reuse25 = delta.deltaReuseOf(content, now);
+    assert.equal(reuse25.volumes, true);
+    let run = stubRun(content, deltaEngine);
+    await runAnalysis('c1', { runId: 'r25', refresh: true, reuse: reuse25 });
+    assert.equal(run.bodies['/api/analyze'].known_volumes_at, day0.toISOString(), 'seeded with the real fetch date');
+    content = applyRun(content, run.writes);
+    assert.equal(+content.volumesFetchedAt, +day0, 'the reuse carried the date forward');
+    assert.ok(+content.analyzedAt > +day0, 'the run itself is new');
+
+    // Day 50 (25 days after the day-25 run).
+    const day50 = now + 25 * DAY;
+    const reuse50 = delta.deltaReuseOf(content, day50);
+    assert.equal(reuse50.volumes, false, 'fetched 50 days before: not reused');
+    assert.equal(delta.deltaReuseOf({ ...content, volumesFetchedAt: undefined }, day50).volumes, true, 'dated by analyzedAt (the old rule) it would have been');
+
+    // The full run takes the engine's date for the fresh volumes (a cache hit
+    // 5 days old here), never the run's own.
+    const cacheHit = new Date(now - 5 * DAY).toISOString();
+    run = stubRun(content, (path, body) => {
+      if (path === '/api/discover') return { candidates: [], keyword_volumes: [{ keyword: 'crm software', search_volume: 5500 }], volumes_fetched_at: cacheHit };
+      return deltaEngine(path, body);
+    });
+    await runAnalysis('c1', { runId: 'r50', refresh: true, reuse: reuse50.ai ? { ...reuse50, volumes: false } : null });
+    assert.equal(run.bodies['/api/discover'].skip_volumes, undefined, 'volumes asked for');
+    content = applyRun(content, run.writes);
+    assert.equal(content.volumesFetchedAt.toISOString(), cacheHit);
+  });
+
+  test('A6 review: a failed discover still books the searches it billed', async () => {
+    const content = analysedContent();
+    const { ledger } = stubRun(content, (path, body) => {
+      if (path === '/api/discover') return { __status: 502, body: { error: 'SERP fetch failed', data_costs: [{ step: 'data:serper', model: 'serper/search', cost: 0.001 }] } };
+      return deltaEngine(path, body);
+    });
+    await runAnalysis('c1', { runId: 'r1', refresh: true });
+    const rows = ledger.filter((r) => r.model === 'serper/search');
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].costUsdOverride, 0.001);
+    assert.equal(rows[0].action, 'analyze');
+  });
+
   test('a full run sends none of the delta fields', async () => {
     const content = analysedContent();
     const { bodies } = stubRun(content, deltaEngine);
@@ -263,4 +351,31 @@ describe('runAnalysis delta re-score', () => {
     assert.equal(a.known_volumes, undefined);
     assert.equal(a.volume_mode, undefined);
   });
+});
+
+// A6 review: the drift sweep's discover books its Serper fees too.
+test('A6 review: checkContentDrift records the discover data costs (ok and error answers)', async () => {
+  const { checkContentDrift } = require('../src/services/driftService');
+  const ledger = [];
+  costLedger.record = async (row) => { ledger.push(row); return null; };
+  try {
+    global.fetch = async () => ({
+      ok: true, status: 200,
+      json: async () => ({ candidates: [{ url: 'https://a.com' }], data_costs: [{ step: 'data:serper', model: 'serper/search', cost: 0.002 }] }),
+    });
+    const doc = { _id: 'c9', workspaceId: 'w1', targetKeywords: ['crm'], competitors: [{ url: 'https://a.com' }] };
+    await checkContentDrift(doc, { orgId: 'o1', tier: 'pro' });
+    assert.equal(ledger.length, 1);
+    assert.equal(ledger[0].action, 'drift');
+    assert.equal(ledger[0].organizationId, 'o1');
+    assert.equal(ledger[0].costUsdOverride, 0.002);
+    assert.equal(ledger[0].metadata.contentId, 'c9');
+
+    global.fetch = async () => ({ ok: false, status: 502, text: async () => JSON.stringify({ error: 'x', data_costs: [{ step: 'data:serper', model: 'serper/search', cost: 0.001 }] }) });
+    await assert.rejects(() => checkContentDrift(doc, { orgId: 'o1', tier: 'pro' }), /discover returned 502/);
+    assert.equal(ledger.length, 2, 'the failed check booked its search');
+  } finally {
+    global.fetch = real.fetch;
+    costLedger.record = real.record;
+  }
 });

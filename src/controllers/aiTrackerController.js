@@ -10,7 +10,7 @@ const { runScan, aggregateCompetitors, isSameBrand, normalizeBrandKey, canonical
 // The engine ids (Google surfaces added ai_overview / ai_mode): one list for
 // validation, defaults and the platform display below; googleMarket() is the
 // market the Google engines are asked in (a pure env read).
-const { PLATFORM_IDS, GOOGLE_PLATFORM_IDS, platformName, googleMarket } = require('../config/aiTrackerEngines');
+const { PLATFORM_IDS, GOOGLE_PLATFORM_IDS, platformName, googleMarket, googleCountryOf } = require('../config/aiTrackerEngines');
 const { ownCitationTotals } = require('../services/aiTrackerCitations');
 // The read-side view shared with the client report (QA retest 2, N7).
 const aiTrackerView = require('../services/aiTrackerView');
@@ -3765,7 +3765,8 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
     serverPlatformIds: getAvailablePlatformIdsSilent(),
     // Google surfaces: the market the Google engines read ("United States,
     // English"), for "Google results for <market>" and the no-answer note.
-    googleMarket: googleMarket(),
+    // The monitor's own country when it has one (D9).
+    googleMarket: googleMarket(tracker),
     trackedPrompts,
     competitors: formattedCompetitors,
     brandDisplayName: displayName,
@@ -4123,7 +4124,7 @@ const setup = async (req, res) => {
   try {
     const workspace = req.workspace;
 
-    const { domain, name, prompts, platforms } = req.body;
+    const { domain, name, prompts, platforms, googleCountry } = req.body;
 
     if (!domain || typeof domain !== 'string' || !domain.trim()) {
       return res.status(400).json({ error: 'Domain is required' });
@@ -4162,6 +4163,9 @@ const setup = async (req, res) => {
       if (chosen.error) return res.status(400).json(chosen.error);
       selectedPlatforms = chosen.selected;
     }
+    // Google surfaces (D9): the Google market, fixed at creation.
+    const market = readGoogleCountry(googleCountry);
+    if (market.error) return res.status(400).json(market.error);
     const orgId = workspace.organizationId;
     if (orgId) {
       const { config, tier } = await tierService.getOrgTierConfig(orgId);
@@ -4307,6 +4311,7 @@ const setup = async (req, res) => {
         name: monitorName,
         domain: domain.trim(),
         defaultModels: selectedPlatforms,
+        ...(market.country ? { googleCountry: market.country } : {}),
         scanStatus: 'pending',
         nextScanAt: new Date(),
       });
@@ -4436,12 +4441,22 @@ function defaultPlatformPick(validPlatformIds, maxPlatforms) {
   return (pool.length ? pool : validPlatformIds).slice(0, maxPlatforms);
 }
 
+// Google surfaces (D9): the optional `googleCountry` of a create request.
+// Absent or empty = the server default market; else a COUNTRY_LOCALES key
+// ('DE'), or a 400 the picker can show as is.
+function readGoogleCountry(value) {
+  if (value == null || (typeof value === 'string' && value.trim() === '')) return { country: null };
+  const country = googleCountryOf(value);
+  if (!country) return { error: { error: 'Pick a Google market from the list.', code: 'INVALID_GOOGLE_COUNTRY' } };
+  return { country };
+}
+
 // The monitor state sent to the client, with the Google surfaces' market
 // next to its engine list (defaultModels), so every response that carries
 // the tracker state carries the market label too. `opts` passes through to
 // toTrackerState ({ scheduled }).
 function trackerStateOf(doc, opts) {
-  return { ...doc.toTrackerState(opts), googleMarket: googleMarket() };
+  return { ...doc.toTrackerState(opts), googleMarket: googleMarket(doc) };
 }
 
 // The scan-status body (both route families). Retest 3 (UX5/R9): plus the
@@ -4467,7 +4482,7 @@ function scanStatusBody(tracker) {
     progress: tracker.scanProgress,
     platformStatuses: tracker.platformStatuses || [],
     availablePlatformIds: computeAvailablePlatformIds(tracker),
-    googleMarket: googleMarket(), // Google surfaces (see buildDashboardResponse)
+    googleMarket: googleMarket(tracker), // Google surfaces (see buildDashboardResponse)
     scanScope: tracker.scanScope || 'all',
     scanPromptId: tracker.scanPromptId ? tracker.scanPromptId.toString() : null,
     promptsDone: progress.scanPromptsDone,
@@ -5636,6 +5651,9 @@ const listMonitors = async (req, res) => {
         scanStartedAt: progress.scanStartedAt,
         // Same method as `visibility`, and its last point IS `visibility`.
         ...monitorScoreTrend(card ? card.points : [], card ? card.visibility : null),
+        // Google surfaces (D9, additive): the monitor's Google market.
+        googleCountry: t.googleCountry || null,
+        googleMarket: googleMarket(t),
       };
     });
 
@@ -5657,7 +5675,7 @@ const createMonitor = async (req, res) => {
   try {
     const workspace = req.workspace;
 
-    const { domain, name, prompts, platforms } = req.body;
+    const { domain, name, prompts, platforms, googleCountry } = req.body;
 
     if (!domain || typeof domain !== 'string' || !domain.trim()) {
       return res.status(400).json({ error: 'Domain is required' });
@@ -5692,6 +5710,9 @@ const createMonitor = async (req, res) => {
       if (chosen.error) return res.status(400).json(chosen.error);
       selectedPlatforms = chosen.selected;
     }
+    // Google surfaces (D9): the Google market, fixed at creation.
+    const market = readGoogleCountry(googleCountry);
+    if (market.error) return res.status(400).json(market.error);
     const orgId = workspace.organizationId;
     if (orgId) {
       const { config, tier } = await tierService.getOrgTierConfig(orgId);
@@ -5838,6 +5859,7 @@ const createMonitor = async (req, res) => {
         name: monitorName,
         domain: domain.trim(),
         defaultModels: selectedPlatforms,
+        ...(market.country ? { googleCountry: market.country } : {}),
         scanStatus: 'pending',
         nextScanAt: new Date(),
       });
@@ -7216,7 +7238,7 @@ module.exports.__test = {
   // seams.
   isUnrankedScan, PLATFORM_DISPLAY, deliveredAnswerKey, measuredAlike, crossesRuleChange,
   generatePromptSuggestions, computeAvailablePlatformIds, checkChosenPlatforms, defaultPlatformPick,
-  unavailableEnginesError, trackerStateOf, ENGINES_UNAVAILABLE_MESSAGE,
+  unavailableEnginesError, trackerStateOf, ENGINES_UNAVAILABLE_MESSAGE, readGoogleCountry,
 };
 // UX audit (tables lane): the competitor table rows (previousVisibility, M1).
 module.exports.__test.formatCompetitors = formatCompetitors;

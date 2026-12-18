@@ -829,13 +829,15 @@ function googleAnswerHasProse(answer) {
  * prompt (a measurement, not a failure). Throws on a failed request; err.noRetry
  * when a retry cannot help (refused credentials, no funds, request rejected).
  */
-async function searchGoogleSurface(engineId, query, ctx) {
+async function searchGoogleSurface(engineId, query, ctx, { market: marketIn = null } = {}) {
   const surface = GOOGLE_SURFACES[engineId];
   if (!surface) throw new Error(`Unknown Google surface: ${engineId}`);
   const login = process.env.DATAFORSEO_LOGIN;
   const password = process.env.DATAFORSEO_PASSWORD;
   if (!login || !password) throw new Error('DATAFORSEO_LOGIN / DATAFORSEO_PASSWORD not configured');
-  const market = googleMarket();
+  // The monitor's market (runScan passes googleMarket(tracker), D9), else the
+  // server default.
+  const market = marketIn && Number.isInteger(marketIn.locationCode) && marketIn.languageCode ? marketIn : googleMarket();
 
   // 90s like the other engines.
   const controller = new AbortController();
@@ -932,13 +934,13 @@ async function searchGoogleSurface(engineId, query, ctx) {
 }
 
 /** Google AI Overviews for one prompt (DataForSEO organic SERP). See searchGoogleSurface. */
-function searchGoogleAiOverview(query, ctx) {
-  return searchGoogleSurface('ai_overview', query, ctx);
+function searchGoogleAiOverview(query, ctx, opts) {
+  return searchGoogleSurface('ai_overview', query, ctx, opts);
 }
 
 /** Google AI Mode for one prompt (DataForSEO AI Mode SERP). See searchGoogleSurface. */
-function searchGoogleAiMode(query, ctx) {
-  return searchGoogleSurface('ai_mode', query, ctx);
+function searchGoogleAiMode(query, ctx, opts) {
+  return searchGoogleSurface('ai_mode', query, ctx, opts);
 }
 
 /**
@@ -2890,14 +2892,15 @@ function getAvailablePlatforms() {
 /**
  * Call the appropriate platform's search function.
  */
-async function searchPlatform(platformId, query, ctx) {
+async function searchPlatform(platformId, query, ctx, opts = {}) {
   if (platformId === 'chatgpt') return searchChatGPT(query, ctx);
   if (platformId === 'gemini') return searchGemini(query, ctx);
   if (platformId === 'claude') return searchClaude(query, ctx);
   if (platformId === 'perplexity') return searchPerplexity(query, ctx);
   // Google surfaces (DataForSEO). May return { noAnswer: true } (see runScan).
-  if (platformId === 'ai_overview') return searchGoogleAiOverview(query, ctx);
-  if (platformId === 'ai_mode') return searchGoogleAiMode(query, ctx);
+  // opts.market: the monitor's Google market (D9).
+  if (platformId === 'ai_overview') return searchGoogleAiOverview(query, ctx, opts);
+  if (platformId === 'ai_mode') return searchGoogleAiMode(query, ctx, opts);
   throw new Error(`Unknown platform: ${platformId}`);
 }
 
@@ -3109,6 +3112,9 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   let analyzerCalls = 0;
   // Google surfaces: results where Google showed no AI answer (scan summary).
   let noAnswerCount = 0;
+  // Google surfaces (D9): the market the Google engines are asked in for this
+  // monitor (its googleCountry, else the server default).
+  const googleMarketOfScan = googleMarket(tracker);
   let availablePlatforms = getAvailablePlatforms();
 
   // Filter to only the platforms configured on this tracker (defaultModels)
@@ -3197,7 +3203,7 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
 
     try {
       // Step 1: Search platform
-      const result = await withRetry(() => searchPlatform(platform.id, prompt.prompt, ctx));
+      const result = await withRetry(() => searchPlatform(platform.id, prompt.prompt, ctx, { market: googleMarketOfScan }));
 
       if (result?.noAnswer) {
         // Google surfaces: Google showed no AI Overview / AI Mode answer for

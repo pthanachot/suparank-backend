@@ -80,7 +80,7 @@ describe('config/aiTrackerEngines (K9)', () => {
   });
 
   it('googleMarket: US English by default, env override, a bad code falls back', () => {
-    assert.deepEqual(engines.googleMarket(), { locationCode: 2840, languageCode: 'en', label: 'United States, English' });
+    assert.deepEqual(engines.googleMarket(), { locationCode: 2840, languageCode: 'en', label: 'United States, English', country: 'US' });
     process.env.TRACKER_GOOGLE_LOCATION_CODE = '2826';
     process.env.TRACKER_GOOGLE_LANGUAGE_CODE = 'en';
     assert.equal(engines.googleMarket().label, 'location 2826, en');
@@ -88,6 +88,17 @@ describe('config/aiTrackerEngines (K9)', () => {
     assert.equal(engines.googleMarket().locationCode, 2840);
     // The scan engine re-exports the same function.
     assert.equal(scanEngine.googleMarket, engines.googleMarket);
+  });
+
+  it('googleMarket(tracker): the monitor country (D9) wins over the env default', () => {
+    process.env.TRACKER_GOOGLE_LOCATION_CODE = '2826';
+    assert.deepEqual(engines.googleMarket({ googleCountry: 'de' }), { locationCode: 2276, languageCode: 'de', label: 'Germany, German', country: 'DE' });
+    assert.equal(engines.googleMarket({ googleCountry: 'TH' }).label, 'Thailand, Thai');
+    // Unknown or absent: the server default.
+    assert.equal(engines.googleMarket({ googleCountry: 'XX' }).locationCode, 2826);
+    assert.equal(engines.googleMarket({ googleCountry: null }).locationCode, 2826);
+    assert.equal(engines.googleCountryOf(' gb '), 'GB');
+    assert.equal(engines.googleCountryOf('Germany'), '');
   });
 
   it('the kill switch reads off / false / 0, nothing else', () => {
@@ -522,6 +533,62 @@ describe('availability: PLATFORM_UNAVAILABLE and the default pick', () => {
     process.env.DATAFORSEO_PASSWORD = 'p';
     const ids = ctl.computeAvailablePlatformIds({ defaultModels: ['chatgpt', 'gemini', 'claude', 'perplexity'] });
     assert.ok(!ids.includes('ai_overview'));
+  });
+});
+
+describe('per-monitor Google market (D9)', () => {
+  const saved = { ...process.env };
+  afterEach(() => { process.env = { ...saved }; });
+
+  it('readGoogleCountry: absent = default, a known country, else a 400 body', () => {
+    assert.deepEqual(ctl.readGoogleCountry(undefined), { country: null });
+    assert.deepEqual(ctl.readGoogleCountry(''), { country: null });
+    assert.deepEqual(ctl.readGoogleCountry('fr'), { country: 'FR' });
+    assert.equal(ctl.readGoogleCountry('Atlantis').error.code, 'INVALID_GOOGLE_COUNTRY');
+    assert.equal(ctl.readGoogleCountry(42).error.code, 'INVALID_GOOGLE_COUNTRY');
+  });
+
+  it('the tracker state carries the monitor market', () => {
+    const doc = { googleCountry: 'DE', toTrackerState: () => ({ id: 'x', googleCountry: 'DE' }) };
+    assert.equal(ctl.trackerStateOf(doc).googleMarket.label, 'Germany, German');
+  });
+
+  it('runScan asks DataForSEO in the monitor market', async () => {
+    process.env.DATAFORSEO_LOGIN = 'l';
+    process.env.DATAFORSEO_PASSWORD = 'p';
+    delete process.env.TRACKER_GOOGLE_ENGINES;
+    const realFetch = global.fetch;
+    const bodies = [];
+    global.fetch = async (_url, init) => {
+      bodies.push(JSON.parse(init.body)[0]);
+      return { ok: true, status: 200, json: async () => ({ status_code: 20000, cost: 0.002, tasks: [{ status_code: 40102 }] }) };
+    };
+    try {
+      await scanEngine.runScan(
+        { domain: DOMAIN, defaultModels: ['ai_mode'], googleCountry: 'DE' },
+        [{ _id: P1, prompt: 'bestes crm', models: [] }],
+        [], async () => {}, null,
+      );
+      assert.equal(bodies[0].location_code, 2276);
+      assert.equal(bodies[0].language_code, 'de');
+      bodies.length = 0;
+      await scanEngine.runScan(
+        { domain: DOMAIN, defaultModels: ['ai_mode'] },
+        [{ _id: P1, prompt: 'best crm', models: [] }],
+        [], async () => {}, null,
+      );
+      assert.equal(bodies[0].location_code, 2840);
+    } finally {
+      global.fetch = realFetch;
+    }
+  });
+
+  it('the AiTracker model keeps the country and serves it in the state', () => {
+    const AiTracker = require('../../src/models/AiTracker');
+    const createdAt = new Date('2026-12-01T00:00:00Z');
+    const t = new AiTracker({ domain: 'a.com', workspaceId: '64b000000000000000000001', googleCountry: 'DE', createdAt });
+    assert.equal(t.toTrackerState().googleCountry, 'DE');
+    assert.equal(new AiTracker({ domain: 'b.com', workspaceId: '64b000000000000000000001', createdAt }).toTrackerState().googleCountry, null);
   });
 });
 

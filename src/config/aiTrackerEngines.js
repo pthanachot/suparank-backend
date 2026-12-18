@@ -1,5 +1,9 @@
 'use strict';
 
+// Countries a monitor's Google market can be (DataForSEO location codes and
+// each country's default language). Dependency-free config, like this file.
+const { COUNTRY_LOCALES, SUPPORTED_LANGUAGES } = require('./locales');
+
 /**
  * The AI Tracker's engines: one list for the scan engine, the controller's
  * validation, the Mongoose enums and the client report. Order is the display
@@ -39,23 +43,47 @@ function platformFullName(id) {
 const GOOGLE_DEFAULT_LOCATION_CODE = 2840; // United States
 const GOOGLE_DEFAULT_LANGUAGE_CODE = 'en';
 
+/** A country code a monitor's Google market can be ('US', 'DE', ...), or ''. */
+function googleCountryOf(value) {
+  const code = typeof value === 'string' ? value.trim().toUpperCase() : '';
+  return code && Object.prototype.hasOwnProperty.call(COUNTRY_LOCALES, code) ? code : '';
+}
+
 /**
  * The Google market both Google surfaces are asked in, shared by the scan and
- * the dashboard (which shows "Google results for <label>"). Defaults to the
- * United States in English; TRACKER_GOOGLE_LOCATION_CODE and
- * TRACKER_GOOGLE_LANGUAGE_CODE (DataForSEO codes) override it. A location that
- * is not a positive whole number falls back to the default (DataForSEO would
- * reject it on every prompt). Pure env read, so models and controllers can use
- * it without loading the scan engine (which re-exports it).
+ * the dashboard (which shows "Google results for <label>").
+ *  - `tracker.googleCountry` (D9, set when the monitor is created, fixed
+ *    afterwards): that country, in its default language (config/locales).
+ *  - otherwise the server default: the United States in English;
+ *    TRACKER_GOOGLE_LOCATION_CODE and TRACKER_GOOGLE_LANGUAGE_CODE
+ *    (DataForSEO codes) override it. A location that is not a positive whole
+ *    number falls back to the default (DataForSEO would reject it on every
+ *    prompt).
+ * Pure (env and config reads), so models and controllers can use it without
+ * loading the scan engine (which re-exports it). Returns
+ * { locationCode, languageCode, label, country } (country null for an env
+ * override that is not a known country).
  */
-function googleMarket() {
+function googleMarket(tracker = null) {
+  const country = googleCountryOf(tracker && tracker.googleCountry);
+  if (country) {
+    const e = COUNTRY_LOCALES[country];
+    const lang = SUPPORTED_LANGUAGES.find((l) => l.code === e.languageCode);
+    return {
+      locationCode: e.locationCode,
+      languageCode: e.languageCode,
+      label: `${e.countryName}, ${lang ? lang.label : e.languageCode}`,
+      country,
+    };
+  }
   const loc = Number(process.env.TRACKER_GOOGLE_LOCATION_CODE);
   const locationCode = Number.isInteger(loc) && loc > 0 ? loc : GOOGLE_DEFAULT_LOCATION_CODE;
   const languageCode = String(process.env.TRACKER_GOOGLE_LANGUAGE_CODE || '').trim() || GOOGLE_DEFAULT_LANGUAGE_CODE;
   const label = locationCode === GOOGLE_DEFAULT_LOCATION_CODE && languageCode === GOOGLE_DEFAULT_LANGUAGE_CODE
     ? 'United States, English'
     : `location ${locationCode}, ${languageCode}`;
-  return { locationCode, languageCode, label };
+  const known = Object.keys(COUNTRY_LOCALES).find((c) => COUNTRY_LOCALES[c].locationCode === locationCode) || null;
+  return { locationCode, languageCode, label, country: known };
 }
 
 /** TRACKER_GOOGLE_ENGINES=off / false / 0: the kill switch for both Google engines. */
@@ -70,5 +98,6 @@ module.exports = {
   platformName,
   platformFullName,
   googleMarket,
+  googleCountryOf,
   googleEnginesSwitchedOff,
 };

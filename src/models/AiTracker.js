@@ -29,6 +29,11 @@ const aiTrackerSchema = new mongoose.Schema({
   // on its own; the user turns them on in the monitor's engine settings. A
   // function so every document gets its own copy of the frozen list.
   defaultModels: { type: [String], default: () => [...LEGACY_DEFAULT_MODELS] },
+  // Google surfaces (D9): the country the Google engines are asked in (a key
+  // of config/locales COUNTRY_LOCALES, e.g. 'DE'), chosen when the monitor is
+  // created and fixed afterwards so its history compares like with like.
+  // null = the server default market (config/aiTrackerEngines.googleMarket).
+  googleCountry: { type: String, default: null },
   scanCadence: { type: String, default: 'weekly' },
   scanStatus: {
     type: String,
@@ -138,6 +143,8 @@ aiTrackerSchema.methods.toTrackerState = function ({ scheduled = true } = {}) {
     // engines). The dashboard shows it next to the data it still has.
     scanError: this.scanError || null,
     defaultModels: this.defaultModels,
+    // Google surfaces (D9): null = the server default market.
+    googleCountry: this.googleCountry || null,
     ...scanProgressFields(this),
     // Retest 4 (S9): when the monitor last changed. Every scan writes the
     // monitor as it starts, runs and ends, so a tab compares this with the

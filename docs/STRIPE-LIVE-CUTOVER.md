@@ -74,11 +74,14 @@ Add **two** endpoints (both must exist; each has its own signing secret):
 
 ## 3. Customer portal, Radar
 
-- **Customer portal** (Settings → Billing → Customer portal): offer only the **v2** prices
-  (Stripe refuses two prices of the same product and interval in one configuration). Set
-  "Trial update behavior" to **continue trial**, or any plan edit ends a trial. Subscriptions with
-  extra seats or extra clients change plan in the app (`POST /api/billing/change-plan`): the
-  portal cannot change a multi-product subscription.
+- **Customer portal** (Settings → Billing → Customer portal): turn **off** "Customers can switch
+  plans". Every plan change happens in the app (`POST /api/billing/change-plan`), which charges
+  first and applies the change only once paid; the app no longer opens Stripe's plan picker
+  (`flow: subscription_update` answers 409 `USE_CHANGE_PLAN`). If you keep switching on, list
+  only the **v2** prices (Stripe refuses two prices of the same product and interval in one
+  configuration) and set "Trial update behavior" to **continue trial**. A plan moved to a price
+  the app does not sell raises the `plan_change_to_unsold_price` billing alert. Keep card update,
+  invoice history and cancel on.
 - **Radar**: subscription and customer metadata carry `tier`, `plan`, `interval`, `trial`,
   `founding`. Suggested rules: review `:metadata.tier: = 'agency'` charges from high-risk cards;
   block when the card country differs from the IP country on Agency. 3DS is requested on the
@@ -94,9 +97,12 @@ STRIPE_CONNECT_WEBHOOK_SECRET=whsec_xxx    # connect endpoint (step 2.2)
 # Optional overrides: STRIPE_<KEY>_PRICE_ID (e.g. STRIPE_PRO_MONTHLY_PRICE_ID).
 ```
 
-Remove any old price vars that point at the v4.1 prices (they are ignored when the amount does not
-match, and a TEST id on a live key aborts the boot). Deploy the backend before the frontend: the old
-frontend's `priceId` checkout still works for v2 plan prices.
+Remove any old price vars that point at the v4.1 prices AFTER one boot with them (they are ignored
+for selling when the amount does not match, and a TEST id on a live key aborts the boot). That boot
+records their ids in the persisted retired map (`StripePriceCatalog.retired`), so subscriptions
+still on them keep their plan once the vars are gone. A v2 price you archive and replace is kept
+there the same way. Deploy the backend before the frontend: the old frontend's `priceId` checkout
+still works for v2 plan prices.
 
 `GET /health` shows `stripePricesReady` and `stripePricesResolved` (booleans only).
 

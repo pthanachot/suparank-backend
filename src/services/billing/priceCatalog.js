@@ -18,12 +18,19 @@
  * `waitReady()` is the gate: the webhook answers 503 until the catalog is
  * ready, so Stripe retries instead of an event being dropped.
  *
- * Old prices resolve through the static LEGACY map only (never sellable).
+ * Old prices resolve through the static LEGACY map (never sellable), and
+ * through the RETIRED map: a price id is never forgotten once it resolved.
+ * A v2 price replaced by a new one (an archived price whose lookup key moved,
+ * a changed amount), a mismatching env override (an old v4.1 id) and the ids
+ * of retired env vars (Agency yearly) keep their role and plan, so the
+ * subscriptions still on them keep their plan, seats and extra clients. The
+ * retired map is kept in memory and persisted with the last good map.
  */
 
 const {
   buildPriceManifest,
   LEGACY_PRICE_IDS,
+  RETIRED_PRICE_ENV_VARS,
   stripeKeyMode,
 } = require('../../config/stripeCatalog');
 
@@ -35,6 +42,7 @@ const REFRESH_MS = 6 * 60 * 60 * 1000;
 const state = {
   entries: new Map(), // key -> { ...manifestEntry, priceId, source }
   byPriceId: new Map(), // priceId -> key
+  retired: new Map(), // priceId -> { key, role, planId, source } (never sellable)
   ready: false,
   mode: 'none',
   source: null, // 'stripe' | 'persisted' | 'test'
@@ -85,8 +93,23 @@ function priceProblems(price, m, mode) {
   return problems;
 }
 
-function setEntries(resolved, { source, mode, problems = [] }) {
+/** A retired-map record for a manifest key (role and plan kept, never sold). */
+function retiredRecord(key, m, source) {
+  return { key: key || null, role: m?.role || null, planId: m?.planId || null, source };
+}
+
+/** Add `retired` (priceId -> record) to the in-memory retired map. */
+function mergeRetired(retired) {
+  for (const [priceId, r] of Object.entries(retired || {})) {
+    if (!priceId || !r || !r.role) continue;
+    if (!state.retired.has(priceId)) state.retired.set(priceId, { key: r.key || null, role: r.role, planId: r.planId || null, source: r.source || 'retired' });
+  }
+}
+
+function setEntries(resolved, { source, mode, problems = [], retired = null }) {
   const byKey = manifestByKey();
+  const previous = state.byPriceId;
+  const previousEntries = state.entries;
   state.entries = new Map();
   state.byPriceId = new Map();
   for (const [key, r] of Object.entries(resolved || {})) {
@@ -95,6 +118,15 @@ function setEntries(resolved, { source, mode, problems = [] }) {
     state.entries.set(key, { ...m, priceId: r.priceId, source: r.source || source });
     state.byPriceId.set(r.priceId, key);
   }
+  // Never forget a price id that resolved before (review fix, P4): the old
+  // id of a key that now resolves to another price is retired.
+  for (const [priceId, key] of previous) {
+    if (!state.byPriceId.has(priceId)) {
+      mergeRetired({ [priceId]: retiredRecord(key, previousEntries.get(key) || byKey.get(key), 'replaced') });
+    }
+  }
+  mergeRetired(retired);
+  for (const priceId of state.byPriceId.keys()) state.retired.delete(priceId);
   state.mode = mode;
   state.source = source;
   state.problems = problems;
@@ -167,12 +199,16 @@ async function listByLookupKeys(stripe, lookupKeys) {
  * Resolve the whole manifest against Stripe. Throws on a Stripe/network
  * failure (the caller then falls back to the persisted map).
  *
- * @returns {{ resolved: Object, problems: Array }}
+ * @returns {{ resolved: Object, problems: Array, retired: Object }}
+ *   retired: priceId -> { key, role, planId, source } for prices that exist in
+ *   Stripe but are not used (a mismatching env override, a mismatching price
+ *   holding the lookup key). They stay mapped, never sellable.
  */
 async function resolveAll({ stripe, env = process.env, mode, autoCreate = false, logger = log } = {}) {
   const items = manifest();
   const resolved = {};
   const problems = [];
+  const retired = {};
 
   // 1. env overrides
   for (const m of items) {
@@ -191,6 +227,8 @@ async function resolveAll({ stripe, env = process.env, mode, autoCreate = false,
     const bad = priceProblems(price, m, mode);
     if (bad.length) {
       problems.push({ key: m.key, problem: `${m.envVar}=${id} ignored: ${bad.join(', ')}` });
+      // Not sold, but still mapped: subscriptions may sit on it (old v4.1 id).
+      if (price?.id) retired[price.id] = retiredRecord(m.key, m, 'env-ignored');
       continue;
     }
     resolved[m.key] = { priceId: price.id, source: 'env' };
@@ -206,6 +244,7 @@ async function resolveAll({ stripe, env = process.env, mode, autoCreate = false,
     const bad = priceProblems(price, m, mode);
     if (bad.length) {
       problems.push({ key: m.key, problem: `lookup ${m.lookupKey} (${price.id}) mismatch: ${bad.join(', ')}` });
+      retired[price.id] = retiredRecord(m.key, m, 'lookup-mismatch');
       missing.push(m);
       continue;
     }
@@ -234,7 +273,18 @@ async function resolveAll({ stripe, env = process.env, mode, autoCreate = false,
   }
 
   // A key that resolved after all carries no problem.
-  return { resolved, problems: problems.filter((p) => !resolved[p.key]) };
+  for (const r of Object.values(resolved)) delete retired[r.priceId];
+  return { resolved, problems: problems.filter((p) => !resolved[p.key]), retired };
+}
+
+/** Ids of retired env vars (Agency yearly), mapped as before v2. No Stripe call. */
+function envRetired(env = process.env) {
+  const out = {};
+  for (const [envVar, r] of Object.entries(RETIRED_PRICE_ENV_VARS)) {
+    const id = typeof env[envVar] === 'string' ? env[envVar].trim() : '';
+    if (id) out[id] = { key: null, role: r.role, planId: r.planId, source: 'env-retired' };
+  }
+  return out;
 }
 
 function autoCreateAllowed(mode, env = process.env) {
@@ -243,8 +293,17 @@ function autoCreateAllowed(mode, env = process.env) {
   return mode === 'test';
 }
 
+function retiredObject() {
+  const out = {};
+  for (const [priceId, r] of state.retired) out[priceId] = { ...r };
+  return out;
+}
+
 async function persist(mode, resolved) {
   try {
+    // No connection (a unit test, a boot without Mongo): nothing to write, and
+    // no 10-second mongoose buffer wait.
+    if (require('mongoose').connection.readyState !== 1) return;
     const StripePriceCatalog = require('../../models/StripePriceCatalog');
     const byKey = manifestByKey();
     const prices = {};
@@ -253,6 +312,8 @@ async function persist(mode, resolved) {
       prices[key] = {
         priceId: r.priceId,
         source: r.source,
+        role: m?.role ?? null,
+        planId: m?.planId ?? null,
         unitAmount: m?.unitAmount ?? null,
         currency: m?.currency ?? null,
         interval: m?.interval ?? null,
@@ -261,7 +322,7 @@ async function persist(mode, resolved) {
     }
     await StripePriceCatalog.updateOne(
       { mode },
-      { $set: { mode, version: 'v2', prices, resolvedAt: new Date() } },
+      { $set: { mode, version: 'v2', prices, retired: retiredObject(), resolvedAt: new Date() } },
       { upsert: true }
     );
   } catch (err) {
@@ -269,21 +330,45 @@ async function persist(mode, resolved) {
   }
 }
 
-async function loadPersisted(mode) {
+/**
+ * The persisted map: entries that still match today's manifest (trusted for
+ * a Stripe outage) and, as retired, every other id it ever held (a price
+ * whose amount changed, the stored retired map).
+ * @returns {Promise<{ resolved: Object, retired: Object }|null>}
+ */
+async function loadPersistedMap(mode) {
   const StripePriceCatalog = require('../../models/StripePriceCatalog');
   const doc = await StripePriceCatalog.findOne({ mode }).lean();
-  if (!doc?.prices) return null;
+  if (!doc) return null;
   const byKey = manifestByKey();
   const resolved = {};
-  for (const [key, r] of Object.entries(doc.prices)) {
+  const retired = { ...(doc.retired || {}) };
+  for (const [key, r] of Object.entries(doc.prices || {})) {
+    if (!r?.priceId) continue;
     const m = byKey.get(key);
-    // Only entries that still match today's manifest are trusted.
-    if (!m || !r?.priceId) continue;
-    if (r.unitAmount != null && r.unitAmount !== m.unitAmount) continue;
-    if ((r.interval ?? null) !== (m.interval ?? null)) continue;
-    resolved[key] = { priceId: r.priceId, source: 'persisted' };
+    const matches = m
+      && (r.unitAmount == null || r.unitAmount === m.unitAmount)
+      && (r.interval ?? null) === (m.interval ?? null);
+    if (matches) resolved[key] = { priceId: r.priceId, source: 'persisted' };
+    else retired[r.priceId] = retiredRecord(key, m || { role: r.role, planId: r.planId }, 'persisted');
   }
-  return resolved;
+  return { resolved, retired };
+}
+
+async function loadPersisted(mode) {
+  const map = await loadPersistedMap(mode);
+  return map ? map.resolved : null;
+}
+
+/** The persisted map for a refresh, or null without a database. Never throws. */
+async function priorPersisted(mode) {
+  try {
+    if (require('mongoose').connection.readyState !== 1) return null;
+    return await loadPersistedMap(mode);
+  } catch (err) {
+    warn('persisted map read failed:', err.message);
+    return null;
+  }
 }
 
 /**
@@ -300,11 +385,23 @@ async function init({ stripe = null, env = process.env } = {}) {
   const client = stripe || defaultStripe();
   const storeMode = mode === 'live' ? 'live' : 'test';
   try {
-    const { resolved, problems } = await resolveAll({
+    const { resolved, problems, retired } = await resolveAll({
       stripe: client, env, mode: storeMode, autoCreate: autoCreateAllowed(storeMode, env),
     });
     for (const p of problems) warn(`[billing-alert] ${p.key}: ${p.problem}`);
-    setEntries(resolved, { source: 'stripe', mode: storeMode, problems });
+    // Every id the persisted map held stays mapped (retired) when it no
+    // longer resolves: a restart must not forget a replaced price.
+    const prior = await priorPersisted(storeMode);
+    const priorIds = {};
+    for (const [key, r] of Object.entries(prior?.resolved || {})) {
+      priorIds[r.priceId] = retiredRecord(key, manifestByKey().get(key), 'persisted');
+    }
+    setEntries(resolved, {
+      source: 'stripe',
+      mode: storeMode,
+      problems,
+      retired: { ...(prior?.retired || {}), ...priorIds, ...envRetired(env), ...retired },
+    });
     state.lastError = null;
     await persist(storeMode, resolved);
     log(`ready (${storeMode}): ${Object.keys(resolved).length}/${manifest().length} prices resolved`
@@ -315,12 +412,14 @@ async function init({ stripe = null, env = process.env } = {}) {
     warn('Stripe resolve failed:', err.message);
     if (state.ready) return true; // keep the map we already have
     try {
-      const persisted = await loadPersisted(storeMode);
+      const map = await loadPersistedMap(storeMode);
+      const persisted = map?.resolved || null;
       if (persisted && Object.keys(persisted).length) {
         setEntries(persisted, {
           source: 'persisted',
           mode: storeMode,
           problems: [{ key: '*', problem: `using the persisted price map: ${err.message}` }],
+          retired: { ...(map.retired || {}), ...envRetired(env) },
         });
         warn(`[billing-alert] using the persisted price map (${Object.keys(persisted).length} prices)`);
         return true;
@@ -413,21 +512,32 @@ function entryForPriceId(priceId) {
  * planId ('pro-monthly' ...) of a PLAN price: resolved v2 plan prices first,
  * then the static legacy map. Add-on and pack prices are not plans.
  */
-function planForPriceId(priceId) {
+/**
+ * { role, planId } of any price id the app ever knew: resolved v2 first,
+ * then the retired map, then the static legacy map. null when unknown.
+ */
+function recordForPriceId(priceId) {
   if (!priceId) return null;
   const e = entryForPriceId(priceId);
-  if (e) return e.role === 'plan' ? e.planId : null;
-  const legacy = LEGACY_PRICE_IDS[priceId];
-  return legacy && legacy.role === 'plan' ? legacy.planId : null;
+  if (e) return { role: e.role, planId: e.planId || null, sellable: Boolean(e.sellable) };
+  const r = state.retired.get(priceId) || LEGACY_PRICE_IDS[priceId];
+  return r ? { role: r.role, planId: r.planId || null, sellable: false } : null;
 }
 
-/** 'extra-seat' | 'extra-client' | null for an add-on price (v2 or legacy). */
+function planForPriceId(priceId) {
+  const r = recordForPriceId(priceId);
+  return r && r.role === 'plan' ? r.planId : null;
+}
+
+/** 'extra-seat' | 'extra-client' | null for an add-on price (v2, retired or legacy). */
 function addOnKindForPriceId(priceId) {
-  if (!priceId) return null;
-  const e = entryForPriceId(priceId);
-  if (e) return e.role === 'extra-seat' || e.role === 'extra-client' ? e.role : null;
-  const legacy = LEGACY_PRICE_IDS[priceId];
-  return legacy && (legacy.role === 'extra-seat' || legacy.role === 'extra-client') ? legacy.role : null;
+  const r = recordForPriceId(priceId);
+  return r && (r.role === 'extra-seat' || r.role === 'extra-client') ? r.role : null;
+}
+
+/** true for any price id the app knows (any role), sellable or not. */
+function isKnownPriceId(priceId) {
+  return Boolean(recordForPriceId(priceId));
 }
 
 /** true only for resolved v2 prices (never a legacy id). */
@@ -460,6 +570,11 @@ function resolvedEntries() {
     .map((m) => state.entries.get(m.key));
 }
 
+/** Retired ids: [[priceId, { key, role, planId, source }]] (never sellable). */
+function retiredEntries() {
+  return [...state.retired.entries()].map(([id, r]) => [id, { ...r }]);
+}
+
 /** Health/status summary (booleans and counts only, safe for /health). */
 function status() {
   const total = manifest().length;
@@ -471,6 +586,7 @@ function status() {
     total,
     allResolved: state.ready && state.entries.size === total,
     problems: state.problems.length,
+    retired: state.retired.size,
   };
 }
 
@@ -498,6 +614,10 @@ function _setForTests(map = null, { all = true, mode = 'test' } = {}) {
     if (v == null) delete resolved[k];
     else resolved[k] = { priceId: v, source: 'test' };
   }
+  // A fresh map: test seeds never retire each other's ids.
+  state.entries = new Map();
+  state.byPriceId = new Map();
+  state.retired = new Map();
   setEntries(resolved, { source: 'test', mode });
 }
 
@@ -505,6 +625,7 @@ function _resetForTests() {
   stop();
   state.entries = new Map();
   state.byPriceId = new Map();
+  state.retired = new Map();
   state.ready = false;
   state.mode = 'none';
   state.source = null;
@@ -531,9 +652,12 @@ module.exports = {
   extraClientPriceIdForPlan,
   planForPriceId,
   addOnKindForPriceId,
+  recordForPriceId,
+  isKnownPriceId,
   entryForPriceId,
   isSellable,
   resolvedEntries,
+  retiredEntries,
   status,
   problems,
   onChange,
@@ -544,6 +668,7 @@ module.exports = {
   createPrice,
   priceProblems,
   autoCreateAllowed,
+  envRetired,
   LOOKUP_BATCH,
   // tests
   _setForTests,

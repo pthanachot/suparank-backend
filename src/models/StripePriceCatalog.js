@@ -13,6 +13,10 @@ const stripePriceCatalogSchema = new mongoose.Schema(
     version: { type: String, default: 'v2' },
     // key -> { priceId, unitAmount, currency, interval, lookupKey, source }
     prices: { type: mongoose.Schema.Types.Mixed, default: {} },
+    // priceId -> { key, role, planId, source }: v2 (and env) ids that once
+    // resolved or were sold and no longer do. Never sellable; they only keep
+    // old subscriptions mapped (review fix, P4).
+    retired: { type: mongoose.Schema.Types.Mixed, default: {} },
     resolvedAt: { type: Date, default: null },
   },
   { timestamps: true, minimize: false }

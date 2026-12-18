@@ -6,7 +6,7 @@ const Subscription = require('../models/Subscription');
 const UsageTracker = require('../models/UsageTracker');
 const CreditTransaction = require('../models/CreditTransaction');
 const ProcessedWebhookEvent = require('../models/ProcessedWebhookEvent');
-const { invalidateOrgEntitlement, getOrgTierConfig, getTierConfig, LIVE_STATUSES, TERMINAL_STATUSES } = require('../services/tierService');
+const { invalidateOrgEntitlement, getOrgTierConfig, getTierConfig, isUnconvertedTrial, LIVE_STATUSES, TERMINAL_STATUSES } = require('../services/tierService');
 const { applyLocksForOrg } = require('../services/downgradeService');
 const lifecycleService = require('../services/lifecycleService');
 const creditService = require('../services/creditService');
@@ -303,6 +303,62 @@ async function resolveOrgId(metadata) {
   return null;
 }
 
+/**
+ * P13: claim a founding slot for a paying Agency subscription and lock it on
+ * the row. Never throws (a failed claim raises an alert).
+ */
+async function claimFounding({ organizationId, subscriptionId, planPriceId, caseStudyAgreed }) {
+  try {
+    const claim = await foundingService.claimFoundingSlot({
+      organizationId,
+      stripeSubscriptionId: subscriptionId,
+      caseStudyAgreed,
+    });
+    await Subscription.updateOne({ organizationId }, {
+      $set: {
+        foundingLock: {
+          slot: claim.slot,
+          claimedAt: new Date(),
+          lockedUntil: claim.lockedUntil,
+          planPriceId,
+          extraClientPriceId: priceCatalog.priceIdFor('agency-extra-client-monthly'),
+          caseStudyAgreed: Boolean(caseStudyAgreed),
+        },
+      },
+    });
+    try {
+      await stripe.subscriptions.update(subscriptionId, {
+        metadata: { founding_slot: String(claim.slot), founding_lock_until: claim.lockedUntil.toISOString().slice(0, 10) },
+      });
+    } catch (err) {
+      console.error(`[founding] metadata update failed for sub=${subscriptionId}:`, err.message);
+    }
+    if (claim.overflow) billingAlert(organizationId, 'founding_overflow', { slot: claim.slot, subscriptionId });
+    return claim;
+  } catch (err) {
+    billingAlert(organizationId, 'founding_claim_failed', { subscriptionId, message: err.message });
+    return null;
+  }
+}
+
+/**
+ * P13 review fix: a founding slot held by a subscription that never paid
+ * (an unconverted trial) goes back to the pool when it ends. Never throws.
+ */
+async function releaseUnpaidFounding(sub) {
+  if (!sub?.foundingLock?.slot || !isUnconvertedTrial(sub)) return false;
+  try {
+    const FoundingSlot = require('../models/FoundingSlot');
+    await FoundingSlot.deleteOne({ organizationId: sub.organizationId, slot: sub.foundingLock.slot });
+    sub.foundingLock = null;
+    console.log(`[founding] released the slot of unpaid sub=${sub.stripeSubscriptionId} org=${sub.organizationId}`);
+    return true;
+  } catch (err) {
+    console.error(`[founding] release failed for org=${sub.organizationId}:`, err.message);
+    return false;
+  }
+}
+
 // ─── EVENT HANDLERS ───────────────────────────────────────────
 
 async function handleCheckoutCompleted(session, event = null) {
@@ -341,10 +397,15 @@ async function handleCheckoutCompleted(session, event = null) {
   const planId = getPlanFromPriceId(priceId);
 
   if (!planId) {
-    // Catalog is ready here (gate in handleWebhook): a truly unknown price
-    // (made outside the app). Flag it for a human instead of losing it quietly.
+    // Catalog is ready here (gate in handleWebhook), and it never forgets an
+    // id it resolved once (retired map): a truly unknown price, made outside
+    // the app. Flag it for a human and answer 500 (unrecorded), so Stripe
+    // retries for 3 days and the paid subscription is stored once the price
+    // is mapped, instead of being acknowledged and lost.
     billingAlert(organizationId, 'unknown_checkout_price', { priceId, subscriptionId });
-    return;
+    const err = new Error(`unknown checkout price ${priceId} for sub=${subscriptionId}`);
+    err.code = 'UNKNOWN_PRICE';
+    throw err;
   }
 
   const paymentMethod = stripeSub.default_payment_method;
@@ -380,12 +441,16 @@ async function handleCheckoutCompleted(session, event = null) {
   const clientItem = (stripeSub.items?.data || []).find((it) => priceCatalog.addOnKindForPriceId(it?.price?.id) === 'extra-client');
   // P11: trial dates.
   const trialing = checkoutStatus === 'trialing';
+  // A row taken over by a new subscription drops the old one's trial dates
+  // and founding lock (review fix): they belong to that subscription, and an
+  // old unconverted trial would read as "never paid" (tierService).
   const trialFields = trialing
     ? {
       trialStartedAt: parseStripeDate(stripeSub.trial_start) || new Date(),
       trialEndsAt: parseStripeDate(stripeSub.trial_end) || null,
+      trialConvertedAt: null,
     }
-    : {};
+    : switching ? { trialStartedAt: null, trialEndsAt: null, trialConvertedAt: null } : {};
 
   await Subscription.findOneAndUpdate(
     { organizationId },
@@ -405,6 +470,7 @@ async function handleCheckoutCompleted(session, event = null) {
         } : {}),
         ...pastDueFields,
         ...(orderingUpdate || {}),
+        ...(switching ? { foundingLock: null } : {}),
         currentPeriodStart: parseStripeDate(subItem?.current_period_start || stripeSub.current_period_start),
         currentPeriodEnd: parseStripeDate(subItem?.current_period_end || stripeSub.current_period_end),
         cancelAtPeriodEnd: stripeSub.cancel_at_period_end,
@@ -435,39 +501,18 @@ async function handleCheckoutCompleted(session, event = null) {
   }
 
   // P13: founding slot claim (Agency, first paid subscription of the org).
-  if (session.metadata?.founding === '1' && planId === 'agency-monthly' && !existing?.foundingLock?.slot) {
+  // Review fix: a slot is claimed by a PAYING subscription only. A trial
+  // checkout defers the claim to the trial conversion (convertTrial reads the
+  // same subscription metadata), so unpaid trials never use up the 50 slots.
+  if (session.metadata?.founding === '1' && planId === 'agency-monthly' && !(existing?.foundingLock?.slot && !switching)) {
     if (switching && existing?.stripeSubscriptionId) {
       billingAlert(organizationId, 'founding_refused_previous_subscription', { subscriptionId });
+    } else if (trialing) {
+      console.log(`[founding] org=${organizationId} sub=${subscriptionId}: claim deferred to the trial conversion`);
     } else {
-      try {
-        const claim = await foundingService.claimFoundingSlot({
-          organizationId,
-          stripeSubscriptionId: subscriptionId,
-          caseStudyAgreed: session.metadata?.case_study === '1',
-        });
-        await Subscription.updateOne({ organizationId }, {
-          $set: {
-            foundingLock: {
-              slot: claim.slot,
-              claimedAt: new Date(),
-              lockedUntil: claim.lockedUntil,
-              planPriceId: priceId,
-              extraClientPriceId: priceCatalog.priceIdFor('agency-extra-client-monthly'),
-              caseStudyAgreed: session.metadata?.case_study === '1',
-            },
-          },
-        });
-        try {
-          await stripe.subscriptions.update(subscriptionId, {
-            metadata: { founding_slot: String(claim.slot), founding_lock_until: claim.lockedUntil.toISOString().slice(0, 10) },
-          });
-        } catch (err) {
-          console.error(`[founding] metadata update failed for sub=${subscriptionId}:`, err.message);
-        }
-        if (claim.overflow) billingAlert(organizationId, 'founding_overflow', { slot: claim.slot, subscriptionId });
-      } catch (err) {
-        billingAlert(organizationId, 'founding_claim_failed', { subscriptionId, message: err.message });
-      }
+      await claimFounding({
+        organizationId, subscriptionId, planPriceId: priceId, caseStudyAgreed: session.metadata?.case_study === '1',
+      });
     }
   }
 
@@ -659,6 +704,11 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
       row.stripeSubscriptionId = stripeSub.id;
       row.lastStripeEventAt = null;
       row.canceledAt = undefined;
+      // The old subscription's trial dates and founding lock do not carry over.
+      row.trialStartedAt = null;
+      row.trialEndsAt = null;
+      row.trialConvertedAt = null;
+      row.foundingLock = null;
       if (customerId) row.stripeCustomerId = customerId;
       sub = row;
       repointed = true;
@@ -739,6 +789,21 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
     }
   }
 
+  // Review fix (P4): an item whose price the app does not know at all (not
+  // v2, retired or legacy) may be the seat or client line. Never zero what
+  // the customer pays for on a guess: keep the stored numbers and alert.
+  const unknownItems = (stripeSub.items?.data || [])
+    .filter((item) => item?.price?.id && !priceCatalog.isKnownPriceId(item.price.id));
+  let unknownAlerted = false;
+  const alertUnknownItems = () => {
+    if (unknownAlerted) return;
+    unknownAlerted = true;
+    billingAlert(sub.organizationId, 'unknown_subscription_item', {
+      subscriptionId: stripeSub.id,
+      items: unknownItems.map((it) => ({ id: it.id, priceId: it.price.id, quantity: it.quantity || 0 })),
+    });
+  };
+
   // Sync extra seats from Stripe subscription items.
   // Skip if a direct update via updateExtraSeats happened within the last 30s
   // to prevent stale webhook events from overwriting the correct value.
@@ -753,6 +818,8 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
     if (seatItem) {
       sub.purchasedExtraSeats = seatItem.quantity || 0;
       sub.stripeExtraSeatItemId = seatItem.id;
+    } else if (sub.purchasedExtraSeats > 0 && unknownItems.length) {
+      alertUnknownItems();
     } else if (sub.purchasedExtraSeats > 0) {
       // Extra seat item was removed externally (e.g. from Stripe Dashboard)
       sub.purchasedExtraSeats = 0;
@@ -769,6 +836,8 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
     if (clientItem) {
       sub.purchasedExtraClients = clientItem.quantity || 0;
       sub.stripeExtraClientItemId = clientItem.id;
+    } else if (((sub.purchasedExtraClients || 0) > 0 || sub.stripeExtraClientItemId) && unknownItems.length) {
+      alertUnknownItems();
     } else if ((sub.purchasedExtraClients || 0) > 0 || sub.stripeExtraClientItemId) {
       sub.purchasedExtraClients = 0;
       sub.stripeExtraClientItemId = null;
@@ -780,7 +849,10 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
     if (stripeSub.trial_start && !sub.trialStartedAt) sub.trialStartedAt = parseStripeDate(stripeSub.trial_start);
     if (stripeSub.trial_end) sub.trialEndsAt = parseStripeDate(stripeSub.trial_end);
   }
-  const converted = prevStatus === 'trialing' && stripeSub.status === 'active' && !repointed;
+  // A trial whose first charge failed (past_due, incomplete) converts when
+  // Stripe finally collects: the first payment is what converts it.
+  const converted = !repointed && stripeSub.status === 'active' && !sub.trialConvertedAt
+    && (prevStatus === 'trialing' || (prevStatus !== 'active' && isUnconvertedTrial(sub)));
   if (converted) sub.trialConvertedAt = new Date();
 
   try {
@@ -817,8 +889,27 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
     }
   }
 
+  // P10 review fix: the app sells plan changes in-app only, on v2 prices. A
+  // plan item that moved to a price the app does not sell (a v4.1 price
+  // picked in a Stripe portal or the Dashboard) is flagged for a human.
+  if (isPlanChange && sub.organizationId && priceId && !priceCatalog.isSellable(priceId)) {
+    billingAlert(sub.organizationId, 'plan_change_to_unsold_price', {
+      subscriptionId: stripeSub.id, from: oldPlanId, to: planId, priceId,
+    });
+  }
+
+  // A plan change Stripe applied without collecting (allow_incomplete from
+  // outside the app: the subscription is past_due or incomplete) grants no
+  // credits for the new plan. In-app changes are applied only once paid.
+  const planChangePaid = ['active', 'trialing'].includes(stripeSub.status);
+  if (isPlanChange && sub.organizationId && !planChangePaid) {
+    billingAlert(sub.organizationId, 'plan_change_unpaid', {
+      subscriptionId: stripeSub.id, from: oldPlanId, to: planId, status: stripeSub.status,
+    });
+  }
+
   // Handle credit pro-rating on plan change
-  if (isPlanChange && sub.organizationId) {
+  if (isPlanChange && sub.organizationId && planChangePaid) {
     try {
       await creditService.expireSubscriptionCredits(sub.organizationId);
 
@@ -889,6 +980,8 @@ async function handleSubscriptionDeleted(stripeSub, event = null) {
   sub.stripeExtraSeatItemId = null;
   sub.purchasedExtraClients = 0;
   sub.stripeExtraClientItemId = null;
+  // P13: a never-paid subscription gives its founding slot back.
+  await releaseUnpaidFounding(sub);
   await sub.save();
 
   invalidateOrgEntitlement(sub.organizationId);
@@ -1166,6 +1259,16 @@ async function convertTrial(sub, stripeSub, subItem) {
   } catch (err) {
     console.error(`[usage] Trial conversion article reset failed for org=${orgId}:`, err.message);
   }
+  // P13: a founding claim deferred at the trial checkout lands now, with the
+  // first payment (same subscription metadata as the checkout).
+  if (stripeSub.metadata?.founding === '1' && sub.planId === 'agency-monthly' && !sub.foundingLock?.slot) {
+    await claimFounding({
+      organizationId: orgId,
+      subscriptionId: stripeSub.id,
+      planPriceId: subItem?.price?.id || null,
+      caseStudyAgreed: stripeSub.metadata?.case_study === '1',
+    });
+  }
   applyLocksForOrg(orgId).catch((err) =>
     console.error(`[downgradeService] trial conversion lock error for org=${orgId}:`, err.message)
   );
@@ -1290,18 +1393,41 @@ async function handleChargeRefunded(charge) {
   } else {
     billingAlert(sub.organizationId, 'refund_unmatched', { chargeId: charge.id, paymentIntentId: piId, refundedUsd });
   }
-  const latest = (charge.refunds?.data || [])[0];
-  if (latest?.id && !(sub.refunds || []).some((r) => r.refundId === latest.id)) {
+  // Review fix: Charge.refunds is not on webhook payloads with this API
+  // version (includable, never expanded in events), so the refunds are listed
+  // by charge. Every refund not recorded yet is added (Dashboard, Radar, us).
+  for (const refund of await refundsOfCharge(charge)) {
+    if (!refund?.id || (sub.refunds || []).some((r) => r.refundId === refund.id)) continue;
+    if (refund.status && !['succeeded', 'pending'].includes(refund.status)) continue;
     sub.refunds.push({
-      refundId: latest.id,
+      refundId: refund.id,
       invoiceId: row?.invoiceId || null,
       paymentIntentId: piId,
-      amount: (Number(latest.amount) || 0) / 100,
-      currency: (charge.currency || 'usd').toUpperCase(),
-      reason: latest.metadata?.suparank_reason || 'stripe',
+      amount: (Number(refund.amount) || 0) / 100,
+      currency: (refund.currency || charge.currency || 'usd').toUpperCase(),
+      reason: refund.metadata?.suparank_reason || 'stripe',
     });
   }
   await sub.save();
+}
+
+/** The refunds of a charge: listed from Stripe, else whatever the payload holds. */
+async function refundsOfCharge(charge) {
+  const inline = charge?.refunds?.data || [];
+  if (!charge?.id || !stripe.refunds?.list) return inline;
+  try {
+    const out = [];
+    const listed = stripe.refunds.list({ charge: charge.id, limit: 100 });
+    if (listed && typeof listed[Symbol.asyncIterator] === 'function') {
+      for await (const r of listed) out.push(r); // auto-pagination
+    } else {
+      out.push(...((await listed)?.data || []));
+    }
+    return out.length ? out : inline;
+  } catch (err) {
+    console.error(`[webhook] could not list the refunds of charge=${charge.id}:`, err.message);
+    return inline;
+  }
 }
 
 /** charge.dispute.created: flag the account, alert, hold new paid add-ons. */

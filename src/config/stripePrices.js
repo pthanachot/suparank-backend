@@ -26,6 +26,10 @@ function rebuildPriceToPlan() {
   for (const [id, legacy] of Object.entries(LEGACY_PRICE_IDS)) {
     if (legacy.role === 'plan') PRICE_TO_PLAN[id] = legacy.planId;
   }
+  // Retired v2 / env ids (never sellable) keep their plan too.
+  for (const [id, r] of catalog.retiredEntries()) {
+    if (r.role === 'plan' && r.planId) PRICE_TO_PLAN[id] = r.planId;
+  }
   for (const e of catalog.resolvedEntries()) {
     if (e.role === 'plan') PRICE_TO_PLAN[e.priceId] = e.planId;
   }

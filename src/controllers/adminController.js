@@ -932,51 +932,79 @@ const refundSubscription = async (req, res) => {
     }
 
     const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: STRIPE_API_VERSION });
-    let paymentIntent = preview.invoice?.paymentIntentId || null;
-    if (!paymentIntent && preview.invoice?.invoiceId) {
-      const inv = await stripe.invoices.retrieve(preview.invoice.invoiceId, { expand: ['payments'] });
+    const paymentIntentOf = async (invoice) => {
+      if (invoice?.paymentIntentId) return invoice.paymentIntentId;
+      if (!invoice?.invoiceId) return null;
+      const inv = await stripe.invoices.retrieve(invoice.invoiceId, { expand: ['payments'] });
       const direct = inv?.payment_intent;
-      paymentIntent = direct ? (typeof direct === 'string' ? direct : direct.id)
+      let pi = direct ? (typeof direct === 'string' ? direct : direct.id)
         : ((inv?.payments?.data || []).map((p) => p?.payment?.payment_intent).find(Boolean) || null);
-      if (paymentIntent && typeof paymentIntent !== 'string') paymentIntent = paymentIntent.id;
-    }
-    if (!paymentIntent) return res.status(409).json({ error: 'Could not find the payment of the last invoice.', code: 'PAYMENT_NOT_FOUND', preview });
+      if (pi && typeof pi !== 'string') pi = pi.id;
+      return pi || null;
+    };
 
-    const amountCents = Math.round(preview.refundAmount * 100);
-    const refund = await stripe.refunds.create(
-      {
-        payment_intent: paymentIntent,
-        amount: amountCents,
-        reason: 'requested_by_customer',
-        metadata: { suparank_reason: 'usage_policy', organizationId: String(sub.organizationId), usage: String(preview.usage?.share ?? '') },
-      },
-      { idempotencyKey: `usage-refund-${sub._id}-${preview.invoice.invoiceId}` }
-    );
+    // Review fix: one refund per paid invoice of the period (plan payment and
+    // its prorations), each its share of the total. Every payment is found
+    // BEFORE any money moves.
+    const parts = (preview.invoices?.length ? preview.invoices : [{ ...preview.invoice, refundAmount: preview.refundAmount }])
+      .filter((p) => p && Number(p.refundAmount) > 0);
+    for (const part of parts) {
+      part.paymentIntentId = await paymentIntentOf(part);
+      if (!part.paymentIntentId) {
+        return res.status(409).json({ error: `Could not find the payment of invoice ${part.invoiceId}.`, code: 'PAYMENT_NOT_FOUND', preview });
+      }
+    }
+
+    const refunds = [];
+    for (const part of parts) {
+      const refund = await stripe.refunds.create(
+        {
+          payment_intent: part.paymentIntentId,
+          amount: Math.round(part.refundAmount * 100),
+          reason: 'requested_by_customer',
+          metadata: { suparank_reason: 'usage_policy', organizationId: String(sub.organizationId), usage: String(preview.usage?.share ?? '') },
+        },
+        { idempotencyKey: `usage-refund-${sub._id}-${part.invoiceId}` }
+      );
+      refunds.push({ id: refund.id, invoiceId: part.invoiceId, paymentIntentId: part.paymentIntentId, amount: part.refundAmount });
+    }
     try {
       await stripe.subscriptions.cancel(sub.stripeSubscriptionId, { prorate: false });
     } catch (err) {
       if (err?.code !== 'resource_missing') throw err;
     }
 
-    sub.refunds.push({
-      refundId: refund.id,
-      invoiceId: preview.invoice.invoiceId,
-      paymentIntentId: paymentIntent,
-      amount: preview.refundAmount,
-      currency: preview.currency,
-      usage: preview.usage?.share ?? null,
-      reason: 'usage_policy',
-      actorUserId: req.user?.userId || null,
-    });
+    for (const r of refunds) {
+      sub.refunds.push({
+        refundId: r.id,
+        invoiceId: r.invoiceId,
+        paymentIntentId: r.paymentIntentId,
+        amount: r.amount,
+        currency: preview.currency,
+        usage: preview.usage?.share ?? null,
+        reason: 'usage_policy',
+        actorUserId: req.user?.userId || null,
+      });
+    }
     await sub.save();
 
     adminAudit.fromReq(req, {
       action: AUDIT.SUB_REFUND,
       targetType: 'sub',
       targetId: subId,
-      meta: { refundId: refund.id, amount: preview.refundAmount, usage: preview.usage?.share ?? null, invoiceId: preview.invoice.invoiceId },
+      meta: {
+        refundIds: refunds.map((r) => r.id),
+        amount: preview.refundAmount,
+        usage: preview.usage?.share ?? null,
+        invoiceIds: refunds.map((r) => r.invoiceId),
+      },
     });
-    res.json({ executed: true, refund: { id: refund.id, amount: preview.refundAmount, currency: preview.currency }, preview });
+    res.json({
+      executed: true,
+      refund: { id: refunds[0]?.id || null, amount: preview.refundAmount, currency: preview.currency },
+      refunds,
+      preview,
+    });
   } catch (error) {
     console.error('[admin] refundSubscription error:', error.message);
     res.status(500).json({ error: 'Failed to refund the subscription' });

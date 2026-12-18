@@ -68,6 +68,17 @@ const OPTIONAL_PRICE_ENV_VARS = [
   'STRIPE_CREDIT_PACK_LARGE_PRICE_ID',
 ];
 
+/**
+ * Price env vars of products v2 no longer sells, with what their ids mapped
+ * to before v2 (the old stripePrices.js mapped every env id). An id still set
+ * there keeps resolving as a RETIRED (never sellable) price, so a subscription
+ * on it keeps its plan and its seat item still syncs.
+ */
+const RETIRED_PRICE_ENV_VARS = Object.freeze({
+  STRIPE_AGENCY_YEARLY_PRICE_ID: { planId: 'agency-yearly', role: 'plan' },
+  STRIPE_AGENCY_EXTRA_SEAT_YEARLY_PRICE_ID: { planId: 'agency-yearly', role: 'extra-seat' },
+});
+
 // The 'professional' tier is sold to customers as "Pro"; its plan-id prefix is
 // `pro-*` (matches the planId values stored on Subscription and the frontend).
 function tierCfg(key) {
@@ -222,6 +233,7 @@ module.exports = {
   TEST_MODE_FALLBACK_PRICE_IDS,
   LEGACY_PRICE_IDS,
   OPTIONAL_PRICE_ENV_VARS,
+  RETIRED_PRICE_ENV_VARS,
   PRICE_VERSION,
   LOOKUP_PREFIX,
   envVarFor,

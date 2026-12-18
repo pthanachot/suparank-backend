@@ -211,6 +211,56 @@ function itemsTotal(stripeSub) {
   return cents / 100;
 }
 
+// ─── Charge-now changes (P6, P9, P10, P11 review fix) ────────
+//
+// An upgrade, an extra-client or seat increase and an early trial end are
+// charged at once (always_invoice). Stripe's default payment_behavior
+// (allow_incomplete) applies the change even when that charge fails and marks
+// the subscription past_due, which the D4 grace keeps paid for 30 days. These
+// calls use pending_if_incomplete instead: the change applies only once the
+// invoice is paid. A declined card or a 3DS request leaves a `pending_update`
+// on the subscription (Stripe drops it after about 23 hours) and nothing
+// changes here; the owner gets the invoice link. Pending updates cannot
+// delete an item, so a change that drops one uses error_if_incomplete (a
+// failed charge is an error and nothing changes).
+const PAY_NOW_PENDING = 'pending_if_incomplete';
+const PAY_NOW_STRICT = 'error_if_incomplete';
+
+function hostedInvoiceUrl(stripeSub) {
+  const inv = stripeSub?.latest_invoice;
+  const url = inv && typeof inv === 'object' ? inv.hosted_invoice_url : null;
+  return typeof url === 'string' && /^https:\/\//i.test(url) ? url : null;
+}
+
+/** 402 PAYMENT_PENDING: the change waits for the open invoice. */
+function paymentPending(res, stripeSub) {
+  return res.status(402).json({
+    error: 'The payment did not go through, so nothing changed yet. Pay the invoice to finish the change.',
+    code: 'PAYMENT_PENDING',
+    invoiceUrl: hostedInvoiceUrl(stripeSub),
+  });
+}
+
+/** A Stripe card or payment error (402), as opposed to a server failure. */
+function isPaymentError(err) {
+  return Boolean(err && (err.type === 'StripeCardError' || err.statusCode === 402
+    || err.code === 'card_declined' || err.code === 'authentication_required'));
+}
+
+/** 402 PAYMENT_FAILED: Stripe refused the charge and applied nothing. */
+function paymentFailed(res) {
+  return res.status(402).json({
+    error: 'The payment did not go through, so nothing changed. Update your card and try again.',
+    code: 'PAYMENT_FAILED',
+  });
+}
+
+/** Re-read the subscription with its latest invoice (pending update check). */
+async function readPendingUpdate(stripeSubscriptionId) {
+  const live = await stripe.subscriptions.retrieve(stripeSubscriptionId, { expand: ['latest_invoice'] });
+  return live?.pending_update ? live : null;
+}
+
 /** Stable idempotency key per org, minute and request body (P5). */
 function checkoutIdempotencyKey(orgId, body, now = Date.now()) {
   const crypto = require('crypto');
@@ -815,47 +865,22 @@ const createCustomerPortal = async (req, res) => {
       return_url: `${await returnBaseUrl(req, orgId)}/settings/billing`,
     };
 
-    // If flow is 'subscription_update', go directly to plan switching
+    // P10 review fix: plan changes happen in the app only
+    // (POST /billing/change-plan). Stripe's plan picker lists whatever prices
+    // the Dashboard portal configuration holds, which still includes the v4.1
+    // prices ($99 Pro, Agency yearly), and it cannot change a subscription
+    // with add-on items. The plain portal (card, invoices) stays.
     if (flow === 'subscription_update') {
-      const activeSub = await Subscription.findOne({
+      const liveSub = await Subscription.findOne({
         organizationId: orgId,
-        status: { $in: ['active', 'trialing'] },
+        status: { $in: LIVE_STATUSES },
         stripeSubscriptionId: { $exists: true, $ne: null },
-      });
-
-      if (activeSub) {
-        // P10: Stripe's portal cannot change the plan of a subscription with
-        // more than one item (seats, extra clients). Those use the in-app
-        // change-plan flow (POST /billing/change-plan).
-        if ((activeSub.purchasedExtraSeats || 0) > 0 || (activeSub.purchasedExtraClients || 0) > 0) {
-          return res.status(409).json({
-            error: 'Change your plan here in the app. Your plan has add-ons the Stripe page cannot change.',
-            code: 'USE_CHANGE_PLAN',
-          });
-        }
-        // Release any pending schedule first — Stripe blocks flow_data when a schedule exists
-        try {
-          const stripeSub = await stripe.subscriptions.retrieve(activeSub.stripeSubscriptionId);
-          if ((stripeSub?.items?.data || []).length > 1) {
-            return res.status(409).json({
-              error: 'Change your plan here in the app. Your plan has add-ons the Stripe page cannot change.',
-              code: 'USE_CHANGE_PLAN',
-            });
-          }
-          if (stripeSub.schedule) {
-            await stripe.subscriptionSchedules.release(stripeSub.schedule);
-            console.log(`Released schedule ${stripeSub.schedule} before portal update flow`);
-          }
-        } catch (err) {
-          console.error('Failed to release schedule before portal:', err.message);
-        }
-
-        portalParams.flow_data = {
-          type: 'subscription_update',
-          subscription_update: {
-            subscription: activeSub.stripeSubscriptionId,
-          },
-        };
+      }).select('_id').lean();
+      if (liveSub) {
+        return res.status(409).json({
+          error: 'Change your plan on the Billing page.',
+          code: 'USE_CHANGE_PLAN',
+        });
       }
     }
 
@@ -1244,25 +1269,41 @@ const updateExtraSeats = async (req, res) => {
     }
 
     // Apply changes to Stripe subscription.
-    // 'always_invoice' charges immediately when adding/increasing seats,
-    // preventing free usage if the card later declines.
+    // 'always_invoice' charges immediately when adding/increasing seats, and
+    // pending_if_incomplete applies the increase only once that charge is
+    // paid (a declined card gets no seats; see PAY_NOW_PENDING).
     // Removals use 'create_prorations' (credit applied to next invoice).
-    if (qty > 0 && !sub.stripeExtraSeatItemId) {
-      // Create new subscription item — charge immediately
-      const item = await stripe.subscriptionItems.create({
-        subscription: sub.stripeSubscriptionId,
-        price: seatPriceId,
-        quantity: qty,
-        proration_behavior: 'always_invoice',
-      });
-      sub.stripeExtraSeatItemId = item.id;
-    } else if (qty > 0 && sub.stripeExtraSeatItemId) {
-      // Update existing subscription item — charge immediately if increasing
-      await stripe.subscriptionItems.update(sub.stripeExtraSeatItemId, {
-        quantity: qty,
-        proration_behavior: qty > (sub.purchasedExtraSeats || 0) ? 'always_invoice' : 'create_prorations',
-      });
-    } else if (qty === 0 && sub.stripeExtraSeatItemId) {
+    const seatIncrease = qty > (sub.purchasedExtraSeats || 0);
+    try {
+      if (qty > 0 && !sub.stripeExtraSeatItemId) {
+        // Create new subscription item — charge immediately
+        const item = await stripe.subscriptionItems.create({
+          subscription: sub.stripeSubscriptionId,
+          price: seatPriceId,
+          quantity: qty,
+          proration_behavior: 'always_invoice',
+          payment_behavior: PAY_NOW_PENDING,
+        });
+        const pending = await readPendingUpdate(sub.stripeSubscriptionId);
+        if (pending) return paymentPending(res, pending);
+        sub.stripeExtraSeatItemId = item.id;
+      } else if (qty > 0 && sub.stripeExtraSeatItemId) {
+        // Update existing subscription item — charge immediately if increasing
+        await stripe.subscriptionItems.update(sub.stripeExtraSeatItemId, {
+          quantity: qty,
+          proration_behavior: seatIncrease ? 'always_invoice' : 'create_prorations',
+          ...(seatIncrease ? { payment_behavior: PAY_NOW_PENDING } : {}),
+        });
+        if (seatIncrease) {
+          const pending = await readPendingUpdate(sub.stripeSubscriptionId);
+          if (pending) return paymentPending(res, pending);
+        }
+      }
+    } catch (err) {
+      if (isPaymentError(err)) return paymentFailed(res);
+      throw err;
+    }
+    if (qty === 0 && sub.stripeExtraSeatItemId) {
       // Remove subscription item — credit on next invoice
       await stripe.subscriptionItems.del(sub.stripeExtraSeatItemId, {
         proration_behavior: 'create_prorations',
@@ -1365,22 +1406,37 @@ const updateExtraClients = async (req, res) => {
       if (!priceId) return pricesUnavailable(res, 'Extra clients');
     }
 
-    if (qty > 0 && !sub.stripeExtraClientItemId) {
-      const item = await stripe.subscriptionItems.create({
-        subscription: sub.stripeSubscriptionId,
-        price: priceId,
-        quantity: qty,
-        proration_behavior: 'always_invoice',
-      });
-      sub.stripeExtraClientItemId = item.id;
-    } else if (qty > 0 && sub.stripeExtraClientItemId) {
-      if (qty !== current) {
+    // An increase is charged now and applied only once paid (PAY_NOW_PENDING):
+    // a declined card gets no extra clients and nothing is written here.
+    try {
+      if (qty > 0 && !sub.stripeExtraClientItemId) {
+        const item = await stripe.subscriptionItems.create({
+          subscription: sub.stripeSubscriptionId,
+          price: priceId,
+          quantity: qty,
+          proration_behavior: 'always_invoice',
+          payment_behavior: PAY_NOW_PENDING,
+        });
+        const pending = await readPendingUpdate(sub.stripeSubscriptionId);
+        if (pending) return paymentPending(res, pending);
+        sub.stripeExtraClientItemId = item.id;
+      } else if (qty > 0 && sub.stripeExtraClientItemId && qty !== current) {
+        const increase = qty > current;
         await stripe.subscriptionItems.update(sub.stripeExtraClientItemId, {
           quantity: qty,
-          proration_behavior: qty > current ? 'always_invoice' : 'create_prorations',
+          proration_behavior: increase ? 'always_invoice' : 'create_prorations',
+          ...(increase ? { payment_behavior: PAY_NOW_PENDING } : {}),
         });
+        if (increase) {
+          const pending = await readPendingUpdate(sub.stripeSubscriptionId);
+          if (pending) return paymentPending(res, pending);
+        }
       }
-    } else if (qty === 0 && sub.stripeExtraClientItemId) {
+    } catch (err) {
+      if (isPaymentError(err)) return paymentFailed(res);
+      throw err;
+    }
+    if (qty === 0 && sub.stripeExtraClientItemId) {
       await stripe.subscriptionItems.del(sub.stripeExtraClientItemId, { proration_behavior: 'create_prorations' });
       sub.stripeExtraClientItemId = null;
     }
@@ -1482,11 +1538,29 @@ const changePlan = async (req, res) => {
 
     let effectiveAt = null;
     if (direction === 'upgrade') {
-      await stripe.subscriptions.update(sub.stripeSubscriptionId, {
-        items: updateItems,
-        proration_behavior: 'always_invoice',
-        metadata: meta,
-      });
+      // Charged now, applied only once paid (PAY_NOW_PENDING). Pending updates
+      // cannot delete an item, so an upgrade that drops one fails hard instead.
+      const dropsItem = updateItems.some((it) => it.deleted);
+      let updated;
+      try {
+        updated = await stripe.subscriptions.update(sub.stripeSubscriptionId, {
+          items: updateItems,
+          proration_behavior: 'always_invoice',
+          payment_behavior: dropsItem ? PAY_NOW_STRICT : PAY_NOW_PENDING,
+          expand: ['latest_invoice'],
+        });
+      } catch (err) {
+        if (isPaymentError(err)) return paymentFailed(res);
+        throw err;
+      }
+      if (updated?.pending_update) return paymentPending(res, updated);
+      // Metadata (Radar rules, P16) in its own call: pending updates do not
+      // take every parameter, and it must only change once the plan did.
+      try {
+        await stripe.subscriptions.update(sub.stripeSubscriptionId, { metadata: meta });
+      } catch (err) {
+        console.error(`[billing] plan metadata update failed for sub=${sub.stripeSubscriptionId}:`, err.message);
+      }
       effectiveAt = new Date();
     } else {
       const schedule = await stripe.subscriptionSchedules.create({ from_subscription: sub.stripeSubscriptionId });
@@ -1539,7 +1613,21 @@ const endTrial = async (req, res) => {
     if (!org) return;
     const sub = await Subscription.findOne({ organizationId: orgId, status: 'trialing', stripeSubscriptionId: { $ne: null } });
     if (!sub) return res.status(400).json({ error: 'There is no trial to end.', code: 'NO_TRIAL' });
-    await stripe.subscriptions.update(sub.stripeSubscriptionId, { trial_end: 'now', proration_behavior: 'none' });
+    // PAY_NOW_PENDING: a declined card keeps the trial running (the trial is
+    // not lost to a failed early charge, and no unpaid past_due starts).
+    let updated;
+    try {
+      updated = await stripe.subscriptions.update(sub.stripeSubscriptionId, {
+        trial_end: 'now',
+        proration_behavior: 'none',
+        payment_behavior: PAY_NOW_PENDING,
+        expand: ['latest_invoice'],
+      });
+    } catch (err) {
+      if (isPaymentError(err)) return paymentFailed(res);
+      throw err;
+    }
+    if (updated?.pending_update) return paymentPending(res, updated);
     auditBilling(req, org, 'billing.trial_ended_early');
     res.json({ message: 'Your trial ended. Your plan now has its full limits.' });
   } catch (error) {

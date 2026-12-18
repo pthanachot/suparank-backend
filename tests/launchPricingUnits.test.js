@@ -22,9 +22,9 @@ const { CREDIT_PACKS, PACKS_REQUIRE_PAID_TIER, getPackById } = require('../src/c
 const { buildPriceManifest, LEGACY_PRICE_IDS } = require('../src/config/stripeCatalog');
 const priceCatalog = require('../src/services/billing/priceCatalog');
 const stripePrices = require('../src/config/stripePrices');
-const { buildEffectiveConfig } = require('../src/services/tierService');
+const { buildEffectiveConfig, isPaidSubscription, paidStatusQuery } = require('../src/services/tierService');
 const planChange = require('../src/services/billing/planChange');
-const { refundAmountFor } = require('../src/services/billing/refundPolicy');
+const { refundAmountFor, allocateRefund, currentPeriodInvoices } = require('../src/services/billing/refundPolicy');
 const billingPolicy = require('../src/config/billingPolicy');
 
 const tier = (t) => TIERS.find((x) => x.tier === t);
@@ -199,6 +199,65 @@ describe('P4 price catalog resolver', () => {
   });
 });
 
+describe('review fix: a price id is never forgotten once it resolved (retired map)', () => {
+  const manifest = buildPriceManifest();
+  const KEY = 'sk_test_retired';
+
+  test('a re-resolve that moves a key to a new price retires the old id (role and plan kept, never sellable)', async () => {
+    const prices = manifest.map((m) => priceFor(m));
+    assert.equal(await priceCatalog.init({ stripe: fakeStripe({ prices }), env: { STRIPE_SECRET_KEY: KEY } }), true);
+    const oldPro = priceCatalog.priceIdFor('pro-monthly');
+    const oldClient = priceCatalog.priceIdFor('agency-extra-client-monthly');
+    const oldSeat = priceCatalog.priceIdFor('agency-extra-seat-monthly');
+    // The owner archived those prices and new ones took the lookup keys.
+    for (const p of prices) {
+      if ([oldPro, oldClient, oldSeat].includes(p.id)) p.id = `${p.id}_v2b`;
+    }
+    await priceCatalog.init({ stripe: fakeStripe({ prices }), env: { STRIPE_SECRET_KEY: KEY } });
+    assert.equal(priceCatalog.priceIdFor('pro-monthly'), `${oldPro}_v2b`);
+    assert.equal(priceCatalog.planForPriceId(oldPro), 'pro-monthly');
+    assert.equal(priceCatalog.isSellable(oldPro), false);
+    assert.equal(priceCatalog.addOnKindForPriceId(oldClient), 'extra-client');
+    assert.equal(stripePrices.EXTRA_SEAT_PRICE_SET.has(oldSeat), true);
+    assert.equal(stripePrices.PRICE_TO_PLAN[oldPro], 'pro-monthly');
+    assert.equal(priceCatalog.status().retired, 3);
+    // A third resolve still knows them.
+    await priceCatalog.init({ stripe: fakeStripe({ prices }), env: { STRIPE_SECRET_KEY: KEY } });
+    assert.equal(priceCatalog.planForPriceId(oldPro), 'pro-monthly');
+  });
+
+  test('ignored env overrides (old v4.1 ids) and retired env vars (Agency yearly) stay mapped, never sellable', async () => {
+    const pro = manifest.find((m) => m.key === 'pro-monthly');
+    const stripe = fakeStripe({
+      prices: manifest.map((m) => priceFor(m)),
+      retrieve: { price_old99: priceFor(pro, { id: 'price_old99', unit_amount: 9900 }) },
+    });
+    const env = {
+      STRIPE_SECRET_KEY: KEY,
+      STRIPE_PRO_MONTHLY_PRICE_ID: 'price_old99',
+      STRIPE_AGENCY_YEARLY_PRICE_ID: 'price_agency_yearly_env',
+      STRIPE_AGENCY_EXTRA_SEAT_YEARLY_PRICE_ID: 'price_agency_seat_yearly_env',
+    };
+    const { retired } = await priceCatalog.resolveAll({ stripe, env, mode: 'test' });
+    assert.deepEqual(retired.price_old99, { key: 'pro-monthly', role: 'plan', planId: 'pro-monthly', source: 'env-ignored' });
+    await priceCatalog.init({ stripe, env });
+    assert.equal(priceCatalog.planForPriceId('price_old99'), 'pro-monthly');
+    assert.equal(priceCatalog.isSellable('price_old99'), false);
+    assert.equal(priceCatalog.planForPriceId('price_agency_yearly_env'), 'agency-yearly');
+    assert.equal(priceCatalog.addOnKindForPriceId('price_agency_seat_yearly_env'), 'extra-seat');
+    assert.equal(priceCatalog.isKnownPriceId('price_never_seen'), false);
+  });
+
+  test('a mismatching price that holds a lookup key is retired, not dropped', async () => {
+    const prices = manifest.map((m) => priceFor(m));
+    prices.find((p) => p.lookup_key === 'suparank_v2_agency_monthly').unit_amount = 1;
+    const { resolved, retired } = await priceCatalog.resolveAll({ stripe: fakeStripe({ prices }), env: {}, mode: 'test', autoCreate: false });
+    assert.equal(resolved['agency-monthly'], undefined);
+    assert.equal(retired.price_agency_monthly.planId, 'agency-monthly');
+    assert.equal(retired.price_agency_monthly.source, 'lookup-mismatch');
+  });
+});
+
 describe('P4 catalog readers, legacy map and facade', () => {
   test('not ready: waitReady times out false; priceIdFor is null', async () => {
     assert.equal(priceCatalog.isReady(), false);
@@ -295,6 +354,36 @@ describe('K2 effective entitlement overlay', () => {
     assert.equal(p.maxWorkspaces, 3);
   });
 
+  test('review fix: a trial that never converted stays capped when its first charge fails (past_due)', () => {
+    const trial = { trialStartedAt: new Date('2026-12-01'), trialEndsAt: new Date('2026-12-15'), trialConvertedAt: null, purchasedExtraClients: 2 };
+    for (const status of ['past_due', 'incomplete', 'unpaid']) {
+      const cfg = buildEffectiveConfig(agency, { tier: 'agency', sub: { ...trial, status } });
+      assert.deepEqual(
+        [cfg.maxWorkspaces, cfg.maxArticlesPerMonth, cfg.maxAiTrackerDailyPrompts, cfg.creditsPerMonth, cfg.effective.extraClients],
+        [3, 10, 75, 1000, 0], status);
+    }
+    const active = buildEffectiveConfig(agency, { tier: 'agency', sub: { ...trial, status: 'active' } });
+    assert.equal(active.maxWorkspaces, 17, 'active: the first payment went through (full plan + extras)');
+    const converted = buildEffectiveConfig(agency, { tier: 'agency', sub: { ...trial, trialConvertedAt: new Date(), status: 'past_due' } });
+    assert.equal(converted.maxWorkspaces, 17, 'a converted subscription in dunning keeps the plan (D4)');
+  });
+
+  test('review fix: paid rule (D4) gives no past_due grace to a trial that never converted', () => {
+    const now = new Date('2026-12-20T00:00:00Z');
+    const recent = { status: 'past_due', pastDueSince: new Date('2026-12-19T00:00:00Z') };
+    assert.equal(isPaidSubscription(recent, now), true, 'an ordinary failed renewal keeps the grace');
+    assert.equal(isPaidSubscription({ ...recent, trialStartedAt: new Date('2026-12-05') }, now), false);
+    assert.equal(isPaidSubscription({ ...recent, trialEndsAt: new Date('2026-12-19') }, now), false);
+    assert.equal(isPaidSubscription({ ...recent, trialStartedAt: new Date('2026-12-05'), trialConvertedAt: new Date('2026-12-19') }, now), true);
+    assert.equal(isPaidSubscription({ status: 'trialing', trialStartedAt: new Date('2026-12-05') }, now), true);
+    const q = paidStatusQuery(now);
+    const pastDue = q.$or.find((b) => b.status === 'past_due');
+    assert.deepEqual(pastDue.$nor, [
+      { trialStartedAt: { $ne: null }, trialConvertedAt: null },
+      { trialEndsAt: { $ne: null }, trialConvertedAt: null },
+    ]);
+  });
+
   test('admin entitlementOverrides apply last (numbers and custom flags), above 40 clients too', () => {
     const cfg = buildEffectiveConfig(agency, {
       tier: 'agency',
@@ -373,6 +462,33 @@ describe('P12 refund by usage', () => {
     assert.equal(r.usage, 0.5);
     assert.equal(r.refundAmount, 64.5);
     assert.equal(refundAmountFor({ invoiceAmount: 129, articleShare: 1.4 }).refundAmount, 0, 'never below 0');
+  });
+
+  test('review fix: a yearly plan keeps the used share of ONE month (usage / 12), not of the whole year', () => {
+    const half = refundAmountFor({ invoiceAmount: 1290, creditShare: 0.5, periodMonths: 12 });
+    assert.equal(half.fullRefund, false);
+    assert.equal(half.usage, 0.5);
+    assert.equal(half.refundAmount, 1236.25, '1,290 x (1 - 0.5 / 12)');
+    assert.equal(refundAmountFor({ invoiceAmount: 1290, articleShare: 1, periodMonths: 12 }).refundAmount, 1182.5);
+    assert.equal(refundAmountFor({ invoiceAmount: 1290, articleShare: 0.1, periodMonths: 12 }).refundAmount, 1290, 'under 20% of the month: all of it');
+    assert.equal(refundAmountFor({ invoiceAmount: 129, creditShare: 0.5, periodMonths: 1 }).refundAmount, 64.5, 'monthly unchanged');
+  });
+
+  test('review fix: the refund covers every paid invoice of the period, split so the cents add up', () => {
+    const start = new Date('2026-12-01T00:00:00Z');
+    const paid = [
+      { invoiceId: 'in_prev', amount: 299, date: new Date('2026-11-01T00:00:00Z'), billingReason: 'subscription_create' },
+      { invoiceId: 'in_plan', amount: 299, date: new Date('2026-11-30T23:30:00Z'), billingReason: 'subscription_cycle' },
+      { invoiceId: 'in_client', amount: 12.26, date: new Date('2026-12-05T00:00:00Z'), billingReason: 'subscription_update' },
+    ];
+    const period = currentPeriodInvoices(paid, start);
+    assert.deepEqual(period.map((p) => p.invoiceId), ['in_plan', 'in_client'], 'the renewal drafted just before the boundary counts');
+    const parts = allocateRefund(period, 155.63);
+    assert.equal(Math.round(parts.reduce((s, p) => s + p.refundAmount, 0) * 100), 15563);
+    assert.ok(parts[0].refundAmount > parts[1].refundAmount);
+    const full = allocateRefund(period, 311.26);
+    assert.deepEqual(full.map((p) => p.refundAmount), [299, 12.26]);
+    assert.deepEqual(currentPeriodInvoices(paid, null).map((p) => p.invoiceId), ['in_plan'], 'no period start: the newest PLAN invoice');
   });
 
   test('policy constants', () => {

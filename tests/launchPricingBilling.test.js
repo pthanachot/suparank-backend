@@ -42,23 +42,31 @@ function resetStripe() {
     schedUpdated: [],
     schedReleased: [],
     refunds: [],
+    refundLists: {},
     customersUpdated: [],
     pm: {},
     charges: {},
+    // Review fix tests: what a charge-now call does (null = paid at once).
+    updateResult: null, // (id, params) => subscription | throws
+    pendingAfterItems: null, // subscription returned by the re-read after an item change
+    itemError: null, // error thrown by subscriptionItems.create/update
   });
 }
 resetStripe();
 class FakeStripe {
   constructor() {
     this.subscriptions = {
-      retrieve: async (id) => (S.retrieve ? S.retrieve(id) : { id, status: 'active', items: { data: [] } }),
+      retrieve: async (id, opts) => {
+        if (S.pendingAfterItems && opts?.expand?.includes('latest_invoice')) return S.pendingAfterItems;
+        return S.retrieve ? S.retrieve(id) : { id, status: 'active', items: { data: [] } };
+      },
       list: async () => ({ data: S.list }),
-      update: async (id, p) => { S.subUpdates.push({ id, p }); return { id }; },
+      update: async (id, p) => { S.subUpdates.push({ id, p }); return S.updateResult ? S.updateResult(id, p) : { id }; },
       cancel: async (id, p) => { S.subCancels.push({ id, p }); return { id, status: 'canceled' }; },
     };
     this.subscriptionItems = {
-      create: async (p) => { S.itemsCreated.push(p); return { id: 'si_client_new' }; },
-      update: async (id, p) => { S.itemsUpdated.push({ id, p }); return { id }; },
+      create: async (p) => { S.itemsCreated.push(p); if (S.itemError) throw S.itemError; return { id: 'si_client_new' }; },
+      update: async (id, p) => { S.itemsUpdated.push({ id, p }); if (S.itemError) throw S.itemError; return { id }; },
       del: async (id, p) => { S.itemsDeleted.push({ id, p }); return { id }; },
     };
     this.subscriptionSchedules = {
@@ -78,7 +86,10 @@ class FakeStripe {
       },
     };
     this.billingPortal = { sessions: { create: async () => ({ url: 'https://stripe.test/portal' }) } };
-    this.refunds = { create: async (p, o) => { S.refunds.push({ p, o }); return { id: `re_${S.refunds.length}` }; } };
+    this.refunds = {
+      create: async (p, o) => { S.refunds.push({ p, o }); return { id: `re_${S.refunds.length}` }; },
+      list: async (p) => ({ data: S.refundLists[p.charge] || [] }),
+    };
     this.charges = { retrieve: async (id) => S.charges[id] || { id } };
     this.invoices = { retrieve: async (id) => ({ id, payments: { data: [{ payment: { payment_intent: 'pi_from_invoice' } }] } }) };
     this.webhooks = { constructEvent: (body) => body };
@@ -353,7 +364,13 @@ describe('P6 extra clients and the K2 overlay', () => {
 
     let r = await call(3);
     assert.equal(r.status, 200, JSON.stringify(r.body));
-    assert.deepEqual(S.itemsCreated[0], { subscription: (await Subscription.findOne({ organizationId: org._id })).stripeSubscriptionId, price: P('agency-extra-client-monthly'), quantity: 3, proration_behavior: 'always_invoice' });
+    assert.deepEqual(S.itemsCreated[0], {
+      subscription: (await Subscription.findOne({ organizationId: org._id })).stripeSubscriptionId,
+      price: P('agency-extra-client-monthly'),
+      quantity: 3,
+      proration_behavior: 'always_invoice',
+      payment_behavior: 'pending_if_incomplete',
+    });
     assert.equal(r.body.effectiveMaxWorkspaces, 18);
     let { config } = await tierService.getOrgTierConfig(org._id);
     assert.equal(config.maxWorkspaces, 18);
@@ -362,8 +379,10 @@ describe('P6 extra clients and the K2 overlay', () => {
 
     r = await call(5);
     assert.equal(S.itemsUpdated[0].p.proration_behavior, 'always_invoice');
+    assert.equal(S.itemsUpdated[0].p.payment_behavior, 'pending_if_incomplete', 'an increase applies only once paid');
     r = await call(1);
     assert.equal(S.itemsUpdated[1].p.proration_behavior, 'create_prorations');
+    assert.equal(S.itemsUpdated[1].p.payment_behavior, undefined, 'a decrease charges nothing');
     r = await call(0);
     assert.equal(S.itemsDeleted[0].p.proration_behavior, 'create_prorations');
     ({ config } = await tierService.getOrgTierConfig(org._id));
@@ -492,11 +511,124 @@ describe('P10 change plan in-app', () => {
     assert.equal(r.body.direction, 'upgrade');
     const u = S.subUpdates[0].p;
     assert.equal(u.proration_behavior, 'always_invoice');
+    assert.equal(u.payment_behavior, 'pending_if_incomplete', 'applied only once the proration is paid');
+    assert.deepEqual(u.expand, ['latest_invoice']);
+    assert.equal(u.metadata, undefined, 'metadata goes in its own call');
     assert.deepEqual(u.items, [
       { id: 'si_plan', price: P('agency-monthly') },
       { id: 'si_seat', price: P('agency-extra-seat-monthly'), quantity: 2 },
     ]);
-    assert.equal(u.metadata.tier, 'agency');
+    assert.deepEqual(S.subUpdates[1].p, { metadata: { tier: 'agency', plan: 'agency', interval: 'month' } });
+  });
+
+  test('review fix: a declined upgrade stays pending (402 PAYMENT_PENDING with the invoice link); nothing else changes', async () => {
+    const { user, org } = await owner();
+    const sub = await paidSub(org, { planId: 'standard-monthly' });
+    S.retrieve = () => stripeSubOf(sub, { items: [{ id: 'si_plan', price: { id: P('standard-monthly') }, quantity: 1 }] });
+    S.updateResult = (id) => ({
+      id, status: 'active',
+      pending_update: { expires_at: Math.floor(Date.now() / 1000) + 23 * 3600, subscription_items: [{ id: 'si_plan', price: P('agency-monthly') }] },
+      latest_invoice: { id: 'in_pending', hosted_invoice_url: 'https://invoice.stripe.com/i/in_pending' },
+    });
+    const r = await run(billingController.changePlan, asOwner(user, { body: { orgId: String(org._id), plan: 'agency', interval: 'month' } }));
+    assert.equal(r.status, 402, JSON.stringify(r.body));
+    assert.equal(r.body.code, 'PAYMENT_PENDING');
+    assert.equal(r.body.invoiceUrl, 'https://invoice.stripe.com/i/in_pending');
+    assert.equal(S.subUpdates.length, 1, 'no metadata change while the plan did not change');
+    assert.equal((await Subscription.findById(sub._id).lean()).planId, 'standard-monthly');
+
+    // A card error that Stripe raises instead (error_if_incomplete path).
+    S.updateResult = () => { throw Object.assign(new Error('Your card was declined.'), { type: 'StripeCardError', statusCode: 402, code: 'card_declined' }); };
+    const r2 = await run(billingController.changePlan, asOwner(user, { body: { orgId: String(org._id), plan: 'pro', interval: 'month' } }));
+    assert.equal(r2.status, 402);
+    assert.equal(r2.body.code, 'PAYMENT_FAILED');
+  });
+
+  test('review fix: an upgrade that drops an item uses error_if_incomplete (pending updates cannot delete items)', async () => {
+    const { user, org } = await owner();
+    const sub = await paidSub(org, { planId: 'standard-monthly', purchasedExtraSeats: 1 });
+    // A legacy seat line on Standard (no seats on v2 Standard): dropped by a move to Standard yearly.
+    S.retrieve = () => stripeSubOf(sub, {
+      items: [
+        { id: 'si_plan', price: { id: P('standard-monthly') }, quantity: 1 },
+        { id: 'si_seat', price: { id: 'price_1TWnQNPViW8Lznb8af18ejPg' }, quantity: 1 },
+      ],
+    });
+    const r = await run(billingController.changePlan, asOwner(user, { body: { orgId: String(org._id), plan: 'standard', interval: 'year' } }));
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(S.subUpdates[0].p.payment_behavior, 'error_if_incomplete');
+    assert.ok(S.subUpdates[0].p.items.some((it) => it.deleted));
+  });
+
+  test('review fix: extra clients and seats bought with a declined card stay pending; the row is unchanged', async () => {
+    const { user, org } = await owner();
+    const sub = await paidSub(org);
+    S.pendingAfterItems = {
+      id: sub.stripeSubscriptionId, status: 'active',
+      pending_update: { subscription_items: [{ price: P('agency-extra-client-monthly'), quantity: 2 }] },
+      latest_invoice: { id: 'in_p2', hosted_invoice_url: 'https://invoice.stripe.com/i/in_p2' },
+    };
+    let r = await run(billingController.updateExtraClients, asOwner(user, { body: { orgId: String(org._id), quantity: 2 } }));
+    assert.equal(r.status, 402, JSON.stringify(r.body));
+    assert.equal(r.body.code, 'PAYMENT_PENDING');
+    assert.equal(r.body.invoiceUrl, 'https://invoice.stripe.com/i/in_p2');
+    let row = await Subscription.findById(sub._id).lean();
+    assert.equal(row.purchasedExtraClients, 0);
+    assert.equal(row.stripeExtraClientItemId, null);
+    assert.equal(row.extraClientsUpdatedAt, null, 'no 30 s guard: the webhook syncs the item once paid');
+    const { config } = await tierService.getOrgTierConfig(org._id);
+    assert.equal(config.maxWorkspaces, 15);
+
+    r = await run(billingController.updateExtraSeats, asOwner(user, { body: { orgId: String(org._id), quantity: 1 } }));
+    assert.equal(r.status, 402);
+    assert.equal(S.itemsCreated.at(-1).payment_behavior, 'pending_if_incomplete');
+    row = await Subscription.findById(sub._id).lean();
+    assert.equal(row.purchasedExtraSeats, 0);
+
+    S.pendingAfterItems = null;
+    S.itemError = Object.assign(new Error('Your card was declined.'), { type: 'StripeCardError', statusCode: 402 });
+    r = await run(billingController.updateExtraClients, asOwner(user, { body: { orgId: String(org._id), quantity: 2 } }));
+    assert.equal(r.status, 402);
+    assert.equal(r.body.code, 'PAYMENT_FAILED');
+  });
+
+  test('review fix: end trial now waits for the payment; a declined card keeps the trial', async () => {
+    const { user, org } = await owner();
+    const sub = await paidSub(org, { status: 'trialing', trialStartedAt: new Date(), trialEndsAt: new Date(Date.now() + 10 * DAY) });
+    S.updateResult = (id) => ({ id, status: 'trialing', pending_update: { trial_end: Math.floor(Date.now() / 1000) }, latest_invoice: { hosted_invoice_url: 'https://invoice.stripe.com/i/t' } });
+    let r = await run(billingController.endTrial, asOwner(user, { body: { orgId: String(org._id) } }));
+    assert.equal(r.status, 402);
+    assert.equal(r.body.code, 'PAYMENT_PENDING');
+    assert.deepEqual(S.subUpdates[0], {
+      id: sub.stripeSubscriptionId,
+      p: { trial_end: 'now', proration_behavior: 'none', payment_behavior: 'pending_if_incomplete', expand: ['latest_invoice'] },
+    });
+    S.updateResult = null;
+    r = await run(billingController.endTrial, asOwner(user, { body: { orgId: String(org._id) } }));
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+  });
+
+  test('review fix: a plan change Stripe applied without payment (past_due) grants no credits and alerts', async () => {
+    const { org } = await owner();
+    const sub = await paidSub(org, { planId: 'standard-monthly' });
+    const before = await Credit.findOne({ organizationId: org._id }).lean();
+    const r = await hook({
+      type: 'customer.subscription.updated',
+      data: { object: stripeSubOf(sub, { status: 'past_due', items: [{ id: 'si_plan', price: { id: P('agency-monthly') }, quantity: 1 }] }) },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const after = await Credit.findOne({ organizationId: org._id }).lean();
+    assert.equal(after?.subscriptionCredits || 0, before?.subscriptionCredits || 0, 'no Agency credits for an unpaid change');
+
+    // Control: the same change, paid (active), grants the pro-rated Agency credits.
+    const paid = await owner('Paid');
+    const sub2 = await paidSub(paid.org, { planId: 'standard-monthly' });
+    await hook({
+      type: 'customer.subscription.updated',
+      data: { object: stripeSubOf(sub2, { status: 'active', items: [{ id: 'si_plan', price: { id: P('agency-monthly') }, quantity: 1 }] }) },
+    });
+    const granted = await Credit.findOne({ organizationId: paid.org._id }).lean();
+    assert.ok((granted?.subscriptionCredits || 0) > 0, 'a paid plan change grants credits');
   });
 
   test('downgrade Agency -> Pro at the period end by schedule; the extra-client item is dropped in the next phase', async () => {
@@ -533,12 +665,23 @@ describe('P10 change plan in-app', () => {
     assert.equal((await call({ plan: 'pro', interval: 'month' })).body.code, 'TRIAL_ACTIVE');
   });
 
-  test('the Stripe portal plan switch is refused for a multi-item subscription (USE_CHANGE_PLAN)', async () => {
+  test('review fix: the Stripe portal plan switch is refused for every subscription (USE_CHANGE_PLAN); the plain portal opens', async () => {
     const { user, org } = await owner();
     await paidSub(org, { purchasedExtraClients: 1 });
-    const r = await run(billingController.createCustomerPortal, asOwner(user, { body: { orgId: String(org._id), flow: 'subscription_update' } }));
+    const portal = (body) => run(billingController.createCustomerPortal, asOwner(user, { body: { orgId: String(org._id), ...body } }));
+    let r = await portal({ flow: 'subscription_update' });
     assert.equal(r.status, 409);
     assert.equal(r.body.code, 'USE_CHANGE_PLAN');
+
+    const single = await owner('Single');
+    await paidSub(single.org, { planId: 'standard-monthly' });
+    r = await run(billingController.createCustomerPortal, asOwner(single.user, { body: { orgId: String(single.org._id), flow: 'subscription_update' } }));
+    assert.equal(r.status, 409, 'a single-item subscription too: the portal would list the v4.1 prices');
+    assert.equal(r.body.code, 'USE_CHANGE_PLAN');
+
+    r = await portal({});
+    assert.equal(r.status, 200);
+    assert.equal(r.body.url, 'https://stripe.test/portal');
   });
 });
 
@@ -609,6 +752,45 @@ describe('webhooks: trial, founding, extra-client sync', () => {
     assert.equal((await UsageTracker.findOne({ organizationId: org._id, period }).lean()).articlesCreated, 0);
   });
 
+  test('review fix: trial -> past_due (first charge failed) drops to Free at once; paying later converts the trial', async () => {
+    const { user, org } = await owner();
+    const sub = await paidSub(org, {
+      status: 'trialing', planId: 'agency-monthly',
+      trialStartedAt: new Date(Date.now() - 14 * DAY), trialEndsAt: new Date(),
+    });
+    let { tier, config } = await tierService.getOrgTierConfig(org._id);
+    assert.equal(tier, 'agency');
+    assert.equal(config.maxWorkspaces, 3, 'trial caps');
+    const t0 = Math.floor(Date.now() / 1000);
+    let r = await hook({ type: 'customer.subscription.updated', created: t0, data: { object: stripeSubOf(sub, { status: 'past_due' }) } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    ({ tier, config } = await tierService.getOrgTierConfig(org._id));
+    assert.equal(tier, 'free', 'no dunning grace (and no full Agency) for a trial that never paid');
+    let row = await Subscription.findById(sub._id).lean();
+    assert.equal(row.status, 'past_due');
+    assert.equal(row.trialConvertedAt, null);
+    assert.equal(tierService.isPaidSubscription(row), false);
+    const page = await run(billingController.getSubscription, asOwner(user, { query: { orgId: String(org._id) } }));
+    assert.equal(page.body.paymentFailed, true);
+    assert.equal(page.body.paidAccess, false);
+
+    // The owner fixes the card and Stripe collects: past_due -> active converts.
+    await creditService.grantSubscriptionCredits(org._id, 1000, null);
+    r = await hook({ type: 'customer.subscription.updated', created: t0 + 10, data: { object: stripeSubOf(sub, { status: 'active' }) } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    row = await Subscription.findById(sub._id).lean();
+    assert.ok(row.trialConvertedAt instanceof Date, 'the first payment converts the trial');
+    ({ tier, config } = await tierService.getOrgTierConfig(org._id));
+    assert.equal(tier, 'agency');
+    assert.equal(config.maxWorkspaces, 15);
+    assert.equal((await Credit.findOne({ organizationId: org._id }).lean()).subscriptionCredits, 15000);
+
+    // Converted: a later failed renewal keeps the D4 grace.
+    await hook({ type: 'customer.subscription.updated', created: t0 + 20, data: { object: stripeSubOf(sub, { status: 'past_due' }) } });
+    ({ tier } = await tierService.getOrgTierConfig(org._id));
+    assert.equal(tier, 'agency');
+  });
+
   test('customer.subscription.trial_will_end emails the owner once per trial end', async () => {
     const { org } = await owner();
     const sub = await paidSub(org, { status: 'trialing', planId: 'pro-monthly' });
@@ -656,6 +838,132 @@ describe('webhooks: trial, founding, extra-client sync', () => {
     billingController._resetPriceCache();
     const prices = await run(billingController.getPrices, {});
     assert.equal(prices.body.founding.remaining, 48);
+  });
+
+  test('review fix: a trial checkout with founding claims no slot; the trial conversion claims it', async () => {
+    const { user, org } = await owner();
+    const now = Math.floor(Date.now() / 1000);
+    const meta = { organizationId: String(org._id), founding: '1', case_study: '1', trial: '1' };
+    S.retrieve = (id) => ({
+      id, status: 'trialing', trial_start: now, trial_end: now + 14 * 86400, metadata: meta,
+      current_period_start: now, current_period_end: now + 14 * 86400,
+      items: { data: [{ id: 'si_plan', price: { id: P('agency-monthly') }, quantity: 1 }] },
+    });
+    let r = await hook(checkoutEvent(org, user, 'sub_ft_1', { founding: '1', case_study: '1', trial: '1' }));
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(await FoundingSlot.countDocuments(), 0, 'an unpaid trial holds no slot');
+    let row = await Subscription.findOne({ organizationId: org._id }).lean();
+    assert.equal(row.foundingLock, null);
+
+    r = await hook({
+      type: 'customer.subscription.updated',
+      created: now + 5,
+      data: { object: stripeSubOf(row, { status: 'active', items: [{ id: 'si_plan', price: { id: P('agency-monthly') }, quantity: 1 }], extra: { metadata: meta } }) },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    row = await Subscription.findOne({ organizationId: org._id }).lean();
+    assert.equal(row.foundingLock.slot, 1, 'claimed with the first payment');
+    assert.equal(row.foundingLock.caseStudyAgreed, true);
+    assert.equal(row.foundingLock.planPriceId, P('agency-monthly'));
+    assert.equal(await FoundingSlot.countDocuments(), 1);
+  });
+
+  test('review fix: a founding slot held by a never-paid trial is released when it ends; a paid one is kept', async () => {
+    const lockedUntil = new Date(Date.now() + 700 * DAY);
+    const a = await owner('Unpaid');
+    const unpaid = await paidSub(a.org, {
+      status: 'trialing', trialStartedAt: new Date(), trialEndsAt: new Date(Date.now() + 10 * DAY),
+      foundingLock: { slot: 1, lockedUntil },
+    });
+    await FoundingSlot.create({ slot: 1, organizationId: a.org._id, lockedUntil });
+    const b = await owner('Paid');
+    const paidRow = await paidSub(b.org, { foundingLock: { slot: 2, lockedUntil } });
+    await FoundingSlot.create({ slot: 2, organizationId: b.org._id, lockedUntil });
+
+    await hook({ type: 'customer.subscription.deleted', data: { object: stripeSubOf(unpaid, { status: 'canceled' }) } });
+    await hook({ type: 'customer.subscription.deleted', data: { object: stripeSubOf(paidRow, { status: 'canceled' }) } });
+    assert.deepEqual((await FoundingSlot.find().lean()).map((s) => s.slot), [2]);
+    assert.equal((await Subscription.findById(unpaid._id).lean()).foundingLock, null);
+    billingController._resetPriceCache();
+    assert.equal((await run(billingController.getPrices, {})).body.founding.remaining, 49);
+  });
+
+  test('review fix: a new subscription taking the row drops the old founding lock and trial dates', async () => {
+    const { user, org } = await owner();
+    await paidSub(org, {
+      stripeSubscriptionId: 'sub_old_ended', status: 'canceled',
+      trialStartedAt: new Date(Date.now() - 40 * DAY), trialEndsAt: new Date(Date.now() - 26 * DAY),
+      foundingLock: { slot: 3, lockedUntil: new Date(Date.now() + 600 * DAY) },
+    });
+    S.retrieve = (id) => ({ id, status: 'active', items: { data: [{ id: 'si_plan', price: { id: P('pro-monthly') }, quantity: 1 }] } });
+    const r = await hook(checkoutEvent(org, user, 'sub_new_paid'));
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const row = await Subscription.findOne({ organizationId: org._id }).lean();
+    assert.equal(row.stripeSubscriptionId, 'sub_new_paid');
+    assert.equal(row.foundingLock, null);
+    assert.equal(row.trialStartedAt, null);
+    assert.equal(row.trialEndsAt, null);
+    assert.equal(tierService.isUnconvertedTrial(row), false);
+  });
+
+  test('review fix: an item whose price the app does not know keeps the stored seats and clients', async () => {
+    const { org } = await owner();
+    const sub = await paidSub(org, { purchasedExtraClients: 4, stripeExtraClientItemId: 'si_client', purchasedExtraSeats: 2, stripeExtraSeatItemId: 'si_seat' });
+    const r = await hook({
+      type: 'customer.subscription.updated',
+      data: {
+        object: stripeSubOf(sub, {
+          items: [
+            { id: 'si_plan', price: { id: P('agency-monthly') }, quantity: 1 },
+            { id: 'si_client', price: { id: 'price_mystery_client' }, quantity: 4 },
+            { id: 'si_seat', price: { id: 'price_mystery_seat' }, quantity: 2 },
+          ],
+        }),
+      },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const row = await Subscription.findById(sub._id).lean();
+    assert.equal(row.purchasedExtraClients, 4, 'not zeroed on a guess');
+    assert.equal(row.purchasedExtraSeats, 2);
+  });
+
+  test('review fix: an unknown checkout price answers 500 and is not recorded, so Stripe retries', async () => {
+    const ProcessedWebhookEvent = require('../src/models/ProcessedWebhookEvent');
+    const { user, org } = await owner();
+    S.retrieve = (id) => ({ id, status: 'active', items: { data: [{ id: 'si_plan', price: { id: 'price_mystery_plan' }, quantity: 1 }] } });
+    const r = await run(webhookController.handleWebhook, {
+      headers: { 'stripe-signature': 'x' },
+      body: { id: 'evt_unknown_price', ...checkoutEvent(org, user, 'sub_mystery') },
+    });
+    assert.equal(r.status, 500);
+    assert.equal(await ProcessedWebhookEvent.countDocuments({ eventId: 'evt_unknown_price' }), 0);
+    assert.equal(await Subscription.countDocuments({ organizationId: org._id }), 0);
+  });
+
+  test('review fix: the retired price map is persisted, so a restart still maps a replaced price', async () => {
+    const StripePriceCatalog = require('../src/models/StripePriceCatalog');
+    const { buildPriceManifest } = require('../src/config/stripeCatalog');
+    const manifest = buildPriceManifest();
+    const prices = manifest.map((m) => ({
+      id: `price_db_${m.key.replace(/-/g, '_')}`, lookup_key: m.lookupKey, unit_amount: m.unitAmount, currency: 'usd',
+      recurring: m.interval ? { interval: m.interval } : null, livemode: false, active: true,
+    }));
+    const fake = { prices: { list: async (p) => ({ data: prices.filter((x) => p.lookup_keys.includes(x.lookup_key)) }), retrieve: async () => { throw Object.assign(new Error('nope'), { statusCode: 404 }); } } };
+    const env = { STRIPE_SECRET_KEY: 'sk_test_launch' };
+    priceCatalog._resetForTests();
+    await priceCatalog.init({ stripe: fake, env });
+    const oldClient = priceCatalog.priceIdFor('agency-extra-client-monthly');
+    prices.find((p) => p.id === oldClient).id = 'price_db_client_new';
+    await priceCatalog.init({ stripe: fake, env });
+    assert.equal(priceCatalog.addOnKindForPriceId(oldClient), 'extra-client');
+    const doc = await StripePriceCatalog.findOne({ mode: 'test' }).lean();
+    assert.equal(doc.retired[oldClient].role, 'extra-client');
+
+    priceCatalog._resetForTests(); // a restart: memory is gone
+    await priceCatalog.init({ stripe: fake, env });
+    assert.equal(priceCatalog.priceIdFor('agency-extra-client-monthly'), 'price_db_client_new');
+    assert.equal(priceCatalog.addOnKindForPriceId(oldClient), 'extra-client', 'still mapped after the restart');
+    assert.equal(priceCatalog.isSellable(oldClient), false);
   });
 
   test('invoice.payment_succeeded stores the payment intent (basil invoice.payments shape)', async () => {
@@ -713,6 +1021,25 @@ describe('refunds, disputes, fraud warnings, pack clawback', () => {
     assert.equal(row.paymentHistory[0].amountRefunded, 299);
     assert.equal(row.refunds[0].refundId, 're_9');
     assert.equal(row.refunds[0].reason, 'usage_policy');
+  });
+
+  test('review fix: charge.refunded lists the refunds (the payload has none) and records each once', async () => {
+    const { org } = await owner();
+    const sub = await paidSub(org, {
+      paymentHistory: [{ invoiceId: 'in_7', amount: 299, status: 'paid', paymentIntentId: 'pi_7', date: new Date() }],
+    });
+    S.refundLists.ch_7 = [
+      { id: 're_dash', amount: 10000, currency: 'usd', status: 'succeeded', metadata: {} },
+      { id: 're_two', amount: 5000, currency: 'usd', status: 'succeeded', metadata: {} },
+      { id: 're_failed', amount: 100, currency: 'usd', status: 'failed', metadata: {} },
+    ];
+    const charge = { id: 'ch_7', payment_intent: 'pi_7', customer: sub.stripeCustomerId, amount: 29900, amount_refunded: 15000, refunded: false, currency: 'usd' };
+    await hook({ type: 'charge.refunded', data: { object: charge } });
+    await hook({ type: 'charge.refunded', data: { object: charge } });
+    const row = await Subscription.findById(sub._id).lean();
+    assert.deepEqual(row.refunds.map((r) => [r.refundId, r.amount, r.reason]), [['re_dash', 100, 'stripe'], ['re_two', 50, 'stripe']]);
+    assert.equal(row.paymentHistory[0].amountRefunded, 150);
+    assert.equal(row.paymentHistory[0].status, 'paid', 'a partial refund leaves the payment paid');
   });
 
   test('a dispute flags the account; an early fraud warning refunds in full and cancels at once', async () => {
@@ -786,6 +1113,49 @@ describe('P12 refund by usage: preview and admin execute', () => {
     r = await run(adminController.refundSubscription, req({ confirm: true }));
     assert.equal(r.status, 409);
     assert.equal(r.body.code, 'ALREADY_REFUNDED');
+  });
+
+  test('review fix: a later proration does not shrink the refund; the plan and the proration are refunded, one refund each', async () => {
+    const { user, org } = await owner();
+    const sub = await paidSub(org, {
+      currentPeriodStart: new Date(Date.now() - 5 * DAY),
+      paymentHistory: [
+        { invoiceId: 'in_plan', amount: 299, status: 'paid', paymentIntentId: 'pi_plan', date: new Date(Date.now() - 5 * DAY), billingReason: 'subscription_create' },
+        { invoiceId: 'in_client', amount: 12.26, status: 'paid', paymentIntentId: 'pi_client', date: new Date(Date.now() - DAY), billingReason: 'subscription_update' },
+      ],
+    });
+    const p = await run(billingController.getRefundPreview, asOwner(user, { query: { orgId: String(org._id) } }));
+    assert.equal(p.body.fullRefund, true);
+    assert.equal(p.body.refundAmount, 311.26);
+    assert.equal(p.body.paidThisPeriod, 311.26);
+    assert.equal(p.body.invoice.invoiceId, 'in_plan', 'the plan invoice, not the newest one');
+
+    const req = (body) => ({ params: { subId: String(sub._id) }, body, user: { userId: new mongoose.Types.ObjectId() }, headers: {}, ip: '127.0.0.1' });
+    const r = await run(adminController.refundSubscription, req({ confirm: true }));
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.deepEqual(S.refunds.map((x) => [x.p.payment_intent, x.p.amount]), [['pi_plan', 29900], ['pi_client', 1226]]);
+    assert.deepEqual(S.refunds.map((x) => x.o.idempotencyKey), [`usage-refund-${sub._id}-in_plan`, `usage-refund-${sub._id}-in_client`]);
+    assert.equal(S.subCancels.length, 1);
+    const row = await Subscription.findById(sub._id).lean();
+    assert.equal(row.refunds.length, 2);
+    assert.ok(row.refunds.every((x) => x.reason === 'usage_policy'));
+  });
+
+  test('review fix: on a yearly plan the used share of one month is kept (1,290 x (1 - 0.5 / 12))', async () => {
+    const { user, org } = await owner();
+    await paidSub(org, {
+      planId: 'pro-yearly',
+      currentPeriodStart: new Date(Date.now() - 5 * DAY),
+      currentPeriodEnd: new Date(Date.now() + 360 * DAY),
+      paymentHistory: [{ invoiceId: 'in_y', amount: 1290, status: 'paid', paymentIntentId: 'pi_y', date: new Date(Date.now() - 5 * DAY), billingReason: 'subscription_create' }],
+    });
+    const CreditTransaction = require('../src/models/CreditTransaction');
+    await CreditTransaction.create({ organizationId: org._id, type: 'deduction', amount: -3000, pool: 'subscription', status: 'confirmed' });
+    const p = await run(billingController.getRefundPreview, asOwner(user, { query: { orgId: String(org._id) } }));
+    assert.equal(p.body.usage.share, 0.5, 'half of one month of Pro credits (6,000)');
+    assert.equal(p.body.usage.periodMonths, 12);
+    assert.equal(p.body.fullRefund, false);
+    assert.equal(p.body.refundAmount, 1236.25);
   });
 });
 

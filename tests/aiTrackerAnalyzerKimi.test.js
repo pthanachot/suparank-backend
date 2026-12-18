@@ -22,7 +22,7 @@ function orResponse(content, { finish = 'stop', pIn = 800, pOut = 60 } = {}) {
     ok: true,
     status: 200,
     json: async () => ({
-      model: 'moonshotai/kimi-k2-0905',
+      model: 'moonshotai/kimi-k2.5',
       choices: [{ message: { content }, finish_reason: finish }],
       usage: { prompt_tokens: pIn, completion_tokens: pOut },
     }),
@@ -61,7 +61,7 @@ describe('Phase 3: Kimi/OpenRouter tracker analyzer', () => {
     // Request shape — the actual swap under test.
     assert.equal(lastReq.url, 'https://openrouter.ai/api/v1/chat/completions');
     const body = JSON.parse(lastReq.opts.body);
-    assert.equal(body.model, 'moonshotai/kimi-k2-0905');
+    assert.equal(body.model, 'moonshotai/kimi-k2.5'); // auditModels default since 2026-12 (k2-0905 retired)
     assert.equal(body.temperature, 0);
     assert.match(lastReq.opts.headers.Authorization, /^Bearer /);
 

@@ -209,12 +209,41 @@ test('streamAudit: records audit row from the include_usage final chunk', async 
   assert.equal(rows.length, 1);
   const row = rows[0];
   assert.equal(row.action, 'audit');
-  assert.equal(row.model, 'moonshotai/kimi-k2-0905');
+  assert.equal(row.model, 'moonshotai/kimi-k2.5');
   assert.equal(row.tokensIn, 1234);
   assert.equal(row.tokensOut, 567);
   assert.equal(row.organizationId, 'org1');
   assert.equal(row.tier, 'professional');
   assert.ok(row.costUsd > 0);
+  // Kimi K2.5 list price: 1234/1e6*0.50 + 567/1e6*2.50 (no usage.cost sent).
+  assert.ok(Math.abs(row.costUsd - (1234 * 0.50 + 567 * 2.50) / 1e6) < 1e-12, `costUsd ${row.costUsd}`);
+  // Models lane (SPEC M3): reasoning off for the Kimi list.
+  assert.deepEqual(capturedBody.reasoning, { enabled: false });
+});
+
+// SPEC M7 (models lane): OpenRouter's own usage.cost is booked verbatim when
+// the final chunk carries it (an Azure-routed Kimi bills above list price).
+test('streamAudit: books OpenRouter usage.cost when the usage chunk carries it', async () => {
+  process.env.OPENROUTER_API_KEY = 'test';
+  global.fetch = async () => sseResponse([
+    `data: ${JSON.stringify({ model: 'moonshotai/kimi-k2.5', choices: [{ delta: { content: JSON.stringify({ overallScore: 80, summary: 'ok', criteria: [] }) } }] })}\n\n`,
+    'data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":1000,"cost":0.0036}}\n\n',
+    'data: [DONE]\n\n',
+  ]);
+  const req = { on() {}, creditContext: { orgId: 'org1' }, user: { userId: 'u1' }, workspace: { _id: 'ws1' } };
+  const res = {
+    writeHead() {}, write() {}, end() {},
+    status(c) { this._c = c; return this; }, json(b) { this._b = b; return this; },
+  };
+  await streamAudit(req, res, {
+    prompt: 'audit this', contentHash: 'h2', contentId: { toString: () => 'c2' },
+    dbField: 'audits', errorPrefix: 'AI audit failed', tierQuota: null,
+  });
+  await settle();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].model, 'moonshotai/kimi-k2.5');
+  assert.equal(rows[0].costUsd, 0.0036, 'usage.cost wins over the 0.003 list price');
+  assert.equal(rows[0].unknownModel, false);
 });
 
 // ═══════════════════════════════════════════════════════════════════════

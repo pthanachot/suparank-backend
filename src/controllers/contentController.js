@@ -1582,7 +1582,7 @@ function extractCriteria(buffer) {
 // audit. Override with AUDIT_MODELS (comma separated, first is primary).
 // The list lives in services/auditModels so the AI Tracker analyzer (same key,
 // same model) degrades the same way.
-const { auditModels } = require('../services/auditModels');
+const { auditModels, auditReasoning, openRouterUsageCost } = require('../services/auditModels');
 // The key, and what a refusal of it means: the status to client code mapping
 // and the log line live there, shared with the AI Tracker analyzer.
 const { openRouterKey, keyDefect, explainProviderError, readUpstreamFailure } = require('../services/openRouter');
@@ -1669,6 +1669,9 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
       body: JSON.stringify({
         model: models[0],
         ...(models.length > 1 && { models }),
+        // Models lane (SPEC M3): Kimi K2.5/K2.6 think by default; nested
+        // OpenRouter reasoning off (left out for a mandatory-reasoning override).
+        ...auditReasoning(models),
         temperature: 0,
         stream: true,
         // include_usage → OpenRouter emits a final chunk carrying token counts
@@ -1744,6 +1747,8 @@ async function streamAudit(req, res, { prompt, contentHash, contentId, dbField, 
         model: answeredModel,
         tokensIn: usage?.prompt_tokens || 0,
         tokensOut: usage?.completion_tokens || 0,
+        // SPEC M7: OpenRouter's own charge when the usage chunk carries it.
+        costUsdOverride: openRouterUsageCost(usage),
         organizationId: orgId,
         workspaceId: req.workspace?._id || null,
         userId: req.user?.userId || null,

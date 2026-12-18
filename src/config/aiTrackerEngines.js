@@ -147,6 +147,77 @@ function trackerMarket(tracker = null) {
   return googleMarket(tracker);
 }
 
+// ─── Tracker 2.0 (T4, D7): per-engine cadence floors ────────────────────────
+// The fewest days between two asks of one engine for one prompt. A prompt's
+// engine is asked every max(prompt cadence, floor) days
+// (services/aiTrackerCadence). 1 = the engine follows the prompt's cadence.
+// Claude and Perplexity are API engines with a per-search fee: at most weekly;
+// on the days between, the scan carries their last answer forward
+// (services/aiTrackerCarry). Kept apart from PLATFORMS so the engine list and
+// the cadence change independently.
+const ENGINE_FLOOR_DAYS = Object.freeze({
+  chatgpt: 1,
+  gemini: 1,
+  claude: 7,
+  perplexity: 7,
+  ai_overview: 1,
+  ai_mode: 1,
+});
+const MAX_FLOOR_DAYS = 90;
+let floorCache = { raw: undefined, map: ENGINE_FLOOR_DAYS };
+
+/**
+ * The floors in effect: ENGINE_FLOOR_DAYS with the JSON override
+ * TRACKER_ENGINE_FLOOR_DAYS (e.g. {"claude":1,"perplexity":14}) applied. Only
+ * known engine ids with a WHOLE number from 1 to 90 are taken (a fractional
+ * floor would move anchors off the 03:00 grid); anything else (bad JSON
+ * included) keeps the default, with one warning per value. A floor longer
+ * than the carry max age is allowed (services/aiTrackerCarry keeps a carry
+ * for the pair's whole interval, aiTrackerCadence.carryMaxAgeDaysFor), with
+ * a warning so the owner knows carried answers get that old.
+ */
+function engineFloorDaysMap() {
+  const raw = process.env.TRACKER_ENGINE_FLOOR_DAYS;
+  if (raw === floorCache.raw) return floorCache.map;
+  let map = ENGINE_FLOOR_DAYS;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
+      const out = { ...ENGINE_FLOOR_DAYS };
+      for (const [id, value] of Object.entries(parsed)) {
+        const n = Number(value);
+        if (PLATFORM_IDS.includes(id) && Number.isInteger(n) && n >= 1 && n <= MAX_FLOOR_DAYS) {
+          out[id] = n;
+          if (n > carryMaxAgeDays()) console.warn(`[ai-tracker] TRACKER_ENGINE_FLOOR_DAYS: ${id}=${n} is longer than the carry max age (${carryMaxAgeDays()} days); its carried answers are kept for its whole interval`);
+        } else console.warn(`[ai-tracker] TRACKER_ENGINE_FLOOR_DAYS: ignored ${id}=${value} (a whole number of days from 1 to ${MAX_FLOOR_DAYS})`);
+      }
+      map = Object.freeze(out);
+    } catch (err) {
+      console.warn(`[ai-tracker] TRACKER_ENGINE_FLOOR_DAYS is not a JSON object (${err.message}); using the defaults`);
+    }
+  }
+  floorCache = { raw, map };
+  return map;
+}
+
+/** One engine's floor in days (1 for an unknown id). */
+function engineFloorDays(id) {
+  const v = engineFloorDaysMap()[id];
+  return Number.isFinite(v) && v >= 1 ? v : 1;
+}
+
+/**
+ * D6: the oldest carried answer a scan may show, in days
+ * (TRACKER_CARRY_MAX_AGE_DAYS, default 14). Older ones are dropped and the
+ * engine leaves the prompt's metrics until it is asked again.
+ */
+const CARRY_MAX_AGE_DAYS = 14;
+function carryMaxAgeDays() {
+  const n = Number(process.env.TRACKER_CARRY_MAX_AGE_DAYS);
+  return Number.isFinite(n) && n > 0 ? n : CARRY_MAX_AGE_DAYS;
+}
+
 module.exports = {
   // Tracker 2.0 engine sources (tracker2-engines lane)
   SCRAPER_PLATFORM_IDS,
@@ -163,4 +234,10 @@ module.exports = {
   googleMarket,
   googleCountryOf,
   googleEnginesSwitchedOff,
+  // Tracker 2.0 (T4): per-engine cadence and carry-forward.
+  ENGINE_FLOOR_DAYS,
+  engineFloorDaysMap,
+  engineFloorDays,
+  CARRY_MAX_AGE_DAYS,
+  carryMaxAgeDays,
 };

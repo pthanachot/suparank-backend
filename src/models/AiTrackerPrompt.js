@@ -25,6 +25,26 @@ const aiTrackerPromptSchema = new mongoose.Schema({
   frequency: { type: String, enum: ['Daily', 'Weekly', 'Bi-weekly', 'Monthly'], default: 'Weekly' },
   active: { type: Boolean, default: true },
   lastScannedAt: { type: Date, default: null },
+  // Tracker 2.0 (T4): per-engine schedule (services/aiTrackerCadence), keyed
+  // by engine id. lastScannedAt = the engine's fixed-rate anchor;
+  // lastAnsweredAt / lastScanId = its last delivered answer, which scheduled
+  // scans carry forward on the days the engine is not asked
+  // (services/aiTrackerCarry). Absent on prompts from before Tracker 2.0 (the
+  // prompt's lastScannedAt then anchors every engine;
+  // scripts/migrations/2026-12-tracker2-engine-state.js seeds it). The
+  // prompt-level lastScannedAt above stays the prompt's own anchor.
+  engineState: {
+    type: Map,
+    of: new mongoose.Schema({
+      lastScannedAt: { type: Date, default: null },
+      lastAnsweredAt: { type: Date, default: null },
+      lastScanId: { type: mongoose.Schema.Types.ObjectId, default: null },
+      // Failed asks in a row while due (retried daily, at most 3 times;
+      // a delivery resets it).
+      failedAsks: { type: Number, default: undefined },
+    }, { _id: false }),
+    default: undefined,
+  },
 
   // Wave 1 (§4c-2): where the prompt text came from — 'suggested' when the
   // user accepted an AI-suggested prompt during setup, 'manual' otherwise.

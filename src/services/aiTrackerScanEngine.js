@@ -27,6 +27,9 @@ const fallbackBudget = require('./trackerFallbackBudget');
 // Google surfaces: the one "is this result scored" rule (not errored, not
 // noAnswer). aiTrackerVisibility has no requires, so there is no cycle.
 const { isMeasured } = require('./aiTrackerVisibility');
+// Tracker 2.0 (T4): carried entries for the engines a run does not ask.
+// aiTrackerCarry requires only config, so there is no cycle.
+const { appendCarried } = require('./aiTrackerCarry');
 
 /**
  * Record one tracker LLM call to the AI cost ledger (Phase 1). ctx is threaded
@@ -89,6 +92,9 @@ function recordTrackerCost(ctx, { model, engine, step, tokensIn = 0, tokensOut =
       ...(ctx.trigger && { trigger: ctx.trigger }),
       ...(Number.isFinite(ctx.promptCount) && { promptCount: ctx.promptCount }),
       ...(Number.isFinite(ctx.platformCount) && { platformCount: ctx.platformCount }),
+      // Tracker 2.0 (T4): engines asked on this run (< platformCount when the
+      // others were carried); trackerCostReport keeps such units out of 'full'.
+      ...(Number.isFinite(ctx.askedCount) && { askedCount: ctx.askedCount }),
       ...(freeQuotaEligible && { freeQuotaEligible: true }),
     },
   });
@@ -3740,13 +3746,16 @@ function createAnalyzerBarrier({ expectedOf, analyze, concurrency = batchConcurr
  * scan asks fewer (per-engine cadence), count only those here; a count that
  * is too high only delays that prompt's batch to flush() at the end.
  */
-function createPromptBatcher({ prompts, platforms, brandName, domain, apply }) {
+function createPromptBatcher({ prompts, platforms, brandName, domain, apply, isAsked = null }) {
   const counters = { batches: 0, perAnswer: 0 };
   const barrier = createAnalyzerBarrier({
     expectedOf: (key) => {
       const p = prompts.find((x) => x._id.toString() === key);
       const own = p && p.models && p.models.length > 0 ? p.models : null;
-      return own ? platforms.filter((x) => own.includes(x.id)).length : platforms.length;
+      const runsOn = own ? platforms.filter((x) => own.includes(x.id)) : platforms;
+      // Tracker 2.0 cadence: a not-due engine is carried, never asked, so it
+      // never reports; count only the engines asked on this run.
+      return typeof isAsked === 'function' && p ? runsOn.filter((x) => isAsked(x, p)).length : runsOn.length;
     },
     analyze: async (key, items) => {
       const query = items[0].query;
@@ -4279,9 +4288,15 @@ function aggregateCompetitors(results, ownBrand, { isExcluded = null } = {}) {
  * @param {Array} prompts - Array of AiTrackerPrompt documents (needs ._id, .prompt)
  * @param {Array} competitors - Array of AiTrackerCompetitor documents (needs ._id, .name, .isOwn)
  * @param {Function} onProgress - async callback(progressPercent, platformStatuses)
+ * @param {Object} [ctx] - cost-ledger context
+ * @param {Object} [cadence] - Tracker 2.0 (T4) per-engine cadence, from executeScan:
+ *   `plan`  Map promptId → engine ids to ask this run (a prompt not in it is
+ *           asked on every engine, as before); the others are skipped;
+ *   `carry` Map promptId → carried entries (services/aiTrackerCarry), appended
+ *           to the prompt's result before the competitor table is built.
  * @returns {Promise<{ results: Array, competitorResults: Array }>}
  */
-async function runScan(tracker, prompts, competitors, onProgress, ctx) {
+async function runScan(tracker, prompts, competitors, onProgress, ctx, { plan = null, carry = null } = {}) {
   // Phase 9 observability: wall-clock + analyzer-fallback rate per scan.
   // Fallback rate is the alert signal for "analyzer key dead / vendor down"
   // — the failure mode that silently degrades every metric (F3-13).
@@ -4356,6 +4371,12 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
     await onProgress(pct, buildPlatformStatuses());
   };
 
+  // Tracker 2.0 (T4): is this engine asked for this prompt on this run? Not
+  // when executeScan's plan leaves it out (not due: it is carried instead).
+  const isAsked = (platform, prompt) => {
+    const ask = plan && typeof plan.get === 'function' ? plan.get(String(prompt._id)) : null;
+    return !Array.isArray(ask) || ask.includes(platform.id);
+  };
   // Pricing launch (T5): each (prompt, engine) call gets its own cost ctx, so
   // every ledger row it writes carries the prompt (a refresh unit is runId +
   // promptId in services/trackerCostReport.js), the answer engine (analyzer
@@ -4366,8 +4387,12 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   const costCtxOf = (platform, prompt) => {
     if (!ctx) return ctx;
     const own = prompt.models && prompt.models.length > 0 ? prompt.models : null;
-    const asked = own ? availablePlatforms.filter((p) => own.includes(p.id)).length : availablePlatforms.length;
-    return { ...ctx, promptId: String(prompt._id), platform: platform.id, platformCount: asked };
+    const runsOn = availablePlatforms.filter((p) => !own || own.includes(p.id));
+    // Tracker 2.0 (T4): platformCount stays every engine the prompt runs on
+    // (the gate's "full refresh"); askedCount = those asked this run (carried
+    // ones are free), so the cost report can tell a carried run apart.
+    const askedCount = runsOn.filter((p) => isAsked(p, prompt)).length;
+    return { ...ctx, promptId: String(prompt._id), platform: platform.id, platformCount: runsOn.length, askedCount };
   };
 
   // Copy one answer's analysis onto its platform result (both analyzer modes).
@@ -4412,7 +4437,7 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   // per-prompt barrier (createPromptBatcher): one analyzer call per prompt
   // once its last engine reports. null (default per_answer): today's path.
   const batcher = batchAnalyzerReady()
-    ? createPromptBatcher({ prompts, platforms: availablePlatforms, brandName, domain: tracker.domain, apply: applyAnalysis })
+    ? createPromptBatcher({ prompts, platforms: availablePlatforms, brandName, domain: tracker.domain, apply: applyAnalysis, isAsked })
     : null;
 
   // `ctx` here is the per-call cost ctx (costCtxOf), shadowing runScan's.
@@ -4509,6 +4534,8 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
       console.error(`[ai-tracker] ${platform.id} failed for "${prompt.prompt.slice(0, 40)}": ${err.message}`);
       platformResult.error = true;
       batchItem = null;
+      // Tracker 2.0 (T4): a failure a retry cannot fix waits its full interval.
+      if (err && err.noRetry) platformResult.errorNoRetry = true;
     }
     // Batched mode: every asked engine reports the prompt once (null = no answer to analyze).
     if (batcher) batcher.report(prompt._id.toString(), batchItem);
@@ -4526,11 +4553,12 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   // (TRACKER_SCRAPER_MODE_SCHEDULED=priority) queues every ChatGPT / Gemini
   // app question of the run first; otherwise (default, and every manual
   // scan) this is an empty map and every answer is a live call.
-  // INTEGRATION (cadence lane): build these pairs from the same per-engine
-  // due plan the loop below asks, so no task is posted for a pair this scan skips.
+  // Built from the same per-engine due plan the loop below asks (isAsked), so
+  // no paid task is posted for a pair this scan skips (carried engines).
   const queuedScraperTasks = await prefetchScraperTasks(
     availablePlatforms.flatMap((platform) => prompts
       .filter((prompt) => !(prompt.models && prompt.models.length > 0 && !prompt.models.includes(platform.id)))
+      .filter((prompt) => isAsked(platform, prompt))
       .map((prompt) => ({ platformId: platform.id, prompt, ctx: costCtxOf(platform, prompt) }))),
     googleMarketOfScan, ctx,
   );
@@ -4538,6 +4566,13 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   // Each platform runs its prompts sequentially; platforms run in parallel.
   const platformPromises = availablePlatforms.map(async (platform) => {
     for (const prompt of prompts) {
+      // Tracker 2.0 (T4): a not-due engine is not asked; it counts as done at
+      // once (in prompt order, so promptStatesOf's prefix rule holds) and
+      // its last answer is carried below.
+      if (!isAsked(platform, prompt)) {
+        platformProgress.get(platform.id).completed++;
+        continue;
+      }
       await scanOnePromptOnPlatform(platform, prompt, costCtxOf(platform, prompt));
     }
     platformProgress.get(platform.id).status = 'completed';
@@ -4549,6 +4584,11 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
 
   // Collect all prompt results
   const results = Array.from(promptResultMap.values());
+
+  // Tracker 2.0 (T4): the not-asked engines' last answers join their prompt's
+  // result (never analysed, billed or counted as delivered), so the competitor
+  // table and every reader see each engine's latest known answer.
+  const carriedCount = carry ? appendCarried(results, carry) : 0;
 
   // ── Post-scan: aggregate competitors from per-prompt brand rankings ──
   // Shared with the dashboard's carry-forward view (aggregateCompetitors).
@@ -4571,7 +4611,8 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   console.log(
     `[ai-tracker] scan complete: prompts=${results.length} platforms=${availablePlatforms.length} ` +
     `errors=${errorCount} noAnswers=${noAnswerCount} words=${totalAnswerWords} competitors=${detectedCompetitorCount} ` +
-    `durationMs=${durationMs} analyzerCalls=${analyzerCalls} fallbacks=${fallbackCount} fallbackRate=${fallbackRate}%` +
+    `durationMs=${durationMs} analyzerCalls=${analyzerCalls} fallbacks=${fallbackCount} fallbackRate=${fallbackRate}% ` +
+    `carried=${carriedCount}` +
     (batcher ? ` analyzerMode=batched batches=${batcher.counters.batches} perAnswerFallbacks=${batcher.counters.perAnswer}` : '')
   );
 
@@ -4581,9 +4622,10 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
     // Phase 9 telemetry — consumed by executeScan's completion log.
     // noAnswerCount (Google surfaces): results with no Google AI answer.
     // Tracker 2.0 batched analyzer: analyzerMode, prompt batches run, answers
-    // that went to the per-answer chain (additive keys).
+    // that went to the per-answer chain (additive keys). carriedCount: carried
+    // entries appended (not asked).
     telemetry: {
-      durationMs, errorCount, noAnswerCount, analyzerCalls, fallbackCount, fallbackRate,
+      durationMs, errorCount, noAnswerCount, analyzerCalls, fallbackCount, fallbackRate, carriedCount,
       analyzerMode: batcher ? 'batched' : 'per_answer',
       analyzerBatches: batcher ? batcher.counters.batches : 0,
       analyzerPerAnswer: batcher ? batcher.counters.perAnswer : 0,

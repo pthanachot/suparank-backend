@@ -41,6 +41,8 @@ src/routes/devRoutes.js
 # px/SPEC.md P4: the owner runs these at the live Stripe cutover (no secrets inside).
 !/scripts/createStripePrices.js
 !/scripts/verifyStripePrices.js
+# Tracker 2.0 (T4): one-off data migrations (engine state seed, ...).
+!/scripts/migrations/
 
 # Rendered email previews (scripts/previewEmails.js output) — build artifact
 /.preview/

@@ -27,9 +27,16 @@ const { isMeasured } = require('./aiTrackerVisibility');
  * leave it out via isMeasured. A prompt whose only delivered engines are
  * noAnswer therefore becomes the prompt's current state (buildEffectiveScan,
  * resultsAsOf): it shows "No AI answer", not an older measured answer.
+ *
+ * Tracker 2.0 (T4): a CARRIED entry (an engine not asked on this run, its last
+ * answer copied forward, services/aiTrackerCarry) is not a delivery. A run
+ * whose asked engines all failed is not billed and stays due, and readers
+ * keep the prompt's previous delivered result, which holds the same carried
+ * answers. When a result IS delivered, its carried entries count like fresh
+ * ones everywhere (the latest known answer per engine).
  */
 function promptDelivered(result) {
-  return Array.isArray(result?.platforms) && result.platforms.some((p) => !p.error);
+  return Array.isArray(result?.platforms) && result.platforms.some((p) => p && !p.error && !p.carried);
 }
 
 /**

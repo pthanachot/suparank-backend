@@ -59,6 +59,8 @@ const {
   promptVisibility, averagePromptVisibility, averageAnswerVisibility, trendPointScore, isMeasured,
 } = require('./aiTrackerVisibility');
 const { PLATFORM_IDS, platformFullName } = require('../config/aiTrackerEngines');
+// Tracker 2.0 (T4): carried answers' text, read back from their source scans.
+const { patchCarriedAnswers } = require('./aiTrackerCarry');
 // The dashboard's read-side view (QA retest 2, N7): the report describes the
 // same answers the AI Tracker page shows, each active prompt's latest
 // delivered result minus hidden competitors, never the latest scan document
@@ -224,7 +226,9 @@ const SCAN_METRICS_PROJECTION =
   'completedAt trigger results.promptId results.prompt results.platforms.platformId results.platforms.mentioned ' +
   'results.platforms.cited results.platforms.position results.platforms.error results.platforms.noAnswer ' +
   'results.platforms.brandRanking results.platforms.excludedBrands results.platforms.sentimentScore ' +
-  'results.platforms.ownSubjectOnly competitorResults recorded.visibility recorded.scoreVersion';
+  'results.platforms.ownSubjectOnly competitorResults recorded.visibility recorded.scoreVersion ' +
+  // Tracker 2.0 (T4): a carried answer is not a delivery (promptDelivered).
+  'results.platforms.carried';
 
 // The carry-forward behind each trend point reaches TREND_CARRY_MS (shared
 // with the dashboard, aiTrackerView) before the oldest point (a monthly
@@ -1283,7 +1287,9 @@ const VIEW_ANSWERS_PROJECTION = 'results.promptId results.platforms.platformId r
 // an answered question (_engineQuestions).
 const VIEW_BASELINE_PROJECTION =
   'completedAt results.promptId results.platforms.platformId results.platforms.mentioned ' +
-  'results.platforms.cited results.platforms.error results.platforms.noAnswer';
+  'results.platforms.cited results.platforms.error results.platforms.noAnswer ' +
+  // Tracker 2.0 (T4): a carried answer is not a delivery (promptDelivered).
+  'results.platforms.carried';
 
 /**
  * Ids of the scans holding each active prompt's latest delivered result
@@ -1396,6 +1402,9 @@ async function _loadMonitorView(tracker, latestScan, hidden, { end, baselineAt =
         });
       });
     }
+    // Tracker 2.0 (T4): a carried answer's text lives in its source scan
+    // (the highlights quote it like a fresh one).
+    await patchCarriedAnswers(carryScans.filter((sc) => sc._id && needAnswers.has(sc._id.toString())), { sources: carryScans });
   }
 
   const ownBrand = tracker.domain ? extractBrand(tracker.domain) : null;

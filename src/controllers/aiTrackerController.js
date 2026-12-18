@@ -46,6 +46,9 @@ const { applyCustomTemplate } = require('./emailPortalController');
 const promptRules = require('../services/aiTrackerPromptRules');
 // px/SPEC.md T1: the org's active-prompt pool (count + write under orgLock).
 const promptCapacity = require('../services/trackerPromptCapacity');
+// Tracker 2.0 (T4): per-engine cadence (pure rules) and write-time carry-forward.
+const trackerCadence = require('../services/aiTrackerCadence');
+const trackerCarry = require('../services/aiTrackerCarry');
 
 // ─── Dev time scale (accelerate frequencies for testing, 1 = real time) ───
 // Set via POST /api/dev/set-time-scale { scale: 200 }
@@ -501,6 +504,23 @@ function promptCompetitorChips(result, matchers, { ownBrand = null, resolveName 
   return chips.map(({ name: n, mentioned, cited }) => ({ name: n, mentioned, cited }));
 }
 
+/**
+ * Tracker 2.0 (T4): the served carry markers of a platform result (additive):
+ * `carried: true` and `carriedFrom: { scanId, answeredAt }` (ISO), so the
+ * engine cell can say "Checked Dec 14 (weekly)". Nothing for a fresh answer.
+ */
+function carriedFields(pl) {
+  if (!pl || !pl.carried) return {};
+  const from = pl.carriedFrom || {};
+  return {
+    carried: true,
+    carriedFrom: {
+      scanId: from.scanId ? String(from.scanId) : null,
+      answeredAt: from.answeredAt ? new Date(from.answeredAt).toISOString() : null,
+    },
+  };
+}
+
 function lastCheckedFields(checkedAt, fallbackAt) {
   const at = checkedAt || fallbackAt || null;
   return {
@@ -528,7 +548,9 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
   // engine showed no AI answer, or no answer plus errors). The history arrays
   // and the trend read MEASURED results only, so such a result carries the
   // earlier value forward exactly like an errored one (TRACE leftover 5).
-  const promptMeasured = (r) => Array.isArray(r?.platforms) && r.platforms.some(isMeasured);
+  // Tracker 2.0 (T4): and delivered: a result whose asked engines all failed
+  // holds only carried answers, which are measured but no delivery.
+  const promptMeasured = (r) => Array.isArray(r?.platforms) && r.platforms.some(isMeasured) && promptDelivered(r);
   const scanResultMaps = scansOldestFirst.map((scan) => {
     const m = new Map();
     for (const r of (scan.results || [])) {
@@ -795,6 +817,9 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
         // "no fanout because LLM didn't search" from "no fanout because we
         // fell back to a non-fanout API".
         ...(pl.fanoutUnavailable ? { fanoutUnavailable: true } : {}),
+        // Tracker 2.0 (T4): "Checked Dec 14 (weekly)": not asked on the
+        // latest scan, its last answer carried forward.
+        ...carriedFields(pl),
         // Backward compat for old scans
         ...(pl.tier ? { tier: pl.tier } : {}),
         ...(pl.citedFrom ? { citedFrom: pl.citedFrom } : {}),
@@ -1091,6 +1116,26 @@ function countChangeText(from, to) {
 }
 
 /**
+ * Tracker 2.0 (T4): true when the carried answer `plat` is the previous
+ * result's answer of that engine again: the previous entry's source (its own
+ * carriedFrom, or the scan holding it when fresh) is the carried source. With
+ * no previous entry for the engine, true unless the carried answer was given
+ * after the previous result's scan. `scanOfResult`: result → its scan.
+ */
+function carriedSameAsBefore(plat, prevResult, scanOfResult) {
+  const from = plat && plat.carriedFrom;
+  if (!from || !from.scanId) return true;
+  const prevScan = scanOfResult.get(prevResult) || null;
+  const prevPlat = (prevResult.platforms || []).find((pp) => pp.platformId === plat.platformId);
+  if (!prevPlat) {
+    if (!prevScan || !prevScan.completedAt || !from.answeredAt) return true;
+    return new Date(from.answeredAt) <= new Date(prevScan.completedAt);
+  }
+  const prevSource = prevPlat.carried ? prevPlat.carriedFrom?.scanId : prevScan?._id;
+  return !prevSource || String(prevSource) === String(from.scanId);
+}
+
+/**
  * The changes between each prompt's current answer and its previous
  * delivered answer, per engine. Retest 3 (T1, D-T1):
  *  - Own-brand items come first (`own: true`): mention gained or lost, rank
@@ -1136,7 +1181,7 @@ function countChangeText(from, to) {
 function computeChanges(latestScan, previousScan, carryScans, {
   activeIds = null, hiddenNames = [], competitorMoves = true, refreshedIds = null,
   ownBrand = null, brandName = null, resolveName = null, domain = null, totalsScan = null,
-  totals = true,
+  totals = true, sourceScans = null,
 } = {}) {
   if (!latestScan) return [];
   // The scan whose stored competitorResults are the latest totals (trace
@@ -1162,6 +1207,15 @@ function computeChanges(latestScan, previousScan, carryScans, {
   // result, which hid real changes.
   const prevMap = previousResultMap(latestScan, previousScan, carryScans, refreshedIds);
   if (!prevMap) return [];
+  // Tracker 2.0 (T4): the scan each previous result belongs to, so a carried
+  // current answer is matched with the previous answer's SOURCE (below).
+  // `sourceScans` (optional): the scans a caller's own views were built from
+  // (getRangeChanges' history).
+  const scanOfResult = new WeakMap();
+  for (const sc of [previousScan, ...(Array.isArray(carryScans) ? carryScans : []), ...(Array.isArray(sourceScans) ? sourceScans : [])]) {
+    if (!sc || !sc._id) continue;
+    for (const r of sc.results || []) if (r && typeof r === 'object') scanOfResult.set(r, sc);
+  }
 
   const ownItems = [];
   const moveItems = [];
@@ -1201,6 +1255,14 @@ function computeChanges(latestScan, previousScan, carryScans, {
     };
 
     for (const plat of (result.platforms || [])) {
+      // Tracker 2.0 (T4, tracker2.md 4.6.3): a carried answer (the engine was
+      // not asked on this run) is no change when the previous answer has the
+      // same source (the same answer again: day to day, always). Over a range
+      // whose end carries an answer given INSIDE the range, the sources differ
+      // and it is compared like a fresh answer. Unknown previous source: no
+      // change (as before). The day the engine is asked again, its fresh
+      // answer is compared with the carried copy.
+      if (plat.carried && carriedSameAsBefore(plat, prevResult, scanOfResult)) continue;
       const prevPlat = (prevResult.platforms || []).find((pp) => pp.platformId === plat.platformId);
       const m = platMeta(plat);
       const item = (fields) => ({ ...fields, ...base, ...m });
@@ -2113,6 +2175,99 @@ function advanceLastScannedAt(p, { scanStart, now, timeScale, singlePrompt = fal
   return now;
 }
 
+/** The earlier of two dates (a missing second date is ignored). */
+function earlierDate(a, b) {
+  return b instanceof Date && !Number.isNaN(b.getTime()) && b < a ? b : a;
+}
+
+// ── Tracker 2.0 (T4): per-engine cadence inside executeScan ─────────────────
+/**
+ * One run's per-engine scheduler (the pure rules live in
+ * services/aiTrackerCadence; carry-forward in services/aiTrackerCarry).
+ * The engines are the monitor's engines that can run on this server (key
+ * set, switched on), narrowed per prompt by its own list. `sched` is the cost
+ * guard's prompt view (a slowed frequency); `trackerCostGuard.
+ * engineMinFrequency` adds its per-engine floor for API engines.
+ *  - isDue(p): any engine of p due; undefined when no engine can run p (the
+ *    caller keeps the prompt-level rule: F4-19 runs and their banners).
+ *  - planFor(prompts, { force, singlePrompt }): Map promptId →
+ *    { engines, ask, due, carry } (planPromptEngines).
+ *  - runInput(prompts, plan, trackerId): runScan's { plan, carry }. A carry
+ *    read that fails is logged and the run goes on without carried entries.
+ *  - nextDueAt(p): the earliest due (p, engine) date; undefined when no engine.
+ *  - writeEngineState(prompts, plan, results, { scanId, now, singlePrompt }):
+ *    one bulk write of engineStateWrites per prompt. Never throws.
+ */
+function tracker2Cadence(tracker, { scanStart, timeScale = 1, toleranceMs = 0, sched = (p) => p, costPolicy = null, trackerCostGuard = null } = {}) {
+  const available = new Set(getAvailablePlatformIdsSilent());
+  const monitorEngines = (tracker.defaultModels || []).filter((id) => available.has(id));
+  const minFrequencyOf = trackerCostGuard && costPolicy
+    ? (engineId) => trackerCostGuard.engineMinFrequency(engineId, costPolicy)
+    : null;
+  // The cost guard's view drops engineState: put it back (and the stored
+  // cadence, which the D8 stagger reads).
+  const viewOf = (p) => {
+    const v = sched(p);
+    return v === p || !v ? p : { ...v, engineState: p.engineState, baseFrequency: p.frequency };
+  };
+  const enginesOf = (p) => trackerCadence.promptEngines(p, monitorEngines);
+  const opts = { scanStart, timeScale, toleranceMs, minFrequencyOf };
+  return {
+    isDue(p) {
+      const engines = enginesOf(p);
+      if (engines.length === 0) return undefined;
+      return trackerCadence.planPromptEngines(viewOf(p), engines, opts).due.length > 0;
+    },
+    planFor(prompts, { force = false, singlePrompt = false } = {}) {
+      const plan = new Map();
+      for (const p of prompts || []) {
+        const engines = enginesOf(p);
+        if (engines.length > 0) plan.set(String(p._id), trackerCadence.planPromptEngines(viewOf(p), engines, { ...opts, force, singlePrompt }));
+      }
+      return plan;
+    },
+    async runInput(prompts, plan, trackerId) {
+      const ask = new Map([...plan].map(([pid, entry]) => [pid, entry.ask]));
+      let carry = null;
+      if ([...plan.values()].some((entry) => entry.carry.length > 0)) {
+        try {
+          carry = await trackerCarry.loadCarriedEntries({
+            trackerId, prompts, plan, now: scanStart, timeScale, engineStateOf: trackerCadence.engineStateOf,
+            // Never drop a carry before the pair's next planned ask (a floor
+            // or cost-guard cadence longer than the 14-day max age).
+            maxAgeDaysOf: (p, e) => trackerCadence.carryMaxAgeDaysFor(viewOf(p), e, { minFrequency: minFrequencyOf ? minFrequencyOf(e) : null }),
+          });
+        } catch (err) {
+          console.error(`[ai-tracker-scan] loading carried answers failed for tracker ${trackerId}:`, err.message);
+        }
+      }
+      return { plan: ask, carry };
+    },
+    nextDueAt(p) {
+      const engines = enginesOf(p);
+      if (engines.length === 0) return undefined;
+      return trackerCadence.nextPromptDueAt(viewOf(p), engines, { scanStart, timeScale, minFrequencyOf });
+    },
+    async writeEngineState(prompts, plan, results, { scanId, now, singlePrompt = false }) {
+      try {
+        const byPrompt = new Map((results || []).map((r) => [String(r.promptId), r]));
+        const ops = [];
+        for (const p of prompts || []) {
+          const entry = plan.get(String(p._id));
+          if (!entry) continue;
+          const set = trackerCadence.engineStateWrites(viewOf(p), byPrompt.get(String(p._id)), entry, {
+            scanId, scanStart, now, timeScale, singlePrompt, minFrequencyOf,
+          });
+          if (Object.keys(set).length > 0) ops.push({ updateOne: { filter: { _id: p._id }, update: { $set: set } } });
+        }
+        if (ops.length > 0) await AiTrackerPrompt.bulkWrite(ops, { ordered: false });
+      } catch (err) {
+        console.error(`[ai-tracker-scan] engine state write failed for tracker ${tracker?._id}:`, err.message);
+      }
+    },
+  };
+}
+
 /**
  * Retest 3 (T13): record a finished FULL scan's headline numbers on the scan
  * document (`recorded`), computed exactly as the dashboard headline is at
@@ -2147,6 +2302,26 @@ function scanEmailNumbers(metrics, summary) {
     citationRate: m.citationRate || 0,
     avgSentiment: m.avgSentiment ?? null,
   };
+}
+
+/** Tracker 2.0 (T4): a result copy without its carried entries (scan email rows). */
+function withoutCarried(r) {
+  return { ...r, platforms: (r.platforms || []).filter((p) => !(p && p.carried)) };
+}
+
+/**
+ * Tracker 2.0 (T4): measured answers in `results` (a view) that `scan`
+ * itself asked for: the view's results that are this scan's own, their
+ * measured (isMeasured) entries that are not carried.
+ */
+function freshAnswerCount(results, scan) {
+  const own = new Set((scan && scan.results) || []);
+  let n = 0;
+  for (const r of results || []) {
+    if (!own.has(r)) continue;
+    for (const p of r.platforms || []) if (isMeasured(p) && !p.carried) n++;
+  }
+  return n;
 }
 
 // Review round (REVIEW-BE #2): `summary: false` (a scheduled scan, which
@@ -2187,6 +2362,9 @@ async function recordFullScanMetrics(tracker, scanId, { summary = true } = {}) {
       // Google surfaces: noAnswer results are not measured answers
       // (ownCitationTotals uses isMeasured).
       answersMeasured: metrics.answersMeasured,
+      // Tracker 2.0 (T4): of those, the answers this scan asked for (its
+      // own results, carried answers left out): "measured today".
+      answersFresh: freshAnswerCount(effective.results, latest),
       promptCount: activeIds.size,
       pausedCount,
       // UX audit (D1): readers trust `visibility` only at this version.
@@ -2527,13 +2705,20 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     const scanStart = new Date();
     const timeScale = _devTimeScale; // >1 in dev accelerated mode, 1 = real time
     const CRON_TOLERANCE_MS = cronToleranceMs(allActivePrompts.map(sched), timeScale);
+    // Prompt-level due (the prompt's own lastScannedAt): which prompts' own
+    // anchor this run may reset.
     const isDuePrompt = (p) => isPromptDue(sched(p), scanStart, timeScale, CRON_TOLERANCE_MS);
+    // Tracker 2.0 (T4): per-engine cadence (services/aiTrackerCadence). A
+    // prompt is in a scheduled run when one of its engines is due; a prompt no
+    // engine can run on keeps the prompt-level rule (F4-19 runs, banners).
+    const cadenceOf = tracker2Cadence(tracker, { scanStart, timeScale, toleranceMs: CRON_TOLERANCE_MS, sched, costPolicy, trackerCostGuard });
+    const isRunDue = (p) => cadenceOf.isDue(p) ?? isDuePrompt(p);
     // Manual scans scan all prompts (user gets fresh data) but track which were due
     // so we only reset lastScannedAt on due ones (preserving cooldown timers)
     const duePromptIds = new Set(allActivePrompts.filter(isDuePrompt).map((p) => p._id.toString()));
     // F20-04: `let` because the re-fetch at step 6 may filter out prompts
     // that became locked between the credit estimate and scan start.
-    let prompts = force ? allActivePrompts : allActivePrompts.filter(isDuePrompt);
+    let prompts = force ? allActivePrompts : allActivePrompts.filter(isRunDue);
     // Phase 8 single refresh: restrict to the requested prompt(s) and treat them
     // as due (reset their cooldown timer), ignoring all others this run.
     if (singlePrompt) {
@@ -2541,6 +2726,8 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       prompts = allActivePrompts.filter((p) => wanted.has(p._id.toString()));
       prompts.forEach((p) => duePromptIds.add(p._id.toString()));
     }
+    // Tracker 2.0 (T4): each prompt's engines this run (ask / due / carry).
+    const enginePlan = cadenceOf.planFor(prompts, { force, singlePrompt });
 
     const platformCount = tracker.defaultModels?.length || 0;
     const promptCount = prompts.length;
@@ -2559,11 +2746,16 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     if (promptCount === 0) {
       console.log(`[ai-tracker-scan] No prompts due for ${trackerId}, skipping scan`);
       // Find the earliest next-due prompt to set nextScanAt precisely
+      // Tracker 2.0 (T4): the earliest due (prompt, engine) pair.
       let nextDueAt = null;
       for (const p of allActivePrompts) {
-        if (!p.lastScannedAt) { nextDueAt = scanStart; break; } // should not happen (would have been included)
-        const due = new Date(p.lastScannedAt.getTime() + freqMsOf(sched(p).frequency, timeScale));
-        if (!nextDueAt || due < nextDueAt) nextDueAt = due;
+        const due = cadenceOf.nextDueAt(p);
+        if (due === undefined) {
+          // No engine can run this prompt: the prompt-level date (as before).
+          if (!p.lastScannedAt) { nextDueAt = scanStart; break; } // should not happen (would have been included)
+          const at = new Date(p.lastScannedAt.getTime() + freqMsOf(sched(p).frequency, timeScale));
+          if (!nextDueAt || at < nextDueAt) nextDueAt = at;
+        } else if (!nextDueAt || due < nextDueAt) nextDueAt = due;
       }
       // Fallback: if no active prompts at all, schedule 1 day out (scaled)
       if (!nextDueAt) nextDueAt = new Date(scanStart.getTime() + (24 * 60 * 60 * 1000) / timeScale);
@@ -2681,6 +2873,11 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       $set: { scanPromptsTotal: promptsTotal, scanPromptsDone: 0, scanPromptIds: prompts.map((p) => p._id) },
     });
 
+    // Tracker 2.0 (T4): the engines each prompt is asked on, and the carried
+    // last answers of the others (never fails the scan: without them the
+    // not-due engines are simply absent from this run's results).
+    const runCadence = await cadenceOf.runInput(prompts, enginePlan, trackerId);
+
     const { results, competitorResults, detectedBrands, availablePlatformIds, telemetry } = await runScan(
       tracker,
       prompts,
@@ -2697,7 +2894,8 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
           },
         });
       },
-      costCtx
+      costCtx,
+      runCadence,
     );
 
     // ── 6b. The monitor was deleted while this scan ran: there is nobody to
@@ -2776,6 +2974,16 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     // healthy monitor.
     const engineRan = results.some((r) => Array.isArray(r.platforms) && r.platforms.length > 0);
     const nothingDelivered = engineRan && deliveredPromptCount(results) === 0;
+    // Tracker 2.0 (T4, review fix): a scheduled run that asked only some
+    // engines (the others carried), all of which failed, while every prompt
+    // it ran still holds carried answers: the view is unchanged (readers keep
+    // each prompt's previous delivered result). The scan is still kept out of
+    // history ('failed', not billed), but the monitor shows no failure, and
+    // the failed engines retry tomorrow (aiTrackerCadence.engineStateWrites).
+    const carryCovered = nothingDelivered && results
+      .filter((r) => Array.isArray(r.platforms) && r.platforms.length > 0)
+      .every((r) => r.platforms.some((p) => p && p.carried));
+    const monitorFailed = nothingDelivered && !carryCovered;
     // None of this monitor's engines can run on this server: no key, or
     // TRACKER_GOOGLE_ENGINES off for a monitor that uses only the Google
     // engines. This is not F4-19, where the engines are available and only
@@ -2822,6 +3030,11 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       const newLastScannedAt = advanceLastScannedAt(sched(p), { scanStart, now, timeScale, singlePrompt });
       await AiTrackerPrompt.findByIdAndUpdate(p._id, { $set: { lastScannedAt: newLastScannedAt } });
     }
+    // Tracker 2.0 (T4): per-engine state. Each asked engine that delivered
+    // points at this scan (the carry source) and, when it was due (every
+    // engine on a one-prompt refresh), advances its own anchor; a failed
+    // engine stays due. One bulk write.
+    await cadenceOf.writeEngineState(prompts, enginePlan, results, { scanId: scan._id, now, singlePrompt });
     // nextScanAt = the earliest next-due among the monitor's active prompts AS
     // THEY STAND NOW, re-read after the timer writes above. That covers:
     //   - prompts advanced this run (their new lastScannedAt + interval);
@@ -2836,11 +3049,14 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     // bounds how often that re-fires.
     const currentPrompts = await AiTrackerPrompt
       .find({ trackerId, active: { $ne: false }, locked: { $ne: true } })
-      .select('lastScannedAt frequency models')
+      .select('lastScannedAt frequency models engineState')
       .lean();
     let earliestNextDue = null;
     for (const p of currentPrompts) {
-      const nextDue = p.lastScannedAt
+      // Tracker 2.0 (T4): the earliest due (prompt, engine) pair; a prompt no
+      // engine can run on keeps the prompt-level date.
+      const engineDue = cadenceOf.nextDueAt(p);
+      const nextDue = engineDue !== undefined ? engineDue : p.lastScannedAt
         ? new Date(new Date(p.lastScannedAt).getTime() + freqMsOf(sched(p).frequency, timeScale))
         : scanStart;
       if (!earliestNextDue || nextDue < earliestNextDue) earliestNextDue = nextDue;
@@ -2873,9 +3089,9 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     const recurring = !!orgId && scanTier !== 'free';
     await AiTracker.findByIdAndUpdate(trackerId, {
       $set: {
-        scanStatus: nothingDelivered ? 'failed' : 'ready',
+        scanStatus: monitorFailed ? 'failed' : 'ready',
         scanProgress: 100,
-        scanError: nothingDelivered
+        scanError: monitorFailed
           ? 'No AI engine returned an answer. Nothing was charged.'
           : (enginesUnavailable ? ENGINES_UNAVAILABLE_MESSAGE : null),
         // Gate A1: a run where no engine ran (no key for the monitor's engines,
@@ -2977,8 +3193,15 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
         } else if (owner.preferences?.emailNotifications === false) {
           console.log(`[ai-tracker-scan] skipping email for tracker ${trackerId}: emailNotifications disabled for ${owner.email}`);
         } else {
+          // Tracker 2.0 (T4, tracker2.md 4.6.4): the email's "this run" rows
+          // count what this run asked only: carried answers leave the fresh
+          // prompt rows and the per-engine rows (the headline metrics keep
+          // them: the latest known answers, as on the dashboard), and a prompt
+          // whose asked engines all failed shows its last delivered answer
+          // from history.
+          const emailFresh = results.filter(promptDelivered);
           // Build carry-forward results for prompts not scanned this run
-          const scannedIds = new Set(results.map((r) => r.promptId?.toString()).filter(Boolean));
+          const scannedIds = new Set(emailFresh.map((r) => r.promptId?.toString()).filter(Boolean));
           const notScannedPrompts = allActivePrompts.filter((p) => !scannedIds.has(p._id.toString()));
           let carryForwardResults = [];
           if (notScannedPrompts.length > 0) {
@@ -3019,7 +3242,7 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
 
           // Combined: newly scanned (fresh) + carry-forward (historical, last known)
           const allEmailResults = [
-            ...results.map((r) => ({ ...r, _isCarryForward: false })),
+            ...emailFresh.map((r) => ({ ...r, _isCarryForward: false })),
             ...carryForwardResults,
           ];
 
@@ -3028,8 +3251,9 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
           // just recorded (the notification, Scan History and the monitor
           // card show them); the email's own read only for other runs.
           const metrics = scanEmailNumbers(computeMetrics(fakeScan, allActivePrompts.length, undefined, tracker.domain), summary);
-          // Platform stats reflect only current scan (represents actual API calls made this run)
-          const platStats = computePlatformStats({ results, competitorResults: competitorResults || [] }, tracker.domain);
+          // Platform stats reflect only current scan (represents actual API calls made this run;
+          // Tracker 2.0: carried answers left out, failures kept for the error notes)
+          const platStats = computePlatformStats({ results: results.map(withoutCarried), competitorResults: competitorResults || [] }, tracker.domain);
           // UX audit H7: items the team marked done or dismissed stay out of
           // the email too (the email shows the top 5 of the rest).
           const emailSettled = settledKeys(await loadActionStates(tracker._id));
@@ -3059,7 +3283,7 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
             || scanRows.emptyRow(5, 'No AI engine ran this scan');
           // Per-prompt rows count measured answers only (buildPromptRows uses
           // isMeasured): a noAnswer result is left out of the rates.
-          const promptRows = scanRows.buildPromptRows(allEmailResults);
+          const promptRows = scanRows.buildPromptRows(allEmailResults.map((r) => (r._isCarryForward ? r : withoutCarried(r))));
           const competitorRows = scanRows.buildCompetitorRows(sortedCompetitors);
 
           // The impact column is a brand accent, so it tracks primaryColor the
@@ -3097,9 +3321,9 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
               trackerName: htmlEscape(tracker.name || tracker.domain),
               domain: htmlEscape(tracker.domain),
               scanDate: now.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }),
-              promptsScanned: results.length === allActivePrompts.length
-                ? `${results.length} scanned`
-                : `${results.length} scanned, ${carryForwardResults.length} from history`,
+              promptsScanned: emailFresh.length === allActivePrompts.length
+                ? `${emailFresh.length} scanned`
+                : `${emailFresh.length} scanned, ${carryForwardResults.length} from history`,
               visibility: metrics.visibility,
               mentionRate: metrics.mentionRate,
               shareOfVoice: metrics.shareOfVoice,
@@ -3385,9 +3609,11 @@ async function patchAnswers(scans, scanIds) {
   const withAnswers = await AiTrackerScan.find({ _id: { $in: ids } }).select(SCAN_ANSWERS_ONLY).lean();
   const byId = new Map(withAnswers.map((s) => [s._id.toString(), s]));
   // Scan objects may be shared between lists; patch each once.
+  const patched = [];
   for (const scan of scans) {
     const full = byId.get(scan._id.toString());
     if (!full) continue;
+    patched.push(scan);
     (scan.results || []).forEach((r, i) => {
       const fr = full.results?.[i];
       if (!fr || String(fr.promptId) !== String(r.promptId)) return;
@@ -3397,6 +3623,9 @@ async function patchAnswers(scans, scanIds) {
       });
     });
   }
+  // Tracker 2.0 (T4): a carried answer's text lives in its source scan (one
+  // already loaded here is used as is).
+  await trackerCarry.patchCarriedAnswers(patched, { sources: scans });
 }
 
 // True when some engine's answer was measured by a different counting rule
@@ -5135,7 +5364,8 @@ const updatePrompt = async (req, res) => {
       const FREQ_DAYS = { 'Daily': 1, 'Weekly': 7, 'Bi-weekly': 14, 'Monthly': 30 };
       const freqDays = FREQ_DAYS[frequency];
       const baseTime = doc.lastScannedAt ? doc.lastScannedAt.getTime() : Date.now();
-      const promptNextDue = new Date(baseTime + freqDays * 24 * 60 * 60 * 1000);
+      // Tracker 2.0 (T4): or the prompt's earliest due engine, when sooner.
+      const promptNextDue = earlierDate(new Date(baseTime + freqDays * 24 * 60 * 60 * 1000), tracker2Cadence(tracker, { scanStart: new Date() }).nextDueAt(doc));
       await AiTracker.findOneAndUpdate(
         {
           _id: tracker._id,
@@ -6506,7 +6736,8 @@ const updateMonitorPrompt = async (req, res) => {
       const FREQ_DAYS = { 'Daily': 1, 'Weekly': 7, 'Bi-weekly': 14, 'Monthly': 30 };
       const freqDays = FREQ_DAYS[frequency];
       const baseTime = doc.lastScannedAt ? doc.lastScannedAt.getTime() : Date.now();
-      const promptNextDue = new Date(baseTime + freqDays * 24 * 60 * 60 * 1000);
+      // Tracker 2.0 (T4): or the prompt's earliest due engine, when sooner.
+      const promptNextDue = earlierDate(new Date(baseTime + freqDays * 24 * 60 * 60 * 1000), tracker2Cadence(tracker, { scanStart: new Date() }).nextDueAt(doc));
       await AiTracker.findOneAndUpdate(
         {
           _id: tracker._id,
@@ -6790,6 +7021,8 @@ const getScanDetails = async (req, res) => {
         ...(pl.fanoutUnavailable ? { fanoutUnavailable: true } : {}),
         ...(pl.analysisDegraded ? { analysisDegraded: true } : {}),
         ...(pl.rankMethod ? { rankMethod: pl.rankMethod } : {}),
+        // Tracker 2.0 (T4): not asked on this scan, its last answer shown.
+        ...carriedFields(pl),
       }));
     }
 
@@ -6902,6 +7135,8 @@ const getRangeChanges = async (req, res) => {
           activeIds, hiddenNames: hidden, refreshedIds, ownBrand,
           brandName: brandDisplayName(endView.results, tracker.domain), resolveName, domain: tracker.domain,
           totals: false,
+          // Tracker 2.0 (T4): the start view's sources, for carried end answers.
+          sourceScans: history,
         },
       );
     }
@@ -6965,6 +7200,8 @@ const getPromptHistory = async (req, res) => {
       .limit(limit * 2)
       .select({ completedAt: 1, trigger: 1, results: { $elemMatch: { promptId: prompt._id } } })
       .lean();
+    // Tracker 2.0 (T4): a carried answer's text lives in its source scan.
+    await trackerCarry.patchCarriedAnswers(scans);
     // Retest 3 (T4/R1/T6): canonical, merged brand names (the answers are
     // loaded, so integration partners and sources drop out too), the real
     // rank and the subject-only flag, as on the dashboard.
@@ -7021,6 +7258,8 @@ const getPromptHistory = async (req, res) => {
           // view reads them here too (place badges need text-order ranks).
           ...(pl.rankMethod ? { rankMethod: pl.rankMethod } : {}),
           ...(pl.fanoutUnavailable ? { fanoutUnavailable: true } : {}),
+          // Tracker 2.0 (T4): not asked on this scan, its last answer shown.
+          ...carriedFields(pl),
         })),
       });
       if (entries.length >= limit) break;
@@ -7509,3 +7748,5 @@ module.exports.__test = {
 };
 // UX audit (tables lane): the competitor table rows (previousVisibility, M1).
 module.exports.__test.formatCompetitors = formatCompetitors;
+// Tracker 2.0 (T4, tracker2-cadence lane): per-engine cadence and carry seams.
+Object.assign(module.exports.__test, { tracker2Cadence, carriedFields, freshAnswerCount, earlierDate, patchAnswers, withoutCarried, carriedSameAsBefore });

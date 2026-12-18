@@ -156,6 +156,8 @@ function formatReport(r, opts) {
   lines.push(statLine('full', r.refreshes.full));
   lines.push(statLine('scheduled', r.refreshes.scheduled));
   lines.push(statLine('scheduled full', r.refreshes.scheduledFull));
+  // Tracker 2.0 (T4): scheduled runs that carried some engines (per-run cost).
+  if (r.refreshes.scheduledCarried) lines.push(statLine('scheduled carried', r.refreshes.scheduledCarried));
   lines.push(statLine('manual', r.refreshes.manual));
   lines.push(statLine('manual full', r.refreshes.manualFull));
   lines.push('');

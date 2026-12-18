@@ -114,6 +114,24 @@ const platformResultSchema = new mongoose.Schema({
     }, { _id: false }),
     default: undefined,
   },
+  // Tracker 2.0 (T4): this engine was not asked on this run (not due, e.g.
+  // Claude on a Daily prompt between its weekly asks). The entry is a copy of
+  // the engine's last delivered measurement (services/aiTrackerCarry), its
+  // answer text left in the source scan (`aiResponse` ''). carriedFrom = that
+  // scan and when the engine answered. Never billed, analysed or a change;
+  // dropped after TRACKER_CARRY_MAX_AGE_DAYS. Absent on fresh answers.
+  carried: { type: Boolean, default: undefined },
+  carriedFrom: {
+    type: new mongoose.Schema({
+      scanId: { type: mongoose.Schema.Types.ObjectId, default: null },
+      answeredAt: { type: Date, default: null },
+    }, { _id: false }),
+    default: undefined,
+  },
+  // Tracker 2.0 (T4, review fix): the failed ask will not change on a retry
+  // (a refusal, 401/402/403, a rejected task: err.noRetry). The engine then
+  // waits its full interval instead of a daily retry (aiTrackerCadence).
+  errorNoRetry: { type: Boolean, default: undefined },
 }, { _id: false });
 
 const promptResultSchema = new mongoose.Schema({
@@ -170,6 +188,10 @@ const recordedMetricsSchema = new mongoose.Schema({
   // engines all showed no AI answer. Absent on scans recorded before.
   notScoredReason: { type: String, enum: ['subject', 'no_answer', null], default: undefined },
   noAnswerPromptCount: { type: Number, default: undefined },
+  // Tracker 2.0 (T4): the measured answers THIS scan asked for (carried
+  // answers left out), beside answersMeasured (the latest known answers,
+  // carried included): "measured today" vs "latest known".
+  answersFresh: { type: Number, default: undefined },
 }, { _id: false });
 
 const aiTrackerScanSchema = new mongoose.Schema({

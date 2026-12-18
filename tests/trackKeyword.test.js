@@ -690,8 +690,9 @@ describe('getScanSeriesForPrompts', () => {
     mockScans([]);
     await getScanSeriesForPrompts('ws1', ['k'], 30);
     // results.platforms.noAnswer: Google surfaces (skipped like an error).
+    // results.platforms.carried: Tracker 2.0 (a result with only carried answers is no delivery).
     assert.deepEqual(Object.keys(scanSelect).sort(), [
-      'completedAt', 'results.platforms.cited', 'results.platforms.error', 'results.platforms.mentioned',
+      'completedAt', 'results.platforms.carried', 'results.platforms.cited', 'results.platforms.error', 'results.platforms.mentioned',
       'results.platforms.noAnswer', 'results.platforms.position', 'results.prompt', 'trackerId',
     ]);
   });

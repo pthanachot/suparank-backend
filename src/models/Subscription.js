@@ -84,6 +84,9 @@ const subscriptionSchema = new mongoose.Schema(
     trialConvertedAt: { type: Date, default: null },
     // Fingerprint of the card the trial was started with (abuse guard).
     cardFingerprint: { type: String, default: null },
+    // Deploy review: Stripe's livemode of this subscription (null on rows
+    // written before the field: all test mode, production ran a test key).
+    livemode: { type: Boolean, default: null },
     // trial_will_end email sent for this trial end (idempotency).
     trialEndingNotifiedFor: { type: Date, default: null },
     // ── Founding offer (P13, K3) ──

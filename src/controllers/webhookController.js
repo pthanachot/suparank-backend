@@ -479,6 +479,7 @@ async function handleCheckoutCompleted(session, event = null) {
         currentPeriodStart: parseStripeDate(subItem?.current_period_start || stripeSub.current_period_start),
         currentPeriodEnd: parseStripeDate(subItem?.current_period_end || stripeSub.current_period_end),
         cancelAtPeriodEnd: stripeSub.cancel_at_period_end,
+        ...(typeof stripeSub.livemode === 'boolean' ? { livemode: stripeSub.livemode } : {}),
         defaultPaymentMethod: paymentMethod?.card
           ? {
               brand: paymentMethod.card.brand,
@@ -495,13 +496,26 @@ async function handleCheckoutCompleted(session, event = null) {
   // P11: one trial per owner, per org and per card. A card that already had a
   // trial ends this one at once (Stripe charges it now).
   if (trialing) {
-    await trialService.markTrialUsed({ orgId: organizationId, userId: userId || null });
+    const marked = await trialService.markTrialUsed({ orgId: organizationId, userId: userId || null });
     const guard = await trialService.guardTrialCard({ stripe, stripeSub, organizationId, userId: userId || null });
     if (guard.fingerprint) {
       await Subscription.updateOne({ organizationId }, { $set: { cardFingerprint: guard.fingerprint } });
     }
     if (guard.duplicate) {
       billingAlert(organizationId, 'trial_card_reused', { subscriptionId });
+    }
+    // Security review: one trial per owner, claimed atomically here. Two trial
+    // checkouts for two orgs completed before either webhook both passed the
+    // checkout check; the second one to arrive ends its trial now (charged).
+    if (marked && marked.ownerDuplicate) {
+      if (!guard.ended) {
+        try {
+          await stripe.subscriptions.update(subscriptionId, { trial_end: 'now', proration_behavior: 'none' });
+        } catch (err) {
+          console.error(`[trial] could not end the second trial of an owner sub=${subscriptionId}:`, err.message);
+        }
+      }
+      billingAlert(organizationId, 'trial_owner_reused', { subscriptionId, ownerTrialOrgId: marked.ownerTrialOrgId });
     }
   }
 
@@ -776,6 +790,7 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
   sub.currentPeriodStart = parseStripeDate(subItem?.current_period_start || stripeSub.current_period_start);
   sub.currentPeriodEnd = parseStripeDate(subItem?.current_period_end || stripeSub.current_period_end);
   sub.cancelAtPeriodEnd = stripeSub.cancel_at_period_end;
+  if (typeof stripeSub.livemode === 'boolean') sub.livemode = stripeSub.livemode;
 
   if (stripeSub.cancel_at_period_end && !sub.canceledAt) {
     sub.canceledAt = new Date();

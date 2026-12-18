@@ -20,6 +20,9 @@
 
 process.env.ACCESS_TOKEN_SECRET = process.env.ACCESS_TOKEN_SECRET || 'launch-pricing-test-secret';
 process.env.STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || 'sk_test_launch';
+// The trial card guard runs in live mode only (deploy review); these tests
+// exercise it on a test key.
+process.env.TRIAL_CARD_GUARD_TEST = 'on';
 
 const { test, describe, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
@@ -892,6 +895,66 @@ describe('webhooks: trial, founding, extra-client sync', () => {
     });
     await hook(checkoutEvent(org, user, 'sub_trial_2'));
     assert.deepEqual(S.subUpdates[0], { id: 'sub_trial_2', p: { trial_end: 'now', proration_behavior: 'none' } });
+  });
+
+  test('security review: a second trial for the same owner (another org, before either webhook) ends at once', async () => {
+    const { user, org } = await owner();
+    const second = await Organization.create({ name: 'Second', slug: `lp-2-${user._id}`, ownerId: user._id, isPersonal: false });
+    const now = Math.floor(Date.now() / 1000);
+    S.retrieve = (id) => ({
+      id, status: 'trialing', trial_start: now, trial_end: now + 14 * 86400,
+      default_payment_method: { id: `pm_${id}`, card: { fingerprint: `fp_${id}` } },
+      current_period_start: now, current_period_end: now + 14 * 86400,
+      items: { data: [{ id: 'si_plan', price: { id: P('pro-monthly') }, quantity: 1 }] },
+    });
+    await hook(checkoutEvent(org, user, 'sub_owner_1', { trial: '1' }));
+    assert.equal(S.subUpdates.length, 0, 'the first trial runs');
+    await hook(checkoutEvent(org, user, 'sub_owner_1', { trial: '1' })); // a redelivery of the same org's checkout
+    assert.equal(S.subUpdates.length, 0, 'same org: not a second trial');
+    await hook(checkoutEvent(second, user, 'sub_owner_2', { trial: '1' }));
+    assert.deepEqual(S.subUpdates[0], { id: 'sub_owner_2', p: { trial_end: 'now', proration_behavior: 'none' } });
+    assert.equal(String((await User.findById(user._id).lean()).trialOrgId), String(org._id));
+  });
+
+  test('deploy review: test-mode trials and founding claims do not count on a live key; the card guard is live-only', async () => {
+    const trialService = require('../src/services/billing/trialService');
+    const foundingService = require('../src/services/billing/foundingService');
+    const { user, org } = await owner();
+    await User.updateOne({ _id: user._id }, { $set: { trialUsedAt: new Date() } }); // a test-mode trial (no trialUsedLive)
+    await Organization.updateOne({ _id: org._id }, { $set: { trialUsedAt: new Date() } });
+    await FoundingSlot.create({ slot: 1, organizationId: org._id, lockedUntil: new Date(Date.now() + 700 * DAY) });
+    await TrialFingerprint.create({ fingerprint: 'fp_test', stripeSubscriptionId: 'sub_test_old' });
+    assert.equal((await trialService.trialEligibility({ orgId: org._id, userId: user._id, tier: 'professional' })).reason, 'OWNER_TRIAL_USED');
+    assert.equal(await foundingService.foundingRemaining(), 49);
+
+    const prev = { key: process.env.STRIPE_SECRET_KEY, guard: process.env.TRIAL_CARD_GUARD_TEST };
+    process.env.STRIPE_SECRET_KEY = 'sk_live_launch_test';
+    try {
+      assert.deepEqual(await trialService.trialEligibility({ orgId: org._id, userId: user._id, tier: 'professional' }), { eligible: true, reason: null });
+      assert.equal(await foundingService.foundingRemaining(), 50, 'test claims leave the live 50 alone');
+      const claim = await foundingService.claimFoundingSlot({ organizationId: org._id });
+      assert.equal(claim.created, true, 'the live claim replaces the test one');
+      assert.equal(claim.overflow, false);
+      assert.equal(await foundingService.foundingRemaining(), 49);
+      const marked = await trialService.markTrialUsed({ orgId: org._id, userId: user._id });
+      assert.equal(marked.ownerDuplicate, false);
+      assert.equal((await User.findById(user._id).lean()).trialUsedLive, true);
+      // A live trial on a card that only had a test-mode trial is not a duplicate.
+      const fakeStripe = { paymentMethods: { retrieve: async () => ({ card: { fingerprint: 'fp_test' } }) }, subscriptions: { update: async () => { throw new Error('must not end'); } } };
+      const g = await trialService.guardTrialCard({ stripe: fakeStripe, stripeSub: { id: 'sub_live_new', default_payment_method: 'pm_x' }, organizationId: org._id });
+      assert.equal(g.duplicate, false);
+    } finally {
+      process.env.STRIPE_SECRET_KEY = prev.key;
+      process.env.TRIAL_CARD_GUARD_TEST = prev.guard;
+    }
+    // Test mode without the switch: the card guard does not run (4242 has one fingerprint).
+    delete process.env.TRIAL_CARD_GUARD_TEST;
+    try {
+      const skipped = await trialService.guardTrialCard({ stripe: {}, stripeSub: { id: 's', default_payment_method: { card: { fingerprint: 'fp_test' } } }, organizationId: org._id });
+      assert.equal(skipped.skipped, 'test_mode');
+    } finally {
+      process.env.TRIAL_CARD_GUARD_TEST = 'on';
+    }
   });
 
   test('trial -> active: full month of credits on the new anchor, this month\'s article count reset', async () => {

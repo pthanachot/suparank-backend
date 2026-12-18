@@ -17,6 +17,9 @@ const foundingSlotSchema = new mongoose.Schema(
     // true when the 50 were already gone at webhook time (a race) and the
     // claim was honoured anyway (slot > FOUNDING_SLOTS). Ops alert raised.
     overflow: { type: Boolean, default: false },
+    // Deploy review: the Stripe mode of the claim. Test-mode claims (the
+    // pre-cutover production key) never use up the live 50. null = test.
+    livemode: { type: Boolean, default: null },
   },
   { timestamps: true }
 );

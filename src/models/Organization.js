@@ -60,6 +60,8 @@ const organizationSchema = new mongoose.Schema(
     entitlementOverrides: { type: mongoose.Schema.Types.Mixed, default: null },
     // One 14-day trial per org (P11).
     trialUsedAt: { type: Date, default: null },
+    // Deploy review: true when that trial ran on a LIVE Stripe key.
+    trialUsedLive: { type: Boolean, default: null },
 
     // ─── Tenant lifecycle (Phase 18) ────────────────────────────────
     // Agency offboarding state machine (see services/lifecycleService.js). An org

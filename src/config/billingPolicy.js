@@ -70,6 +70,12 @@ function testModeCheckoutBlocked({ env = process.env, email = null, orgId = null
   return true;
 }
 
+/** True on a LIVE Stripe key (sk_live_ / rk_live_). Pure. */
+function stripeLive(env = process.env) {
+  const key = String(env.STRIPE_SECRET_KEY || '');
+  return key.startsWith('sk_live_') || key.startsWith('rk_live_');
+}
+
 // ─── Plan keys ──────────────────────────────────────────────────
 // Public plan name (checkout body, prices API) <-> internal tier name.
 const PLAN_TO_TIER = Object.freeze({ standard: 'standard', pro: 'professional', agency: 'agency' });
@@ -90,6 +96,7 @@ module.exports = {
   THREE_DS_TIERS,
   TEST_MODE_CHECKOUT_BODY,
   testModeCheckoutBlocked,
+  stripeLive,
   PLAN_TO_TIER,
   TIER_TO_PLAN,
 };

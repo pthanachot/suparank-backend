@@ -85,6 +85,11 @@ const userSchema = new mongoose.Schema(
     stripeCustomerId: String,
     // One 14-day platform trial per owner (px/SPEC.md P11).
     trialUsedAt: { type: Date, default: null },
+    // Deploy review: the Stripe mode the trial ran in (a TEST-mode trial on
+    // the pre-cutover production key does not refuse a live trial) and the
+    // org it was for (one trial per owner, checked atomically at the webhook).
+    trialUsedLive: { type: Boolean, default: null },
+    trialOrgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', default: null },
     activeWorkspaceId: { type: mongoose.Schema.Types.ObjectId, ref: 'Workspace', default: null },
 
     lastLogin: Date,

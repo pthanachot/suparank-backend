@@ -11,6 +11,8 @@ const trialFingerprintSchema = new mongoose.Schema(
     organizationId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', default: null },
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     stripeSubscriptionId: { type: String, default: null },
+    // Deploy review: the Stripe mode of the trial (null = test).
+    livemode: { type: Boolean, default: null },
   },
   { timestamps: true }
 );

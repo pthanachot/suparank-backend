@@ -5,7 +5,13 @@
  * these subscriptions out of any future price migration until lockedUntil.
  */
 
-const { FOUNDING_SLOTS, FOUNDING_LOCK_MONTHS } = require('../../config/billingPolicy');
+const { FOUNDING_SLOTS, FOUNDING_LOCK_MONTHS, stripeLive } = require('../../config/billingPolicy');
+
+// Deploy review: claims made on the pre-cutover TEST key never use up the
+// live 50. Rows carry livemode; null rows are test-mode.
+function modeFilter(live = stripeLive()) {
+  return live ? { livemode: true } : { livemode: { $ne: true } };
+}
 
 function addMonths(date, months) {
   const d = new Date(date);
@@ -16,7 +22,7 @@ function addMonths(date, months) {
 /** Slots still open (never below 0). */
 async function foundingRemaining() {
   const FoundingSlot = require('../../models/FoundingSlot');
-  const taken = await FoundingSlot.countDocuments({ overflow: { $ne: true } });
+  const taken = await FoundingSlot.countDocuments({ overflow: { $ne: true }, ...modeFilter() });
   return Math.max(0, FOUNDING_SLOTS - taken);
 }
 
@@ -29,17 +35,25 @@ async function foundingRemaining() {
  */
 async function claimFoundingSlot({ organizationId, stripeSubscriptionId = null, caseStudyAgreed = false, now = new Date() }) {
   const FoundingSlot = require('../../models/FoundingSlot');
+  const live = stripeLive();
   const existing = await FoundingSlot.findOne({ organizationId }).lean();
-  if (existing) return { slot: existing.slot, lockedUntil: existing.lockedUntil, overflow: Boolean(existing.overflow), created: false };
+  if (existing && live && existing.livemode !== true) {
+    // A test-mode claim of this org (pre-cutover): the live claim replaces it.
+    await FoundingSlot.deleteOne({ _id: existing._id });
+  } else if (existing) {
+    return { slot: existing.slot, lockedUntil: existing.lockedUntil, overflow: Boolean(existing.overflow), created: false };
+  }
 
   const lockedUntil = addMonths(now, FOUNDING_LOCK_MONTHS);
   for (let attempt = 0; attempt < 20; attempt++) {
+    // The slot number is a unique id across modes; the 50 are counted per mode.
     const top = await FoundingSlot.findOne({}).sort({ slot: -1 }).select('slot').lean();
     const slot = (top?.slot || 0) + 1;
-    const overflow = slot > FOUNDING_SLOTS;
+    const taken = await FoundingSlot.countDocuments({ overflow: { $ne: true }, ...modeFilter(live) });
+    const overflow = taken >= FOUNDING_SLOTS;
     try {
       await FoundingSlot.create({
-        slot, organizationId, stripeSubscriptionId, claimedAt: now, lockedUntil, caseStudyAgreed: Boolean(caseStudyAgreed), overflow,
+        slot, organizationId, stripeSubscriptionId, claimedAt: now, lockedUntil, caseStudyAgreed: Boolean(caseStudyAgreed), overflow, livemode: live,
       });
       return { slot, lockedUntil, overflow, created: true };
     } catch (err) {

@@ -299,3 +299,20 @@ test('the Stripe scripts are committed (not ignored) and hold no secrets', () =>
     assert.ok(!/whsec_[A-Za-z0-9]{8,}/.test(src), `${f} must not hold a webhook secret`);
   }
 });
+
+// ─── Deploy review: an incomplete auto-create is retried, a bounded number of times ──
+
+test('start(): a healthy init with unresolved auto-create prices retries (bounded); live without auto-create does not loop', () => {
+  const { retryDecision, INCOMPLETE_RETRY_MAX } = require('../src/services/billing/priceCatalog');
+  assert.strictEqual(retryDecision({ ok: false, source: 'stripe', allResolved: false, autoCreate: true }), 'retry');
+  assert.strictEqual(retryDecision({ ok: true, source: 'persisted', allResolved: true, autoCreate: false }), 'retry', 'a persisted map keeps retrying Stripe');
+  assert.strictEqual(retryDecision({ ok: true, source: 'stripe', allResolved: false, autoCreate: true, incompleteRetries: 0 }), 'incomplete');
+  assert.strictEqual(retryDecision({ ok: true, source: 'stripe', allResolved: false, autoCreate: true, incompleteRetries: INCOMPLETE_RETRY_MAX }), 'done', 'capped');
+  assert.strictEqual(retryDecision({ ok: true, source: 'stripe', allResolved: false, autoCreate: false }), 'done', 'live mode never auto-creates by default');
+  assert.strictEqual(retryDecision({ ok: true, source: 'stripe', allResolved: true, autoCreate: true }), 'done');
+});
+
+test('a catalog change clears the cached GET /billing/prices answer', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'controllers', 'billingController.js'), 'utf8');
+  assert.match(src, /priceCatalog\.onChange\(\(\) => \{ _priceCache = null; _priceCacheExpiry = 0; \}\)/);
+});

@@ -50,6 +50,10 @@ function resetStripe() {
     updateResult: null, // (id, params) => subscription | throws
     pendingAfterItems: null, // subscription returned by the re-read after an item change
     itemError: null, // error thrown by subscriptionItems.create/update
+    portalSessions: [],
+    portalConfigs: [],
+    portalConfigsCreated: [],
+    portalConfigError: null,
   });
 }
 resetStripe();
@@ -85,7 +89,13 @@ class FakeStripe {
         create: async (p, o) => { S.sessions.push(p); S.sessionOpts.push(o); return { id: 'cs_1', url: 'https://stripe.test/cs_1' }; },
       },
     };
-    this.billingPortal = { sessions: { create: async () => ({ url: 'https://stripe.test/portal' }) } };
+    this.billingPortal = {
+      sessions: { create: async (p) => { S.portalSessions.push(p); return { url: 'https://stripe.test/portal' }; } },
+      configurations: {
+        list: async () => { if (S.portalConfigError) throw S.portalConfigError; return { data: S.portalConfigs, has_more: false }; },
+        create: async (p, o) => { S.portalConfigsCreated.push({ p, o }); const c = { id: `bpc_${S.portalConfigsCreated.length}`, active: true, ...p }; S.portalConfigs.push(c); return c; },
+      },
+    };
     this.refunds = {
       create: async (p, o) => { S.refunds.push({ p, o }); return { id: `re_${S.refunds.length}` }; },
       list: async (p) => ({ data: S.refundLists[p.charge] || [] }),
@@ -719,6 +729,64 @@ describe('P10 change plan in-app', () => {
     r = await portal({});
     assert.equal(r.status, 200);
     assert.equal(r.body.url, 'https://stripe.test/portal');
+  });
+
+  test('money review: every portal session uses the app configuration with plan switching off (created once, then reused)', async () => {
+    require('../src/services/billing/portalConfig')._resetForTests();
+    const { user, org } = await owner();
+    await paidSub(org, { planId: 'standard-monthly' });
+    const portal = () => run(billingController.createCustomerPortal, asOwner(user, { body: { orgId: String(org._id) } }));
+    let r = await portal();
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(S.portalConfigsCreated.length, 1);
+    const made = S.portalConfigsCreated[0];
+    assert.equal(made.p.features.subscription_update.enabled, false, 'no Stripe plan picker');
+    assert.equal(made.p.features.payment_method_update.enabled, true);
+    assert.equal(made.p.features.invoice_history.enabled, true);
+    assert.equal(made.p.features.subscription_cancel.enabled, true);
+    assert.equal(made.p.metadata.suparank_portal, 'v2');
+    assert.ok(made.o.idempotencyKey);
+    assert.equal(S.portalSessions[0].configuration, 'bpc_1');
+    r = await portal();
+    assert.equal(r.status, 200);
+    assert.equal(S.portalConfigsCreated.length, 1, 'cached, not created again');
+    assert.equal(S.portalSessions[1].configuration, 'bpc_1');
+
+    // A restart finds the tagged configuration instead of creating another.
+    require('../src/services/billing/portalConfig')._resetForTests();
+    r = await portal();
+    assert.equal(S.portalConfigsCreated.length, 1);
+    assert.equal(S.portalSessions[2].configuration, 'bpc_1');
+
+    // Stripe cannot give one: no portal (the default one has the plan picker).
+    require('../src/services/billing/portalConfig')._resetForTests();
+    S.portalConfigError = new Error('stripe down');
+    r = await portal();
+    assert.equal(r.status, 503);
+    assert.equal(r.body.code, 'PORTAL_UNAVAILABLE');
+    assert.equal(S.portalSessions.length, 3, 'no session on the default configuration');
+    require('../src/services/billing/portalConfig')._resetForTests();
+  });
+
+  test('money review: a move to an unsold legacy price that raises the tier keeps the old plan and grants nothing', async () => {
+    const { org } = await owner();
+    const sub = await paidSub(org, { planId: 'standard-monthly' });
+    const before = await Credit.findOne({ organizationId: org._id }).lean();
+    // v4.1 $99 Pro monthly: mapped as legacy, not sellable.
+    const legacyPro = 'price_1TqgFlPViW8Lznb83LUTC8zG';
+    assert.equal(priceCatalog.isSellable(legacyPro), false);
+    assert.equal(require('../src/config/stripePrices').getPlanFromPriceId(legacyPro), 'pro-monthly');
+    const r = await hook({
+      type: 'customer.subscription.updated',
+      data: { object: stripeSubOf(sub, { items: [{ id: 'si_plan', price: { id: legacyPro }, quantity: 1 }] }) },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const row = await Subscription.findById(sub._id).lean();
+    assert.equal(row.planId, 'standard-monthly', 'held on the plan the app sold');
+    const after = await Credit.findOne({ organizationId: org._id }).lean();
+    assert.equal(after?.subscriptionCredits || 0, before?.subscriptionCredits || 0, 'no Pro credits');
+    tierService.clearTierCache();
+    assert.equal((await tierService.getOrgTierConfig(org._id)).tier, 'standard');
   });
 });
 

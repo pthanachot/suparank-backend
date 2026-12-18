@@ -37,6 +37,8 @@ const {
 const LOOKUP_BATCH = 10; // Stripe's limit for prices.list({ lookup_keys })
 const RETRY_BASE_MS = 30 * 1000;
 const RETRY_MAX_MS = 5 * 60 * 1000;
+// Retries while Stripe answered but auto-create left prices unresolved.
+const INCOMPLETE_RETRY_MAX = 6;
 const REFRESH_MS = 6 * 60 * 60 * 1000;
 
 const state = {
@@ -432,17 +434,40 @@ async function init({ stripe = null, env = process.env } = {}) {
 }
 
 /**
+ * What start() does after one init (pure): 'retry' (Stripe did not answer),
+ * 'incomplete' (deploy review: Stripe answered but some auto-creates failed,
+ * e.g. a transient prices.create error on first boot; retried with the same
+ * backoff a bounded number of times instead of a 6-hour wait with 503s on the
+ * missing plans; live mode never auto-creates by default, so an unresolved
+ * live key does not loop) or 'done'.
+ */
+function retryDecision({ ok, source, allResolved, autoCreate, incompleteRetries = 0 }) {
+  const healthy = Boolean(ok) && source === 'stripe';
+  if (!healthy) return 'retry';
+  if (!allResolved && autoCreate && incompleteRetries < INCOMPLETE_RETRY_MAX) return 'incomplete';
+  return 'done';
+}
+
+/**
  * Boot entry: init, retry with backoff until ready, then refresh every 6 hours
  * (an owner-run script is picked up without a redeploy). Never throws.
  */
 function start(opts = {}) {
   let attempt = 0;
+  let incompleteRetries = 0;
   const run = async () => {
     _retryTimer = null;
     const ok = await init(opts);
     if (state.mode === 'none') return;
-    const healthy = ok && state.source === 'stripe';
-    if (!healthy) {
+    const decision = retryDecision({
+      ok,
+      source: state.source,
+      allResolved: status().allResolved,
+      autoCreate: autoCreateAllowed(state.mode, opts.env || process.env),
+      incompleteRetries,
+    });
+    if (decision !== 'done') {
+      if (decision === 'incomplete') incompleteRetries += 1;
       const delay = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(attempt++, 6));
       _retryTimer = setTimeout(run, delay);
       _retryTimer.unref?.();
@@ -668,6 +693,8 @@ module.exports = {
   createPrice,
   priceProblems,
   autoCreateAllowed,
+  retryDecision,
+  INCOMPLETE_RETRY_MAX,
   envRetired,
   LOOKUP_BATCH,
   // tests

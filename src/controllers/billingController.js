@@ -14,6 +14,7 @@ const billingPolicy = require('../config/billingPolicy');
 const trialService = require('../services/billing/trialService');
 const foundingService = require('../services/billing/foundingService');
 const planChange = require('../services/billing/planChange');
+const portalConfig = require('../services/billing/portalConfig');
 const auditService = require('../services/auditService');
 const { pinnedOrgId, refuseOutsidePin } = require('../utils/orgPin');
 
@@ -884,6 +885,20 @@ const createCustomerPortal = async (req, res) => {
       }
     }
 
+    // Money/security review: the plain portal must not fall back to the
+    // Dashboard default configuration, which had plan switching on (legacy
+    // $99 Pro, closed Agency yearly). The app's own configuration has it off.
+    // No configuration, no portal: the default one would reopen the hole.
+    try {
+      portalParams.configuration = await portalConfig.ensurePortalConfiguration(stripe, { appUrl: APP_URL });
+    } catch (err) {
+      console.error('[billing-alert] customer portal configuration unavailable:', err.message);
+      return res.status(503).json({
+        error: 'The billing portal is not available right now. Try again in a few minutes.',
+        code: 'PORTAL_UNAVAILABLE',
+      });
+    }
+
     const session = await stripe.billingPortal.sessions.create(portalParams);
 
     auditBilling(req, org, 'billing.portal_opened', { flow: flow || 'manage' });
@@ -1671,6 +1686,9 @@ const getRefundPreview = async (req, res) => {
 let _priceCache = null;
 let _priceCacheExpiry = 0;
 const PRICE_CACHE_TTL = 10 * 60 * 1000; // 10 minutes
+// A catalog change (a retry that resolved a missing price, a refresh) must
+// not wait out the cache: a partial plan list would hide a plan for 10 min.
+priceCatalog.onChange(() => { _priceCache = null; _priceCacheExpiry = 0; });
 
 /**
  * GET /billing/prices (public, K5). Served from the v2 catalog only (never a

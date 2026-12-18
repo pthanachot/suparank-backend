@@ -651,6 +651,12 @@ function cleanSurface(raw) {
   return typeof raw === 'string' && /^[a-z0-9][a-z0-9-]{0,39}$/.test(raw) ? raw : null;
 }
 
+// Tier order of a planId ('standard-monthly' -> 1), for the unsold-upgrade hold.
+const TIER_RANK = { free: 0, standard: 1, pro: 2, professional: 2, agency: 3 };
+function tierRank(planId) {
+  return TIER_RANK[String(planId || '').split('-')[0]] ?? 0;
+}
+
 async function handleSubscriptionUpdated(stripeSub, event = null) {
   let sub = await Subscription.findOne({
     stripeSubscriptionId: stripeSub.id,
@@ -740,7 +746,14 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
   const prevStatus = sub.status;
   const prevCancelAtPeriodEnd = sub.cancelAtPeriodEnd;
 
-  if (planId) sub.planId = planId;
+  // Money/security review: a plan item moved to a price the app does not sell
+  // (a v4.1 or closed price picked in a Stripe portal or the Dashboard) that
+  // RAISES the tier keeps the previous plan's entitlements and gets no new
+  // credits until a human reviews it (billing alert below). The $99 legacy
+  // Pro or a closed Agency yearly price never buys the launch tiers.
+  const heldUnsoldUpgrade = Boolean(isPlanChange && priceId && !priceCatalog.isSellable(priceId)
+    && tierRank(planId) > tierRank(oldPlanId));
+  if (planId && !heldUnsoldUpgrade) sub.planId = planId;
 
   // Acquisition surface is write-once: fill it if we never captured one (a doc
   // created before this field existed, or by a path without metadata), but never
@@ -895,6 +908,7 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
   if (isPlanChange && sub.organizationId && priceId && !priceCatalog.isSellable(priceId)) {
     billingAlert(sub.organizationId, 'plan_change_to_unsold_price', {
       subscriptionId: stripeSub.id, from: oldPlanId, to: planId, priceId,
+      held: heldUnsoldUpgrade,
     });
   }
 
@@ -908,8 +922,8 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
     });
   }
 
-  // Handle credit pro-rating on plan change
-  if (isPlanChange && sub.organizationId && planChangePaid) {
+  // Handle credit pro-rating on plan change (never for a held unsold upgrade)
+  if (isPlanChange && sub.organizationId && planChangePaid && !heldUnsoldUpgrade) {
     try {
       await creditService.expireSubscriptionCredits(sub.organizationId);
 

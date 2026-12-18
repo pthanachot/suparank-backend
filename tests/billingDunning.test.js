@@ -45,7 +45,7 @@ class FakeStripe {
     this.paymentMethods = { retrieve: async () => ({}) };
     this.customers = { create: async () => ({ id: 'cus_new' }) };
     this.checkout = { sessions: { create: async (p) => { stripeState.sessions.push(p); return { id: 'cs_1', url: 'https://stripe.test/cs_1' }; } } };
-    this.billingPortal = { sessions: { create: async (p) => { stripeState.portal.push(p); return { url: 'https://stripe.test/portal' }; } } };
+    this.billingPortal = { sessions: { create: async (p) => { stripeState.portal.push(p); return { url: 'https://stripe.test/portal' }; } }, configurations: { list: async () => ({ data: [], has_more: false }), create: async (p) => ({ id: 'bpc_test_app', ...p }) } };
     this.webhooks = { constructEvent: (body) => body };
   }
 }

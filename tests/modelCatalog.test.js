@@ -168,6 +168,59 @@ test('main: a catalogue error or bad arguments exit 2, never a false pass', asyn
   assert.equal(await cc.main(['--models-json', '/no/such/models.json'], { fetchImpl: junk.fetchImpl, now: NOW, log: () => {} }), 2);
 });
 
+// Models review 2026-12-18: `npm run check:models` must also work in a
+// backend-only checkout (CI), where ../writing-engine does not exist.
+test('main: --models-json-optional warns and checks the registry only when the file is missing', async () => {
+  const opts = cc.parseArgs(['--models-json-optional', 'x.json']);
+  assert.equal(opts.modelsJson, 'x.json');
+  assert.equal(opts.modelsJsonOptional, true);
+  assert.throws(() => cc.parseArgs(['--models-json-optional']), /needs a path/);
+
+  const { fetchImpl, calls } = stubFetch(fixtureBody());
+  const out = [];
+  const warnings = [];
+  const code = await cc.main(['--models-json-optional', '/no/such/models.json'], {
+    fetchImpl, now: NOW, log: (l) => out.push(l), warn: (l) => warnings.push(l),
+  });
+  assert.equal(code, 0, out.join('\n'));
+  assert.deepEqual(calls, [cc.CATALOG_URL], 'the registry half still ran');
+  assert.match(out.join('\n'), /PASS: every id is served\./);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /WARNING .*no\/such\/models\.json not found; writing-engine models are NOT checked/);
+
+  // --json output stays parseable (the warning goes to warn, not log).
+  const jsonOut = [];
+  assert.equal(await cc.main(['--models-json-optional', '/no/such/models.json', '--json'], {
+    fetchImpl, now: NOW, log: (l) => jsonOut.push(l), warn: () => {},
+  }), 0);
+  assert.equal(jsonOut.length, 1);
+  assert.ok(Array.isArray(JSON.parse(jsonOut[0]).ok));
+});
+
+test('main: --models-json-optional still checks the file when it exists', async () => {
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'mcat-'));
+  const file = path.join(dir, 'models.json');
+  fs.writeFileSync(file, JSON.stringify({ models: { writer: { model: 'google/gemini-2.5-flash' } } }));
+  try {
+    const { fetchImpl } = stubFetch(fixtureBody());
+    const out = [];
+    const warnings = [];
+    const code = await cc.main(['--models-json-optional', file, '--json'], {
+      fetchImpl, now: NOW, log: (l) => out.push(l), warn: (l) => warnings.push(l), models: {},
+    });
+    assert.equal(code, 1, 'a retired id in an existing models.json still fails');
+    assert.deepEqual(JSON.parse(out[0]).missing.map((m) => m.id), ['google/gemini-2.5-flash']);
+    assert.deepEqual(warnings, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('package.json check:models uses the optional models.json flag', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+  assert.match(pkg.scripts['check:models'], /--models-json-optional \.\.\/writing-engine\/models\.json/);
+});
+
 // Registry list prices agree with the catalogue snapshot for every live
 // OpenRouter id (a drift here under-reports COGS when usage.cost is absent).
 test('registry prices match the 2026-12-18 OpenRouter catalogue for every live id', () => {
@@ -240,4 +293,27 @@ test('usage tap: a turn without a cost (older engine) leaves the run on list pri
   // Junk costs are ignored, never summed.
   assert.equal(tapOf([{ type: 'usage', usage: { input_tokens: 1, output_tokens: 1, cost: 1e999 } }]).usageCostUsd, undefined);
   assert.equal(tapOf([{ type: 'usage', usage: { input_tokens: 1, output_tokens: 1, cost: -2 } }]).usageCostUsd, undefined);
+});
+
+// Models review 2026-12-18: a whole-article Auto-write emits the loop turns'
+// usage events AND one per finish-pass call (SEO finish, answer-first, fact
+// pass, voice pass, voice repair: recordVoiceUsage in the writing engine).
+// Those passes now forward usage.cost, so the run keeps OpenRouter's charge.
+test('usage tap: loop turns plus voice/SEO-finish pass events, all with cost, keep usageCostUsd', () => {
+  const model = 'google/gemini-3.5-flash-lite';
+  const snap = tapOf([
+    { type: 'usage', usage: { input_tokens: 3000, output_tokens: 900, cost: 0.00315 }, model }, // loop turn
+    { type: 'usage', usage: { input_tokens: 4200, output_tokens: 1200, cost: 0.00426 }, model }, // loop turn
+    { type: 'usage', usage: { input_tokens: 2100, output_tokens: 400, cost: 0.00163 }, model }, // SEO finish
+    { type: 'usage', usage: { input_tokens: 120, output_tokens: 30, cost: 0.0000425 }, model }, // voice pass
+  ]);
+  assert.equal(snap.inputTokens, 9420);
+  assert.ok(Math.abs(snap.usageCostUsd - (0.00315 + 0.00426 + 0.00163 + 0.0000425)) < 1e-12, `usageCostUsd ${snap.usageCostUsd}`);
+  // The pre-fix shape (the pass's event without cost) drops the whole run
+  // back to list price: why the engine passes must forward it.
+  const before = tapOf([
+    { type: 'usage', usage: { input_tokens: 3000, output_tokens: 900, cost: 0.00315 }, model },
+    { type: 'usage', usage: { input_tokens: 120, output_tokens: 30 }, model },
+  ]);
+  assert.equal(before.usageCostUsd, undefined);
 });

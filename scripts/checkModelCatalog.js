@@ -26,6 +26,14 @@
  *   node scripts/checkModelCatalog.js
  *   node scripts/checkModelCatalog.js --models-json ../writing-engine/models.json
  *   node scripts/checkModelCatalog.js ../writing-engine/models.json --days 45 --json
+ *   node scripts/checkModelCatalog.js --models-json-optional ../writing-engine/models.json
+ *
+ * --models-json fails (exit 2) when the file is missing, so a typo never
+ * passes silently. --models-json-optional (what `npm run check:models`
+ * uses) checks the file when it exists and otherwise warns on stderr and
+ * checks the registry only: a backend-only CI checkout has no sibling
+ * writing-engine folder. Run the writing-engine half from a checkout that
+ * has both repos, or from the writing engine's own CI.
  *
  * Exit code: 0 all good, 1 an id is missing or expiring, 2 the check could
  * not run (network or parse error, bad arguments).
@@ -159,7 +167,10 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--models-json') opts.modelsJson = argv[++i];
-    else if (a === '--days') opts.days = Number(argv[++i]);
+    else if (a === '--models-json-optional') {
+      opts.modelsJson = argv[++i];
+      opts.modelsJsonOptional = true;
+    } else if (a === '--days') opts.days = Number(argv[++i]);
     else if (a === '--json') opts.json = true;
     else if (a === '--url') opts.url = argv[++i];
     else if (a === '--help' || a === '-h') opts.help = true;
@@ -177,7 +188,9 @@ async function fetchCatalog(url = CATALOG_URL, fetchImpl = globalThis.fetch) {
   return indexCatalog(await res.json());
 }
 
-async function main(argv, { fetchImpl = globalThis.fetch, now = new Date(), log = console.log, models } = {}) {
+async function main(argv, {
+  fetchImpl = globalThis.fetch, now = new Date(), log = console.log, warn = console.error, models,
+} = {}) {
   let opts;
   try {
     opts = parseArgs(argv);
@@ -186,7 +199,7 @@ async function main(argv, { fetchImpl = globalThis.fetch, now = new Date(), log 
     return 2;
   }
   if (opts.help) {
-    log('Usage: node scripts/checkModelCatalog.js [--models-json <writing-engine/models.json>] [--days 60] [--json]');
+    log('Usage: node scripts/checkModelCatalog.js [--models-json <path> | --models-json-optional <path>] [--days 60] [--json]');
     return 0;
   }
   try {
@@ -194,7 +207,12 @@ async function main(argv, { fetchImpl = globalThis.fetch, now = new Date(), log 
     const lists = [registryIds(registry)];
     if (opts.modelsJson) {
       const file = path.resolve(opts.modelsJson);
-      lists.push(modelsJsonIds(JSON.parse(fs.readFileSync(file, 'utf8'))));
+      if (opts.modelsJsonOptional && !fs.existsSync(file)) {
+        // Backend-only checkout (CI): warn, check the registry half only.
+        warn(`checkModelCatalog: WARNING ${file} not found; writing-engine models are NOT checked (registry only)`);
+      } else {
+        lists.push(modelsJsonIds(JSON.parse(fs.readFileSync(file, 'utf8'))));
+      }
     }
     const ids = mergeIds(...lists);
     const catalog = await fetchCatalog(opts.url, fetchImpl);

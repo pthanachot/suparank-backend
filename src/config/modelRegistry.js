@@ -92,6 +92,12 @@ const MODELS = {
   'moonshotai/Kimi-K2.5':           { provider: 'deepinfra',  in: 0.55,  out: 2.20, retired: true }, // deprecated; historical rows only
   'deepseek-flash':                 { provider: 'deepseek',   in: 0.30,  out: 1.20 },
   'deepseek-v4-flash':              { provider: 'deepseek',   in: 0.30,  out: 1.20 }, // legacy name → deepseek-flash
+  // DEEPSEEK_MODEL override option. DeepSeek pricing page 2026-12-18:
+  // $0.66/$1.98 off-peak, $1.32/$3.96 peak; booked at PEAK like flash.
+  'deepseek-v4-pro':                { provider: 'deepseek',   in: 1.32,  out: 3.96 },
+  // Legacy alias of V4 Flash; off DeepSeek's pricing page since its
+  // 2026-07-24 deprecation. Kept so an old DEEPSEEK_MODEL value still prices.
+  'deepseek-chat':                  { provider: 'deepseek',   in: 0.30,  out: 1.20, retired: true },
 
   // ─── Direct provider APIs — AI Tracker (Node) + SEO engine AI search ──
   // OpenAI shuts gpt-4o-mini and gpt-4.1-mini down 2027-01-14 and names

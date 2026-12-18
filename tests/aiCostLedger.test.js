@@ -188,20 +188,54 @@ test('the audit/analyzer model list is priced and names no retired id', () => {
   }
 });
 
-// The SEO engine's OpenRouter/DeepInfra model constants must all be priced
-// here too (its zero-cost steps fall back to registry pricing). Reads the
-// sibling engine checkout when present.
+// The SEO engine's model constants (OpenRouter, DeepInfra and the native
+// DeepSeek names such as deepseek-v4-pro) must all be priced here too (its
+// zero-cost steps fall back to registry pricing). Reads the sibling engine
+// checkout when present.
 test('registry covers every model id constant in the SEO engine client', (t) => {
   const fs = require('node:fs');
   const path = require('node:path');
   const file = path.join(__dirname, '..', '..', 'engine', 'internal', 'openrouter', 'client.go');
   if (!fs.existsSync(file)) { t.skip('engine checkout not present'); return; }
   const src = fs.readFileSync(file, 'utf8');
-  const ids = [...src.matchAll(/^\s*Model\w+\s*=\s*"([^"]+\/[^"]+)"/gm)].map((m) => m[1]);
-  assert.ok(ids.length >= 10, `parsed only ${ids.length} engine model ids`);
+  const ids = [...src.matchAll(/^\s*Model\w+\s*=\s*"([^"]+)"/gm)].map((m) => m[1]);
+  assert.ok(ids.length >= 14, `parsed only ${ids.length} engine model ids`);
+  // Models review 2026-12-18: the native DeepSeek constants (no '/') were
+  // skipped by the old regex, so deepseek-v4-pro was never checked.
+  for (const native of ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat']) {
+    assert.ok(ids.includes(native), `engine constant ${native} not parsed`);
+  }
   for (const id of ids) {
     assert.ok(costFor(id, 1000, 1000).known, `engine model ${id} is not in the backend registry`);
   }
+});
+
+// Every row of the engine's price table (cost.go) must carry the same list
+// price as the registry, so a price fixed on one side is fixed on the other.
+test('engine price table and backend registry agree on every engine model', (t) => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dir = path.join(__dirname, '..', '..', 'engine', 'internal', 'openrouter');
+  if (!fs.existsSync(path.join(dir, 'cost.go'))) { t.skip('engine checkout not present'); return; }
+  const client = fs.readFileSync(path.join(dir, 'client.go'), 'utf8');
+  const cost = fs.readFileSync(path.join(dir, 'cost.go'), 'utf8');
+  const consts = Object.fromEntries(
+    [...client.matchAll(/^\s*(Model\w+)\s*=\s*"([^"]+)"/gm)].map((m) => [m[1], m[2]]));
+  const rows = [...cost.matchAll(
+    /^\s*(Model\w+|"[^"]+")\s*:\s*\{InputPerM:\s*([\d.]+),\s*OutputPerM:\s*([\d.]+)\}/gm)];
+  assert.ok(rows.length >= 15, `parsed only ${rows.length} engine price rows`);
+  for (const [, key, inPerM, outPerM] of rows) {
+    const id = key.startsWith('"') ? key.slice(1, -1) : consts[key];
+    assert.ok(id, `engine price key ${key} has no model constant`);
+    const k = resolveKey(id);
+    assert.ok(k, `engine model ${id} is not in the backend registry`);
+    assert.equal(MODELS[k].in, Number(inPerM), `${id} input price: registry ${MODELS[k].in}, engine ${inPerM}`);
+    assert.equal(MODELS[k].out, Number(outPerM), `${id} output price: registry ${MODELS[k].out}, engine ${outPerM}`);
+  }
+  assert.deepEqual(
+    { in: MODELS['deepseek-v4-pro'].in, out: MODELS['deepseek-v4-pro'].out },
+    { in: 1.32, out: 3.96 },
+    'deepseek-v4-pro is booked at the DeepSeek peak rate');
 });
 
 test('every registry entry has a provider and non-negative prices', () => {

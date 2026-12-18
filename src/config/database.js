@@ -100,6 +100,10 @@ const connectDB = async () => {
     const AiVisitIpRange = require('../models/AiVisitIpRange');
     await AiVisitIpRange.syncIndexes();
     console.log('[db] AI Visits indexes synced');
+    // Pricing launch (T5): the cost guard is one row per key; the unique key
+    // keeps two replicas' daily evaluations on the same row.
+    const TrackerCostGuard = require('../models/TrackerCostGuard');
+    await TrackerCostGuard.syncIndexes();
 
     return conn;
   } catch (error) {

@@ -21,9 +21,34 @@ const PLATFORMS = [
  * Record one tracker LLM call to the AI cost ledger (Phase 1). ctx is threaded
  * from executeScan → runScan → the per-engine calls; when absent (e.g. a direct
  * unit-test call) this is a no-op. Best-effort — never throws.
+ *
+ * Pricing launch (SPEC T5, ledger contract K7):
+ *  - fees: the call's per-request vendor fees (config/vendorFees.js
+ *    extractors). A SEARCH step whose caller passes no `fees` (and no
+ *    `costUsd`) books the engine's list fees as an estimate (one web search,
+ *    one grounded prompt, one request fee) so a tracker row is never
+ *    tokens-only again. Passing an array, even [], means "these are the real
+ *    fees" and turns that default off (tracker2 wires the extractors).
+ *  - costUsd: a cost the vendor reported (DataForSEO `cost`, OpenRouter
+ *    usage.cost), booked as is (costUsdOverride, pricing 'vendor_reported').
+ *  - runId (the scan id) and promptId come from ctx; metadata gains the answer
+ *    engine (`platform`), the trigger, and the run's prompt and engine counts,
+ *    so services/trackerCostReport.js can build the cost per refresh.
+ *    `engine` keeps its old meaning (the analyzer label on analyze rows).
  */
-function recordTrackerCost(ctx, { model, engine, step, tokensIn = 0, tokensOut = 0 }) {
+function recordTrackerCost(ctx, { model, engine, step, tokensIn = 0, tokensOut = 0, costUsd, fees, pricing, platform } = {}) {
   if (!ctx) return;
+  const reported = typeof costUsd === 'number' && Number.isFinite(costUsd);
+  let rowFees = Array.isArray(fees) ? fees : [];
+  let assumed = false;
+  let freeQuotaEligible = false;
+  if (!Array.isArray(fees) && !reported && step === 'search') {
+    const d = require('../config/vendorFees').defaultSearchFees(engine, model);
+    rowFees = d.fees;
+    assumed = d.estimated && d.fees.length > 0;
+    freeQuotaEligible = !!d.freeQuotaEligible;
+  }
+  const answerEngine = platform || ctx.platform || (step === 'search' ? engine : null);
   costLedger.record({
     // Public free tools reuse the search functions with ctx.ledgerAction =
     // 'public_tool' so their spend lands under the tools' daily budget cap.
@@ -31,12 +56,26 @@ function recordTrackerCost(ctx, { model, engine, step, tokensIn = 0, tokensOut =
     model,
     tokensIn,
     tokensOut,
+    ...(reported && { costUsdOverride: costUsd }),
+    ...(rowFees.length && { fees: rowFees }),
+    pricing: pricing || (reported ? 'vendor_reported' : assumed ? 'estimate' : undefined),
+    runId: ctx.runId || undefined,
+    promptId: ctx.promptId || undefined,
     organizationId: ctx.organizationId || null,
     workspaceId: ctx.workspaceId || null,
     userId: ctx.userId || null,
     tier: ctx.tier || '',
     byok: ctx.byok || false,
-    metadata: { trackerId: ctx.trackerId, engine, step },
+    metadata: {
+      trackerId: ctx.trackerId,
+      engine,
+      step,
+      ...(answerEngine && { platform: answerEngine }),
+      ...(ctx.trigger && { trigger: ctx.trigger }),
+      ...(Number.isFinite(ctx.promptCount) && { promptCount: ctx.promptCount }),
+      ...(Number.isFinite(ctx.platformCount) && { platformCount: ctx.platformCount }),
+      ...(freeQuotaEligible && { freeQuotaEligible: true }),
+    },
   });
 }
 

@@ -2362,13 +2362,21 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     // level via maxAiTrackerPromptsPerMonitor at addPrompt time; bounded query
     // here for defense (10× the typical tier ceiling).
     const allActivePrompts = await AiTrackerPrompt.find({ trackerId, active: { $ne: false }, locked: { $ne: true } }).limit(5000);
+    // Pricing launch (T5): the cost guard's scheduler view. In enforce mode,
+    // while tripped, a Daily prompt whose engines are all API engines is
+    // scheduled weekly. Every cadence read below goes through it, so the due
+    // test, the timer advance and the next date agree. Manual runs still scan
+    // what they are asked to. Never mutates the prompt documents.
+    const trackerCostGuard = require('../services/trackerCostGuard');
+    const costPolicy = await trackerCostGuard.policy();
+    const sched = (p) => trackerCostGuard.scheduleView(p, costPolicy, tracker.defaultModels);
 
     // ── 3b. Filter prompts by frequency — only scan prompts that are due
     //        Manual scans (force=true) scan all prompts but only reset timers for due ones
     const scanStart = new Date();
     const timeScale = _devTimeScale; // >1 in dev accelerated mode, 1 = real time
-    const CRON_TOLERANCE_MS = cronToleranceMs(allActivePrompts, timeScale);
-    const isDuePrompt = (p) => isPromptDue(p, scanStart, timeScale, CRON_TOLERANCE_MS);
+    const CRON_TOLERANCE_MS = cronToleranceMs(allActivePrompts.map(sched), timeScale);
+    const isDuePrompt = (p) => isPromptDue(sched(p), scanStart, timeScale, CRON_TOLERANCE_MS);
     // Manual scans scan all prompts (user gets fresh data) but track which were due
     // so we only reset lastScannedAt on due ones (preserving cooldown timers)
     const duePromptIds = new Set(allActivePrompts.filter(isDuePrompt).map((p) => p._id.toString()));
@@ -2403,7 +2411,7 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       let nextDueAt = null;
       for (const p of allActivePrompts) {
         if (!p.lastScannedAt) { nextDueAt = scanStart; break; } // should not happen (would have been included)
-        const due = new Date(p.lastScannedAt.getTime() + freqMsOf(p.frequency, timeScale));
+        const due = new Date(p.lastScannedAt.getTime() + freqMsOf(sched(p).frequency, timeScale));
         if (!nextDueAt || due < nextDueAt) nextDueAt = due;
       }
       // Fallback: if no active prompts at all, schedule 1 day out (scaled)
@@ -2505,6 +2513,15 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       userId,
       tier: scanTier,
       trackerId: trackerId?.toString(),
+      // Pricing launch (T5): the cost-per-refresh unit is (scan, prompt).
+      // promptId is set when the run is one prompt; tracker2's per-call ctx
+      // sets it per prompt. The counts let the report split a scan-level row
+      // evenly and tell a full refresh (every engine) from a partial one.
+      runId: String(scan._id),
+      trigger: scanTrigger,
+      promptId: prompts.length === 1 ? String(prompts[0]._id) : null,
+      promptCount: prompts.length,
+      platformCount: tracker.defaultModels?.length || 0,
     };
 
     // Retest 3 (UX5/R9): the prompts of this run, for "2 of 5 prompts".
@@ -2643,7 +2660,7 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       // Case rationale lives on advanceLastScannedAt: single-refresh anchors
       // to now; past-dated history jumps to the fixed-rate boundary; missing
       // or future-dated (clock skew) history normalizes to now.
-      const newLastScannedAt = advanceLastScannedAt(p, { scanStart, now, timeScale, singlePrompt });
+      const newLastScannedAt = advanceLastScannedAt(sched(p), { scanStart, now, timeScale, singlePrompt });
       await AiTrackerPrompt.findByIdAndUpdate(p._id, { $set: { lastScannedAt: newLastScannedAt } });
     }
     // nextScanAt = the earliest next-due among the monitor's active prompts AS
@@ -2660,12 +2677,12 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     // bounds how often that re-fires.
     const currentPrompts = await AiTrackerPrompt
       .find({ trackerId, active: { $ne: false }, locked: { $ne: true } })
-      .select('lastScannedAt frequency')
+      .select('lastScannedAt frequency models')
       .lean();
     let earliestNextDue = null;
     for (const p of currentPrompts) {
       const nextDue = p.lastScannedAt
-        ? new Date(new Date(p.lastScannedAt).getTime() + freqMsOf(p.frequency, timeScale))
+        ? new Date(new Date(p.lastScannedAt).getTime() + freqMsOf(sched(p).frequency, timeScale))
         : scanStart;
       if (!earliestNextDue || nextDue < earliestNextDue) earliestNextDue = nextDue;
     }
@@ -3844,6 +3861,8 @@ Examples for suparank.com (SEO/AI visibility tool):
 
       if (response.ok) {
         const data = await response.json();
+        // Pricing launch (T5): book prompt research (tokens + web search fees).
+        require('../services/vendorCostLedger').recordPromptResearch(req, { api: 'responses', model: 'gpt-4o-mini', data });
         // Extract text content from Responses API output
         let content = '';
         for (const item of (data.output || [])) {
@@ -3891,6 +3910,7 @@ Examples for suparank.com (SEO/AI visibility tool):
 
         if (response.ok) {
           const data = await response.json();
+          require('../services/vendorCostLedger').recordPromptResearch(req, { api: 'chat', model: 'gpt-4o-mini', data }); // Pricing launch (T5)
           const content = data.choices?.[0]?.message?.content;
           if (content) {
             try {

@@ -341,6 +341,11 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
   // undercount). Read only this event, so nothing can double-count.
   let images = 0;
   let imageModel = '';
+  // Pricing launch (T5): the engine's `research_usage` events (one per
+  // ResearchTool call: Sonar through OpenRouter, with OpenRouter's reported
+  // cost). Kept apart from `usage` so they never re-price the run's tokens;
+  // persistUsage books each as its own 'research' ledger row. Capped.
+  const research = [];
   // QA B81/B54 (billing precision): the engine's NET verdict for the run
   // (completion.documentChanged compares the final text with the run-start
   // text) and the last full document it streamed. docWrites counts edit
@@ -581,6 +586,12 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
               if (typeof usage.model === 'string') imageModel = usage.model;
             } catch { /* malformed payload — leave the count at 0 */ }
           }
+          if (ev && ev.type === 'research_usage' && typeof ev.fullText === 'string' && research.length < 50) {
+            try {
+              const r = JSON.parse(ev.fullText);
+              if (r && typeof r === 'object') research.push(r);
+            } catch { /* malformed payload: no row */ }
+          }
           if (ev && ev.type === 'usage' && ev.usage) {
             // Go emits snake_case (input_tokens/output_tokens) — see
             // writing-engine api.Usage json tags. Accept camelCase too for
@@ -637,7 +648,7 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
       return shown === ev ? rest : Buffer.from(`data: ${JSON.stringify(shown)}`, 'utf8');
     },
     snapshot() {
-      return { inputTokens, outputTokens, maxTurnInputTokens, model, docWrites, stopReason, images, imageModel, documentChanged, refusedEdits, refusedReason, refusalRule, unlinked, editorStopsAtError, voiceReverted };
+      return { inputTokens, outputTokens, maxTurnInputTokens, model, docWrites, stopReason, images, imageModel, research: research.slice(), documentChanged, refusedEdits, refusedReason, refusalRule, unlinked, editorStopsAtError, voiceReverted };
     },
     // QA B54: the last full document the engine streamed (null when it sent none).
     lastDocumentContent() {
@@ -947,7 +958,7 @@ async function persistUsage(req, content, tap, source, runMeta = {}) {
   // the COGS ledger — a $0 'chat'/'agent' row inflates cogsBy().calls and
   // drags per-call averages. Skipping when nothing measurable was spent
   // restores the exact pre-Wave-0 ledger behavior.
-  if (totals.inputTokens === 0 && totals.outputTokens === 0 && !totals.images) return;
+  if (totals.inputTokens === 0 && totals.outputTokens === 0 && !totals.images && !(totals.research || []).length) return;
 
   // AI cost ledger (Phase 1): our real COGS for this chat/agent turn.
   try {
@@ -956,7 +967,7 @@ async function persistUsage(req, content, tap, source, runMeta = {}) {
     if (orgId) {
       try { tier = (await tierService.getOrgTierConfig(orgId))?.tier || ''; } catch { /* best-effort */ }
     }
-    costLedger.record({
+    if (totals.inputTokens > 0 || totals.outputTokens > 0 || totals.images > 0) costLedger.record({
       action: source, // 'chat' | 'agent'
       model: totals.model || WRITING_ENGINE_DEFAULT_MODEL,
       tokensIn: totals.inputTokens,
@@ -1000,6 +1011,16 @@ async function persistUsage(req, content, tap, source, runMeta = {}) {
           runId: runMeta.runId || '',
         },
       });
+    }
+
+    // Pricing launch (T5): each research call of the run is its own row
+    // (action 'research'), never folded into the chat/agent row above.
+    for (const r of totals.research || []) {
+      require('../services/vendorCostLedger').recordResearchUsage(
+        { organizationId: orgId, workspaceId: content.workspaceId, userId: req?.user?.userId || null, tier },
+        r,
+        { metadata: { contentId: content._id?.toString(), source, runId: runMeta.runId || '' } },
+      );
     }
   } catch (e) {
     console.warn('[costLedger] chat/agent skipped:', e.message);

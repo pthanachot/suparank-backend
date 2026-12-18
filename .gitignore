@@ -34,6 +34,8 @@ src/routes/devRoutes.js
 !/scripts/previewEmails.js
 !/scripts/smoke-telemetry-backend.js
 !/scripts/smoke-telemetry-server.js
+# Pricing launch (T5): the AI Tracker cost report / launch gate CLI.
+!/scripts/trackerCostReport.js
 
 # Rendered email previews (scripts/previewEmails.js output) — build artifact
 /.preview/

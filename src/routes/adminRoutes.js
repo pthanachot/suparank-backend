@@ -31,6 +31,13 @@ router.get('/settings/admins', adminMiddleware, adminSettingsController.listAdmi
 // is switched on. Images bill per unit, so a runaway tenant is invisible on
 // every token-based chart.
 router.get('/image-spend', adminMiddleware, adminSettingsController.getImageSpend);
+// Pricing launch (T5): cost per AI Tracker refresh, the launch gate, COGS by
+// action with fees, and the tracker cost guard (override audited).
+const adminCostsController = require('../controllers/adminCostsController');
+router.get('/costs/tracker', adminMiddleware, adminCostsController.getTrackerCosts);
+router.get('/costs/summary', adminMiddleware, adminCostsController.getCostSummary);
+router.get('/costs/guard', adminMiddleware, adminCostsController.getCostGuard);
+router.put('/costs/guard', adminMiddleware, adminCostsController.updateCostGuard);
 // Wave 0 (§3.6): first reader for the durable telemetry rollups.
 // ?days=30&event=&orgId= — newest first, capped.
 const { getUsageRollups } = require('../controllers/observeController');

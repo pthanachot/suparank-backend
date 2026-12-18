@@ -149,8 +149,10 @@ test('collectStreamText: collects text and records usage with org+tier resolved 
   assert.equal(row.organizationId, 'org-from-ws'); // resolved via Workspace.findById
   assert.equal(row.tier, 'professional');          // resolved via tierService
   assert.equal(row.metadata.avatarId, 'av1');
-  // 800/1e6*0.10 + 120/1e6*0.40 = 0.000128
-  assert.ok(Math.abs(row.costUsd - 0.000128) < 1e-9, `costUsd was ${row.costUsd}`);
+  // 800/1e6*0.10 + 120/1e6*0.40 = 0.000128, plus OpenRouter's 5.5% card fee
+  // on a list-priced row (pricing launch, T5).
+  assert.ok(Math.abs(row.costUsd - 0.000128 * 1.055) < 1e-9, `costUsd was ${row.costUsd}`);
+  assert.ok(Math.abs(row.tokenCostUsd - 0.000128) < 1e-9);
 });
 
 test('collectStreamText: no costCtx → no ledger row (back-compat)', async () => {
@@ -319,6 +321,60 @@ test('runScan: one search row per engine + one analyze row per response, all wit
     assert.equal(r.metadata.trackerId, 't1');
     assert.ok(r.costUsd > 0, `zero cost for ${r.model}`);
     assert.equal(r.unknownModel, false);
+  }
+
+  // Pricing launch (T5): until the per-engine extractors are wired, a search
+  // row books the engine's list fees as an estimate, and names its engine.
+  const fee = (r) => r.fees.reduce((s, f) => s + f.usd, 0);
+  for (const r of search) {
+    assert.equal(r.pricing, 'estimate', `${r.metadata.engine} pricing`);
+    assert.equal(r.metadata.platform, r.metadata.engine);
+    assert.ok(Math.abs(r.costUsd - (r.tokenCostUsd + fee(r))) < 1e-12);
+  }
+  assert.ok(Math.abs(fee(byEngine.gemini) - 0.035) < 1e-12, 'Gemini grounding at list');
+  assert.equal(byEngine.gemini.metadata.freeQuotaEligible, true);
+  assert.ok(Math.abs(fee(byEngine.claude) - 0.010) < 1e-12);
+  assert.ok(Math.abs(fee(byEngine.perplexity) - 0.005) < 1e-12);
+  assert.ok(Math.abs(fee(byEngine.chatgpt) - (0.010 + 8000 * 0.15 / 1e6)) < 1e-12);
+  for (const a of analyze) {
+    assert.equal(a.metadata.platform, undefined, 'analyzer rows have no answer engine until the per-call ctx lands');
+    assert.equal(a.fees[0].kind, 'card_fee', 'OpenRouter analyzer row priced from the list');
+  }
+  // No run id in this ctx: the rows are not refresh units.
+  assert.equal(rows.some((r) => 'runId' in r), false);
+});
+
+test('runScan: a scan ctx with a run id stamps runId, promptId, trigger and counts on every row', async () => {
+  process.env.CHATGPT_API_KEY = '';
+  process.env.PERPLEXITY_API_KEY = '';
+  process.env.ANTHROPIC_API_KEY = '';
+  process.env.OPENROUTER_API_KEY = '';
+  process.env.GEMINI_API_KEY = 'test';
+  global.fetch = async (url) => {
+    const u = String(url);
+    const jsonRes = (obj) => ({ ok: true, status: 200, json: async () => obj, text: async () => '', headers: { get: () => null } });
+    if (u.includes('generativelanguage')) {
+      return jsonRes({
+        candidates: [{ content: { parts: [{ text: '{"mentioned":true,"brandRanking":[]}' }] } }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+      });
+    }
+    throw new Error(`unexpected fetch in test: ${u}`);
+  };
+  const ctx = {
+    organizationId: 'org1', workspaceId: 'ws1', userId: null, tier: 'agency', trackerId: 't1',
+    runId: 'scan-1', trigger: 'cron', promptId: 'p1', promptCount: 1, platformCount: 1,
+  };
+  await runScan({ domain: 'x.com', defaultModels: ['gemini'] }, [{ _id: 'p1', prompt: 'q' }], [], async () => {}, ctx);
+  await settle();
+  const search = rows.filter((r) => r.metadata.step === 'search');
+  assert.equal(search.length, 1);
+  for (const r of rows) {
+    assert.equal(r.runId, 'scan-1');
+    assert.equal(r.promptId, 'p1');
+    assert.equal(r.metadata.trigger, 'cron');
+    assert.equal(r.metadata.promptCount, 1);
+    assert.equal(r.metadata.platformCount, 1);
   }
 });
 

@@ -294,8 +294,8 @@ function storeDetail(keyword, countryCode, serp) {
  * the seed's details afterwards is a free cache hit. Rejects on a Serper
  * failure; a failed cache write is logged and ignored.
  */
-async function fetchAndStoreSeedSerp(keyword, countryConfig, countryCode) {
-  const serp = await fetchSerpResults(keyword, countryConfig.gl, countryConfig.languageCode);
+async function fetchAndStoreSeedSerp(keyword, countryConfig, countryCode, ledgerCtx = null) {
+  const serp = await fetchSerpResults(keyword, countryConfig.gl, countryConfig.languageCode, ledgerCtx);
   if (!detailCacheReady()) return serp;
   try {
     await storeDetail(keyword, countryCode, serp);
@@ -362,7 +362,7 @@ function serpFromDetail(detail) {
  * otherwise one Serper call bounded at 4 s (the write to KeywordDetail still
  * lands if Serper answers later). Never throws: no SERP is null.
  */
-async function seedSerpForCacheHit(seedKeyword, countryConfig, countryCode) {
+async function seedSerpForCacheHit(seedKeyword, countryConfig, countryCode, ledgerCtx = null) {
   const detail = await readSeedDetail(seedKeyword, countryCode);
   if (detail) return serpFromDetail(detail);
   let timer = null;
@@ -370,7 +370,7 @@ async function seedSerpForCacheHit(seedKeyword, countryConfig, countryCode) {
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error('seed SERP timeout')), SEED_SERP_TIMEOUT_MS);
     });
-    return await Promise.race([fetchAndStoreSeedSerp(seedKeyword, countryConfig, countryCode), timeout]);
+    return await Promise.race([fetchAndStoreSeedSerp(seedKeyword, countryConfig, countryCode, ledgerCtx), timeout]);
   } catch (err) {
     console.warn(`[keywordController] seed SERP unavailable for "${seedKeyword}" (${countryCode}):`, err.message);
     return null;
@@ -526,16 +526,16 @@ const NO_DATA_BODY = Object.freeze({ seedMetrics: null, relatedKeywords: [], tot
  * parallel. A Serper failure only means no seed SERP; a DataForSEO failure
  * fails the search.
  */
-async function fetchFreshSearch(seedKeyword, countryConfig, countryCode, { refresh = false } = {}) {
+async function fetchFreshSearch(seedKeyword, countryConfig, countryCode, { refresh = false, ledgerCtx = null } = {}) {
   // KR agency H4: a refresh re-reads the seed's SERP too, so "Run again"
   // brings the questions and ranking sites up to date with the rows.
   const detail = refresh ? null : await readSeedDetail(seedKeyword, countryCode);
   const [dfs, suggestions, serp] = await Promise.allSettled([
-    fetchRelatedKeywords(seedKeyword, countryConfig.countryName),
+    fetchRelatedKeywords(seedKeyword, countryConfig.countryName, ledgerCtx),
     // KR agency H3 / M4: phrase-match rows. Optional: a failure only means
     // fewer rows, never a failed search.
-    fetchKeywordSuggestions(seedKeyword, countryConfig.countryName),
-    detail ? Promise.resolve(serpFromDetail(detail)) : fetchAndStoreSeedSerp(seedKeyword, countryConfig, countryCode),
+    fetchKeywordSuggestions(seedKeyword, countryConfig.countryName, ledgerCtx),
+    detail ? Promise.resolve(serpFromDetail(detail)) : fetchAndStoreSeedSerp(seedKeyword, countryConfig, countryCode, ledgerCtx),
   ]);
   if (dfs.status === 'rejected') throw dfs.reason;
   if (suggestions.status === 'rejected') {
@@ -706,7 +706,7 @@ async function runSearch(req, { workspace, seedKeyword, countryConfig, countryCo
         seedMetrics,
         relatedKeywords,
         totalCount,
-        serp: await seedSerpForCacheHit(seedKeyword, countryConfig, countryCode),
+        serp: await seedSerpForCacheHit(seedKeyword, countryConfig, countryCode, require('../services/vendorCostLedger').ctxFromReq(req, workspace)),
       });
 
       recordObservation('keyword_search', {
@@ -725,7 +725,9 @@ async function runSearch(req, { workspace, seedKeyword, countryConfig, countryCo
     // along in parallel (KR trust fix I).
     const { seed, related, serp } = await singleFlightSearch(
       `${seedKeyword}|${countryCode}`,
-      () => fetchFreshSearch(seedKeyword, countryConfig, countryCode, { refresh }),
+      // Pricing launch (T5): the vendor cost is booked once, to the tenant
+      // whose request started the shared fetch (single-flight joiners book none).
+      () => fetchFreshSearch(seedKeyword, countryConfig, countryCode, { refresh, ledgerCtx: require('../services/vendorCostLedger').ctxFromReq(req, workspace) }),
     );
 
     const totalCount = related.length;
@@ -937,7 +939,7 @@ async function getKeywordDetail(req, res) {
     }
 
     // Fetch from Serper
-    const serp = await fetchSerpResults(keyword, countryConfig.gl, countryConfig.languageCode);
+    const serp = await fetchSerpResults(keyword, countryConfig.gl, countryConfig.languageCode, require('../services/vendorCostLedger').ctxFromReq(req, workspace));
 
     // Upsert into cache (global)
     await storeDetail(keyword, countryCode, serp);

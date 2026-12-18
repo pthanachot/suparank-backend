@@ -56,3 +56,55 @@ MONGODB_URI=... $BIN scripts/reconcileTrackerCredits.js
   spot regressions; percentiles need log aggregation.
 - **No metric for scans that skipped as not-due** — the cron logs those
   separately (`No prompts due …`), and they are the normal case.
+
+## Cost per refresh, the launch gate and the cost guard (pricing launch, T5)
+
+Every tracker ledger row (`AiCostLedger`, action `tracker_scan`) now carries
+`runId` (the scan id), `promptId` (when the run is one prompt; per prompt once
+the scan engine passes a per-call ctx), `metadata.trigger`, `metadata.platform`
+(the answer engine), `metadata.promptCount` / `platformCount`, and the vendor
+fees (`fees`, `feeUsd`, `tokenCostUsd`, `pricing`). Fee prices live in
+`src/config/vendorFees.js` (env `AI_COST_*`). Until the per-engine extractors
+are wired, a search row books the engine's list fee as an estimate
+(`pricing: 'estimate'`).
+
+Read it:
+
+```
+node scripts/trackerCostReport.js --days 7 --trigger scheduled        # or: npm run report:tracker-cost -- --days 7
+node scripts/trackerCostReport.js --days 7 --tracker <id> --json
+```
+
+or Admin > Costs (`GET /api/admin/costs/tracker`). Exit codes: 0 PASS, 1 FAIL,
+2 not enough data or bad flags, 3 no database.
+
+Gate runbook:
+1. Deploy the new stack. Rows written before it have no run id and are not counted.
+2. In an internal paid org, create one monitor with 50 real prompts on every
+   engine, frequency Daily. Note its id. Do not refresh it by hand.
+3. Let 7 scheduled ticks run (03:00 UTC).
+4. `node scripts/trackerCostReport.js --days 7 --tracker <id> --trigger scheduled`.
+   PASS needs a full-refresh p90 at or under $0.035 on at least 50 full
+   refreshes over at least 7 days (`TRACKER_COST_GATE_*` env to change).
+5. Reconcile the 7-day ledger total with the vendor consoles (OpenAI usage,
+   Google AI Studio billing, Anthropic console, Perplexity, DataForSEO,
+   OpenRouter). A gap over 10% is a fee-table bug: fix it before trusting the verdict.
+6. Only then publish the new limits.
+
+Cost guard (`src/services/trackerCostGuard.js`), evaluated in the 03:00 cron:
+
+| Env | Default | Meaning |
+|---|---|---|
+| `TRACKER_COST_GUARD` | `observe` | `off` / `observe` (alert only) / `enforce` |
+| `TRACKER_COST_GUARD_TRIP_P90_USD` | `0.05` | trip when the scheduled-refresh p90 is above this |
+| `TRACKER_COST_GUARD_CLEAR_P90_USD` | `0.035` | clear at or under this |
+| `TRACKER_COST_GUARD_WINDOW_DAYS` | `3` | rolling window |
+| `TRACKER_COST_GUARD_MIN_REFRESHES` | `30` | fewer: no state change |
+| `TRACKER_COST_GUARD_SLOW_FREQUENCY` | `Weekly` | cadence of slowed prompts |
+
+A trip opens ops alert `tracker.cost-guard` (link: Admin > Costs); a clear
+resolves it. In enforce mode, while tripped, scheduled Daily prompts whose
+engines are all API engines run weekly (executeScan reads each prompt through
+`scheduleView`). Manual refreshes are never slowed. Admin override
+(auto / force slow / force normal) is audited as `admin.tracker_cost_guard.override`.
+Keep `observe` until the new stack passes the gate.

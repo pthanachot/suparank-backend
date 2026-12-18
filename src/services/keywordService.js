@@ -492,7 +492,7 @@ function labsLocale(countryConfig) {
  * @param {string} countryName - display name, e.g. "United States" (unknown → US)
  * @returns {Promise<{ seed: Object|null, related: Object[] }>}
  */
-async function fetchRelatedKeywords(seedKeyword, countryName = 'United States') {
+async function fetchRelatedKeywords(seedKeyword, countryName = 'United States', ledgerCtx = null) {
   const login = process.env.DATAFORSEO_LOGIN;
   const password = process.env.DATAFORSEO_PASSWORD;
   if (!login || !password) throw new Error('DataForSEO credentials not configured');
@@ -524,6 +524,8 @@ async function fetchRelatedKeywords(seedKeyword, countryName = 'United States') 
     }
 
     const data = await res.json();
+    // Pricing launch (T5): book the vendor's own `cost` (ledgerCtx = the tenant; none → no row).
+    require('./vendorCostLedger').recordDataForSeo(ledgerCtx, { endpoint: 'labs/related_keywords', data });
 
     if (data.status_code !== 20000) {
       throw new Error(`DataForSEO error: ${data.status_message || 'Unknown error'}`);
@@ -604,7 +606,7 @@ const KEYWORD_SUGGESTIONS_LIMIT = 50;
  * @param {string} countryName
  * @returns {Promise<Object[]>}
  */
-async function fetchKeywordSuggestions(seedKeyword, countryName = 'United States') {
+async function fetchKeywordSuggestions(seedKeyword, countryName = 'United States', ledgerCtx = null) {
   const login = process.env.DATAFORSEO_LOGIN;
   const password = process.env.DATAFORSEO_PASSWORD;
   if (!login || !password) throw new Error('DataForSEO credentials not configured');
@@ -632,6 +634,7 @@ async function fetchKeywordSuggestions(seedKeyword, countryName = 'United States
       throw new Error(`DataForSEO suggestions returned status ${res.status}: ${text.slice(0, 300)}`);
     }
     const data = await res.json();
+    require('./vendorCostLedger').recordDataForSeo(ledgerCtx, { endpoint: 'labs/keyword_suggestions', data }); // Pricing launch (T5)
     if (data.status_code !== 20000) throw new Error(`DataForSEO error: ${data.status_message || 'Unknown error'}`);
     const task = data.tasks?.[0];
     if (!task) return [];
@@ -829,7 +832,7 @@ function mapKnowledgeGraph(kg) {
  * @param {string} hl - language code, e.g. "en"
  * @returns {Promise<{ organic: Object[], peopleAlsoAsk: Object[], knowledgeGraph: Object|null }>}
  */
-async function fetchSerpResults(keyword, gl = 'us', hl = 'en') {
+async function fetchSerpResults(keyword, gl = 'us', hl = 'en', ledgerCtx = null) {
   const apiKey = process.env.SERPER_API_KEY;
   if (!apiKey) throw new Error('Serper API key not configured');
 
@@ -858,6 +861,7 @@ async function fetchSerpResults(keyword, gl = 'us', hl = 'en') {
     }
 
     const data = await res.json();
+    require('./vendorCostLedger').recordSerper(ledgerCtx, { data, num: 10 }); // Pricing launch (T5): 1 credit
 
     // Map organic results
     const organic = (data.organic || []).map((item, index) => ({

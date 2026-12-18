@@ -19,6 +19,7 @@ const ADMIN_AUDIT_ACTIONS = Object.freeze({
   ORG_QUOTA: 'admin.org.quota',
   ORG_RESET_FREE: 'admin.org.reset_to_free',
   ORG_PLAN_OVERRIDE: 'admin.org.plan_override',
+  ORG_ENTITLEMENTS: 'admin.org.entitlement_overrides',
 
   // billing
   SUB_UPDATE: 'admin.sub.update',

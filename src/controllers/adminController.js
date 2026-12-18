@@ -845,6 +845,70 @@ const manageOrgCredits = async (req, res) => {
   }
 };
 
+// ─── Entitlement overrides (px/SPEC.md P6, D18) ─────────────
+
+const OVERRIDE_NUMBER_FIELDS = [
+  'maxWorkspaces', 'maxExtraClients', 'maxAiTrackerDailyPrompts', 'maxAiTrackerPromptsPerMonth',
+  'maxSeats', 'maxArticlesPerMonth', 'creditsPerMonth', 'clientViewers',
+];
+const OVERRIDE_CUSTOM_FLAGS = ['whiteLabel', 'brandedReports', 'monthlyClientEmails'];
+
+/**
+ * PUT /api/admin/organizations/:orgId/entitlement-overrides { overrides }
+ * Deals above 40 clients (and other admin exceptions): numbers (or null for
+ * unlimited) and custom flags, applied last by tierService.getOrgTierConfig.
+ * `overrides: null` clears them. Admin only, audited.
+ */
+const updateEntitlementOverrides = async (req, res) => {
+  try {
+    const { orgId } = req.params;
+    const raw = req.body?.overrides;
+    let clean = null;
+    if (raw !== null) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return res.status(400).json({ error: 'overrides must be an object or null' });
+      }
+      clean = {};
+      for (const [k, v] of Object.entries(raw)) {
+        if (k === 'custom') {
+          if (!v || typeof v !== 'object' || Array.isArray(v)) return res.status(400).json({ error: 'custom must be an object' });
+          for (const [flag, on] of Object.entries(v)) {
+            if (!OVERRIDE_CUSTOM_FLAGS.includes(flag) || typeof on !== 'boolean') {
+              return res.status(400).json({ error: `custom.${flag} is not an overridable flag` });
+            }
+          }
+          clean.custom = { ...v };
+        } else if (OVERRIDE_NUMBER_FIELDS.includes(k)) {
+          if (v !== null && !(Number.isInteger(v) && v >= 0 && v <= 100000)) {
+            return res.status(400).json({ error: `${k} must be a whole number of 0 or more, or null` });
+          }
+          clean[k] = v;
+        } else {
+          return res.status(400).json({ error: `${k} is not an overridable field` });
+        }
+      }
+      if (Object.keys(clean).length === 0) clean = null;
+    }
+    const org = await Organization.findById(orgId).select('entitlementOverrides').lean();
+    if (!org) return res.status(404).json({ error: 'Organization not found' });
+    await Organization.updateOne({ _id: orgId }, { $set: { entitlementOverrides: clean } });
+    tierService.invalidateOrgEntitlement(orgId);
+    require('../services/downgradeService').applyLocksForOrg(orgId).catch((err) =>
+      console.error(`[admin] entitlement override lock error for org=${orgId}:`, err.message));
+    adminAudit.fromReq(req, {
+      action: AUDIT.ORG_ENTITLEMENTS,
+      targetType: 'org',
+      targetId: orgId,
+      ...adminAudit.withDiff({ entitlementOverrides: org.entitlementOverrides || null }, { entitlementOverrides: clean }),
+    });
+    res.json({ success: true, entitlementOverrides: clean });
+  } catch (error) {
+    if (error?.name === 'CastError') return res.status(400).json({ error: 'Invalid orgId' });
+    console.error('[admin] updateEntitlementOverrides error:', error.message);
+    res.status(500).json({ error: 'Failed to update entitlement overrides' });
+  }
+};
+
 // ─── Refund by usage (px/SPEC.md P12) ───────────────────────
 
 /**
@@ -2155,6 +2219,7 @@ module.exports = {
   manageOrgCredits,
   updateSubscription,
   refundSubscription,
+  updateEntitlementOverrides,
   subMonthlyRevenue, // exported for tests (P11: trialing is not revenue)
   getUserDetail,
   manageUserQuota,

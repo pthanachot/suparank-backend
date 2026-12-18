@@ -90,6 +90,7 @@ describe('one CTA spec', () => {
     'payment_failed',
     'topup_requested',
     'subscription_cancel_scheduled', // BIL-19: 'Keep my plan'
+    'trial_ending', // px/SPEC.md P11: 'Manage my plan'
     'analysis_ready',
     'monthly_report',
     'report_review_ready',

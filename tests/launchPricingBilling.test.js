@@ -407,6 +407,24 @@ describe('P6 extra clients and the K2 overlay', () => {
     assert.equal(raw.maxWorkspaces, 15, 'getTierConfig stays raw');
   });
 
+  test('admin sets entitlementOverrides (validated, audited) and the overlay applies them', async () => {
+    const { org } = await owner();
+    await paidSub(org);
+    const req = (overrides) => ({ params: { orgId: String(org._id) }, body: { overrides }, user: { userId: new mongoose.Types.ObjectId() }, headers: {}, ip: '127.0.0.1' });
+    let r = await run(adminController.updateEntitlementOverrides, req({ maxExtraClients: 35, custom: { monthlyClientEmails: true } }));
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    await Subscription.updateOne({ organizationId: org._id }, { $set: { purchasedExtraClients: 30 } });
+    tierService.invalidateOrgEntitlement(org._id);
+    const { config } = await tierService.getOrgTierConfig(org._id);
+    assert.equal(config.maxWorkspaces, 45, '15 + 30 extra clients above the 25 default');
+    assert.equal((await run(adminController.updateEntitlementOverrides, req({ tier: 'agency' }))).status, 400);
+    assert.equal((await run(adminController.updateEntitlementOverrides, req({ maxSeats: -1 }))).status, 400);
+    assert.equal((await run(adminController.updateEntitlementOverrides, req({ custom: { saasMode: true } }))).status, 400);
+    r = await run(adminController.updateEntitlementOverrides, req(null));
+    assert.equal(r.body.entitlementOverrides, null);
+    assert.equal((await Organization.findById(org._id).lean()).entitlementOverrides, null);
+  });
+
   test('getSubscription reports the add-ons, the total of every item, trial and founding', async () => {
     const { user, org } = await owner();
     const sub = await paidSub(org, { purchasedExtraClients: 2, foundingLock: { slot: 7, lockedUntil: new Date(Date.now() + 700 * DAY) } });

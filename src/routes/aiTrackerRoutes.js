@@ -10,6 +10,9 @@ const { resolveWorkspaceWithRole: rwr, requirePermission: rp, requireFeature: rf
 // so the CI un-gated-credit-route guard's source scan matches `requirePermission('...')`.
 const { requirePermission } = require('../middleware/permissions.policy');
 const { requireQuota: rq } = require('../middleware/tierEnforcement');
+// px/SPEC.md T1 (promptcap D10): a paid plan cannot spend Free lifetime slots
+// on tracker prompts (quotaSource 'free' skipped the monthly churn guard).
+const { ignoreFreeQuotaSourceOnPaid: noFreeSlotsOnPaid } = require('../services/trackerPromptCapacity');
 const { requireCredits: rc } = require('../middleware/creditGate');
 const { resolveCredits } = require('../config/creditRules');
 
@@ -94,7 +97,7 @@ router.post('/:workspaceNumber/ai-tracker/scan', ...rwrAiTracker, requirePermiss
 router.post('/:workspaceNumber/ai-tracker/prompts/:promptId/refresh', ...rwrAiTracker, requirePermission('tracker.refreshOne'), rc('trackerRefreshSingle', estRefreshSingle), aiTrackerController.refreshPrompt);
 
 // Prompt CRUD → Editor+ (tracker.managePrompts)
-router.post('/:workspaceNumber/ai-tracker/prompts', ...rwrAiTracker, requirePermission('tracker.managePrompts'), rq('aiTrackerPromptsCreated', 'maxAiTrackerPromptsPerMonth', 'aiTrackerPromptLimitType'), aiTrackerController.addPrompt);
+router.post('/:workspaceNumber/ai-tracker/prompts', ...rwrAiTracker, requirePermission('tracker.managePrompts'), noFreeSlotsOnPaid, rq('aiTrackerPromptsCreated', 'maxAiTrackerPromptsPerMonth', 'aiTrackerPromptLimitType'), aiTrackerController.addPrompt);
 // Rec 11: "Track this keyword" from the editor — adds the content's keyword
 // (+ up to 2 fanout queries) as ordinary tracker prompts.
 // AI Search audit B10 / D7: the weekly scheduled scans of these prompts are
@@ -102,7 +105,7 @@ router.post('/:workspaceNumber/ai-tracker/prompts', ...rwrAiTracker, requirePerm
 // AI Search audit B7: no rq() on this route. The controller checks the monthly
 // prompt quota itself, only when it will create prompts, for the exact batch
 // size and the Phase 17 workspace ceiling (rq() 429'd calls that create nothing).
-router.post('/:workspaceNumber/content/:contentNumber/track-keyword', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.trackContentKeyword);
+router.post('/:workspaceNumber/content/:contentNumber/track-keyword', ...rwrAiTracker, requirePermission('tracker.managePrompts'), noFreeSlotsOnPaid, aiTrackerController.trackContentKeyword);
 // AI Search audit B2 / C5: unlink the article (its prompts stay on the AI
 // Tracker page). Same gates as POST, no quota.
 router.delete('/:workspaceNumber/content/:contentNumber/track-keyword', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.untrackContentKeyword);
@@ -149,7 +152,7 @@ router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/scan', ...rwrAiTra
 router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptId/refresh', ...rwrAiTracker, requirePermission('tracker.refreshOne'), rc('trackerRefreshSingle', estRefreshSingle), aiTrackerController.refreshPrompt);
 
 // Monitor-scoped prompts → Editor+ (tracker.managePrompts)
-router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts', ...rwrAiTracker, requirePermission('tracker.managePrompts'), rq('aiTrackerPromptsCreated', 'maxAiTrackerPromptsPerMonth', 'aiTrackerPromptLimitType'), aiTrackerController.addMonitorPrompt);
+router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts', ...rwrAiTracker, requirePermission('tracker.managePrompts'), noFreeSlotsOnPaid, rq('aiTrackerPromptsCreated', 'maxAiTrackerPromptsPerMonth', 'aiTrackerPromptLimitType'), aiTrackerController.addMonitorPrompt);
 router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/bulk-delete', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.bulkDeleteMonitorPrompts);
 router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/bulk-update', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.bulkUpdatePrompts);
 router.put('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptId', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.updateMonitorPrompt);

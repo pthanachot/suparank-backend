@@ -216,7 +216,8 @@ describe('trackContentKeyword', () => {
     assert.equal(r.body.created, 0);
     assert.equal(reactivateCalls.length, 1);
     assert.deepEqual(reactivateCalls[0].filter._id.$in, ['p1']);
-    assert.deepEqual(reactivateCalls[0].update.$set, { active: true });
+    // px/SPEC.md T1: a reactivation also clears a plan pause.
+    assert.deepEqual(reactivateCalls[0].update.$set, { active: true, pausedBy: null, pausedAt: null });
     assert.equal(quotaBumps.length, 0);
     assert.ok(trackerKick.nextScanAt instanceof Date, 'reactivation kicks the scheduler');
   });

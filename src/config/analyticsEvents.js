@@ -47,6 +47,7 @@ const EVENTS = Object.freeze({
   // first-wall analysis (which free-tier cap converts a signup) depends on
   // them. Emitted at the two gate choke points; flows into the daily rollup.
   quota_denied: { lane: 'server', description: 'Gate denial {action, gate: 429_quota|402_credits, tier, workspaceNumber, orgId}' },
+  tracker_prompts_reconciled: { lane: 'server', description: 'AI Tracker active-prompt pool clamped {orgId, reason, tier, paused, resumed, converted, restored, usedUnits, limitUnits} (px/SPEC.md T1)' },
   keyword_search: { lane: 'server', description: 'Keyword search {country, rows, cacheHit, workspaceNumber, kdMissing, cpcMissing, zeroVolume} — cache hits included; the last three are the per-search data coverage monitor' },
   keyword_detail_opened: { lane: 'server', description: 'Keyword SERP detail opened {cacheHit, workspaceNumber} — cache hits left zero trace before' },
   keyword_history_replayed: { lane: 'server', description: 'Saved research replayed from cache {workspaceNumber}' },

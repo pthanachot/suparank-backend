@@ -11,6 +11,7 @@ const UserUsageTracker = require('../models/UserUsageTracker');
 const tierService = require('../services/tierService');
 const freeBundle = require('../services/freeBundle');
 const seatService = require('../services/seatService');
+const trackerPromptCapacity = require('../services/trackerPromptCapacity');
 const systemSettings = require('../services/systemSettingsService');
 const Site = require('../models/Site');
 const Sitemap = require('../models/Sitemap');
@@ -212,6 +213,20 @@ const getTierInfo = async (req, res) => {
       sitemaps: { used: sitemapCount, limit: config.maxSitemaps ?? 3 },
     };
 
+    // px/SPEC.md T1 / contract K4: the AI Tracker ACTIVE-prompt pool (paid
+    // plans). aiTrackerPromptsCreated above stays (now the churn guard), so
+    // an older frontend keeps rendering during the deploy window. Free has
+    // no pool and keeps its lifetime entry only. Best effort: no entry when
+    // the count fails.
+    if (tier !== 'free') {
+      try {
+        const cap = await trackerPromptCapacity.capacity(orgId, { tierInfo: { tier, config } });
+        if (cap.limitUnits != null) usage.trackedPrompts = trackerPromptCapacity.usageEntry(cap);
+      } catch (e) {
+        console.error('[tier-info] tracked prompts read failed:', e.message);
+      }
+    }
+
     // ── Credit balance (org + user free) ──
     const [creditDoc, userCreditDoc] = await Promise.all([
       Credit.findOne({ organizationId: orgId }).lean(),
@@ -255,6 +270,9 @@ const getTierInfo = async (req, res) => {
     // Always include free-tier lifetime usage so paid users can see
     // remaining free slots for the quota source selector.
     // Reuse userLifetimeUsage (already fetched above) for user-level counters.
+    // px/SPEC.md T1 (promptcap D10): a paid organization cannot spend personal
+    // free slots on tracker prompts (the routes drop quotaSource 'free'), so
+    // the tracker slot is served only on Free.
     const freeTierConfig = await tierService.getTierConfig('free');
     const freeQuotaSlots = freeTierConfig ? {
       articlesCreated: {
@@ -265,10 +283,12 @@ const getTierInfo = async (req, res) => {
         used: userLifetimeUsage?.keywordSearches ?? 0,
         limit: freeTierConfig.maxKeywordLookupsPerMonth ?? 50,
       },
-      aiTrackerPromptsCreated: {
-        used: userLifetimeUsage?.aiTrackerPromptsCreated ?? 0,
-        limit: freeTierConfig.maxAiTrackerPromptsPerMonth ?? 5,
-      },
+      ...(tier === 'free' ? {
+        aiTrackerPromptsCreated: {
+          used: userLifetimeUsage?.aiTrackerPromptsCreated ?? 0,
+          limit: freeTierConfig.maxAiTrackerPromptsPerMonth ?? 5,
+        },
+      } : {}),
       auditsRun: {
         used: userLifetimeUsage?.auditsRun ?? 0,
         limit: freeTierConfig.maxAuditsPerMonth ?? 5,

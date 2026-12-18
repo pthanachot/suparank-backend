@@ -40,6 +40,7 @@ const ENV_KEYS = [
   'CHATGPT_API_KEY', 'GEMINI_API_KEY', 'ANTHROPIC_API_KEY', 'PERPLEXITY_API_KEY', 'OPENROUTER_API_KEY',
   'TRACKER_SCRAPER_ENGINES', 'TRACKER_API_FALLBACK', 'TRACKER_API_FALLBACK_DAILY_CAP', 'TRACKER_CHATGPT_FORCE_WEB_SEARCH',
   'TRACKER_CLAUDE_MODEL', 'CHATGPT_MODEL', 'CHATGPT_FALLBACK_MODEL', 'TRACKER_OPENAI_UTILITY_MODEL', 'TRACKER_SCRAPER_TIMEOUT_MS',
+  'TRACKER_SCRAPER_MODE_SCHEDULED', 'TRACKER_SCRAPER_POLL_MS', 'TRACKER_SCRAPER_PRIORITY_WAIT_MS',
 ];
 let savedEnv = {};
 const clone = (o) => JSON.parse(JSON.stringify(o));
@@ -753,6 +754,124 @@ describe('ledger fee rows at the other engine call sites (K7)', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────
+describe('priority mode (optional, TRACKER_SCRAPER_MODE_SCHEDULED=priority; default live)', () => {
+  /** A scripted DataForSEO LLM Scraper: task_post creates ids from the tags; task_get pending N times then ready. */
+  function queueVendor({ pendingReads = 1, postCost = 0.0024, failTag = null } = {}) {
+    const reads = new Map();
+    const fn = (url, init) => {
+      if (url.endsWith('/task_post')) {
+        const body = JSON.parse(init.body);
+        return vendorMock.jsonReply({
+          status_code: 20000, cost: postCost * body.length,
+          tasks: body.map((t, i) => (t.tag === failTag
+            ? { id: `bad${i}`, status_code: 40501, status_message: 'Invalid Field', cost: 0, data: { tag: t.tag } }
+            : { id: `task-${i}-${t.tag.split('|')[1]}`, status_code: 20100, status_message: 'Task Created.', cost: postCost, data: { tag: t.tag } })),
+        });
+      }
+      const m = url.match(/task_get\/advanced\/(.+)$/);
+      if (m) {
+        const n = (reads.get(m[1]) || 0) + 1;
+        reads.set(m[1], n);
+        if (n <= pendingReads) return vendorMock.jsonReply({ status_code: 20000, cost: 0, tasks: [{ id: m[1], status_code: 40602, status_message: 'Task In Queue.', result: null }] });
+        return vendorMock.jsonReply(chatgptLive);
+      }
+      return vendorMock.jsonReply(chatgptLive); // live/advanced
+    };
+    fn.repeat = true;
+    return fn;
+  }
+  const kinds = () => scraperCalls().map((c) => (c.url.endsWith('/task_post') ? 'post' : c.url.includes('/task_get/') ? 'get' : 'live'));
+  const tracker = { domain: 'hubspot.com', defaultModels: ['chatgpt'] };
+  const prompts = [{ _id: 'p1', prompt: 'best crm' }, { _id: 'p2', prompt: 'C++ crm 20%' }];
+  const cronCtx = { ...ctx, trigger: 'cron', promptId: null };
+
+  beforeEach(() => { process.env.TRACKER_SCRAPER_POLL_MS = '0'; });
+
+  it('llmScraper.postTasks: 100 per POST, priority 2, tag, encoded keyword; ids matched by tag', async () => {
+    vendorMock.script({ dataforseoLlmScraper: [queueVendor({ failTag: 'r|q7|chatgpt' })] });
+    const items = Array.from({ length: 150 }, (_, i) => ({ prompt: i === 0 ? 'C++ 20%' : `q${i}`, tag: `r|q${i}|chatgpt` }));
+    const out = await llmScraper.postTasks('chatgpt', items, { market: MARKET });
+    const posts = scraperCalls();
+    assert.equal(posts.length, 2);
+    assert.match(posts[0].url, /\/ai_optimization\/chat_gpt\/llm_scraper\/task_post$/);
+    const b0 = JSON.parse(posts[0].body);
+    assert.equal(b0.length, 100);
+    assert.equal(JSON.parse(posts[1].body).length, 50);
+    assert.deepEqual(b0[0], { keyword: 'C%2B%2B 20%25', location_code: 2840, language_code: 'en', priority: 2, force_web_search: false, tag: 'r|q0|chatgpt' });
+    assert.equal(out.length, 150);
+    assert.equal(out[0].id, 'task-0-q0');
+    assert.equal(out[0].costUsd, 0.0024);
+    assert.equal(out[7].id, null);
+    assert.match(out[7].error, /40501/);
+  });
+
+  it('llmScraper.postTasks: a failed POST gives every item of the batch an error', async () => {
+    vendorMock.script({ dataforseoLlmScraper: [{ status: 500, text: 'down' }] });
+    const out = await llmScraper.postTasks('gemini', [{ prompt: 'a', tag: 't1' }, { prompt: 'b', tag: 't2' }], { market: MARKET });
+    assert.deepEqual(out.map((r) => r.id), [null, null]);
+    assert.match(out[0].error, /500/);
+  });
+
+  it('llmScraper.getTaskAdvanced: pending (40602), ready, task error', async () => {
+    vendorMock.script({ dataforseoLlmScraper: [
+      vendorMock.jsonReply({ status_code: 20000, tasks: [{ status_code: 40602, status_message: 'Task In Queue.' }] }),
+      vendorMock.jsonReply(chatgptLive),
+      vendorMock.jsonReply(envelope({ task: 40102 })),
+    ] });
+    assert.deepEqual(await llmScraper.getTaskAdvanced('chatgpt', 'abc'), { status: 'pending' });
+    const ready = await llmScraper.getTaskAdvanced('chatgpt', 'abc');
+    assert.equal(ready.status, 'ready');
+    await assert.rejects(() => llmScraper.getTaskAdvanced('chatgpt', 'abc'), (e) => e.kind === 'no_results');
+    assert.match(scraperCalls()[0].url, /\/chat_gpt\/llm_scraper\/task_get\/advanced\/abc$/);
+    assert.equal(scraperCalls()[0].method, 'GET');
+  });
+
+  it('a scheduled scan queues every question once, reads them by id, and never calls live', async () => {
+    process.env.TRACKER_SCRAPER_MODE_SCHEDULED = 'priority';
+    vendorMock.script({ dataforseoLlmScraper: [queueVendor({ pendingReads: 1 })] });
+    const out = await engine.runScan(tracker, prompts, [], async () => {}, cronCtx);
+    assert.deepEqual(kinds().filter((k) => k === 'post'), ['post']);
+    assert.equal(kinds().filter((k) => k === 'live').length, 0);
+    assert.equal(kinds().filter((k) => k === 'get').length, 4, 'pending once, then ready, per prompt');
+    for (const r of out.results) {
+      assert.equal(r.platforms[0].error, false);
+      assert.equal(r.platforms[0].source, 'app');
+    }
+    await settle();
+    const search = rows.filter((r) => r.metadata.step === 'search');
+    assert.deepEqual(search.map((r) => [r.promptId, r.costUsd, r.fees[0].kind]).sort(), [
+      ['p1', 0.0024, 'llm_scraper_chat_gpt_priority'],
+      ['p2', 0.0024, 'llm_scraper_chat_gpt_priority'],
+    ]);
+  });
+
+  it('manual scans stay live even with priority mode on', async () => {
+    process.env.TRACKER_SCRAPER_MODE_SCHEDULED = 'priority';
+    vendorMock.script({ dataforseoLlmScraper: [queueVendor()] });
+    await engine.runScan(tracker, prompts, [], async () => {}, { ...cronCtx, trigger: 'refresh_all' });
+    assert.deepEqual(kinds(), ['live', 'live']);
+  });
+
+  it('default (live): a scheduled scan asks live', async () => {
+    vendorMock.script({ dataforseoLlmScraper: [queueVendor()] });
+    await engine.runScan(tracker, prompts, [], async () => {}, cronCtx);
+    assert.deepEqual(kinds(), ['live', 'live']);
+  });
+
+  it('still pending at the deadline, or a task that was not created: that question is asked live', async () => {
+    process.env.TRACKER_SCRAPER_MODE_SCHEDULED = 'priority';
+    process.env.TRACKER_SCRAPER_PRIORITY_WAIT_MS = '0';
+    vendorMock.script({ dataforseoLlmScraper: [queueVendor({ pendingReads: 99, failTag: 'scan1|p2|chatgpt' })] });
+    const out = await engine.runScan(tracker, prompts, [], async () => {}, { ...cronCtx, runId: 'scan1' });
+    assert.deepEqual(kinds(), ['post', 'get', 'live', 'live']);
+    assert.ok(out.results.every((r) => r.platforms[0].error === false));
+    await settle();
+    const kindsBooked = rows.filter((r) => r.metadata.step === 'search').map((r) => r.fees[0].kind).sort();
+    assert.deepEqual(kindsBooked, ['llm_scraper_chat_gpt', 'llm_scraper_chat_gpt', 'llm_scraper_chat_gpt_priority']);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────
 describe('trackerFallbackBudget', () => {
   it('memory count per UTC day, cap from env (invalid falls back to the default)', async () => {
     process.env.TRACKER_API_FALLBACK_DAILY_CAP = '2';
@@ -781,7 +900,8 @@ describe('trackerFallbackBudget', () => {
       assert.equal(await fallbackBudget.usedToday({ now }), 3);
       const mongoose = require('mongoose');
       const doc = await mongoose.connection.db.collection(fallbackBudget.COLLECTION).findOne({ _id: '2026-12-20' });
-      assert.equal(doc.byEngine.chatgpt + doc.byEngine.gemini, 3);
+      // Which three of the five concurrent takes won is not fixed.
+      assert.equal((doc.byEngine.chatgpt || 0) + (doc.byEngine.gemini || 0), 3);
     });
   });
 });

@@ -141,6 +141,8 @@ answered instead of the app.
 | `TRACKER_API_FALLBACK_DAILY_CAP` | 500 | API fallback calls per UTC day, platform-wide (Mongo `trackerfallbackbudgets`, memory when the DB is down); `0` = no fallback calls |
 | `TRACKER_CHATGPT_FORCE_WEB_SEARCH` | false | ChatGPT scraper `force_web_search` (D2) |
 | `TRACKER_SCRAPER_TIMEOUT_MS` | 120000 | live call timeout |
+| `TRACKER_SCRAPER_MODE_SCHEDULED` | `live` | `priority`: scheduled (cron) scans queue every ChatGPT / Gemini question at scan start (task_post, priority 2, $0.0024) and read each by id; manual scans are always live |
+| `TRACKER_SCRAPER_POLL_MS` / `TRACKER_SCRAPER_PRIORITY_WAIT_MS` | 20000 / 600000 | priority mode: poll interval, and how long after posting a still-pending question waits before it is asked live |
 | `TRACKER_CLAUDE_MODEL` | `claude-haiku-5-5` | Claude engine model |
 | `CHATGPT_MODEL` / `CHATGPT_FALLBACK_MODEL` | `gpt-6-luna` / `gpt-5.6-luna` | ChatGPT API path (Responses + web_search, reasoning effort low) |
 | `TRACKER_OPENAI_UTILITY_MODEL` | `gpt-6-luna` | backup analyzer and prompt suggestions (reasoning none, Structured Outputs) |

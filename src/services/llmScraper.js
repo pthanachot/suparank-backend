@@ -197,6 +197,135 @@ async function liveAdvanced(engineId, prompt, { market, tag, timeoutMs: ms } = {
   }
 }
 
+// ─── Queue (priority) mode: task_post + task_get ───────────────────────────
+// Optional, behind TRACKER_SCRAPER_MODE_SCHEDULED=priority (default live).
+// Scheduled scans post every app question of the run at once (priority 2:
+// "up to 5 minutes", $0.0024 instead of $0.004 live) and read each result by
+// id. Charged at posting; task_get is free for 30 days.
+
+const DFS_TASK_CREATED = 20100;
+// Not ready yet (DataForSEO errors appendix): "Task Handed." / "Task in Queue.".
+const DFS_PENDING = new Set([40601, 40602]);
+const MAX_TASKS_PER_POST = 100; // task 101+ gets error 40006
+
+/**
+ * Post queue tasks for one engine. items: [{ prompt, tag }] (tag unique per
+ * item, up to 255 chars). Batches of 100. Resolves one entry per item, in
+ * order: { tag, id, costUsd } or { tag, id: null, costUsd: 0, error }. A batch
+ * whose POST failed gives every item of that batch an error (nothing charged).
+ */
+async function postTasks(engineId, items, { market, priority = 2, timeoutMs: ms = 60000 } = {}) {
+  const se = SE_OF[engineId];
+  const auth = authHeader();
+  const list = Array.isArray(items) ? items : [];
+  if (!se || !auth || !market || !Number.isInteger(market.locationCode) || !market.languageCode) {
+    const why = !se ? `unknown engine ${engineId}` : !auth ? 'DATAFORSEO_LOGIN / DATAFORSEO_PASSWORD not configured' : 'no market';
+    return list.map((it) => ({ tag: it.tag, id: null, costUsd: 0, error: why }));
+  }
+  const out = [];
+  for (let i = 0; i < list.length; i += MAX_TASKS_PER_POST) {
+    const batch = list.slice(i, i + MAX_TASKS_PER_POST);
+    const body = batch.map((it) => ({
+      keyword: encodeKeyword(String(it.prompt || '').slice(0, 2000)),
+      location_code: market.locationCode,
+      language_code: market.languageCode,
+      priority,
+      ...(engineId === 'chatgpt' && { force_web_search: forceWebSearch() }),
+      tag: String(it.tag).slice(0, 255),
+    }));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ms);
+    let data = null;
+    let failure = null;
+    try {
+      const res = await fetch(`${BASE_URL}/${se}/llm_scraper/task_post`, {
+        method: 'POST',
+        headers: { 'Authorization': auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!res.ok) failure = `task_post returned status ${res.status}`;
+      else {
+        data = await res.json().catch(() => null);
+        const top = Number(data && data.status_code) || 0;
+        if (!data || (top && top !== DFS_OK)) failure = `task_post error ${top || 'unreadable body'}`;
+      }
+    } catch (err) {
+      failure = `task_post network error: ${err && err.message}`;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (failure) {
+      for (const it of batch) out.push({ tag: it.tag, id: null, costUsd: 0, error: failure });
+      continue;
+    }
+    const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+    const byTag = new Map();
+    tasks.forEach((t, idx) => {
+      const tag = t && t.data && typeof t.data.tag === 'string' ? t.data.tag : null;
+      byTag.set(tag != null ? tag : `#${idx}`, t);
+    });
+    batch.forEach((it, idx) => {
+      const t = byTag.get(String(it.tag).slice(0, 255)) || byTag.get(`#${idx}`) || null;
+      const code = Number(t && t.status_code) || 0;
+      const cost = t && typeof t.cost === 'number' && t.cost > 0 ? t.cost : 0;
+      if (t && code === DFS_TASK_CREATED && typeof t.id === 'string' && t.id) out.push({ tag: it.tag, id: t.id, costUsd: cost });
+      else out.push({ tag: it.tag, id: null, costUsd: cost, error: `task ${code || 'missing'}: ${(t && t.status_message) || 'not created'}` });
+    });
+  }
+  return out;
+}
+
+/**
+ * Read one queued task. Resolves { status: 'pending' } while DataForSEO is
+ * still working on it, { status: 'ready', data } when its result is in;
+ * throws ScraperError on anything else (same mapping as liveAdvanced).
+ */
+async function getTaskAdvanced(engineId, id, { timeoutMs: ms = 30000 } = {}) {
+  const se = SE_OF[engineId];
+  const auth = authHeader();
+  if (!se || !auth) throw new ScraperError('LLM Scraper task_get: not configured', { noRetry: true, kind: 'config' });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    let res;
+    try {
+      res = await fetch(`${BASE_URL}/${se}/llm_scraper/task_get/advanced/${encodeURIComponent(id)}`, {
+        method: 'GET',
+        headers: { 'Authorization': auth },
+        signal: controller.signal,
+      });
+    } catch (err) {
+      throw new ScraperError(`LLM Scraper task_get (${se}) network error: ${err && err.message}`, { kind: 'network' });
+    }
+    if (!res.ok) {
+      const account = res.status === 401 || res.status === 402 || res.status === 403;
+      throw new ScraperError(`LLM Scraper task_get (${se}) returned status ${res.status}`, { status: res.status, account, noRetry: account, kind: account ? 'account' : 'http' });
+    }
+    const data = await res.json().catch(() => null);
+    if (!data || typeof data !== 'object') throw new ScraperError(`LLM Scraper task_get (${se}) body is not JSON`, { kind: 'parse' });
+    const top = Number(data.status_code) || 0;
+    if (top && top !== DFS_OK) {
+      throw new ScraperError(`LLM Scraper task_get (${se}) error ${top}: ${data.status_message || 'unknown'}`, { code: top, account: isAccountCode(top), noRetry: true, kind: isAccountCode(top) ? 'account' : 'task' });
+    }
+    const t = Array.isArray(data.tasks) ? data.tasks[0] : null;
+    const code = Number(t && t.status_code) || 0;
+    if (code === DFS_OK) return { status: 'ready', data };
+    if (DFS_PENDING.has(code)) return { status: 'pending' };
+    throw new ScraperError(`LLM Scraper task_get (${se}) task error ${code || 'missing'}: ${(t && t.status_message) || 'no task'}`, {
+      code: code || null, account: isAccountCode(code), noRetry: true,
+      kind: isAccountCode(code) ? 'account' : code === DFS_NO_RESULTS ? 'no_results' : 'task',
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** TRACKER_SCRAPER_MODE_SCHEDULED: 'priority' or 'live' (default). Manual scans are always live. */
+function scheduledMode() {
+  return /^priority$/i.test(String(process.env.TRACKER_SCRAPER_MODE_SCHEDULED || '').trim()) ? 'priority' : 'live';
+}
+
 // ─── Pure parser ────────────────────────────────────────────────────────────
 
 const asList = (v) => (Array.isArray(v) ? v : []);
@@ -346,6 +475,9 @@ module.exports = {
   encodeKeyword,
   costOf,
   liveAdvanced,
+  postTasks,
+  getTaskAdvanced,
+  scheduledMode,
   parseLlmScraperResult,
   parseVendorDate,
   __test: { answerMarkdownOf, forceWebSearch, timeoutMs, authHeader },

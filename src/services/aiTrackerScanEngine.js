@@ -1143,8 +1143,25 @@ const SCRAPER_LEDGER_MODEL = Object.freeze({
  * answer), never noAnswer. Cost: the response's `cost`, booked whenever a
  * response came back (DataForSEO bills it), before any throw.
  */
-async function searchScraperApp(engineId, query, ctx, { market: marketIn = null } = {}) {
+async function searchScraperApp(engineId, query, ctx, { market: marketIn = null, queuedTask = null } = {}) {
   const market = marketIn && Number.isInteger(marketIn.locationCode) && marketIn.languageCode ? marketIn : trackerMarket();
+
+  // Priority mode (scheduled scans, TRACKER_SCRAPER_MODE_SCHEDULED=priority):
+  // the question was queued when the scan started (prefetchScraperTasks, its
+  // cost booked then). Read it by id; any problem (still pending at the
+  // deadline, task error, empty answer) falls through to a live call. Once
+  // per task: a retry of this function goes straight to live.
+  if (queuedTask && queuedTask.id && !queuedTask.consumed) {
+    queuedTask.consumed = true;
+    const data = await awaitQueuedAnswer(engineId, queuedTask);
+    if (data) {
+      const parsed = llmScraper.parseLlmScraperResult(engineId, data);
+      const built = buildScraperAnswer(engineId, query, parsed, market, { queued: true });
+      if (built) return built;
+      console.warn(`[${engineId}-app] queued task ${queuedTask.id} had no answer text; asking live`);
+    }
+  }
+
   const book = (costUsd) => recordTrackerCost(ctx, {
     model: SCRAPER_LEDGER_MODEL[engineId], engine: engineId, step: 'search',
     fees: costUsd > 0 ? [vendorFees.feeItem('dataforseo', `llm_scraper_${llmScraper.SE_OF[engineId]}`, 1, costUsd)] : [],
@@ -1161,14 +1178,22 @@ async function searchScraperApp(engineId, query, ctx, { market: marketIn = null 
   }
   const parsed = llmScraper.parseLlmScraperResult(engineId, data);
   book(parsed.costUsd);
-  noteScraperWorks();
-
-  const answer = parsed.markdown ? normalizeGoogleAnswer(parsed.markdown, parsed.citations) : '';
-  if (!answer || !googleAnswerHasProse(answer)) {
-    const err = new llmScraper.ScraperError(`LLM Scraper (${llmScraper.SE_OF[engineId]}) returned no answer text`, { kind: 'empty', costUsd: parsed.costUsd });
-    throw err;
+  const built = buildScraperAnswer(engineId, query, parsed, market);
+  if (!built) {
+    throw new llmScraper.ScraperError(`LLM Scraper (${llmScraper.SE_OF[engineId]}) returned no answer text`, { kind: 'empty', costUsd: parsed.costUsd });
   }
-  console.log(`[${engineId}-app] query_len=${query.length} answer_len=${answer.length} citations=${parsed.citations.length} sources=${parsed.sources.length} fanout=${parsed.fanoutQueries.length} cost=${parsed.costUsd}`);
+  return built;
+}
+
+/**
+ * The engine result for a parsed scraper response, or null when the answer
+ * has no prose (an error for the app engines, never noAnswer).
+ */
+function buildScraperAnswer(engineId, query, parsed, market, { queued = false } = {}) {
+  noteScraperWorks();
+  const answer = parsed.markdown ? normalizeGoogleAnswer(parsed.markdown, parsed.citations) : '';
+  if (!answer || !googleAnswerHasProse(answer)) return null;
+  console.log(`[${engineId}-app] ${queued ? 'queued ' : ''}query_len=${query.length} answer_len=${answer.length} citations=${parsed.citations.length} sources=${parsed.sources.length} fanout=${parsed.fanoutQueries.length} cost=${parsed.costUsd}`);
   return {
     answer,
     citations: parsed.citations,
@@ -1188,6 +1213,89 @@ async function searchScraperApp(engineId, query, ctx, { market: marketIn = null 
     vendorModel: parsed.vendorModel,
     market: { locationCode: market.locationCode, languageCode: market.languageCode, ...(market.label && { label: market.label }) },
   };
+}
+
+function envMs(name, fallback, min = 0) {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n >= min ? n : fallback;
+}
+
+/**
+ * Poll one queued task until its result is in. Every
+ * TRACKER_SCRAPER_POLL_MS (default 20 s) until TRACKER_SCRAPER_PRIORITY_WAIT_MS
+ * (default 10 min) after posting. Resolves the response, or null (pending at
+ * the deadline, or a task error): the caller then asks live.
+ */
+async function awaitQueuedAnswer(engineId, task) {
+  const pollMs = envMs('TRACKER_SCRAPER_POLL_MS', 20000, 0);
+  const deadline = (task.postedAt || Date.now()) + envMs('TRACKER_SCRAPER_PRIORITY_WAIT_MS', 600000, 0);
+  for (;;) {
+    let r;
+    try {
+      r = await llmScraper.getTaskAdvanced(engineId, task.id);
+    } catch (err) {
+      console.warn(`[${engineId}-app] queued task ${task.id} failed (${err && err.message}); asking live`);
+      if (err && err.account) noteScraperAccountProblem(err);
+      return null;
+    }
+    if (r.status === 'ready') return r.data;
+    if (Date.now() + pollMs >= deadline) {
+      console.warn(`[${engineId}-app] queued task ${task.id} still pending at the deadline; asking live`);
+      return null;
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+}
+
+/**
+ * Priority mode (Tracker 2.0 T4, plan 4.8, optional, default off): for a
+ * SCHEDULED scan (ctx.trigger 'cron') with TRACKER_SCRAPER_MODE_SCHEDULED=
+ * priority, post every app question of the run at once (priority 2, 100 per
+ * POST, tag `runId|promptId|engine`), so DataForSEO works on them in parallel
+ * while the scan walks the prompts. Each post is booked to its prompt's cost
+ * ctx (charged at posting, $0.0024). Manual scans and live mode: an empty map.
+ *
+ * @param {Array<{ platformId, prompt, ctx }>} pairs the (engine, prompt) pairs
+ *   this scan asks; ctx = the per-call cost ctx.
+ * @returns {Promise<Map<string, { id, postedAt, consumed }>>} keyed `${platformId}|${promptId}`
+ */
+async function prefetchScraperTasks(pairs, market, runCtx) {
+  const out = new Map();
+  if (!runCtx || runCtx.trigger !== 'cron' || llmScraper.scheduledMode() !== 'priority') return out;
+  const byEngine = new Map();
+  for (const p of pairs || []) {
+    if (!p || !p.prompt || !scraperOnFor(p.platformId)) continue;
+    if (!byEngine.has(p.platformId)) byEngine.set(p.platformId, []);
+    byEngine.get(p.platformId).push(p);
+  }
+  await Promise.all([...byEngine.entries()].map(async ([engineId, list]) => {
+    const tagOf = (p) => `${runCtx.runId || 'run'}|${String(p.prompt._id)}|${engineId}`;
+    const postedAt = Date.now();
+    let posted;
+    try {
+      posted = await llmScraper.postTasks(engineId, list.map((p) => ({ prompt: p.prompt.prompt, tag: tagOf(p) })), { market, priority: 2 });
+    } catch (err) {
+      console.warn(`[${engineId}-app] queueing failed (${err && err.message}); this scan asks live`);
+      return;
+    }
+    let queued = 0;
+    posted.forEach((r, i) => {
+      const pair = list[i];
+      if (r.costUsd > 0) {
+        recordTrackerCost(pair.ctx, {
+          model: SCRAPER_LEDGER_MODEL[engineId], engine: engineId, step: 'search',
+          fees: [vendorFees.feeItem('dataforseo', `llm_scraper_${llmScraper.SE_OF[engineId]}_priority`, 1, r.costUsd)],
+          pricing: 'vendor_reported',
+        });
+      }
+      if (r.id) {
+        queued++;
+        out.set(`${engineId}|${String(pair.prompt._id)}`, { id: r.id, postedAt, consumed: false });
+      }
+    });
+    console.log(`[${engineId}-app] queued ${queued}/${list.length} questions (priority)`);
+  }));
+  return out;
 }
 
 /** ChatGPT app answer (DataForSEO LLM Scraper, live). See searchScraperApp. */
@@ -3614,7 +3722,11 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
       // Step 1: Search platform. Tracker 2.0 (engines lane): searchPlatform
       // applies each engine's retry policy and provider chain itself (no
       // outer withRetry: three tries around a 120 s scraper call is too long).
-      const result = await searchPlatform(platform.id, prompt.prompt, ctx, { market: googleMarketOfScan });
+      const result = await searchPlatform(platform.id, prompt.prompt, ctx, {
+        market: googleMarketOfScan,
+        // Priority mode: the app question queued at scan start, if any.
+        queuedTask: queuedScraperTasks.get(`${platform.id}|${String(prompt._id)}`) || null,
+      });
       // Tracker 2.0: source / provider / answeredAt / evidence, every engine.
       copyAnswerSource(platformResult, result);
 
@@ -3716,6 +3828,19 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   // UX audit H6: report once before any answer, so the first prompt reads
   // "Scanning" from second 0 (the first answer can take a minute or more).
   await emitProgress();
+
+  // Tracker 2.0 (engines lane): a scheduled scan in priority mode
+  // (TRACKER_SCRAPER_MODE_SCHEDULED=priority) queues every ChatGPT / Gemini
+  // app question of the run first; otherwise (default, and every manual
+  // scan) this is an empty map and every answer is a live call.
+  // INTEGRATION (cadence lane): build these pairs from the same per-engine
+  // due plan the loop below asks, so no task is posted for a pair this scan skips.
+  const queuedScraperTasks = await prefetchScraperTasks(
+    availablePlatforms.flatMap((platform) => prompts
+      .filter((prompt) => !(prompt.models && prompt.models.length > 0 && !prompt.models.includes(platform.id)))
+      .map((prompt) => ({ platformId: platform.id, prompt, ctx: costCtxOf(platform, prompt) }))),
+    googleMarketOfScan, ctx,
+  );
 
   // Each platform runs its prompts sequentially; platforms run in parallel.
   const platformPromises = availablePlatforms.map(async (platform) => {
@@ -3831,5 +3956,6 @@ module.exports = {
     parseGoogleAiResult, normalizeGoogleAnswer, googleAnswerHasProse, getAvailablePlatforms, platformUnavailableReason,
     // Tracker 2.0 engines lane
     searchPlatform, copyAnswerSource, backupAnalyzerBody, chatgptModel, chatgptFallbackModel, claudeModel, ANALYZER_JSON_SCHEMA,
+    prefetchScraperTasks,
   },
 };

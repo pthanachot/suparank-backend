@@ -205,11 +205,28 @@ async function finalizeAccountDeletion(user, { personalOrg, notify = true, skipG
     userName = '';
   }
 
+  // P17 review fix: no readable address stays on the row. The plain canonical
+  // email and the signup IP hash go; an HMAC of the canonical address stays
+  // (with the random sr_did device id) so deleting and signing up again does
+  // not earn a second Free bundle (services/freeBundle.js decide()).
+  const { canonicalizeEmail } = require('../utils/emailCanonical');
+  const { hashCanonicalEmail } = require('./freeBundle');
+  // An already-scrubbed row (deleted+<id>@invalid) has no address left to keep.
+  const liveEmail = originalEmail && !/@invalid$/i.test(String(originalEmail)) ? originalEmail : '';
+  const emailCanonicalHash = hashCanonicalEmail(canonicalizeEmail(liveEmail) || (liveEmail ? user.emailCanonical : ''));
+
   await User.updateOne(
     { _id: user._id },
     {
-      $set: { status: 'deleted', email: `deleted+${user._id}@invalid`, verified: false },
+      $set: {
+        status: 'deleted',
+        email: `deleted+${user._id}@invalid`,
+        verified: false,
+        ...(emailCanonicalHash ? { emailCanonicalHash } : {}),
+      },
       $unset: {
+        emailCanonical: 1,
+        signupIpHash: 1,
         password: 1,
         socialAccounts: 1,
         verificationToken: 1,

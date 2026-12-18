@@ -4013,10 +4013,14 @@ const setup = async (req, res) => {
         if (newTotal > config.maxAiTrackerPromptsPerMonth) {
           await promptQuotaRollback();
           const used = newTotal - promptCount;
+          // P17: a withheld Free bundle says why the allowance is 0.
+          const withheld = freeBundle.isWithheldLimit(config, 'maxAiTrackerPromptsPerMonth');
           return res.status(429).json({
-            error: `Your ${tier} plan allows ${config.maxAiTrackerPromptsPerMonth} AI Tracker prompts (${used} used, ${promptCount} requested)`,
+            error: withheld
+              ? freeBundle.WITHHELD_ERROR
+              : `Your ${tier} plan allows ${config.maxAiTrackerPromptsPerMonth} AI Tracker prompts (${used} used, ${promptCount} requested)`,
             code: 'QUOTA_EXCEEDED',
-            quota: { limit: config.maxAiTrackerPromptsPerMonth, used, tier, limitKey: 'maxAiTrackerPromptsPerMonth' },
+            quota: { limit: config.maxAiTrackerPromptsPerMonth, used, tier, limitKey: 'maxAiTrackerPromptsPerMonth', ...(withheld ? { freeBundleWithheld: true } : {}) },
           });
         }
       }
@@ -5466,10 +5470,14 @@ const createMonitor = async (req, res) => {
         if (newTotal > config.maxAiTrackerPromptsPerMonth) {
           await promptQuotaRollback();
           const used = newTotal - promptCount;
+          // P17: a withheld Free bundle says why the allowance is 0.
+          const withheld = freeBundle.isWithheldLimit(config, 'maxAiTrackerPromptsPerMonth');
           return res.status(429).json({
-            error: `Your ${tier} plan allows ${config.maxAiTrackerPromptsPerMonth} AI Tracker prompts (${used} used, ${promptCount} requested)`,
+            error: withheld
+              ? freeBundle.WITHHELD_ERROR
+              : `Your ${tier} plan allows ${config.maxAiTrackerPromptsPerMonth} AI Tracker prompts (${used} used, ${promptCount} requested)`,
             code: 'QUOTA_EXCEEDED',
-            quota: { limit: config.maxAiTrackerPromptsPerMonth, used, tier, limitKey: 'maxAiTrackerPromptsPerMonth' },
+            quota: { limit: config.maxAiTrackerPromptsPerMonth, used, tier, limitKey: 'maxAiTrackerPromptsPerMonth', ...(withheld ? { freeBundleWithheld: true } : {}) },
           });
         }
       }
@@ -6572,13 +6580,16 @@ async function checkTrackPromptQuota(req, workspace, tierInfo, count) {
       ? await UserUsageTracker.getCount(userId, PROMPT_COUNTER)
       : await UsageTracker.getCount(orgId, PROMPT_COUNTER, period);
     if (used + count > limit) {
+      // P17: a withheld Free bundle says why the allowance is 0.
+      const withheld = freeBundle.isWithheldLimit(activeConfig, PROMPT_LIMIT_KEY);
       return {
         deny: {
-          error: 'Tracking these prompts would go over your plan\'s monthly prompt limit',
+          error: withheld ? freeBundle.WITHHELD_ERROR : 'Tracking these prompts would go over your plan\'s monthly prompt limit',
           code: 'QUOTA_EXCEEDED',
           quota: {
             limit, used, requested: count, tier: activeTier, limitKey: PROMPT_LIMIT_KEY, limitType,
             upgradeHint: tierService._upgradeHint(tier, PROMPT_LIMIT_KEY),
+            ...(withheld ? { freeBundleWithheld: true } : {}),
           },
         },
       };

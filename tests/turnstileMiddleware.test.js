@@ -6,7 +6,8 @@ const { describe, it, beforeEach, afterEach, after } = require('node:test');
 const assert = require('node:assert/strict');
 const express = require('express');
 
-const { requireTurnstile, isTurnstileConfigured } = require('../src/middleware/turnstile');
+const { requireTurnstile, isTurnstileConfigured, turnstileFrontendMismatchSeen, _resetForTests } = require('../src/middleware/turnstile');
+const { configStatus } = require('../src/config/configStatus');
 
 const SITEVERIFY = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 const realFetch = globalThis.fetch;
@@ -46,6 +47,7 @@ beforeEach(() => {
   delete process.env.TURNSTILE_SECRET_KEY;
   delete process.env.TURNSTILE_TIMEOUT_MS;
   process.env.NODE_ENV = 'test';
+  _resetForTests();
 });
 
 /** Run the gate on a fake req/res. Resolves { passed, status, body, req }. */
@@ -63,9 +65,9 @@ async function run(mode, { headers = {}, body = {} } = {}) {
 }
 
 describe('requireTurnstile: configuration', () => {
-  it('exports exactly the K8 functions', () => {
+  it('exports the K8 functions (plus the /health mismatch probe and a test reset)', () => {
     const mod = require('../src/middleware/turnstile');
-    assert.deepEqual(Object.keys(mod).sort(), ['isTurnstileConfigured', 'requireTurnstile']);
+    assert.deepEqual(Object.keys(mod).sort(), ['_resetForTests', 'isTurnstileConfigured', 'requireTurnstile', 'turnstileFrontendMismatchSeen']);
   });
 
   it('refuses an unknown mode at setup', () => {
@@ -184,6 +186,42 @@ describe('requireTurnstile: secret set', () => {
     assert.equal((await run('signup', { body: { turnstileToken: 't' } })).passed, true);
   });
 
+  // Review fix: Cloudflare's own failure is not the visitor's fault.
+  it('internal-error (Cloudflare side, retryable) is unavailable: signup passes, tool answers 503', async () => {
+    answer = () => json({ success: false, 'error-codes': ['internal-error'] });
+    const s = await run('signup', { body: { turnstileToken: 't' } });
+    assert.equal(s.passed, true);
+    assert.deepEqual(s.req.turnstile, { verified: false, skipped: 'unavailable' });
+    const t = await run('tool', { body: { turnstileToken: 't' } });
+    assert.equal(t.status, 503);
+    assert.equal(t.body.code, 'TURNSTILE_UNAVAILABLE');
+  });
+
+  // Review fix: a token solved on the other gate's widget is refused.
+  it('the reported action must match the mode', async () => {
+    answer = () => json({ success: true, action: 'tool', hostname: 'suparank.ai' });
+    const s = await run('signup', { body: { turnstileToken: 't' } });
+    assert.equal(s.status, 403);
+    assert.equal(s.body.code, 'TURNSTILE_FAILED');
+    assert.equal((await run('tool', { body: { turnstileToken: 't' } })).passed, true);
+
+    answer = () => json({ success: true, action: 'signup' });
+    assert.equal((await run('tool', { body: { turnstileToken: 't' } })).body.code, 'TURNSTILE_FAILED');
+    assert.equal((await run('signup', { body: { turnstileToken: 't' } })).passed, true);
+
+    answer = () => json({ success: true, action: '' });
+    assert.equal((await run('signup', { body: { turnstileToken: 't' } })).status, 403, 'a widget without an action is not ours');
+  });
+
+  it('the action check is skipped for Cloudflare dummy test secrets and when no action is reported', async () => {
+    answer = () => json({ success: true, action: '', hostname: 'example.com' });
+    process.env.TURNSTILE_SECRET_KEY = '1x0000000000000000000000000000000AA';
+    assert.equal((await run('signup', { body: { turnstileToken: 'XXXX.DUMMY.TOKEN.XXXX' } })).passed, true);
+    process.env.TURNSTILE_SECRET_KEY = 'secret-1';
+    answer = () => json({ success: true });
+    assert.equal((await run('signup', { body: { turnstileToken: 't' } })).passed, true);
+  });
+
   it('times out after TURNSTILE_TIMEOUT_MS', async () => {
     process.env.TURNSTILE_TIMEOUT_MS = '50';
     answer = (_url, opts) => new Promise((resolve, reject) => {
@@ -198,6 +236,41 @@ describe('requireTurnstile: secret set', () => {
     assert.equal(r.status, 503);
     assert.equal(r.body.code, 'TURNSTILE_UNAVAILABLE');
     assert.ok(Date.now() - started < 2000, 'bounded by the timeout');
+  });
+});
+
+// Review fix (rollout order): a signup page built without a site key while the
+// backend secret is set refuses every self-serve signup. Visible, never trusted.
+describe('frontend/backend mismatch signal', () => {
+  it('a tokenless signup from a page without a widget is logged and shows on /health; the verdict is unchanged', async () => {
+    process.env.TURNSTILE_SECRET_KEY = 'secret-1';
+    const logged = [];
+    const realError = console.error;
+    console.error = (...a) => { logged.push(a.join(' ')); };
+    try {
+      assert.equal(turnstileFrontendMismatchSeen(), false);
+      assert.equal(configStatus().turnstileFrontendMismatch, false);
+      const r = await run('signup', { headers: { 'x-turnstile-site': 'off' } });
+      assert.equal(r.status, 403);
+      assert.equal(r.body.code, 'TURNSTILE_REQUIRED', 'the client report never lets a request through');
+      assert.equal(turnstileFrontendMismatchSeen(), true);
+      assert.equal(configStatus().turnstileFrontendMismatch, true);
+      await run('signup', { body: { turnstileSite: 'off' } });
+      assert.equal(logged.filter((l) => l.includes('MISMATCH')).length, 1, 'logged at most every 10 minutes');
+      assert.equal(turnstileFrontendMismatchSeen(Date.now() + 61 * 60 * 1000), false, 'clears after an hour');
+      delete process.env.TURNSTILE_SECRET_KEY;
+      assert.equal(turnstileFrontendMismatchSeen(), false, 'never without a secret');
+    } finally {
+      console.error = realError;
+    }
+  });
+
+  it('no signal for a page with a widget, for a token, or on the tool gate', async () => {
+    process.env.TURNSTILE_SECRET_KEY = 'secret-1';
+    await run('signup', { headers: { 'x-turnstile-site': 'on' } });
+    await run('signup', { headers: { 'x-turnstile-site': 'off', 'cf-turnstile-response': 't' } });
+    await run('tool', { headers: { 'x-turnstile-site': 'off' } });
+    assert.equal(turnstileFrontendMismatchSeen(), false);
   });
 });
 

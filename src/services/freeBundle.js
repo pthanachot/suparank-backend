@@ -23,6 +23,11 @@
  * Never retroactive: an account that already holds its sample grant is never
  * withheld. The hashed IP is stored for review only (shared IPs are common).
  * Every lookup fails OPEN (no withholding) on an error, like the quota checks.
+ *
+ * Deleted accounts (services/accountDeletion.js) keep no readable address:
+ * the plain emailCanonical and the IP hash are removed and an HMAC of the
+ * canonical address (emailCanonicalHash) is kept, with the device id, so a
+ * delete-and-sign-up-again still gets no second bundle.
  */
 
 const crypto = require('crypto');
@@ -46,8 +51,9 @@ const USAGE_LIMIT_KEYS = Object.freeze({
   aiTrackerPromptsCreated: 'maxAiTrackerPromptsPerMonth',
 });
 
-// Shown in the app (rendered copy rules: plain words, no em dashes).
-const WITHHELD_ERROR = 'This account does not include the Free plan allowance, because this device or email already used it. Start a 14-day trial or pick a plan to continue.';
+// Shown in the app (rendered copy rules: plain words, one idea per sentence,
+// no em dashes).
+const WITHHELD_ERROR = 'This account does not include the Free plan allowance. This device or email already used it. Start a 14-day trial or pick a plan to continue.';
 
 const DEVICE_ID_RE = /^[A-Za-z0-9_-]{16,128}$/;
 const DEVICE_HEADER = 'x-sr-did';
@@ -75,6 +81,10 @@ function deviceIdFrom(req) {
   return typeof candidate === 'string' && DEVICE_ID_RE.test(candidate) ? candidate : null;
 }
 
+function hashKey() {
+  return process.env.SIGNUP_HASH_SECRET || process.env.REFRESH_TOKEN_SECRET || process.env.ACCESS_TOKEN_SECRET || 'suparank-signup-ip';
+}
+
 /**
  * HMAC-SHA256 of an IP. Keyed so the stored value cannot be reversed by
  * hashing the whole IPv4 space (the backend repo is public).
@@ -82,8 +92,23 @@ function deviceIdFrom(req) {
 function hashIp(ip) {
   const s = String(ip == null ? '' : ip).trim().toLowerCase();
   if (!s) return null;
-  const key = process.env.SIGNUP_HASH_SECRET || process.env.REFRESH_TOKEN_SECRET || process.env.ACCESS_TOKEN_SECRET || 'suparank-signup-ip';
-  return crypto.createHmac('sha256', key).update(s).digest('hex');
+  return crypto.createHmac('sha256', hashKey()).update(s).digest('hex');
+}
+
+/**
+ * HMAC-SHA256 of a canonical address (same key as hashIp, its own prefix),
+ * kept on a DELETED account instead of the plain address. Changing the key
+ * (SIGNUP_HASH_SECRET) means deleted accounts hashed before stop matching.
+ */
+function hashCanonicalEmail(canonical) {
+  const s = String(canonical == null ? '' : canonical).trim().toLowerCase();
+  if (!s) return null;
+  return crypto.createHmac('sha256', hashKey()).update(`email:${s}`).digest('hex');
+}
+
+/** True when this limit is 0 only because the Free bundle was withheld. */
+function isWithheldLimit(config, limitKey) {
+  return !!(config && config.freeBundleWithheld === true && config[limitKey] === 0);
 }
 
 /** The User fields to store on an account being created. */
@@ -121,7 +146,8 @@ async function decide(userId) {
     if (await UserCredit.exists({ userId: user._id, grantedAt: { $ne: null } })) return false;
 
     const or = [];
-    if (canonical) or.push({ emailCanonical: canonical });
+    const canonicalHash = canonical ? hashCanonicalEmail(canonical) : null;
+    if (canonical) or.push({ emailCanonical: canonical }, { emailCanonicalHash: canonicalHash });
     if (user.signupDeviceId) or.push({ signupDeviceId: user.signupDeviceId });
     if (or.length === 0) return false;
 
@@ -132,14 +158,15 @@ async function decide(userId) {
       $or: or,
       freeBundleWithheld: { $ne: true },
       joinedViaInvite: { $ne: true },
-    }).select('_id emailCanonical').lean();
+    }).select('_id emailCanonical emailCanonicalHash').lean();
 
     const fill = user.emailCanonical || !canonical ? {} : { emailCanonical: canonical };
     if (!prior) {
       if (fill.emailCanonical) await User.updateOne({ _id: user._id }, { $set: fill });
       return false;
     }
-    const reason = canonical && prior.emailCanonical === canonical ? 'email' : 'device';
+    const sameEmail = canonical && (prior.emailCanonical === canonical || prior.emailCanonicalHash === canonicalHash);
+    const reason = sameEmail ? 'email' : 'device';
     await User.updateOne(
       { _id: user._id },
       { $set: { ...fill, freeBundleWithheld: true, freeBundleWithheldReason: reason, freeBundleWithheldAt: new Date() } }
@@ -209,6 +236,8 @@ module.exports = {
   DEVICE_COOKIE,
   deviceIdFrom,
   hashIp,
+  hashCanonicalEmail,
+  isWithheldLimit,
   signalsFromRequest,
   decide,
   isWithheld,

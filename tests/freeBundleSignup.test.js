@@ -29,6 +29,9 @@ const User = require('../src/models/User');
 const UserCredit = require('../src/models/UserCredit');
 const VerificationCode = require('../src/models/VerificationCode');
 const Organization = require('../src/models/Organization');
+const Invite = require('../src/models/Invite');
+const crypto = require('crypto');
+const accountDeletion = require('../src/services/accountDeletion');
 const tierService = require('../src/services/tierService');
 const freeBundle = require('../src/services/freeBundle');
 const articleQuotaService = require('../src/services/articleQuotaService');
@@ -354,10 +357,103 @@ describe('tier-info and the free-quota path', () => {
     assert.equal(room.ok, false);
     assert.equal(room.payload.quota.limit, 0);
     assert.equal(room.payload.code, 'ARTICLE_LIMIT_REACHED');
+    // Review fix: the re-check says why (not the generic "used all 0").
+    assert.equal(room.payload.error, freeBundle.WITHHELD_ERROR);
+    assert.equal(room.payload.quota.freeBundleWithheld, true);
+  });
+});
+
+// Review fix: invited signups never send a token (the register page shows no
+// widget for an invite), so the backend skip must hold with the secret SET.
+describe('invites skip Turnstile while it is switched on', () => {
+  async function makeInvite(email) {
+    const owner = await User.create({ userId: 9200001, email: 'owner@example.com', verified: true });
+    const org = await Organization.create({ name: 'Acme', slug: `acme-${crypto.randomBytes(4).toString('hex')}`, ownerId: owner._id, isPersonal: false });
+    const raw = crypto.randomBytes(32).toString('hex');
+    await Invite.create({
+      email, organizationId: org._id, role: 'viewer', accessScope: 'all',
+      tokenHash: Invite.hashToken(raw), invitedBy: owner._id, expiresAt: new Date(Date.now() + 86400000),
+    });
+    return raw;
+  }
+
+  it('email signup with a matching invite and no token: 201, Cloudflare never asked', async () => {
+    process.env.TURNSTILE_SECRET_KEY = 'secret';
+    const raw = await makeInvite('mate@example.com');
+    const r = await call('POST', '/api/auth/email-signup', { body: { name: 'Mate', email: 'mate@example.com', password: PASSWORD, inviteToken: raw } });
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    assert.equal(siteverifyCalls, 0);
+    assert.equal((await userBy('mate@example.com')).joinedViaInvite, true);
+  });
+
+  it('Google with a matching platform invite and no token: 200, Cloudflare never asked', async () => {
+    process.env.TURNSTILE_SECRET_KEY = 'secret';
+    const raw = await makeInvite('gmate@example.com');
+    googlePayload = { googleId: 'g-inv', email: 'gmate@example.com', emailVerified: true, name: 'G Mate' };
+    const r = await call('POST', '/api/auth/google-auth', { body: { credential: 'c', inviteToken: raw } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.isNewUser, true);
+    assert.equal(siteverifyCalls, 0);
+  });
+
+  it('Google with an invite for ANOTHER address still needs a token', async () => {
+    process.env.TURNSTILE_SECRET_KEY = 'secret';
+    const raw = await makeInvite('someone-else@example.com');
+    googlePayload = { googleId: 'g-oth', email: 'stranger@example.com', emailVerified: true, name: 'Stranger' };
+    const r = await call('POST', '/api/auth/google-auth', { body: { credential: 'c', inviteToken: raw } });
+    assert.equal(r.status, 403);
+    assert.equal(r.body.code, 'TURNSTILE_REQUIRED');
+    assert.equal(await userBy('stranger@example.com'), null);
+  });
+});
+
+// Review fix: no readable address stays on a deleted account.
+describe('account deletion keeps a hash, not the address', () => {
+  it('scrubs emailCanonical and the IP hash, keeps an HMAC and the device id; signing up again gets no bundle', async () => {
+    assert.equal((await signup('Del.Me+x@gmail.com', { device: DEVICE_A, ip: '203.0.113.5' })).status, 201);
+    const before = await userBy('del.me+x@gmail.com');
+    assert.equal(before.emailCanonical, 'delme@gmail.com');
+    await accountDeletion.finalizeAccountDeletion(before, { notify: false });
+
+    const gone = await User.findById(before._id).lean();
+    assert.equal(gone.status, 'deleted');
+    assert.equal(gone.emailCanonical, undefined);
+    assert.equal(gone.signupIpHash, undefined);
+    assert.equal(gone.emailCanonicalHash, freeBundle.hashCanonicalEmail('delme@gmail.com'));
+    assert.equal(gone.signupDeviceId, DEVICE_A, 'the random device id stays (abuse signal)');
+    assert.ok(!JSON.stringify(gone).toLowerCase().includes('delme'), 'no readable address left');
+
+    // Same mailbox, other device: recognised through the hash.
+    assert.equal((await signup('delme@gmail.com', { device: DEVICE_B })).status, 201);
+    const again = await userBy('delme@gmail.com');
+    assert.equal(again.freeBundleWithheld, true);
+    assert.equal(again.freeBundleWithheldReason, 'email');
   });
 });
 
 describe('scripts/migrateEmailCanonical', () => {
+  it('skips deleted accounts (no shared deleted@invalid group) and scrubs a plain address left on one', async () => {
+    await User.collection.insertMany([
+      { userId: 11, email: 'deleted+aaa@invalid', status: 'deleted' },
+      { userId: 12, email: 'deleted+bbb@invalid', status: 'deleted' },
+      { userId: 13, email: 'deleted+ccc@invalid', status: 'deleted', emailCanonical: 'old@example.com' },
+      { userId: 14, email: 'live@example.com' },
+    ]);
+    const dry = await runMigration({ log: silence });
+    assert.equal(dry.deleted, 3);
+    assert.equal(dry.scrubbed, 1);
+    assert.equal(dry.sharedGroups, 0, 'deleted rows are not one big shared group');
+    assert.equal(dry.changed, 1);
+    assert.equal((await User.findOne({ userId: 13 }).lean()).emailCanonical, 'old@example.com', 'dry run wrote nothing');
+
+    await runMigration({ apply: true, log: silence });
+    const scrubbed = await User.findOne({ userId: 13 }).lean();
+    assert.equal(scrubbed.emailCanonical, undefined);
+    assert.equal(scrubbed.emailCanonicalHash, freeBundle.hashCanonicalEmail('old@example.com'));
+    assert.equal((await User.findOne({ userId: 11 }).lean()).emailCanonical, undefined, 'never deleted@invalid');
+    assert.equal((await runMigration({ apply: true, log: silence })).scrubbed, 0, 'idempotent');
+  });
+
   it('dry run writes nothing; --apply backfills; re-run is a no-op', async () => {
     await User.collection.insertMany([
       { userId: 1, email: 'a.b.c@gmail.com' },

@@ -69,6 +69,10 @@ function configStatus() {
     // P17 (K8): the Turnstile bot check. Unset in production = signup runs
     // without it and the three paid free tools answer 503 (paused).
     turnstileConfigured: present('TURNSTILE_SECRET_KEY'),
+    // P17 review fix: true when, in the last hour, a signup page built
+    // without NEXT_PUBLIC_TURNSTILE_SITE_KEY sent a signup while the secret
+    // is set (every self-serve signup is refused then). Client-reported hint.
+    turnstileFrontendMismatch: require('../middleware/turnstile').turnstileFrontendMismatchSeen(),
   };
 }
 

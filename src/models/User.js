@@ -125,6 +125,9 @@ const userSchema = new mongoose.Schema(
     // (utils/emailCanonical.js). Detection only: `email` stays the login.
     // Set at signup; older rows by src/scripts/migrateEmailCanonical.js.
     emailCanonical: { type: String, default: undefined },
+    // Only on a DELETED account: HMAC of the canonical address, kept instead
+    // of the plain one so a repeat signup is still recognised (freeBundle.js).
+    emailCanonicalHash: { type: String, default: undefined },
     // The browser's first-party `sr_did` cookie at signup (a random id).
     signupDeviceId: { type: String, default: undefined },
     // HMAC-SHA256 of the signup IP (never the IP itself). Stored for review,
@@ -163,6 +166,10 @@ userSchema.index(
 userSchema.index(
   { signupDeviceId: 1 },
   { partialFilterExpression: { signupDeviceId: { $type: 'string' } } }
+);
+userSchema.index(
+  { emailCanonicalHash: 1 },
+  { partialFilterExpression: { emailCanonicalHash: { $type: 'string' } } }
 );
 
 // Hash password before save
@@ -277,6 +284,7 @@ userSchema.set('toJSON', {
     // P17 abuse signals stay server side.
     delete ret.signupDeviceId;
     delete ret.signupIpHash;
+    delete ret.emailCanonicalHash;
     delete ret.__v;
     return ret;
   },

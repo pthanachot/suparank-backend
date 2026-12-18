@@ -10,6 +10,12 @@
  * accounts already share a canonical address. Pass --apply to write.
  * Re-running is safe: rows whose value is already right are skipped.
  *
+ * Deleted accounts are skipped and counted on their own line: their email is
+ * deleted+<id>@invalid, which would all canonicalise to one address and
+ * inflate the shared count. Deletion keeps only a hash (accountDeletion.js);
+ * a deleted row that still holds a plain emailCanonical is scrubbed the same
+ * way here (hash kept, plain value removed).
+ *
  * The emailCanonical index is a plain partial index (not unique), so shared
  * canonical addresses among old accounts are allowed. Mongoose builds it at
  * boot (autoIndex); run this after the deploy.
@@ -21,14 +27,15 @@ const mongoose = require('mongoose');
 
 const User = require('../models/User');
 const { canonicalizeEmail } = require('../utils/emailCanonical');
+const { hashCanonicalEmail } = require('../services/freeBundle');
 
 /**
  * @param {{ apply?: boolean, log?: Console, batchSize?: number }} [opts]
- * @returns {Promise<{ scanned, changed, unchanged, invalid, sharedGroups, sharedAccounts }>}
+ * @returns {Promise<{ scanned, changed, unchanged, invalid, deleted, scrubbed, sharedGroups, sharedAccounts }>}
  */
 async function runMigration({ apply = false, log = console, batchSize = 500 } = {}) {
   log.log(`${apply ? 'APPLY' : 'DRY RUN'}: backfilling User.emailCanonical...`);
-  const r = { scanned: 0, changed: 0, unchanged: 0, invalid: 0, sharedGroups: 0, sharedAccounts: 0 };
+  const r = { scanned: 0, changed: 0, unchanged: 0, invalid: 0, deleted: 0, scrubbed: 0, sharedGroups: 0, sharedAccounts: 0 };
   const counts = new Map();
   let ops = [];
 
@@ -37,9 +44,21 @@ async function runMigration({ apply = false, log = console, batchSize = 500 } = 
     ops = [];
   };
 
-  const cursor = User.find({}).select('_id email emailCanonical').lean().cursor();
+  const cursor = User.find({}).select('_id email emailCanonical status').lean().cursor();
   for await (const user of cursor) {
     r.scanned++;
+    if (user.status === 'deleted' || /@invalid$/i.test(String(user.email || ''))) {
+      r.deleted++;
+      if (typeof user.emailCanonical === 'string' && user.emailCanonical) {
+        r.scrubbed++;
+        ops.push({ updateOne: { filter: { _id: user._id }, update: {
+          $set: { emailCanonicalHash: hashCanonicalEmail(user.emailCanonical) },
+          $unset: { emailCanonical: 1 },
+        } } });
+        if (ops.length >= batchSize) await flush();
+      }
+      continue;
+    }
     const canonical = canonicalizeEmail(user.email);
     if (!canonical) {
       r.invalid++;
@@ -68,6 +87,7 @@ async function runMigration({ apply = false, log = console, batchSize = 500 } = 
   log.log(`  ${apply ? 'Written' : 'Would write'}:          ${r.changed}`);
   log.log(`  Already right:        ${r.unchanged}`);
   log.log(`  No usable address:    ${r.invalid}`);
+  log.log(`  Deleted (skipped):    ${r.deleted} (${r.scrubbed} plain addresses ${apply ? 'replaced' : 'to replace'} by a hash)`);
   log.log(`  Shared canonical addresses: ${r.sharedGroups} (${r.sharedAccounts} accounts). Kept as they are.`);
   if (!apply) log.log('  Nothing was written. Re-run with --apply to write.');
   return r;

@@ -262,3 +262,110 @@ describe('requireQuota: the free-quota path returns 0 for a withheld user', () =
     assert.equal(req.tierQuota.limit, 1);
   });
 });
+
+// ─── Review fixes ──────────────────────────────────────────────────
+
+describe('review fixes: copy and the deleted-account hash', () => {
+  it('WITHHELD_ERROR: one idea per sentence, "Free plan" capitalised, no em dash', () => {
+    const sentences = freeBundle.WITHHELD_ERROR.split(/(?<=\.)\s+/);
+    assert.equal(sentences.length, 3);
+    assert.ok(!/,\s*because/.test(freeBundle.WITHHELD_ERROR));
+    assert.ok(freeBundle.WITHHELD_ERROR.includes('Free plan'));
+    assert.ok(!freeBundle.WITHHELD_ERROR.includes('free plan'));
+    assert.ok(!freeBundle.WITHHELD_ERROR.includes('\u2014'));
+  });
+
+  it('hashCanonicalEmail is keyed, stable, distinct from hashIp and never contains the address', () => {
+    const h = freeBundle.hashCanonicalEmail('john@gmail.com');
+    assert.match(h, /^[0-9a-f]{64}$/);
+    assert.equal(freeBundle.hashCanonicalEmail('JOHN@gmail.com '), h);
+    assert.notEqual(freeBundle.hashCanonicalEmail('jane@gmail.com'), h);
+    assert.notEqual(freeBundle.hashIp('john@gmail.com'), h, 'its own prefix');
+    assert.ok(!h.includes('john'));
+    assert.equal(freeBundle.hashCanonicalEmail(''), null);
+    assert.equal(freeBundle.hashCanonicalEmail(null), null);
+  });
+
+  it('isWithheldLimit: only a withheld config with the limit at 0', () => {
+    assert.equal(freeBundle.isWithheldLimit({ freeBundleWithheld: true, maxArticlesPerMonth: 0 }, 'maxArticlesPerMonth'), true);
+    assert.equal(freeBundle.isWithheldLimit({ freeBundleWithheld: true, maxArticlesPerMonth: 2 }, 'maxArticlesPerMonth'), false);
+    assert.equal(freeBundle.isWithheldLimit({ maxArticlesPerMonth: 0 }, 'maxArticlesPerMonth'), false);
+    assert.equal(freeBundle.isWithheldLimit(null, 'maxArticlesPerMonth'), false);
+  });
+});
+
+describe('review fixes: the tracker bulk create and article gates use the withheld copy', () => {
+  const aiTrackerController = require('../src/controllers/aiTrackerController');
+  const aiController = require('../src/controllers/aiController');
+  const FREE = { tier: 'free', displayName: 'Free', maxAiTrackerMonitors: null, maxAiTrackerPromptsPerMonth: 5, aiTrackerPromptLimitType: 'lifetime', maxArticlesPerMonth: 2, articleLimitType: 'lifetime' };
+  const real = {
+    getCfg: tierService.getOrgTierConfig,
+    inc: UserUsageTracker.increment,
+    uut: UserUsageTracker.getCount,
+    ws: workspaceQuotaService.resolveWorkspacePlanLimits,
+  };
+  let userTotal;
+
+  beforeEach(() => {
+    userTotal = 0;
+    tierService.getOrgTierConfig = async () => ({ tier: 'free', config: FREE });
+    UserUsageTracker.increment = async (_u, _k, amt) => { userTotal += amt; return { aiTrackerPromptsCreated: userTotal }; };
+    UserUsageTracker.getCount = async () => 0;
+    workspaceQuotaService.resolveWorkspacePlanLimits = async () => null;
+  });
+  after(() => {
+    tierService.getOrgTierConfig = real.getCfg;
+    UserUsageTracker.increment = real.inc;
+    UserUsageTracker.getCount = real.uut;
+    workspaceQuotaService.resolveWorkspacePlanLimits = real.ws;
+  });
+
+  function mockRes() {
+    const r = { statusCode: null, body: null };
+    r.status = (c) => { r.statusCode = c; return r; };
+    r.json = (b) => { r.body = b; return r; };
+    return r;
+  }
+  const trackerReq = (withheld, n) => ({
+    workspace: { _id: 'ws1', organizationId: 'org1' },
+    body: { domain: 'example.com', name: 'Site', prompts: Array.from({ length: n }, (_, i) => `p${i}`), platforms: [] },
+    user: { userId: 'u1' },
+    _authUserDoc: { freeBundleWithheld: withheld },
+  });
+
+  for (const handler of ['setup', 'createMonitor']) {
+    it(`${handler}: a withheld Free user gets WITHHELD_ERROR and quota.freeBundleWithheld`, async () => {
+      const res = mockRes();
+      await aiTrackerController[handler](trackerReq(true, 3), res);
+      assert.equal(res.statusCode, 429);
+      assert.equal(res.body.code, 'QUOTA_EXCEEDED');
+      assert.equal(res.body.error, freeBundle.WITHHELD_ERROR);
+      assert.equal(res.body.quota.limit, 0);
+      assert.equal(res.body.quota.freeBundleWithheld, true);
+      assert.equal(userTotal, 0, 'the provisional count is rolled back');
+    });
+
+    it(`${handler}: a normal Free user over the limit keeps the plan copy, no flag`, async () => {
+      const res = mockRes();
+      await aiTrackerController[handler](trackerReq(false, 6), res);
+      assert.equal(res.statusCode, 429);
+      assert.match(res.body.error, /allows 5 AI Tracker prompts/);
+      assert.equal(res.body.quota.freeBundleWithheld, undefined);
+    });
+  }
+
+  it('checkArticleAllowance: a withheld Free user gets WITHHELD_ERROR, a normal one the plan copy', async () => {
+    const content = { articleGeneratedAt: new Date(), articleQuotaState: 'counted' };
+    const held = await aiController.checkArticleAllowance({ user: { userId: 'u1' }, creditContext: { orgId: 'org1' }, _authUserDoc: { freeBundleWithheld: true } }, content);
+    assert.equal(held.blocked, true);
+    assert.equal(held.payload.error, freeBundle.WITHHELD_ERROR);
+    assert.equal(held.payload.quota.limit, 0);
+    assert.equal(held.payload.quota.freeBundleWithheld, true);
+
+    UserUsageTracker.getCount = async () => 2;
+    const used = await aiController.checkArticleAllowance({ user: { userId: 'u1' }, creditContext: { orgId: 'org1' }, _authUserDoc: { freeBundleWithheld: false } }, content);
+    assert.equal(used.blocked, true);
+    assert.match(used.payload.error, /used all 2 articles/);
+    assert.equal(used.payload.quota.freeBundleWithheld, undefined);
+  });
+});

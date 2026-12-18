@@ -100,14 +100,18 @@ async function _orgRoom(ctx) {
       ? await UserUsageTracker.getCount(ctx.userId, COUNTER_KEY)
       : await UsageTracker.getCount(ctx.orgId, COUNTER_KEY, tierService.getPeriod(limitType));
     if (used >= limit) {
+      // P17: a withheld Free bundle says why the allowance is 0.
+      const withheld = freeBundle.isWithheldLimit(config, 'maxArticlesPerMonth');
       return {
         ok: false,
         payload: {
-          error: tier === 'free'
-            ? `You've used all ${limit} articles included in the free plan. Upgrade to keep writing. Paid plans start at 20 articles per month.`
-            : `You've reached your plan's article limit (${used} of ${limit} used). Your allowance resets next billing cycle, or upgrade for a higher limit.`,
+          error: withheld
+            ? freeBundle.WITHHELD_ERROR
+            : tier === 'free'
+              ? `You've used all ${limit} articles included in the free plan. Upgrade to keep writing. Paid plans start at 20 articles per month.`
+              : `You've reached your plan's article limit (${used} of ${limit} used). Your allowance resets next billing cycle, or upgrade for a higher limit.`,
           code: 'ARTICLE_LIMIT_REACHED',
-          quota: { used, limit, tier, limitKey: 'maxArticlesPerMonth', limitType },
+          quota: { used, limit, tier, limitKey: 'maxArticlesPerMonth', limitType, ...(withheld ? { freeBundleWithheld: true } : {}) },
           upgradeUrl: '/pricing',
         },
       };

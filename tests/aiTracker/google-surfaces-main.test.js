@@ -83,7 +83,18 @@ describe('config/aiTrackerEngines (K9)', () => {
     assert.deepEqual(engines.googleMarket(), { locationCode: 2840, languageCode: 'en', label: 'United States, English', country: 'US' });
     process.env.TRACKER_GOOGLE_LOCATION_CODE = '2826';
     process.env.TRACKER_GOOGLE_LANGUAGE_CODE = 'en';
-    assert.equal(engines.googleMarket().label, 'location 2826, en');
+    // Review fix: a known country reads by name ("Germany, German" style).
+    assert.equal(engines.googleMarket().label, 'United Kingdom, English');
+    process.env.TRACKER_GOOGLE_LOCATION_CODE = '2276';
+    process.env.TRACKER_GOOGLE_LANGUAGE_CODE = 'de';
+    assert.deepEqual(engines.googleMarket(), { locationCode: 2276, languageCode: 'de', label: 'Germany, German', country: 'DE' });
+    // A language outside the list keeps its code; a location outside the
+    // country list keeps the raw codes.
+    process.env.TRACKER_GOOGLE_LANGUAGE_CODE = 'xx';
+    assert.equal(engines.googleMarket().label, 'Germany, xx');
+    process.env.TRACKER_GOOGLE_LOCATION_CODE = '9999999';
+    process.env.TRACKER_GOOGLE_LANGUAGE_CODE = 'en';
+    assert.deepEqual(engines.googleMarket(), { locationCode: 9999999, languageCode: 'en', label: 'location 9999999, en', country: null });
     process.env.TRACKER_GOOGLE_LOCATION_CODE = '-5';
     assert.equal(engines.googleMarket().locationCode, 2840);
     // The scan engine re-exports the same function.
@@ -670,6 +681,26 @@ describe('report service: engine lists, baselines, enrichment', () => {
     assert.ok(!e.engines.some((x) => x.platformId === 'ai_mode'));
     assert.deepEqual(e.noAnswerEngines, [{ platformId: 'ai_mode', noAnswer: 2 }]);
     assert.equal(e.engines.find((x) => x.platformId === 'chatgpt').noAnswer, undefined);
+  });
+
+  // Review fix: a Google-only monitor where Google showed no AI answer used
+  // to get null here, so the report had no engine section at all.
+  it('_trackerEnrichment: an all-no-answer monitor still lists its engines with no AI answer', () => {
+    const perMonitor = [{
+      tracker: { name: 'Pipedrive', domain: DOMAIN }, brandName: 'Pipedrive', isHidden: null,
+      view: { results: [
+        { promptId: P1, prompt: 'crm for sales teams', platforms: [noAns('ai_mode'), noAns('ai_overview')] },
+        { promptId: P2, prompt: 'crm for small business', platforms: [noAns('ai_overview'), { platformId: 'ai_mode', error: 'timeout' }] },
+      ], competitorResults: [] },
+    }];
+    const e = report._trackerEnrichment(perMonitor);
+    assert.deepEqual(e, {
+      engines: [],
+      noAnswerEngines: [{ platformId: 'ai_overview', noAnswer: 2 }, { platformId: 'ai_mode', noAnswer: 1 }],
+    });
+    // Nothing measured and no Google no-answer (every check failed): still null.
+    const failed = [{ ...perMonitor[0], view: { results: [{ promptId: P1, prompt: 'x', platforms: [{ platformId: 'chatgpt', error: 'boom' }] }], competitorResults: [] } }];
+    assert.equal(report._trackerEnrichment(failed), null);
   });
 });
 

@@ -66,10 +66,21 @@ function buildPlatformRows(platStats = [], resultCount = 0) {
         notes.length > 0
           ? `<td style="${cell('padding:10px 16px;font-size:12px;')}">${notes.join('<br>')}</td>`
           : '<td></td>';
+      // Google surfaces (review fix): an engine with no score
+      // (computePlatformStats sends visibility 0 with visibilityScored false)
+      // reads why, muted, never a false "0%": "No AI answer" when Google showed
+      // none on any prompt, "Not scored" when every answer named the brand only
+      // as the subject.
+      const nullLabel = p.visibilityScored === false
+        ? (p.notScoredReason === 'no_answer' ? 'No AI answer' : 'Not scored')
+        : null;
+      const visibilityCell = nullLabel
+        ? `<td style="${cell(`padding:10px 16px;color:${FG_MUTED};font-size:12px;`)}">${htmlEscape(nullLabel)}</td>`
+        : `<td style="${cell(`padding:10px 16px;color:${FG_2};font-size:13px;`)}">${htmlEscape(p.visibility)}%</td>`;
       return (
         `<tr style="border-bottom:1px solid ${BORDER};">` +
         `<td style="${cell(`padding:10px 16px;font-weight:600;color:${FG};font-size:13px;`)}">${htmlEscape(p.name)}</td>` +
-        `<td style="${cell(`padding:10px 16px;color:${FG_2};font-size:13px;`)}">${htmlEscape(p.visibility)}%</td>` +
+        visibilityCell +
         `<td style="${cell(`padding:10px 16px;color:${FG_2};font-size:13px;`)}">${htmlEscape(p.mentionCount)} / ${htmlEscape(total)}</td>` +
         `<td style="${cell(`padding:10px 16px;color:${FG_2};font-size:13px;`)}">${htmlEscape(p.citationCount)}</td>` +
         `${errorCell}</tr>`

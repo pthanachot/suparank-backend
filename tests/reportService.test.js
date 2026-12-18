@@ -2686,7 +2686,17 @@ describe('reportService Google surfaces (noAnswer)', () => {
 
     assert.equal(data.tracker.latest, null);
     assert.equal(data.tracker.monitorsDetail[0].latest, null);
-    assert.equal(data.tracker.engines, undefined);
+    // gsport review fix (D16): no engine rows, but the engines with no AI
+    // answer are listed so the report's engine section can say so. The other
+    // enrichment keys stay absent.
+    assert.deepEqual(data.tracker.engines, []);
+    assert.deepEqual(data.tracker.noAnswerEngines, [
+      { platformId: 'ai_overview', noAnswer: 1 },
+      { platformId: 'ai_mode', noAnswer: 1 },
+    ]);
+    for (const k of ['funnel', 'competitors', 'citationsWon', 'highlights', 'promptsDetail']) {
+      assert.equal(data.tracker[k], undefined, k);
+    }
   });
 
   it('skips a trend point and a baseline that hold no measured answer; projects noAnswer', async () => {

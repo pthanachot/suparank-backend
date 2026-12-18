@@ -64,25 +64,35 @@ function googleCountryOf(value) {
  * { locationCode, languageCode, label, country } (country null for an env
  * override that is not a known country).
  */
+/** "English" for 'en'; the code itself for a language not in the list. */
+function languageLabel(code) {
+  const lang = SUPPORTED_LANGUAGES.find((l) => l.code === code);
+  return lang ? lang.label : code;
+}
+
 function googleMarket(tracker = null) {
   const country = googleCountryOf(tracker && tracker.googleCountry);
   if (country) {
     const e = COUNTRY_LOCALES[country];
-    const lang = SUPPORTED_LANGUAGES.find((l) => l.code === e.languageCode);
     return {
       locationCode: e.locationCode,
       languageCode: e.languageCode,
-      label: `${e.countryName}, ${lang ? lang.label : e.languageCode}`,
+      label: `${e.countryName}, ${languageLabel(e.languageCode)}`,
       country,
     };
   }
   const loc = Number(process.env.TRACKER_GOOGLE_LOCATION_CODE);
   const locationCode = Number.isInteger(loc) && loc > 0 ? loc : GOOGLE_DEFAULT_LOCATION_CODE;
   const languageCode = String(process.env.TRACKER_GOOGLE_LANGUAGE_CODE || '').trim() || GOOGLE_DEFAULT_LANGUAGE_CODE;
+  const known = Object.keys(COUNTRY_LOCALES).find((c) => COUNTRY_LOCALES[c].locationCode === locationCode) || null;
+  // Review fix: an env override that is a known country reads like a
+  // monitor's own market ("Germany, German", "Germany, English"). Only a
+  // location code outside the country list keeps the raw codes.
   const label = locationCode === GOOGLE_DEFAULT_LOCATION_CODE && languageCode === GOOGLE_DEFAULT_LANGUAGE_CODE
     ? 'United States, English'
-    : `location ${locationCode}, ${languageCode}`;
-  const known = Object.keys(COUNTRY_LOCALES).find((c) => COUNTRY_LOCALES[c].locationCode === locationCode) || null;
+    : known
+      ? `${COUNTRY_LOCALES[known].countryName}, ${languageLabel(languageCode)}`
+      : `location ${locationCode}, ${languageCode}`;
   return { locationCode, languageCode, label, country: known };
 }
 

@@ -7,6 +7,9 @@
  * - answersCitingYou: answers that link to at least one page on your site.
  *   Each answer counts once.
  * - answersMeasured: answers that came back without an error (the "of N").
+ *   Google surfaces: a noAnswer result (Google showed no AI answer) is not a
+ *   measured answer either (isMeasured), so "2 of 10 answers cite you" counts
+ *   only answers there were.
  *
  * `totalCitationCount` (pooledMetrics) keeps its old per-answer meaning for
  * older clients and is no longer shown under "Your pages cited".
@@ -17,6 +20,7 @@
  * same pages.
  */
 const { urlMatchesDomain, normalizeCitationUrl } = require('./aiTrackerScanEngine');
+const { isMeasured } = require('./aiTrackerVisibility');
 
 /** One key per page: "pipedrive.com/en/crm" for
  *  "https://www.pipedrive.com/en/crm/?utm_source=x". Unparseable input is
@@ -38,7 +42,7 @@ function ownCitationTotals(platforms, domain) {
   let answersCitingYou = 0;
   let answersMeasured = 0;
   for (const p of platforms || []) {
-    if (!p || p.error) continue;
+    if (!isMeasured(p)) continue;
     answersMeasured++;
     if (!domain || !Array.isArray(p.citedUrls)) continue;
     let citesYou = false;

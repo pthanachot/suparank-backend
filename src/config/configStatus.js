@@ -66,6 +66,14 @@ function configStatus() {
     // AI Visits (aiv/SPEC.md D18): false while the kill switch
     // AI_VISITS_INGEST=off makes the public ingest answer 503.
     aiVisitsIngestEnabled: String(process.env.AI_VISITS_INGEST || '').trim().toLowerCase() !== 'off',
+    // AI Tracker Google surfaces (Google AI Overviews, Google AI Mode) read
+    // through DataForSEO: both credentials are needed, else the two engines are
+    // dropped from every scan (aiTrackerScanEngine.getAvailablePlatforms).
+    dataforseoConfigured: present('DATAFORSEO_LOGIN') && present('DATAFORSEO_PASSWORD'),
+    // The Google engines actually run: credentials set and the kill switch
+    // TRACKER_GOOGLE_ENGINES not off / false / 0.
+    trackerGoogleEnginesOn: present('DATAFORSEO_LOGIN') && present('DATAFORSEO_PASSWORD')
+      && !/^(off|false|0)$/i.test(String(process.env.TRACKER_GOOGLE_ENGINES || '').trim()),
   };
 }
 

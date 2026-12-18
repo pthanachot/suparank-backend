@@ -33,6 +33,7 @@ against the credit ledger.
 | **Any `refund failed`** | `console.error` in creditService/executeScan | Money is stuck. Pair with `scripts/reconcileTrackerCredits.js`. |
 | **Any `settle failed`** | `console.error` | Scan results are discarded (S74) and the user was charged pending a refund. |
 | **`errors=` ≥ platform count** (all platforms failing) | `COMPLETE` line | Vendor outage or key revocation — cross-check with the daily smoke. |
+| **`noAnswers=` equal to every Google result in a sweep** | `COMPLETE` line | Probable DataForSEO SERP shape drift (noAnswer is not an error, so `errors=` stays 0); cross-check the `ai_overview` / `ai_mode` smoke probes. |
 | **`durationMs` p95 doubling week-over-week** | `COMPLETE` line | Vendor latency creep or the F4-08 write fan-out regressing; `perf-smoke.test.js` guards the write side in CI. |
 | **Smoke exit ≠ 0** | `scripts/smokeVendors.js` | Model deprecation, key expiry, or a response-schema change — the drift the mocked suites structurally cannot see. |
 | **Reconciliation exit ≠ 0** | `scripts/reconcileTrackerCredits.js` | Orphaned pre-deductions, stuck settle/refund claims, or negative pools. |

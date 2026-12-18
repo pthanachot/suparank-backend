@@ -16,6 +16,7 @@ const gscSiteResolver = require('./gscSiteResolver');
 const tierService = require('./tierService');
 const flagService = require('./flagService');
 const { can } = require('../middleware/permissions.policy');
+const { isMeasured } = require('./aiTrackerVisibility');
 
 const SERIES_DAYS = 30;
 
@@ -30,6 +31,8 @@ const SERIES_PROJECTION = {
   'results.platforms.cited': 1,
   'results.platforms.position': 1,
   'results.platforms.error': 1,
+  // Google surfaces: needed to skip "no AI Overview / AI Mode answer" results.
+  'results.platforms.noAnswer': 1,
 };
 
 const norm = (s) => String(s == null ? '' : s).trim().toLowerCase();
@@ -115,7 +118,9 @@ async function seriesFromScans(trackerIds, prompts, days) {
         // AI Search audit B11: an errored engine produced no answer. Counting
         // it read as "not visible"; skip it like every scan-engine reader does.
         // A day where every engine errored is a gap, not a gray dot.
-        if (pf.error) continue;
+        // Google surfaces: a noAnswer result (Google showed no AI Overview /
+        // AI Mode answer) has nothing to score either: skipped the same way.
+        if (!isMeasured(pf)) continue;
         counted = true;
         if (pf.mentioned) entry.mentioned = true;
         if (pf.cited) entry.cited = true;
@@ -144,7 +149,7 @@ async function seriesFromScans(trackerIds, prompts, days) {
  *
  * Aggregation per day across prompts and platforms:
  *   mentioned = any, cited = any, position = min non-null (1 = best).
- * Platform results with `error: true` are skipped.
+ * Platform results with `error: true` or `noAnswer: true` are skipped.
  *
  * → { series: [{date: 'YYYY-MM-DD', mentioned, cited, position}], lastScanAt }
  */

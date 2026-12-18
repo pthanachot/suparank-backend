@@ -42,7 +42,9 @@ const aiCostLedgerSchema = new mongoose.Schema(
     action: { type: String, required: true, index: true },
     // Actual model id passed to the provider (registry key form when known).
     model: { type: String, required: true },
-    // Resolved provider: 'openrouter' | 'openai' | 'google' | 'anthropic' | 'perplexity'.
+    // Resolved provider: 'openrouter' | 'openai' | 'google' | 'anthropic' | 'perplexity'
+    // | 'dataforseo' (AI Tracker Google surfaces: per-request price booked as
+    // costUsdOverride, see aiTrackerScanEngine.recordTrackerCost).
     provider: { type: String, default: '' },
     tokensIn: { type: Number, default: 0, min: 0 },
     tokensOut: { type: Number, default: 0, min: 0 },

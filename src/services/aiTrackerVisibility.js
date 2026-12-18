@@ -40,6 +40,23 @@
  * A citation counts toward the citation rate only when the same answer
  * mentions the brand: the rate is "of the answers that mention you, how many
  * link to you", so it can never pass 100.
+ *
+ * GOOGLE SURFACES (gsport, T3): a Google engine (AI Overviews, AI Mode) can
+ * run fine and find no AI answer for the prompt (`noAnswer: true`). That is a
+ * measurement, not a failure, but there is nothing to score: isMeasured()
+ * leaves it out of every metric exactly like an errored answer (it is never
+ * "not mentioned"). A prompt whose delivered answers are ALL noAnswer has no
+ * score for its own reason, "No AI answer" (allAnswersNoAnswer, counted as
+ * `noAnswer` by averagePromptVisibility), never "Not scored" (that one is
+ * the subject-only reason). Delivery and billing still count a noAnswer
+ * (aiTrackerView.promptDelivered keeps !p.error). No SCORE_VERSION bump: no
+ * stored scan has a noAnswer result, so recorded scores stay valid.
+ *
+ * KEEP THIS FILE FREE OF require() CALLS. The scan engine
+ * (aiTrackerScanEngine), utils/scanEmailRows and aiTrackerView read isMeasured
+ * from here when they load. If this file ever required the scan engine, or
+ * anything that requires it, Node would hand one side a half-built exports
+ * object and isMeasured would come back undefined.
  */
 
 const W_MENTION = 0.4;
@@ -68,12 +85,23 @@ function positionScoreOf(p) {
 }
 
 /**
+ * True when a platform result is a measurement that can be read: the engine
+ * answered (no error) and there is an answer (Google surfaces: not noAnswer).
+ * THE rule every metric uses to leave a result out; delivery and billing keep
+ * !p.error (a noAnswer was delivered).
+ */
+function isMeasured(p) {
+  return !!p && !p.error && !p.noAnswer;
+}
+
+/**
  * Can this answer be scored? Not when it failed (an API failure is not "not
- * mentioned"), and not when it names the brand only as the subject of the
- * question (a mention there cannot count, so it is not a miss either).
+ * mentioned"), not when Google showed no AI answer (noAnswer: nothing to
+ * read), and not when it names the brand only as the subject of the question
+ * (a mention there cannot count, so it is not a miss either).
  */
 function isScorableAnswer(p) {
-  return !!p && !p.error && !(p.ownSubjectOnly === true && !p.mentioned);
+  return isMeasured(p) && !(p.ownSubjectOnly === true && !p.mentioned);
 }
 
 /**
@@ -122,8 +150,40 @@ function promptVisibility(platforms) {
 /** True when the prompt has an answer and every answered engine named the
  *  brand only as the subject of the question (the "Not scored" reason). */
 function allAnswersSubjectOnly(platforms) {
-  const answered = (Array.isArray(platforms) ? platforms : []).filter((p) => p && !p.error);
+  // Google surfaces: a noAnswer result is no answer, so it neither makes nor
+  // breaks this reason (a Google-only prompt with no AI answer is "No AI
+  // answer", allAnswersNoAnswer, not "subject only").
+  const answered = (Array.isArray(platforms) ? platforms : []).filter(isMeasured);
   return answered.length > 0 && !answered.some(isScorableAnswer);
+}
+
+/** Google surfaces: true when the prompt was delivered (some engine did not
+ *  fail) and every delivered engine showed no AI answer (the "No AI answer"
+ *  reason). Errored engines next to them do not change it. */
+function allAnswersNoAnswer(platforms) {
+  const delivered = (Array.isArray(platforms) ? platforms : []).filter((p) => p && !p.error);
+  return delivered.length > 0 && delivered.every((p) => p.noAnswer === true);
+}
+
+/** Why a prompt has no score: 'subject' (named only as the subject: "Not
+ *  scored"), 'no_answer' (Google showed no AI answer: "No AI answer"), or null
+ *  (it has a score, or every engine failed). */
+function promptNullReason(platforms) {
+  const list = Array.isArray(platforms) ? platforms : [];
+  if (promptVisibility(list) != null) return null;
+  if (allAnswersSubjectOnly(list)) return 'subject';
+  if (allAnswersNoAnswer(list)) return 'no_answer';
+  return null;
+}
+
+/** Why an averagePromptVisibility() result has no score: 'subject' when a
+ *  prompt is "Not scored", else 'no_answer' when a prompt had no AI answer,
+ *  else null (a score, or nothing delivered at all). */
+function scoreNullReason(avg) {
+  if (!avg || avg.score != null) return null;
+  if (avg.notScored > 0) return 'subject';
+  if (avg.noAnswer > 0) return 'no_answer';
+  return null;
 }
 
 /**
@@ -131,23 +191,27 @@ function allAnswersSubjectOnly(platforms) {
  * prompt scores, then rounded, so the prompt table averages exactly to it.
  * Prompts with no scorable answer are left out (notScored); a prompt with no
  * answer at all (every engine failed) is skipped without being counted.
- * Returns { score (null when no prompt is scored), scored, notScored }.
+ * Google surfaces: a prompt whose delivered engines all showed no AI answer is
+ * left out too and counted in `noAnswer` (its own reason, not notScored).
+ * Returns { score (null when no prompt is scored), scored, notScored, noAnswer }.
  */
 function averagePromptVisibility(results) {
   let sum = 0;
   let scored = 0;
   let notScored = 0;
+  let noAnswer = 0;
   for (const r of Array.isArray(results) ? results : []) {
     const platforms = r?.platforms || [];
     const v = promptVisibility(platforms);
     if (v == null) {
       if (allAnswersSubjectOnly(platforms)) notScored++;
+      else if (allAnswersNoAnswer(platforms)) noAnswer++;
       continue;
     }
     sum += v;
     scored++;
   }
-  return { score: scored > 0 ? Math.round(sum / scored) : null, scored, notScored };
+  return { score: scored > 0 ? Math.round(sum / scored) : null, scored, notScored, noAnswer };
 }
 
 /** The average of single-answer scores, each answer as its own prompt: an
@@ -175,13 +239,15 @@ function trendPointScore(recorded, results, { useRecorded = true } = {}) {
   }
   const avg = averagePromptVisibility(results);
   if (avg.score != null) return avg.score;
-  if (avg.notScored > 0) return null;
+  // Google surfaces: a point whose prompts had no AI answer is a gap too.
+  if (avg.notScored > 0 || avg.noAnswer > 0) return null;
   return rec && Number.isFinite(rec.visibility) ? rec.visibility : null;
 }
 
 module.exports = {
   W_MENTION, W_POSITION, W_CITATION, SCORE_VERSION,
-  positionScoreOf, isScorableAnswer, promptScoreRaw, computeWeightedVisibility,
-  promptVisibility, allAnswersSubjectOnly, averagePromptVisibility, averageAnswerVisibility,
+  positionScoreOf, isMeasured, isScorableAnswer, promptScoreRaw, computeWeightedVisibility,
+  promptVisibility, allAnswersSubjectOnly, allAnswersNoAnswer, promptNullReason, scoreNullReason,
+  averagePromptVisibility, averageAnswerVisibility,
   trendPointScore,
 };

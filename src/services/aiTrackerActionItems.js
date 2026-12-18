@@ -26,6 +26,10 @@
 
 const { isSameBrand, extractBrand } = require('./aiTrackerScanEngine');
 const { isBrandedPrompt } = require('./aiTrackerView');
+// Google surfaces: the engine list and names (config/aiTrackerEngines), and
+// the one "is this result scored" rule (not errored, not noAnswer).
+const { PLATFORM_IDS, GOOGLE_PLATFORM_IDS, platformName } = require('../config/aiTrackerEngines');
+const { isMeasured } = require('./aiTrackerVisibility');
 const {
   estimateUplift, scoreBase, formatUpliftText, priorityFromUplift, buildBrief,
 } = require('./aiTrackerActionImpact');
@@ -39,10 +43,14 @@ const DISMISSED_LIST_MAX = 20;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PLATFORM_GAP_THRESHOLD = 0.5;
 
-/** Engine order everywhere (frontend MODELS order). */
-const ENGINE_ORDER = ['chatgpt', 'gemini', 'claude', 'perplexity'];
-const ENGINE_NAMES = { chatgpt: 'ChatGPT', gemini: 'Gemini', claude: 'Claude', perplexity: 'Perplexity' };
-const ACTION_KEY_RE = /^(?:(mention|citation):([0-9a-f]{24})|engine:(chatgpt|gemini|claude|perplexity))$/;
+/** Engine order everywhere (frontend MODELS order): config/aiTrackerEngines,
+ *  Google AI Overviews and AI Mode included. */
+const ENGINE_ORDER = [...PLATFORM_IDS];
+const ENGINE_NAMES = Object.fromEntries(PLATFORM_IDS.map((id) => [id, platformName(id)]));
+// Built from the engine list, so an "engine:ai_overview" item can be marked
+// done or dismissed (a 4-id pattern refused it: setActionItemState 400, and
+// applyActionStates dropped a stored row).
+const ACTION_KEY_RE = new RegExp(`^(?:(mention|citation):([0-9a-f]{24})|engine:(${PLATFORM_IDS.join('|')}))$`);
 const TYPE_ORDER = { content: 0, technical: 1, strategy: 2 };
 
 const engineName = (id) => ENGINE_NAMES[id] || id;
@@ -127,7 +135,9 @@ function generateActionItems(latestScan, {
   // ── 1. Not mentioned: one item per prompt, the engines that left the brand out.
   for (const r of scanResults) {
     if (!r.promptId || branded(r)) continue;
-    const missing = r.platforms.filter((p) => !p.error && !p.mentioned && p.ownSubjectOnly !== true);
+    // Google surfaces: an engine that showed no AI answer did not leave the
+    // brand out (isMeasured).
+    const missing = r.platforms.filter((p) => isMeasured(p) && !p.mentioned && p.ownSubjectOnly !== true);
     if (missing.length === 0) continue;
     const promptId = r.promptId.toString();
     const promptText = textOf(r);
@@ -167,7 +177,7 @@ function generateActionItems(latestScan, {
   // the brand without linking to its site.
   for (const r of scanResults) {
     if (!r.promptId) continue;
-    const plats = r.platforms.filter((p) => !p.error && p.mentioned && !p.cited);
+    const plats = r.platforms.filter((p) => isMeasured(p) && p.mentioned && !p.cited);
     if (plats.length === 0) continue;
     const promptId = r.promptId.toString();
     const promptText = textOf(r);
@@ -204,11 +214,13 @@ function generateActionItems(latestScan, {
 
   // ── 3. Engine gaps: an engine that names the brand in fewer than half of
   // its answers (F13-01), with the prompts it can act on. An engine whose
-  // only misses are branded or subject-only prompts gets no item.
+  // only misses are branded or subject-only prompts gets no item. Google
+  // surfaces: the prompts where Google showed no AI answer are left out of
+  // both counts (isMeasured), so the rate is "of the prompts it answered".
   const perEngine = new Map(); // platformId → { mentioned, total, prompts: [result], targets: [answer] }
   for (const r of scanResults) {
     for (const p of r.platforms) {
-      if (p.error) continue;
+      if (!isMeasured(p)) continue;
       const stat = perEngine.get(p.platformId) || { mentioned: 0, total: 0, prompts: [], targets: [] };
       stat.total++;
       if (p.mentioned) stat.mentioned++;
@@ -234,7 +246,8 @@ function generateActionItems(latestScan, {
       key,
       priority: priorityFromUplift(scoreUplift),
       title: `Close the gap on ${name}`,
-      description: `${name} names ${brand} in ${s.mentioned} of ${s.total} prompts.`
+      description: `${name} names ${brand} in ${s.mentioned} of ${s.total} prompts`
+        + `${GOOGLE_PLATFORM_IDS.includes(pid) ? ' where Google showed an AI answer' : ''}.`
         + ` It leaves ${brand} out of ${more > 0 ? `${named.join(', ')} and ${more} more` : joinNames(named)}.`,
       outcome,
       scoreUplift,
@@ -293,7 +306,10 @@ function promptIdOfKey(key) {
  *  - citation:<pid>: every targeted engine answered without an error, names
  *    the brand and links to the site.
  *  - engine:<id>: the engine answered at least one prompt, and at least half
- *    of all its answers (failed ones count as misses) name the brand.
+ *    of all its answers (failed ones count as misses) name the brand. Google
+ *    surfaces: a noAnswer is in neither count (no AI answer is no miss).
+ *  A prompt's answer that is noAnswer (Google showed no AI answer) proves
+ *  nothing: the gap is not closed.
  * The targeted engines are the ones stored when the item was marked
  * (`engines`, still tracked), else every engine that answered the prompt.
  */
@@ -307,6 +323,7 @@ function gapClosed(key, { stateEngines = [], resultsByPrompt = new Map(), result
     for (const r of results) {
       for (const p of (r && Array.isArray(r.platforms) ? r.platforms : [])) {
         if (!p || p.platformId !== engineId) continue;
+        if (!p.error && p.noAnswer) continue;
         answers += 1;
         if (p.error) continue;
         ok += 1;
@@ -319,12 +336,16 @@ function gapClosed(key, { stateEngines = [], resultsByPrompt = new Map(), result
   if (platforms.length === 0) return false;
   const tracked = (id) => !engineIds || engineIds.has(id);
   const stored = (Array.isArray(stateEngines) ? stateEngines : []).filter((e) => typeof e === 'string' && tracked(e));
-  const targets = stored.length > 0 ? [...new Set(stored)] : [...new Set(platforms.map((p) => p.platformId).filter(tracked))];
+  // Google surfaces: with no stored engines, an engine that showed no AI
+  // answer is no target (it would keep the gap open until Google shows one).
+  const targets = stored.length > 0
+    ? [...new Set(stored)]
+    : [...new Set(platforms.filter((p) => !(p && !p.error && p.noAnswer)).map((p) => p.platformId).filter(tracked))];
   if (targets.length === 0) return false;
   const citation = key.startsWith('citation:');
   return targets.every((engineId) => {
     const answer = platforms.find((p) => p.platformId === engineId);
-    if (!answer || answer.error || answer.mentioned !== true) return false;
+    if (!isMeasured(answer) || answer.mentioned !== true) return false;
     return citation ? answer.cited === true : true;
   });
 }

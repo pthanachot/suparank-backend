@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { PLATFORM_IDS } = require('../config/aiTrackerEngines');
 
 const aiTrackerPromptSchema = new mongoose.Schema({
   trackerId: {
@@ -13,7 +14,14 @@ const aiTrackerPromptSchema = new mongoose.Schema({
   // A non-empty proper subset restricts the prompt to that subset. The default
   // here is the full list rather than `[]` for API-shape backward compatibility
   // — older frontend code reads `models` as a populated array.
-  models: { type: [{ type: String, enum: ['chatgpt', 'gemini', 'claude', 'perplexity'] }], default: ['chatgpt', 'gemini', 'claude', 'perplexity'] },
+  // Google surfaces: the full list is now the 6 engines of
+  // config/aiTrackerEngines (ai_overview, ai_mode added). A prompt saved with
+  // the old 4-engine list is a proper subset now, so it keeps its 4 engines
+  // until the monitor turns a Google engine on (addEnginesToPrompts adds it).
+  models: {
+    type: [{ type: String, enum: [...PLATFORM_IDS] }],
+    default: () => [...PLATFORM_IDS],
+  },
   frequency: { type: String, enum: ['Daily', 'Weekly', 'Bi-weekly', 'Monthly'], default: 'Weekly' },
   active: { type: Boolean, default: true },
   lastScannedAt: { type: Date, default: null },

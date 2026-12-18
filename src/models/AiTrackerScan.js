@@ -19,6 +19,12 @@ const platformResultSchema = new mongoose.Schema({
   sentiment: { type: String, enum: ['positive', 'neutral', 'negative', null], default: null },
   sentimentScore: { type: Number, default: null },
   error: { type: Boolean, default: false },
+  // Google surfaces: the engine ran fine but Google showed no AI Overview / AI
+  // Mode answer for this prompt (a measurement, not a failure). error stays
+  // false (the prompt was delivered); every metric leaves the result out like
+  // an errored one (aiTrackerVisibility.isMeasured). Default false so older
+  // scans read as answered.
+  noAnswer: { type: Boolean, default: false },
   fanoutQueries: { type: [String], default: [] },
   // F11-02: when ChatGPT's Responses API fails and we fall back to Chat
   // Completions (which doesn't expose web_search calls), fanoutQueries is
@@ -112,6 +118,12 @@ const recordedMetricsSchema = new mongoose.Schema({
   // with (services/aiTrackerVisibility SCORE_VERSION). Absent = version 1
   // (pooled), which readers recompute from the stored answers.
   scoreVersion: { type: Number, default: undefined },
+  // Google surfaces: why `visibility` is null ('subject' = "Not scored", the
+  // brand named only as the subject; 'no_answer' = Google showed no AI answer
+  // for any prompt, nothing to score), and the prompts whose delivered
+  // engines all showed no AI answer. Absent on scans recorded before.
+  notScoredReason: { type: String, enum: ['subject', 'no_answer', null], default: undefined },
+  noAnswerPromptCount: { type: Number, default: undefined },
 }, { _id: false });
 
 const aiTrackerScanSchema = new mongoose.Schema({

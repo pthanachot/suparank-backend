@@ -1,4 +1,9 @@
 const mongoose = require('mongoose');
+const { PLATFORM_IDS, GOOGLE_PLATFORM_IDS } = require('../config/aiTrackerEngines');
+
+// The four chat engines: the fallback engine list of a monitor document that
+// has none stored (see defaultModels below).
+const LEGACY_DEFAULT_MODELS = Object.freeze(PLATFORM_IDS.filter((id) => !GOOGLE_PLATFORM_IDS.includes(id)));
 
 const platformStatusSchema = new mongoose.Schema({
   platformId: { type: String, required: true },
@@ -17,7 +22,13 @@ const aiTrackerSchema = new mongoose.Schema({
   },
   name: { type: String, trim: true, default: null, maxlength: 253 },
   domain: { type: String, required: true, trim: true },
-  defaultModels: { type: [String], default: ['chatgpt', 'gemini', 'claude', 'perplexity'] },
+  // Only a fallback: setup, createMonitor and track-keyword always write the
+  // picked engines. Port decision (gsport, T3 "existing monitors opt in"): a
+  // stored monitor WITHOUT the field (Mongoose fills the default on read)
+  // keeps the four chat engines, so it never starts the billed Google engines
+  // on its own; the user turns them on in the monitor's engine settings. A
+  // function so every document gets its own copy of the frozen list.
+  defaultModels: { type: [String], default: () => [...LEGACY_DEFAULT_MODELS] },
   scanCadence: { type: String, default: 'weekly' },
   scanStatus: {
     type: String,

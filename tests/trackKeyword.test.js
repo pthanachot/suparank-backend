@@ -688,10 +688,24 @@ describe('getScanSeriesForPrompts', () => {
   it('B4: projects only the series fields (never aiResponse)', async () => {
     mockScans([]);
     await getScanSeriesForPrompts('ws1', ['k'], 30);
+    // results.platforms.noAnswer: Google surfaces (skipped like an error).
     assert.deepEqual(Object.keys(scanSelect).sort(), [
       'completedAt', 'results.platforms.cited', 'results.platforms.error', 'results.platforms.mentioned',
-      'results.platforms.position', 'results.prompt', 'trackerId',
+      'results.platforms.noAnswer', 'results.platforms.position', 'results.prompt', 'trackerId',
     ]);
+  });
+
+  it('Google surfaces: a noAnswer result is skipped like an error; an all-noAnswer day is a gap', async () => {
+    mockScans([
+      { completedAt: day(1), results: [{ prompt: 'k', platforms: [{ platformId: 'ai_overview', noAnswer: true, mentioned: false }] }] },
+      { completedAt: day(2), results: [{ prompt: 'k', platforms: [
+        { platformId: 'ai_overview', noAnswer: true, mentioned: false, position: 1 },
+        { platformId: 'chatgpt', mentioned: true, cited: false, position: 4 },
+      ] }] },
+    ]);
+    const { series, lastScanAt } = await getScanSeriesForPrompts('ws1', ['k'], 30);
+    assert.deepEqual(series, [{ date: '2026-07-02', mentioned: true, cited: false, position: 4 }]);
+    assert.equal(lastScanAt.getTime(), day(2).getTime());
   });
 
   it('B11: a linked tracker reads only that monitor (workspace-scoped); legacy reads all', async () => {

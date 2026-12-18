@@ -1,0 +1,74 @@
+'use strict';
+
+/**
+ * The AI Tracker's engines: one list for the scan engine, the controller's
+ * validation, the Mongoose enums and the client report. Order is the display
+ * order everywhere.
+ *
+ * ai_overview / ai_mode are Google's AI surfaces, read through DataForSEO's
+ * SERP API (there is no Google API for them). They need DATAFORSEO_LOGIN and
+ * DATAFORSEO_PASSWORD (see aiTrackerScanEngine.getAvailablePlatforms), and
+ * TRACKER_GOOGLE_ENGINES=off (or false / 0) turns both off.
+ */
+const PLATFORMS = Object.freeze([
+  Object.freeze({ id: 'chatgpt', name: 'ChatGPT' }),
+  Object.freeze({ id: 'gemini', name: 'Gemini' }),
+  Object.freeze({ id: 'claude', name: 'Claude' }),
+  Object.freeze({ id: 'perplexity', name: 'Perplexity' }),
+  Object.freeze({ id: 'ai_overview', name: 'AI Overviews', fullName: 'Google AI Overviews' }),
+  Object.freeze({ id: 'ai_mode', name: 'AI Mode', fullName: 'Google AI Mode' }),
+]);
+
+const PLATFORM_IDS = Object.freeze(PLATFORMS.map((p) => p.id));
+
+/** Engines read through DataForSEO (Google's AI surfaces). */
+const GOOGLE_PLATFORM_IDS = Object.freeze(['ai_overview', 'ai_mode']);
+
+/** Display name of an engine id (the id itself when unknown). */
+function platformName(id) {
+  const p = PLATFORMS.find((x) => x.id === id);
+  return p ? p.name : id;
+}
+
+/** Full display name (client reports): "Google AI Overviews"; else the name. */
+function platformFullName(id) {
+  const p = PLATFORMS.find((x) => x.id === id);
+  return p ? (p.fullName || p.name) : id;
+}
+
+const GOOGLE_DEFAULT_LOCATION_CODE = 2840; // United States
+const GOOGLE_DEFAULT_LANGUAGE_CODE = 'en';
+
+/**
+ * The Google market both Google surfaces are asked in, shared by the scan and
+ * the dashboard (which shows "Google results for <label>"). Defaults to the
+ * United States in English; TRACKER_GOOGLE_LOCATION_CODE and
+ * TRACKER_GOOGLE_LANGUAGE_CODE (DataForSEO codes) override it. A location that
+ * is not a positive whole number falls back to the default (DataForSEO would
+ * reject it on every prompt). Pure env read, so models and controllers can use
+ * it without loading the scan engine (which re-exports it).
+ */
+function googleMarket() {
+  const loc = Number(process.env.TRACKER_GOOGLE_LOCATION_CODE);
+  const locationCode = Number.isInteger(loc) && loc > 0 ? loc : GOOGLE_DEFAULT_LOCATION_CODE;
+  const languageCode = String(process.env.TRACKER_GOOGLE_LANGUAGE_CODE || '').trim() || GOOGLE_DEFAULT_LANGUAGE_CODE;
+  const label = locationCode === GOOGLE_DEFAULT_LOCATION_CODE && languageCode === GOOGLE_DEFAULT_LANGUAGE_CODE
+    ? 'United States, English'
+    : `location ${locationCode}, ${languageCode}`;
+  return { locationCode, languageCode, label };
+}
+
+/** TRACKER_GOOGLE_ENGINES=off / false / 0: the kill switch for both Google engines. */
+function googleEnginesSwitchedOff() {
+  return /^(off|false|0)$/i.test(String(process.env.TRACKER_GOOGLE_ENGINES || '').trim());
+}
+
+module.exports = {
+  PLATFORMS,
+  PLATFORM_IDS,
+  GOOGLE_PLATFORM_IDS,
+  platformName,
+  platformFullName,
+  googleMarket,
+  googleEnginesSwitchedOff,
+};

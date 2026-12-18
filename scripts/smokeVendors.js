@@ -37,10 +37,16 @@ if (require.main === module && process.env.SMOKE !== '1') {
 
 const JSON_OUT = process.argv.includes('--json');
 const QUERY = 'best seo tools 2026';
+// Informational queries that normally carry an AI Overview in the US market.
+// One query without an AIO is normal; ALL of them without one is drift.
+const AIO_QUERIES = ['what is search engine optimization', 'how does photosynthesis work', 'what causes inflation'];
 const engine = require(path.join(__dirname, '../src/services/aiTrackerScanEngine'));
-// Phase C4: the keyword vendors were never smoked — only the AI-Tracker four.
+// Phase C4: the keyword vendors were never smoked. The Google surfaces
+// (ai_overview, ai_mode) are probed below: their shape drift becomes a silent
+// noAnswer, never an error.
 const keywordService = require(path.join(__dirname, '../src/services/keywordService'));
 const { COUNTRY_LOCALES } = require(path.join(__dirname, '../src/config/locales'));
+const { googleEnginesSwitchedOff } = require(path.join(__dirname, '../src/config/aiTrackerEngines'));
 
 /** Each probe: key it needs, the call, and the shape contract we depend on. */
 const PROBES = [
@@ -105,6 +111,46 @@ const PROBES = [
       // The engine reads `data.citations`; Perplexity moving it (e.g. to
       // `search_results`) would zero out the product's core signal silently.
       if (!Array.isArray(r.citations) || r.citations.length === 0) return 'ZERO citations — `data.citations` may have moved';
+      return null;
+    },
+  },
+  {
+    // Google surfaces read through DataForSEO SERP. An empty parse is recorded
+    // as noAnswer ("No AI Mode answer"), NOT an error, so a renamed ai_ item or
+    // moved markdown/text would never show in errors= and only this probe sees it.
+    id: 'ai_mode',
+    key: ['DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD'],
+    // TRACKER_GOOGLE_ENGINES=off turns the engines off: no paid probe either.
+    off: googleEnginesSwitchedOff,
+    run: () => engine.searchGoogleAiMode(QUERY, null),
+    verify: (r) => {
+      if (!r) return 'no result';
+      if (r.noAnswer) return 'AI Mode gave no answer for a head term (ai_ item type renamed or markdown/text moved?)';
+      if (!r.answer?.trim()) return 'empty answer';
+      if (!Array.isArray(r.citations) || r.citations.length === 0) return 'ZERO citations: references[]/links[] may have moved';
+      return null;
+    },
+  },
+  {
+    id: 'ai_overview',
+    key: ['DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD'],
+    off: googleEnginesSwitchedOff,
+    // An AI Overview does not show for every query: stop at the first answer,
+    // and call it drift only when every query comes back noAnswer.
+    run: async () => {
+      let tried = 0;
+      for (const q of AIO_QUERIES) {
+        tried++;
+        const r = await engine.searchGoogleAiOverview(q, null);
+        if (!r?.noAnswer) return { ...r, tried };
+      }
+      return { noAnswer: true, answer: '', citations: [], tried };
+    },
+    verify: (r) => {
+      if (!r) return 'no result';
+      if (r.noAnswer) return `no AI Overview on any of ${r.tried ?? AIO_QUERIES.length} queries that normally show one (ai_overview item renamed or markdown/text moved?)`;
+      if (!r.answer?.trim()) return 'empty answer';
+      if (!Array.isArray(r.citations) || r.citations.length === 0) return 'ZERO citations: references[]/links[] may have moved';
       return null;
     },
   },
@@ -264,17 +310,30 @@ const PROBES = [
   },
 ];
 
+/**
+ * Why a probe does not run here ('' when it does): a missing variable, or the
+ * engine's own switch (Google surfaces: TRACKER_GOOGLE_ENGINES=off). A probe
+ * whose engine is switched off must SKIP, not spend money on a vendor call the
+ * product never makes.
+ */
+function probeSkipReason(probe) {
+  // A probe may need more than one variable (DataForSEO is login+password);
+  // a partially-configured vendor must SKIP, not report false drift.
+  const needed = Array.isArray(probe.key) ? probe.key : [probe.key];
+  const missing = needed.filter((k) => !process.env[k]);
+  if (missing.length) return `${missing.join(', ')} not set`;
+  if (typeof probe.off === 'function' && probe.off()) return 'TRACKER_GOOGLE_ENGINES is off';
+  return '';
+}
+
 async function main() {
   const started = Date.now();
   const results = [];
 
   for (const probe of PROBES) {
-    // A probe may need more than one variable (DataForSEO is login+password);
-    // a partially-configured vendor must SKIP, not report false drift.
-    const needed = Array.isArray(probe.key) ? probe.key : [probe.key];
-    const missing = needed.filter((k) => !process.env[k]);
-    if (missing.length) {
-      results.push({ id: probe.id, status: 'skipped', reason: `${missing.join(', ')} not set` });
+    const skip = probeSkipReason(probe);
+    if (skip) {
+      results.push({ id: probe.id, status: 'skipped', reason: skip });
       continue;
     }
     const t0 = Date.now();
@@ -351,7 +410,7 @@ async function main() {
 // cannot detect their own stated failure) survived. Exported for
 // tests/aiTracker/smoke-probes.test.js. Requiring this file does NOT run
 // main(); the SMOKE=1 guard above still gates every real call.
-module.exports = { PROBES };
+module.exports = { PROBES, probeSkipReason };
 
 if (require.main === module) {
   main().catch((e) => {

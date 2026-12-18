@@ -66,6 +66,14 @@ const MODELS = {
   'gemini-2.5-flash-lite':          { provider: 'google',     in: 0.10,  out: 0.40 },
   'sonar':                          { provider: 'perplexity', in: 1.00,  out: 1.00 }, // + request fee, not modeled
   'claude-haiku-4-5-20251001':      { provider: 'anthropic',  in: 1.00,  out: 5.00 },
+
+  // ─── DataForSEO SERP API — AI Tracker Google surfaces (Node) ─────────
+  // Per-request price, not per token: each response reports what it cost
+  // (top-level `cost`), and the scan engine books that as costUsdOverride.
+  // Registered (in/out 0) so the ledger knows the model and does not warn
+  // "unknown model"; a row without the override books 0.
+  'dataforseo/ai_overview':         { provider: 'dataforseo', in: 0,     out: 0 },
+  'dataforseo/ai_mode':             { provider: 'dataforseo', in: 0,     out: 0 },
 };
 
 /**

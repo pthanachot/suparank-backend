@@ -21,7 +21,11 @@ const aiTrackerView = require('./aiTrackerView');
 const extractBrand = (d) => scanEngine.extractBrand(d);
 const isBrandedPrompt = (t, d) => aiTrackerView.isBrandedPrompt(t, d);
 
-const VALID_ENGINES = ['chatgpt', 'gemini', 'claude', 'perplexity'];
+// Google surfaces: every engine id (config/aiTrackerEngines), so a monitor
+// that tracks only Google AI Overviews / AI Mode still gets the "turn on a
+// tracked engine" guard (a 4-id list filtered its tracked list to empty).
+const { PLATFORM_IDS } = require('../config/aiTrackerEngines');
+const VALID_ENGINES = PLATFORM_IDS;
 
 /**
  * Why a prompt's engine list cannot be saved, or null when it can.

@@ -39,7 +39,6 @@
  */
 
 const Content = require('../models/Content');
-const UsageTracker = require('../models/UsageTracker');
 const UserUsageTracker = require('../models/UserUsageTracker');
 const tierService = require('./tierService');
 const workspaceQuotaService = require('./workspaceQuotaService');
@@ -81,7 +80,11 @@ function paidPlansStartAt() {
   return 'Paid plans include more articles every month.';
 }
 
-/** Rebuild the incrementQuota argument with CURRENT periods. */
+/**
+ * Rebuild the incrementQuota argument with CURRENT periods. The org period here
+ * is the calendar month; claimArticleSlot swaps in the billing-cycle key
+ * (tierService.getArticlePeriod) before it counts.
+ */
 function tierQuotaFromCtx(ctx) {
   if (!ctx) return null;
   const q = {
@@ -112,9 +115,10 @@ async function _orgRoom(ctx) {
     const limit = config?.maxArticlesPerMonth;
     if (limit == null) return { ok: true };
     const limitType = config?.articleLimitType || 'monthly';
+    // Money review: a paid org's monthly count follows its billing cycle.
     const used = (limitType === 'lifetime' && ctx.userId)
       ? await UserUsageTracker.getCount(ctx.userId, COUNTER_KEY)
-      : await UsageTracker.getCount(ctx.orgId, COUNTER_KEY, tierService.getPeriod(limitType));
+      : await tierService.getArticleCount(ctx.orgId, await tierService.getArticlePeriod(ctx.orgId, limitType));
     if (used >= limit) {
       // P17: a withheld Free bundle says why the allowance is 0.
       const withheld = freeBundle.isWithheldLimit(config, 'maxArticlesPerMonth');
@@ -249,6 +253,9 @@ async function claimArticleSlot(content, { enforce = true } = {}) {
   }
   try {
     const q = tierQuotaFromCtx(ctx);
+    // Money review: the monthly org count lands on the billing-cycle key
+    // (the same key _orgRoom and checkArticleAllowance read).
+    if (q && q.period && q.period !== 'lifetime') q.period = await tierService.getArticlePeriod(ctx.orgId, 'monthly');
     if (q && reserved) {
       // The workspace side is already counted by the reservation.
       delete q.workspaceId;

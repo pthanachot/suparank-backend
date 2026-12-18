@@ -1253,9 +1253,17 @@ async function convertTrial(sub, stripeSub, subItem) {
     console.error(`[credits] Trial conversion grant failed for org=${orgId}:`, err.message);
   }
   try {
+    // Money review: the paid article counter follows the billing cycle, so
+    // the first paid cycle (anchored on the conversion) starts on a fresh key
+    // and a late-month conversion no longer gets a second allowance on the
+    // 1st. Zero both that key and the calendar month (rows counted before
+    // the cycle keys, read during the release month; see tierService).
     const now = new Date();
-    const period = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-    await UsageTracker.updateOne({ organizationId: orgId, period }, { $set: { articlesCreated: 0 } });
+    const calendar = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const cycle = await require('../services/tierService').getArticlePeriod(orgId, 'monthly', now);
+    for (const period of new Set([calendar, cycle])) {
+      await UsageTracker.updateOne({ organizationId: orgId, period }, { $set: { articlesCreated: 0 } });
+    }
   } catch (err) {
     console.error(`[usage] Trial conversion article reset failed for org=${orgId}:`, err.message);
   }

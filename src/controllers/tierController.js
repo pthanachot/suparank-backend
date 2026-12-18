@@ -195,8 +195,23 @@ const getTierInfo = async (req, res) => {
     // raw extraSeats count, which would mis-render as a finite cap.
     const seatsLimit = config.maxSeats != null ? config.maxSeats + extraSeats : null;
 
+    // Money review: a paid org's monthly article count follows its billing
+    // cycle, the same key the article gates read (tierService.getArticlePeriod).
+    const articlesEntry = usageEntry('articlesCreated', 'maxArticlesPerMonth', 'articleLimitType');
+    if (articlesEntry.limitType !== 'lifetime') {
+      try {
+        const articlePeriod = await tierService.getArticlePeriod(orgId, 'monthly', now);
+        if (tierService.isCyclePeriod(articlePeriod)) {
+          articlesEntry.used = await tierService.getArticleCount(orgId, articlePeriod);
+          articlesEntry.period = articlePeriod;
+        }
+      } catch (err) {
+        console.error('[tier-info] article cycle usage failed (calendar month shown):', err.message);
+      }
+    }
+
     const usage = {
-      articlesCreated: usageEntry('articlesCreated', 'maxArticlesPerMonth', 'articleLimitType'),
+      articlesCreated: articlesEntry,
       keywordSearches: usageEntry('keywordSearches', 'maxKeywordLookupsPerMonth', 'keywordLimitType'),
       auditsRun: usageEntry('auditsRun', 'maxAuditsPerMonth', 'auditLimitType'),
       aiTrackerPromptsCreated: usageEntry('aiTrackerPromptsCreated', 'maxAiTrackerPromptsPerMonth', 'aiTrackerPromptLimitType'),

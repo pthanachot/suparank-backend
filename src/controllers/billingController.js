@@ -1540,11 +1540,20 @@ const changePlan = async (req, res) => {
     if (direction === 'upgrade') {
       // Charged now, applied only once paid (PAY_NOW_PENDING). Pending updates
       // cannot delete an item, so an upgrade that drops one fails hard instead.
+      //
+      // Money review: an upgrade starts a NEW billing cycle
+      // (billing_cycle_anchor 'now'). The customer pays the full new month
+      // minus a credit for the unused old time, which matches what the
+      // webhook grants (a full cycle of credits) and the article counter,
+      // keyed to the billing cycle (tierService.getArticlePeriod). Keeping
+      // the old anchor sold a full month of the higher plan's 0-credit
+      // articles for a prorated few dollars a day before renewal.
       const dropsItem = updateItems.some((it) => it.deleted);
       let updated;
       try {
         updated = await stripe.subscriptions.update(sub.stripeSubscriptionId, {
           items: updateItems,
+          billing_cycle_anchor: 'now',
           proration_behavior: 'always_invoice',
           payment_behavior: dropsItem ? PAY_NOW_STRICT : PAY_NOW_PENDING,
           expand: ['latest_invoice'],
@@ -1594,7 +1603,7 @@ const changePlan = async (req, res) => {
       effectiveAt,
       dropped,
       message: direction === 'upgrade'
-        ? 'Your plan changed. We charged the difference to your card.'
+        ? 'Your plan changed. Your new billing month starts today. We charged the new plan, less the unused time on your old plan.'
         : 'Your plan changes at the end of this billing period.',
     });
   } catch (error) {

@@ -140,10 +140,17 @@ function requireQuota(counterKey, tierLimitKey, tierLimitTypeKey) {
       // a resource does NOT free a creation slot. On tier change (downgrade),
       // downgradeService resets the lifetime counter to match unlocked counts.
       const isUserLevel = limitType === 'lifetime' && req.user?.userId;
-      const period = tierService.getPeriod(limitType);
+      // Money review: a paid org's monthly ARTICLE count follows its billing
+      // cycle (tierService.getArticlePeriod); other counters keep the month.
+      const articleCounter = counterKey === 'articlesCreated' && !isUserLevel;
+      const period = articleCounter
+        ? await tierService.getArticlePeriod(orgId, limitType)
+        : tierService.getPeriod(limitType);
       const used = isUserLevel
         ? await UserUsageTracker.getCount(req.user.userId, counterKey)
-        : await UsageTracker.getCount(orgId, counterKey, period);
+        : articleCounter
+          ? await tierService.getArticleCount(orgId, period)
+          : await UsageTracker.getCount(orgId, counterKey, period);
 
       if (used >= limit) {
         denyTelemetry(req, { action: counterKey, tier, quotaSource, limitKey: tierLimitKey, limitType, orgId });

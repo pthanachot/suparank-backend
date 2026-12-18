@@ -1209,7 +1209,8 @@ async function checkArticleAllowance(req, content) {
   const config = tier === 'free' ? await freeBundle.applyToFreeConfig(orgConfig, { req }) : orgConfig;
   const limit = config?.maxArticlesPerMonth;
   const limitType = config?.articleLimitType || 'monthly';
-  const period = tierService.getPeriod(limitType);
+  // Money review: a paid org's monthly article count follows its billing cycle.
+  const period = await tierService.getArticlePeriod(orgId, limitType);
   const isUserLevel = !!(limitType === 'lifetime' && req.user?.userId);
   const quotaCtx = { orgId, userId: req.user?.userId, counterKey: 'articlesCreated', period, isUserLevel };
 
@@ -1220,7 +1221,7 @@ async function checkArticleAllowance(req, content) {
 
   const used = isUserLevel
     ? await UserUsageTracker.getCount(req.user.userId, 'articlesCreated')
-    : await UsageTracker.getCount(orgId, 'articlesCreated', period);
+    : await tierService.getArticleCount(orgId, period);
 
   if (used >= limit) {
     const isFree = tier === 'free';

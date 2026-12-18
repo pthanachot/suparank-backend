@@ -511,6 +511,7 @@ describe('P10 change plan in-app', () => {
     assert.equal(r.body.direction, 'upgrade');
     const u = S.subUpdates[0].p;
     assert.equal(u.proration_behavior, 'always_invoice');
+    assert.equal(u.billing_cycle_anchor, 'now', 'money review: an upgrade starts a new billing cycle');
     assert.equal(u.payment_behavior, 'pending_if_incomplete', 'applied only once the proration is paid');
     assert.deepEqual(u.expand, ['latest_invoice']);
     assert.equal(u.metadata, undefined, 'metadata goes in its own call');
@@ -629,6 +630,42 @@ describe('P10 change plan in-app', () => {
     });
     const granted = await Credit.findOne({ organizationId: paid.org._id }).lean();
     assert.ok((granted?.subscriptionCredits || 0) > 0, 'a paid plan change grants credits');
+  });
+
+  test('money review: an upgrade one day before renewal pays for and gets a full new cycle, never a cheap full month of articles', async () => {
+    const { user, org } = await owner();
+    // Standard, renewing tomorrow, 10 of 10 articles used this cycle.
+    const sub = await paidSub(org, {
+      planId: 'standard-monthly',
+      currentPeriodStart: new Date(Date.now() - 29 * DAY),
+      currentPeriodEnd: new Date(Date.now() + 1 * DAY),
+    });
+    const oldPeriod = await tierService.getArticlePeriod(org._id, 'monthly');
+    await UsageTracker.increment(org._id, 'articlesCreated', oldPeriod, 10);
+    S.retrieve = () => stripeSubOf(sub, { items: [{ id: 'si_plan', price: { id: P('standard-monthly') }, quantity: 1 }] });
+    const r = await run(billingController.changePlan, asOwner(user, { body: { orgId: String(org._id), plan: 'agency', interval: 'month' } }));
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(S.subUpdates[0].p.billing_cycle_anchor, 'now', 'Stripe bills the full Agency month minus the unused Standard day');
+
+    // Stripe's update event: the period now starts today.
+    const now = Math.floor(Date.now() / 1000);
+    await hook({
+      type: 'customer.subscription.updated',
+      data: { object: stripeSubOf(sub, {
+        items: [{ id: 'si_plan', price: { id: P('agency-monthly') }, quantity: 1, current_period_start: now, current_period_end: now + 30 * 86400 }],
+        extra: { current_period_start: now, current_period_end: now + 30 * 86400 },
+      }) },
+    });
+    const row = await Subscription.findById(sub._id).lean();
+    assert.equal(row.planId, 'agency-monthly');
+    // The article allowance belongs to the new, fully paid cycle.
+    const newPeriod = await tierService.getArticlePeriod(org._id, 'monthly');
+    assert.notEqual(newPeriod, oldPeriod);
+    const { config } = await tierService.getOrgTierConfig(org._id);
+    assert.equal(config.maxArticlesPerMonth, 150);
+    // A full cycle of credits (the webhook prorates over the cycle that just started).
+    const credit = await Credit.findOne({ organizationId: org._id }).lean();
+    assert.ok(credit.subscriptionCredits >= config.creditsPerMonth - 1, `full grant, got ${credit.subscriptionCredits}`);
   });
 
   test('downgrade Agency -> Pro at the period end by schedule; the extra-client item is dropped in the next phase', async () => {

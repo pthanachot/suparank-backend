@@ -134,7 +134,7 @@ function isPaidSubscription(sub, now = new Date()) {
 }
 
 // The subscription fields the overlay (K2) reads; they ride on the tier read.
-const SUBSNAP_FIELDS = 'planId status purchasedExtraClients trialStartedAt trialEndsAt trialConvertedAt currentPeriodEnd';
+const SUBSNAP_FIELDS = 'planId status purchasedExtraClients trialStartedAt trialEndsAt trialConvertedAt currentPeriodStart currentPeriodEnd';
 
 // ─── Tier resolution ────────────────────────────────────────────
 
@@ -312,6 +312,69 @@ function getPeriod(limitType) {
   return `${y}-${m}`;
 }
 
+// ─── Article counter period (money review) ──────────────────────
+//
+// Articles cost 0 credits since P15, so the monthly article counter is the only
+// thing that meters them. It used the calendar month while the subscription
+// renews on its billing anchor, so a subscriber who started on the 25th got a
+// full allowance for the 25th to the 31st and another on the 1st (and an
+// upgrade near the renewal bought a full month of the higher plan's articles
+// for a few prorated dollars). A paid org's MONTHLY article counter is now
+// keyed to its billing cycle, the same monthly cycle credits use (BIL-12):
+// creditService.billingCycle(resolveBillingAnchor(start, end), now).key,
+// "cYYYY-MM-DD". Orgs without a subscription anchor keep the calendar key.
+//
+// Transition: rows counted before this change sit on the calendar key. The
+// read adds the current calendar month's count to the cycle count, so the
+// release month behaves exactly as before (old count + new count) and from
+// the next calendar month on only the cycle counts (subscribed orgs no longer
+// write the calendar key). Never stricter than the calendar rule.
+
+const ARTICLE_COUNTER = 'articlesCreated';
+
+/** True for a billing-cycle period key ("cYYYY-MM-DD"). */
+function isCyclePeriod(period) {
+  return typeof period === 'string' && /^c\d{4}-\d{2}-\d{2}$/.test(period);
+}
+
+/**
+ * The period key of an org's article counter for `limitType`.
+ * Lifetime stays 'lifetime'; monthly is the billing-cycle key when the org's
+ * paid subscription has an anchor, else the calendar month. Never throws.
+ */
+async function getArticlePeriod(orgId, limitType = 'monthly', now = new Date()) {
+  if (limitType === 'lifetime') return 'lifetime';
+  if (!orgId) return getPeriod('monthly');
+  try {
+    let sub = _get(`subsnap:${orgId}`);
+    if (sub === undefined) {
+      // Unit tests that fake the models (no DB) must not buffer on a read.
+      if (require('mongoose').connection.readyState !== 1) return getPeriod('monthly');
+      await getOrgTier(orgId); // fills the subsnap cache (one read, shared)
+      sub = _get(`subsnap:${orgId}`);
+    }
+    if (sub && sub.currentPeriodStart) {
+      const creditService = require('./creditService');
+      const anchor = creditService.resolveBillingAnchor(sub.currentPeriodStart, sub.currentPeriodEnd);
+      if (anchor) return creditService.billingCycle(anchor, now).key;
+    }
+  } catch (err) {
+    console.error('[tierService] article period lookup failed (calendar month used):', err.message);
+  }
+  return getPeriod('monthly');
+}
+
+/**
+ * The org's article count for a period from getArticlePeriod. A cycle key
+ * also counts the current calendar month (see the transition note above).
+ */
+async function getArticleCount(orgId, period) {
+  const used = await UsageTracker.getCount(orgId, ARTICLE_COUNTER, period);
+  if (!isCyclePeriod(period)) return used;
+  const legacy = await UsageTracker.getCount(orgId, ARTICLE_COUNTER, getPeriod('monthly'));
+  return (Number(used) || 0) + (Number(legacy) || 0);
+}
+
 /**
  * Increment the correct usage tracker based on tierQuota context.
  *
@@ -461,6 +524,9 @@ module.exports = {
   getOrgTierConfig,
   buildEffectiveConfig,
   getPeriod,
+  getArticlePeriod,
+  getArticleCount,
+  isCyclePeriod,
   incrementQuota,
   decrementQuota,
   reserveQuota,

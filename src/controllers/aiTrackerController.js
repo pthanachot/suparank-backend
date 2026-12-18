@@ -39,6 +39,8 @@ const notificationService = require('../services/notificationService');
 const { applyCustomTemplate } = require('./emailPortalController');
 // UX pass (manage lane): prompt engine guard and subject-only suggestion rules.
 const promptRules = require('../services/aiTrackerPromptRules');
+// px/SPEC.md T1: the org's active-prompt pool (count + write under orgLock).
+const promptCapacity = require('../services/trackerPromptCapacity');
 
 // ─── Dev time scale (accelerate frequencies for testing, 1 = real time) ───
 // Set via POST /api/dev/set-time-scale { scale: 200 }
@@ -502,6 +504,8 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       frequency: p.frequency,
       active: p.active,
       locked: p.locked || false,
+      // px/SPEC.md T1: "Paused: plan limit" (plan) vs a user pause.
+      pausedBy: p.pausedBy || null,
       suggestions: generatePromptSuggestions(null, null),
       trendHistory: [],
       competitors: [],
@@ -736,6 +740,8 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       frequency: p.frequency,
       active: p.active,
       locked: p.locked || false,
+      // px/SPEC.md T1: "Paused: plan limit" (plan) vs a user pause.
+      pausedBy: p.pausedBy || null,
       suggestions: generatePromptSuggestions(scanResult, prevResult),
       // UX audit (D2): null = not scored at that point (every answer named
       // the brand only as the subject); 0 still means no answer yet.
@@ -3323,6 +3329,69 @@ async function scheduleNewPromptScan(trackerId, tierInfo) {
 }
 
 /**
+ * px/SPEC.md T1: one prompt update ($set `update`) under the org's
+ * active-prompt pool, shared by updatePrompt and updateMonitorPrompt. The
+ * prompt is read INSIDE the pool lock, so the delta is exact:
+ *  - a resume adds the prompt's units, a cadence increase the difference;
+ *    a 429 (QUOTA_EXCEEDED, limitKey maxAiTrackerDailyPrompts) when it does
+ *    not fit. A pause or a cadence decrease always passes.
+ *  - a pause records pausedBy 'user' (reconcile never resumes those); a
+ *    resume clears pausedBy/pausedAt.
+ *  - a user-set cadence clears cadenceBeforeClamp.
+ *  - resuming a Daily prompt on a weekly-only plan resumes it as Weekly
+ *    (the Daily gate only ran when a cadence was written).
+ * → { doc } (doc null = not found) or { denied: { status, body } }
+ */
+async function applyCappedPromptUpdate(req, workspace, tracker, promptId, update, tierInfo = null) {
+  const filter = { _id: promptId, trackerId: tracker._id };
+  let set = null;
+  const delta = async (cap) => {
+    const before = await AiTrackerPrompt.findOne(filter).select('active frequency locked pausedBy').lean();
+    if (!before) return 0;
+    set = { ...update };
+    const wasPaused = before.active === false;
+    if (update.active === false && (!wasPaused || before.pausedBy !== 'user')) {
+      set.pausedBy = 'user';
+      set.pausedAt = new Date();
+    } else if (update.active === true && wasPaused) {
+      set.pausedBy = null;
+      set.pausedAt = null;
+    }
+    if (update.frequency !== undefined) set.cadenceBeforeClamp = null;
+    if (cap && !cap.dailyAllowed && update.active === true && wasPaused
+        && update.frequency === undefined && before.frequency === 'Daily') {
+      set.frequency = 'Weekly';
+      set.cadenceBeforeClamp = 'Daily';
+    }
+    return promptCapacity.updateDelta(before, {
+      active: set.active !== undefined ? set.active : before.active,
+      frequency: set.frequency !== undefined ? set.frequency : before.frequency,
+      locked: before.locked,
+    });
+  };
+  const out = await promptCapacity.withCapacity(workspace.organizationId, delta, async () => {
+    if (!set) return null;
+    return AiTrackerPrompt.findOneAndUpdate(filter, { $set: set }, { new: true });
+  }, { tierInfo, req, action: 'aiTrackerPromptUpdate' });
+  if (!out.ok) return { denied: { status: out.status, body: out.body } };
+  return { doc: out.value };
+}
+
+/**
+ * px/SPEC.md T1 (G2): setup and createMonitor insert many prompts at once and
+ * never checked the per-monitor cap. → 429 body or null.
+ */
+function perMonitorCapDeny(tierInfo, count) {
+  const cap = tierInfo?.config?.maxAiTrackerPromptsPerMonitor;
+  if (cap == null || count <= cap) return null;
+  return {
+    error: `Your ${tierInfo.tier} plan allows up to ${cap} active prompts per monitor`,
+    code: 'PROMPT_CAP_REACHED',
+    quota: { limit: cap, used: 0, requested: count, tier: tierInfo.tier, limitKey: 'maxAiTrackerPromptsPerMonitor' },
+  };
+}
+
+/**
  * The dashboard's carry-forward anchor: the oldest lastScannedAt among the
  * active, unlocked prompts, clamped to 90 days (F18-03), or null. Shared with
  * getScanDetails (Retest 3, T10) so both read the same scans.
@@ -3963,8 +4032,10 @@ const setup = async (req, res) => {
     const validPlatformIds = PLATFORM_DISPLAY.map((p) => p.platformId);
     let selectedPlatforms = validPlatformIds; // default: all
     const orgId = workspace.organizationId;
+    let tierInfo = null; // px/SPEC.md T1: reused by the pool check below
     if (orgId) {
-      const { config, tier } = await tierService.getOrgTierConfig(orgId);
+      tierInfo = await tierService.getOrgTierConfig(orgId);
+      const { config, tier } = tierInfo;
 
       // Check monitor count limit (per workspace, tier from org)
       if (config?.maxAiTrackerMonitors != null) {
@@ -3980,6 +4051,9 @@ const setup = async (req, res) => {
 
       // Check prompt quota (atomic: increment first, rollback if over)
       const promptCount = prompts.filter((p) => typeof p === 'string' && p.trim()).length;
+      // px/SPEC.md T1 (G2): the per-monitor cap, before any counter moves.
+      const perMonitorDeny = perMonitorCapDeny(tierInfo, promptCount);
+      if (perMonitorDeny) return res.status(429).json(perMonitorDeny);
       if (config?.maxAiTrackerPromptsPerMonth != null && promptCount > 0) {
         const limitType = config.aiTrackerPromptLimitType || 'monthly';
         let newTotal;
@@ -4102,58 +4176,74 @@ const setup = async (req, res) => {
     // nextScanAt is set to now so that if the fire-and-forget first scan
     // crashes before reaching B13 (which sets nextScanAt), the next cron
     // tick still selects this tracker for recovery.
+    // px/SPEC.md T1: the tracker and its prompts (Weekly, 1 unit each) are
+    // created inside the org's active-prompt pool lock (withCapacity).
     let tracker;
-    try {
-      tracker = await AiTracker.create({
-        workspaceId: workspace._id,
-        name: monitorName,
-        domain: domain.trim(),
-        defaultModels: selectedPlatforms,
-        scanStatus: 'pending',
-        nextScanAt: new Date(),
-      });
-    } catch (createErr) {
-      // F1-06: roll back the prompt-quota increment on any tracker create failure.
-      if (promptQuotaRollback) await promptQuotaRollback();
-      if (createErr.code === 11000) {
-        return res.status(409).json({ error: 'A monitor with this name already exists. Please choose a different name.' });
-      }
-      throw createErr;
-    }
-
-    // Create prompts.
-    // F1-05: if prompt insertion fails (non-11000), the tracker was already
-    // created — clean it up so we don't leave an orphan with zero prompts
-    // that the user can't recover from. Also roll back the quota increment.
-    // Wave 1 (§4c-2): prompts the user accepted from AI suggestions carry
-    // source 'suggested' — the frontend sends suggestedPrompts alongside
-    // prompts (wired in Wave 3); absent → everything defaults 'manual'.
-    const suggestedSet = new Set(
-      (Array.isArray(req.body.suggestedPrompts) ? req.body.suggestedPrompts : [])
-        .filter((p) => typeof p === 'string')
-        .map((p) => p.trim()),
-    );
-    const promptDocs = prompts
-      .filter((p) => typeof p === 'string' && p.trim())
-      .map((p) => ({
-        trackerId: tracker._id,
-        prompt: p.trim(),
-        // QA M4: the engines picked for this monitor, like Add Prompts stores
-        // (the schema default listed all four whatever was picked).
-        models: selectedPlatforms,
-        source: suggestedSet.has(p.trim()) ? 'suggested' : 'manual',
-      }));
-    if (promptDocs.length > 0) {
+    const newPromptCount = prompts.filter((p) => typeof p === 'string' && p.trim()).length;
+    const createTrackerAndPrompts = async () => {
       try {
-        await AiTrackerPrompt.insertMany(promptDocs, { ordered: false });
-      } catch (insertErr) {
-        if (insertErr.code !== 11000) {
-          await AiTracker.deleteOne({ _id: tracker._id }).catch((e) =>
-            console.error('[ai-tracker-setup] orphan tracker cleanup failed:', e.message));
-          if (promptQuotaRollback) await promptQuotaRollback();
-          throw insertErr;
+        tracker = await AiTracker.create({
+          workspaceId: workspace._id,
+          name: monitorName,
+          domain: domain.trim(),
+          defaultModels: selectedPlatforms,
+          scanStatus: 'pending',
+          nextScanAt: new Date(),
+        });
+      } catch (createErr) {
+        // F1-06: roll back the prompt-quota increment on any tracker create failure.
+        if (promptQuotaRollback) await promptQuotaRollback();
+        if (createErr.code === 11000) return { nameConflict: true };
+        throw createErr;
+      }
+
+      // Create prompts.
+      // F1-05: if prompt insertion fails (non-11000), the tracker was already
+      // created — clean it up so we don't leave an orphan with zero prompts
+      // that the user can't recover from. Also roll back the quota increment.
+      // Wave 1 (§4c-2): prompts the user accepted from AI suggestions carry
+      // source 'suggested' — the frontend sends suggestedPrompts alongside
+      // prompts (wired in Wave 3); absent → everything defaults 'manual'.
+      const suggestedSet = new Set(
+        (Array.isArray(req.body.suggestedPrompts) ? req.body.suggestedPrompts : [])
+          .filter((p) => typeof p === 'string')
+          .map((p) => p.trim()),
+      );
+      const promptDocs = prompts
+        .filter((p) => typeof p === 'string' && p.trim())
+        .map((p) => ({
+          trackerId: tracker._id,
+          prompt: p.trim(),
+          // QA M4: the engines picked for this monitor, like Add Prompts stores
+          // (the schema default listed all four whatever was picked).
+          models: selectedPlatforms,
+          source: suggestedSet.has(p.trim()) ? 'suggested' : 'manual',
+          // px/SPEC.md T1: plan origin like addPrompt (was always the 'free' default).
+          createdOnPlan: tierInfo && tierInfo.tier !== 'free' ? 'paid' : 'free',
+        }));
+      if (promptDocs.length > 0) {
+        try {
+          await AiTrackerPrompt.insertMany(promptDocs, { ordered: false });
+        } catch (insertErr) {
+          if (insertErr.code !== 11000) {
+            await AiTracker.deleteOne({ _id: tracker._id }).catch((e) =>
+              console.error('[ai-tracker-setup] orphan tracker cleanup failed:', e.message));
+            if (promptQuotaRollback) await promptQuotaRollback();
+            throw insertErr;
+          }
         }
       }
+      return {};
+    };
+    const capped = await promptCapacity.withCapacity(orgId, newPromptCount, createTrackerAndPrompts, {
+      tierInfo, req, action: 'aiTrackerSetup',
+    });
+    if (!capped.ok) {
+      if (promptQuotaRollback) await promptQuotaRollback();
+      return res.status(capped.status).json(capped.body);
+    }
+    if (capped.value?.nameConflict) {
+      return res.status(409).json({ error: 'A monitor with this name already exists. Please choose a different name.' });
     }
 
     // Usage already incremented atomically above (no separate increment needed)
@@ -4458,7 +4548,7 @@ const addPrompt = async (req, res) => {
       return res.status(400).json({ error: `Invalid frequency. Must be one of: ${VALID_FREQUENCIES.join(', ')}` });
     }
     if (frequency === 'Daily' && !(await isDailyFrequencyAllowed(workspace))) {
-      return res.status(403).json({ error: 'Daily frequency requires a Professional or Agency plan' });
+      return res.status(403).json({ error: 'Daily checks need the Pro or Agency plan.', code: 'DAILY_NOT_ON_PLAN' });
     }
 
     // Check duplicate — block if prompt already exists (active or inactive)
@@ -4516,13 +4606,21 @@ const addPrompt = async (req, res) => {
       createdOnPlan = tierInfo.tier === 'free' ? 'free' : 'paid';
     }
 
-    const doc = await AiTrackerPrompt.create({
-      trackerId: tracker._id,
-      prompt: prompt.trim(),
-      ...(sanitizedModels && sanitizedModels.length > 0 ? { models: sanitizedModels } : {}),
-      ...(frequency ? { frequency } : {}),
-      createdOnPlan,
-    });
+    // px/SPEC.md T1: count + create under the org's active-prompt pool lock.
+    const capped = await promptCapacity.withCapacity(
+      workspace.organizationId,
+      promptCapacity.unitsOf(frequency || 'Weekly'),
+      () => AiTrackerPrompt.create({
+        trackerId: tracker._id,
+        prompt: prompt.trim(),
+        ...(sanitizedModels && sanitizedModels.length > 0 ? { models: sanitizedModels } : {}),
+        ...(frequency ? { frequency } : {}),
+        createdOnPlan,
+      }),
+      { tierInfo, req, action: 'aiTrackerPromptsCreated' },
+    );
+    if (!capped.ok) return res.status(capped.status).json(capped.body);
+    const doc = capped.value;
 
     // Track prompt creation against tier quota
     if (req.tierQuota) {
@@ -4605,7 +4703,7 @@ const updatePrompt = async (req, res) => {
         return res.status(400).json({ error: `Invalid frequency. Must be one of: ${VALID_FREQUENCIES.join(', ')}` });
       }
       if (frequency === 'Daily' && !(await isDailyFrequencyAllowed(workspace))) {
-        return res.status(403).json({ error: 'Daily frequency requires a Professional or Agency plan' });
+        return res.status(403).json({ error: 'Daily checks need the Pro or Agency plan.', code: 'DAILY_NOT_ON_PLAN' });
       }
       update.frequency = frequency;
     }
@@ -4666,11 +4764,11 @@ const updatePrompt = async (req, res) => {
       }
     }
 
-    const doc = await AiTrackerPrompt.findOneAndUpdate(
-      { _id: promptId, trackerId: tracker._id },
-      { $set: update },
-      { new: true }
-    );
+    // px/SPEC.md T1: resume / cadence increase checked against the org's
+    // active-prompt pool, read and written under its lock.
+    const applied = await applyCappedPromptUpdate(req, workspace, tracker, promptId, update, resumedTierInfo);
+    if (applied.denied) return res.status(applied.denied.status).json(applied.denied.body);
+    const doc = applied.doc;
 
     if (!doc) {
       return res.status(404).json({ error: 'Prompt not found' });
@@ -4712,6 +4810,7 @@ const updatePrompt = async (req, res) => {
       models: doc.models,
       frequency: doc.frequency,
       active: doc.active,
+      pausedBy: doc.pausedBy || null,
     });
   } catch (err) {
     console.error('updatePrompt error:', err.message);
@@ -5071,15 +5170,32 @@ const bulkUpdatePrompts = async (req, res) => {
       }
     }
 
-    const result = await AiTrackerPrompt.updateMany(
-      {
-        _id: { $in: uniqueIds },
-        trackerId: tracker._id,
-        locked: { $ne: true },
-        active: active ? false : { $ne: false },
-      },
-      { $set: { active } },
-    );
+    // px/SPEC.md T1: a bulk resume adds the units of every prompt it resumes
+    // and is refused whole (429) when they do not all fit. A pause records
+    // pausedBy 'user'. On a weekly-only plan a resumed Daily prompt comes
+    // back Weekly.
+    const filter = {
+      _id: { $in: uniqueIds },
+      trackerId: tracker._id,
+      locked: { $ne: true },
+      active: active ? false : { $ne: false },
+    };
+    const capped = await promptCapacity.withCapacity(workspace.organizationId, async (cap) => {
+      if (!active) return 0;
+      const resuming = await AiTrackerPrompt.find(filter).select('frequency').lean();
+      const weeklyOnly = cap && !cap.dailyAllowed;
+      return resuming.reduce((s, p) => s + promptCapacity.unitsOf(weeklyOnly ? 'Weekly' : p.frequency), 0);
+    }, async (cap) => {
+      if (!active) {
+        return AiTrackerPrompt.updateMany(filter, { $set: { active: false, pausedBy: 'user', pausedAt: new Date() } });
+      }
+      if (cap && !cap.dailyAllowed) {
+        await AiTrackerPrompt.updateMany({ ...filter, frequency: 'Daily' }, { $set: { frequency: 'Weekly', cadenceBeforeClamp: 'Daily' } });
+      }
+      return AiTrackerPrompt.updateMany(filter, { $set: { active: true, pausedBy: null, pausedAt: null } });
+    }, { tierInfo, req, action: 'aiTrackerPromptBulkResume' });
+    if (!capped.ok) return res.status(capped.status).json(capped.body);
+    const result = capped.value;
     const updated = result?.modifiedCount ?? 0;
     if (active && updated > 0) await scheduleNewPromptScan(tracker._id, tierInfo);
     res.json({ updated });
@@ -5414,8 +5530,10 @@ const createMonitor = async (req, res) => {
     const validPlatformIds = PLATFORM_DISPLAY.map((p) => p.platformId);
     let selectedPlatforms = validPlatformIds; // default: all
     const orgId = workspace.organizationId;
+    let tierInfo = null; // px/SPEC.md T1: reused by the pool check below
     if (orgId) {
-      const { config, tier } = await tierService.getOrgTierConfig(orgId);
+      tierInfo = await tierService.getOrgTierConfig(orgId);
+      const { config, tier } = tierInfo;
 
       // Check monitor count limit (per workspace, tier from org)
       if (config?.maxAiTrackerMonitors != null) {
@@ -5431,6 +5549,9 @@ const createMonitor = async (req, res) => {
 
       // Check prompt quota (atomic: increment first, rollback if over)
       const promptCount = prompts.filter((p) => typeof p === 'string' && p.trim()).length;
+      // px/SPEC.md T1 (G2): the per-monitor cap, before any counter moves.
+      const perMonitorDeny = perMonitorCapDeny(tierInfo, promptCount);
+      if (perMonitorDeny) return res.status(429).json(perMonitorDeny);
       if (config?.maxAiTrackerPromptsPerMonth != null && promptCount > 0) {
         const limitType = config.aiTrackerPromptLimitType || 'monthly';
         let newTotal;
@@ -5553,59 +5674,77 @@ const createMonitor = async (req, res) => {
     // Create tracker.
     // nextScanAt set to now so a first-scan crash leaves the tracker still
     // visible to the cron sweep (F4-24 mitigation).
+    // px/SPEC.md T1: the tracker and its prompts (Weekly, 1 unit each) are
+    // created inside the org's active-prompt pool lock (withCapacity).
     let tracker;
-    try {
-      console.log(`[createMonitor] creating tracker: workspace=${workspace._id}, name="${monitorName}", domain="${domain.trim()}"`);
-      tracker = await AiTracker.create({
-        workspaceId: workspace._id,
-        name: monitorName,
-        domain: domain.trim(),
-        defaultModels: selectedPlatforms,
-        scanStatus: 'pending',
-        nextScanAt: new Date(),
-      });
-      console.log(`[createMonitor] created successfully: _id=${tracker._id}`);
-    } catch (createErr) {
-      console.error(`[createMonitor] create error: code=${createErr.code}, message=${createErr.message}`);
-      if (promptQuotaRollback) await promptQuotaRollback();
-      if (createErr.code === 11000) {
-        // Log indexes to diagnose stale unique constraints
-        try { const idxs = await AiTracker.collection.indexes(); console.error('[createMonitor] collection indexes:', JSON.stringify(idxs)); } catch { /* diagnostics only */ }
-        return res.status(409).json({ error: 'A monitor with this name already exists. Please choose a different name.' });
-      }
-      throw createErr;
-    }
-
-    // Create prompts (F1-05: clean up orphan tracker + roll back quota on failure).
-    // Wave 1 (§4c-2): prompts the user accepted from AI suggestions carry
-    // source 'suggested' — the frontend sends suggestedPrompts alongside
-    // prompts (wired in Wave 3); absent → everything defaults 'manual'.
-    const suggestedSet = new Set(
-      (Array.isArray(req.body.suggestedPrompts) ? req.body.suggestedPrompts : [])
-        .filter((p) => typeof p === 'string')
-        .map((p) => p.trim()),
-    );
-    const promptDocs = prompts
-      .filter((p) => typeof p === 'string' && p.trim())
-      .map((p) => ({
-        trackerId: tracker._id,
-        prompt: p.trim(),
-        // QA M4: the engines picked for this monitor, like Add Prompts stores
-        // (the schema default listed all four whatever was picked).
-        models: selectedPlatforms,
-        source: suggestedSet.has(p.trim()) ? 'suggested' : 'manual',
-      }));
-    if (promptDocs.length > 0) {
+    const newPromptCount = prompts.filter((p) => typeof p === 'string' && p.trim()).length;
+    const createTrackerAndPrompts = async () => {
       try {
-        await AiTrackerPrompt.insertMany(promptDocs, { ordered: false });
-      } catch (insertErr) {
-        if (insertErr.code !== 11000) {
-          await AiTracker.deleteOne({ _id: tracker._id }).catch((e) =>
-            console.error('[createMonitor] orphan tracker cleanup failed:', e.message));
-          if (promptQuotaRollback) await promptQuotaRollback();
-          throw insertErr;
+        console.log(`[createMonitor] creating tracker: workspace=${workspace._id}, name="${monitorName}", domain="${domain.trim()}"`);
+        tracker = await AiTracker.create({
+          workspaceId: workspace._id,
+          name: monitorName,
+          domain: domain.trim(),
+          defaultModels: selectedPlatforms,
+          scanStatus: 'pending',
+          nextScanAt: new Date(),
+        });
+        console.log(`[createMonitor] created successfully: _id=${tracker._id}`);
+      } catch (createErr) {
+        console.error(`[createMonitor] create error: code=${createErr.code}, message=${createErr.message}`);
+        if (promptQuotaRollback) await promptQuotaRollback();
+        if (createErr.code === 11000) {
+          // Log indexes to diagnose stale unique constraints
+          try { const idxs = await AiTracker.collection.indexes(); console.error('[createMonitor] collection indexes:', JSON.stringify(idxs)); } catch { /* diagnostics only */ }
+          return { nameConflict: true };
+        }
+        throw createErr;
+      }
+
+      // Create prompts (F1-05: clean up orphan tracker + roll back quota on failure).
+      // Wave 1 (§4c-2): prompts the user accepted from AI suggestions carry
+      // source 'suggested' — the frontend sends suggestedPrompts alongside
+      // prompts (wired in Wave 3); absent → everything defaults 'manual'.
+      const suggestedSet = new Set(
+        (Array.isArray(req.body.suggestedPrompts) ? req.body.suggestedPrompts : [])
+          .filter((p) => typeof p === 'string')
+          .map((p) => p.trim()),
+      );
+      const promptDocs = prompts
+        .filter((p) => typeof p === 'string' && p.trim())
+        .map((p) => ({
+          trackerId: tracker._id,
+          prompt: p.trim(),
+          // QA M4: the engines picked for this monitor, like Add Prompts stores
+          // (the schema default listed all four whatever was picked).
+          models: selectedPlatforms,
+          source: suggestedSet.has(p.trim()) ? 'suggested' : 'manual',
+          // px/SPEC.md T1: plan origin like addPrompt (was always the 'free' default).
+          createdOnPlan: tierInfo && tierInfo.tier !== 'free' ? 'paid' : 'free',
+        }));
+      if (promptDocs.length > 0) {
+        try {
+          await AiTrackerPrompt.insertMany(promptDocs, { ordered: false });
+        } catch (insertErr) {
+          if (insertErr.code !== 11000) {
+            await AiTracker.deleteOne({ _id: tracker._id }).catch((e) =>
+              console.error('[createMonitor] orphan tracker cleanup failed:', e.message));
+            if (promptQuotaRollback) await promptQuotaRollback();
+            throw insertErr;
+          }
         }
       }
+      return {};
+    };
+    const capped = await promptCapacity.withCapacity(orgId, newPromptCount, createTrackerAndPrompts, {
+      tierInfo, req, action: 'aiTrackerCreateMonitor',
+    });
+    if (!capped.ok) {
+      if (promptQuotaRollback) await promptQuotaRollback();
+      return res.status(capped.status).json(capped.body);
+    }
+    if (capped.value?.nameConflict) {
+      return res.status(409).json({ error: 'A monitor with this name already exists. Please choose a different name.' });
     }
 
     // Usage already incremented atomically above (no separate increment needed)
@@ -5788,7 +5927,7 @@ const addMonitorPrompt = async (req, res) => {
       return res.status(400).json({ error: `Invalid frequency. Must be one of: ${VALID_FREQUENCIES.join(', ')}` });
     }
     if (frequency === 'Daily' && !(await isDailyFrequencyAllowed(workspace))) {
-      return res.status(403).json({ error: 'Daily frequency requires a Professional or Agency plan' });
+      return res.status(403).json({ error: 'Daily checks need the Pro or Agency plan.', code: 'DAILY_NOT_ON_PLAN' });
     }
 
     const existing = await AiTrackerPrompt.findOne({ trackerId: tracker._id, prompt: prompt.trim() });
@@ -5830,13 +5969,21 @@ const addMonitorPrompt = async (req, res) => {
       createdOnPlan = tierInfo.tier === 'free' ? 'free' : 'paid';
     }
 
-    const doc = await AiTrackerPrompt.create({
-      trackerId: tracker._id,
-      prompt: prompt.trim(),
-      ...(sanitizedModels && sanitizedModels.length > 0 ? { models: sanitizedModels } : {}),
-      ...(frequency ? { frequency } : {}),
-      createdOnPlan,
-    });
+    // px/SPEC.md T1: count + create under the org's active-prompt pool lock.
+    const capped = await promptCapacity.withCapacity(
+      workspace.organizationId,
+      promptCapacity.unitsOf(frequency || 'Weekly'),
+      () => AiTrackerPrompt.create({
+        trackerId: tracker._id,
+        prompt: prompt.trim(),
+        ...(sanitizedModels && sanitizedModels.length > 0 ? { models: sanitizedModels } : {}),
+        ...(frequency ? { frequency } : {}),
+        createdOnPlan,
+      }),
+      { tierInfo, req, action: 'aiTrackerPromptsCreated' },
+    );
+    if (!capped.ok) return res.status(capped.status).json(capped.body);
+    const doc = capped.value;
 
     // Track prompt creation against tier quota
     if (req.tierQuota) {
@@ -5883,7 +6030,7 @@ const updateMonitorPrompt = async (req, res) => {
         return res.status(400).json({ error: `Invalid frequency. Must be one of: ${VALID_FREQUENCIES.join(', ')}` });
       }
       if (frequency === 'Daily' && !(await isDailyFrequencyAllowed(workspace))) {
-        return res.status(403).json({ error: 'Daily frequency requires a Professional or Agency plan' });
+        return res.status(403).json({ error: 'Daily checks need the Pro or Agency plan.', code: 'DAILY_NOT_ON_PLAN' });
       }
       update.frequency = frequency;
     }
@@ -5945,11 +6092,11 @@ const updateMonitorPrompt = async (req, res) => {
       }
     }
 
-    const doc = await AiTrackerPrompt.findOneAndUpdate(
-      { _id: promptId, trackerId: tracker._id },
-      { $set: update },
-      { new: true }
-    );
+    // px/SPEC.md T1: resume / cadence increase checked against the org's
+    // active-prompt pool, read and written under its lock.
+    const applied = await applyCappedPromptUpdate(req, workspace, tracker, promptId, update, resumedTierInfo);
+    if (applied.denied) return res.status(applied.denied.status).json(applied.denied.body);
+    const doc = applied.doc;
 
     if (!doc) {
       return res.status(404).json({ error: 'Prompt not found' });
@@ -5979,7 +6126,7 @@ const updateMonitorPrompt = async (req, res) => {
       );
     }
 
-    res.json({ id: doc._id.toString(), prompt: doc.prompt, models: doc.models, frequency: doc.frequency, active: doc.active });
+    res.json({ id: doc._id.toString(), prompt: doc.prompt, models: doc.models, frequency: doc.frequency, active: doc.active, pausedBy: doc.pausedBy || null });
   } catch (err) {
     console.error('updateMonitorPrompt error:', err.message);
     res.status(500).json({ error: 'Failed to update prompt' });
@@ -6674,7 +6821,7 @@ const trackContentKeyword = async (req, res) => {
     // not. Missing → create. Paused (active:false) → reactivate. Locked by a
     // downgrade → cannot be reactivated here, reported back.
     const existing = tracker
-      ? await AiTrackerPrompt.find({ trackerId: tracker._id }).select('_id prompt active locked').lean()
+      ? await AiTrackerPrompt.find({ trackerId: tracker._id }).select('_id prompt active locked frequency').lean()
       : [];
     const byText = new Map();
     for (const p of existing || []) byText.set(normPrompt(p.prompt), p);
@@ -6735,56 +6882,75 @@ const trackContentKeyword = async (req, res) => {
       }
     }
 
-    if (!tracker) {
-      // Engines: setup's default (all, clamped to the tier). Name = domain.
-      // No forced first scan (that path bills): the cron's scheduled scan is free.
-      const platformIds = PLATFORM_DISPLAY.map((p) => p.platformId);
-      const maxPlatforms = tierConfig?.maxAiTrackerPlatforms ?? platformIds.length;
-      try {
-        const created = await AiTracker.create({
-          workspaceId: workspace._id,
-          name: newTrackerDomain,
-          domain: newTrackerDomain,
-          defaultModels: platformIds.slice(0, maxPlatforms),
-        });
-        tracker = { _id: created._id, scanStatus: created.scanStatus, nextScanAt: created.nextScanAt };
-      } catch (createErr) {
-        // A concurrent click created it ({workspaceId, name} is unique): use it.
-        if (createErr?.code !== 11000) throw createErr;
-        tracker = await AiTracker.findOne({ workspaceId: workspace._id, name: newTrackerDomain })
-          .select(TRACK_TRACKER_FIELDS).lean();
-        if (!tracker) throw createErr;
-      }
-    }
-
-    // createdOnPlan — same derivation as addPrompt (F5-01 semantics).
-    let createdOnPlan = 'free';
-    if (tierQuota?.isUserLevel) createdOnPlan = 'free';
-    else if (tierInfo) createdOnPlan = tierInfo.tier === 'free' ? 'free' : 'paid';
-
+    // px/SPEC.md T1 (G4): creates (Weekly, 1 unit each) and reactivations (at
+    // their cadence; Weekly on a weekly-only plan) are checked against the
+    // org's active-prompt pool and written under its lock. Reactivations were
+    // unmetered before.
+    const reactivateIds = toReactivate.map((d) => d._id);
     let created = 0;
-    for (const p of toCreate) {
-      try {
-        await AiTrackerPrompt.create({ trackerId: tracker._id, prompt: p, createdOnPlan });
-      } catch (createErr) {
-        // AI Search audit B8: E11000 on {trackerId, prompt} means a concurrent
-        // call created it. It exists now: link it, do not count it.
-        if (createErr?.code === 11000) continue;
-        throw createErr;
-      }
-      created += 1;
-      // One quota bump per prompt actually created.
-      if (tierQuota) await tierService.incrementQuota(tierQuota);
-    }
-
     let reactivated = 0;
-    if (toReactivate.length > 0) {
-      const r = await AiTrackerPrompt.updateMany(
-        { _id: { $in: toReactivate.map((d) => d._id) }, trackerId: tracker._id, active: false, locked: { $ne: true } },
-        { $set: { active: true } },
-      );
-      reactivated = r?.modifiedCount ?? 0;
-    }
+    const capped = await promptCapacity.withCapacity(orgId, async (cap) => {
+      let units = toCreate.length;
+      if (tracker && reactivateIds.length) {
+        const weeklyOnly = cap && !cap.dailyAllowed;
+        const docs = await AiTrackerPrompt.find({
+          _id: { $in: reactivateIds }, trackerId: tracker._id, active: false, locked: { $ne: true },
+        }).select('frequency').lean();
+        units += docs.reduce((s, d) => s + promptCapacity.unitsOf(weeklyOnly ? 'Weekly' : d.frequency), 0);
+      }
+      return units;
+    }, async (cap) => {
+      if (!tracker) {
+        // Engines: setup's default (all, clamped to the tier). Name = domain.
+        // No forced first scan (that path bills): the cron's scheduled scan is free.
+        const platformIds = PLATFORM_DISPLAY.map((p) => p.platformId);
+        const maxPlatforms = tierConfig?.maxAiTrackerPlatforms ?? platformIds.length;
+        try {
+          const createdTracker = await AiTracker.create({
+            workspaceId: workspace._id,
+            name: newTrackerDomain,
+            domain: newTrackerDomain,
+            defaultModels: platformIds.slice(0, maxPlatforms),
+          });
+          tracker = { _id: createdTracker._id, scanStatus: createdTracker.scanStatus, nextScanAt: createdTracker.nextScanAt };
+        } catch (createErr) {
+          // A concurrent click created it ({workspaceId, name} is unique): use it.
+          if (createErr?.code !== 11000) throw createErr;
+          tracker = await AiTracker.findOne({ workspaceId: workspace._id, name: newTrackerDomain })
+            .select(TRACK_TRACKER_FIELDS).lean();
+          if (!tracker) throw createErr;
+        }
+      }
+
+      // createdOnPlan — same derivation as addPrompt (F5-01 semantics).
+      let createdOnPlan = 'free';
+      if (tierQuota?.isUserLevel) createdOnPlan = 'free';
+      else if (tierInfo) createdOnPlan = tierInfo.tier === 'free' ? 'free' : 'paid';
+
+      for (const p of toCreate) {
+        try {
+          await AiTrackerPrompt.create({ trackerId: tracker._id, prompt: p, createdOnPlan });
+        } catch (createErr) {
+          // AI Search audit B8: E11000 on {trackerId, prompt} means a concurrent
+          // call created it. It exists now: link it, do not count it.
+          if (createErr?.code === 11000) continue;
+          throw createErr;
+        }
+        created += 1;
+        // One quota bump per prompt actually created.
+        if (tierQuota) await tierService.incrementQuota(tierQuota);
+      }
+
+      if (reactivateIds.length > 0) {
+        const reFilter = { _id: { $in: reactivateIds }, trackerId: tracker._id, active: false, locked: { $ne: true } };
+        if (cap && !cap.dailyAllowed) {
+          await AiTrackerPrompt.updateMany({ ...reFilter, frequency: 'Daily' }, { $set: { frequency: 'Weekly', cadenceBeforeClamp: 'Daily' } });
+        }
+        const r = await AiTrackerPrompt.updateMany(reFilter, { $set: { active: true, pausedBy: null, pausedAt: null } });
+        reactivated = r?.modifiedCount ?? 0;
+      }
+    }, { tierInfo, req, action: 'aiTrackerTrackKeyword' });
+    if (!capped.ok) return res.status(capped.status).json(capped.body);
 
     // Kick the scheduler (F19-04 idiom): idle/never-scanned trackers are not
     // selected by the cron until scanStatus is ready and nextScanAt is due.

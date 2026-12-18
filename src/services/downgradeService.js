@@ -577,6 +577,19 @@ async function applyLocksForOrg(orgId) {
 
   console.log(`[downgradeService] Applied locks for org ${orgId} (tier: ${config.tier || config.displayName})`);
 
+  // px/SPEC.md T1: clamp the AI Tracker active-prompt pool to the new plan
+  // (both directions), AFTER lockWorkspaces because locked workspaces drop
+  // out of the count. Paid tiers only: the Free path above is unchanged.
+  // Best effort: a failure here must not fail the lock pass (the 03:00 cron
+  // reconciles again before any scan).
+  if (tier !== 'free') {
+    try {
+      await require('./trackerPromptCapacity').reconcile(orgId, { reason: 'tier_change', tierInfo: { tier, config } });
+    } catch (err) {
+      console.error(`[downgradeService] prompt pool reconcile failed (non-fatal) for org ${orgId}:`, err.message);
+    }
+  }
+
   // In-app notification: a downgrade to free just locked paid-created content.
   // Sent to the ORG OWNER only — this is a billing consequence they alone can
   // fix (by upgrading), and a per-member fan-out over every locked item would be

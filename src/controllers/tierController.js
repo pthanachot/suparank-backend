@@ -10,6 +10,7 @@ const UserCredit = require('../models/UserCredit');
 const UserUsageTracker = require('../models/UserUsageTracker');
 const tierService = require('../services/tierService');
 const seatService = require('../services/seatService');
+const trackerPromptCapacity = require('../services/trackerPromptCapacity');
 const systemSettings = require('../services/systemSettingsService');
 const Site = require('../models/Site');
 const Sitemap = require('../models/Sitemap');
@@ -210,6 +211,20 @@ const getTierInfo = async (req, res) => {
       sites: { used: siteCount, limit: config.maxSites },
       sitemaps: { used: sitemapCount, limit: config.maxSitemaps ?? 3 },
     };
+
+    // px/SPEC.md T1 / contract K4: the AI Tracker ACTIVE-prompt pool (paid
+    // plans). aiTrackerPromptsCreated above stays (now the churn guard), so
+    // an older frontend keeps rendering during the deploy window. Free has
+    // no pool and keeps its lifetime entry only. Best effort: no entry when
+    // the count fails.
+    if (tier !== 'free') {
+      try {
+        const cap = await trackerPromptCapacity.capacity(orgId, { tierInfo: { tier, config } });
+        if (cap.limitUnits != null) usage.trackedPrompts = trackerPromptCapacity.usageEntry(cap);
+      } catch (e) {
+        console.error('[tier-info] tracked prompts read failed:', e.message);
+      }
+    }
 
     // ── Credit balance (org + user free) ──
     const [creditDoc, userCreditDoc] = await Promise.all([

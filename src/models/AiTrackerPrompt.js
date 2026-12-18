@@ -28,10 +28,22 @@ const aiTrackerPromptSchema = new mongoose.Schema({
   // Downgrade locking
   locked: { type: Boolean, default: false },
   createdOnPlan: { type: String, enum: ['free', 'paid'], default: 'free' },
+
+  // Active-prompt pool (px/SPEC.md T1, services/trackerPromptCapacity.js).
+  // Who paused it: 'user' (a pause in the UI) or 'plan' (reconcile paused it
+  // to fit the plan's active-prompt cap; it resumes on its own when room
+  // frees up). null on an active prompt and on prompts paused before this.
+  pausedBy: { type: String, enum: ['user', 'plan', null], default: null },
+  pausedAt: { type: Date, default: null },
+  // The cadence reconcile replaced on a weekly-only plan ('Daily'), so an
+  // upgrade can restore it. Cleared when the user sets a cadence.
+  cadenceBeforeClamp: { type: String, enum: ['Daily', null], default: null },
 }, { timestamps: true });
 
 aiTrackerPromptSchema.index({ trackerId: 1 });
 aiTrackerPromptSchema.index({ trackerId: 1, prompt: 1 }, { unique: true });
 aiTrackerPromptSchema.index({ trackerId: 1, active: 1 });
+// The pool count (trackerPromptCapacity.usageOf) and reconcile's scans.
+aiTrackerPromptSchema.index({ trackerId: 1, active: 1, locked: 1 });
 
 module.exports = mongoose.model('AiTrackerPrompt', aiTrackerPromptSchema);

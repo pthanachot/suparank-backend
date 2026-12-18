@@ -534,6 +534,10 @@ cron.schedule(cronSchedule, async () => {
     if (dueTrackers.length === 0) return;
     console.log(`[cron] Found ${dueTrackers.length} tracker(s) due for scan`);
 
+    // px/SPEC.md T1 safety net: clamp each due org's active-prompt pool once
+    // before its scans (missed webhook, admin edit, restore). Never throws.
+    await require('./services/trackerPromptCapacity').reconcileForTrackers(dueTrackers, { reason: 'cron' });
+
     await Promise.allSettled(dueTrackers.map(async (tracker) => {
       try {
         // Wave 1 (§4c-1): explicit trigger. D1: Workspace.userId is only the

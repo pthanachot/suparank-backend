@@ -257,17 +257,24 @@ function humanizeKey(key) {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
+// Prices old history rows were charged at (before the pricing launch, P15):
+// a tracker scan held 5 credits a prompt and an article write held 100.
+const LEGACY_TRACKER_CREDITS_PER_PROMPT = 5;
+const LEGACY_ARTICLE_CREDITS = 100;
+
 /**
  * The human action name for one run.
- * - aiTrackerScan: the run's scan says whether it was a single-prompt refresh
- *   (trigger 'single'); otherwise the hold names the prompt count (5 credits a
- *   prompt). A one-prompt run whose scan is gone says "refresh (1 prompt)",
- *   which is true of both kinds.
+ * - aiTrackerScan: metadata.scope / promptCount (stamped since 2026-12-17)
+ *   name the run. Older rows: the run's scan says whether it was a
+ *   single-prompt refresh (trigger 'single'); otherwise the hold names the
+ *   prompt count at the price those rows were charged (5 credits a prompt,
+ *   before P15 raised it to 15; new holds stamp perPromptCredits).
  * - aiChat: the selection toolbar's inline edit holds 1 (inlineEditCredits),
  *   a chat turn holds the 2-credit ceiling (CHAT_RESERVE_TOKENS).
  * - aiAgent: the editor command class is read from the hold: 25 = a
  *   full-document command (/writer-tone, /humanize...), 2 = a targeted edit,
- *   100 = an article write, 2 + 10 per image = an image command.
+ *   100 = an article write before P15 (articles cost 0 credits since),
+ *   2 + 10 per image = an image command.
  */
 function labelFor(group, scanTrigger) {
   const { type } = group;
@@ -290,15 +297,19 @@ function labelFor(group, scanTrigger) {
     // row has once its monitor (and so its scans) is deleted.
     const scope = group.metadata?.scope;
     const count = Number(group.metadata?.promptCount);
+    // Pricing launch review: a row without promptCount predates both the
+    // 2026-12-17 stamp and P15 (15 a prompt), so it was charged 5 a prompt.
+    // Dividing by today's price would read a 5-prompt scan as "2 prompts".
+    // New holds stamp perPromptCredits, which wins over both.
+    const stampedPer = Number(group.metadata?.perPromptCredits);
+    const per = Number.isFinite(stampedPer) && stampedPer > 0 ? stampedPer : LEGACY_TRACKER_CREDITS_PER_PROMPT;
     if (scope === 'single') return 'AI Tracker single-prompt scan';
     if (scope === 'all') {
-      const per0 = costOf('trackerRefreshAll') || 5;
-      const n0 = Number.isFinite(count) && count > 0 ? Math.round(count) : Math.max(1, Math.round(held / per0));
+      const n0 = Number.isFinite(count) && count > 0 ? Math.round(count) : Math.max(1, Math.round(held / per));
       return `AI Tracker scan (${prompts(n0)})`;
     }
     if (scanTrigger === 'single') return 'AI Tracker single-prompt scan';
-    const per = costOf('trackerRefreshAll') || 5;
-    const n = Math.max(1, Math.round(held / per));
+    const n = Number.isFinite(count) && count > 0 ? Math.round(count) : Math.max(1, Math.round(held / per));
     // UX audit M12: the verb is "scan" everywhere, on the Credits page too
     // (a one-prompt run of unknown trigger read "AI Tracker refresh").
     return `AI Tracker scan (${prompts(n)})`;
@@ -308,7 +319,10 @@ function labelFor(group, scanTrigger) {
   }
   if (feature === 'aiAgent') {
     if (held === costOf('fullDocPass')) return 'Full-document AI command';
-    if (held === costOf('articleGenerate')) return 'Article generation';
+    // P15: an article costs 0 credits now, so only old runs (100 held) are
+    // article writes by their hold. A 0 hold is never a run row.
+    const articleNow = costOf('articleGenerate');
+    if (held === LEGACY_ARTICLE_CREDITS || (articleNow > 0 && held === articleNow)) return 'Article generation';
     const base = costOf('inlineAction');
     const perImage = costOf('imageGenerate');
     if (held > base && perImage > 0 && (held - base) % perImage === 0) return 'AI image command';

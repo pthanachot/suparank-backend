@@ -149,41 +149,19 @@ test('ctxFromReq: org from the credit context, else the workspace', () => {
   assert.equal(vcl.ctxFromReq(null), null);
 });
 
-test('engine data costs: a priced entry is booked as the engine priced it, with the vendor inferred from the model', async () => {
-  const n = vcl.recordEngineSteps(CTX, [
-    { step: 'data:serper', model: 'serper/search', cost: 0.004 },
-    { step: 'data:dataforseo_volume', model: 'dataforseo/google_ads_search_volume_live', cost: 0.09 },
-    { step: 'outline', model: 'google/gemini-2.5-flash-lite', cost: 0, prompt_tokens: 1000, completion_tokens: 100 },
-    { step: 'empty', model: 'serper/search', cost: 0 },
-    null,
-  ], { action: 'drift', metadata: { contentId: 'c1' } });
-  await settle();
-  assert.equal(n, 3);
-  assert.equal(rows.length, 3);
-  assert.equal(rows[0].provider, 'serper');
-  assert.equal(rows[0].costUsd, 0.004);
-  assert.equal(rows[0].pricing, 'engine');
-  assert.equal(rows[0].metadata.step, 'data:serper');
-  assert.equal(rows[1].provider, 'dataforseo');
-  assert.equal(rows[2].pricing, 'registry', 'an unpriced entry with tokens is priced from the registry');
-  assert.equal(vcl.recordEngineSteps(CTX, undefined), 0, 'an older engine sends no data_costs');
-  assert.equal(vcl.recordEngineSteps(null, [{ model: 'serper/search', cost: 1 }]), 0);
-});
-
 test('drift check books the discover data costs on the content workspace', async () => {
-  const Workspace = require('../src/models/Workspace');
-  const realFind = Workspace.findById;
-  Workspace.findById = () => ({ select: () => ({ lean: async () => ({ organizationId: 'orgD' }) }) });
+  // The integrated API (analysis lane): runDriftSweep passes the org and tier;
+  // engineDataCosts.recordDiscoverDataCosts is the single discover-cost writer.
   global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ candidates: [{ url: 'https://a.com/x' }], data_costs: [{ step: 'data:serper', model: 'serper/search', cost: 0.002 }] }) });
-  try {
-    const drift = require('../src/services/driftService');
-    await drift.checkContentDrift({ _id: 'c9', workspaceId: 'wsD', targetKeywords: ['k'], competitors: [{ url: 'https://a.com/x' }] });
-    await settle();
-    assert.equal(rows.length, 1);
-    assert.equal(rows[0].action, 'drift');
-    assert.equal(rows[0].organizationId, 'orgD');
-    assert.equal(rows[0].costUsd, 0.002);
-  } finally {
-    Workspace.findById = realFind;
-  }
+  const drift = require('../src/services/driftService');
+  await drift.checkContentDrift(
+    { _id: 'c9', workspaceId: 'wsD', targetKeywords: ['k'], competitors: [{ url: 'https://a.com/x' }] },
+    { orgId: 'orgD', tier: 'pro' },
+  );
+  await settle();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].action, 'drift');
+  assert.equal(rows[0].organizationId, 'orgD');
+  assert.equal(rows[0].workspaceId, 'wsD');
+  assert.equal(rows[0].costUsd, 0.002);
 });

@@ -152,34 +152,7 @@ function recordResearchUsage(ctx, payload, { action = 'research', metadata = {} 
   });
 }
 
-/**
- * Cost entries an engine reported ({ step, model, cost, prompt_tokens,
- * completion_tokens }: the SEO engine's pipeline_steps / discover data_costs).
- * A priced entry books its cost as is (pricing 'engine'); an unpriced one
- * with tokens is priced from the registry; an entry with neither is skipped.
- * Returns the number of rows written.
- */
-function recordEngineSteps(ctx, entries, { action = 'analyze', metadata = {} } = {}) {
-  if (!ctx || !Array.isArray(entries)) return 0;
-  let n = 0;
-  for (const e of entries) {
-    if (!e || typeof e !== 'object' || !e.model) continue;
-    const cost = Number(e.cost);
-    const priced = Number.isFinite(cost) && cost > 0;
-    const tokensIn = Number(e.prompt_tokens) || 0;
-    const tokensOut = Number(e.completion_tokens) || 0;
-    if (!priced && !tokensIn && !tokensOut) continue;
-    write(ctx, {
-      action,
-      model: String(e.model).slice(0, 120),
-      tokensIn,
-      tokensOut,
-      ...(priced && { costUsdOverride: cost, pricing: 'engine' }),
-      metadata: { ...metadata, step: String(e.step || '').slice(0, 60) },
-    });
-    n += 1;
-  }
-  return n;
-}
+// Engine-reported discover data costs (SEO engine data_costs) are booked by
+// engineDataCosts.recordDiscoverDataCosts, the single writer for them.
 
-module.exports = { recordDataForSeo, recordSerper, recordPromptResearch, recordResearchUsage, recordEngineSteps, dataForSeoItems, ctxFromReq };
+module.exports = { recordDataForSeo, recordSerper, recordPromptResearch, recordResearchUsage, dataForSeoItems, ctxFromReq };

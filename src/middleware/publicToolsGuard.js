@@ -36,7 +36,7 @@ const CAPACITY_BODY = Object.freeze({
 
 /** Per-tool switch + Turnstile readiness for one endpoint (see publicToolsService.TOOL_SWITCHES). */
 function toolGate(endpoint) {
-  return function gate(req, res, next) {
+  return function toolGate(req, res, next) {
     const toolId = publicToolsService.toolForRequest(endpoint, req.body);
     // No page tool matches (an unknown engine): the guard's validation answers 400.
     if (!toolId) return next();

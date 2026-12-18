@@ -86,6 +86,14 @@ describe('stateFor / labelFor (pure)', () => {
     assert.equal(labelFor({ type: 'deduction', metadata: { feature: 'aiTrackerScan', estimatedTotal: 25, scope: 'all', promptCount: 5 } }, null), 'AI Tracker scan (5 prompts)');
     assert.equal(labelFor({ type: 'deduction', metadata: { feature: 'aiTrackerScan', estimatedTotal: 5, scope: 'all', promptCount: 1 } }, null), 'AI Tracker scan (1 prompt)');
   });
+  it('pricing launch: old rows keep the price they were charged at (P15 raised refresh to 15, article to 0)', () => {
+    // A launch-priced hold stamps its per-prompt price: 45 held = 3 prompts at 15.
+    assert.equal(labelFor({ type: 'deduction', metadata: { feature: 'aiTrackerScan', estimatedTotal: 45, perPromptCredits: 15 } }, null), 'AI Tracker scan (3 prompts)');
+    // An old 100-credit article write is still an article write.
+    assert.equal(labelFor({ type: 'deduction', metadata: { feature: 'aiAgent', estimatedTotal: 100 } }), 'Article generation');
+    // A 0 hold is not read as an article write (articleGenerate costs 0 now).
+    assert.notEqual(labelFor({ type: 'deduction', metadata: { feature: 'aiAgent', estimatedTotal: 0 }, deducted: 0 }), 'Article generation');
+  });
   it('falls back to the description prefix when metadata has no feature', () => {
     assert.equal(labelFor({ type: 'deduction', description: 'brandVoiceTest: 2 credits', metadata: {} }), 'Brand voice test');
   });

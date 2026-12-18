@@ -2782,6 +2782,9 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
             // ("AI Tracker scan (5 prompts)", "AI Tracker refresh (1 prompt)").
             scope: costAction === 'trackerRefreshSingle' ? 'single' : 'all',
             promptCount,
+            // The price this hold was made at, so history labels never divide
+            // an old hold by a newer price.
+            perPromptCredits: Math.round(estimatedCredits / promptCount),
             trackerName: tracker.name || tracker.domain,
           }
         );

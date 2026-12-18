@@ -290,17 +290,26 @@ describe('the three paid public tools carry the tool gate', () => {
 
   afterEach(() => { server && server.close(); });
 
+  // Integrated order (switch-on lane): toolGate runs first, then Turnstile.
+  // Bodies name a real tool (visibility-check picks its tool by engine), so the
+  // tool gate matches; with no tool matched it would skip to Turnstile.
+  const BODIES = {
+    'visibility-check': { engine: 'claude' },
+    'content-brief': {},
+    'share-of-voice': {},
+  };
   for (const tool of ['visibility-check', 'content-brief', 'share-of-voice']) {
-    it(`${tool}: production without a secret answers 503 paused before any guard work`, async () => {
+    it(`${tool}: production without a secret answers 404 TOOL_PAUSED before any guard work`, async () => {
       process.env.NODE_ENV = 'production';
       const res = await realFetch(`${base}/api/public/tools/${tool}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({}),
+        body: JSON.stringify(BODIES[tool]),
       });
-      assert.equal(res.status, 503);
+      assert.equal(res.status, 404);
       const body = await res.json();
-      assert.equal(body.code, 'TURNSTILE_NOT_CONFIGURED');
+      assert.equal(body.code, 'TOOL_PAUSED');
+      assert.equal(body.paused, true);
     });
 
     it(`${tool}: with a secret, no token is 403 TURNSTILE_REQUIRED`, async () => {
@@ -308,12 +317,23 @@ describe('the three paid public tools carry the tool gate', () => {
       const res = await realFetch(`${base}/api/public/tools/${tool}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({}),
+        body: JSON.stringify(BODIES[tool]),
       });
       assert.equal(res.status, 403);
       assert.equal((await res.json()).code, 'TURNSTILE_REQUIRED');
     });
   }
+
+  it('visibility-check with no known engine skips the tool gate and Turnstile still fails closed', async () => {
+    process.env.NODE_ENV = 'production';
+    const res = await realFetch(`${base}/api/public/tools/visibility-check`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).code, 'TURNSTILE_NOT_CONFIGURED');
+  });
 
   it('the status route stays open (no gate)', () => {
     const router = require('../src/routes/publicToolsRoutes');
@@ -322,7 +342,11 @@ describe('the three paid public tools carry the tool gate', () => {
     assert.equal(status.route.stack.length, 1, 'only its handler');
     for (const path of ['/visibility-check', '/content-brief', '/share-of-voice']) {
       const layer = router.stack.find((l) => l.route && l.route.path === path);
-      assert.equal(layer.route.stack[0].handle.name, 'turnstileGate', `${path} starts with the gate`);
+      assert.deepEqual(
+        layer.route.stack.map((l) => l.handle.name).slice(0, 2),
+        ['toolGate', 'turnstileGate'],
+        `${path} starts with the tool gate, then Turnstile`,
+      );
     }
   });
 });

@@ -175,6 +175,24 @@ test('normalizeFees clamps junk, recomputes usd and accepts the qty draft shape'
   near(vf.sumFees([{ usd: 0.01 }, { units: 1, unitUsd: 0.02 }]), 0.03);
 });
 
+test('normalizeFees: usd null, empty or blank is "not given" and is recomputed (review fix); a given 0 stays 0', () => {
+  const out = vf.normalizeFees([
+    { vendor: 'a', kind: 'k', units: 3, unitUsd: 0.01, usd: null },
+    { vendor: 'b', kind: 'k', units: 3, unitUsd: 0.01, usd: '' },
+    { vendor: 'c', kind: 'k', units: 3, unitUsd: 0.01, usd: '  ' },
+    { vendor: 'd', kind: 'k', units: 3, unitUsd: 0.01, usd: undefined },
+    { vendor: 'e', kind: 'k', units: 3, unitUsd: 0.01, usd: 0 },
+    { vendor: 'f', kind: 'k', units: 3, unitUsd: 0.01, usd: '0.05' },
+  ]);
+  near(out[0].usd, 0.03);
+  near(out[1].usd, 0.03);
+  near(out[2].usd, 0.03);
+  near(out[3].usd, 0.03);
+  near(out[4].usd, 0, 'an explicit 0 (e.g. a free-quota call) is kept');
+  near(out[5].usd, 0.05, 'a numeric string is still read');
+  near(vf.sumFees([{ units: 2, unitUsd: 0.035, usd: null }]), 0.07);
+});
+
 test('fee env names match the SEO engine (when its checkout is next to this repo)', (t) => {
   const file = path.join(__dirname, '..', '..', 'engine', 'internal', 'aisearch', 'runstate.go');
   if (!fs.existsSync(file)) { t.skip('engine checkout not present'); return; }

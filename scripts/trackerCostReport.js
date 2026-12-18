@@ -17,7 +17,7 @@
  *   --tracker ID        one monitor
  *   --trigger T         all | scheduled | manual | cron | single | refresh_all (default all)
  *   --gate USD          p90 limit for a full scheduled refresh (default 0.035)
- *   --min-refreshes N   full scheduled refreshes the gate needs (default 50)
+ *   --min-refreshes N   measured full scheduled refreshes the gate needs (default 50)
  *   --min-days N        distinct days the gate needs (default 7)
  *   --json              print the whole report as JSON
  *   --help
@@ -28,9 +28,12 @@
  * Gate runbook: one monitor with 50 real prompts on every engine, Daily,
  * in an internal paid org; let 7 scheduled ticks run; then
  *   node scripts/trackerCostReport.js --days 7 --tracker <id> --trigger scheduled
- * PASS needs a full-refresh p90 at or under $0.035 with at least 50 full
- * refreshes over at least 7 days. Reconcile the ledger total with the vendor
- * consoles before trusting it.
+ * PASS needs a full-refresh p90 at or under $0.035 with at least 50 measured
+ * full refreshes (one per prompt per scan; 50 Daily prompts give 350 in 7
+ * days) over at least 7 days. Split units (a scan total divided evenly across
+ * its prompts, from rows with no promptId) never count: check "split from
+ * scan totals 0" in the coverage line. Reconcile the ledger total with the
+ * vendor consoles before trusting it.
  */
 
 const path = require('path');

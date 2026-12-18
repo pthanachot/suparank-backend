@@ -337,11 +337,17 @@ test('runScan: one search row per engine + one analyze row per response, all wit
   assert.ok(Math.abs(fee(byEngine.perplexity) - 0.005) < 1e-12);
   assert.ok(Math.abs(fee(byEngine.chatgpt) - (0.010 + 8000 * 0.15 / 1e6)) < 1e-12);
   for (const a of analyze) {
-    assert.equal(a.metadata.platform, undefined, 'analyzer rows have no answer engine until the per-call ctx lands');
     assert.equal(a.fees[0].kind, 'card_fee', 'OpenRouter analyzer row priced from the list');
   }
+  // Review fix: runScan's per-call ctx names the answer engine on analyzer
+  // rows too, and stamps the prompt on every row.
+  assert.deepEqual(analyze.map((a) => a.metadata.platform).sort(), ['chatgpt', 'claude', 'gemini', 'perplexity']);
+  assert.ok(rows.every((r) => r.promptId === 'p1'));
+  assert.ok(rows.every((r) => r.metadata.platformCount === 4));
   // No run id in this ctx: the rows are not refresh units.
   assert.equal(rows.some((r) => 'runId' in r), false);
+  // The caller's ctx object is never mutated.
+  assert.deepEqual(ctx, { organizationId: 'org1', workspaceId: 'ws1', userId: 'u1', tier: 'agency', trackerId: 't1' });
 });
 
 test('runScan: a scan ctx with a run id stamps runId, promptId, trigger and counts on every row', async () => {
@@ -376,6 +382,59 @@ test('runScan: a scan ctx with a run id stamps runId, promptId, trigger and coun
     assert.equal(r.metadata.promptCount, 1);
     assert.equal(r.metadata.platformCount, 1);
   }
+});
+
+test('runScan: a multi-prompt scan books every row under its own prompt (no split units), platformCount = engines really asked', async () => {
+  // Review finding (high): executeScan sets promptId only for one-prompt runs,
+  // so a 50-prompt cron scan used to book scan-level rows that the report
+  // could only split evenly. runScan now passes a per-call ctx.
+  process.env.CHATGPT_API_KEY = '';
+  process.env.PERPLEXITY_API_KEY = '';
+  process.env.ANTHROPIC_API_KEY = ''; // claude is on the monitor but has no key
+  process.env.OPENROUTER_API_KEY = '';
+  process.env.GEMINI_API_KEY = 'test';
+  global.fetch = async (url) => {
+    const u = String(url);
+    const jsonRes = (obj) => ({ ok: true, status: 200, json: async () => obj, text: async () => '', headers: { get: () => null } });
+    if (u.includes('generativelanguage')) {
+      return jsonRes({
+        candidates: [{ content: { parts: [{ text: '{"mentioned":true,"brandRanking":[]}' }] } }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+      });
+    }
+    throw new Error(`unexpected fetch in test: ${u}`);
+  };
+  const ctx = {
+    organizationId: 'org1', workspaceId: 'ws1', userId: null, tier: 'agency', trackerId: 't1',
+    runId: 'scan-2', trigger: 'cron', promptId: null, promptCount: 3, platformCount: 2,
+  };
+  const prompts = [
+    { _id: 'p1', prompt: 'q1' },
+    { _id: 'p2', prompt: 'q2', models: ['gemini', 'claude'] },
+    { _id: 'p3', prompt: 'q3', models: ['claude'] }, // runs on no engine with a key
+  ];
+  await runScan({ domain: 'x.com', defaultModels: ['gemini', 'claude'] }, prompts, [], async () => {}, ctx);
+  await settle();
+  assert.ok(rows.length >= 4, `rows: ${rows.length}`);
+  assert.equal(rows.filter((r) => !r.promptId).length, 0, 'no scan-level row');
+  assert.deepEqual([...new Set(rows.map((r) => r.promptId))].sort(), ['p1', 'p2']);
+  for (const r of rows) {
+    assert.equal(r.runId, 'scan-2');
+    assert.equal(r.metadata.platform, 'gemini', `${r.metadata.step} row names its answer engine`);
+    assert.equal(r.metadata.platformCount, 1, 'claude has no key: not counted as an engine of the refresh');
+    assert.equal(r.metadata.promptCount, 3);
+  }
+  // Folded as the report folds them: two measured, full refreshes.
+  const report = require('../src/services/trackerCostReport');
+  const grouped = rows.map((r) => ({
+    runId: r.runId, promptId: r.promptId, platform: r.metadata.platform, engine: r.metadata.engine, step: r.metadata.step,
+    costUsd: r.costUsd, feeUsd: r.feeUsd, tokenCostUsd: r.tokenCostUsd, estimatedUsd: 0, rows: 1, trigger: r.metadata.trigger,
+    promptCount: r.metadata.promptCount, platformCount: r.metadata.platformCount, at: new Date(), models: [r.model],
+  }));
+  const units = report.foldUnits(grouped);
+  assert.equal(units.length, 2);
+  assert.ok(units.every((u) => !u.split && u.full), JSON.stringify(units.map((u) => ({ split: u.split, full: u.full }))));
+  assert.equal(ctx.promptId, null, 'the caller ctx is not mutated');
 });
 
 test('runScan: no ctx (legacy/test callers) → scan works, nothing recorded', async () => {

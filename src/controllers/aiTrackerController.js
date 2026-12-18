@@ -2514,9 +2514,9 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       tier: scanTier,
       trackerId: trackerId?.toString(),
       // Pricing launch (T5): the cost-per-refresh unit is (scan, prompt).
-      // promptId is set when the run is one prompt; tracker2's per-call ctx
-      // sets it per prompt. The counts let the report split a scan-level row
-      // evenly and tell a full refresh (every engine) from a partial one.
+      // runScan's per-call ctx sets promptId, the answer engine and the
+      // engines really asked (platformCount) per prompt; the values here are
+      // the run-level fallbacks for any scan-level row.
       runId: String(scan._id),
       trigger: scanTrigger,
       promptId: prompts.length === 1 ? String(prompts[0]._id) : null,

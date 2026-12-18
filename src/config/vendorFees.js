@@ -96,7 +96,9 @@ function normalizeFees(fees) {
     if (!f || typeof f !== 'object') continue;
     const units = clampNum(f.units != null ? f.units : f.qty);
     const unitUsd = clampNum(f.unitUsd);
-    const given = Number(f.usd);
+    // null / '' / absent mean "not given": recompute from units x unitUsd
+    // (Number(null) and Number('') are 0, which would drop the fee).
+    const given = f.usd == null || (typeof f.usd === 'string' && f.usd.trim() === '') ? NaN : Number(f.usd);
     const usd = Number.isFinite(given) && given >= 0 ? given : units * unitUsd;
     out.push({ vendor: String(f.vendor || '').slice(0, 40), kind: String(f.kind || '').slice(0, 60), units, unitUsd, usd });
   }

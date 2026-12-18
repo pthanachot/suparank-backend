@@ -50,15 +50,22 @@ test('nextState: trips above $0.05, holds between, clears at or under $0.035, ho
   assert.deepEqual(guard.nextState(undefined, { p90: null, n: 50 }, CFG), { state: 'normal', reason: 'insufficient' });
 });
 
-test('computePolicy: only enforce + tripped slows; overrides pin it; off never slows', () => {
+test('computePolicy: only enforce + tripped slows; overrides pin it in enforce only; observe and off never slow', () => {
   const tripped = { state: 'tripped', override: 'auto' };
   assert.equal(guard.computePolicy({ ...CFG, mode: 'observe' }, tripped).slowApi, false);
   assert.equal(guard.computePolicy(CFG, tripped).slowApi, true);
   assert.equal(guard.computePolicy(CFG, { state: 'normal' }).slowApi, false);
   assert.equal(guard.computePolicy(CFG, { ...tripped, override: 'force_normal' }).slowApi, false);
-  assert.equal(guard.computePolicy({ ...CFG, mode: 'observe' }, { state: 'normal', override: 'force_slow' }).slowApi, true);
+  assert.equal(guard.computePolicy(CFG, { state: 'normal', override: 'force_slow' }).slowApi, true);
+  assert.equal(guard.computePolicy(CFG, { state: 'normal', override: 'force_slow' }).overrideActive, true);
+  // Review fix: observe is "alert only". A force_slow left over from enforce
+  // (or written straight to the row) never slows a cadence there.
+  const observeSlow = guard.computePolicy({ ...CFG, mode: 'observe' }, { state: 'tripped', override: 'force_slow' });
+  assert.equal(observeSlow.slowApi, false);
+  assert.equal(observeSlow.override, 'force_slow', 'the stored override is still reported');
+  assert.equal(observeSlow.overrideActive, false, 'but it is not in effect');
   assert.equal(guard.computePolicy({ ...CFG, mode: 'off' }, { state: 'tripped', override: 'force_slow' }).slowApi, false);
-  assert.deepEqual(guard.computePolicy(CFG, null), { mode: 'enforce', state: 'normal', override: 'auto', slowApi: false, minFrequency: 'Weekly' });
+  assert.deepEqual(guard.computePolicy(CFG, null), { mode: 'enforce', state: 'normal', override: 'auto', overrideActive: false, slowApi: false, minFrequency: 'Weekly' });
 });
 
 test('effectiveFrequency: Daily on API engines goes Weekly; slower cadences and mixed engines keep theirs', () => {
@@ -228,6 +235,7 @@ test('ops alert copy for the guard: plain sentences, mode-aware impact, Costs li
 });
 
 test('setOverride: leaving force_slow re-arms the monitors; observe mode never slowed, so no re-arm', async () => {
+  process.env.TRACKER_COST_GUARD = 'enforce';
   const store = memStore({ state: 'normal', override: 'force_slow' });
   const calls = [];
   await guard.setOverride('auto', { store, rearm: async (at) => { calls.push(at); return 1; } });
@@ -236,6 +244,72 @@ test('setOverride: leaving force_slow re-arms the monitors; observe mode never s
   const tripped = memStore({ state: 'tripped', override: 'auto' });
   await guard.setOverride('force_normal', { store: tripped, rearm: async () => { calls.push('x'); } });
   assert.equal(calls.length, 1);
+  // A force_slow stored under enforce has no effect in observe: clearing it
+  // there re-arms nothing either.
+  const leftover = memStore({ state: 'normal', override: 'force_slow' });
+  await guard.setOverride('auto', { store: leftover, rearm: async () => { calls.push('y'); } });
+  assert.equal(calls.length, 1);
+});
+
+test('setOverride: force_slow is refused outside enforce (400), accepted in enforce', async () => {
+  for (const mode of ['observe', 'off', '']) {
+    if (mode) process.env.TRACKER_COST_GUARD = mode;
+    else delete process.env.TRACKER_COST_GUARD;
+    const store = memStore({ state: 'tripped' });
+    await assert.rejects(
+      () => guard.setOverride('force_slow', { store }),
+      (e) => e.status === 400 && /enforce mode only/.test(e.message) && !/\u2014/.test(e.message),
+      `refused in ${mode || 'default (observe)'} mode`,
+    );
+    assert.equal(store.peek().override, undefined, 'nothing stored');
+  }
+  process.env.TRACKER_COST_GUARD = 'enforce';
+  const store = memStore({ state: 'normal' });
+  const r = await guard.setOverride('force_slow', { store });
+  assert.deepEqual(r, { before: 'auto', after: 'force_slow' });
+  assert.equal((await guard.status({ store })).policy.slowApi, true);
+});
+
+test('evaluate: enforce to observe with force_slow stored stops slowing and re-arms the monitors', async () => {
+  const store = memStore({ state: 'normal', mode: 'enforce', override: 'force_slow' });
+  process.env.TRACKER_COST_GUARD = 'observe';
+  const calls = [];
+  const out = await guard.evaluate({ deps: { store, alerts: fakeAlerts(), log: { log() {}, error() {} }, loadRows: async () => rowsFor(40, 0.01), rearm: async (at) => { calls.push(at); return 2; } } });
+  assert.equal(out.policy.slowApi, false);
+  assert.equal(out.policy.overrideActive, false);
+  assert.equal(calls.length, 1, 'slowing stopped: monitors re-armed');
+});
+
+test('evaluate: enforce held normal by force_normal raises the override alert copy, not "now run weekly"', async () => {
+  process.env.TRACKER_COST_GUARD = 'enforce';
+  const store = memStore({ state: 'normal', override: 'force_normal' });
+  const alerts = fakeAlerts();
+  const out = await guard.evaluate({ deps: { store, alerts, log: { log() {}, error() {} }, loadRows: async () => rowsFor(40, 0.2) } });
+  assert.equal(out.state, 'tripped');
+  assert.equal(out.policy.slowApi, false);
+  assert.equal(alerts.calls.raise[0].cause, 'p90_over_override');
+  const copy = alertCopy(KEYS.TRACKER_COST_GUARD, 'p90_over_override', {});
+  assert.match(copy.body, /force normal/);
+  assert.doesNotMatch(copy.body, /weekly/);
+});
+
+test('evaluate: split units (a multi-prompt scan total divided evenly) never count toward the 30-refresh floor or the p90', async () => {
+  process.env.TRACKER_COST_GUARD = 'enforce';
+  const store = memStore();
+  const alerts = fakeAlerts();
+  const log = { log() {}, error() {} };
+  // One 40-prompt scheduled scan whose rows carry no promptId: folds into 40
+  // split units of the scan mean. Before the review fix that alone met the
+  // floor and tripped on the mean.
+  const scanLevel = [
+    { runId: 'big', promptId: null, platform: 'chatgpt', engine: 'chatgpt', step: 'search', costUsd: 4, rows: 40, trigger: 'cron', promptCount: 40, platformCount: 1, at: new Date() },
+  ];
+  const out = await guard.evaluate({ deps: { store, alerts, log, loadRows: async () => scanLevel } });
+  assert.equal(out.reason, 'insufficient');
+  assert.equal(out.refreshes, 0);
+  assert.equal(out.splitExcluded, 40);
+  assert.equal(out.p90Usd, null);
+  assert.equal(alerts.calls.raise.length, 0);
 });
 
 test('evaluate: switching enforce to off while slowed re-arms the monitors', async () => {

@@ -11,16 +11,20 @@
  *    that scan (each engine's searches, retries and fallbacks, and the
  *    analyzer passes). runId is the AiTrackerScan id (recordTrackerCost).
  *  - engine unit = (runId, promptId, platform).
- *  - full refresh = a refresh unit where every engine of the monitor produced
- *    at least one search row (metadata.platformCount engines).
+ *  - full refresh = a refresh unit where every engine the prompt was asked on
+ *    produced at least one search row (metadata.platformCount engines: the
+ *    monitor's engines that have a key and are switched on, narrowed by the
+ *    prompt's own engine list).
  *  - scheduled = trigger 'cron'. Manual = everything else (manual, single,
  *    refresh_all). The gate counts scheduled full refreshes only.
  *
- * Until the scan engine passes a per-prompt ctx (tracker2), a multi-prompt
- * scan's rows carry no promptId. Such scan-level rows are split evenly across
- * the scan's prompts (metadata.promptCount); the units are marked `split`
- * and the coverage block counts them. An even split flattens the spread
- * between prompts, so the p90 of split units understates the true p90.
+ * runScan gives every (prompt, engine) call its own ctx with the promptId,
+ * the answer engine and the engines that prompt is really asked on
+ * (metadata.platformCount). Rows with no promptId (a scan-level row from any
+ * other caller) are split evenly across the scan's prompts
+ * (metadata.promptCount); such units are marked `split` and the coverage
+ * block counts them. An even split flattens the spread between prompts, so
+ * the gate and the cost guard leave split units out (measuredUnits).
  *
  * Rows without a runId (written before this deploy, public tools, erased
  * tenants) are not refresh units and are left out.
@@ -112,7 +116,9 @@ async function loadRows({ since, until = new Date(), orgId = null, trackerId = n
         costUsd: { $sum: '$costUsd' },
         feeUsd: { $sum: { $ifNull: ['$feeUsd', 0] } },
         tokenCostUsd: { $sum: { $ifNull: ['$tokenCostUsd', 0] } },
-        estimatedUsd: { $sum: { $cond: [{ $eq: ['$pricing', 'estimate'] }, '$costUsd', 0] } },
+        // Assumed fees: the fee part of rows priced 'estimate' only (their
+        // token cost is measured).
+        estimatedUsd: { $sum: { $cond: [{ $eq: ['$pricing', 'estimate'] }, { $ifNull: ['$feeUsd', 0] }, 0] } },
         rows: { $sum: 1 },
         trackerId: { $first: '$metadata.trackerId' },
         trigger: { $first: '$metadata.trigger' },
@@ -241,22 +247,39 @@ function utcDay(at) {
 }
 
 /**
+ * The units a p90 may be taken over: measured per-prompt refreshes only.
+ * A split unit is a scan total divided evenly across the scan's prompts: every
+ * split unit of a scan holds the scan mean, so their p90 equals their p50, and
+ * one 50-prompt scan alone would make 50 "refreshes". The gate and the cost
+ * guard leave them out. (runScan gives every prompt its own ctx with a
+ * promptId, so new scans write no split units; this covers rows from any
+ * caller that still books scan-level rows.)
+ */
+function measuredUnits(units) {
+  return (units || []).filter((u) => u && !u.split);
+}
+
+/**
  * The launch gate on scheduled full refreshes: PASS when p90 <= threshold with
- * at least `minRefreshes` units spread over at least `minDays` distinct UTC
- * days; FAIL when the sample is enough and p90 is over; INSUFFICIENT otherwise.
+ * at least `minRefreshes` measured units spread over at least `minDays`
+ * distinct UTC days; FAIL when the sample is enough and p90 is over;
+ * INSUFFICIENT otherwise. Split units never count (measuredUnits).
  */
 function gateVerdict(units, { thresholdUsd, minRefreshes, minDays } = gateConfig()) {
-  const values = units.map((u) => u.costUsd);
+  const measured = measuredUnits(units);
+  const splitExcluded = (units || []).length - measured.length;
+  const values = measured.map((u) => u.costUsd);
   const n = values.length;
-  const days = new Set(units.map((u) => utcDay(u.at)).filter(Boolean)).size;
+  const days = new Set(measured.map((u) => utcDay(u.at)).filter(Boolean)).size;
   const p90 = percentile(values, 90);
   const reasons = [];
-  if (n < minRefreshes) reasons.push(`${n} scheduled full refreshes, the gate needs ${minRefreshes}.`);
-  if (days < minDays) reasons.push(`${days} days of scheduled refreshes, the gate needs ${minDays}.`);
+  if (n < minRefreshes) reasons.push(`${n} measured scheduled full refreshes, the gate needs ${minRefreshes}.`);
+  if (days < minDays) reasons.push(`${days} days of measured scheduled refreshes, the gate needs ${minDays}.`);
+  if (splitExcluded && reasons.length) reasons.push(`${splitExcluded} more were left out: their cost is a scan total split evenly across its prompts, not a measured refresh.`);
   let verdict;
   if (n === 0 || reasons.length) verdict = 'INSUFFICIENT';
   else verdict = p90 <= thresholdUsd ? 'PASS' : 'FAIL';
-  return { verdict, p90Usd: p90, n, days, thresholdUsd, minRefreshes, minDays, overThreshold: p90 != null && p90 > thresholdUsd, reasons };
+  return { verdict, p90Usd: p90, n, days, splitExcluded, thresholdUsd, minRefreshes, minDays, overThreshold: p90 != null && p90 > thresholdUsd, reasons };
 }
 
 /**
@@ -272,8 +295,12 @@ function summarize(units, { since = null, until = null, gate = gateConfig() } = 
   const fees = units.reduce((s, u) => s + u.feeUsd, 0);
   const warnings = [];
   const splitUnits = units.filter((u) => u.split).length;
-  if (splitUnits) warnings.push(`${splitUnits} of ${units.length} refreshes were split evenly from scan totals (no per-prompt ledger rows yet), so p90 reads low.`);
-  if (total > 0 && estimated / total > 0.05) warnings.push(`${Math.round((estimated / total) * 100)}% of this cost uses assumed vendor fees.`);
+  if (splitUnits) warnings.push(`${splitUnits} of ${units.length} refreshes were split evenly from scan totals (no per-prompt ledger rows), so their spread is flattened. The gate and the cost guard leave them out.`);
+  // Why the gate can stay INSUFFICIENT on a busy monitor: a refresh is full
+  // only when every engine it was asked on booked a search row.
+  const partialScheduled = scheduled.length - scheduledFull.length;
+  if (partialScheduled) warnings.push(`${partialScheduled} of ${scheduled.length} scheduled refreshes are partial: an engine it was asked on booked no answer (the call failed). The gate counts full refreshes only.`);
+  if (total > 0 && estimated / total > 0.05) warnings.push(`Assumed vendor fees are ${Math.round((estimated / total) * 100)}% of this cost.`);
   return {
     window: {
       since: since ? new Date(since).toISOString() : null,
@@ -332,6 +359,7 @@ module.exports = {
   platformOf,
   loadRows,
   foldUnits,
+  measuredUnits,
   perEngine,
   gateVerdict,
   summarize,

@@ -2817,7 +2817,22 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
     await onProgress(pct, buildPlatformStatuses());
   };
 
-  const scanOnePromptOnPlatform = async (platform, prompt) => {
+  // Pricing launch (T5): each (prompt, engine) call gets its own cost ctx, so
+  // every ledger row it writes carries the prompt (a refresh unit is runId +
+  // promptId in services/trackerCostReport.js), the answer engine (analyzer
+  // rows too), and the engines this prompt is really asked on: the monitor's
+  // engines that have a key and are on, narrowed by the prompt's own list.
+  // Without it a multi-prompt scan's rows had no promptId and the report
+  // could only split the scan total evenly.
+  const costCtxOf = (platform, prompt) => {
+    if (!ctx) return ctx;
+    const own = prompt.models && prompt.models.length > 0 ? prompt.models : null;
+    const asked = own ? availablePlatforms.filter((p) => own.includes(p.id)).length : availablePlatforms.length;
+    return { ...ctx, promptId: String(prompt._id), platform: platform.id, platformCount: asked };
+  };
+
+  // `ctx` here is the per-call cost ctx (costCtxOf), shadowing runScan's.
+  const scanOnePromptOnPlatform = async (platform, prompt, ctx) => {
     // Skip if this prompt has per-prompt model selection and current platform isn't included
     if (prompt.models && prompt.models.length > 0 && !prompt.models.includes(platform.id)) {
       platformProgress.get(platform.id).completed++;
@@ -2922,7 +2937,7 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   // Each platform runs its prompts sequentially; platforms run in parallel.
   const platformPromises = availablePlatforms.map(async (platform) => {
     for (const prompt of prompts) {
-      await scanOnePromptOnPlatform(platform, prompt);
+      await scanOnePromptOnPlatform(platform, prompt, costCtxOf(platform, prompt));
     }
     platformProgress.get(platform.id).status = 'completed';
     await emitProgress();

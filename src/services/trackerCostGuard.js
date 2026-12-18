@@ -8,7 +8,8 @@
  * with hysteresis:
  *   normal  -> tripped  when p90 >  trip  ($0.05)
  *   tripped -> normal   when p90 <= clear ($0.035)
- *   fewer than minRefreshes (30) scheduled refreshes: no change.
+ *   fewer than minRefreshes (30) measured scheduled refreshes: no change.
+ *   (Split units, a scan total divided across its prompts, never count.)
  * A trip raises the ops alert 'tracker.cost-guard' (once per incident); a
  * clear resolves it.
  *
@@ -19,6 +20,8 @@
  *                      (Weekly). Manual refreshes are never slowed.
  *   off                no measuring, no alert, no slowing
  * Admin override (Admin > Costs, audited): auto | force_slow | force_normal.
+ * Overrides act in enforce mode only; force_slow cannot be set in another
+ * mode, and one set under enforce is ignored once the mode changes.
  *
  * The scheduler side is the pure effectiveFrequency()/scheduleView() pair:
  * executeScan maps each prompt through scheduleView(p, await policy(), engines)
@@ -77,17 +80,24 @@ function nextState(prev, { p90, n }, cfg) {
   return { state, reason: 'held' };
 }
 
-/** The scheduler policy from settings + the stored row. Pure. */
+/**
+ * The scheduler policy from settings + the stored row. Pure. Only enforce
+ * mode ever slows a cadence: observe and off ignore every override, so a
+ * force_slow set under enforce stops when the env moves to observe (and
+ * evaluate() re-arms the monitors). `overrideActive` says whether the stored
+ * override is in effect under the current mode.
+ */
 function computePolicy(cfg, doc) {
   const state = doc && doc.state === 'tripped' ? 'tripped' : 'normal';
   const override = doc && OVERRIDES.includes(doc.override) ? doc.override : 'auto';
+  const enforce = cfg.mode === 'enforce';
   let slowApi = false;
-  if (cfg.mode !== 'off') {
+  if (enforce) {
     if (override === 'force_slow') slowApi = true;
     else if (override === 'force_normal') slowApi = false;
-    else slowApi = cfg.mode === 'enforce' && state === 'tripped';
+    else slowApi = state === 'tripped';
   }
-  return { mode: cfg.mode, state, override, slowApi, minFrequency: cfg.slowFrequency };
+  return { mode: cfg.mode, state, override, overrideActive: enforce && override !== 'auto', slowApi, minFrequency: cfg.slowFrequency };
 }
 
 /**
@@ -242,7 +252,12 @@ async function evaluate({ now = new Date(), deps = {} } = {}) {
 
     const since = new Date(now.getTime() - cfg.windowDays * report.DAY_MS);
     const rows = await (deps.loadRows || report.loadRows)({ since, until: now, triggers: ['cron'] });
-    const units = report.foldUnits(rows);
+    const folded = report.foldUnits(rows);
+    // Split units (a scan total divided evenly across its prompts) are not
+    // measurements: they flatten the p90 and one big scan would meet the
+    // refresh floor alone. Same rule as the launch gate.
+    const units = report.measuredUnits(folded);
+    const splitExcluded = folded.length - units.length;
     const values = units.map((u) => u.costUsd);
     const p90 = report.percentile(values, 90);
     const p50 = report.percentile(values, 50);
@@ -268,23 +283,25 @@ async function evaluate({ now = new Date(), deps = {} } = {}) {
     if (next.reason === 'cleared') patch.clearedAt = now;
     const saved = await store.save(patch);
     invalidatePolicy();
-    await rearmIfStopped(computePolicy(cfg, saved || patch).slowApi);
+    const nowPolicy = computePolicy(cfg, saved || patch);
+    await rearmIfStopped(nowPolicy.slowApi);
 
     if (next.reason === 'tripped') {
       const top = perPlatform.find((p) => p.platform !== 'analyzer') || perPlatform[0];
       const topText = top ? ` Most expensive engine: ${top.platform} at ${usd(top.p90Usd)} p90.` : '';
       await alerts.raise({
         key: KEY,
-        // The mode rides in the cause code so the alert copy can say whether
-        // scans slowed (alertCopy only sees key, cause and detail).
-        cause: `p90_over_${cfg.mode}`,
+        // Whether scans slowed rides in the cause code (alertCopy only sees
+        // key, cause and detail): enforce = slowed, override = enforce held
+        // normal by an admin, observe = alert only.
+        cause: nowPolicy.slowApi ? 'p90_over_enforce' : cfg.mode === 'enforce' ? 'p90_over_override' : 'p90_over_observe',
         detail: `p90 per scheduled refresh ${usd(p90)}, limit ${usd(cfg.tripUsd)}, ${units.length} refreshes in ${cfg.windowDays} days.${topText}`,
       });
     } else if (next.reason === 'cleared') {
       await alerts.resolve(KEY);
     }
-    log.log(`[cost-guard] mode=${cfg.mode} state=${next.state} reason=${next.reason} p90=${usd(p90)} refreshes=${units.length} window=${cfg.windowDays}d`);
-    return { ...patch, override: (saved && saved.override) || 'auto', policy: computePolicy(cfg, saved || patch) };
+    log.log(`[cost-guard] mode=${cfg.mode} state=${next.state} reason=${next.reason} p90=${usd(p90)} refreshes=${units.length} splitExcluded=${splitExcluded} window=${cfg.windowDays}d`);
+    return { ...patch, splitExcluded, override: (saved && saved.override) || 'auto', policy: nowPolicy };
   } catch (e) {
     log.error('[cost-guard] evaluation failed (non-fatal):', e && e.message);
     return null;
@@ -298,11 +315,17 @@ async function setOverride(value, { actorEmail = '', store = null, now = new Dat
     err.status = 400;
     throw err;
   }
+  const cfg = guardConfig();
+  // Observe promises "alert only": nothing may slow a cadence outside enforce.
+  if (value === 'force_slow' && cfg.mode !== 'enforce') {
+    const err = new Error(`Force slow works in enforce mode only. The guard is in ${cfg.mode} mode (env TRACKER_COST_GUARD).`);
+    err.status = 400;
+    throw err;
+  }
   const s = store || mongoStore();
   const prev = (await s.get()) || {};
   const saved = await s.save({ override: value, overrideBy: String(actorEmail || '').slice(0, 200), overrideAt: now });
   invalidatePolicy();
-  const cfg = guardConfig();
   if (computePolicy(cfg, prev).slowApi && !computePolicy(cfg, saved).slowApi) {
     try { await rearm(now); } catch (e) { console.warn('[cost-guard] re-arm after override failed:', e.message); }
   }

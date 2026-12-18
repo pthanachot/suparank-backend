@@ -114,13 +114,69 @@ test('gateVerdict: PASS, FAIL and INSUFFICIENT (count, days)', () => {
 
   const few = r.gateVerdict(scheduledUnits(20, () => 0.01), gate);
   assert.equal(few.verdict, 'INSUFFICIENT');
-  assert.match(few.reasons[0], /20 scheduled full refreshes/);
+  assert.match(few.reasons[0], /20 measured scheduled full refreshes/);
 
   const shortWindow = r.gateVerdict(scheduledUnits(60, () => 0.01, 3), gate);
   assert.equal(shortWindow.verdict, 'INSUFFICIENT');
   assert.match(shortWindow.reasons.join(' '), /3 days/);
 
   assert.equal(r.gateVerdict([], gate).verdict, 'INSUFFICIENT');
+});
+
+/**
+ * Review finding (high): one Daily monitor with 50 prompts, 7 cron scans. 44
+ * prompts cost $0.02 per refresh and 6 cost $0.10 (12%), so the true p90 is
+ * $0.10, while the even split gives every unit the scan mean $0.0296 (PASS).
+ */
+function fiftyPromptWeek({ perPrompt }) {
+  const rows = [];
+  for (let d = 0; d < 7; d++) {
+    const runId = `scan${d}`;
+    const at = `2026-12-${String(10 + d).padStart(2, '0')}T03:00:00Z`;
+    if (perPrompt) {
+      for (let i = 0; i < 50; i++) {
+        rows.push(...refreshRows({ runId, promptId: `p${i}`, at, engines: { chatgpt: i < 44 ? 0.02 : 0.10 }, analyzer: 0, platformCount: 1 }));
+      }
+    } else {
+      // Rows with no promptId: one grouped row per scan holds the scan total.
+      rows.push({ runId, promptId: null, platform: 'chatgpt', engine: 'chatgpt', step: 'search', costUsd: 44 * 0.02 + 6 * 0.10, feeUsd: 0, tokenCostUsd: 0, estimatedUsd: 0, rows: 50, trackerId: 't1', trigger: 'cron', promptCount: 50, platformCount: 1, at: new Date(at), models: ['m'] });
+    }
+  }
+  return r.foldUnits(rows);
+}
+
+test('gateVerdict: a split-only sample can never PASS (review: 50 prompts x 7 scans read p90 $0.0296)', () => {
+  const gate = { thresholdUsd: 0.035, minRefreshes: 50, minDays: 7 };
+  const split = fiftyPromptWeek({ perPrompt: false });
+  assert.equal(split.length, 350);
+  assert.ok(split.every((u) => u.split));
+  const v = r.gateVerdict(split, gate);
+  assert.equal(v.verdict, 'INSUFFICIENT', JSON.stringify(v));
+  assert.equal(v.n, 0, 'split units are not measured refreshes');
+  assert.equal(v.splitExcluded, 350);
+  assert.equal(v.p90Usd, null);
+  assert.match(v.reasons.join(' '), /350 more were left out/);
+  // The same week measured per prompt: the true p90 shows and the gate fails.
+  const measured = r.gateVerdict(fiftyPromptWeek({ perPrompt: true }), gate);
+  assert.equal(measured.verdict, 'FAIL');
+  near(measured.p90Usd, 0.10);
+  assert.equal(measured.n, 350);
+  assert.equal(measured.splitExcluded, 0);
+  // And summarize, as the CLI and the admin view call it.
+  const s = r.summarize(fiftyPromptWeek({ perPrompt: false }), { gate });
+  assert.equal(s.gate.verdict, 'INSUFFICIENT');
+  assert.match(s.warnings.join(' '), /leave them out/);
+});
+
+test('gateVerdict: split units are left out of a sample that is otherwise enough', () => {
+  const gate = { thresholdUsd: 0.035, minRefreshes: 50, minDays: 7 };
+  const units = [...scheduledUnits(60, () => 0.03), ...fiftyPromptWeek({ perPrompt: false }).map((u) => ({ ...u, costUsd: 0.001 }))];
+  const v = r.gateVerdict(units, gate);
+  assert.equal(v.verdict, 'PASS');
+  assert.equal(v.n, 60);
+  assert.equal(v.splitExcluded, 350);
+  near(v.p90Usd, 0.03, 'the cheap split units do not pull the p90 down');
+  assert.deepEqual(v.reasons, [], 'no reason line when the measured sample is enough');
 });
 
 test('summarize: the gate counts scheduled FULL refreshes only; manual are reported apart', () => {
@@ -140,7 +196,10 @@ test('summarize: the gate counts scheduled FULL refreshes only; manual are repor
   assert.equal(s.gate.verdict, 'PASS');
   assert.ok(s.perEngine.manual.chatgpt.p90 >= 1);
   assert.equal(s.coverage.refreshes, 76);
-  assert.deepEqual(s.warnings, []);
+  // Review (low): why the gate may stay short on a busy monitor.
+  assert.equal(s.warnings.length, 1);
+  assert.match(s.warnings[0], /^10 of 66 scheduled refreshes are partial/);
+  assert.equal(/\u2014/.test(s.warnings[0]), false);
 });
 
 test('summarize: warns on split units and on a large share of assumed fees', () => {
@@ -149,6 +208,7 @@ test('summarize: warns on split units and on a large share of assumed fees', () 
   assert.equal(s.coverage.splitUnits, 2);
   assert.ok(s.coverage.estimatedShare > 0.5);
   assert.equal(s.warnings.length, 2);
+  assert.match(s.warnings[1], /^Assumed vendor fees are \d+% of this cost\.$/);
 });
 
 test('buildReport: maps the trigger filter and the window onto the loader', async () => {
@@ -183,6 +243,8 @@ test('loadRows: matches tracker rows with a run id in the window and groups per 
   assert.equal(match['metadata.trackerId'], 't1');
   assert.deepEqual(match['metadata.trigger'], { $in: ['cron'] });
   assert.ok(pipeline[1].$group._id.promptId);
+  // Review (low): assumed fees are the FEE part of estimate rows, not their whole cost.
+  assert.deepEqual(pipeline[1].$group.estimatedUsd, { $sum: { $cond: [{ $eq: ['$pricing', 'estimate'] }, { $ifNull: ['$feeUsd', 0] }, 0] } });
   assert.equal(out[0].runId, 's');
   assert.equal(out[0].platform, 'gemini');
   near(out[0].costUsd, 0.04);

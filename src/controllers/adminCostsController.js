@@ -10,7 +10,8 @@
  *   GET /api/admin/costs/guard
  *   PUT /api/admin/costs/guard { override: 'auto' | 'force_slow' | 'force_normal' }
  *       The guard's settings, last evaluation and live policy; the override is
- *       audit-logged (admin.tracker_cost_guard.override).
+ *       audit-logged (admin.tracker_cost_guard.override). Overrides act in
+ *       enforce mode only; force_slow outside enforce is a 400.
  *
  * Behind the existing platform-admin gate (adminRoutes adminMiddleware). Reads
  * are not audit-logged (reading a cost total changes nothing), like

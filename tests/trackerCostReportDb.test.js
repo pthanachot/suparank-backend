@@ -77,6 +77,14 @@ test('loadRows: window, org, tracker and trigger filters; rows without a run id 
   const built = await report.buildReport({ days: 1, trigger: 'scheduled' });
   assert.equal(built.refreshes.scheduledFull.n, 2);
   assert.equal(built.gate.verdict, 'INSUFFICIENT');
+
+  // Review fix (low): "assumed fees" are the fee part of estimate rows only
+  // (2 x $0.01 per unit), not their measured token cost too.
+  assert.ok(Math.abs(a.estimatedUsd - 0.02) < 1e-12, `assumed fees ${a.estimatedUsd}`);
+  const cogs = await AiCostLedger.cogsBy('action', { sinceMs: 3600e3 });
+  const tracker = cogs.find((r) => r._id === 'tracker_scan');
+  assert.ok(Math.abs(tracker.estimatedUsd - 0.06) < 1e-12, `cogs assumed fees ${tracker.estimatedUsd} (3 refreshes x 2 x $0.01)`);
+  assert.equal(tracker.estimatedCalls, 6);
 });
 
 test('guard storage: one row, evaluation and override persist; policy reads it', async () => {

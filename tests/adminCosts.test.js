@@ -112,6 +112,24 @@ test('PUT /costs/guard validates the override, stores it and writes an audit row
   assert.deepEqual(calls.audit[0].after, { override: 'force_slow' });
 });
 
+test('PUT /costs/guard force_slow outside enforce mode is a 400 with the reason, nothing stored, no audit row', async () => {
+  // The real setOverride (its mode check runs before any store access).
+  guard.setOverride = real.setOverride;
+  const prevMode = process.env.TRACKER_COST_GUARD;
+  process.env.TRACKER_COST_GUARD = 'observe';
+  try {
+    const r = res();
+    await ctl.updateCostGuard({ body: { override: 'force_slow' }, user: { userId: 'u1', email: 'a@x.com' } }, r);
+    await new Promise((done) => setImmediate(done));
+    assert.equal(r.statusCode, 400);
+    assert.match(r.body.error, /enforce mode only/);
+    assert.equal(calls.audit.length, 0);
+  } finally {
+    if (prevMode === undefined) delete process.env.TRACKER_COST_GUARD;
+    else process.env.TRACKER_COST_GUARD = prevMode;
+  }
+});
+
 test('the four cost routes are registered on the admin router', () => {
   const router = require('../src/routes/adminRoutes');
   const keys = [];

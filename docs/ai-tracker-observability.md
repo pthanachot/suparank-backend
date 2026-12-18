@@ -60,13 +60,20 @@ MONGODB_URI=... $BIN scripts/reconcileTrackerCredits.js
 ## Cost per refresh, the launch gate and the cost guard (pricing launch, T5)
 
 Every tracker ledger row (`AiCostLedger`, action `tracker_scan`) now carries
-`runId` (the scan id), `promptId` (when the run is one prompt; per prompt once
-the scan engine passes a per-call ctx), `metadata.trigger`, `metadata.platform`
-(the answer engine), `metadata.promptCount` / `platformCount`, and the vendor
-fees (`fees`, `feeUsd`, `tokenCostUsd`, `pricing`). Fee prices live in
-`src/config/vendorFees.js` (env `AI_COST_*`). Until the per-engine extractors
-are wired, a search row books the engine's list fee as an estimate
-(`pricing: 'estimate'`).
+`runId` (the scan id), `promptId` (runScan gives every prompt-and-engine call
+its own cost ctx), `metadata.trigger`, `metadata.platform` (the answer engine,
+on analyzer rows too), `metadata.promptCount`, `metadata.platformCount` (the
+engines that prompt was really asked on: on the monitor, key set, allowed by
+the prompt's own engine list), and the vendor fees (`fees`, `feeUsd`,
+`tokenCostUsd`, `pricing`). Fee prices live in `src/config/vendorFees.js`
+(env `AI_COST_*`). Until the per-engine extractors are wired, a search row
+books the engine's list fee as an estimate (`pricing: 'estimate'`); "assumed
+fees" in the report are the fee part of those rows only.
+
+A refresh unit is one prompt in one scan. A row with no `promptId` (a
+scan-level row from some other caller) is split evenly across the scan's
+prompts and marked split. Split units carry the scan mean, so the gate and the
+cost guard leave them out; the report counts them under coverage.
 
 Read it:
 
@@ -84,8 +91,13 @@ Gate runbook:
    engine, frequency Daily. Note its id. Do not refresh it by hand.
 3. Let 7 scheduled ticks run (03:00 UTC).
 4. `node scripts/trackerCostReport.js --days 7 --tracker <id> --trigger scheduled`.
-   PASS needs a full-refresh p90 at or under $0.035 on at least 50 full
-   refreshes over at least 7 days (`TRACKER_COST_GATE_*` env to change).
+   PASS needs a full-refresh p90 at or under $0.035 on at least 50 measured
+   full refreshes (one per prompt per scan, split units never count) over at
+   least 7 days (`TRACKER_COST_GATE_*` env to change). With 50 Daily prompts
+   the sample is 350 refreshes. Check that the report shows
+   "split from scan totals 0" and no "partial" warning: a partial refresh
+   (an engine failed) is left out of the gate, so a failing engine shows up
+   as a short sample, not as a cheap one.
 5. Reconcile the 7-day ledger total with the vendor consoles (OpenAI usage,
    Google AI Studio billing, Anthropic console, Perplexity, DataForSEO,
    OpenRouter). A gap over 10% is a fee-table bug: fix it before trusting the verdict.
@@ -99,7 +111,7 @@ Cost guard (`src/services/trackerCostGuard.js`), evaluated in the 03:00 cron:
 | `TRACKER_COST_GUARD_TRIP_P90_USD` | `0.05` | trip when the scheduled-refresh p90 is above this |
 | `TRACKER_COST_GUARD_CLEAR_P90_USD` | `0.035` | clear at or under this |
 | `TRACKER_COST_GUARD_WINDOW_DAYS` | `3` | rolling window |
-| `TRACKER_COST_GUARD_MIN_REFRESHES` | `30` | fewer: no state change |
+| `TRACKER_COST_GUARD_MIN_REFRESHES` | `30` | fewer measured refreshes (split units never count): no state change |
 | `TRACKER_COST_GUARD_SLOW_FREQUENCY` | `Weekly` | cadence of slowed prompts |
 
 A trip opens ops alert `tracker.cost-guard` (link: Admin > Costs); a clear
@@ -107,4 +119,7 @@ resolves it. In enforce mode, while tripped, scheduled Daily prompts whose
 engines are all API engines run weekly (executeScan reads each prompt through
 `scheduleView`). Manual refreshes are never slowed. Admin override
 (auto / force slow / force normal) is audited as `admin.tracker_cost_guard.override`.
+Overrides act in enforce mode only: observe never changes a cadence, force
+slow is refused outside enforce, and a force slow set under enforce stops
+(monitors re-armed at the next check) once the env moves to observe or off.
 Keep `observe` until the new stack passes the gate.

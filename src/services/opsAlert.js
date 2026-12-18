@@ -298,9 +298,9 @@ function alertCopy(key, cause, doc = {}) {
     problem = 'AI Tracker refresh cost is over its limit';
     const detail = String(doc.detail || '').replace(/\s+/g, ' ').trim();
     what = detail || 'The p90 cost of a scheduled refresh went over the guard limit.';
-    impact = c === 'p90_over_enforce'
-      ? 'Scheduled AI Tracker scans on API engines now run weekly.'
-      : 'No cadence change: the guard is in observe mode.';
+    if (c === 'p90_over_enforce') impact = 'Scheduled AI Tracker scans on API engines now run weekly.';
+    else if (c === 'p90_over_override') impact = 'No cadence change: an admin set the guard to force normal.';
+    else impact = 'No cadence change: the guard is in observe mode.';
     fix = 'Open Admin > Costs to see which engine moved.';
     fixedProblem = 'AI Tracker refresh cost is back under its limit';
   } else if (isPublishKey(key)) {

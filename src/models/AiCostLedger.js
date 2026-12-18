@@ -109,7 +109,9 @@ aiCostLedgerSchema.index({ runId: 1, promptId: 1 }, { sparse: true });
  * Aggregate cost + token totals grouped by a field ('action' | 'tier' |
  * 'model' | 'provider'), optionally filtered by a since date and org.
  * Returns [{ _id, costUsd, tokensIn, tokensOut, calls, tokenCostUsd, feeUsd,
- * estimatedUsd, estimatedCalls }] sorted by cost desc.
+ * estimatedUsd, estimatedCalls }] sorted by cost desc. estimatedUsd is the
+ * assumed-fee amount (feeUsd of rows priced 'estimate'), estimatedCalls the
+ * number of such rows.
  */
 aiCostLedgerSchema.statics.cogsBy = async function (
   groupBy = 'action',
@@ -130,7 +132,9 @@ aiCostLedgerSchema.statics.cogsBy = async function (
         // two can sum to less than costUsd over an old window.
         tokenCostUsd: { $sum: { $ifNull: ['$tokenCostUsd', 0] } },
         feeUsd: { $sum: { $ifNull: ['$feeUsd', 0] } },
-        estimatedUsd: { $sum: { $cond: [{ $eq: ['$pricing', 'estimate'] }, '$costUsd', 0] } },
+        // Assumed fees: only the FEE part of rows priced 'estimate' (their
+        // token cost is measured, not assumed).
+        estimatedUsd: { $sum: { $cond: [{ $eq: ['$pricing', 'estimate'] }, { $ifNull: ['$feeUsd', 0] }, 0] } },
         estimatedCalls: { $sum: { $cond: [{ $eq: ['$pricing', 'estimate'] }, 1, 0] } },
       },
     },

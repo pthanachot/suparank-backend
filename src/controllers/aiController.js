@@ -17,7 +17,7 @@ const imageStorage = require('../services/imageStorage');
 const creditService = require('../services/creditService');
 const { resolveCredits, INLINE_EDIT_PRICE_KEY, inlineEditCredits } = require('../config/creditRules');
 const { inlineReplyProblem, repeatsOnlySurroundings, REPEAT_ONLY_ERROR } = require('../services/inlineEditValidation');
-const { classifyAgentRun, isPlanArticleWrite, resolveAgentRun, commandDeliverable, commandWordsChanged, engineAgentParams, isDraftRun, engineSessionMode } = require('../config/agentBilling');
+const { classifyAgentRun, isPlanArticleWrite, resolveAgentRun, commandDeliverable, commandWordsChanged, engineAgentParams, isDraftRun, engineSessionMode, TYPED_ARTICLE_KINDS, typedRunNeedsKind } = require('../config/agentBilling');
 // Brand Voice QA (Dec 2026): the voice every editor AI path is given (C1/C2)
 // and the brief-vs-voice conflict check (C7).
 const sessionVoice = require('../services/sessionVoice');
@@ -368,6 +368,10 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
   let runScopeEvent = null;
   // QA R9 4: the command run's outcome (completion.outcome), checked.
   let runOutcomeData = null;
+  // Pricing launch A5: what a typed run's message asked for, as the engine
+  // read it (completion.request: whole | rewrite | narrow | chat_only |
+  // continue | other), or null (an older engine, or not a typed run).
+  let runRequestKind = null;
   // QA R9 4 (review): the engine said how the run ended (a `complete` event).
   let completeSeen = false;
   const absorbed =(ev) => absorbErrors && ev && ev.type === 'error' && !TRUNCATED_STOPS.has(typeof ev.code === 'string' ? ev.code : '') && ev.code !== 'busy';
@@ -441,6 +445,9 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
           }
           if (ev && ev.type === 'complete' && ev.completion && ev.completion.outcome) {
             runOutcomeData = runEndService.sanitizeOutcome(ev.completion.outcome) || runOutcomeData;
+          }
+          if (ev && ev.type === 'complete' && ev.completion && typeof ev.completion.request === 'string') {
+            runRequestKind = ev.completion.request.slice(0, 20); // A5
           }
           if (ev && ev.type === 'complete') completeSeen = true;
           if (ev && ev.type === 'mode_transition' && articleMode && ev.mode !== articleMode) {
@@ -650,6 +657,10 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
     // QA R9 4: the engine's outcome of a command run, or null (older engine).
     outcome() {
       return runOutcomeData;
+    },
+    // Pricing launch A5: the typed run's request kind, or null.
+    requestKind() {
+      return runRequestKind;
     },
     // QA R9 4 (review): did the engine send a `complete` event?
     sawComplete() {
@@ -1105,6 +1116,25 @@ async function clearIncompleteGeneration(content, outcome) {
   }
 }
 
+/**
+ * Pricing launch A5: what a typed freeform message asks for, read by the
+ * writing engine's classifier (POST /api/request-kind), or null when the run
+ * is not a typed edit (a command, Auto-write, a plan draft) or the engine
+ * did not answer in time. Never throws.
+ */
+async function typedRequestKind(body, runGate, content, draftRun) {
+  if (!typedRunNeedsKind(body, runGate, draftRun)) return null;
+  try {
+    return await writingEngine.requestKind({
+      goal: body.goal,
+      articleWords: Number(content && content.wordCount) || 0,
+    });
+  } catch (e) {
+    console.warn(`[agent] request-kind unavailable (run keeps its edit price): ${e && e.message}`);
+    return null;
+  }
+}
+
 async function checkArticleAllowance(req, content) {
   const isFirstGen = !content.articleGeneratedAt;
   const coveredRetry = isCoveredRetry(content);
@@ -1154,7 +1184,10 @@ async function checkArticleAllowance(req, content) {
     if (!isFirstGen) {
       why = isPlanArticleWrite(content)
         ? ' Writing the article from its new outline would use another one.'
-        : ' Regenerating an article uses another one.';
+        // Pricing launch A5: a typed request for the whole article.
+        : req.typedArticleRequest
+          ? ' Writing or rewriting the whole article uses another one.'
+          : ' Regenerating an article uses another one.';
     }
     return {
       isFirstGen,
@@ -2892,7 +2925,18 @@ const agent = async (req, res) => {
     // write path hard-blocks past the allowance regardless of credit balance;
     // the finite-pool pricing is only the spoof backstop (AT-2). The slot is
     // consumed at COMPLETION and only if the run actually wrote the document.
-    billingAction = classifyAgentRun(req.body, content);
+    // Pricing launch A5: a typed message that asks for the whole article
+    // ("write the full article", "rewrite the whole article") is an article
+    // run, count-gated like Auto-write. The writing engine's own classifier
+    // reads the message (1.5 s budget); on any failure the run keeps its
+    // ordinary price and the post-run backstop below may still count it.
+    // Only the server's answer is read, never a client field.
+    const typedKind = await typedRequestKind(req.body, runGate, content, draftRun);
+    billingAction = classifyAgentRun(req.body, content, { requestKind: typedKind });
+    req.typedArticleRequest = TYPED_ARTICLE_KINDS.has(typedKind) && billingAction === 'articleGenerate';
+    if (TYPED_ARTICLE_KINDS.has(typedKind) && billingAction === 'articleGenerate') {
+      console.log(`[agent] typed whole-article request (${typedKind}) billed as an article content=${content.contentNumber}`);
+    }
     // SLOT enforcement (review BLOCKER-1): a spoofed mode/commandName can
     // lower the PRICE — an accepted, pool-bounded floor — but must NEVER
     // bypass the article allowance or the plan's one-generation stamp. QA R6
@@ -3636,7 +3680,25 @@ const agent = async (req, res) => {
     // lines never say "not charged" alone then (a Free draft costs 0 credits
     // and one of the writer's three articles).
     let articleUsed = null;
-    if (articleGate && wroteDocument && !notReceived) {
+    // Pricing launch A5 backstop: a typed run billed as an edit (the
+    // pre-run classification was unavailable) whose engine reports a request
+    // for the whole article, and that wrote, uses an article like Auto-write.
+    // Credits cannot be raised after the run (settlement only refunds), so
+    // this counts the article only, and never past the limit.
+    if (!articleGate && wroteDocument && !notReceived && billingAction === 'inlineAction'
+      && TYPED_ARTICLE_KINDS.has(usageTap.requestKind()) && content.articleQuotaState !== 'pending') {
+      try {
+        const lateGate = await checkArticleAllowance(req, content);
+        if (!lateGate.blocked) {
+          articleUsed = await commitArticleGeneration(content, lateGate, genOutcome);
+          console.log(`[agent] typed whole-article run (${usageTap.requestKind()}) counted after the run content=${content.contentNumber}`);
+        } else {
+          console.warn(`[agent] typed whole-article run over the article limit, not counted content=${content.contentNumber}`);
+        }
+      } catch (e) {
+        console.error('[article-gate] typed-run backstop failed (non-fatal):', e.message);
+      }
+    } else if (articleGate && wroteDocument && !notReceived) {
       articleUsed = await commitArticleGeneration(content, articleGate, genOutcome);
     } else if (!articleGate && wroteDocument && !notReceived && content.articleQuotaState !== 'pending') {
       // A draft run that is not slot-gated (Continue writing) and finishes

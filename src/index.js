@@ -580,6 +580,15 @@ cron.schedule('* * * * *', async () => {
   }
 });
 
+// ─── Pricing launch A3: keyword-volume cache sync (every 2 minutes) ─────────
+// Keeps the SEO engine's DataForSEO volume cache in Mongo (KeywordVolume) and
+// pushes it back after an engine restart, so a deploy no longer re-bills every
+// keyword. Kill switch: VOLUME_CACHE_SYNC=off. See services/volumeCacheSync.
+cron.schedule('*/2 * * * *', async () => {
+  if (require('mongoose').connection.readyState !== 1) return;
+  await require('./services/volumeCacheSync').syncOnce(); // never throws
+});
+
 // ─── Newsletter send worker (every minute) ───────────────────────────────────
 // Starts due scheduled campaigns and sends the next batch of queued
 // recipients, throttled by NewsletterSettings.sendRatePerMinute. "Send now"

@@ -443,6 +443,37 @@ async function compact({ messages, previousSummary, maxTokens }, signal) {
   return res.json();
 }
 
+// Pricing launch A5: the request kinds POST /api/request-kind may answer.
+const REQUEST_KINDS = new Set(['whole', 'rewrite', 'narrow', 'chat_only', 'continue', 'other']);
+const REQUEST_KIND_TIMEOUT_MS = 1500;
+
+/**
+ * Pricing launch A5: what a typed message asks for, read by the engine's own
+ * request classifier (the one a typed run applies at its start). Stateless,
+ * no model call. Throws on any failure (the caller keeps the edit price);
+ * an answer outside the known kinds is "other".
+ */
+async function requestKind({ goal, articleWords = 0, previousKind = '' }, signal) {
+  const res = await fetch(`${WRITING_ENGINE_URL}/api/request-kind`, {
+    method: 'POST',
+    headers: engineHeaders(),
+    body: JSON.stringify({
+      goal: String(goal || '').slice(0, 20000),
+      article_words: Math.max(0, Math.round(Number(articleWords) || 0)),
+      previous_kind: previousKind || '',
+    }),
+    signal: signal ?? AbortSignal.timeout(REQUEST_KIND_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    const err = new Error(`Writing Engine: request-kind failed (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  const kind = data && typeof data.kind === 'string' ? data.kind : '';
+  return REQUEST_KINDS.has(kind) ? kind : 'other';
+}
+
 // ─── M5: plan-mode push methods ─────────────────────────────────────────
 //
 // Express orchestrates plan-mode state by pushing the current view onto
@@ -775,6 +806,7 @@ module.exports = {
   complete,
   seedMessages,
   compact,
+  requestKind, // pricing launch A5
   submitClarifyAnswer,
   steer,
   getContent,

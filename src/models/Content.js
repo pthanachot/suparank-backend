@@ -374,6 +374,10 @@ const contentSchema = new mongoose.Schema(
         reason: String,
         engines: { type: [new mongoose.Schema({ engine: String, status: String, answers: Number }, { _id: false })], default: [] },
         at: Date,
+        // Pricing launch A2: set when a later run (delta re-score or partial
+        // free retry) kept these AI answers instead of asking the engines
+        // again. `at` stays the date the answers were collected.
+        reusedAt: Date,
       }, { _id: false }),
       default: null,
     },
@@ -392,6 +396,13 @@ const contentSchema = new mongoose.Schema(
     // QA R9 item 2 (G7): when the last free analysis retries started (the
     // last 3 kept). At most 3 per article per 24 h.
     analysisFreeRetryLog: { type: [Date], default: undefined },
+    // Pricing launch A4 (D7): free analysis retries ever started on this
+    // article. At most FREE_RETRY_LIFETIME_CAP (6), on top of 3 per 24 h.
+    analysisFreeRetryTotal: { type: Number, default: undefined },
+    // Pricing launch A4 (D8): free first-analysis attempts started on this
+    // article while it never reached ready. After FIRST_ATTEMPT_CAP (3) the
+    // next run is the paid re-analysis (refunded if it does not complete).
+    analysisFirstAttempts: { type: Number, default: undefined },
 
     // Per-URL competitor-crawl failures surfaced by the engine's /analyze
     // (SSRF rejection, timeout, 4xx, empty body) — these explain WHY a

@@ -37,12 +37,16 @@
  *    chat-with-EditTool) lands at the 1-2 credit floor on FINITE pools —
  *    Free: ≤100-200 budget-preset runs lifetime from the non-renewing 200
  *    sample. Bounded, attributable via the cost ledger; accepted.
- *  - KNOWN GAP (accepted): typed freeform goals ("rewrite the whole article")
- *    bill inlineAction with no slot — full-rewrite intent is client-side
- *    there, on a planned article too (R6: a typed message is never a draft
- *    run). Same pool bound applies. The gated honest paths are Auto-write
- *    (intent), the plan draft (Write the draft / Continue writing), and slash
- *    commands.
+ *  - Typed freeform goals ("write the full article", "rewrite the whole
+ *    article"): pricing launch A5 closed the old KNOWN GAP. The writing
+ *    engine's own request classifier (POST /api/request-kind, the one a typed
+ *    run applies at its start) reads the message server-side; a whole or
+ *    rewrite request classifies articleGenerate (count-gated like
+ *    Auto-write). A request for one part ("rewrite the intro"), a question
+ *    or a chat-only reply keeps inlineAction. When the classifier is
+ *    unavailable the run keeps inlineAction and the engine's completion
+ *    `request` field counts the article after the run (aiController
+ *    backstop). The client never supplies the kind.
  */
 
 // Price table only — creditCosts requires nothing, so this stays acyclic.
@@ -120,7 +124,23 @@ function requestsDraft(body = {}) {
  *   plan's article write (see isPlanArticleWrite, requestsDraft).
  * @returns {string} creditCosts.js action key
  */
-function classifyAgentRun(body = {}, content = null) {
+// Pricing launch A5: request kinds (writing engine request_kind.go) that are
+// a whole-article write.
+const TYPED_ARTICLE_KINDS = new Set(['whole', 'rewrite']);
+
+/**
+ * A5: does this run need the engine's request kind? A typed freeform message
+ * only (not Auto-write, not a plan draft, not a command), with a goal, while
+ * TYPED_ARTICLE_BILLING is not "off".
+ */
+function typedRunNeedsKind(body = {}, runGate = {}, draftRun = false) {
+  if (String(process.env.TYPED_ARTICLE_BILLING || '').trim().toLowerCase() === 'off') return false;
+  if (!runGate || runGate.mode !== 'freeform' || draftRun) return false;
+  if (body.intent === 'auto-write') return false;
+  return typeof body.goal === 'string' && body.goal.trim() !== '';
+}
+
+function classifyAgentRun(body = {}, content = null, { requestKind = null } = {}) {
   // canonicalMode, not body.mode: this function's polarity ("anything not
   // freeform is a command") is the OPPOSITE of resolveAgentRun's ("anything
   // not sequential is freeform"). Read raw, "SEQUENTIAL" lands in the command
@@ -134,6 +154,8 @@ function classifyAgentRun(body = {}, content = null) {
     // message or a question under it is an ordinary run (it never drafts:
     // the engine gets it in chat mode, see engineSessionMode).
     if (isPlanArticleWrite(content) && requestsDraft(body)) return 'articleGenerate';
+    // A5: the server-side reading of a typed message asks for the whole article.
+    if (TYPED_ARTICLE_KINDS.has(requestKind)) return 'articleGenerate';
     return 'inlineAction';
   }
   // sequential (slash-command) path — default-to-expensive on unknown commands.
@@ -637,4 +659,5 @@ module.exports = {
   IMAGE_BUDGET_PER_RUN, DEFAULT_DISABLED_AGENT_COMMANDS,
   RETIRED_AGENT_COMMANDS, withoutRetiredCommands,
   classifyAgentRun, isPlanArticleWrite, resolveAgentRun, canonicalMode,
+  TYPED_ARTICLE_KINDS, typedRunNeedsKind, // pricing launch A5
 };

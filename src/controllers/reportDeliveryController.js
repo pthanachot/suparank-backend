@@ -50,6 +50,12 @@ const { MATRIX, ROLE_NAMES } = require('../scripts/configPermissions');
 /** The request clock (a seam so tests can fix "now"). */
 const clock = { now: () => new Date() };
 
+/**
+ * px/SPEC.md P8: monthly client emails are an Agency feature. The refusal
+ * for an org with no paid plan matches the frontend toast word for word.
+ */
+const MONTHLY_EMAIL_PLAN_TEXT = 'Monthly emails need the Agency plan.';
+
 /** Map a service error (err.status) to its JSON response. */
 function _sendServiceError(res, err) {
   const body = { error: err.message };
@@ -214,7 +220,8 @@ function _eligibility({ paid, org, ws, planAllows = true }) {
     return {
       eligible: false,
       ineligibleReason: 'no_paid_plan',
-      ineligibleMessage: 'Monthly emails need a paid plan.',
+      // px/SPEC.md P8: the same words as the frontend toast.
+      ineligibleMessage: MONTHLY_EMAIL_PLAN_TEXT,
     };
   }
   // px/SPEC.md P8: monthly client emails are an Agency feature. The schedule
@@ -743,6 +750,7 @@ module.exports = {
   publicUnsubscribe,
   // crq H4: the report-designs PATCH refuses isDefault true without it.
   emailEligibility,
+  MONTHLY_EMAIL_PLAN_TEXT,
   // Exposed for unit tests.
   clock,
   canManageRole,

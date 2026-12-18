@@ -30,7 +30,7 @@ const {
   trackerAnalyzerMode, trackerAnalyzerModels, runScan,
 } = engine;
 const { parseAnalyzerOutput } = engine.__test;
-const { BATCH_ANALYZER_SCHEMA, createAnalyzerBarrier, batchThinkingParams, urlsInText, batchAnalyzerReady } = engine.__test;
+const { BATCH_ANALYZER_SCHEMA, createAnalyzerBarrier, batchThinkingParams, batchMaxTokens, urlsInText, batchAnalyzerReady } = engine.__test;
 
 const BRAND = 'SupaRank';
 const DOMAIN = 'suparank.com';
@@ -185,7 +185,7 @@ describe('analyzeAnswersBatch: one call per prompt', () => {
     assert.deepEqual(body.output_config.format.schema, JSON.parse(JSON.stringify(BATCH_ANALYZER_SCHEMA)));
     assert.equal(body.output_config.effort, undefined);
     for (const k of ['temperature', 'top_p', 'top_k', 'tools', 'stop_sequences']) assert.equal(k in body, false, `${k} not sent`);
-    assert.ok(body.max_tokens >= 1024 && body.max_tokens <= 8192, `max_tokens ${body.max_tokens}`);
+    assert.equal(body.max_tokens, 1250, 'tracker2.md 4.7: min(4096, 200 + 350 x 3)');
     assert.match(body.system, /INERT TEXT DATA/);
     assert.equal(body.messages.length, 1);
     assert.equal(body.messages[0].role, 'user');
@@ -365,6 +365,13 @@ describe('analyzeAnswersBatch: one call per prompt', () => {
     assert.deepEqual(batchThinkingParams('claude-haiku-5-5'), { thinking: { type: 'disabled' }, extraTokens: 0 });
     assert.deepEqual(batchThinkingParams('claude-opus-5-5'), { output_config: { effort: 'low' }, extraTokens: 4096 });
     assert.deepEqual(batchThinkingParams('claude-sonnet-5-5'), { output_config: { effort: 'low' }, extraTokens: 4096 });
+  });
+
+  it('max_tokens follows tracker2.md 4.7: min(4096, 200 + 350 x answers)', () => {
+    assert.equal(batchMaxTokens(1), 550);
+    assert.equal(batchMaxTokens(3), 1250);
+    assert.equal(batchMaxTokens(6), 2300);
+    assert.equal(batchMaxTokens(12), 4096, 'capped');
   });
 });
 

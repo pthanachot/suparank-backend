@@ -3071,6 +3071,11 @@ function batchThinkingParams(model) {
   return { thinking: { type: 'disabled' }, extraTokens: 0 };
 }
 
+/** Output cap of a batch call (tracker2.md 4.7, D3): min(4096, 200 + 350 x answers). */
+function batchMaxTokens(answerCount) {
+  return Math.min(4096, 200 + 350 * Math.max(1, answerCount));
+}
+
 /**
  * One batch call on the Anthropic Messages API (structured output). Tries the
  * TRACKER_ANALYZER_MODELS list in order while a call gets no usable reply.
@@ -3090,9 +3095,12 @@ async function callBatchAnalyzer(prompt, answerCount, ctx) {
     const outputConfig = { ...(thinking.output_config || {}), format: { type: 'json_schema', schema: BATCH_ANALYZER_SCHEMA } };
     const body = {
       model,
-      // About 150 output tokens per answer is typical; the cap only stops a
-      // runaway list (a cut-off JSON sends the whole batch per answer).
-      max_tokens: Math.min(8192, 512 + 768 * answerCount) + extraTokens,
+      // tracker2.md 4.7 (D3): min(4096, 200 + 350 x answers), 2,300 for 6
+      // answers. About 150 output tokens per answer is typical; the budget is
+      // shared by the batch, so one long brand list borrows from short ones.
+      // The cap only stops a runaway list (a cut-off JSON sends the whole
+      // batch per answer and logs a max_tokens warning).
+      max_tokens: batchMaxTokens(answerCount) + extraTokens,
       ...(thinking.thinking && { thinking: thinking.thinking }),
       output_config: outputConfig,
       system: prompt.system,
@@ -4050,7 +4058,7 @@ module.exports = {
   parseBatchAnalyzerOutput,
   __test: {
     // Batched analyzer internals.
-    urlsInText, createAnalyzerBarrier, callBatchAnalyzer, batchThinkingParams, batchAnalyzerReady, BATCH_ANALYZER_SCHEMA,
+    urlsInText, createAnalyzerBarrier, callBatchAnalyzer, batchThinkingParams, batchMaxTokens, batchAnalyzerReady, BATCH_ANALYZER_SCHEMA,
     embedGeminiCitations, appendGeminiSources, resolveRedirectURL, parseAnalyzerOutput, buildAnalyzerPrompt, currentDateLine, answerProse, rankByAnswerText, ownMentionOffsets, integrationOccurrence, sourceOccurrence, isObjectListGap, nonCompetitorReason,
     // Google surfaces: the DataForSEO parser and answer normaliser, and the
     // availability log (its warning names the missing env var(s)).

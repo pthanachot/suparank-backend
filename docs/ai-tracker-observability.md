@@ -58,8 +58,22 @@ perAnswerFallbacks=M` (`analyzerCalls` still counts answers, so
 `engine: analyzer` row per call with `metadata.answers`. A
 `perAnswerFallbacks` share above about 10% means the batch output is often
 unusable (schema, refusal, cut-off): check the `analyzeAnswersBatch` warnings.
-Before switching it on: `node tests/aiTracker/eval/run.js --live --agree`
-(billed) must report at least 95% agreement.
+Before switching it on, run the agreement gate (billed) on stored production
+answers:
+
+```bash
+node tests/aiTracker/eval/run.js --live --agree --answers stored-answers.json
+```
+
+`stored-answers.json` is a JSON array of `{ id, query, targetBrand, domain,
+answer, engine }` (every field a string, ids unique), at least 200 answers
+from real scans (about 50 prompts x 4 to 6 engines). It must PASS: at least
+95% agreement over at least 200 answers the batch analysed, and batch
+fallbacks and per-answer (reference) fallbacks each at most 5% of the
+answers. `failReasons` in the JSON output says why a run failed. Flags:
+`--floor`, `--min-answers`, `--max-fallback`. Do not add `--record`: it is
+refused with `--answers` (customer data must not land in the tracked
+`recorded/*.json` files).
 
 ## Scheduled jobs
 

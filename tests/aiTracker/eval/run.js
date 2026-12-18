@@ -22,19 +22,31 @@
  *       an answer whose entry is missing goes to the per-answer chain, which
  *       replays recorded/kimi.json. --live --batched calls claude-haiku-5-5
  *       on the Anthropic API (ANTHROPIC_API_KEY; billed); --record saves the
- *       entries per row into recorded/batch.json.
+ *       entries per row into recorded/batch.json (corpus rows only).
  *   --agree     run BOTH analyzers on the same stored answers and print the
  *       agreement rate (labels not needed). An answer agrees when mentioned
  *       and cited are equal, rank is equal or both null, the brand sets match
  *       at least 0.8 (greedy isSameBrand matching over the larger set) and
- *       the sentiment label is equal. Gate: rate >= --floor (default 95).
- *       Mocked: both replays (a pipeline check). The real gate is the
- *       owner's billed run:
- *         node tests/aiTracker/eval/run.js --live --agree [--answers more.json]
+ *       the sentiment label is equal. Only answers the BATCH analysed are
+ *       compared; an answer the batch sent to the per-answer chain is a batch
+ *       fallback, and an answer whose per-answer reference fell to the regex
+ *       fallback is a reference fallback (neither is compared). PASS needs
+ *       all of: rate >= --floor (default 95), compared >= --min-answers
+ *       (default 200 live, 1 mocked), batch fallbacks and reference
+ *       fallbacks each <= --max-fallback percent of the answers (default 5).
+ *       Mocked: both replays of the corpus (a pipeline check). The real gate
+ *       is the owner's billed run on stored production answers:
+ *         node tests/aiTracker/eval/run.js --live --agree --answers stored.json
  *       (OPENROUTER_API_KEY + ANTHROPIC_API_KEY; about 1 per-answer call per
- *       answer plus 1 batch call per prompt). --answers adds stored answers
- *       (a JSON array of { id, query, targetBrand, domain, answer, engine? }),
- *       e.g. 200 answers exported from real scans. Exit code 0 PASS, 1 FAIL.
+ *       answer plus 1 batch call per prompt). --answers is REQUIRED live and
+ *       replaces the corpus: a JSON array of
+ *       { id, query, targetBrand, domain, answer, engine? }, every field a
+ *       string (answer non-empty, ids unique), e.g. 200 answers exported from
+ *       real scans (about 50 prompts x 4 to 6 engines, so the batches look
+ *       like production's). A malformed row stops the run. Exit code 0 PASS,
+ *       1 FAIL.
+ *   --record is refused with --answers and with --agree: stored answers are
+ *       customer data and the recorded files are tracked in a public repo.
  *
  * Scoring (rows with non-draft labels only; knownLimitation rows are run and
  * reported but EXCLUDED from floors):
@@ -55,9 +67,50 @@ const RECORDED_FILE = path.join(EVAL_DIR, 'recorded/kimi.json');
 const BATCH_RECORDED_FILE = path.join(EVAL_DIR, 'recorded/batch.json');
 const BASELINE_FILE = path.join(EVAL_DIR, 'baseline.json');
 const AGREE_FLOOR_DEFAULT = 95;
+// The agreement gate (tracker2.md D4: 200 stored answers) and its fallback cap:
+// an answer the batch did not analyse proves nothing about the batch.
+const AGREE_MIN_ANSWERS_LIVE = 200;
+const AGREE_MAX_FALLBACK_DEFAULT = 5;
 
 const engine = require(path.join(BACKEND, 'src/services/aiTrackerScanEngine'));
 const { analyzeResponse, analyzeAnswersBatch, sanitizeForAnalyzer, isSameBrand } = engine;
+
+const RECORD_WITH_ANSWERS_ERROR = '--record cannot be combined with --answers: stored answers are customer data '
+  + '(brands, cited URLs) and recorded/*.json is tracked in a public repo. Record corpus rows only.';
+
+/**
+ * Stored answers for --answers: a JSON array of
+ * { id, query, targetBrand, domain, answer, engine? }. Every row is checked;
+ * a malformed one stops the run (a silently dropped row would shrink the
+ * gate's population, and a missing targetBrand makes both analyzers throw
+ * into the regex fallback).
+ */
+function loadAnswersFile(file) {
+  const list = JSON.parse(fs.readFileSync(path.resolve(file), 'utf8'));
+  if (!Array.isArray(list)) throw new Error(`--answers ${file}: expected a JSON array of answers`);
+  const nonEmpty = (v) => typeof v === 'string' && v.trim() !== '';
+  const ids = new Set();
+  const bad = [];
+  list.forEach((r, i) => {
+    const problems = [];
+    if (!r || typeof r !== 'object' || Array.isArray(r)) {
+      problems.push('not an object');
+    } else {
+      if (!nonEmpty(r.id)) problems.push('id');
+      else if (ids.has(r.id)) problems.push('duplicate id');
+      for (const k of ['query', 'targetBrand', 'answer']) if (!nonEmpty(r[k])) problems.push(k);
+      if (typeof r.domain !== 'string') problems.push('domain');
+      if (r.engine !== undefined && typeof r.engine !== 'string') problems.push('engine');
+    }
+    if (problems.length > 0) bad.push(`row ${i}${r && nonEmpty(r.id) ? ` (${r.id})` : ''}: ${problems.join(', ')}`);
+    else ids.add(r.id);
+  });
+  if (bad.length > 0) {
+    throw new Error(`--answers ${file}: ${bad.length} malformed row(s); each needs string id (unique), query, targetBrand, domain `
+      + `and a non-empty answer: ${bad.slice(0, 5).join('; ')}${bad.length > 5 ? '; ...' : ''}`);
+  }
+  return list;
+}
 
 function loadRows(extraFile = null) {
   const rows = [];
@@ -66,11 +119,9 @@ function loadRows(extraFile = null) {
     if (fs.existsSync(p)) rows.push(...JSON.parse(fs.readFileSync(p, 'utf8')));
   }
   if (extraFile) {
-    const extra = JSON.parse(fs.readFileSync(path.resolve(extraFile), 'utf8'));
-    if (!Array.isArray(extra)) throw new Error(`--answers ${extraFile}: expected a JSON array of answers`);
     const ids = new Set(rows.map((r) => r.id));
-    for (const r of extra) {
-      if (!r || typeof r.id !== 'string' || typeof r.answer !== 'string' || ids.has(r.id)) continue;
+    for (const r of loadAnswersFile(extraFile)) {
+      if (ids.has(r.id)) continue; // a corpus id wins (its labels belong to the corpus row)
       ids.add(r.id);
       rows.push(r);
     }
@@ -185,9 +236,10 @@ function batchReplay(init, groupRows, batchRecorded) {
  * Analyze rows with one analyzer. Returns Map(rowId → analysis). Mocked mode
  * skips rows without a recording (per_answer: recorded/kimi.json; batched: a
  * group with no entry in recorded/batch.json). captures collects live
- * recordings when `record` is on.
+ * recordings when `record` is on. `batchReply(init, group, batchRecorded)`
+ * replaces the mocked Anthropic reply (eval-gate tests: 401, 400, refusal).
  */
-async function analyzeRows(rows, { analyzer, mode, recorded, batchRecorded, record, captures, onProgress }) {
+async function analyzeRows(rows, { analyzer, mode, recorded, batchRecorded, record, captures, onProgress, batchReply = batchReplay }) {
   const results = new Map();
   const origFetch = global.fetch;
   try {
@@ -197,7 +249,7 @@ async function analyzeRows(rows, { analyzer, mode, recorded, batchRecorded, reco
           if (!group.some((r) => batchRecorded[r.id])) continue;
           global.fetch = async (url, init) => {
             const u = String(url);
-            if (u.includes('api.anthropic.com')) return batchReplay(init, group, batchRecorded);
+            if (u.includes('api.anthropic.com')) return batchReply(init, group, batchRecorded);
             if (u.includes('openrouter.ai')) return perAnswerReplay(init, group, recorded);
             throw new Error(`eval mock: unexpected fetch to ${url}`);
           };
@@ -307,30 +359,49 @@ function quietStdout() {
   return () => { console.log = orig; };
 }
 
+/**
+ * recorded/batch.json after a live --batched --record run. `_meta.liveIds`
+ * lists the entries that came from a real model call; every other entry is
+ * still the synthetic one (genBatchRecordings.js), and `_meta.synthetic`
+ * stays true while any is left.
+ */
+function mergeBatchRecordings(prev, captured, recordedAt) {
+  const prevMeta = prev._meta || {};
+  const entries = { ...Object.fromEntries(Object.entries(prev).filter(([k]) => k !== '_meta')), ...captured };
+  const prevLive = Array.isArray(prevMeta.liveIds)
+    ? prevMeta.liveIds
+    : prevMeta.synthetic === false ? Object.keys(prev).filter((k) => k !== '_meta') : [];
+  const live = new Set([...prevLive, ...Object.keys(captured)].filter((id) => id in entries));
+  const syntheticEntries = Object.keys(entries).filter((id) => !live.has(id)).length;
+  return {
+    ...entries,
+    _meta: {
+      synthetic: syntheticEntries > 0,
+      syntheticEntries,
+      liveIds: [...live].sort(),
+      source: syntheticEntries > 0
+        ? 'MIXED: liveIds from live claude-haiku-5-5 (or TRACKER_ANALYZER_MODELS) via run.js --live --batched --record; the rest derived by genBatchRecordings.js (synthetic)'
+        : 'live claude-haiku-5-5 (or TRACKER_ANALYZER_MODELS) via run.js --live --batched --record',
+      recordedAt,
+      note: 'Per row: the batch entry { brands, sentiment }. Corpus rows only (--record is refused with --answers).',
+    },
+  };
+}
+
 function writeRecordings(record, captures, analyzer) {
   if (!record) return;
   fs.mkdirSync(path.dirname(RECORDED_FILE), { recursive: true });
-  if (analyzer === 'batched' || analyzer === 'agree') {
-    const prev = loadJson(BATCH_RECORDED_FILE);
-    const next = {
-      ...Object.fromEntries(Object.entries(prev).filter(([k]) => k !== '_meta')),
-      ...captures.batch,
-      _meta: {
-        synthetic: false,
-        source: 'live claude-haiku-5-5 (or TRACKER_ANALYZER_MODELS) via run.js --live --batched --record',
-        recordedAt: new Date().toISOString().slice(0, 10),
-        note: 'Per row: the batch entry { brands, sentiment }. Rows recorded earlier keep their entry.',
-      },
-    };
+  if (analyzer === 'batched') {
+    const next = mergeBatchRecordings(loadJson(BATCH_RECORDED_FILE), captures.batch, new Date().toISOString().slice(0, 10));
     fs.writeFileSync(BATCH_RECORDED_FILE, JSON.stringify(next, null, 2));
-  }
-  if (analyzer !== 'batched') {
+  } else {
     const prev = loadJson(RECORDED_FILE);
     fs.writeFileSync(RECORDED_FILE, JSON.stringify({ ...prev, ...captures.kimi }, null, 2));
   }
 }
 
 async function runEval({ mode = 'mocked', record = false, onProgress = null, analyzer = 'per_answer', answersFile = null } = {}) {
+  if (record && answersFile) throw new Error(RECORD_WITH_ANSWERS_ERROR);
   const rows = loadRows(answersFile);
   const labels = loadLabels();
   const recorded = loadJson(RECORDED_FILE);
@@ -490,13 +561,37 @@ function agreementOf(perAnswer, batched) {
 
 /**
  * --agree: both analyzers on the same stored answers (labels not needed).
- * Mocked mode compares the rows that have both recordings.
+ *
+ * Population: live mode REQUIRES --answers (stored production answers, the
+ * corpus is not used); mocked mode replays the corpus rows that have both
+ * recordings.
+ *
+ * Only answers the batch analysed are compared. Not compared, and capped:
+ *   - batch fallbacks: the batch sent the answer to the per-answer chain (no
+ *     key access, 400/401, refusal, cut-off output, missing or invalid
+ *     entry). Comparing those would measure the per-answer analyzer against
+ *     itself, so a broken batch would score 100%.
+ *   - reference fallbacks: the per-answer side fell to the regex fallback, so
+ *     there is no model reference to compare with.
+ * PASS = rate >= floor, compared >= minAnswers, and each fallback count <=
+ * maxFallback percent of the answers analysed (`total`). `failReasons` says
+ * why a run failed.
  */
-async function runAgreement({ mode = 'mocked', record = false, onProgress = null, answersFile = null, floor = AGREE_FLOOR_DEFAULT } = {}) {
-  const all = loadRows(answersFile);
+async function runAgreement({
+  mode = 'mocked', record = false, onProgress = null, answersFile = null, floor = AGREE_FLOOR_DEFAULT,
+  minAnswers = mode === 'live' ? AGREE_MIN_ANSWERS_LIVE : 1, maxFallback = AGREE_MAX_FALLBACK_DEFAULT,
+  batchReply,
+} = {}) {
+  if (record) throw new Error(`--agree does not record. ${RECORD_WITH_ANSWERS_ERROR}`);
+  if (mode === 'live' && !answersFile) {
+    throw new Error(`--live --agree needs --answers <stored answers>.json (tracker2.md D4: the gate runs on ${AGREE_MIN_ANSWERS_LIVE} stored production answers, not the eval corpus)`);
+  }
+  if (mode !== 'live' && answersFile) throw new Error('--answers is for --live --agree (stored answers have no recordings to replay)');
   const recorded = loadJson(RECORDED_FILE);
   const batchRecorded = loadJson(BATCH_RECORDED_FILE);
-  const rows = mode === 'mocked' ? all.filter((r) => recorded[r.id] && batchRecorded[r.id]) : all;
+  const rows = answersFile
+    ? loadAnswersFile(answersFile)
+    : loadRows().filter((r) => recorded[r.id] && batchRecorded[r.id]);
   const captures = { kimi: {}, batch: {} };
 
   const restoreEnv = setupEnv(mode, { needOpenRouter: true, needAnthropic: true });
@@ -504,25 +599,32 @@ async function runAgreement({ mode = 'mocked', record = false, onProgress = null
   let perAnswer;
   let batched;
   try {
-    perAnswer = await analyzeRows(rows, { analyzer: 'per_answer', mode, recorded, batchRecorded, record, captures, onProgress });
-    batched = await analyzeRows(rows, { analyzer: 'batched', mode, recorded, batchRecorded, record, captures, onProgress });
+    perAnswer = await analyzeRows(rows, { analyzer: 'per_answer', mode, recorded, batchRecorded, record: false, captures, onProgress });
+    batched = await analyzeRows(rows, { analyzer: 'batched', mode, recorded, batchRecorded, record: false, captures, onProgress, ...(batchReply && { batchReply }) });
   } finally {
     restoreLog();
     restoreEnv();
   }
-  writeRecordings(record, captures, 'agree');
 
   const fieldHits = { mentioned: 0, cited: 0, rank: 0, brands: 0, sentiment: 0 };
   const disagreements = [];
+  const fallbackIds = { batch: [], reference: [] };
+  let total = 0;
   let compared = 0;
   let agreed = 0;
-  let batchFallbacks = 0;
   for (const row of rows) {
     const a = perAnswer.get(row.id);
     const b = batched.get(row.id);
     if (!a || !b) continue;
+    total++;
+    // Not compared (see the doc comment): the batch never analysed it, or
+    // the per-answer reference is the regex fallback.
+    const batchFell = b.analyzedBy !== 'batch';
+    const referenceFell = a.fallback === true;
+    if (batchFell) fallbackIds.batch.push(row.id);
+    if (referenceFell) fallbackIds.reference.push(row.id);
+    if (batchFell || referenceFell) continue;
     compared++;
-    if (b.analyzedBy !== 'batch') batchFallbacks++;
     const { agree, fields } = agreementOf(a, b);
     for (const [k, ok] of Object.entries(fields)) if (ok) fieldHits[k]++;
     if (agree) agreed++;
@@ -532,23 +634,43 @@ async function runAgreement({ mode = 'mocked', record = false, onProgress = null
         engine: engineOf(row),
         fields: Object.entries(fields).filter(([, ok]) => !ok).map(([k]) => k),
         perAnswer: { mentioned: a.mentioned, cited: a.cited, rank: a.rank ?? null, sentiment: a.sentiment ?? null, brands: (a.brandRanking || []).map((x) => x.brandName) },
-        batched: { mentioned: b.mentioned, cited: b.cited, rank: b.rank ?? null, sentiment: b.sentiment ?? null, brands: (b.brandRanking || []).map((x) => x.brandName), analyzedBy: b.analyzedBy },
+        batched: { mentioned: b.mentioned, cited: b.cited, rank: b.rank ?? null, sentiment: b.sentiment ?? null, brands: (b.brandRanking || []).map((x) => x.brandName) },
       });
     }
   }
   const pct = (h, t) => (t === 0 ? null : Math.round((h / t) * 1000) / 10);
   const rate = pct(agreed, compared);
+  const batchFallbackRate = pct(fallbackIds.batch.length, total);
+  const referenceFallbackRate = pct(fallbackIds.reference.length, total);
+  const failReasons = [];
+  if (rate === null) failReasons.push('no answer was analysed by the batch and the per-answer analyzer');
+  else if (rate < floor) failReasons.push(`agreement ${rate}% < floor ${floor}%`);
+  if (compared < minAnswers) failReasons.push(`${compared} answers compared < minimum ${minAnswers}`);
+  if (total > 0 && batchFallbackRate > maxFallback) failReasons.push(`batch fallbacks ${fallbackIds.batch.length}/${total} (${batchFallbackRate}%) > ${maxFallback}%`);
+  if (total > 0 && referenceFallbackRate > maxFallback) failReasons.push(`reference fallbacks ${fallbackIds.reference.length}/${total} (${referenceFallbackRate}%) > ${maxFallback}%`);
+  const groups = groupRows(rows);
   return {
     mode,
     analyzer: 'agree',
     generatedAt: new Date().toISOString(),
+    total,
     compared,
     agreed,
     rate,
     floor,
-    pass: rate !== null && rate >= floor,
+    minAnswers,
+    maxFallback,
+    pass: failReasons.length === 0,
+    failReasons,
     fieldRates: Object.fromEntries(Object.entries(fieldHits).map(([k, h]) => [k, pct(h, compared)])),
-    batchFallbacks,
+    batchFallbacks: fallbackIds.batch.length,
+    batchFallbackRate,
+    referenceFallbacks: fallbackIds.reference.length,
+    referenceFallbackRate,
+    fallbackIds: { batch: fallbackIds.batch.slice(0, 50), reference: fallbackIds.reference.slice(0, 50) },
+    // The population's shape: real prompts give 4 to 6 answers per batch.
+    batches: groups.length,
+    meanBatchSize: groups.length ? Math.round((rows.length / groups.length) * 10) / 10 : null,
     disagreements: disagreements.slice(0, 50),
   };
 }
@@ -564,15 +686,27 @@ async function main() {
   const record = args.includes('--record');
   const answersFile = argValue(args, '--answers');
   const progress = mode === 'live' ? (id) => process.stderr.write(`  ${id}\n`) : null;
+  // Checked before any key is loaded or any call is made.
+  if (record && answersFile) throw new Error(RECORD_WITH_ANSWERS_ERROR);
 
   if (args.includes('--agree')) {
-    const floorArg = Number(argValue(args, '--floor'));
+    const numArg = (name, ok) => {
+      const raw = argValue(args, name);
+      if (raw === null) return undefined;
+      const n = Number(raw);
+      if (!Number.isFinite(n) || !ok(n)) throw new Error(`${name} ${raw}: not a valid value`);
+      return n;
+    };
     const report = await runAgreement({
       mode, record, answersFile, onProgress: progress,
-      floor: Number.isFinite(floorArg) && floorArg > 0 ? floorArg : AGREE_FLOOR_DEFAULT,
+      floor: numArg('--floor', (n) => n > 0 && n <= 100) ?? AGREE_FLOOR_DEFAULT,
+      minAnswers: numArg('--min-answers', (n) => n >= 1 && Number.isInteger(n)),
+      maxFallback: numArg('--max-fallback', (n) => n >= 0 && n <= 100) ?? AGREE_MAX_FALLBACK_DEFAULT,
     });
     console.log(JSON.stringify(report, null, 2));
-    console.error(`[eval] agreement ${report.rate}% over ${report.compared} answers (floor ${report.floor}%): ${report.pass ? 'PASS' : 'FAIL'}`);
+    console.error(`[eval] agreement ${report.rate}% over ${report.compared} of ${report.total} answers `
+      + `(floor ${report.floor}%, min ${report.minAnswers}; batch fallbacks ${report.batchFallbacks}, reference fallbacks ${report.referenceFallbacks}, cap ${report.maxFallback}%): `
+      + `${report.pass ? 'PASS' : `FAIL (${report.failReasons.join('; ')})`}`);
     process.exitCode = report.pass ? 0 : 1;
     return;
   }
@@ -600,6 +734,6 @@ if (require.main === module) {
 }
 
 module.exports = {
-  runEval, runAgreement, agreementOf, brandSetMatch, groupRows,
-  RECORDED_FILE, BATCH_RECORDED_FILE, BASELINE_FILE, AGREE_FLOOR_DEFAULT,
+  runEval, runAgreement, agreementOf, brandSetMatch, groupRows, loadAnswersFile, mergeBatchRecordings, batchReplay,
+  RECORDED_FILE, BATCH_RECORDED_FILE, BASELINE_FILE, AGREE_FLOOR_DEFAULT, AGREE_MIN_ANSWERS_LIVE, AGREE_MAX_FALLBACK_DEFAULT,
 };

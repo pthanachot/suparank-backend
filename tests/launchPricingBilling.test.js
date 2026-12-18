@@ -407,6 +407,26 @@ describe('P6 extra clients and the K2 overlay', () => {
     assert.equal(raw.maxWorkspaces, 15, 'getTierConfig stays raw');
   });
 
+  test('workspace cap on Agency offers an extra client ($19); one extra client opens a 16th workspace', async () => {
+    const Workspace = require('../src/models/Workspace');
+    const workspaceController = require('../src/controllers/workspaceController');
+    const { user, org } = await owner();
+    const sub = await paidSub(org);
+    await Workspace.collection.insertMany(Array.from({ length: 15 }, (_, i) => ({
+      workspaceNumber: 900000 + seq * 20 + i, name: `Client ${i}`, organizationId: org._id, userId: user._id, members: [],
+    })));
+    const create = (name) => run(workspaceController.createWorkspace, asOwner(user, { body: { name, organizationId: String(org._id) } }));
+    let r = await create('Client 16');
+    assert.equal(r.status, 429);
+    assert.equal(r.body.code, 'QUOTA_EXCEEDED');
+    assert.deepEqual(r.body.addOn, { kind: 'extra-client', price: 19, remaining: 25 });
+    assert.match(r.body.error, /\$19 a month/);
+    await Subscription.updateOne({ _id: sub._id }, { $set: { purchasedExtraClients: 1 } });
+    tierService.invalidateOrgEntitlement(org._id);
+    r = await create('Client 16');
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+  });
+
   test('admin sets entitlementOverrides (validated, audited) and the overlay applies them', async () => {
     const { org } = await owner();
     await paidSub(org);

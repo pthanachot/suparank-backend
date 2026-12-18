@@ -520,3 +520,29 @@ describe('P12 refund by usage', () => {
     assert.deepEqual([...billingPolicy.THREE_DS_TIERS], ['agency']);
   });
 });
+
+describe('deploy review: test-mode checkout guard (pure)', () => {
+  const { testModeCheckoutBlocked, SALES_CONTACT_URL } = require('../src/config/billingPolicy');
+  test('blocks only production on a test key, unless allowlisted', () => {
+    const prod = { NODE_ENV: 'production', STRIPE_SECRET_KEY: 'sk_test_x' };
+    assert.equal(testModeCheckoutBlocked({ env: prod, email: 'a@b.io', orgId: 'o1' }), true);
+    assert.equal(testModeCheckoutBlocked({ env: { ...prod, BILLING_TEST_CHECKOUT_ALLOWLIST: 'A@B.io' }, email: 'a@b.io' }), false);
+    assert.equal(testModeCheckoutBlocked({ env: { ...prod, BILLING_TEST_CHECKOUT_ALLOWLIST: 'o1,o2' }, orgId: 'o2' }), false);
+    assert.equal(testModeCheckoutBlocked({ env: { ...prod, BILLING_TEST_CHECKOUT_ALLOWLIST: '*' } }), false);
+    assert.equal(testModeCheckoutBlocked({ env: { ...prod, STRIPE_SECRET_KEY: 'sk_live_x' } }), false, 'live key: open');
+    assert.equal(testModeCheckoutBlocked({ env: { ...prod, STRIPE_SECRET_KEY: 'rk_test_x' } }), true, 'restricted test key too');
+    assert.equal(testModeCheckoutBlocked({ env: { NODE_ENV: 'development', STRIPE_SECRET_KEY: 'sk_test_x' } }), false, 'dev and staging: open');
+  });
+
+  test('one "Talk to sales" mailbox: support@, the pricing page address', () => {
+    assert.equal(SALES_CONTACT_URL, 'mailto:support@suparank.ai?subject=More%20than%2040%20clients');
+    // When the frontend checkout sits next to this repo (px worktrees), its
+    // pricing page link must use the same mailbox.
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const planData = path.join(__dirname, '..', '..', 'suparank', 'app', 'pricing', 'planData.ts');
+    if (!fs.existsSync(planData)) return;
+    const m = fs.readFileSync(planData, 'utf8').match(/SALES_HREF\s*=\s*["'`]mailto:([^?"'`]+)/);
+    if (m) assert.equal(m[1], 'support@suparank.ai');
+  });
+});

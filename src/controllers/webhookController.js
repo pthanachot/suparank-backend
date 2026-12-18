@@ -240,6 +240,11 @@ const handleWebhook = async (req, res) => {
         await handleDisputeCreated(event.data.object, event);
         break;
 
+      // Money review: a won dispute gives held pack credits back.
+      case 'charge.dispute.closed':
+        await handleDisputeClosed(event.data.object, event);
+        break;
+
       case 'radar.early_fraud_warning.created':
         await handleEarlyFraudWarning(event.data.object, event);
         break;
@@ -1452,8 +1457,95 @@ async function refundsOfCharge(charge) {
   }
 }
 
-/** charge.dispute.created: flag the account, alert, hold new paid add-ons. */
-async function handleDisputeCreated(dispute) {
+/**
+ * Money review: move unspent credits of a pack between the general balance and
+ * a dispute hold, in one transaction with its ledger row. `amount` < 0 holds,
+ * > 0 gives back. Idempotent through the unique metadata.stripeSessionId.
+ * Returns the credits moved (absolute).
+ */
+async function movePackDisputeCredits({ orgId, piId, disputeId, chargeId, amount, key, description }) {
+  if (!amount) return 0;
+  const Credit = require('../models/Credit');
+  const mongoose = require('mongoose');
+  const session = await mongoose.startSession();
+  try {
+    await session.withTransaction(async () => {
+      const filter = amount < 0
+        ? { organizationId: orgId, generalCredits: { $gte: -amount } }
+        : { organizationId: orgId };
+      const updated = await Credit.findOneAndUpdate(filter, { $inc: { generalCredits: amount } }, { new: true, session });
+      if (!updated) throw Object.assign(new Error('balance moved'), { code: 'BALANCE_MOVED' });
+      await CreditTransaction.create([{
+        organizationId: orgId,
+        type: 'adjustment',
+        amount,
+        pool: 'general',
+        description,
+        metadata: { stripeSessionId: key, packRefundOf: piId, packDisputeOf: disputeId, chargeId },
+        balanceAfter: updated.generalCredits,
+        status: 'confirmed',
+      }], { session });
+    });
+    return Math.abs(amount);
+  } catch (err) {
+    if (require('../utils/mongoErrors').isDuplicateKeyError(err)) return 0;
+    throw err;
+  } finally {
+    session.endSession();
+  }
+}
+
+/**
+ * Money review: a disputed credit-pack charge holds the pack's unspent
+ * credits (like a refund clawback, fraction 1) until the dispute closes; a
+ * won dispute gives them back (handleDisputeClosed). Returns true for a pack.
+ */
+async function holdDisputedPack(dispute, charge) {
+  const piId = idOf(charge?.payment_intent);
+  if (!piId) return false;
+  const purchase = await CreditTransaction.findOne({ type: 'purchase', 'metadata.paymentIntentId': piId }).lean();
+  if (!purchase) return false;
+  const orgId = purchase.organizationId;
+  const packCredits = Number(purchase.metadata?.credits || purchase.amount) || 0;
+  const already = await CreditTransaction.aggregate([
+    { $match: { organizationId: orgId, type: 'adjustment', 'metadata.packRefundOf': piId } },
+    { $group: { _id: null, total: { $sum: '$amount' } } },
+  ]);
+  const want = Math.max(0, packCredits - Math.abs(Math.min(0, already[0]?.total || 0)));
+  const Credit = require('../models/Credit');
+  const credit = await Credit.findOne({ organizationId: orgId }).select('generalCredits').lean();
+  const take = Math.min(want, Math.max(0, credit?.generalCredits || 0));
+  const held = await movePackDisputeCredits({
+    orgId, piId, disputeId: dispute.id, chargeId: charge.id, amount: -take,
+    key: `pack_dispute:${dispute.id}`, description: 'Credit pack disputed: unspent credits held',
+  });
+  auditService.record({
+    organizationId: orgId,
+    userId: null,
+    actorEmail: 'stripe',
+    action: 'billing.credit_pack_disputed',
+    resourceId: charge.id,
+    meta: { paymentIntentId: piId, disputeId: dispute.id, packCredits, held, wanted: want },
+  });
+  if (held < want) billingAlert(orgId, 'pack_dispute_credits_spent', { paymentIntentId: piId, disputeId: dispute.id, wanted: want, held });
+  return true;
+}
+
+/** charge.dispute.closed: a won dispute gives held pack credits back and lifts the flag. */
+async function handleDisputeClosed(dispute) {
+  const won = dispute.status === 'won' || dispute.status === 'warning_closed';
+  const holds = await CreditTransaction.find({ type: 'adjustment', 'metadata.packDisputeOf': dispute.id })
+    .select('organizationId amount metadata').lean();
+  if (won && holds.length) {
+    const orgId = holds[0].organizationId;
+    const net = holds.reduce((n, h) => n + (Number(h.amount) || 0), 0);
+    if (net < 0) {
+      await movePackDisputeCredits({
+        orgId, piId: holds[0].metadata?.packRefundOf || null, disputeId: dispute.id, chargeId: holds[0].metadata?.chargeId || null,
+        amount: -net, key: `pack_dispute_won:${dispute.id}`, description: 'Credit pack dispute won: credits returned',
+      });
+    }
+  }
   let customerId = null;
   try {
     const chargeId = idOf(dispute.charge);
@@ -1461,6 +1553,38 @@ async function handleDisputeCreated(dispute) {
     customerId = idOf(charge?.customer);
   } catch (err) {
     console.error(`[webhook] dispute ${dispute.id}: charge read failed:`, err.message);
+  }
+  const sub = customerId ? await Subscription.findOne({ stripeCustomerId: customerId }) : null;
+  billingAlert(sub?.organizationId || holds[0]?.organizationId || null, 'dispute_closed', {
+    disputeId: dispute.id, status: dispute.status, customerId, packCreditsReturned: won && holds.length > 0,
+  });
+  if (sub && won && sub.riskFlag === 'dispute') {
+    sub.riskFlag = null;
+    sub.disputedAt = null;
+    await sub.save();
+    invalidateOrgEntitlement(sub.organizationId);
+  }
+}
+
+/** charge.dispute.created: flag the account, alert, hold new paid add-ons. */
+async function handleDisputeCreated(dispute) {
+  let customerId = null;
+  let charge = null;
+  try {
+    const chargeId = idOf(dispute.charge);
+    charge = chargeId && stripe.charges?.retrieve ? await stripe.charges.retrieve(chargeId) : null;
+    customerId = idOf(charge?.customer);
+  } catch (err) {
+    console.error(`[webhook] dispute ${dispute.id}: charge read failed:`, err.message);
+  }
+  // A disputed credit pack: its unspent credits are held until the dispute closes.
+  if (charge) {
+    try {
+      await holdDisputedPack(dispute, charge);
+    } catch (err) {
+      console.error(`[webhook] dispute ${dispute.id}: pack hold failed:`, err.message);
+      billingAlert(null, 'pack_dispute_hold_failed', { disputeId: dispute.id, message: err.message });
+    }
   }
   const sub = customerId ? await Subscription.findOne({ stripeCustomerId: customerId }) : null;
   billingAlert(sub?.organizationId || null, 'dispute_created', {
@@ -1515,6 +1639,7 @@ module.exports = {
   // exported for tests
   handleSubscriptionUpdated,
   handleSubscriptionDeleted,
+  handleDisputeClosed,
   handlePaymentFailed,
   handlePaymentSucceeded,
   handleTrialWillEnd,

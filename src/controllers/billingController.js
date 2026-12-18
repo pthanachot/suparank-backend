@@ -635,6 +635,7 @@ const createCheckoutSession = async (req, res) => {
 
     const org = await validateOrgOwner(req, res, orgId);
     if (!org) return;
+    if (refuseTestModeCheckout(req, res, orgId)) return;
 
     const ready = await priceCatalog.waitReady(CATALOG_WAIT_MS);
     if (!plan && body.priceId) {
@@ -1230,6 +1231,19 @@ async function liveScheduleId(stripeSubscriptionId) {
   return typeof schedule === 'string' ? schedule : schedule.id || null;
 }
 
+/**
+ * Deploy review: production on a TEST Stripe key sells nothing to strangers
+ * (a 4242 card would buy credit packs, Agency features and plans). Answers
+ * 503 BILLING_TEST_MODE and returns true when refused (allowlist:
+ * BILLING_TEST_CHECKOUT_ALLOWLIST, see billingPolicy).
+ */
+function refuseTestModeCheckout(req, res, orgId) {
+  if (!billingPolicy.testModeCheckoutBlocked({ email: req.user?.email || null, orgId })) return false;
+  console.warn(`[billing] refused a paid change in production on a TEST Stripe key (org=${orgId})`);
+  res.status(503).json({ ...billingPolicy.TEST_MODE_CHECKOUT_BODY });
+  return true;
+}
+
 // ─── UPDATE EXTRA SEATS ─────────────────────────────────────
 
 const updateExtraSeats = async (req, res) => {
@@ -1271,6 +1285,7 @@ const updateExtraSeats = async (req, res) => {
     if (sub.status === 'trialing' && qty > (sub.purchasedExtraSeats || 0)) {
       return res.status(409).json({ error: 'Add seats after the trial ends.', code: 'TRIAL_NO_ADDONS' });
     }
+    if (qty > (sub.purchasedExtraSeats || 0) && refuseTestModeCheckout(req, res, orgId)) return;
 
     // Get the correct extra seat price ID for this plan's billing interval
     // (v2 catalog: $10/mo on Pro and Agency monthly, $120/yr on Pro yearly).
@@ -1422,6 +1437,7 @@ const updateExtraClients = async (req, res) => {
     if (sub.disputedAt && qty > current) {
       return res.status(409).json({ error: 'Your account is under review. Contact support to add clients.', code: 'ACCOUNT_UNDER_REVIEW' });
     }
+    if (qty > current && refuseTestModeCheckout(req, res, orgId)) return;
 
     const { config } = await getOrgTierConfig(orgId);
     const rawCfg = await tierService.getTierConfig('agency').catch(() => null);
@@ -1547,6 +1563,7 @@ const changePlan = async (req, res) => {
     const toPlanId = `${plan}-${interval === 'year' ? 'yearly' : 'monthly'}`;
     const direction = planChange.changeDirection(sub.planId, toPlanId);
     if (direction === 'same') return res.status(400).json({ error: 'You are already on this plan.', code: 'SAME_PLAN' });
+    if (direction === 'upgrade' && refuseTestModeCheckout(req, res, orgId)) return;
 
     if (!(await priceCatalog.waitReady(CATALOG_WAIT_MS))) return pricesUnavailable(res);
     const toPriceId = priceCatalog.planPriceId(plan, interval);
@@ -1813,6 +1830,16 @@ const createCreditPackCheckout = async (req, res) => {
     const pack = getPackById(packId);
     if (!pack) {
       return res.status(400).json({ error: 'Invalid credit pack' });
+    }
+    if (refuseTestModeCheckout(req, res, orgId)) return;
+    // Money review: an account with an open dispute or a fraud warning buys
+    // no more packs (a disputed pack keeps its credits until the dispute ends).
+    const riskSub = await Subscription.findOne({
+      organizationId: orgId,
+      $or: [{ disputedAt: { $ne: null } }, { riskFlag: { $nin: [null, ''] } }],
+    }, '_id');
+    if (riskSub) {
+      return res.status(409).json({ error: 'Your account is under review. Contact support to buy credits.', code: 'ACCOUNT_UNDER_REVIEW' });
     }
 
     // P14: packs are sold to paid plans only.

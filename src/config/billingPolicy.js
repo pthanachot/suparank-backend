@@ -24,7 +24,9 @@ const EXTRA_CLIENT_MONTHLY_PROMPTS = 100;
 // Above this many clients in total (base workspaces + extras) the UI offers
 // "Talk to sales" and an admin sets Organization.entitlementOverrides.
 const SALES_CLIENT_THRESHOLD = 40;
-const SALES_CONTACT_URL = 'mailto:sales@suparank.ai?subject=More%20than%2040%20clients';
+// Review fix: one mailbox for "Talk to sales" everywhere (the pricing page's
+// SALES_HREF uses support@; no sales@ mailbox is known to exist).
+const SALES_CONTACT_URL = 'mailto:support@suparank.ai?subject=More%20than%2040%20clients';
 
 // ─── Refunds (P12) ──────────────────────────────────────────────
 const REFUND_FULL_BELOW = 0.2; // usage share under which the last invoice is refunded in full
@@ -39,6 +41,34 @@ const FOUNDING_TIERS = Object.freeze(['agency']);
 // 3DS is requested on the INITIAL checkout of these tiers only (never on
 // renewals, where it would push off-session invoices into requires_action).
 const THREE_DS_TIERS = Object.freeze(['agency']);
+
+// ─── Test-mode Stripe key in production (deploy review) ─────────
+// Production runs a TEST Stripe key until the live cutover. A test card
+// (4242) must not buy real vendor spend (credit packs), Agency features
+// (white-label email, client emails) or plans there: checkout, packs, extra
+// clients, extra seats and upgrades answer 503 BILLING_TEST_MODE unless the
+// owner's email or the org id is on BILLING_TEST_CHECKOUT_ALLOWLIST
+// (comma-separated; '*' lifts the guard for everyone).
+const TEST_MODE_CHECKOUT_BODY = Object.freeze({
+  error: 'Checkout is not open yet. Contact support to get access.',
+  code: 'BILLING_TEST_MODE',
+});
+
+/**
+ * True when a paid change must be refused: NODE_ENV production, a test
+ * Stripe key, and neither the email nor the org id is allowlisted. Pure.
+ */
+function testModeCheckoutBlocked({ env = process.env, email = null, orgId = null } = {}) {
+  if (env.NODE_ENV !== 'production') return false;
+  const key = String(env.STRIPE_SECRET_KEY || '');
+  if (!(key.startsWith('sk_test_') || key.startsWith('rk_test_'))) return false;
+  const allow = String(env.BILLING_TEST_CHECKOUT_ALLOWLIST || '')
+    .split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+  if (allow.includes('*')) return false;
+  if (email && allow.includes(String(email).trim().toLowerCase())) return false;
+  if (orgId && allow.includes(String(orgId).trim().toLowerCase())) return false;
+  return true;
+}
 
 // ─── Plan keys ──────────────────────────────────────────────────
 // Public plan name (checkout body, prices API) <-> internal tier name.
@@ -58,6 +88,8 @@ module.exports = {
   FOUNDING_LOCK_MONTHS,
   FOUNDING_TIERS,
   THREE_DS_TIERS,
+  TEST_MODE_CHECKOUT_BODY,
+  testModeCheckoutBlocked,
   PLAN_TO_TIER,
   TIER_TO_PLAN,
 };

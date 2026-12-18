@@ -308,7 +308,7 @@ describe('checkout (P5, P11, P13, P16)', () => {
     let r = await checkout(user, org, { plan: 'agency', interval: 'month', extraClients: 26 });
     assert.equal(r.status, 400);
     assert.equal(r.body.code, 'EXTRA_CLIENTS_MAX');
-    assert.match(r.body.salesUrl, /^mailto:sales@suparank\.ai/);
+    assert.match(r.body.salesUrl, /^mailto:support@suparank\.ai/, 'one sales mailbox (the pricing page uses support@)');
     r = await checkout(user, org, { plan: 'pro', interval: 'month', extraClients: 1 });
     assert.equal(r.body.code, 'EXTRA_CLIENTS_AGENCY_ONLY');
   });
@@ -700,6 +700,37 @@ describe('P10 change plan in-app', () => {
     assert.deepEqual(phases[1].items, [{ price: P('pro-monthly'), quantity: 1 }]);
     assert.equal(phases[1].start_date, phases[0].end_date);
     assert.equal(S.subUpdates.length, 0, 'nothing changes before the period end');
+  });
+
+  test('deploy review: production on a TEST Stripe key refuses checkout, packs, add-ons and upgrades unless allowlisted', async () => {
+    const { user, org } = await owner();
+    const sub = await paidSub(org, { planId: 'standard-monthly' });
+    S.retrieve = () => stripeSubOf(sub, { items: [{ id: 'si_plan', price: { id: P('standard-monthly') }, quantity: 1 }] });
+    const prev = { node: process.env.NODE_ENV, allow: process.env.BILLING_TEST_CHECKOUT_ALLOWLIST };
+    process.env.NODE_ENV = 'production';
+    delete process.env.BILLING_TEST_CHECKOUT_ALLOWLIST;
+    try {
+      const other = await owner('Fresh');
+      let r = await checkout(other.user, other.org, { plan: 'pro', interval: 'month' });
+      assert.equal(r.status, 503, JSON.stringify(r.body));
+      assert.equal(r.body.code, 'BILLING_TEST_MODE');
+      r = await run(billingController.createCreditPackCheckout, asOwner(user, { body: { orgId: String(org._id), packId: 'credits-1k' } }));
+      assert.equal(r.body.code, 'BILLING_TEST_MODE');
+      r = await run(billingController.changePlan, asOwner(user, { body: { orgId: String(org._id), plan: 'agency', interval: 'month' } }));
+      assert.equal(r.body.code, 'BILLING_TEST_MODE');
+      assert.equal(S.sessions.length + S.subUpdates.length, 0, 'nothing reached Stripe');
+
+      // The owner's QA account is allowlisted by email (or org id).
+      process.env.BILLING_TEST_CHECKOUT_ALLOWLIST = ` ${other.user.email.toUpperCase()} , someone@else.io`;
+      r = await checkout(other.user, other.org, { plan: 'pro', interval: 'month' });
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+      process.env.BILLING_TEST_CHECKOUT_ALLOWLIST = String(org._id);
+      r = await run(billingController.changePlan, asOwner(user, { body: { orgId: String(org._id), plan: 'agency', interval: 'month' } }));
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+    } finally {
+      if (prev.node === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prev.node;
+      if (prev.allow === undefined) delete process.env.BILLING_TEST_CHECKOUT_ALLOWLIST; else process.env.BILLING_TEST_CHECKOUT_ALLOWLIST = prev.allow;
+    }
   });
 
   test('money review: seats and extra clients wait while a downgrade is scheduled (the next phase would undo them)', async () => {
@@ -1132,6 +1163,40 @@ describe('refunds, disputes, fraud warnings, pack clawback', () => {
     await fulfilPack(org, 'pi_pack_2');
     await hook({ type: 'charge.refunded', data: { object: { id: 'ch_half', payment_intent: 'pi_pack_2', amount: 2500, amount_refunded: 1250, refunded: false } } });
     assert.equal((await Credit.findOne({ organizationId: org._id }).lean()).generalCredits, 500);
+  });
+
+  test('money review: a disputed pack holds its unspent credits; a won dispute gives them back; new packs wait', async () => {
+    const { user, org } = await owner();
+    const sub = await paidSub(org);
+    await fulfilPack(org, 'pi_pack_d');
+    await Credit.updateOne({ organizationId: org._id }, { $set: { generalCredits: 800 } }); // 200 spent
+    S.charges.ch_pack_d = { id: 'ch_pack_d', payment_intent: 'pi_pack_d', amount: 2500, customer: sub.stripeCustomerId };
+    await hook({ type: 'charge.dispute.created', data: { object: { id: 'dp_pack', charge: 'ch_pack_d', amount: 2500, reason: 'fraudulent' } } });
+    await hook({ type: 'charge.dispute.created', data: { object: { id: 'dp_pack', charge: 'ch_pack_d', amount: 2500, reason: 'fraudulent' } } });
+    assert.equal((await Credit.findOne({ organizationId: org._id }).lean()).generalCredits, 0, 'unspent 800 held once');
+    let row = await Subscription.findById(sub._id).lean();
+    assert.equal(row.riskFlag, 'dispute');
+
+    // While disputed: no new packs.
+    const r = await run(billingController.createCreditPackCheckout, asOwner(user, { body: { orgId: String(org._id), packId: 'credits-1k' } }));
+    assert.equal(r.status, 409, JSON.stringify(r.body));
+    assert.equal(r.body.code, 'ACCOUNT_UNDER_REVIEW');
+
+    await hook({ type: 'charge.dispute.closed', data: { object: { id: 'dp_pack', charge: 'ch_pack_d', status: 'won' } } });
+    await hook({ type: 'charge.dispute.closed', data: { object: { id: 'dp_pack', charge: 'ch_pack_d', status: 'won' } } });
+    assert.equal((await Credit.findOne({ organizationId: org._id }).lean()).generalCredits, 800, 'given back once');
+    row = await Subscription.findById(sub._id).lean();
+    assert.equal(row.riskFlag, null);
+    assert.equal(row.disputedAt, null);
+  });
+
+  test('money review: a lost dispute keeps the pack credits held', async () => {
+    const { org } = await owner();
+    await fulfilPack(org, 'pi_pack_l');
+    S.charges.ch_pack_l = { id: 'ch_pack_l', payment_intent: 'pi_pack_l', amount: 2500, customer: 'cus_none' };
+    await hook({ type: 'charge.dispute.created', data: { object: { id: 'dp_lost', charge: 'ch_pack_l', amount: 2500, reason: 'fraudulent' } } });
+    await hook({ type: 'charge.dispute.closed', data: { object: { id: 'dp_lost', charge: 'ch_pack_l', status: 'lost' } } });
+    assert.equal((await Credit.findOne({ organizationId: org._id }).lean()).generalCredits, 0);
   });
 
   test('charge.refunded on a subscription invoice marks the payment refunded and records the refund', async () => {

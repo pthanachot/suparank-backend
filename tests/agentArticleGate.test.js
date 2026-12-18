@@ -843,8 +843,8 @@ test('E2E: a disabled command is refused 403 before any credit or engine work', 
   const { res, captured } = await runAgent({
     content: baseContent({ mode: 'draft', activePlanId: null }),
     quota: { tier: 'professional', limit: 50, limitType: 'monthly', used: 1 },
-    // Both /image and /auto-optimize ship disabled; either works here.
-    body: { goal: 'optimize it', mode: 'sequential', commandName: 'auto-optimize' },
+    // /image ships disabled (pricing launch S4 switched /auto-optimize on).
+    body: { goal: 'add an image', mode: 'sequential', commandName: 'image' },
     events: [],
   });
   assert.equal(res.statusCode, 403);
@@ -921,7 +921,7 @@ test('E2E: a non-canonical mode cannot skip the command gate', async () => {
   const { res, captured } = await runAgent({
     content: baseContent({ mode: 'draft', activePlanId: null }),
     quota: { tier: 'professional', limit: 50, limitType: 'monthly', used: 1 },
-    body: { goal: 'optimize it', mode: 'SEQUENTIAL', commandName: 'auto-optimize' },
+    body: { goal: 'add an image', mode: 'SEQUENTIAL', commandName: 'image' },
     events: [],
   });
   assert.equal(res.statusCode, 403, 'casing must not dodge the disabled check');

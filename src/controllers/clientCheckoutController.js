@@ -24,6 +24,7 @@
 
 const { stripe, isConfigured, connectedAccountOptions } = require('../services/stripeService');
 const flagService = require('../services/flagService');
+const featureReadiness = require('../services/featureReadiness');
 const brandService = require('../services/brandService');
 const domainService = require('../services/domainService');
 const AgencyPlan = require('../models/AgencyPlan');
@@ -91,6 +92,11 @@ async function resolveGatedOrg(req) {
     brandService.isSaasModeEntitled(orgId),
   ]);
   if (!flagLive || !entitled) return null;
+
+  // Pricing launch S1: client checkout is an entry surface. It opens only
+  // when client billing is set up (live Stripe key, webhook secrets, custom
+  // domains open, dataExport live). Same 404 as dark: no leak.
+  if (!(await featureReadiness.readiness('saasMode')).ready) return null;
 
   // Phase 18 (DARK): a winding-down or suspended agency stops accepting NEW
   // clients (existing clients keep access during grace). The lifecycle query

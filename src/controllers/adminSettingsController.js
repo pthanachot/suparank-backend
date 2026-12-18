@@ -35,8 +35,16 @@ const getSystemSettings = async (req, res) => {
 
 const updateSystemSettings = async (req, res) => {
   try {
-    const { maintenanceMode, emailNotificationsEnabled, rateLimit, backup, disabledAgentCommands } = req.body || {};
+    const { maintenanceMode, emailNotificationsEnabled, rateLimit, backup, disabledAgentCommands, ghostTextEnabled } = req.body || {};
     const patch = {};
+
+    // Pricing launch S5: ghost-text autocomplete runtime kill switch.
+    if (ghostTextEnabled !== undefined) {
+      if (typeof ghostTextEnabled !== 'boolean') {
+        return res.status(400).json({ error: 'ghostTextEnabled must be a boolean' });
+      }
+      patch.ghostTextEnabled = ghostTextEnabled;
+    }
 
     if (maintenanceMode !== undefined) {
       if (typeof maintenanceMode !== 'boolean') {

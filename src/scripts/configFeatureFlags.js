@@ -277,42 +277,51 @@ const FLAGS = [
     },
   },
   {
-    // White-label tenant domains (Phases 8-10). Fully built; ships dark.
+    // White-label tenant domains (Phases 8-10). Built and switched ON in code
+    // (pricing launch S1, 2026-12-18). It opens ITSELF when its platform setup
+    // is in place: services/featureReadiness.js gates the entry surfaces
+    // (domain routes via requireFeature, the flag listing) on
+    // CLOUDFLARE_API_TOKEN + CLOUDFLARE_ZONE_ID + CF_FALLBACK_ORIGIN and the
+    // whiteLabel flag. Until then the Domains tab stays hidden and the page
+    // shows "not set up yet". Runtime paths (host resolution, resolveBaseUrl)
+    // read flagService.isFlagLive only, so an env var lost after launch never
+    // de-tenants a live domain.
     //
-    // WHITE-LABEL LAUNCH ORDER (wl-fix D32; documented, not executed):
+    // OWNER SETUP ORDER (wl-fix D32):
     //   1) FRONTEND env: NEXT_PUBLIC_TENANT_DOMAINS_ENABLED=true (build-time,
     //      needs a redeploy, harmless while no domains are active) and
     //      TENANT_EDGE_SECRET equal to the header the Cloudflare Transform
     //      Rule sets (D9). Verify a tenant host end to end.
-    //   2) BACKEND: this flag (customDomains). Needs CLOUDFLARE_API_TOKEN,
-    //      CLOUDFLARE_ZONE_ID and CF_FALLBACK_ORIGIN (see the admin health
-    //      board, whiteLabelReadiness).
-    //   3) whiteLabelEmail, after BREVO_API_KEY is set.
-    //   4) saasMode, after Stripe Connect is set up
-    //      (STRIPE_CONNECT_WEBHOOK_SECRET) and a pilot agency ran it.
-    //   dataExport goes before (or with) saasMode, dataErasure last.
-    // Backend-first would let domains activate while tenant hosts still
-    // serve the un-tenanted platform UI.
+    //   2) BACKEND env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ZONE_ID,
+    //      CF_FALLBACK_ORIGIN (admin health board, whiteLabelReadiness).
+    //      Run scripts/migrateDomainIndexes.js --apply first.
+    //   3) BREVO_API_KEY for verified sender domains (whiteLabelEmail).
+    //   4) A live Stripe key + Connect for saasMode, then a pilot agency.
+    // Backend env before frontend env would let domains activate while tenant
+    // hosts still serve the un-tenanted platform UI.
     //
-    // KILL: edit this file (implemented: false) and redeploy — a restart
+    // KILL: edit this file (implemented: false) and redeploy. A restart
     // clears all flag caches. Editing the FeatureFlag document directly in
-    // Mongo also works but propagates in ≤5 minutes (two per-process TTL
+    // Mongo also works but propagates in up to 5 minutes (two per-process TTL
     // caches) and is overwritten by the next deploy's config sync.
     //
-    // While off: domain APIs return 404 'coming soon', host→org resolution
+    // While off: domain APIs return 404 'coming soon', host to org resolution
     // returns null (tenant hosts get the platform brand), and
     // resolveBaseUrl always uses FRONTEND_URL.
     key: 'customDomains',
     displayName: 'Custom Domains',
     description: 'Serve the app on your own domain with your branding (white-label).',
     enabled: true,
-    implemented: false,
+    implemented: true,
     conditions: {
       custom: {},
     },
   },
   {
-    // White-label email (Phases 11-12). Ships dark like customDomains.
+    // White-label email (Phases 11-12). Switched ON (pricing launch S1):
+    // tenant templates and the "Agency name <platform address>" sender need
+    // nothing new. Verified sender DOMAINS wait for BREVO_API_KEY; that card
+    // answers 503 "pending platform setup" until the key is set.
     // While off: email-domain + tenant-template APIs 404 'coming soon',
     // sender identity always resolves to the platform default, and tenant
     // template overrides are ignored (global/default chain still applies).
@@ -320,40 +329,46 @@ const FLAGS = [
     displayName: 'White-label Email',
     description: 'Send client emails from your own domain with your templates.',
     enabled: true,
-    implemented: false,
+    implemented: true,
     conditions: {
       custom: {},
     },
   },
   {
-    // SaaS mode (Phase 16 — Stripe Connect). Ships dark like customDomains.
+    // SaaS mode (Phase 16, Stripe Connect). Built and switched ON in code
+    // (pricing launch S1). It opens ITSELF when client billing is set up:
+    // services/featureReadiness.js gates the entry surfaces (requireFeature on
+    // the Connect / agency-plan / console routes, the flag listing, Connect
+    // onboarding, the public tenant checkout) on a LIVE Stripe key,
+    // STRIPE_WEBHOOK_SECRET, STRIPE_CONNECT_WEBHOOK_SECRET, customDomains open
+    // and dataExport live. A test key never opens it in production (clients
+    // would get access with test cards); SAAS_ALLOW_TEST_STRIPE=true outside
+    // production is for local and staging rigs. Lifecycle crons and restore
+    // keep reading flagService.isFlagLive only.
     //
-    // LAUNCH (wl-fix D32 / LIFE-18): only this backend flip is needed. The
-    // frontend has NO build-time env for SaaS mode (an older note here named
-    // NEXT_PUBLIC_SAAS_MODE_ENABLED: nothing reads it). The SaaS UI follows
-    // this flag at runtime (featureKey 'saasMode' plus 404 detection).
-    // Before flipping: STRIPE_CONNECT_WEBHOOK_SECRET set (else every Connect
-    // event is refused), Connect configured on the Stripe platform account,
-    // dataExport live, and a pilot agency run end to end. It comes after
-    // customDomains and whiteLabelEmail in the white-label launch order.
+    // The frontend has NO build-time env for SaaS mode. The SaaS UI follows
+    // this flag at runtime (featureKey 'saasMode' plus the listing's
+    // setupPending / FEATURE_NOT_READY).
+    // Before announcing it: Connect configured on the Stripe platform account
+    // and a pilot agency run end to end.
     //
-    // KILL: edit this file (implemented: false) and redeploy — a restart
+    // KILL: edit this file (implemented: false) and redeploy. A restart
     // clears all flag caches. Editing the FeatureFlag document directly in
-    // Mongo also works but propagates in ≤5 minutes (two per-process TTL
+    // Mongo also works but propagates in up to 5 minutes (two per-process TTL
     // caches) and is overwritten by the next deploy's config sync.
     //
     // While off: Stripe Connect onboarding + client-rebilling APIs return
     // 404 'coming soon', and no agency-managed subscriptions are created.
     //
-    // PHASE 18 ORDER: launch `dataExport` BEFORE (or with) this flag. The
+    // PHASE 18 ORDER: `dataExport` is live with (and before) this flag. The
     // offboarding retention promise ("data retained 90 days for export") is
     // unfulfillable if the export routes still 404 when the first agency winds
-    // down. `dataErasure` (the destructive tail) goes LAST.
+    // down. `dataErasure` (the destructive tail) goes LAST and stays dark.
     key: 'saasMode',
     displayName: 'SaaS Mode',
     description: 'SaaS mode — agencies rebill their own clients via Stripe Connect.',
     enabled: true,
-    implemented: false,
+    implemented: true,
     conditions: {
       custom: {},
     },
@@ -375,20 +390,20 @@ const FLAGS = [
   },
   {
     // Phase 18B — per-workspace / per-org data export (tar.gz) for offboarding +
-    // GDPR portability. Ships dark; flip implemented:true to launch. No plan gate
-    // (GDPR portability is universal); access is enforced per-route (workspace
-    // read access / org owner-admin).
+    // GDPR portability. Switched ON (pricing launch S1); needs no env. No plan
+    // gate (GDPR portability is universal); access is enforced per-route
+    // (workspace read access / org owner-admin).
     key: 'dataExport',
     displayName: 'Data Export',
     description: 'Download a workspace or org as a tar.gz archive (content, reports, tracker history).',
     enabled: true,
-    implemented: false,
+    implemented: true,
     conditions: {},
   },
   {
     // Phase 18C — hard data erasure (client right-to-erasure / account closure) +
     // the automated retention purge of suspended agencies' client workspaces.
-    // Ships dark; flip implemented:true to launch. Irreversible; the manual routes
+    // STAYS DARK at the pricing launch (S1); flip implemented:true to launch. Irreversible; the manual routes
     // enforce owner/admin + a name-match confirmation, and the AUTO-PURGE cron
     // gates on this flag AND saasMode. No plan gate (erasure is universal).
     //

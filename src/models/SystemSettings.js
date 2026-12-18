@@ -28,6 +28,11 @@ const systemSettingsSchema = new mongoose.Schema(
     // the array to [], which reads as "admin enabled everything" instead of
     // "unset, use DEFAULT_DISABLED_AGENT_COMMANDS". Store null to reset.
     disabledAgentCommands: { type: [String], default: undefined },
+    // Pricing launch S5: ghost-text autocomplete runtime kill switch. On by
+    // default; an admin sets false to stop every editor calling it (shipped
+    // to the editor in tier-info, no rebuild). Env GHOST_TEXT_ENABLED=off is
+    // the deploy-level twin (systemSettingsService.isGhostTextEnabled).
+    ghostTextEnabled: { type: Boolean, default: true },
   },
   { timestamps: true }
 );

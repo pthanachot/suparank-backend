@@ -37,6 +37,12 @@ class FakeStripe {
 }
 require.cache[require.resolve('stripe')] = { exports: FakeStripe };
 
+// Pricing launch S1: client checkout and Connect onboarding also need the
+// platform's client-billing setup (featureReadiness 'saasMode': live Stripe
+// key, webhook secrets, custom domains open, dataExport live). That gate has
+// its own suite (featureReadiness.test.js); these flows run behind it.
+const featureReadiness = require('../src/services/featureReadiness');
+featureReadiness.readiness = async () => ({ ready: true, missing: [] });
 const connectController = require('../src/controllers/connectController');
 const stripeService = require('../src/services/stripeService');
 const brandService = require('../src/services/brandService');

@@ -19,6 +19,9 @@ const Subscription = require('../models/Subscription');
 // D4: a past_due subscription inside the dunning grace keeps its plan. Only
 // models are loaded by tierService, so this require adds no cycle.
 const tierService = require('../services/tierService');
+// Pricing launch S1: env + dependency readiness on entry surfaces. Loads only
+// config at require time (flagService is required lazily inside it).
+const featureReadiness = require('../services/featureReadiness');
 
 // SAAS-3 / D27 rule, owned by clientBilling (C5). Loaded lazily: clientBilling
 // pulls in the Stripe and audit services, which must not load with this file.
@@ -318,7 +321,8 @@ function requirePermission(resource, action) {
 //   With workspace context  → checks allowedRoles against req.workspaceRole
 //   Without workspace context → skips allowedRoles check
 //
-// Checks: enabled → implemented → minimumPlan → allowedRoles
+// Checks: enabled → implemented → readiness (featureReadiness, 404
+// FEATURE_NOT_READY) → minimumPlan → allowedRoles
 // Stores the flag on req.featureFlag for downstream use.
 //
 
@@ -339,6 +343,14 @@ function requireFeature(featureKey) {
 
       if (!flag.implemented) {
         return res.status(404).json({ error: 'Feature coming soon' });
+      }
+
+      // Pricing launch S1: a feature built and switched on in code still
+      // waits for its platform setup (Cloudflare, live Stripe, ...). Entry
+      // surface only: runtime paths read flagService.isFlagLive, never this.
+      if (featureReadiness.hasRequirements(featureKey)) {
+        const { ready } = await featureReadiness.readiness(featureKey);
+        if (!ready) return res.status(404).json({ ...featureReadiness.NOT_READY_BODY });
       }
 
       // wl-fix D3: a feature used inside a workspace needs that workspace's org

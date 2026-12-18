@@ -345,3 +345,23 @@ describe('command-availability changes are audited', () => {
     }
   });
 });
+
+// Pricing launch S5: the ghost-text autocomplete runtime kill switch.
+describe('updateSystemSettings: ghostTextEnabled', () => {
+  const put = async (body) => {
+    const r = { statusCode: 200, body: null, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; } };
+    await controller.updateSystemSettings({ body, user: { email: 'root@suparank.ai' } }, r);
+    return r;
+  };
+  it('accepts a boolean and patches it', async () => {
+    assert.equal((await put({ ghostTextEnabled: false })).statusCode, 200);
+    assert.deepEqual(state.updateCalls[0], { ghostTextEnabled: false });
+  });
+  it('refuses anything else', async () => {
+    for (const v of ['false', 0, null, 'off']) {
+      const r = await put({ ghostTextEnabled: v });
+      assert.equal(r.statusCode, 400, JSON.stringify(v));
+    }
+    assert.equal(state.updateCalls.length, 0);
+  });
+});

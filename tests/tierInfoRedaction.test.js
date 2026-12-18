@@ -107,6 +107,7 @@ describe('tier-info redaction (BIL-7 / C12)', () => {
     await tierController.getTierInfo(reqFor('clientU'), r);
     assert.equal(r.statusCode, 200);
     assertRedacted(r.body);
+    assert.equal(r.body.ghostTextEnabled, true, 'pricing launch S5: the editor reads the ghost-text switch here too');
   });
 
   it('org viewer gets the redacted payload', async () => {
@@ -186,6 +187,7 @@ describe('tier-info redaction (BIL-7 / C12)', () => {
     const r = res();
     await tierController.getTierInfo(reqFor(OWNER), r);
     assert.equal(r.body.redacted, undefined);
+    assert.equal(r.body.ghostTextEnabled, true, 'pricing launch S5: ghost text on by default');
     assert.equal(r.body.config.monthlyPrice, 299);
     assert.equal(r.body.usage.seats.limit, 17);
     assert.ok(Array.isArray(subQuery.$or), 'past_due in grace counts for purchased seats');

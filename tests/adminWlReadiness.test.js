@@ -83,10 +83,30 @@ describe('getWhiteLabelReadiness (D30)', () => {
     assert.equal(r.launch.customDomains.ready, false);
     assert.ok(r.launch.saasMode.missing.includes('STRIPE_CONNECT_WEBHOOK_SECRET'));
     assert.ok(r.launch.saasMode.missing.includes('dataExport flag (launch it first)'));
-    assert.ok(r.launch.whiteLabelEmail.missing.includes('BREVO_API_KEY'));
+    // Pricing launch S1: templates + display name need nothing new; verified
+    // sender domains (their own row) wait for Brevo.
+    assert.deepEqual(r.launch.whiteLabelEmail, { ready: true, missing: [] });
+    assert.ok(r.launch.emailSenderDomains.missing.includes('BREVO_API_KEY'));
     assert.equal(r.impersonationEnabled, true);
     process.env.CF_FALLBACK_ORIGIN = 'edge.example.net';
     assert.equal((await svc.getWhiteLabelReadiness()).launch.customDomains.ready, true);
+  });
+
+  it('derives saasMode from the same readiness map the entry surfaces use (pricing launch S1)', async () => {
+    flagService.isFlagLive = async (k) => ['whiteLabel', 'customDomains', 'dataExport', 'saasMode'].includes(k);
+    Object.assign(process.env, {
+      CLOUDFLARE_API_TOKEN: 't', CLOUDFLARE_ZONE_ID: 'z', CF_FALLBACK_ORIGIN: 'edge.example.net',
+      STRIPE_SECRET_KEY: 'sk_test_abc', STRIPE_WEBHOOK_SECRET: 'whsec_1', STRIPE_CONNECT_WEBHOOK_SECRET: 'whsec_2',
+    });
+    const testKey = await svc.getWhiteLabelReadiness();
+    assert.equal(testKey.launch.saasMode.ready, false, 'a test key never opens client billing');
+    assert.ok(testKey.launch.saasMode.missing.some((m) => /live Stripe key/.test(m)));
+    process.env.STRIPE_SECRET_KEY = 'rk_live_abc';
+    const live = await svc.getWhiteLabelReadiness();
+    assert.deepEqual(live.launch.saasMode, { ready: true, missing: [] });
+    delete process.env.CF_FALLBACK_ORIGIN;
+    const noDomains = await svc.getWhiteLabelReadiness();
+    assert.ok(noDomains.launch.saasMode.missing.includes('customDomains open (live and set up)'));
   });
 });
 

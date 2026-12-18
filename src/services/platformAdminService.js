@@ -374,22 +374,23 @@ async function getWhiteLabelReadiness() {
     tenantEdgeSecretVisibleToBackend: present('TENANT_EDGE_SECRET'),
   };
   const need = (pairs) => pairs.filter(([ok]) => !ok).map(([, label]) => label);
+  // Pricing launch S1: the flags whose entry surfaces open on readiness read
+  // their "missing" list from featureReadiness (one map for the route gate,
+  // the flag listing, checkout, onboarding and this board). Flag reads go
+  // through the same isFlagLive the board uses above.
+  const featureReadiness = require('./featureReadiness');
+  const fromReadiness = async (key) => (await featureReadiness.readiness(key, { isFlagLive: (k) => flagService.isFlagLive(k) })).missing;
   const launch = {
-    customDomains: need([
-      [env.cloudflareConfigured, 'CLOUDFLARE_API_TOKEN and CLOUDFLARE_ZONE_ID'],
-      [env.cfFallbackOriginConfigured, 'CF_FALLBACK_ORIGIN'],
-      [flags.whiteLabel, 'whiteLabel flag'],
-    ]),
-    whiteLabelEmail: need([
+    customDomains: await fromReadiness('customDomains'),
+    // Templates and the agency display name need nothing new.
+    whiteLabelEmail: await fromReadiness('whiteLabelEmail'),
+    // Verified sender DOMAINS (part of whiteLabelEmail) wait for Brevo; the
+    // card answers 503 until then.
+    emailSenderDomains: need([
       [env.brevoApiConfigured, 'BREVO_API_KEY'],
       [env.smtpConfigured, 'SMTP (EMAIL_HOST, EMAIL_USER, EMAIL_PASSWORD)'],
     ]),
-    saasMode: need([
-      [env.stripeConfigured, 'STRIPE_SECRET_KEY'],
-      [env.stripeWebhookSecretConfigured, 'STRIPE_WEBHOOK_SECRET'],
-      [env.connectWebhookSecretConfigured, 'STRIPE_CONNECT_WEBHOOK_SECRET'],
-      [flags.dataExport, 'dataExport flag (launch it first)'],
-    ]),
+    saasMode: await fromReadiness('saasMode'),
     dataErasure: need([
       [flags.dataExport, 'dataExport flag (launch it first)'],
     ]),

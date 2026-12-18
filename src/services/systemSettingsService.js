@@ -17,6 +17,8 @@ const DEFAULTS = Object.freeze({
   adminEmails: [],
   backup: { directory: null, retentionCount: 7 },
   disabledAgentCommands: DEFAULT_DISABLED_AGENT_COMMANDS,
+  // Pricing launch S5: ghost-text autocomplete on by default.
+  ghostTextEnabled: true,
 });
 
 let cache = { ...DEFAULTS };
@@ -41,7 +43,24 @@ function toPlain(doc) {
     disabledAgentCommands: Array.isArray(doc.disabledAgentCommands)
       ? doc.disabledAgentCommands
       : DEFAULTS.disabledAgentCommands,
+    // Only an explicit false turns it off (a doc saved before the field
+    // existed reads as on).
+    ghostTextEnabled: doc.ghostTextEnabled !== false,
   };
+}
+
+/**
+ * Pricing launch S5: is ghost-text autocomplete on? Both switches must be on:
+ *   env GHOST_TEXT_ENABLED (deploy level, default on; off|false|0|no = off)
+ *   SystemSettings.ghostTextEnabled (runtime admin switch, default on)
+ * The editor reads it from tier-info and the autocomplete route answers an
+ * empty completion while it is off. The frontend's build-time
+ * NEXT_PUBLIC_GHOST_TEXT_ENABLED=false still turns it off on its own.
+ */
+function isGhostTextEnabled(env = process.env) {
+  const raw = String(env.GHOST_TEXT_ENABLED ?? '').trim().toLowerCase();
+  if (['off', 'false', '0', 'no'].includes(raw)) return false;
+  return cache.ghostTextEnabled !== false;
 }
 
 async function loadSettings() {
@@ -88,4 +107,4 @@ function onSettingsChange(fn) {
   listeners.push(fn);
 }
 
-module.exports = { loadSettings, getSettings, updateSettings, onSettingsChange, DEFAULTS };
+module.exports = { loadSettings, getSettings, updateSettings, onSettingsChange, isGhostTextEnabled, DEFAULTS };

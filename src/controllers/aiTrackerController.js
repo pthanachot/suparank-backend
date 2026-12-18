@@ -4034,8 +4034,7 @@ const setup = async (req, res) => {
     const orgId = workspace.organizationId;
     let tierInfo = null; // px/SPEC.md T1: reused by the pool check below
     if (orgId) {
-      tierInfo = await tierService.getOrgTierConfig(orgId);
-      const { config, tier } = tierInfo;
+      const { config, tier } = await tierService.getOrgTierConfig(orgId);
 
       // Check monitor count limit (per workspace, tier from org)
       if (config?.maxAiTrackerMonitors != null) {
@@ -4052,6 +4051,7 @@ const setup = async (req, res) => {
       // Check prompt quota (atomic: increment first, rollback if over)
       const promptCount = prompts.filter((p) => typeof p === 'string' && p.trim()).length;
       // px/SPEC.md T1 (G2): the per-monitor cap, before any counter moves.
+      tierInfo = { tier, config };
       const perMonitorDeny = perMonitorCapDeny(tierInfo, promptCount);
       if (perMonitorDeny) return res.status(429).json(perMonitorDeny);
       if (config?.maxAiTrackerPromptsPerMonth != null && promptCount > 0) {
@@ -5532,8 +5532,7 @@ const createMonitor = async (req, res) => {
     const orgId = workspace.organizationId;
     let tierInfo = null; // px/SPEC.md T1: reused by the pool check below
     if (orgId) {
-      tierInfo = await tierService.getOrgTierConfig(orgId);
-      const { config, tier } = tierInfo;
+      const { config, tier } = await tierService.getOrgTierConfig(orgId);
 
       // Check monitor count limit (per workspace, tier from org)
       if (config?.maxAiTrackerMonitors != null) {
@@ -5550,6 +5549,7 @@ const createMonitor = async (req, res) => {
       // Check prompt quota (atomic: increment first, rollback if over)
       const promptCount = prompts.filter((p) => typeof p === 'string' && p.trim()).length;
       // px/SPEC.md T1 (G2): the per-monitor cap, before any counter moves.
+      tierInfo = { tier, config };
       const perMonitorDeny = perMonitorCapDeny(tierInfo, promptCount);
       if (perMonitorDeny) return res.status(429).json(perMonitorDeny);
       if (config?.maxAiTrackerPromptsPerMonth != null && promptCount > 0) {

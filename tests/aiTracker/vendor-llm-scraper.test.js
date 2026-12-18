@@ -243,6 +243,21 @@ describe('searchChatGPTScraper / searchGeminiScraper', () => {
     assert.equal(r.modelVariant, 'gemini-app');
   });
 
+  it('image blocks are dropped from the answer (not prose; their URLs are not citations)', async () => {
+    const { stripMarkdownImages } = engine.__test;
+    assert.equal(
+      stripMarkdownImages('![en.wikipedia.org/wiki/al...](https://upload.wikimedia.org/a_(b).jpg) Einstein was a physicist [w](https://en.wikipedia.org/wiki/A).\n\n\n![x](https://i.com/y.png)'),
+      'Einstein was a physicist [w](https://en.wikipedia.org/wiki/A).',
+    );
+    assert.equal(stripMarkdownImages('a ![broken (no link) b'), 'a ![broken (no link) b');
+    const d = clone(chatgptLive);
+    d.tasks[0].result[0].markdown = '![hubspot.com/crm](https://cdn.hubspot.com/logo.png)\n\n' + d.tasks[0].result[0].markdown;
+    vendorMock.script({ dataforseoLlmScraper: [vendorMock.jsonReply(d)] });
+    const r = await engine.searchChatGPTScraper('q', ctx, { market: MARKET });
+    assert.doesNotMatch(r.answer, /cdn\.hubspot\.com/);
+    assert.match(r.answer, /^Here are strong CRM picks/);
+  });
+
   it('empty markdown is an ERROR for the app engines (never noAnswer); the cost is still booked', async () => {
     const d = clone(chatgptLive);
     d.tasks[0].result[0].markdown = '';

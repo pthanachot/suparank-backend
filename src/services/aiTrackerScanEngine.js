@@ -1191,7 +1191,10 @@ async function searchScraperApp(engineId, query, ctx, { market: marketIn = null,
  */
 function buildScraperAnswer(engineId, query, parsed, market, { queued = false } = {}) {
   noteScraperWorks();
-  const answer = parsed.markdown ? normalizeGoogleAnswer(parsed.markdown, parsed.citations) : '';
+  // App answers can open with image blocks ("![alt](image url)", the docs
+  // sample does): not prose, and their URLs would read as cited pages.
+  const text = stripMarkdownImages(parsed.markdown);
+  const answer = text ? normalizeGoogleAnswer(text, parsed.citations) : '';
   if (!answer || !googleAnswerHasProse(answer)) return null;
   console.log(`[${engineId}-app] ${queued ? 'queued ' : ''}query_len=${query.length} answer_len=${answer.length} citations=${parsed.citations.length} sources=${parsed.sources.length} fanout=${parsed.fanoutQueries.length} cost=${parsed.costUsd}`);
   return {
@@ -1213,6 +1216,29 @@ function buildScraperAnswer(engineId, query, parsed, market, { queued = false } 
     vendorModel: parsed.vendorModel,
     market: { locationCode: market.locationCode, languageCode: market.languageCode, ...(market.label && { label: market.label }) },
   };
+}
+
+/** Markdown without its images (`![alt](url)`, nested brackets and parentheses allowed). */
+function stripMarkdownImages(text) {
+  const s = typeof text === 'string' ? text : '';
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const at = s.indexOf('![', i);
+    if (at === -1) {
+      out += s.slice(i);
+      break;
+    }
+    const link = readMarkdownLink(s, at + 1);
+    if (!link) {
+      out += s.slice(i, at + 2);
+      i = at + 2;
+      continue;
+    }
+    out += s.slice(i, at);
+    i = link.end;
+  }
+  return out.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 function envMs(name, fallback, min = 0) {
@@ -3956,6 +3982,6 @@ module.exports = {
     parseGoogleAiResult, normalizeGoogleAnswer, googleAnswerHasProse, getAvailablePlatforms, platformUnavailableReason,
     // Tracker 2.0 engines lane
     searchPlatform, copyAnswerSource, backupAnalyzerBody, chatgptModel, chatgptFallbackModel, claudeModel, ANALYZER_JSON_SCHEMA,
-    prefetchScraperTasks,
+    prefetchScraperTasks, stripMarkdownImages,
   },
 };

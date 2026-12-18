@@ -6883,13 +6883,12 @@ const trackContentKeyword = async (req, res) => {
     }
 
     // px/SPEC.md T1 (G4): creates (Weekly, 1 unit each) and reactivations (at
-    // their cadence; Weekly on a weekly-only plan) are checked against the
-    // org's active-prompt pool and written under its lock. Reactivations were
-    // unmetered before.
+    // their cadence; Weekly on a weekly-only plan) count against the org's
+    // active-prompt pool. Reactivations were unmetered before. A read-only
+    // pre-check first, so a full pool never auto-creates the monitor below;
+    // the writes then run under the pool lock with the exact check.
     const reactivateIds = toReactivate.map((d) => d._id);
-    let created = 0;
-    let reactivated = 0;
-    const capped = await promptCapacity.withCapacity(orgId, async (cap) => {
+    const poolDelta = async (cap) => {
       let units = toCreate.length;
       if (tracker && reactivateIds.length) {
         const weeklyOnly = cap && !cap.dailyAllowed;
@@ -6899,34 +6898,43 @@ const trackContentKeyword = async (req, res) => {
         units += docs.reduce((s, d) => s + promptCapacity.unitsOf(weeklyOnly ? 'Weekly' : d.frequency), 0);
       }
       return units;
-    }, async (cap) => {
-      if (!tracker) {
-        // Engines: setup's default (all, clamped to the tier). Name = domain.
-        // No forced first scan (that path bills): the cron's scheduled scan is free.
-        const platformIds = PLATFORM_DISPLAY.map((p) => p.platformId);
-        const maxPlatforms = tierConfig?.maxAiTrackerPlatforms ?? platformIds.length;
-        try {
-          const createdTracker = await AiTracker.create({
-            workspaceId: workspace._id,
-            name: newTrackerDomain,
-            domain: newTrackerDomain,
-            defaultModels: platformIds.slice(0, maxPlatforms),
-          });
-          tracker = { _id: createdTracker._id, scanStatus: createdTracker.scanStatus, nextScanAt: createdTracker.nextScanAt };
-        } catch (createErr) {
-          // A concurrent click created it ({workspaceId, name} is unique): use it.
-          if (createErr?.code !== 11000) throw createErr;
-          tracker = await AiTracker.findOne({ workspaceId: workspace._id, name: newTrackerDomain })
-            .select(TRACK_TRACKER_FIELDS).lean();
-          if (!tracker) throw createErr;
-        }
+    };
+    if (orgId && promptCapacity.limitsOf(tierInfo).limitUnits != null) {
+      const pre = await promptCapacity.capacity(orgId, { tierInfo });
+      const deny = await promptCapacity.check(orgId, await poolDelta(pre), { cap: pre });
+      if (deny) return res.status(deny.status).json(deny.body);
+    }
+
+    if (!tracker) {
+      // Engines: setup's default (all, clamped to the tier). Name = domain.
+      // No forced first scan (that path bills): the cron's scheduled scan is free.
+      const platformIds = PLATFORM_DISPLAY.map((p) => p.platformId);
+      const maxPlatforms = tierConfig?.maxAiTrackerPlatforms ?? platformIds.length;
+      try {
+        const created = await AiTracker.create({
+          workspaceId: workspace._id,
+          name: newTrackerDomain,
+          domain: newTrackerDomain,
+          defaultModels: platformIds.slice(0, maxPlatforms),
+        });
+        tracker = { _id: created._id, scanStatus: created.scanStatus, nextScanAt: created.nextScanAt };
+      } catch (createErr) {
+        // A concurrent click created it ({workspaceId, name} is unique): use it.
+        if (createErr?.code !== 11000) throw createErr;
+        tracker = await AiTracker.findOne({ workspaceId: workspace._id, name: newTrackerDomain })
+          .select(TRACK_TRACKER_FIELDS).lean();
+        if (!tracker) throw createErr;
       }
+    }
 
-      // createdOnPlan — same derivation as addPrompt (F5-01 semantics).
-      let createdOnPlan = 'free';
-      if (tierQuota?.isUserLevel) createdOnPlan = 'free';
-      else if (tierInfo) createdOnPlan = tierInfo.tier === 'free' ? 'free' : 'paid';
+    // createdOnPlan — same derivation as addPrompt (F5-01 semantics).
+    let createdOnPlan = 'free';
+    if (tierQuota?.isUserLevel) createdOnPlan = 'free';
+    else if (tierInfo) createdOnPlan = tierInfo.tier === 'free' ? 'free' : 'paid';
 
+    let created = 0;
+    let reactivated = 0;
+    const capped = await promptCapacity.withCapacity(orgId, poolDelta, async (cap) => {
       for (const p of toCreate) {
         try {
           await AiTrackerPrompt.create({ trackerId: tracker._id, prompt: p, createdOnPlan });

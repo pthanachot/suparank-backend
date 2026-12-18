@@ -291,6 +291,24 @@ describe('trackContentKeyword', () => {
     assert.equal((await AiTrackerPrompt.findById(kw._id).lean()).active, false);
   });
 
+  it('a full pool never auto-creates the monitor (read-only pre-check before the create)', async () => {
+    const org = await seedOrg('standard');
+    await seedPrompts(await seedTracker(await seedWs(org)), 25);
+    const ws = await seedWs(org);
+    await Content.collection.insertOne({ workspaceId: ws._id, contentNumber: 9, targetKeywords: ['crm tools'], trackedPrompts: [] });
+    const trackerSeries = require('../../src/services/trackerSeriesService');
+    const realResolve = trackerSeries.resolveSiteDomain;
+    trackerSeries.resolveSiteDomain = async () => 'acme.com';
+    try {
+      const res = await call(ctl.trackContentKeyword, { workspace: ws, workspaceRole: 'owner', params: { contentNumber: '9' } });
+      assert.equal(res.statusCode, 429, JSON.stringify(res.body));
+      assert.equal(res.body.quota.limitKey, 'maxAiTrackerDailyPrompts');
+      assert.equal(await AiTracker.countDocuments({ workspaceId: ws._id }), 0, 'no empty monitor left behind');
+    } finally {
+      trackerSeries.resolveSiteDomain = realResolve;
+    }
+  });
+
   it('a reactivation that fits clears pausedBy and counts its units', async () => {
     const org = await seedOrg('standard');
     const ws = await seedWs(org);

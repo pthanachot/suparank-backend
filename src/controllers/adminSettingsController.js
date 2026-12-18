@@ -4,7 +4,7 @@
  * ADMIN_EMAILS + ADMIN_EMAILS_2..5 in Railway. The add/remove endpoints were
  * retired; listing reflects the env slots via utils/adminEmails.
  */
-const { getSettings, updateSettings } = require('../services/systemSettingsService');
+const { getSettings, updateSettings, ghostTextEnvOff } = require('../services/systemSettingsService');
 const { adminEmailSet } = require('../utils/adminEmails');
 const User = require('../models/User');
 const adminAudit = require('../services/adminAuditService');
@@ -30,6 +30,9 @@ const getSystemSettings = async (req, res) => {
     settings: { ...settings, disabledAgentCommands: withoutRetiredCommands(settings.disabledAgentCommands) },
     knownAgentCommands: Object.keys(COMMAND_TOOLS).sort(),
     defaultDisabledAgentCommands: [...DEFAULT_DISABLED_AGENT_COMMANDS].sort(),
+    // Pricing launch S5: env GHOST_TEXT_ENABLED=off wins over the stored
+    // toggle, so the console shows the switch as forced off (read-only).
+    ghostTextEnvOff: ghostTextEnvOff(),
   });
 };
 

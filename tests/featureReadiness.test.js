@@ -189,6 +189,163 @@ describe('requireFeature (route entry surface)', () => {
   });
 });
 
+/* Review fix M1: readiness blocks only new entry. Routes that manage what an
+ * org already has keep working when the setup drops out after launch. */
+describe("requireFeature { readiness: 'manage' } (keep managing what exists)", () => {
+  const realHasExisting = featureReadiness.hasExistingSetup;
+  let flagDoc;
+  let readinessAnswer;
+  let existing;
+  let asked;
+  beforeEach(() => {
+    permissions.clearPermissionCache();
+    FeatureFlag.findOne = () => ({ lean: async () => flagDoc });
+    featureReadiness.readiness = async () => readinessAnswer;
+    asked = [];
+    featureReadiness.hasExistingSetup = async (key, orgId) => { asked.push([key, orgId]); return existing; };
+  });
+  afterEach(() => {
+    FeatureFlag.findOne = realFindOne;
+    featureReadiness.readiness = realReadiness;
+    featureReadiness.hasExistingSetup = realHasExisting;
+    permissions.clearPermissionCache();
+  });
+
+  async function run(key, opts) {
+    const res = mockRes();
+    let nexted = false;
+    await permissions.requireFeature(key, opts)({ user: { userId: 'u1' }, params: { orgId: 'org1' } }, res, () => { nexted = true; });
+    return { res, nexted };
+  }
+
+  it('not ready + the org has domains or billed clients: manage routes pass', async () => {
+    for (const key of ['customDomains', 'saasMode']) {
+      flagDoc = { key, enabled: true, implemented: true, conditions: {} };
+      readinessAnswer = { ready: false, missing: ['x'] };
+      existing = true;
+      assert.equal((await run(key, { readiness: 'manage' })).nexted, true, key);
+    }
+    assert.deepEqual(asked, [['customDomains', 'org1'], ['saasMode', 'org1']]);
+  });
+
+  it('not ready + nothing set up: manage routes still answer FEATURE_NOT_READY ("not set up yet")', async () => {
+    flagDoc = { key: 'saasMode', enabled: true, implemented: true, conditions: {} };
+    readinessAnswer = { ready: false, missing: ['x'] };
+    existing = false;
+    const { res, nexted } = await run('saasMode', { readiness: 'manage' });
+    assert.equal(nexted, false);
+    assert.deepEqual([res.statusCode, res.body.code], [404, 'FEATURE_NOT_READY']);
+  });
+
+  it('entry routes (the default) never ask: not ready means 404 even with live assets', async () => {
+    flagDoc = { key: 'saasMode', enabled: true, implemented: true, conditions: {} };
+    readinessAnswer = { ready: false, missing: ['x'] };
+    existing = true;
+    const { res } = await run('saasMode');
+    assert.equal(res.statusCode, 404);
+    assert.deepEqual(asked, []);
+  });
+
+  it('ready: manage routes pass without the extra lookup; a dark flag stays "coming soon"', async () => {
+    flagDoc = { key: 'customDomains', enabled: true, implemented: true, conditions: {} };
+    readinessAnswer = { ready: true, missing: [] };
+    existing = false;
+    assert.equal((await run('customDomains', { readiness: 'manage' })).nexted, true);
+    assert.deepEqual(asked, []);
+    flagDoc = { key: 'customDomains', enabled: true, implemented: false, conditions: {} };
+    existing = true;
+    permissions.clearPermissionCache();
+    const { res } = await run('customDomains', { readiness: 'manage' });
+    assert.deepEqual([res.statusCode, res.body.error], [404, 'Feature coming soon']);
+  });
+
+  it('an unknown mode is a programming error', () => {
+    assert.throws(() => permissions.requireFeature('saasMode', { readiness: 'maybe' }), /unknown readiness mode/);
+  });
+
+  it('orgRoutes: creating needs readiness; reading and winding down are manage routes', () => {
+    const router = require('../src/routes/orgRoutes');
+    const gates = {};
+    for (const layer of router.stack) {
+      if (!layer.route) continue;
+      const method = Object.keys(layer.route.methods)[0].toUpperCase();
+      const gate = layer.route.stack.map((l) => l.handle).find((h) => h.featureKey);
+      if (gate && (gate.featureKey === 'customDomains' || gate.featureKey === 'saasMode')) {
+        gates[`${method} ${layer.route.path}`] = `${gate.featureKey}:${gate.readinessMode}`;
+      }
+    }
+    const P = '/organizations/:orgId';
+    assert.deepEqual(gates, {
+      [`GET ${P}/domains`]: 'customDomains:manage',
+      [`POST ${P}/domains`]: 'customDomains:entry',
+      [`POST ${P}/domains/:domainId/verify`]: 'customDomains:entry',
+      [`PUT ${P}/domains/:domainId/primary`]: 'customDomains:entry',
+      [`DELETE ${P}/domains/:domainId`]: 'customDomains:manage',
+      [`POST ${P}/connect/onboard`]: 'saasMode:entry',
+      [`GET ${P}/connect/status`]: 'saasMode:manage',
+      [`POST ${P}/connect/disconnect`]: 'saasMode:manage',
+      [`GET ${P}/agency-plans`]: 'saasMode:manage',
+      [`POST ${P}/agency-plans`]: 'saasMode:entry',
+      [`PUT ${P}/agency-plans/:planId`]: 'saasMode:entry',
+      [`DELETE ${P}/agency-plans/:planId`]: 'saasMode:manage',
+      [`GET ${P}/console/roster`]: 'saasMode:manage',
+      [`GET ${P}/console/overview`]: 'saasMode:manage',
+      [`POST ${P}/console/clients/:workspaceId/detach`]: 'saasMode:manage',
+    });
+  });
+});
+
+describe('hasExistingSetup (what an org must keep managing)', () => {
+  const Domain = require('../src/models/Domain');
+  const Organization = require('../src/models/Organization');
+  const AgencyPlan = require('../src/models/AgencyPlan');
+  const ClientSubscription = require('../src/models/ClientSubscription');
+  const Workspace = require('../src/models/Workspace');
+  const MODELS = { Domain, Organization, AgencyPlan, ClientSubscription, Workspace };
+  const real = Object.fromEntries(Object.entries(MODELS).map(([n, m]) => [n, m.findOne]));
+  const ORG = '64b000000000000000000001';
+  let hits;
+  let queries;
+  beforeEach(() => {
+    hits = {};
+    queries = [];
+    for (const [n, m] of Object.entries(MODELS)) {
+      m.findOne = (q) => {
+        queries.push([n, q]);
+        return { select: () => ({ lean: async () => (hits[n] ? { _id: 'x' } : null) }) };
+      };
+    }
+  });
+  afterEach(() => {
+    for (const [n, m] of Object.entries(MODELS)) m.findOne = real[n];
+  });
+
+  it('customDomains: any domain row of the org', async () => {
+    assert.equal(await featureReadiness.hasExistingSetup('customDomains', ORG), false);
+    hits.Domain = true;
+    assert.equal(await featureReadiness.hasExistingSetup('customDomains', ORG), true);
+    assert.deepEqual(queries[0], ['Domain', { organizationId: ORG }]);
+  });
+
+  it('saasMode: a Connect account, a plan, a client subscription or a client workspace', async () => {
+    assert.equal(await featureReadiness.hasExistingSetup('saasMode', ORG), false);
+    assert.deepEqual(queries.map(([n]) => n), ['Organization', 'AgencyPlan', 'ClientSubscription', 'Workspace']);
+    for (const n of ['Organization', 'AgencyPlan', 'ClientSubscription', 'Workspace']) {
+      hits = { [n]: true };
+      assert.equal(await featureReadiness.hasExistingSetup('saasMode', ORG), true, n);
+    }
+  });
+
+  it('other keys, a bad org id and a lookup error: false', async () => {
+    hits.Domain = true;
+    assert.equal(await featureReadiness.hasExistingSetup('whiteLabelEmail', ORG), false);
+    assert.equal(await featureReadiness.hasExistingSetup('customDomains', 'not-an-id'), false);
+    assert.equal(await featureReadiness.hasExistingSetup('customDomains', undefined), false);
+    Domain.findOne = () => { throw new Error('mongo down'); };
+    assert.equal(await featureReadiness.hasExistingSetup('customDomains', ORG), false);
+  });
+});
+
 describe('GET /api/org/feature-flags (listing entry surface)', () => {
   const orgMemberController = require('../src/controllers/orgMemberController');
   afterEach(() => {

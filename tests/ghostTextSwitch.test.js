@@ -57,6 +57,32 @@ describe('isGhostTextEnabled', () => {
       assert.equal(systemSettings.isGhostTextEnabled({ GHOST_TEXT_ENABLED: v }), true, v);
     }
   });
+
+  it('ghostTextEnvOff reports the env override on its own (the admin console shows the toggle forced off)', async () => {
+    await loadWith({ key: 'global', ghostTextEnabled: true });
+    assert.equal(systemSettings.ghostTextEnvOff({ GHOST_TEXT_ENABLED: 'off' }), true);
+    assert.equal(systemSettings.ghostTextEnvOff({ GHOST_TEXT_ENABLED: 'on' }), false);
+    assert.equal(systemSettings.ghostTextEnvOff({}), false);
+  });
+});
+
+describe('admin GET settings: ghostTextEnvOff', () => {
+  const controller = require('../src/controllers/adminSettingsController');
+  afterEach(() => { delete process.env.GHOST_TEXT_ENABLED; });
+  const get = () => {
+    const r = { body: null, status() { return this; }, json(b) { this.body = b; return this; } };
+    controller.getSystemSettings({}, r);
+    return r.body;
+  };
+  it('true when the env forces it off, false otherwise; the stored toggle is reported as stored', () => {
+    process.env.GHOST_TEXT_ENABLED = 'off';
+    let body = get();
+    assert.equal(body.ghostTextEnvOff, true);
+    assert.equal(typeof body.settings.ghostTextEnabled, 'boolean');
+    delete process.env.GHOST_TEXT_ENABLED;
+    body = get();
+    assert.equal(body.ghostTextEnvOff, false);
+  });
 });
 
 describe('autocomplete route kill switch', () => {

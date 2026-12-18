@@ -9,7 +9,14 @@
  * with no code change.
  *
  * WHERE THIS IS READ (entry surfaces only):
- *   - middleware/permissions.requireFeature (route gate, 404 FEATURE_NOT_READY)
+ *   - middleware/permissions.requireFeature (route gate, 404 FEATURE_NOT_READY).
+ *     Routes that create something (add a domain, onboard to Connect, create
+ *     a client plan) always need readiness. Routes that manage what an org
+ *     already has (list or delete domains, Connect status and disconnect,
+ *     console reads, "Stop client billing") are declared
+ *     `{ readiness: 'manage' }` and pass when the org has something set up
+ *     (hasExistingSetup), so an env var lost after launch never locks an
+ *     agency out of its live domains or billed clients.
  *   - GET /api/org/feature-flags (orgMemberController.listFeatureFlags)
  *   - the public tenant checkout (clientCheckoutController.resolveGatedOrg)
  *   - Stripe Connect onboarding (connectController._gate)
@@ -146,6 +153,41 @@ function hasRequirements(key) {
   return Boolean((req.env && req.env.length) || req.stripeLive || (req.flags && req.flags.length) || (req.features && req.features.length));
 }
 
+/**
+ * Does the org already have something under this feature that it must be
+ * able to see and wind down, whatever the platform setup says?
+ *   customDomains  any Domain row (any status)
+ *   saasMode       a Connect account, an agency plan, a client subscription
+ *                  (any status) or a client-provisioned workspace
+ * Other keys: false. A bad id or a lookup error: false (the route then stays
+ * on "not set up yet", which is what an org with nothing set up sees anyway).
+ * Read only by requireFeature's 'manage' routes, and only while not ready.
+ */
+async function hasExistingSetup(key, orgId) {
+  if (key !== 'customDomains' && key !== 'saasMode') return false;
+  // Lazy: models pull in mongoose; keep this module cheap to load.
+  const mongoose = require('mongoose');
+  if (!orgId || !mongoose.isValidObjectId(orgId)) return false;
+  const one = (q) => q.select('_id').lean();
+  try {
+    if (key === 'customDomains') {
+      const Domain = require('../models/Domain');
+      return !!(await one(Domain.findOne({ organizationId: orgId })));
+    }
+    const Organization = require('../models/Organization');
+    const AgencyPlan = require('../models/AgencyPlan');
+    const ClientSubscription = require('../models/ClientSubscription');
+    const Workspace = require('../models/Workspace');
+    if (await one(Organization.findOne({ _id: orgId, stripeConnectAccountId: { $type: 'string', $ne: '' } }))) return true;
+    if (await one(AgencyPlan.findOne({ organizationId: orgId }))) return true;
+    if (await one(ClientSubscription.findOne({ organizationId: orgId }))) return true;
+    return !!(await one(Workspace.findOne({ organizationId: orgId, clientProvisionedSubId: { $type: 'string' } })));
+  } catch (err) {
+    console.error(`[featureReadiness] hasExistingSetup(${key}) failed:`, err && err.message);
+    return false;
+  }
+}
+
 /** Error body for a gated entry surface. 404 keeps older frontends on their "coming soon" card. */
 const NOT_READY_BODY = Object.freeze({ error: 'Feature not set up yet', code: 'FEATURE_NOT_READY' });
 
@@ -157,4 +199,5 @@ module.exports = {
   readiness,
   isOpen,
   hasRequirements,
+  hasExistingSetup,
 };

@@ -29,6 +29,8 @@ require.cache[require.resolve('../src/services/systemSettingsService')] = {
     },
     loadSettings: async () => state.settings,
     onSettingsChange: () => {},
+    isGhostTextEnabled: () => true,
+    ghostTextEnvOff: () => false,
     DEFAULTS: {},
   },
 };

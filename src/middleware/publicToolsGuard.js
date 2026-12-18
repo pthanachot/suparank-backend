@@ -100,7 +100,7 @@ function publicToolsGuard({ toolId, maxPerDay, cacheInput, validate }) {
       // 6. Take the global run (a race past the read-only check above gives
       //    the visitor's check back).
       if (!(await publicToolsService.consumeGlobalRun(toolId))) {
-        await publicToolsService.refundRateLimit(req.ip, toolId, { global: false }).catch(() => {});
+        await publicToolsService.refundRateLimit(req.ip, toolId).catch(() => {});
         return res.status(503).json({ ...CAPACITY_BODY });
       }
 

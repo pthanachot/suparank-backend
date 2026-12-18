@@ -58,9 +58,14 @@ function toPlain(doc) {
  * NEXT_PUBLIC_GHOST_TEXT_ENABLED=false still turns it off on its own.
  */
 function isGhostTextEnabled(env = process.env) {
-  const raw = String(env.GHOST_TEXT_ENABLED ?? '').trim().toLowerCase();
-  if (['off', 'false', '0', 'no'].includes(raw)) return false;
+  if (ghostTextEnvOff(env)) return false;
   return cache.ghostTextEnabled !== false;
+}
+
+/** The deploy-level env forces ghost text off (the admin toggle cannot turn it on). */
+function ghostTextEnvOff(env = process.env) {
+  const raw = String(env.GHOST_TEXT_ENABLED ?? '').trim().toLowerCase();
+  return ['off', 'false', '0', 'no'].includes(raw);
 }
 
 async function loadSettings() {
@@ -107,4 +112,4 @@ function onSettingsChange(fn) {
   listeners.push(fn);
 }
 
-module.exports = { loadSettings, getSettings, updateSettings, onSettingsChange, isGhostTextEnabled, DEFAULTS };
+module.exports = { loadSettings, getSettings, updateSettings, onSettingsChange, isGhostTextEnabled, ghostTextEnvOff, DEFAULTS };

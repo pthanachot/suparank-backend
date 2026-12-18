@@ -180,14 +180,14 @@ describe('budget + global cap against Mongo', () => {
     assert.equal(await svc.consumeGlobalRun('share-of-voice'), false, 'over the cap');
     assert.equal(await svc.globalRunsToday('share-of-voice'), 2, 'the losing take was given back');
     assert.equal(await svc.globalCapReached('content-brief'), false, 'per endpoint');
-    // A failed run gives back both the visitor's check and the global run.
+    // A failed run gives the visitor's check back, never the global run: the
+    // vendor may have billed it while the ledger booked nothing (review M2).
     await svc.consumeRateLimit('1.2.3.4', 'share-of-voice', 2);
     await svc.refundRateLimit('1.2.3.4', 'share-of-voice');
-    assert.equal(await svc.globalRunsToday('share-of-voice'), 1);
+    assert.equal(await svc.globalRunsToday('share-of-voice'), 2, 'the global run stays taken');
     const ipRow = await PublicToolUsage.findOne({ key: new RegExp('^1\\.2\\.3\\.4:share-of-voice:') }).lean();
     assert.equal(ipRow.count, 0);
-    await svc.refundRateLimit('1.2.3.4', 'share-of-voice', { global: false });
-    assert.equal(await svc.globalRunsToday('share-of-voice'), 1, 'global: false leaves the global run alone');
+    assert.equal(await svc.globalCapReached('share-of-voice'), true, 'repeated failing runs still use up the cap');
   });
 });
 
@@ -328,7 +328,7 @@ describe('routes: kill switches, Turnstile, status and guard order', () => {
     calls = []; state.ipAllowed = true; state.globalOk = false;
     r = await post('/share-of-voice', SOV);
     assert.equal(r.status, 503);
-    assert.deepEqual(calls.find((c) => c[0] === 'refundRateLimit'), ['refundRateLimit', 'share-of-voice', { global: false }], 'lost the race: the visitor gets the check back');
+    assert.deepEqual(calls.find((c) => c[0] === 'refundRateLimit'), ['refundRateLimit', 'share-of-voice', undefined], 'lost the race: the visitor gets the check back');
   });
 
   it('PAUSED and CAPACITY bodies carry no em dash (rendered copy)', () => {

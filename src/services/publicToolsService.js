@@ -155,13 +155,13 @@ async function consumeRateLimit(ip, toolId, maxPerDay) {
 
 /** Give back one consumed check — used when the tool itself failed (all
  *  engine calls errored), so provider outages don't burn visitors' allowance.
- *  The global run counter gets its run back too. */
-async function refundRateLimit(ip, toolId, { global = true } = {}) {
-  const day = utcDay();
-  await PublicToolUsage.updateOne({ key: `${ip}:${toolId}:${day}`, count: { $gt: 0 } }, { $inc: { count: -1 } });
-  if (global) {
-    await PublicToolUsage.updateOne({ key: globalKey(toolId, day), count: { $gt: 0 } }, { $inc: { count: -1 } });
-  }
+ *  Only the VISITOR's check: the global run counter stays a hard count of
+ *  runs that reached a vendor. A failed run may still be billed (a request
+ *  that timed out on our side, retries) while the ledger books nothing for
+ *  it, and the global cap is the bound that holds when spend is under-booked
+ *  (review fix M2). */
+async function refundRateLimit(ip, toolId) {
+  await PublicToolUsage.updateOne({ key: `${ip}:${toolId}:${utcDay()}`, count: { $gt: 0 } }, { $inc: { count: -1 } });
 }
 
 /* ── Global per-tool daily run cap (pricing launch S3) ─────────────────── */

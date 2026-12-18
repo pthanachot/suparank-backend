@@ -282,9 +282,15 @@ const FLAGS = [
     // is in place: services/featureReadiness.js gates the entry surfaces
     // (domain routes via requireFeature, the flag listing) on
     // CLOUDFLARE_API_TOKEN + CLOUDFLARE_ZONE_ID + CF_FALLBACK_ORIGIN and the
-    // whiteLabel flag. Until then the Domains tab stays hidden and the page
-    // shows "not set up yet". Runtime paths (host resolution, resolveBaseUrl)
-    // read flagService.isFlagLive only, so an env var lost after launch never
+    // whiteLabel flag. Until then the listing marks the flag setupPending
+    // (implemented: false): the frontend still SHOWS the Domains tab to the
+    // owner and org admins on every plan (components/OrgTabNav.tsx
+    // tabFlagOpen) and the page shows "not set up yet". The tab stays so an
+    // agency that already has domains can still list and delete them if the
+    // setup drops out after launch (those two routes are readiness 'manage').
+    // To hide the tab until setup is done, make tabFlagOpen require
+    // isImplemented. Runtime paths (host resolution, resolveBaseUrl) read
+    // flagService.isFlagLive only, so an env var lost after launch never
     // de-tenants a live domain.
     //
     // OWNER SETUP ORDER (wl-fix D32):
@@ -348,7 +354,12 @@ const FLAGS = [
     //
     // The frontend has NO build-time env for SaaS mode. The SaaS UI follows
     // this flag at runtime (featureKey 'saasMode' plus the listing's
-    // setupPending / FEATURE_NOT_READY).
+    // setupPending / FEATURE_NOT_READY). While setup is pending the Clients
+    // tab still SHOWS for the owner and org admins on every plan
+    // (OrgTabNav tabFlagOpen) with a "not set up yet" card; an agency that
+    // already has a Connect account, plans or clients keeps its status,
+    // disconnect, console and "Stop client billing" routes (readiness
+    // 'manage'), while onboarding and plan create/update wait for readiness.
     // Before announcing it: Connect configured on the Stripe platform account
     // and a pilot agency run end to end.
     //

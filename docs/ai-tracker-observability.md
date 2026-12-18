@@ -38,6 +38,43 @@ against the credit ledger.
 | **Smoke exit ≠ 0** | `scripts/smokeVendors.js` | Model deprecation, key expiry, or a response-schema change — the drift the mocked suites structurally cannot see. |
 | **Reconciliation exit ≠ 0** | `scripts/reconcileTrackerCredits.js` | Orphaned pre-deductions, stuck settle/refund claims, or negative pools. |
 
+## Batched analyzer (Tracker 2.0, T4)
+
+Off by default. `TRACKER_ANALYZER_MODE=batched` (or `TRACKER_BATCH_ANALYZER=on`
+when the mode is unset) makes one analyzer call per prompt on
+`claude-haiku-5-5` (Anthropic API, structured output, thinking off) instead of
+one call per answer. It needs `ANTHROPIC_API_KEY`; without it scans stay per
+answer. Any missing or invalid entry is analysed by the per-answer chain.
+
+| Env | Default | Meaning |
+|---|---|---|
+| `TRACKER_ANALYZER_MODE` | `per_answer` | `per_answer` or `batched` |
+| `TRACKER_ANALYZER_MODELS` | `claude-haiku-5-5` | Anthropic model ids, tried in order when a call gets no usable reply (max 3) |
+| `TRACKER_ANALYZER_BATCH_CONCURRENCY` | `4` | batch calls in flight per scan (1 to 16) |
+
+Signals: the engine line gains `analyzerMode=batched batches=N
+perAnswerFallbacks=M` (`analyzerCalls` still counts answers, so
+`fallbackRate` keeps its meaning). Ledger rows: one `step: analyze_batch`,
+`engine: analyzer` row per call with `metadata.answers`. A
+`perAnswerFallbacks` share above about 10% means the batch output is often
+unusable (schema, refusal, cut-off): check the `analyzeAnswersBatch` warnings.
+Before switching it on, run the agreement gate (billed) on stored production
+answers:
+
+```bash
+node tests/aiTracker/eval/run.js --live --agree --answers stored-answers.json
+```
+
+`stored-answers.json` is a JSON array of `{ id, query, targetBrand, domain,
+answer, engine }` (every field a string, ids unique), at least 200 answers
+from real scans (about 50 prompts x 4 to 6 engines). It must PASS: at least
+95% agreement over at least 200 answers the batch analysed, and batch
+fallbacks and per-answer (reference) fallbacks each at most 5% of the
+answers. `failReasons` in the JSON output says why a run failed. Flags:
+`--floor`, `--min-answers`, `--max-fallback`. Do not add `--record`: it is
+refused with `--answers` (customer data must not land in the tracked
+`recorded/*.json` files).
+
 ## Scheduled jobs
 
 ```bash

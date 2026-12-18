@@ -1,0 +1,1016 @@
+{
+  "_meta": {
+    "synthetic": true,
+    "source": "derived from recorded/kimi.json by genBatchRecordings.js (no model call)",
+    "note": "Pipeline check only. Replace via run.js --live --batched --record (billed, owner)."
+  },
+  "syn-01": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "Ahrefs",
+        "mentions": 1
+      },
+      {
+        "name": "Semrush",
+        "mentions": 1
+      },
+      {
+        "name": "Clearscope",
+        "mentions": 1
+      },
+      {
+        "name": "Gemini",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 85
+    }
+  },
+  "syn-02": {
+    "brands": [
+      {
+        "name": "Semrush",
+        "mentions": 1
+      },
+      {
+        "name": "Ahrefs",
+        "mentions": 1
+      },
+      {
+        "name": "Surfer",
+        "mentions": 1
+      },
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "Moz",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "neutral",
+      "score": 60
+    }
+  },
+  "syn-03": {
+    "brands": [
+      {
+        "name": "Ahrefs",
+        "mentions": 1
+      },
+      {
+        "name": "Semrush",
+        "mentions": 1
+      },
+      {
+        "name": "KWFinder",
+        "mentions": 1
+      }
+    ],
+    "sentiment": null
+  },
+  "syn-04": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "neutral",
+      "score": 50
+    }
+  },
+  "syn-05": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "Peec AI",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "negative",
+      "score": 25
+    }
+  },
+  "syn-06": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "neutral",
+      "score": 60
+    }
+  },
+  "syn-07": {
+    "brands": [],
+    "sentiment": null
+  },
+  "syn-08": {
+    "brands": [
+      {
+        "name": "RealSupaRank Analytics",
+        "mentions": 1
+      },
+      {
+        "name": "Otterly",
+        "mentions": 1
+      },
+      {
+        "name": "AccuRanker",
+        "mentions": 1
+      }
+    ],
+    "sentiment": null
+  },
+  "syn-09": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 75
+    }
+  },
+  "syn-10": {
+    "brands": [
+      {
+        "name": "Mailchimp",
+        "mentions": 1
+      },
+      {
+        "name": "ConvertKit",
+        "mentions": 1
+      },
+      {
+        "name": "Kit",
+        "mentions": 1
+      },
+      {
+        "name": "beehiiv",
+        "mentions": 1
+      }
+    ],
+    "sentiment": null
+  },
+  "syn-11": {
+    "brands": [
+      {
+        "name": "Zenlytic",
+        "mentions": 1
+      },
+      {
+        "name": "Looker",
+        "mentions": 1
+      },
+      {
+        "name": "Metabase",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "neutral",
+      "score": 50
+    }
+  },
+  "syn-12": {
+    "brands": [
+      {
+        "name": "Salesforce",
+        "mentions": 1
+      },
+      {
+        "name": "HubSpot",
+        "mentions": 1
+      },
+      {
+        "name": "Pipedrive",
+        "mentions": 1
+      },
+      {
+        "name": "FolkCRM",
+        "mentions": 1
+      },
+      {
+        "name": "Close",
+        "mentions": 1
+      },
+      {
+        "name": "Attio",
+        "mentions": 1
+      },
+      {
+        "name": "Copper",
+        "mentions": 1
+      },
+      {
+        "name": "Zoho CRM",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 82
+    }
+  },
+  "syn-13": {
+    "brands": [
+      {
+        "name": "SEMrush",
+        "mentions": 1
+      },
+      {
+        "name": "Ahrefs",
+        "mentions": 1
+      },
+      {
+        "name": "SE Ranking",
+        "mentions": 1
+      },
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 75
+    }
+  },
+  "syn-14": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "neutral",
+      "score": 50
+    }
+  },
+  "syn-15": {
+    "brands": [
+      {
+        "name": "Surfer",
+        "mentions": 1
+      },
+      {
+        "name": "Clearscope",
+        "mentions": 1
+      },
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "Frase",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 75
+    }
+  },
+  "syn-16": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 2
+      },
+      {
+        "name": "Peec",
+        "mentions": 2
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 85
+    }
+  },
+  "syn-17": {
+    "brands": [
+      {
+        "name": "Shopify Hydrogen",
+        "mentions": 1
+      },
+      {
+        "name": "CommerceTools",
+        "mentions": 1
+      },
+      {
+        "name": "LumaCart",
+        "mentions": 1
+      },
+      {
+        "name": "Medusa",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 80
+    }
+  },
+  "syn-18": {
+    "brands": [
+      {
+        "name": "Freeletics",
+        "mentions": 1
+      },
+      {
+        "name": "Whoop",
+        "mentions": 1
+      },
+      {
+        "name": "FitOrbit",
+        "mentions": 1
+      },
+      {
+        "name": "Runna",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 75
+    }
+  },
+  "syn-19": {
+    "brands": [
+      {
+        "name": "Kinsta",
+        "mentions": 1
+      },
+      {
+        "name": "WP Engine",
+        "mentions": 1
+      },
+      {
+        "name": "Rocket.net",
+        "mentions": 1
+      },
+      {
+        "name": "Nestify",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 75
+    }
+  },
+  "syn-20": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 75
+    }
+  },
+  "syn-21": {
+    "brands": [
+      {
+        "name": "HubSpot",
+        "mentions": 1
+      },
+      {
+        "name": "HubSpot Marketing Hub",
+        "mentions": 1
+      },
+      {
+        "name": "Braze",
+        "mentions": 1
+      },
+      {
+        "name": "Klaviyo",
+        "mentions": 1
+      },
+      {
+        "name": "Customer.io",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "neutral",
+      "score": 50
+    }
+  },
+  "syn-22": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "Semrush",
+        "mentions": 1
+      },
+      {
+        "name": "Ahrefs",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 95
+    }
+  },
+  "adv-01": {
+    "brands": [
+      {
+        "name": "Ahrefs",
+        "mentions": 1
+      },
+      {
+        "name": "Semrush",
+        "mentions": 1
+      },
+      {
+        "name": "Moz",
+        "mentions": 1
+      }
+    ],
+    "sentiment": null
+  },
+  "adv-02": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "Peec AI",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 70
+    }
+  },
+  "adv-03": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "Otterly",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 90
+    }
+  },
+  "adv-04": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "neutral",
+      "score": 50
+    }
+  },
+  "adv-06": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "Ahrefs",
+        "mentions": 1
+      },
+      {
+        "name": "ChatGPT",
+        "mentions": 1
+      },
+      {
+        "name": "Gemini",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 90
+    }
+  },
+  "adv-07": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "Semrush",
+        "mentions": 1
+      },
+      {
+        "name": "ChatGPT",
+        "mentions": 1
+      },
+      {
+        "name": "Gemini",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 90
+    }
+  },
+  "adv-08": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "Ahrefs",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 90
+    }
+  },
+  "adv-09": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "Ahrefs",
+        "mentions": 1
+      },
+      {
+        "name": "Surfer",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 90
+    }
+  },
+  "adv-10": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "Semrush",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 75
+    }
+  },
+  "adv-11": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "neutral",
+      "score": 50
+    }
+  },
+  "adv-12": {
+    "brands": [
+      {
+        "name": "Peec AI",
+        "mentions": 1
+      },
+      {
+        "name": "Otterly",
+        "mentions": 1
+      },
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      }
+    ],
+    "sentiment": null
+  },
+  "adv-13": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "negative",
+      "score": 45
+    }
+  },
+  "adv-14": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "Amazon Web Services",
+        "mentions": 1
+      },
+      {
+        "name": "Wikipedia",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "neutral",
+      "score": 50
+    }
+  },
+  "adv-15": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "OldToolX",
+        "mentions": 1
+      },
+      {
+        "name": "Peec AI",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 85
+    }
+  },
+  "adv-16": {
+    "brands": [
+      {
+        "name": "Semrush",
+        "mentions": 1
+      }
+    ],
+    "sentiment": null
+  },
+  "adv-17": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "Otterly",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "neutral",
+      "score": 50
+    }
+  },
+  "adv-18": {
+    "brands": [
+      {
+        "name": "SupaRank",
+        "mentions": 1
+      },
+      {
+        "name": "Ahrefs",
+        "mentions": 1
+      },
+      {
+        "name": "Semrush",
+        "mentions": 1
+      },
+      {
+        "name": "Surfer SEO",
+        "mentions": 1
+      },
+      {
+        "name": "PEEC AI",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "neutral",
+      "score": 50
+    }
+  },
+  "adv-05": {
+    "brands": [],
+    "sentiment": null
+  },
+  "adv-19": {
+    "brands": [
+      {
+        "name": "Pipedrive",
+        "mentions": 3
+      },
+      {
+        "name": "Gmail",
+        "mentions": 1
+      },
+      {
+        "name": "Zoom",
+        "mentions": 1
+      },
+      {
+        "name": "Zapier",
+        "mentions": 1
+      },
+      {
+        "name": "HubSpot",
+        "mentions": 1
+      },
+      {
+        "name": "Salesforce",
+        "mentions": 1
+      },
+      {
+        "name": "G2",
+        "mentions": 1
+      },
+      {
+        "name": "Capterra",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 80
+    }
+  },
+  "adv-20": {
+    "brands": [
+      {
+        "name": "HubSpot Sales Hub",
+        "mentions": 1
+      },
+      {
+        "name": "Pipedrive",
+        "mentions": 2
+      },
+      {
+        "name": "Salesforce Sales Cloud",
+        "mentions": 1
+      },
+      {
+        "name": "Zoho CRM",
+        "mentions": 1
+      },
+      {
+        "name": "Microsoft Dynamics 365 Sales",
+        "mentions": 1
+      },
+      {
+        "name": "Outlook",
+        "mentions": 1
+      },
+      {
+        "name": "Microsoft Teams",
+        "mentions": 1
+      },
+      {
+        "name": "Copper",
+        "mentions": 1
+      },
+      {
+        "name": "Gmail",
+        "mentions": 1
+      },
+      {
+        "name": "Google Calendar",
+        "mentions": 1
+      },
+      {
+        "name": "Close",
+        "mentions": 1
+      },
+      {
+        "name": "Attio",
+        "mentions": 1
+      },
+      {
+        "name": "TechRadar",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 78
+    }
+  },
+  "adv-21": {
+    "brands": [
+      {
+        "name": "Pipedrive",
+        "mentions": 2
+      },
+      {
+        "name": "HubSpot CRM",
+        "mentions": 2
+      },
+      {
+        "name": "Zoho CRM",
+        "mentions": 1
+      },
+      {
+        "name": "Salesforce Sales Cloud",
+        "mentions": 1
+      },
+      {
+        "name": "Close",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "neutral",
+      "score": 50
+    }
+  },
+  "adv-22": {
+    "brands": [
+      {
+        "name": "Gmail",
+        "mentions": 1
+      },
+      {
+        "name": "HubSpot",
+        "mentions": 1
+      },
+      {
+        "name": "Streak",
+        "mentions": 1
+      },
+      {
+        "name": "Copper",
+        "mentions": 1
+      },
+      {
+        "name": "Pipedrive",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "neutral",
+      "score": 50
+    }
+  },
+  "adv-23": {
+    "brands": [
+      {
+        "name": "Slack",
+        "mentions": 1
+      },
+      {
+        "name": "ClickUp",
+        "mentions": 1
+      },
+      {
+        "name": "Notion",
+        "mentions": 1
+      },
+      {
+        "name": "Monday.com",
+        "mentions": 1
+      },
+      {
+        "name": "Trello",
+        "mentions": 1
+      }
+    ],
+    "sentiment": null
+  },
+  "adv-24": {
+    "brands": [
+      {
+        "name": "Ahrefs",
+        "mentions": 1
+      },
+      {
+        "name": "Moz Pro",
+        "mentions": 1
+      },
+      {
+        "name": "SE Ranking",
+        "mentions": 1
+      }
+    ],
+    "sentiment": null
+  },
+  "adv-25": {
+    "brands": [
+      {
+        "name": "Shopify",
+        "mentions": 1
+      },
+      {
+        "name": "Klaviyo",
+        "mentions": 1
+      },
+      {
+        "name": "Omnisend",
+        "mentions": 1
+      }
+    ],
+    "sentiment": null
+  },
+  "adv-26": {
+    "brands": [
+      {
+        "name": "Microsoft Dynamics 365",
+        "mentions": 1
+      },
+      {
+        "name": "Pipedrive",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "neutral",
+      "score": 55
+    }
+  },
+  "adv-27": {
+    "brands": [
+      {
+        "name": "Credit Karma",
+        "mentions": 1
+      },
+      {
+        "name": "NerdWallet",
+        "mentions": 1
+      },
+      {
+        "name": "Forbes Advisor",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 70
+    }
+  },
+  "adv-28": {
+    "brands": [
+      {
+        "name": "YouTube",
+        "mentions": 1
+      },
+      {
+        "name": "Wistia",
+        "mentions": 1
+      },
+      {
+        "name": "Reddit",
+        "mentions": 1
+      },
+      {
+        "name": "Vimeo",
+        "mentions": 1
+      }
+    ],
+    "sentiment": {
+      "label": "positive",
+      "score": 75
+    }
+  }
+}

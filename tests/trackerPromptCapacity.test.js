@@ -189,7 +189,7 @@ describe('the deny body (promptcap.md 4.5)', () => {
     const body = cap.moveDenyBody({ ...cap.limitsOf({ tier: 'standard', config: tierOf('standard') }), usedUnits: 20, counts: {}, pausedByPlan: 0 }, 8);
     assert.equal(body.code, 'PROMPT_LIMIT_ON_MOVE');
     assert.equal(body.quota.requestedUnits, 8);
-    assert.match(body.error, /tracks 8 weekly prompts\. The target plan has room for 5\./);
+    assert.match(body.error, /needs room for 8 weekly prompts\. The target plan has room for 5\./);
     assert.doesNotMatch(body.error, /\u2014/);
   });
 });
@@ -255,5 +255,62 @@ describe('withCapacity under concurrency', () => {
     } finally {
       orgLock.withLock = realWithLock;
     }
+  });
+
+  // Review fixes: only the pool's own lock becomes a 503; a pause takes no lock.
+  it('a busy lock taken INSIDE fn propagates (the caller keeps its own answer)', async () => {
+    const org = await seedOrg('professional');
+    const orgLock = require('../src/services/orgLock');
+    await assert.rejects(
+      cap.withCapacity(org, 1, async () => { throw new orgLock.LockBusyError(`sites-create:${org}`); }),
+      (err) => err instanceof orgLock.LockBusyError && /sites-create/.test(err.message),
+    );
+  });
+
+  it('throwOnBusy: a busy pool lock throws LockBusyError instead of a 503 body', async () => {
+    const org = await seedOrg('professional');
+    await OrgLock.create({ key: cap.lockKey(org), owner: 'someone', expiresAt: new Date(Date.now() + 60000) });
+    const orgLock = require('../src/services/orgLock');
+    const realWithLock = orgLock.withLock;
+    orgLock.withLock = (key, fn) => realWithLock(key, fn, { waitMs: 100 });
+    try {
+      await assert.rejects(cap.withCapacity(org, 1, async () => 'never', { throwOnBusy: true }), (err) => err.code === 'LOCK_BUSY');
+    } finally {
+      orgLock.withLock = realWithLock;
+    }
+  });
+
+  it('freesOnly (a pause): runs at once while the pool lock is held, with no capacity read', async () => {
+    const org = await seedOrg('professional');
+    await OrgLock.create({ key: cap.lockKey(org), owner: 'someone', expiresAt: new Date(Date.now() + 60000) });
+    const seen = [];
+    const started = Date.now();
+    const r = await cap.withCapacity(org, async (c) => { seen.push(c); return -1; }, async () => 'paused', { freesOnly: true });
+    assert.equal(r.ok, true);
+    assert.equal(r.value, 'paused');
+    assert.deepEqual(seen, [null]);
+    assert.ok(Date.now() - started < 2000, 'did not wait for the lock');
+  });
+});
+
+describe('move helpers (review fix)', () => {
+  it('workspaceUnits: weeklyOnly counts every active prompt as 1 unit', async () => {
+    const org = await seedOrg('standard');
+    const ws = await seedWs(org);
+    await seedPrompts(await seedTracker(ws), [...daily(5), ...weekly(2), { frequency: 'Daily', active: false }]);
+    assert.equal(await cap.workspaceUnits(ws), 27);
+    assert.equal(await cap.workspaceUnits(ws, { weeklyOnly: true }), 7);
+    assert.equal(await cap.workspaceUnits({ ...ws.toObject(), locked: true }, { weeklyOnly: true }), 0);
+  });
+
+  it('clampWorkspaceToWeekly: Daily becomes Weekly (active and paused), cadenceBeforeClamp Daily', async () => {
+    const org = await seedOrg('standard');
+    const ws = await seedWs(org);
+    const other = await seedWs(org);
+    await seedPrompts(await seedTracker(ws), [...daily(2), { frequency: 'Daily', active: false }, ...weekly(1)]);
+    await seedPrompts(await seedTracker(other), daily(1));
+    assert.equal(await cap.clampWorkspaceToWeekly(ws), 3);
+    assert.equal(await AiTrackerPrompt.countDocuments({ frequency: 'Daily' }), 1, 'other workspaces untouched');
+    assert.equal(await AiTrackerPrompt.countDocuments({ cadenceBeforeClamp: 'Daily' }), 3);
   });
 });

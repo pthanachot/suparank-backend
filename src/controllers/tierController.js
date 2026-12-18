@@ -269,6 +269,9 @@ const getTierInfo = async (req, res) => {
     // Always include free-tier lifetime usage so paid users can see
     // remaining free slots for the quota source selector.
     // Reuse userLifetimeUsage (already fetched above) for user-level counters.
+    // px/SPEC.md T1 (promptcap D10): a paid organization cannot spend personal
+    // free slots on tracker prompts (the routes drop quotaSource 'free'), so
+    // the tracker slot is served only on Free.
     const freeTierConfig = await tierService.getTierConfig('free');
     const freeQuotaSlots = freeTierConfig ? {
       articlesCreated: {
@@ -279,10 +282,12 @@ const getTierInfo = async (req, res) => {
         used: userLifetimeUsage?.keywordSearches ?? 0,
         limit: freeTierConfig.maxKeywordLookupsPerMonth ?? 50,
       },
-      aiTrackerPromptsCreated: {
-        used: userLifetimeUsage?.aiTrackerPromptsCreated ?? 0,
-        limit: freeTierConfig.maxAiTrackerPromptsPerMonth ?? 5,
-      },
+      ...(tier === 'free' ? {
+        aiTrackerPromptsCreated: {
+          used: userLifetimeUsage?.aiTrackerPromptsCreated ?? 0,
+          limit: freeTierConfig.maxAiTrackerPromptsPerMonth ?? 5,
+        },
+      } : {}),
       auditsRun: {
         used: userLifetimeUsage?.auditsRun ?? 0,
         limit: freeTierConfig.maxAuditsPerMonth ?? 5,

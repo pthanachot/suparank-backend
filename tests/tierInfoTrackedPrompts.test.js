@@ -146,6 +146,20 @@ describe('GET /org/tier-info usage.trackedPrompts (K4)', () => {
     assert.deepEqual(r.body.usage, {});
   });
 
+  // Review fix (D10): personal free slots cannot add tracker prompts in a
+  // paid organization, so that slot is served on Free only.
+  it('freeQuotaSlots: the AI Tracker slot only on Free; the other slots everywhere', async () => {
+    const paid = res();
+    await tierController.getTierInfo(reqFor(OWNER), paid);
+    assert.equal(paid.body.freeQuotaSlots.aiTrackerPromptsCreated, undefined);
+    assert.ok(paid.body.freeQuotaSlots.articlesCreated);
+    assert.ok(paid.body.freeQuotaSlots.auditsRun);
+    tierInfo = { tier: 'free', config: tierOf('free') };
+    const free = res();
+    await tierController.getTierInfo(reqFor(OWNER), free);
+    assert.deepEqual(free.body.freeQuotaSlots.aiTrackerPromptsCreated, { used: 2, limit: tierOf('free').maxAiTrackerPromptsPerMonth });
+  });
+
   it('a failed count leaves the entry out, never a 500', async () => {
     AiTrackerPrompt.aggregate = async () => { throw new Error('db down'); };
     const r = res();

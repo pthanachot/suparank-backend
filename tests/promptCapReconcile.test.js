@@ -149,6 +149,47 @@ describe('reconcile: over the cap', () => {
     assert.doesNotMatch(notes[0].body, /\u2014/);
   });
 
+  // Review fix: pausing a Daily prompt (5 units) can free more than needed.
+  // The same run fills that room back, so the next run changes nothing.
+  it('idempotent with mixed cadences: Weekly x6, Daily, Weekly on a 10-unit cap', async () => {
+    const org = await seedOrg('professional', { maxAiTrackerDailyPrompts: 2 }); // 10 units, Daily allowed
+    const t = await seedTracker(await seedWs(org._id));
+    const old = await seedPrompts(t, weekly(6));
+    const [d] = await seedPrompts(t, daily(1));
+    const [w] = await seedPrompts(t, weekly(1)); // newest; 6 + 5 + 1 = 12 > 10
+    const dry = await cap.reconcile(org._id, { dryRun: true });
+    assert.deepEqual([dry.paused, dry.resumed, dry.usedUnits], [1, 0, 7], 'the dry run plans the same');
+    const first = await cap.reconcile(org._id);
+    assert.deepEqual([first.paused, first.resumed, first.converted, first.restored], [1, 0, 0, 0]);
+    assert.equal(first.usedUnits, 7);
+    assert.equal((await fresh(d._id)).pausedBy, 'plan', 'the Daily prompt is paused');
+    const wDoc = await fresh(w._id);
+    assert.equal(wDoc.active, true, 'the newest Weekly fits back and keeps running');
+    assert.equal(wDoc.pausedBy, null);
+    for (const p of old) assert.equal((await fresh(p._id)).active, true);
+    const second = await cap.reconcile(org._id);
+    assert.deepEqual([second.paused, second.resumed, second.converted, second.restored], [0, 0, 0, 0]);
+    assert.equal((await cap.capacity(org._id)).usedUnits, 7);
+    const notes = await Notification.find({ type: 'tracker.prompts_paused' }).lean();
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0].title, '1 tracked prompt was paused');
+  });
+
+  it('the room a Daily pause frees goes to the oldest plan-paused prompt in the same run', async () => {
+    const org = await seedOrg('professional', { maxAiTrackerDailyPrompts: 2 }); // 10 units
+    const t = await seedTracker(await seedWs(org._id));
+    const [earlier] = await seedPrompts(t, [{ frequency: 'Weekly', active: false, pausedBy: 'plan' }]);
+    await seedPrompts(t, weekly(6));
+    const [d] = await seedPrompts(t, daily(1)); // newest; 6 + 5 = 11 > 10
+    const first = await cap.reconcile(org._id);
+    // Pause D (6 used), then the oldest plan-paused Weekly fits (7).
+    assert.deepEqual([first.paused, first.resumed, first.usedUnits], [1, 1, 7]);
+    assert.equal((await fresh(d._id)).pausedBy, 'plan');
+    assert.equal((await fresh(earlier._id)).active, true);
+    const second = await cap.reconcile(org._id);
+    assert.deepEqual([second.paused, second.resumed, second.converted, second.restored], [0, 0, 0, 0]);
+  });
+
   it('Free is left alone (no pool)', async () => {
     const org = await seedOrg('free');
     await seedPrompts(await seedTracker(await seedWs(org._id)), weekly(30));
@@ -194,6 +235,21 @@ describe('reconcile: under the cap', () => {
     const last = await fresh(clamped[2]._id);
     assert.equal(last.frequency, 'Weekly');
     assert.equal(last.cadenceBeforeClamp, 'Daily');
+  });
+
+  it('a resumed prompt whose Daily cadence was clamped gets it back in the same run (no second-run change)', async () => {
+    const org = await seedOrg('professional', { maxAiTrackerDailyPrompts: 3 }); // 15 units
+    const t = await seedTracker(await seedWs(org._id));
+    await seedPrompts(t, weekly(1));
+    const [p] = await seedPrompts(t, [{ frequency: 'Weekly', active: false, pausedBy: 'plan', cadenceBeforeClamp: 'Daily' }]);
+    const first = await cap.reconcile(org._id);
+    assert.deepEqual([first.resumed, first.restored, first.usedUnits], [1, 1, 6]);
+    const doc = await fresh(p._id);
+    assert.equal(doc.active, true);
+    assert.equal(doc.frequency, 'Daily');
+    assert.equal(doc.cadenceBeforeClamp, null);
+    const second = await cap.reconcile(org._id);
+    assert.deepEqual([second.paused, second.resumed, second.converted, second.restored], [0, 0, 0, 0]);
   });
 
   it('a resume respects the per-monitor cap', async () => {

@@ -242,6 +242,26 @@ describe('updatePrompt / updateMonitorPrompt', () => {
     assert.equal(await used(org), 1);
   });
 
+  // Review fix: a pause only frees units, so it never waits on the pool lock
+  // (held by a cron reconcile or a workspace move).
+  it('a pause (single and bulk) goes through at once while the pool lock is held', async () => {
+    const org = await seedOrg('professional');
+    const ws = await seedWs(org);
+    const t = await seedTracker(ws);
+    const active = await seedPrompts(t, 3);
+    await OrgLock.create({ key: promptCapacity.lockKey(org), owner: 'reconcile', expiresAt: new Date(Date.now() + 60000) });
+    const started = Date.now();
+    const one = await call(ctl.updatePrompt, { workspace: ws, params: { promptId: String(active[0]._id) }, body: { active: false } });
+    assert.equal(one.statusCode, 200, JSON.stringify(one.body));
+    assert.equal(one.body.pausedBy, 'user');
+    const bulk = await call(ctl.bulkUpdatePrompts, { workspace: ws, params: { monitorId: String(t._id) }, body: { ids: active.slice(1).map((p) => String(p._id)), active: false } });
+    assert.equal(bulk.statusCode, 200, JSON.stringify(bulk.body));
+    assert.equal(bulk.body.updated, 2);
+    assert.ok(Date.now() - started < 5000, 'no wait on the lock');
+    assert.equal(await AiTrackerPrompt.countDocuments({ pausedBy: 'user' }), 3);
+    await OrgLock.deleteMany({});
+  });
+
   it('a user-set cadence clears cadenceBeforeClamp', async () => {
     const org = await seedOrg('professional');
     const ws = await seedWs(org);

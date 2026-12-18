@@ -114,6 +114,70 @@ test('a move that fits goes through (paused prompts carry no units)', async () =
   assert.equal(String(ws.organizationId), String(t.target._id));
 });
 
+// Review fix: a weekly-only target counts the moved Daily prompts the way it
+// will run them (1 unit each) and converts them on arrival.
+test('Standard target: Daily prompts count 1 unit each and arrive Weekly', async () => {
+  const t = await seed();
+  await prompts(t.targetWs, 18);
+  await prompts(t.moving, 5, { frequency: 'Daily' }); // 25 units as Daily, 5 on Standard
+  await prompts(t.moving, 1, { frequency: 'Daily', active: false, pausedBy: 'user' });
+  const res = await move(t);
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  const ws = await Workspace.findById(t.moving._id).lean();
+  assert.equal(String(ws.organizationId), String(t.target._id));
+  assert.equal(await AiTrackerPrompt.countDocuments({ frequency: 'Daily' }), 0, 'active and paused Daily became Weekly');
+  assert.equal(await AiTrackerPrompt.countDocuments({ cadenceBeforeClamp: 'Daily' }), 6);
+  const cap = await require('../src/services/trackerPromptCapacity').capacity(t.target._id);
+  assert.equal(cap.usedUnits, 23);
+});
+
+test('Standard target, too full: the refusal names weekly prompts the way the target counts them', async () => {
+  const t = await seed();
+  await prompts(t.targetWs, 22);
+  await prompts(t.moving, 5, { frequency: 'Daily' });
+  const res = await move(t);
+  assert.equal(res.statusCode, 409, JSON.stringify(res.body));
+  assert.equal(res.body.code, 'PROMPT_LIMIT_ON_MOVE');
+  assert.equal(res.body.quota.requestedUnits, 5);
+  assert.equal(res.body.error, 'This workspace needs room for 5 weekly prompts. The target plan has room for 3. Pause prompts in this workspace or upgrade the target plan first.');
+  assert.equal(await AiTrackerPrompt.countDocuments({ frequency: 'Daily' }), 5, 'nothing converted when nothing moved');
+});
+
+test('Pro target: Daily prompts keep their cadence and count 5 units', async () => {
+  const t = await seed();
+  orgTiers.set(String(t.target._id), { tier: 'professional', config: { ...tierOf('professional'), maxAiTrackerDailyPrompts: 2 } });
+  await prompts(t.targetWs, 4);
+  await prompts(t.moving, 1, { frequency: 'Daily' }); // 4 + 5 = 9 <= 10
+  const res = await move(t);
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(await AiTrackerPrompt.countDocuments({ frequency: 'Daily' }), 1);
+});
+
+test('a busy lock answers the same 409 BUSY whether it is the pool lock or the sites lock', async () => {
+  const { OrgLock: Lock } = require('../src/services/orgLock');
+  const orgLock = require('../src/services/orgLock');
+  const capSvc = require('../src/services/trackerPromptCapacity');
+  const realWithLock = orgLock.withLock;
+  stub(orgLock, 'withLock', (key, fn) => realWithLock(key, fn, { waitMs: 100 }));
+  // Pool lock busy (Standard target has a pool).
+  let t = await seed();
+  await prompts(t.moving, 2);
+  await Lock.create({ key: capSvc.lockKey(t.target._id), owner: 'someone', expiresAt: new Date(Date.now() + 60000) });
+  let res = await move(t);
+  assert.equal(res.statusCode, 409, JSON.stringify(res.body));
+  assert.equal(res.body.code, 'BUSY');
+  await clear();
+  // Sites lock busy (taken inside the pool lock).
+  t = await seed();
+  await prompts(t.moving, 2);
+  await Lock.create({ key: `sites-create:${t.target._id}`, owner: 'someone', expiresAt: new Date(Date.now() + 60000) });
+  res = await move(t);
+  assert.equal(res.statusCode, 409, JSON.stringify(res.body));
+  assert.equal(res.body.code, 'BUSY');
+  const ws = await Workspace.findById(t.moving._id).lean();
+  assert.equal(String(ws.organizationId), String(t.source._id), 'nothing moved');
+});
+
 test('a locked workspace carries no units', async () => {
   const t = await seed();
   await prompts(t.targetWs, 25);

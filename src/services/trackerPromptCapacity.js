@@ -194,14 +194,18 @@ function denyBody(cap, requestedUnits) {
   };
 }
 
-/** The 409 body for a workspace move into a pool it would overfill (D6). */
+/**
+ * The 409 body for a workspace move into a pool it would overfill (D6).
+ * requestedUnits are counted the way the target plan counts them (Daily
+ * prompts are 1 unit each on a weekly-only target), so "needs room for".
+ */
 function moveDenyBody(cap, requestedUnits) {
   const unit = displayUnit(cap);
   const free = Math.max(0, cap.limitUnits - cap.usedUnits);
   const adds = shown(cap, requestedUnits);
   const room = shown(cap, free);
   return {
-    error: `This workspace tracks ${adds} ${unit} prompt${adds === 1 ? '' : 's'}. The target plan has room for ${room}. Pause prompts in this workspace or upgrade the target plan first.`,
+    error: `This workspace needs room for ${adds} ${unit} prompt${adds === 1 ? '' : 's'}. The target plan has room for ${room}. Pause prompts in this workspace or upgrade the target plan first.`,
     code: 'PROMPT_LIMIT_ON_MOVE',
     quota: { ...denyBody(cap, requestedUnits).quota },
   };
@@ -247,23 +251,32 @@ const LOCK_BUSY_BODY = Object.freeze({
  *   A function runs INSIDE the lock (read the prompt's current state there);
  *   it gets the fresh capacity, or null when the org has no pool.
  * @param {function(cap):Promise<*>} fn - the write
- * @param {{ tierInfo?, req?, action?, deny?: function(cap, units) }} opts
+ * @param {{ tierInfo?, req?, action?, deny?: function(cap, units),
+ *   freesOnly?: boolean, throwOnBusy?: boolean }} opts
+ *   - freesOnly: the write can only free units (a pause): no lock, no
+ *     check, so a pause never waits on a reconcile or a move.
+ *   - throwOnBusy: a busy pool lock throws orgLock's LockBusyError for the
+ *     caller to answer (the workspace move answers every busy lock the same
+ *     way). By default it becomes a 503 LOCK_BUSY body.
+ *   A LockBusyError thrown by `fn` itself (a nested lock) always propagates.
  * @returns {Promise<{ok:true, value, cap} | {ok:false, status, body, cap?}>}
  */
-async function withCapacity(orgId, delta, fn, { tierInfo = null, req = null, action = null, deny = null } = {}) {
+async function withCapacity(orgId, delta, fn, {
+  tierInfo = null, req = null, action = null, deny = null, freesOnly = false, throwOnBusy = false,
+} = {}) {
   const resolveDelta = async (cap) => (typeof delta === 'function' ? delta(cap) : delta);
-  if (!orgId) {
+  const unlocked = async () => {
     await resolveDelta(null);
     return { ok: true, value: await fn(null), cap: null };
-  }
+  };
+  if (!orgId || freesOnly) return unlocked();
   const info = tierInfo || await tierService.getOrgTierConfig(orgId);
-  if (limitsOf(info).limitUnits == null) {
-    // No pool on this plan (Free): unchanged behavior, no lock.
-    await resolveDelta(null);
-    return { ok: true, value: await fn(null), cap: null };
-  }
+  // No pool on this plan (Free): unchanged behavior, no lock.
+  if (limitsOf(info).limitUnits == null) return unlocked();
+  let entered = false;
   try {
     return await orgLock.withLock(lockKey(orgId), async () => {
+      entered = true;
       const cap = await capacity(orgId, { tierInfo: info });
       const units = Number(await resolveDelta(cap)) || 0;
       if (units > 0 && cap.usedUnits + units > cap.limitUnits) {
@@ -274,18 +287,43 @@ async function withCapacity(orgId, delta, fn, { tierInfo = null, req = null, act
       return { ok: true, value: await fn(cap), cap };
     });
   } catch (err) {
-    if (err && err.code === 'LOCK_BUSY') {
+    // Only this function's own lock: a busy lock taken inside `fn` keeps its
+    // caller's answer.
+    if (!entered && !throwOnBusy && err && err.code === 'LOCK_BUSY') {
       return { ok: false, status: 503, body: { ...LOCK_BUSY_BODY } };
     }
     throw err;
   }
 }
 
-/** Units the prompts of one workspace use (0 for a locked workspace). */
-async function workspaceUnits(workspace) {
+/**
+ * Units the prompts of one workspace use (0 for a locked workspace).
+ * weeklyOnly: every active prompt counts 1 unit, as on a weekly-only plan
+ * (reconcile and the move clamp Daily to Weekly there).
+ */
+async function workspaceUnits(workspace, { weeklyOnly = false } = {}) {
   if (!workspace || workspace.locked === true) return 0;
   const trackerIds = await AiTracker.find({ workspaceId: workspace._id }).distinct('_id');
-  return (await usageOf(trackerIds)).usedUnits;
+  const use = await usageOf(trackerIds);
+  if (!weeklyOnly) return use.usedUnits;
+  return Object.values(use.counts).reduce((s, k) => s + k, 0);
+}
+
+/**
+ * A workspace that joined a weekly-only plan: its Daily prompts become
+ * Weekly (active and paused, cadenceBeforeClamp 'Daily'), as reconcile's
+ * step 1 does for the whole org. Locked workspaces are left as they are
+ * (outside the pool, like reconcile). Returns the number converted.
+ */
+async function clampWorkspaceToWeekly(workspace) {
+  if (!workspace || workspace.locked === true) return 0;
+  const trackerIds = await AiTracker.find({ workspaceId: workspace._id }).distinct('_id');
+  if (!trackerIds.length) return 0;
+  const r = await AiTrackerPrompt.updateMany(
+    { trackerId: { $in: trackerIds }, locked: { $ne: true }, frequency: 'Daily' },
+    { $set: { frequency: 'Weekly', cadenceBeforeClamp: 'Daily' } },
+  );
+  return r?.modifiedCount ?? 0;
 }
 
 /**
@@ -391,55 +429,97 @@ async function reconcile(orgId, { reason = 'manual', notify = true, tierInfo = n
       }
     }
 
+    // Steps 2-4 are planned in memory, then written. The plan is a fixed
+    // point: a second run over the written state finds nothing to do, also
+    // with mixed cadences (review fix: pausing a Daily prompt in step 2 can
+    // free more than needed; step 3 then fills that room in the SAME run
+    // instead of the next 03:00 cron resuming what this run paused).
     // Units after step 1 (a dry run computes the conversion in memory).
     const active = await AiTrackerPrompt.find({ ...inPool, active: { $ne: false } })
       .select('_id trackerId frequency cadenceBeforeClamp createdAt')
       .sort({ createdAt: -1, _id: -1 })
       .lean();
     const freqOf = (p) => (!lim.dailyAllowed && p.frequency === 'Daily' ? 'Weekly' : p.frequency);
+    const oldestFirst = (a, b) => (new Date(a.createdAt) - new Date(b.createdAt)) || String(a._id).localeCompare(String(b._id));
     let used = active.reduce((s, p) => s + unitsOf(freqOf(p)), 0);
 
+    // 2. Over the cap: pause newest first until it fits.
+    const pausing = new Map(); // String(_id) -> prompt
     if (used > lim.limitUnits) {
-      // 2. Over the cap: pause newest first until it fits.
-      const ids = [];
       for (const p of active) {
         if (used <= lim.limitUnits) break;
-        ids.push(p._id);
+        pausing.set(String(p._id), p);
         used -= unitsOf(freqOf(p));
       }
-      if (dryRun) {
-        result.paused = ids.length;
-      } else if (ids.length) {
-        const r = await AiTrackerPrompt.updateMany(
-          { _id: { $in: ids }, active: { $ne: false } },
-          { $set: { active: false, pausedBy: 'plan', pausedAt: now } },
-        );
-        result.paused = r?.modifiedCount ?? 0;
-      }
-    } else if (used < lim.limitUnits) {
-      // 3. Under the cap: resume plan-paused prompts oldest first while they
-      //    fit (first fit, per-monitor cap respected).
-      const paused = await AiTrackerPrompt.find({ ...inPool, active: false, pausedBy: 'plan' })
-        .select('_id trackerId frequency createdAt')
-        .sort({ createdAt: 1, _id: 1 })
+    }
+
+    // 3. Room left (under the cap, or step 2 freed more than needed):
+    //    plan-paused prompts come back oldest first while they fit (first
+    //    fit, per-monitor cap respected). Candidates are the prompts paused
+    //    by earlier runs AND the ones step 2 just picked; picking one of
+    //    those simply leaves it running.
+    const resumed = [];
+    const kicked = new Set();
+    if (used < lim.limitUnits) {
+      const earlier = await AiTrackerPrompt.find({ ...inPool, active: false, pausedBy: 'plan' })
+        .select('_id trackerId frequency cadenceBeforeClamp createdAt')
         .lean();
+      const candidates = [
+        ...earlier.map((p) => ({ p, wasPaused: true })),
+        ...[...pausing.values()].map((p) => ({ p, wasPaused: false })),
+      ].sort((a, b) => oldestFirst(a.p, b.p));
       const perMonitor = new Map();
-      for (const p of active) perMonitor.set(String(p.trackerId), (perMonitor.get(String(p.trackerId)) || 0) + 1);
-      const resumeIds = [];
-      const kicked = new Set();
-      for (const p of paused) {
+      for (const p of active) {
+        if (pausing.has(String(p._id))) continue;
+        perMonitor.set(String(p.trackerId), (perMonitor.get(String(p.trackerId)) || 0) + 1);
+      }
+      for (const { p, wasPaused } of candidates) {
         const u = unitsOf(freqOf(p));
         if (used + u > lim.limitUnits) continue;
         const t = String(p.trackerId);
         if (lim.perMonitorCap != null && (perMonitor.get(t) || 0) >= lim.perMonitorCap) continue;
-        resumeIds.push(p._id);
         perMonitor.set(t, (perMonitor.get(t) || 0) + 1);
-        kicked.add(t);
         used += u;
+        if (wasPaused) {
+          resumed.push(p);
+          kicked.add(t);
+        } else {
+          pausing.delete(String(p._id));
+        }
       }
-      if (dryRun) {
-        result.resumed = resumeIds.length;
-      } else if (resumeIds.length) {
+    }
+
+    // 4. Daily allowed again: restore cadences step 1 clamped, oldest
+    //    first, while the extra 4 units each fit. Over every prompt that ends
+    //    this run active (resumed ones included).
+    const restoreIds = [];
+    if (lim.dailyAllowed && used < lim.limitUnits) {
+      const extra = UNITS.Daily - UNITS.Weekly;
+      const clamped = [...active.filter((p) => !pausing.has(String(p._id))), ...resumed]
+        .filter((p) => p.cadenceBeforeClamp === 'Daily' && p.frequency !== 'Daily')
+        .sort(oldestFirst);
+      for (const p of clamped) {
+        if (used + extra > lim.limitUnits) break;
+        restoreIds.push(p._id);
+        used += extra;
+      }
+    }
+
+    const pauseIds = [...pausing.values()].map((p) => p._id);
+    const resumeIds = resumed.map((p) => p._id);
+    if (dryRun) {
+      result.paused = pauseIds.length;
+      result.resumed = resumeIds.length;
+      result.restored = restoreIds.length;
+    } else {
+      if (pauseIds.length) {
+        const r = await AiTrackerPrompt.updateMany(
+          { _id: { $in: pauseIds }, active: { $ne: false } },
+          { $set: { active: false, pausedBy: 'plan', pausedAt: now } },
+        );
+        result.paused = r?.modifiedCount ?? 0;
+      }
+      if (resumeIds.length) {
         const r = await AiTrackerPrompt.updateMany(
           { _id: { $in: resumeIds }, active: false, pausedBy: 'plan' },
           { $set: { active: true, pausedBy: null, pausedAt: null } },
@@ -447,29 +527,12 @@ async function reconcile(orgId, { reason = 'manual', notify = true, tierInfo = n
         result.resumed = r?.modifiedCount ?? 0;
         await kickTrackers([...kicked]);
       }
-
-      // 4. Daily allowed again: restore cadences step 1 clamped, oldest
-      //    first, while the extra 4 units each fit.
-      if (lim.dailyAllowed) {
-        const extra = UNITS.Daily - UNITS.Weekly;
-        const clamped = active
-          .filter((p) => p.cadenceBeforeClamp === 'Daily' && p.frequency !== 'Daily')
-          .sort((a, b) => (new Date(a.createdAt) - new Date(b.createdAt)) || String(a._id).localeCompare(String(b._id)));
-        const restoreIds = [];
-        for (const p of clamped) {
-          if (used + extra > lim.limitUnits) break;
-          restoreIds.push(p._id);
-          used += extra;
-        }
-        if (dryRun) {
-          result.restored = restoreIds.length;
-        } else if (restoreIds.length) {
-          const r = await AiTrackerPrompt.updateMany(
-            { _id: { $in: restoreIds }, cadenceBeforeClamp: 'Daily' },
-            { $set: { frequency: 'Daily', cadenceBeforeClamp: null } },
-          );
-          result.restored = r?.modifiedCount ?? 0;
-        }
+      if (restoreIds.length) {
+        const r = await AiTrackerPrompt.updateMany(
+          { _id: { $in: restoreIds }, cadenceBeforeClamp: 'Daily' },
+          { $set: { frequency: 'Daily', cadenceBeforeClamp: null } },
+        );
+        result.restored = r?.modifiedCount ?? 0;
       }
     }
     result.usedUnits = used;
@@ -569,6 +632,7 @@ module.exports = {
   moveDenyBody,
   updateDelta,
   workspaceUnits,
+  clampWorkspaceToWeekly,
   poolTrackerIds,
   ignoreFreeQuotaSourceOnPaid,
   lockKey,

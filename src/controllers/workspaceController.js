@@ -784,12 +784,32 @@ const moveWorkspace = async (req, res) => {
       // join the target org's prompt pool. Refused (409 PROMPT_LIMIT_ON_MOVE)
       // when they do not fit; nothing moves. Lock order: workspace-create,
       // then tracker-prompts (inside withCapacity), then sites-create.
+      // On a weekly-only target its Daily prompts count (and become) Weekly,
+      // as reconcile would make them before any scan. A busy pool lock
+      // throws like the other two locks here (409 BUSY below).
       const pooled = await trackerPromptCapacity.withCapacity(
         targetOrg._id,
         // Counted only when the target plan has a pool (cap null = none).
-        (cap) => (cap ? trackerPromptCapacity.workspaceUnits(workspace) : 0),
-        () => moveUnderSitesLock(),
-        { deny: (cap, units) => ({ status: 409, body: trackerPromptCapacity.moveDenyBody(cap, units) }), req, action: 'workspaceMove' },
+        (cap) => (cap ? trackerPromptCapacity.workspaceUnits(workspace, { weeklyOnly: !cap.dailyAllowed }) : 0),
+        async (cap) => {
+          const out = await moveUnderSitesLock();
+          const movedOk = out && Array.isArray(out.conflicts) && out.conflicts.length === 0;
+          if (movedOk && cap && !cap.dailyAllowed) {
+            try {
+              await trackerPromptCapacity.clampWorkspaceToWeekly(workspace);
+            } catch (err) {
+              // The 03:00 reconcile converts them anyway.
+              console.error('[workspace.move] Daily to Weekly clamp failed (non-fatal):', err.message);
+            }
+          }
+          return out;
+        },
+        {
+          deny: (cap, units) => ({ status: 409, body: trackerPromptCapacity.moveDenyBody(cap, units) }),
+          req,
+          action: 'workspaceMove',
+          throwOnBusy: true,
+        },
       );
       if (!pooled.ok) return { promptLimit: { status: pooled.status, body: pooled.body } };
       return pooled.value;

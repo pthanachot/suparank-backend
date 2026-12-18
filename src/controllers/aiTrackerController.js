@@ -3369,10 +3369,12 @@ async function applyCappedPromptUpdate(req, workspace, tracker, promptId, update
       locked: before.locked,
     });
   };
+  // A pause can only free units: it takes no pool lock (it never waits on a
+  // reconcile or a workspace move).
   const out = await promptCapacity.withCapacity(workspace.organizationId, delta, async () => {
     if (!set) return null;
     return AiTrackerPrompt.findOneAndUpdate(filter, { $set: set }, { new: true });
-  }, { tierInfo, req, action: 'aiTrackerPromptUpdate' });
+  }, { tierInfo, req, action: 'aiTrackerPromptUpdate', freesOnly: update.active === false });
   if (!out.ok) return { denied: { status: out.status, body: out.body } };
   return { doc: out.value };
 }
@@ -5193,7 +5195,7 @@ const bulkUpdatePrompts = async (req, res) => {
         await AiTrackerPrompt.updateMany({ ...filter, frequency: 'Daily' }, { $set: { frequency: 'Weekly', cadenceBeforeClamp: 'Daily' } });
       }
       return AiTrackerPrompt.updateMany(filter, { $set: { active: true, pausedBy: null, pausedAt: null } });
-    }, { tierInfo, req, action: 'aiTrackerPromptBulkResume' });
+    }, { tierInfo, req, action: 'aiTrackerPromptBulkResume', freesOnly: !active });
     if (!capped.ok) return res.status(capped.status).json(capped.body);
     const result = capped.value;
     const updated = result?.modifiedCount ?? 0;

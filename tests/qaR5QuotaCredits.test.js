@@ -98,6 +98,9 @@ async function runAgent({ content, quota, events = [], creditContext, body, work
     stub(Plan, 'findProposed', async () => null);
     stub(Plan, 'findDraft', async () => null);
     stub(Plan, 'findById', async () => null);
+    // Pricing launch A5: the engine's pre-run reading of a typed message (no
+    // network). "other" is what it says for an open question.
+    stub(writingEngine, 'requestKind', async () => ({ kind: 'other', articleWords: null, stub: null }));
     stubQuota(stub, quota, captured);
     if (setup) setup(stub);
     stub(tierService, 'incrementQuota', async () => { captured.incremented++; });
@@ -275,13 +278,21 @@ test('B91: the draft of an unwritten outline at the limit says why and is offere
 // unwritten outline at the limit, every command and a plain question used to
 // be refused ("the outline's article write"); they run now, as ordinary runs
 // with the engine in chat mode, and they use no article.
+// Pricing launch A5 review: the tester's article has its V1 draft. On an
+// almost empty article a typed message may write the whole article, so there
+// it is checked against the limit (pricingTypedArticleBilling.test.js).
+const A1_BODY = [
+  { id: 'h', type: 'h1', text: 'Coffee grind guide' },
+  { id: 'p', type: 'p', text: 'Grind size changes how fast coffee extracts. '.repeat(30) },
+];
+
 test('B91 R6: under an unwritten outline at the limit, a command and a question still run, and use no article', async () => {
   for (const body of [
     { goal: 'Fix grammar', mode: 'sequential', commandName: 'grammar' },
     { goal: 'What is this article about?', mode: 'freeform' },
   ]) {
     const { res, captured } = await runAgent({
-      content: article1({ mode: 'execute', activePlanId: V2 }), quota: FREE_FULL, body,
+      content: article1({ mode: 'execute', activePlanId: V2, blocks: A1_BODY }), quota: FREE_FULL, body,
       events: [{ type: 'document_diff', patches: [{ op: 'replace' }] }, { type: 'complete', completion: { stopReason: 'done', documentChanged: true } }],
     });
     assert.equal(res.statusCode, 200, `${body.mode}: ${JSON.stringify(res.jsonBody)}`);
@@ -651,7 +662,7 @@ test('B91 way out: afterwards /grammar and a typed question run again at 3 of 3'
     { goal: 'What is this article about?', mode: 'freeform' },
   ]) {
     const { res, captured } = await runAgent({
-      content: article1({ mode: 'execute', activePlanId: V1 }),
+      content: article1({ mode: 'execute', activePlanId: V1, blocks: A1_BODY }),
       quota: FREE_FULL, body,
       events: [{ type: 'complete', completion: { stopReason: 'done' } }],
     });

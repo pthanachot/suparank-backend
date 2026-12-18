@@ -13,6 +13,7 @@ const Content = require('../models/Content');
 const Workspace = require('../models/Workspace');
 const tierService = require('./tierService');
 const { engineFetch } = require('./analysisEngine');
+const engineDataCosts = require('./engineDataCosts'); // pricing launch A6
 
 // Below this Jaccard overlap between stored and fresh competitor sets, the
 // SERP is considered drifted. Exported for tests.
@@ -85,7 +86,7 @@ function computeOverlap(storedUrls, freshUrls) {
  * counts errors; a broken engine must not flag anything).
  * → { drifted, overlap, newCompetitors }
  */
-async function checkContentDrift(content) {
+async function checkContentDrift(content, { orgId = null, tier = '' } = {}) {
   const keywords = content.targetKeywords || [];
   const storedUrls = (content.competitors || []).map((c) => c.url).filter(Boolean);
   if (keywords.length === 0 || storedUrls.length === 0) {
@@ -101,13 +102,15 @@ async function checkContentDrift(content) {
     body: { keywords, skip_volumes: true },
     timeoutMs: 60000,
   });
+  // Pricing launch A6 (review): the Serper searches of this check go to the
+  // cost ledger, on a failed answer too.
+  const ledgerCtx = { action: 'drift', orgId, workspaceId: content.workspaceId || null, tier, metadata: { contentId: content._id ? String(content._id) : '' } };
   if (!res.ok) {
+    if (typeof res.text === 'function') engineDataCosts.recordDiscoverDataCosts(await engineDataCosts.errorBodyOf(res), ledgerCtx);
     throw new Error(`discover returned ${res.status}`);
   }
   const data = await res.json();
-  // Pricing launch (T5): the engine's discover data fees (Serper), when it
-  // reports them (`data_costs`); an older engine sends none and books nothing.
-  require('./vendorCostLedger').recordEngineSteps({ workspaceId: content.workspaceId }, data && data.data_costs, { action: 'drift', metadata: { contentId: content._id?.toString() } });
+  engineDataCosts.recordDiscoverDataCosts(data, ledgerCtx);
   const freshUrls = (data.candidates || []).map((c) => c.url).filter(Boolean);
   if (freshUrls.length === 0) {
     // An empty SERP answer is a data problem, not drift.
@@ -159,7 +162,7 @@ async function runDriftSweep({ batchSize = 50 } = {}) {
       if (tier === 'free') continue; // paid tiers only
 
       checked += 1;
-      const result = await checkContentDrift(content);
+      const result = await checkContentDrift(content, { orgId, tier });
       if (result.drifted) {
         flagged += 1;
         await Content.updateOne(

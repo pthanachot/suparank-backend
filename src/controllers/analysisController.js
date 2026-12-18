@@ -17,7 +17,12 @@ const {
   ANALYSIS_ERROR_CODES, IN_PROGRESS, classifyAnalysisFailure, failureFields, presentAnalysisError,
   analysisInputsOf, sameAnalysisInputs, retryFreeAvailable,
   freeRetriesUsedUp, freeRetryCapFilter, freeRetryLogPush,
+  freeRetryLifetimeInc, firstAttemptsUsedUp, firstAttemptCapFilter, FIRST_ATTEMPTS_USED_UP_MESSAGE,
 } = require('../services/analysisErrors');
+// Pricing launch A2/A4: what a re-score or a free retry may reuse.
+const analysisDelta = require('../services/analysisDelta');
+// Pricing launch A6: engine vendor fees on discover answers.
+const engineDataCosts = require('../services/engineDataCosts');
 // QA R9 item 2: the free re-score of legacy rows' stored AI answers.
 const aiSearchRescore = require('../services/aiSearchRescore');
 const { claimArticleSlot } = require('../services/articleQuotaService');
@@ -766,11 +771,24 @@ const hasKeywords = (content) => Array.isArray(content.targetKeywords)
 async function claimAnalysisRun(content, { conditions = {}, creditTxId = '', auditQuota = null, freeRetryAt = null } = {}) {
   const runId = crypto.randomUUID();
   const now = new Date();
+  // Pricing launch A4 (D8): a claim that requires a never-analysed row is a
+  // free first attempt (POST /analyze, the free fallthrough, and
+  // contentController's creation-time starts). It is counted in the same
+  // write and refused once 3 were used.
+  const firstAttempt = !freeRetryAt && Object.prototype.hasOwnProperty.call(conditions, 'analyzedAt') && conditions.analyzedAt === null;
+  const inc = {
+    ...(freeRetryAt ? freeRetryLifetimeInc() : {}), // A4 (D7): lifetime free retries
+    ...(firstAttempt ? { analysisFirstAttempts: 1 } : {}),
+  };
   const claimed = await Content.findOneAndUpdate(
-    { _id: content._id, analysisStatus: { $nin: [...IN_PROGRESS] }, ...runIdFilter(content.analysisRunId), ...conditions },
+    {
+      _id: content._id, analysisStatus: { $nin: [...IN_PROGRESS] }, ...runIdFilter(content.analysisRunId), ...conditions,
+      ...(firstAttempt ? firstAttemptCapFilter() : {}),
+    },
     {
       // QA R9 item 2 (G7): a free retry records its start, in the same write.
       ...(freeRetryAt ? { $push: freeRetryLogPush(freeRetryAt) } : {}),
+      ...(Object.keys(inc).length > 0 ? { $inc: inc } : {}),
       $set: {
         analysisStatus: 'pending',
         analysisRunId: runId,
@@ -916,6 +934,20 @@ const AI_SEARCH_FAILED = ['failed', 'timeout', 'engines_unavailable'];
 // The format part produced no data (no cited, crawlable sources): a result,
 // not a failure, so it neither degrades the run nor keeps an older format.
 const NO_FORMAT_DATA = Object.freeze({ noFormatData: true });
+// Pricing launch A2: the format part was not asked for (the run reuses the
+// stored AI answers and their format data).
+const REUSED_FORMAT = Object.freeze({ reused: true });
+
+// Pricing launch A6: discover's billed vendor calls (Serper searches, the
+// DataForSEO volume task) as ledger rows (services/engineDataCosts, shared
+// with the drift sweep). Best effort, never throws. An older engine sends no
+// data_costs and records nothing.
+function recordDiscoverDataCosts(discoverData, { orgId, tier, content }) {
+  return engineDataCosts.recordDiscoverDataCosts(discoverData, {
+    action: 'analyze', orgId, workspaceId: content.workspaceId, tier,
+    metadata: { contentId: content._id?.toString() },
+  });
+}
 const ENGINE_FAILED = ['error', 'rate_limited', 'timeout'];
 const AI_SEARCH_STATUSES = ['ok', 'no_conversations', 'engines_unavailable', 'failed', 'timeout'];
 const CONVERSATION_SURFACES = ['ai_mode', 'ai_overview'];
@@ -1147,19 +1179,33 @@ async function runAnalysis(contentId, opts = {}) {
       language_code: locale.languageCode,
     };
 
+    // Pricing launch A2/A4: what this run reuses from the last one (a delta
+    // re-score or a partial free retry). null = a full run.
+    const reuse = opts.reuse && (opts.reuse.ai || opts.reuse.volumes) ? opts.reuse : null;
+    if (reuse) console.log(`[analysis] ${contentId}: reusing ${[reuse.ai && 'AI answers', reuse.volumes && 'volumes'].filter(Boolean).join(' and ')} from the last analysis`);
+
     // Step 1: Discover (SERP data, related searches, PAA, volumes)
     let discoverData = {};
     let discoverOk = false; // AI Search audit D3: the `discover` part
+    // A2 review: the stored volumes are dated no later than this ask.
+    const discoverAskedAt = new Date();
     try {
       const discoverRes = await engineFetch('/api/discover', {
-        body: { keywords, ...localeBody },
+        // A2: skip_volumes when the stored volumes are reused.
+        body: { keywords, ...localeBody, ...analysisDelta.deltaDiscoverFields(reuse) },
         ...engineCallOpts(60000, lost.signal),
       });
       if (discoverRes.ok) {
         discoverData = (await discoverRes.json()) || {};
         discoverOk = true;
+        recordDiscoverDataCosts(discoverData, { orgId, tier, content });
+        // A2: the stored keyword and related-search volumes stand in for the
+        // volume task discover skipped.
+        if (reuse && reuse.volumes) discoverData = analysisDelta.withStoredVolumes(discoverData, content);
       } else {
         console.error(`[analysis] discover returned ${discoverRes.status}`);
+        // A6 review: the searches billed before the failure are on the error body.
+        recordDiscoverDataCosts(await engineDataCosts.errorBodyOf(discoverRes), { orgId, tier, content });
       }
     } catch (err) {
       console.error('[analysis] discover failed:', err.message);
@@ -1176,7 +1222,9 @@ async function runAnalysis(contentId, opts = {}) {
     let competitorPages = [];
     let analyzeData = {};
     try {
-      const analyzeBody = { keywords, ...localeBody };
+      // A2: ai_search "skip", known_volumes and volume_mode "cache_only" on a
+      // delta run (an older engine ignores them and runs in full).
+      const analyzeBody = { keywords, ...localeBody, ...analysisDelta.deltaAnalyzeFields(reuse, content) };
       if (selectedUrls.length > 0) {
         analyzeBody.selected_urls = selectedUrls;
       }
@@ -1244,6 +1292,12 @@ async function runAnalysis(contentId, opts = {}) {
                 // Trust the engine's cost only when it actually priced the call
                 // (its own table can miss a model → cost 0). Otherwise leave the
                 // override off so registry token pricing + unknownModel apply.
+                // LEDGER-FEES: steps named "data:<vendor>" (data:serper,
+                // data:dataforseo_volume, data:scrappey; pricing launch A6) and
+                // the LLM Scraper's "ai_search:gemini" rows with model
+                // dataforseo/llm_scraper/gemini are vendor fees, booked here
+                // through costUsdOverride. Convert to `fees: [{ vendor, kind,
+                // units, unitUsd, usd }]` (contract K7) at integration.
                 const engineCost = Number(s.cost);
                 costLedger.record({
                   ...base,
@@ -1314,12 +1368,16 @@ async function runAnalysis(contentId, opts = {}) {
 
     // AI Answer Analysis (v2 citability) — pass through from engine
     const aiAnswerAnalysis = analyzeData.ai_answer_analysis || null;
+    // Pricing launch A2: the engine ran no AI search because this run reuses
+    // the stored answers. Only when the engine says so ("skipped"): an older
+    // engine that ignored ai_search sent fresh answers, which are used.
+    const aiReused = !!(reuse && reuse.ai) && analyzeData.ai_answer_analysis_status === 'skipped';
     if (aiAnswerAnalysis) {
       console.log(`[analysis] received AI answer analysis with ${(aiAnswerAnalysis.query_groups || []).length} query groups`);
     }
     // QA B84: the engine says why the analysis is missing. Logged here; the
     // status itself is stored as aiSearchState (AI Search audit B6).
-    if (analyzeData.ai_answer_analysis_status && analyzeData.ai_answer_analysis_status !== 'ok') {
+    if (analyzeData.ai_answer_analysis_status && analyzeData.ai_answer_analysis_status !== 'ok' && !aiReused) {
       console.warn(`[analysis] AI answer analysis ${analyzeData.ai_answer_analysis_status}: ${analyzeData.ai_answer_analysis_reason || ''}`);
     }
     if (Array.isArray(analyzeData.warnings) && analyzeData.warnings.length > 0) {
@@ -1356,8 +1414,8 @@ async function runAnalysis(contentId, opts = {}) {
     // D2: the tail calls never run past the run budget.
     const tailTimeout = (ms) => Math.max(5000, Math.min(ms, runDeadline - Date.now() - 15000));
     const [formatResult, outlineResult] = await Promise.allSettled([
-      // Step 3: AI Format Recommend
-      engineAiFormat ? Promise.resolve(engineAiFormat) : engineIsCurrent ? Promise.resolve(NO_FORMAT_DATA) : engineFetch('/api/ai-format-recommend', {
+      // Step 3: AI Format Recommend (A2: kept as stored when the AI answers are reused)
+      aiReused ? Promise.resolve(REUSED_FORMAT) : engineAiFormat ? Promise.resolve(engineAiFormat) : engineIsCurrent ? Promise.resolve(NO_FORMAT_DATA) : engineFetch('/api/ai-format-recommend', {
         preset,
         body: { keywords, ...localeBody },
         ...engineCallOpts(tailTimeout(95000), lost.signal), // N-A7
@@ -1383,7 +1441,8 @@ async function runAnalysis(contentId, opts = {}) {
           related_searches: discoverData.related_searches || [],
           structure: contentBrief.structure || [],
           terms: (contentBrief.terms || []).slice(0, 15),
-          ai_conversations: aiConversations,
+          // A2: the reused answers when this run asked no AI engine.
+          ai_conversations: aiReused ? analysisDelta.storedConversations(content) : aiConversations,
           language_code: locale.languageCode, // A12: localize headings/rationale
         },
         ...engineCallOpts(tailTimeout(60000), lost.signal), // N-A7
@@ -1401,7 +1460,7 @@ async function runAnalysis(contentId, opts = {}) {
     if (await stopIfLost('after the format and outline calls')) return;
 
     const formatValue = formatResult.status === 'fulfilled' ? formatResult.value : null;
-    const formatRaw = formatValue && formatValue !== NO_FORMAT_DATA ? formatValue : null;
+    const formatRaw = formatValue && formatValue !== NO_FORMAT_DATA && formatValue !== REUSED_FORMAT ? formatValue : null;
     // No format because the AI pass had nothing to build one from. When the AI
     // search itself failed, the missing format is part of that failure.
     const formatNoData = formatValue === NO_FORMAT_DATA && !aiSearchDegraded(analyzeData);
@@ -1434,9 +1493,11 @@ async function runAnalysis(contentId, opts = {}) {
 
     // AI Search audit A1/D3: the parts that failed on our or a provider's side.
     const degradedParts = [];
-    if (aiSearchDegraded(analyzeData)) degradedParts.push('ai_search');
+    // A2: reused AI answers and format data are complete by definition (they
+    // were "ok" and recent when this run started).
+    if (!aiReused && aiSearchDegraded(analyzeData)) degradedParts.push('ai_search');
     if (!discoverOk) degradedParts.push('discover');
-    if (!formatRaw && !formatNoData) degradedParts.push('format');
+    if (!aiReused && !formatRaw && !formatNoData) degradedParts.push('format');
     if (!outlineRaw) degradedParts.push('outline');
     // D3: a failed part keeps its earlier value while this run analyses the
     // inputs of the last ready run, and is cleared when they changed.
@@ -1476,7 +1537,9 @@ async function runAnalysis(contentId, opts = {}) {
       analysisRetryFreeInputs: degradedParts.length > 0 ? inputs : null,
       analysisCreditTxId: '',
       analysisAuditQuota: null, // A3: kept (complete) or given back (degraded) below
-      aiSearchState: aiSearchStateOf(analyzeData, aiConversations, aiAnswerAnalysis, now),
+      // A2: reused answers keep their state (and its `at`, the date they
+      // were collected) plus reusedAt.
+      aiSearchState: aiReused ? analysisDelta.reusedAiSearchState(content, now) : aiSearchStateOf(analyzeData, aiConversations, aiAnswerAnalysis, now),
     };
     // Each part: [fields when it succeeded, fields when it failed and the
     // inputs changed]. A failed part with unchanged inputs is not $set at all.
@@ -1488,12 +1551,20 @@ async function runAnalysis(contentId, opts = {}) {
           relatedSearches: discoverData.related_searches || [],
           peopleAlsoAsk: discoverData.people_also_ask || [],
           keywordVolumes: discoverData.keyword_volumes || [],
+          // A2 review: when these volumes were fetched; a reuse carries the
+          // date forward (analysisDelta.volumesFetchedAtOf).
+          volumesFetchedAt: analysisDelta.volumesFetchedAtOf({ reuse, discoverData, askedAt: discoverAskedAt }),
         },
-        { competitors: [], relatedSearches: [], peopleAlsoAsk: [], keywordVolumes: [] },
+        { competitors: [], relatedSearches: [], peopleAlsoAsk: [], keywordVolumes: [], volumesFetchedAt: null },
       ],
       format: [{ aiFormatData: curatedAiFormat || partialAiFormat }, { aiFormatData: partialAiFormat }],
       outline: [{ recommendedOutline: curateRecommendedOutline(outlineRaw) }, { recommendedOutline: null }],
     };
+    // A2: reused AI parts are not written at all (the stored ones stay).
+    if (aiReused) {
+      delete partFields.ai_search;
+      delete partFields.format;
+    }
     for (const [part, [ok, cleared]] of Object.entries(partFields)) {
       if (!degradedParts.includes(part)) Object.assign(updates, ok);
       else if (!keepPrevious) Object.assign(updates, cleared);
@@ -1511,7 +1582,11 @@ async function runAnalysis(contentId, opts = {}) {
     console.log(`[analysis] completed for content ${contentId}${degradedParts.length ? ` (degraded: ${degradedParts.join(', ')})` : ''}`);
     // QA R9 item 2: AI Search failing on 3 analyses in a row alerts the team
     // (services/opsAlert, seo-engine.ai-search); an ok one closes the alert.
-    try { void require('../services/opsAlert').noteAiSearchOutcome(updates.aiSearchState && updates.aiSearchState.status); } catch { /* alerts are best effort */ }
+    // A2: a run that reused stored answers asked no engine, so it says
+    // nothing about the AI search's health.
+    if (!aiReused) {
+      try { void require('../services/opsAlert').noteAiSearchOutcome(updates.aiSearchState && updates.aiSearchState.status); } catch { /* alerts are best effort */ }
+    }
 
     // AI Search audit D1-D3: only a COMPLETE re-analysis is paid for. A first
     // analysis or a free retry carries no bill and no audit; a degraded run is
@@ -1692,6 +1767,11 @@ const IN_PROGRESS_BODY = { code: 'ANALYSIS_IN_PROGRESS', error: 'An analysis is 
 const ALREADY_ANALYZED_BODY = { code: 'ALREADY_ANALYZED', error: 'This article has already been analyzed. Use Re-analyze to run it again.' };
 const NOTHING_TO_RETRY_BODY = { code: 'NOTHING_TO_RETRY', error: 'Nothing to retry for free. Run a fresh analysis instead.' };
 const NO_KEYWORD_BODY = { code: 'NO_KEYWORD', error: 'Add a target keyword to run the research.' };
+// Pricing launch A4 (D8).
+const FIRST_ATTEMPTS_USED_UP_BODY = { code: 'FREE_ATTEMPTS_USED_UP', error: FIRST_ATTEMPTS_USED_UP_MESSAGE };
+
+// A4 (D8): the next analysis of this article is a free first analysis.
+const firstAnalysisFree = (content) => !hasBeenAnalysed(content) && !firstAttemptsUsedUp(content);
 
 /**
  * AI Search audit D1/D3/D4: start a FREE run. Free means a first analysis
@@ -1708,6 +1788,9 @@ async function startFreeAnalysis(req, res, mode, preloaded = null) {
   if (isInProgress(content)) return res.status(409).json({ ...IN_PROGRESS_BODY });
 
   const firstAnalysis = !hasBeenAnalysed(content);
+  // Pricing launch A4 (D8): the 3 free first attempts are used up. The paid
+  // re-analysis is the route (refunded when it does not complete).
+  if (firstAnalysis && firstAttemptsUsedUp(content)) return res.status(409).json({ ...FIRST_ATTEMPTS_USED_UP_BODY });
   const freeRetry = retryFreeAvailable(content);
   if (mode === 'analyze' && !firstAnalysis) return res.status(409).json({ ...ALREADY_ANALYZED_BODY });
   if (mode === 'retry' && !freeRetry) return res.status(409).json({ ...NOTHING_TO_RETRY_BODY });
@@ -1742,7 +1825,12 @@ async function startFreeAnalysis(req, res, mode, preloaded = null) {
 
   // Fire-and-forget. No bill and no quota: nothing is charged or counted.
   // A retry bypasses the engine's analyze cache, like a re-analysis.
-  startAnalysis(content._id, { runId, refresh: freeRetry });
+  // Pricing launch A4 (D7): a free retry is partial. The parts of the last
+  // run that succeeded and are recent (AI answers, volumes) are reused, so
+  // a retry after a discover or outline failure no longer pays for every
+  // AI engine again (services/analysisDelta).
+  const reuse = !firstAnalysis && freeRetry ? analysisDelta.deltaReuseOf(content) : null;
+  startAnalysis(content._id, { runId, refresh: freeRetry, ...(reuse && (reuse.ai || reuse.volumes) ? { reuse } : {}) });
 
   const message = mode === 'retry' || (mode === 'reanalyze' && freeRetry) ? 'Retrying analysis' : 'Analysis started';
   return res.json({ analysisStatus: 'pending', runId, free: true, message });
@@ -1894,7 +1982,8 @@ const getBenchmark = async (req, res) => {
       analysisRetryFree: retryFree,
       analysisFreeRetriesUsedUp: !rescore.running && freeRetriesUsedUp(content),
       // D1: the next analysis of an article that never reached ready is free.
-      firstAnalysisFree: !hasBeenAnalysed(content),
+      // Pricing launch A4 (D8): not after the 3 free first attempts.
+      firstAnalysisFree: firstAnalysisFree(content),
       analysisRunId: content.analysisRunId || '',
       analysisDegraded: content.analysisDegraded && Array.isArray(content.analysisDegraded.parts) && content.analysisDegraded.parts.length > 0
         ? { parts: content.analysisDegraded.parts, at: content.analysisDegraded.at || null }
@@ -1936,6 +2025,12 @@ const getBenchmark = async (req, res) => {
       aiSearchStatus: {
         ...aiStatus,
         retryFree: aiSearchRescore.aiSearchRetryFree(content, aiStatus.status, { retryFree, running: rescore.running }),
+        // Pricing launch A2: when the last re-score kept older AI answers,
+        // the date they were collected (answersAt) and of the re-score that
+        // kept them (reusedAt). Absent otherwise.
+        ...(content.aiSearchState && content.aiSearchState.reusedAt && view.serveAiData
+          ? { answersAt: content.aiSearchState.at || null, reusedAt: content.aiSearchState.reusedAt }
+          : {}),
       },
       driftDetected: content.driftDetected || null, // Rec 10
       ...(tracking ? { tracking } : {}), // Rec 11 / C5 (absent when not tracking)
@@ -1961,7 +2056,7 @@ const reanalyzeFreeFallthrough = async (req, res, next) => {
   let free = false;
   try {
     const content = await Content.findByNumber(req.workspace._id, req.params.contentNumber);
-    free = !!content && (isInProgress(content) || !hasBeenAnalysed(content) || retryFreeAvailable(content));
+    free = !!content && (isInProgress(content) || firstAnalysisFree(content) || retryFreeAvailable(content));
   } catch {
     free = false;
   }
@@ -1991,8 +2086,9 @@ const reanalyze = async (req, res) => {
     if (isInProgress(content)) return res.status(409).json({ ...IN_PROGRESS_BODY });
 
     // D1/D3: a first analysis or an available free retry is never charged,
-    // whatever route order brought the request here.
-    if (!hasBeenAnalysed(content) || retryFreeAvailable(content)) {
+    // whatever route order brought the request here. Pricing launch A4: a
+    // never-ready article past its 3 free attempts is charged (D8).
+    if (firstAnalysisFree(content) || retryFreeAvailable(content)) {
       return await startFreeAnalysis(req, res, 'reanalyze', content);
     }
 
@@ -2037,10 +2133,16 @@ const reanalyze = async (req, res) => {
 
     // refresh: an explicit re-analysis must bypass the engine's analyze-cache
     // read — the user is paying for fresh data, not a cached replay.
+    // Pricing launch A2: a delta run. The SERP, crawl and brief are fresh;
+    // AI answers up to 14 days old and the stored volumes are reused (same
+    // 10 credits). Answers older than that, or changed inputs, make it a
+    // full run at the same price (D6).
+    const reuse = analysisDelta.deltaReuseOf(content);
     started = true;
     startAnalysis(content._id, {
       runId,
       refresh: true,
+      ...(reuse.ai || reuse.volumes ? { reuse } : {}),
       quota: auditQuota,
       bill: { action: 'reScore', userId: req.user?.userId, orgId: reservation.orgId, txId, amount: reservation.amount },
     });

@@ -549,7 +549,7 @@ function makeRes() {
  * @param {Array}  opts.events      SSE events the fake engine emits
  * @param {object} opts.creditContext overrides (estimatedCredits, tier…)
  */
-async function runAgent({ content, quota, events, creditContext, body, abortAfterLast, disabledCommands, holdStream, userId, engineCaps, revertIntent, planDoc, dropAt }) {
+async function runAgent({ content, quota, events, creditContext, body, abortAfterLast, disabledCommands, holdStream, userId, engineCaps, revertIntent, planDoc, dropAt, typedKind = 'other' }) {
   // Array, NOT a name-keyed map: mongoose models are all functions, so
   // constructor-name keys collide (UsageTracker/UserUsageTracker both
   // 'Function.getCount') and the first original would never be restored,
@@ -616,6 +616,9 @@ async function runAgent({ content, quota, events, creditContext, body, abortAfte
     captured.engineCapsCalls++;
     return engineCaps || { imageStorage: 'b2' };
   });
+  // Pricing launch A5: the engine's pre-run reading of a typed message (no
+  // network; set per test as the engine would read the message).
+  stub(writingEngine, 'requestKind', async () => ({ kind: typedKind, articleWords: null, stub: null }));
   let closeCb = null;
   stub(writingEngine, 'startAgent', async (sessionId, goal, targetScore, maxIterations, signal, allowedTools, mode, preset, imagePass, imageBudget, editPolicy, maxWordLoss, extra) => {
     // Phase 2/4: the enforced whitelist, canonical mode and image-pass opt-in
@@ -757,6 +760,7 @@ test('R6: a command or a typed message under a new plan at the limit runs as an 
       content: baseContent(),
       quota: { tier: 'free', limit: 3, limitType: 'lifetime', used: 3 },
       body,
+      typedKind: 'chat_only', // "Question only, do not edit anything" (request_scope.go)
       events: [{ type: 'document_diff', patches: [] }, { type: 'complete', completion: { stopReason: 'done', documentChanged: true } }],
     });
     assert.equal(res.statusCode, 200, `${body.mode}: not refused by the article limit`);
@@ -779,7 +783,7 @@ test('R6: only the draft runs in execute mode on an article in execute mode', as
   assert.equal(String(draft.captured.stamped.articleGeneratedPlanId), P2, 'the draft is the outline\'s generation');
   assert.equal(draft.captured.incremented, 1);
   // A chat-mode article: nothing is overridden.
-  const chat = await runAgent({ content: baseContent({ mode: 'chat', activePlanId: P1, articleGeneratedPlanId: P1 }), quota: { tier: 'free', limit: 3, limitType: 'lifetime', used: 3 }, body: { goal: 'tighten the intro', mode: 'freeform' }, events: [] });
+  const chat = await runAgent({ content: baseContent({ mode: 'chat', activePlanId: P1, articleGeneratedPlanId: P1 }), quota: { tier: 'free', limit: 3, limitType: 'lifetime', used: 3 }, body: { goal: 'tighten the intro', mode: 'freeform' }, typedKind: 'narrow', events: [] });
   assert.equal(chat.captured.pushedMode, 'chat');
 });
 

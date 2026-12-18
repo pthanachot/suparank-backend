@@ -1211,6 +1211,25 @@ const getInvoices = async (req, res) => {
   }
 };
 
+// Money review: a scheduled plan change (changePlan downgrade) freezes the
+// next phase's items, seats and extra clients included. A direct item change
+// while it exists is overwritten when that phase starts (Stripe: "might be
+// overwritten by the subscription schedule when the next phase is entered"):
+// removed seats come back and are billed, bought ones disappear. So seat and
+// extra-client changes wait until the scheduled change is cancelled.
+const PLAN_CHANGE_SCHEDULED_BODY = Object.freeze({
+  error: 'You have a plan change scheduled. Cancel the scheduled plan change first, then change this.',
+  code: 'PLAN_CHANGE_SCHEDULED',
+});
+
+/** The schedule id on the live Stripe subscription, or null. */
+async function liveScheduleId(stripeSubscriptionId) {
+  const live = await stripe.subscriptions.retrieve(stripeSubscriptionId);
+  const schedule = live && live.schedule;
+  if (!schedule) return null;
+  return typeof schedule === 'string' ? schedule : schedule.id || null;
+}
+
 // ─── UPDATE EXTRA SEATS ─────────────────────────────────────
 
 const updateExtraSeats = async (req, res) => {
@@ -1281,6 +1300,10 @@ const updateExtraSeats = async (req, res) => {
           occupiedExtraSeats,
         });
       }
+    }
+
+    if (qty !== (sub.purchasedExtraSeats || 0) && await liveScheduleId(sub.stripeSubscriptionId)) {
+      return res.status(409).json({ ...PLAN_CHANGE_SCHEDULED_BODY });
     }
 
     // Apply changes to Stripe subscription.
@@ -1419,6 +1442,10 @@ const updateExtraClients = async (req, res) => {
       priceId = (foundingService.foundingLockActive(sub) && sub.foundingLock?.extraClientPriceId)
         || priceCatalog.extraClientPriceIdForPlan(sub.planId);
       if (!priceId) return pricesUnavailable(res, 'Extra clients');
+    }
+
+    if (qty !== current && await liveScheduleId(sub.stripeSubscriptionId)) {
+      return res.status(409).json({ ...PLAN_CHANGE_SCHEDULED_BODY });
     }
 
     // An increase is charged now and applied only once paid (PAY_NOW_PENDING):

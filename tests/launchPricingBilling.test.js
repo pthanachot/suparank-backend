@@ -702,6 +702,28 @@ describe('P10 change plan in-app', () => {
     assert.equal(S.subUpdates.length, 0, 'nothing changes before the period end');
   });
 
+  test('money review: seats and extra clients wait while a downgrade is scheduled (the next phase would undo them)', async () => {
+    const { user, org } = await owner();
+    const sub = await paidSub(org, { purchasedExtraSeats: 5, stripeExtraSeatItemId: 'si_seat', purchasedExtraClients: 2, stripeExtraClientItemId: 'si_client' });
+    S.retrieve = () => stripeSubOf(sub, { extra: { schedule: 'sub_sched_1' } });
+    let r = await run(billingController.updateExtraSeats, asOwner(user, { body: { orgId: String(org._id), quantity: 0 } }));
+    assert.equal(r.status, 409, JSON.stringify(r.body));
+    assert.equal(r.body.code, 'PLAN_CHANGE_SCHEDULED');
+    r = await run(billingController.updateExtraClients, asOwner(user, { body: { orgId: String(org._id), quantity: 4 } }));
+    assert.equal(r.status, 409, JSON.stringify(r.body));
+    assert.equal(r.body.code, 'PLAN_CHANGE_SCHEDULED');
+    assert.equal(S.itemsDeleted.length + S.itemsUpdated.length + S.itemsCreated.length, 0, 'no item touched');
+    const row = await Subscription.findById(sub._id).lean();
+    assert.equal(row.purchasedExtraSeats, 5);
+    assert.equal(row.purchasedExtraClients, 2);
+
+    // No schedule: the same removal goes through.
+    S.retrieve = () => stripeSubOf(sub);
+    r = await run(billingController.updateExtraSeats, asOwner(user, { body: { orgId: String(org._id), quantity: 0 } }));
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(S.itemsDeleted.length, 1);
+  });
+
   test('refusals: same plan, Agency yearly, while trialing', async () => {
     const { user, org } = await owner();
     const sub = await paidSub(org);

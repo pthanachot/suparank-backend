@@ -1218,6 +1218,54 @@ describe('P12 refund by usage: preview and admin execute', () => {
     assert.equal(r.body.reason, 'WINDOW_PASSED');
   });
 
+  test('money review: scheduled tracker scans are usage (a month of full tracking is not a full refund)', async () => {
+    const { user, org } = await owner();
+    await subWithInvoice(org, { amount: 299 });
+    const Workspace = require('../src/models/Workspace');
+    const AiTracker = require('../src/models/AiTracker');
+    const AiTrackerScan = require('../src/models/AiTrackerScan');
+    const ws = await Workspace.create({ name: 'W', organizationId: org._id, workspaceNumber: seq++, ownerId: user._id }).catch(async () => {
+      const _id = new mongoose.Types.ObjectId();
+      await Workspace.collection.insertOne({ _id, name: 'W', organizationId: org._id, workspaceNumber: seq++ });
+      return { _id };
+    });
+    const trackerId = new mongoose.Types.ObjectId();
+    await AiTracker.collection.insertOne({ _id: trackerId, workspaceId: ws._id, name: 'T', domain: 'acme.com' });
+    const { config } = await tierService.getOrgTierConfig(org._id);
+    const allowance = config.maxAiTrackerDailyPrompts * 30;
+    // Scheduled scans that answered: 60% of a month of daily scans for the pool.
+    const promptsPerScan = 50;
+    const scans = Math.round((allowance * 0.6) / promptsPerScan);
+    const answered = { platformId: 'chatgpt', mentioned: true };
+    const results = Array.from({ length: promptsPerScan }, (_, i) => ({ promptId: new mongoose.Types.ObjectId(), prompt: `p${i}`, platforms: [answered, { platformId: 'claude', carried: true }] }));
+    const docs = Array.from({ length: scans }, () => ({ trackerId, status: 'ready', trigger: 'cron', completedAt: new Date(Date.now() - DAY), results }));
+    // Carried-only and manual scans do not count.
+    docs.push({ trackerId, status: 'ready', trigger: 'cron', completedAt: new Date(Date.now() - DAY), results: [{ promptId: new mongoose.Types.ObjectId(), prompt: 'c', platforms: [{ platformId: 'claude', carried: true }] }] });
+    docs.push({ trackerId, status: 'ready', trigger: 'refresh_all', completedAt: new Date(Date.now() - DAY), results });
+    await AiTrackerScan.insertMany(docs);
+    const r = await run(billingController.getRefundPreview, asOwner(user, { query: { orgId: String(org._id) } }));
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.usage.tracker.used, scans * promptsPerScan);
+    assert.equal(r.body.usage.tracker.allowance, allowance);
+    assert.ok(Math.abs(r.body.usage.tracker.share - 0.6) < 0.02, String(r.body.usage.tracker.share));
+    assert.equal(r.body.fullRefund, false);
+    assert.ok(r.body.refundAmount < 299 * 0.45, `partial refund only, got ${r.body.refundAmount}`);
+  });
+
+  test('money review: a full refund of everything paid gives the founding slot back', async () => {
+    const { org } = await owner();
+    const sub = await subWithInvoice(org, { amount: 299 });
+    await FoundingSlot.create({ slot: 7, organizationId: org._id, stripeSubscriptionId: sub.stripeSubscriptionId, lockedUntil: new Date(Date.now() + 700 * DAY) });
+    await Subscription.updateOne({ _id: sub._id }, { $set: { foundingLock: { slot: 7, claimedAt: new Date(), lockedUntil: new Date(Date.now() + 700 * DAY) } } });
+    const req = { params: { subId: String(sub._id) }, body: { confirm: true }, user: { userId: new mongoose.Types.ObjectId() }, headers: {}, ip: '127.0.0.1' };
+    const r = await run(adminController.refundSubscription, req);
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.preview.fullRefund, true);
+    assert.equal(await FoundingSlot.countDocuments({ organizationId: org._id }), 0, 'slot released');
+    const row = await Subscription.findById(sub._id).lean();
+    assert.equal(row.foundingLock, null);
+  });
+
   test('admin execute: refunds the last invoice by its payment intent, cancels, records, refuses a second time', async () => {
     const { org } = await owner();
     const sub = await subWithInvoice(org, { amount: 129 });
@@ -1268,7 +1316,7 @@ describe('P12 refund by usage: preview and admin execute', () => {
     assert.ok(row.refunds.every((x) => x.reason === 'usage_policy'));
   });
 
-  test('review fix: on a yearly plan the used share of one month is kept (1,290 x (1 - 0.5 / 12))', async () => {
+  test('money review: on a yearly plan a used month is kept at the monthly list price (1,290 - 129 x 0.5)', async () => {
     const { user, org } = await owner();
     await paidSub(org, {
       planId: 'pro-yearly',
@@ -1282,7 +1330,8 @@ describe('P12 refund by usage: preview and admin execute', () => {
     assert.equal(p.body.usage.share, 0.5, 'half of one month of Pro credits (6,000)');
     assert.equal(p.body.usage.periodMonths, 12);
     assert.equal(p.body.fullRefund, false);
-    assert.equal(p.body.refundAmount, 1236.25);
+    assert.equal(p.body.usage.monthlyListPrice, 129);
+    assert.equal(p.body.refundAmount, 1225.5);
   });
 });
 

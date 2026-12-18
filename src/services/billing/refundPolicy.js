@@ -1,20 +1,26 @@
 /**
  * Refund by usage (px/SPEC.md P12).
  *
- *   usage  = max(article share, subscription-credit share) of the CURRENT
- *            billing period, measured against ONE MONTH's allowance (articles
- *            counted / maxArticlesPerMonth; subscription credits spent /
- *            creditsPerMonth);
+ *   usage  = max(article share, subscription-credit share, tracker share)
+ *            of the CURRENT billing period, measured against ONE MONTH's
+ *            allowance (articles counted / maxArticlesPerMonth; subscription
+ *            credits spent / creditsPerMonth; money review: scheduled AI
+ *            Tracker prompt scans delivered / (maxAiTrackerDailyPrompts x 30),
+ *            a month of daily scans for the plan's prompt pool. Scheduled
+ *            scans cost 0 credits, so without it a full month of tracking on
+ *            6 engines still got a full refund);
  *   paid   = every paid invoice of the current period: the plan invoice plus
  *            the prorations of that period (extra seats, extra clients, an
  *            in-app upgrade). Review fix: it used to be the newest invoice of
  *            any kind, so a $12 proration after a $299 plan payment was all
  *            the owner could get back;
  *   refund = all of it when usage < 20%,
- *            else paid x (1 - usage / months in the period), never below 0.
- *            A monthly plan keeps the used share; a yearly plan keeps the used
- *            share of ONE month of the year (review fix: a yearly owner who
- *            used half of month one gets 1 - 0.5/12 back, not half the year);
+ *            else paid - kept, never below 0, where
+ *            kept = paid x usage on a monthly plan, and on a yearly plan
+ *            kept = usage x max(paid / 12, the plan's MONTHLY list price)
+ *            (money review: a yearly owner who used all of month one pays the
+ *            monthly price for it, $129 on Pro, not 1/12 of the yearly price,
+ *            $107.50, which undercut the monthly plan);
  *   window = 30 days from the FIRST paid invoice.
  *
  * The owner sees a preview (GET /billing/refund-preview); a platform admin
@@ -48,17 +54,70 @@ function periodMonthsOf(sub) {
 /**
  * Pure: the refund for given inputs. Exported for tests.
  * `usage` is the share of one month's allowance; `periodShare` the share of
- * the paid period kept (usage / periodMonths).
- * @returns {{ refundAmount: number, fullRefund: boolean, usage: number, periodShare: number }}
+ * the paid period kept. On a yearly plan one used month is kept at the plan's
+ * monthly list price (`monthlyListPrice`) when that is more than 1/12 of what
+ * was paid.
+ * @returns {{ refundAmount: number, fullRefund: boolean, usage: number, periodShare: number, kept: number }}
  */
-function refundAmountFor({ invoiceAmount, articleShare = 0, creditShare = 0, periodMonths = 1 }) {
-  const usage = Math.max(0, Math.min(1, Math.max(articleShare, creditShare)));
+function refundAmountFor({ invoiceAmount, articleShare = 0, creditShare = 0, trackerShare = 0, periodMonths = 1, monthlyListPrice = 0 }) {
+  const usage = Math.max(0, Math.min(1, Math.max(articleShare, creditShare, trackerShare)));
   const months = Math.max(1, Math.floor(Number(periodMonths) || 1));
-  const periodShare = usage / months;
   const amount = Math.max(0, Number(invoiceAmount) || 0);
-  if (usage < REFUND_FULL_BELOW) return { refundAmount: round2(amount), fullRefund: true, usage, periodShare };
-  return { refundAmount: round2(Math.max(0, amount * (1 - periodShare))), fullRefund: false, usage, periodShare };
+  if (usage < REFUND_FULL_BELOW) {
+    return { refundAmount: round2(amount), fullRefund: true, usage, periodShare: usage / months, kept: 0 };
+  }
+  const monthValue = months > 1
+    ? Math.max(amount / months, Math.max(0, Number(monthlyListPrice) || 0))
+    : amount;
+  const kept = Math.min(amount, monthValue * usage);
+  const periodShare = amount > 0 ? kept / amount : 0;
+  return { refundAmount: round2(Math.max(0, amount - kept)), fullRefund: false, usage, periodShare, kept: round2(kept) };
 }
+
+/**
+ * Scheduled AI Tracker prompt scans delivered since `since` for the org's
+ * monitors: one per prompt per scheduled scan with at least one fresh answer
+ * (carried-forward and failed engine answers do not count). Manual refreshes
+ * are paid in credits and counted by the credit share.
+ */
+async function trackerScansSince(wsIds, since) {
+  if (!wsIds.length) return 0;
+  const AiTracker = require('../../models/AiTracker');
+  const AiTrackerScan = require('../../models/AiTrackerScan');
+  const trackerIds = (await AiTracker.find({ workspaceId: { $in: wsIds } }).select('_id').lean()).map((t) => t._id);
+  if (!trackerIds.length) return 0;
+  const rows = await AiTrackerScan.aggregate([
+    { $match: { trackerId: { $in: trackerIds }, status: 'ready', trigger: 'cron', completedAt: { $gte: since } } },
+    {
+      $project: {
+        n: {
+          $size: {
+            $filter: {
+              input: { $ifNull: ['$results', []] },
+              as: 'r',
+              cond: {
+                $gt: [{
+                  $size: {
+                    $filter: {
+                      input: { $ifNull: ['$$r.platforms', []] },
+                      as: 'p',
+                      cond: { $and: [{ $ne: ['$$p.carried', true] }, { $ne: ['$$p.error', true] }] },
+                    },
+                  },
+                }, 0],
+              },
+            },
+          },
+        },
+      },
+    },
+    { $group: { _id: null, n: { $sum: '$n' } } },
+  ]);
+  return rows[0]?.n || 0;
+}
+
+// Days in the month the tracker allowance is measured over.
+const TRACKER_MONTH_DAYS = 30;
 
 /**
  * Pure: split a refund over the period's invoices in proportion to what each
@@ -158,7 +217,15 @@ async function computeRefund(orgId, { now = new Date(), sub = null } = {}) {
   const { config } = await tierService.getOrgTierConfig(orgId);
   const articleAllowance = Number(config?.maxArticlesPerMonth) || 0;
   const creditAllowance = Number(config?.creditsPerMonth) || 0;
+  const trackerAllowance = (Number(config?.maxAiTrackerDailyPrompts) || 0) * TRACKER_MONTH_DAYS;
   const periodMonths = periodMonthsOf(subscription);
+  // Yearly plans keep a used month at the plan's monthly list price.
+  let monthlyListPrice = 0;
+  if (periodMonths > 1) {
+    const rawTier = String(subscription.planId || '').split('-')[0];
+    const raw = await tierService.getTierConfig(rawTier === 'pro' ? 'professional' : rawTier).catch(() => null);
+    monthlyListPrice = Number(raw?.monthlyPrice) || 0;
+  }
 
   const Workspace = require('../../models/Workspace');
   const Content = require('../../models/Content');
@@ -180,10 +247,13 @@ async function computeRefund(orgId, { now = new Date(), sub = null } = {}) {
   ]);
   const creditsSpent = Math.max(0, -(rows[0]?.net || 0));
 
+  const trackerScans = await trackerScansSince(wsIds, usageStart);
+
   const articleShare = share(articlesUsed, articleAllowance);
   const creditShare = share(creditsSpent, creditAllowance);
+  const trackerShare = share(trackerScans, trackerAllowance);
   const { refundAmount, fullRefund, usage, periodShare } = refundAmountFor({
-    invoiceAmount: paidThisPeriod, articleShare, creditShare, periodMonths,
+    invoiceAmount: paidThisPeriod, articleShare, creditShare, trackerShare, periodMonths, monthlyListPrice,
   });
 
   return {
@@ -201,6 +271,8 @@ async function computeRefund(orgId, { now = new Date(), sub = null } = {}) {
       periodStart: usageStart,
       articles: { used: articlesUsed, allowance: articleAllowance, share: articleShare },
       credits: { used: creditsSpent, allowance: creditAllowance, share: creditShare },
+      tracker: { used: trackerScans, allowance: trackerAllowance, share: trackerShare },
+      ...(periodMonths > 1 ? { monthlyListPrice } : {}),
     },
     refundAmount,
     fullRefund,
@@ -215,5 +287,6 @@ module.exports = {
   currentPeriodInvoices,
   periodMonthsOf,
   share,
+  trackerScansSince,
   PLAN_INVOICE_REASONS,
 };

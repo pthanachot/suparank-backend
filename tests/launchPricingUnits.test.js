@@ -474,6 +474,27 @@ describe('P12 refund by usage', () => {
     assert.equal(refundAmountFor({ invoiceAmount: 129, creditShare: 0.5, periodMonths: 1 }).refundAmount, 64.5, 'monthly unchanged');
   });
 
+  test('money review: a yearly plan keeps a used month at the MONTHLY list price (never below the monthly plan)', () => {
+    // Pro yearly $1,290, all of month one used: keeps $129 (the monthly price), not $107.50.
+    const full = refundAmountFor({ invoiceAmount: 1290, articleShare: 1, periodMonths: 12, monthlyListPrice: 129 });
+    assert.equal(full.refundAmount, 1161);
+    assert.equal(full.kept, 129);
+    const half = refundAmountFor({ invoiceAmount: 1290, creditShare: 0.5, periodMonths: 12, monthlyListPrice: 129 });
+    assert.equal(half.refundAmount, 1225.5, '1,290 - 129 x 0.5');
+    // Standard yearly $290 at 40%: keeps 29 x 0.4.
+    assert.equal(refundAmountFor({ invoiceAmount: 290, articleShare: 0.4, periodMonths: 12, monthlyListPrice: 29 }).refundAmount, 278.4);
+    assert.equal(refundAmountFor({ invoiceAmount: 1290, articleShare: 0.1, periodMonths: 12, monthlyListPrice: 129 }).refundAmount, 1290, 'under 20%: all of it');
+  });
+
+  test('money review: scheduled tracker scans count as usage (max of article, credit, tracker share)', () => {
+    // A Pro org that tracked its full prompt pool all month but wrote little.
+    const r = refundAmountFor({ invoiceAmount: 129, articleShare: 0.1, creditShare: 0.1, trackerShare: 0.97 });
+    assert.equal(r.fullRefund, false);
+    assert.equal(r.usage, 0.97);
+    assert.equal(r.refundAmount, 3.87);
+    assert.equal(refundAmountFor({ invoiceAmount: 129, trackerShare: 0.1 }).fullRefund, true, 'light tracking alone stays under 20%');
+  });
+
   test('review fix: the refund covers every paid invoice of the period, split so the cents add up', () => {
     const start = new Date('2026-12-01T00:00:00Z');
     const paid = [

@@ -986,6 +986,24 @@ const refundSubscription = async (req, res) => {
         actorUserId: req.user?.userId || null,
       });
     }
+    // Money review: a full refund of everything ever paid leaves a founding
+    // member who paid nothing; the slot goes back to the 50 (the same rule as
+    // an unpaid trial, webhookController.releaseUnpaidFounding).
+    let foundingReleased = null;
+    if (preview.fullRefund && sub.foundingLock?.slot) {
+      const everPaid = (sub.paymentHistory || []).filter((p) => p && p.status === 'paid' && Number(p.amount) > 0);
+      const refundedIds = new Set((preview.invoices || []).map((i) => i.invoiceId));
+      if (everPaid.length && everPaid.every((p) => refundedIds.has(p.invoiceId))) {
+        try {
+          const FoundingSlot = require('../models/FoundingSlot');
+          await FoundingSlot.deleteOne({ organizationId: sub.organizationId, slot: sub.foundingLock.slot });
+          foundingReleased = sub.foundingLock.slot;
+          sub.foundingLock = null;
+        } catch (err) {
+          console.error(`[admin] founding slot release failed for sub=${subId}:`, err.message);
+        }
+      }
+    }
     await sub.save();
 
     adminAudit.fromReq(req, {
@@ -997,6 +1015,7 @@ const refundSubscription = async (req, res) => {
         amount: preview.refundAmount,
         usage: preview.usage?.share ?? null,
         invoiceIds: refunds.map((r) => r.invoiceId),
+        ...(foundingReleased != null ? { foundingSlotReleased: foundingReleased } : {}),
       },
     });
     res.json({

@@ -228,3 +228,46 @@ test('403 when the content is locked (no engine call)', async () => {
     assert.strictEqual(completeCalled, false);
   } finally { s.restore(); }
 });
+
+// Security review: a daily per-user cap and no ghost text for a withheld Free bundle.
+test('security review: past the daily cap the route answers no suggestion without calling the engine', async () => {
+  const budget = require('../src/services/autocompleteBudget');
+  const realConsume = budget.consume;
+  const uniq = { ...fakeContent, _id: { toString: () => 'c-cap' } };
+  let engineCalls = 0;
+  const s = withStubs({ contentFn: async () => uniq, complete: async () => { engineCalls++; return { completion: 'x' }; } });
+  try {
+    budget.consume = async () => false;
+    const res = mockRes();
+    await aiController.autocomplete(mockReq({ textBefore: 'hello ' }), res);
+    assert.strictEqual(res.statusCode, 200);
+    assert.deepStrictEqual(res.body, { completion: '', limited: true });
+    assert.strictEqual(engineCalls, 0);
+  } finally {
+    budget.consume = realConsume;
+    s.restore();
+  }
+});
+
+test('security review: a withheld Free bundle gets no ghost text', async () => {
+  const uniq = { ...fakeContent, _id: { toString: () => 'c-withheld' } };
+  let engineCalls = 0;
+  const s = withStubs({ contentFn: async () => uniq, complete: async () => { engineCalls++; return { completion: 'x' }; } });
+  try {
+    const req = mockReq({ textBefore: 'hello ' });
+    req._authUserDoc = { freeBundleWithheld: true };
+    const res = mockRes();
+    await aiController.autocomplete(req, res);
+    assert.deepStrictEqual(res.body, { completion: '', disabled: true });
+    assert.strictEqual(engineCalls, 0);
+  } finally { s.restore(); }
+});
+
+test('security review: the daily cap reads AUTOCOMPLETE_DAILY_CAP (default 2,000; 0 turns ghost text off)', async () => {
+  const budget = require('../src/services/autocompleteBudget');
+  assert.strictEqual(budget.dailyCap({}), 2000);
+  assert.strictEqual(budget.dailyCap({ AUTOCOMPLETE_DAILY_CAP: '500' }), 500);
+  assert.strictEqual(budget.dailyCap({ AUTOCOMPLETE_DAILY_CAP: 'nope' }), 2000);
+  assert.strictEqual(await budget.consume('u1', { env: { AUTOCOMPLETE_DAILY_CAP: '0' } }), false);
+  assert.match(budget.keyFor('u1', new Date('2026-12-18T10:00:00Z')), /^autocomplete:u1:2026-12-18$/);
+});

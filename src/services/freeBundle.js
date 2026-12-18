@@ -81,18 +81,48 @@ function deviceIdFrom(req) {
   return typeof candidate === 'string' && DEVICE_ID_RE.test(candidate) ? candidate : null;
 }
 
+// Security review: the HMAC key of the signup IP hash and the deleted-account
+// email hash. SIGNUP_HASH_SECRET is the key. Without it, a key DERIVED from
+// the token secret (HKDF, its own label, never the token secret itself);
+// rotating that secret then breaks repeat matching for stored hashes. Never
+// a constant in production (the repo is public: a known key lets anyone
+// reverse every IPv4 hash); with no secret at all, nothing is hashed there.
+const HASH_KEY_LABEL = 'suparank-signup-hash-v1';
+const DEV_HASH_KEY = 'suparank-signup-hash-dev-only';
+let warnedHashKey = false;
+
+function warnHashKeyOnce(message) {
+  if (warnedHashKey) return;
+  warnedHashKey = true;
+  console.error(`[free-bundle] ${message}`);
+}
+
 function hashKey() {
-  return process.env.SIGNUP_HASH_SECRET || process.env.REFRESH_TOKEN_SECRET || process.env.ACCESS_TOKEN_SECRET || 'suparank-signup-ip';
+  const own = String(process.env.SIGNUP_HASH_SECRET || '').trim();
+  if (own) return own;
+  const base = String(process.env.REFRESH_TOKEN_SECRET || process.env.ACCESS_TOKEN_SECRET || '').trim();
+  const production = process.env.NODE_ENV === 'production';
+  if (base) {
+    if (production) warnHashKeyOnce('SIGNUP_HASH_SECRET is not set: signup hashes use a key derived from the token secret. Set SIGNUP_HASH_SECRET (rotating the token secret would break repeat matching).');
+    return Buffer.from(crypto.hkdfSync('sha256', base, '', HASH_KEY_LABEL, 32));
+  }
+  if (production) {
+    warnHashKeyOnce('SIGNUP_HASH_SECRET is not set and there is no token secret: signup IPs and deleted-account emails are not hashed.');
+    return null;
+  }
+  return DEV_HASH_KEY; // development and tests only
 }
 
 /**
  * HMAC-SHA256 of an IP. Keyed so the stored value cannot be reversed by
- * hashing the whole IPv4 space (the backend repo is public).
+ * hashing the whole IPv4 space (the backend repo is public). null without a key.
  */
 function hashIp(ip) {
   const s = String(ip == null ? '' : ip).trim().toLowerCase();
   if (!s) return null;
-  return crypto.createHmac('sha256', hashKey()).update(s).digest('hex');
+  const key = hashKey();
+  if (!key) return null;
+  return crypto.createHmac('sha256', key).update(s).digest('hex');
 }
 
 /**
@@ -103,7 +133,9 @@ function hashIp(ip) {
 function hashCanonicalEmail(canonical) {
   const s = String(canonical == null ? '' : canonical).trim().toLowerCase();
   if (!s) return null;
-  return crypto.createHmac('sha256', hashKey()).update(`email:${s}`).digest('hex');
+  const key = hashKey();
+  if (!key) return null;
+  return crypto.createHmac('sha256', key).update(`email:${s}`).digest('hex');
 }
 
 /** True when this limit is 0 only because the Free bundle was withheld. */
@@ -237,6 +269,8 @@ module.exports = {
   deviceIdFrom,
   hashIp,
   hashCanonicalEmail,
+  _hashKeyForTests: hashKey,
+  _resetHashKeyWarning: () => { warnedHashKey = false; },
   isWithheldLimit,
   signalsFromRequest,
   decide,

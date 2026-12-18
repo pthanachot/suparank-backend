@@ -4740,6 +4740,19 @@ const autocomplete = async (req, res) => {
   if (typeof textBefore !== 'string' || textBefore.trim() === '') {
     return res.status(400).json({ error: 'textBefore is required' });
   }
+
+  // Security review: no free LLM endpoint. An account whose Free bundle was
+  // withheld (repeat device or email) gets no ghost text, and every user has
+  // a daily cap (autocompleteBudget, AUTOCOMPLETE_DAILY_CAP). Both answer
+  // "no suggestion", never an error.
+  try {
+    if (await freeBundle.isWithheld({ req })) return res.json({ completion: '', disabled: true });
+    if (!(await require('../services/autocompleteBudget').consume(req.user?.userId))) {
+      return res.json({ completion: '', limited: true });
+    }
+  } catch (err) {
+    console.warn('[autocomplete] budget check failed (allowed):', err.message);
+  }
   // Bound the payload defensively (the engine trims to ~200 words anyway).
   const tb = textBefore.slice(-4000);
   const ta = typeof textAfter === 'string' && textAfter ? textAfter.slice(0, 2000) : undefined;

@@ -68,6 +68,13 @@ describe('WordPress application-password name (S2)', () => {
     assert.doesNotMatch(connectionService.WP_APP_NAME_NEUTRAL, /suparank/i);
   });
 
+  it('security review: the brand is read in strict mode; a degraded (failed entitlement) read is neutral, never SupaRank', async () => {
+    const opts = [];
+    brandService.getBrandForOrg = async (orgId, o) => { opts.push(o); return { brand: { productName: 'SupaRank' }, applied: false, degraded: true }; };
+    assert.equal(await connectionService.wordpressAppName('orgZ'), connectionService.WP_APP_NAME_NEUTRAL);
+    assert.deepEqual(opts[0], { strict: true });
+  });
+
   it('a long brand name is cut to 60 characters', async () => {
     brandService.getBrandForOrg = async () => ({ brand: { productName: 'A'.repeat(90) }, applied: true });
     assert.equal((await connectionService.wordpressAppName('orgY')).length, 60);

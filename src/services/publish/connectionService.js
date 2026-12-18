@@ -86,7 +86,11 @@ const WP_APP_NAME_MAX = 60;
 /** The application-password name for this org (never throws). */
 async function wordpressAppName(orgId) {
   try {
-    const { brand, applied } = await require('../brandService').getBrandForOrg(orgId);
+    // Security review: strict mode throws on any lookup failure that could
+    // change the answer (the default mode answered "not white-labelled" with
+    // degraded: true, and 'SupaRank' landed in a tenant's WordPress).
+    const { brand, applied, degraded } = await require('../brandService').getBrandForOrg(orgId, { strict: true });
+    if (degraded) return WP_APP_NAME_NEUTRAL;
     if (!applied) return WP_APP_NAME;
     const name = String((brand && brand.productName) || '').replace(/\s+/g, ' ').trim().slice(0, WP_APP_NAME_MAX).trim();
     return name || WP_APP_NAME_NEUTRAL;

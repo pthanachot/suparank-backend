@@ -275,6 +275,41 @@ describe('review fixes: copy and the deleted-account hash', () => {
     assert.ok(!freeBundle.WITHHELD_ERROR.includes('\u2014'));
   });
 
+  it('security review: the hash key is SIGNUP_HASH_SECRET, else derived from the token secret (never the secret itself), never a constant in production', () => {
+    const keys = ['SIGNUP_HASH_SECRET', 'REFRESH_TOKEN_SECRET', 'ACCESS_TOKEN_SECRET', 'NODE_ENV'];
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    const realError = console.error;
+    const logged = [];
+    console.error = (...a) => { logged.push(a.join(' ')); };
+    try {
+      for (const k of keys) delete process.env[k];
+      process.env.NODE_ENV = 'production';
+      freeBundle._resetHashKeyWarning();
+      assert.equal(freeBundle.hashIp('203.0.113.7'), null, 'no secret in production: nothing hashed');
+      assert.equal(freeBundle.hashCanonicalEmail('a@b.io'), null);
+      assert.equal(logged.length, 1, 'logged once');
+
+      process.env.REFRESH_TOKEN_SECRET = 'refresh-secret';
+      const derived = freeBundle._hashKeyForTests();
+      assert.ok(Buffer.isBuffer(derived) && derived.length === 32);
+      assert.notEqual(derived.toString(), 'refresh-secret', 'derived, not the token secret');
+      const h = freeBundle.hashIp('203.0.113.7');
+      assert.match(h, /^[0-9a-f]{64}$/);
+      const crypto = require('node:crypto');
+      assert.notEqual(h, crypto.createHmac('sha256', 'refresh-secret').update('203.0.113.7').digest('hex'));
+      assert.notEqual(h, crypto.createHmac('sha256', 'suparank-signup-ip').update('203.0.113.7').digest('hex'));
+
+      process.env.SIGNUP_HASH_SECRET = 'own-key';
+      assert.equal(freeBundle._hashKeyForTests(), 'own-key');
+    } finally {
+      console.error = realError;
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    }
+  });
+
   it('hashCanonicalEmail is keyed, stable, distinct from hashIp and never contains the address', () => {
     const h = freeBundle.hashCanonicalEmail('john@gmail.com');
     assert.match(h, /^[0-9a-f]{64}$/);

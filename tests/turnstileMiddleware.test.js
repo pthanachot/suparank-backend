@@ -65,9 +65,9 @@ async function run(mode, { headers = {}, body = {} } = {}) {
 }
 
 describe('requireTurnstile: configuration', () => {
-  it('exports the K8 functions (plus the /health mismatch probe and a test reset)', () => {
+  it('exports the K8 functions (plus the /health probes and a test reset)', () => {
     const mod = require('../src/middleware/turnstile');
-    assert.deepEqual(Object.keys(mod).sort(), ['_resetForTests', 'isTurnstileConfigured', 'requireTurnstile', 'turnstileFrontendMismatchSeen']);
+    assert.deepEqual(Object.keys(mod).sort(), ['_resetForTests', 'isTurnstileConfigured', 'requireTurnstile', 'testSecretInProduction', 'turnstileFrontendMismatchSeen']);
   });
 
   it('refuses an unknown mode at setup', () => {
@@ -236,6 +236,38 @@ describe('requireTurnstile: secret set', () => {
     assert.equal(r.status, 503);
     assert.equal(r.body.code, 'TURNSTILE_UNAVAILABLE');
     assert.ok(Date.now() - started < 2000, 'bounded by the timeout');
+  });
+});
+
+// Security review: Cloudflare's dummy TEST secrets accept any token. In
+// production they count as not configured (paid tools paused), logged once
+// and shown on /health.
+describe('a Cloudflare test secret in production', () => {
+  it('is not configured in production: tools answer 503 paused and /health says why; outside production it works', async () => {
+    const { isTurnstileConfigured, testSecretInProduction } = require('../src/middleware/turnstile');
+    process.env.TURNSTILE_SECRET_KEY = '1x0000000000000000000000000000000AA';
+    process.env.NODE_ENV = 'test';
+    assert.equal(isTurnstileConfigured(), true, 'staging and dev may use the dummy secret');
+    process.env.NODE_ENV = 'production';
+    const logged = [];
+    const realError = console.error;
+    console.error = (...a) => { logged.push(a.join(' ')); };
+    try {
+      assert.equal(isTurnstileConfigured(), false);
+      assert.equal(testSecretInProduction(), true);
+      assert.equal(configStatus().turnstileConfigured, false);
+      assert.equal(configStatus().turnstileTestSecretInProduction, true);
+      const r = await run('tool', { body: { turnstileToken: 'XXXX.DUMMY.TOKEN.XXXX' } });
+      assert.equal(r.status, 503);
+      assert.equal(r.body.code, 'TURNSTILE_NOT_CONFIGURED');
+      isTurnstileConfigured();
+      assert.equal(logged.filter((l) => l.includes('TEST secret')).length, 1, 'logged once');
+    } finally {
+      console.error = realError;
+    }
+    process.env.TURNSTILE_SECRET_KEY = 'real-secret';
+    assert.equal(isTurnstileConfigured(), true);
+    assert.equal(testSecretInProduction(), false);
   });
 });
 

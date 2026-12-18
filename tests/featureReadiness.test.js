@@ -193,30 +193,57 @@ describe('requireFeature (route entry surface)', () => {
  * org already has keep working when the setup drops out after launch. */
 describe("requireFeature { readiness: 'manage' } (keep managing what exists)", () => {
   const realHasExisting = featureReadiness.hasExistingSetup;
+  const OrgModel = require('../src/models/Organization');
+  const OrgMemberModel = require('../src/models/OrgMember');
+  const realOrgFind = OrgModel.findById;
+  const realMembership = OrgMemberModel.findMembershipByOrg;
+  const ORG1 = 'aaaaaaaaaaaaaaaaaaaaaaaa';
   let flagDoc;
   let readinessAnswer;
   let existing;
   let asked;
+  let orgOwner;
+  let member;
   beforeEach(() => {
     permissions.clearPermissionCache();
     FeatureFlag.findOne = () => ({ lean: async () => flagDoc });
     featureReadiness.readiness = async () => readinessAnswer;
     asked = [];
     featureReadiness.hasExistingSetup = async (key, orgId) => { asked.push([key, orgId]); return existing; };
+    orgOwner = 'u1';
+    member = null;
+    OrgModel.findById = () => ({ select: () => ({ lean: async () => ({ _id: ORG1, ownerId: orgOwner }) }) });
+    OrgMemberModel.findMembershipByOrg = () => ({ select: () => ({ lean: async () => member }) });
   });
   afterEach(() => {
     FeatureFlag.findOne = realFindOne;
     featureReadiness.readiness = realReadiness;
     featureReadiness.hasExistingSetup = realHasExisting;
+    OrgModel.findById = realOrgFind;
+    OrgMemberModel.findMembershipByOrg = realMembership;
     permissions.clearPermissionCache();
   });
 
-  async function run(key, opts) {
+  async function run(key, opts, userId = 'u1') {
     const res = mockRes();
     let nexted = false;
-    await permissions.requireFeature(key, opts)({ user: { userId: 'u1' }, params: { orgId: 'org1' } }, res, () => { nexted = true; });
+    await permissions.requireFeature(key, opts)({ user: { userId }, params: { orgId: ORG1 } }, res, () => { nexted = true; });
     return { res, nexted };
   }
+
+  it('security review: a caller outside the org gets FEATURE_NOT_READY and no setup lookup (no existence check)', async () => {
+    flagDoc = { key: 'customDomains', enabled: true, implemented: true, conditions: {} };
+    readinessAnswer = { ready: false, missing: ['x'] };
+    existing = true;
+    orgOwner = 'someone-else';
+    const { res, nexted } = await run('customDomains', { readiness: 'manage' }, 'stranger');
+    assert.equal(nexted, false);
+    assert.deepEqual([res.statusCode, res.body.code], [404, 'FEATURE_NOT_READY']);
+    assert.deepEqual(asked, [], 'the org\'s setup is never looked up');
+    // An active member of the org keeps managing.
+    member = { _id: 'm1' };
+    assert.equal((await run('customDomains', { readiness: 'manage' }, 'member-user')).nexted, true);
+  });
 
   it('not ready + the org has domains or billed clients: manage routes pass', async () => {
     for (const key of ['customDomains', 'saasMode']) {
@@ -225,7 +252,7 @@ describe("requireFeature { readiness: 'manage' } (keep managing what exists)", (
       existing = true;
       assert.equal((await run(key, { readiness: 'manage' })).nexted, true, key);
     }
-    assert.deepEqual(asked, [['customDomains', 'org1'], ['saasMode', 'org1']]);
+    assert.deepEqual(asked, [['customDomains', ORG1], ['saasMode', ORG1]]);
   });
 
   it('not ready + nothing set up: manage routes still answer FEATURE_NOT_READY ("not set up yet")', async () => {

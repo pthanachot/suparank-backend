@@ -336,6 +336,19 @@ function requirePermission(resource, action) {
 //                      set up still gets FEATURE_NOT_READY ("not set up yet").
 //
 
+/** True when the user owns the org or is an active, unlocked member. Never throws. */
+async function callerInOrg(userId, orgId) {
+  try {
+    if (!userId || !orgId || !require('mongoose').isValidObjectId(orgId)) return false;
+    const org = await Organization.findById(orgId).select('ownerId').lean();
+    if (!org) return false;
+    if (org.ownerId && String(org.ownerId) === String(userId)) return true;
+    return !!(await OrgMember.findMembershipByOrg(orgId, userId).select('_id').lean());
+  } catch {
+    return false;
+  }
+}
+
 function requireFeature(featureKey, { readiness: readinessMode = 'entry' } = {}) {
   if (readinessMode !== 'entry' && readinessMode !== 'manage') {
     throw new Error(`requireFeature: unknown readiness mode "${readinessMode}"`);
@@ -366,8 +379,14 @@ function requireFeature(featureKey, { readiness: readinessMode = 'entry' } = {})
       if (featureReadiness.hasRequirements(featureKey)) {
         const { ready } = await featureReadiness.readiness(featureKey);
         if (!ready) {
+          // Security review: the setup lookup runs only for a caller who
+          // belongs to the org (owner or active member). Anyone else gets
+          // the same answer as an org with nothing set up, so the route is
+          // no existence check on other orgs' domains or Connect accounts.
+          const orgId = req.params && req.params.orgId;
           const keepManaging = readinessMode === 'manage'
-            && await featureReadiness.hasExistingSetup(featureKey, req.params && req.params.orgId);
+            && await callerInOrg(req.user && req.user.userId, orgId)
+            && await featureReadiness.hasExistingSetup(featureKey, orgId);
           if (!keepManaging) return res.status(404).json({ ...featureReadiness.NOT_READY_BODY });
         }
       }

@@ -94,13 +94,35 @@ function secret() {
   return String(process.env.TURNSTILE_SECRET_KEY || '').trim();
 }
 
-/** Is a Turnstile secret configured on this backend? (switchon readiness reads it.) */
-function isTurnstileConfigured() {
-  return secret() !== '';
-}
-
 function isProduction() {
   return process.env.NODE_ENV === 'production';
+}
+
+let warnedTestSecret = false;
+
+/**
+ * Security review: one of Cloudflare's dummy TEST secrets in production
+ * (copied from staging). It accepts any token, the public dummy one too, so
+ * the bot gate would be off for signup and the paid tools with no log line.
+ * Treated as not configured there (tools paused, signup logged), logged once
+ * and shown on /health (turnstileTestSecretInProduction).
+ */
+function testSecretInProduction() {
+  return isProduction() && TEST_SECRET_RE.test(secret());
+}
+
+/** Is a Turnstile secret configured on this backend? (switchon readiness reads it.) */
+function isTurnstileConfigured() {
+  if (secret() === '') return false;
+  if (testSecretInProduction()) {
+    if (!warnedTestSecret) {
+      warnedTestSecret = true;
+      console.error('[turnstile] TURNSTILE_SECRET_KEY is a Cloudflare TEST secret in production: treated as '
+        + 'not configured (paid free tools paused, signup without the bot check). Set the real secret.');
+    }
+    return false;
+  }
+  return true;
 }
 
 function timeoutMs() {
@@ -249,6 +271,7 @@ function _resetForTests() {
   lastMismatchAt = 0;
   lastMismatchLogAt = 0;
   warnedUnconfigured = false;
+  warnedTestSecret = false;
 }
 
-module.exports = { requireTurnstile, isTurnstileConfigured, turnstileFrontendMismatchSeen, _resetForTests };
+module.exports = { requireTurnstile, isTurnstileConfigured, testSecretInProduction, turnstileFrontendMismatchSeen, _resetForTests };

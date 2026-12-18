@@ -25,6 +25,45 @@ Env vars are optional overrides only.
 
 ---
 
+## Before the release deploy (production still on the TEST key)
+
+Production runs a TEST Stripe key until the live cutover. Do these BEFORE deploying this release:
+
+1. **Test-mode platform endpoint**: in the Stripe TEST dashboard, add these events to the
+   production platform endpoint (`https://<api-host>/api/billing/webhooks`), or trial-ending
+   emails, pack refund clawback, refund rows, dispute holds and early-fraud handling never run:
+   `checkout.session.async_payment_succeeded`, `customer.subscription.trial_will_end`,
+   `charge.refunded`, `charge.dispute.created`, `charge.dispute.closed`,
+   `radar.early_fraud_warning.created`.
+2. **Customer portal**: the backend now creates and uses its own portal configuration
+   (metadata `suparank_portal=v2`, plan switching OFF; card update, invoices, customer details and
+   cancel ON) on every portal session. No portal opens on the Dashboard default. Still turn off
+   "Customers can switch plans" in the test portal default (belt and braces). To use a
+   configuration you made yourself, set `STRIPE_PORTAL_CONFIGURATION_ID`.
+3. **Who may pay on the test key**: in production on a TEST key, checkout, credit packs, extra
+   clients, extra seats and upgrades answer 503 `BILLING_TEST_MODE` ("Checkout is not open yet").
+   Allow your QA accounts with `BILLING_TEST_CHECKOUT_ALLOWLIST=you@example.com,<orgId>,...`
+   (`*` lifts the guard for everyone: do not). A live key lifts it by itself.
+4. **LLM Scraper switched off until the billed smoke passes** (owner actions O1/O2: DataForSEO
+   AI Optimization access and balance). Set `TRACKER_SCRAPER_ENGINES=off` (backend) and
+   `AISEARCH_GEMINI_SOURCE=api` (SEO engine). Run the approved smoke
+   (`SMOKE=1 node scripts/smokeVendors.js`, about $0.008) to save real fixtures, then unset both.
+   (The SEO engine now rests the scraper after 3 billed-empty answers in a row, so a changed
+   response shape no longer pays scraper + API on every call.)
+5. **Tier names and tracker data**: run `node src/scripts/configTiers.js` (syncTiers) so the Pro
+   display name and the launch numbers land in `TierConfig`. Run
+   `node src/scripts/migrateActivePromptCap.js --apply` BEFORE
+   `node scripts/migrations/2026-12-tracker2-engine-state.js --apply` (the other order leaves
+   Standard orgs' clamped Weekly prompts with Daily-era engine phases; the scan engine now
+   realigns them on their next answer, this order avoids the extra scan days).
+6. **Other new env** (all optional): `SIGNUP_HASH_SECRET` (set it: without it the signup hashes
+   use a key derived from the token secret, and rotating that secret breaks repeat matching),
+   `AUTOCOMPLETE_DAILY_CAP` (default 2000 ghost-text calls per user per day, 0 = off),
+   `TRIAL_CARD_GUARD_TEST=on` (run the trial card-fingerprint guard on a test key; off by default
+   because test card 4242 has one fingerprint). Make sure `TURNSTILE_SECRET_KEY` is the REAL
+   secret: a Cloudflare dummy test secret counts as not configured in production
+   (`/health` turnstileTestSecretInProduction).
+
 ## 0. Prerequisites — your side (Stripe Dashboard)
 
 1. **Activate the Stripe account** for live payments: business details, bank account,
@@ -60,7 +99,8 @@ Add **two** endpoints (both must exist; each has its own signing secret):
    `customer.subscription.created`, `customer.subscription.updated`,
    `customer.subscription.deleted`, `customer.subscription.trial_will_end`,
    `invoice.payment_succeeded`, `invoice.payment_failed`,
-   `charge.refunded`, `charge.dispute.created`, `radar.early_fraud_warning.created`.
+   `charge.refunded`, `charge.dispute.created`, `charge.dispute.closed`,
+   `radar.early_fraud_warning.created`.
    → copy its signing secret to **`STRIPE_WEBHOOK_SECRET`**.
 2. **Connect** (SaaS mode; keep even if dark): `https://<api-host>/api/billing/connect-webhooks`
    - Create it as a **Connect** endpoint ("Events on connected accounts"), not an account
@@ -74,7 +114,9 @@ Add **two** endpoints (both must exist; each has its own signing secret):
 
 ## 3. Customer portal, Radar
 
-- **Customer portal** (Settings → Billing → Customer portal): turn **off** "Customers can switch
+- **Customer portal**: the backend finds or creates its own live configuration at the first
+  portal session (plan switching off), so nothing is required here. Belt and braces: in Settings →
+  Billing → Customer portal, also turn **off** "Customers can switch
   plans". Every plan change happens in the app (`POST /api/billing/change-plan`), which charges
   first and applies the change only once paid; the app no longer opens Stripe's plan picker
   (`flow: subscription_update` answers 409 `USE_CHANGE_PLAN`). If you keep switching on, list
@@ -142,6 +184,15 @@ price catalog was not ready yet: Stripe retries) and re-run `verifyStripePrices`
 - **Agency yearly** is not sold. Old Agency yearly subscriptions keep their plan.
 - **Founding offer**: the first 50 Agency subscriptions get a `FoundingSlot` and a 24-month
   `Subscription.foundingLock`. Leave them out of any future price migration until `lockedUntil`.
+- **Test-mode leftovers at the live cutover.** Founding slots, trial markers, trial card
+  fingerprints and subscriptions now carry their Stripe mode: on a live key, test-mode rows never
+  use up the 50 founding spots or refuse a real trial, and a live founding claim replaces the org's
+  test claim. Cleanup is still tidy: after the cutover, delete `FoundingSlot` and
+  `TrialFingerprint` rows whose `livemode` is not true, set `trialUsedAt: null` on users and orgs
+  whose `trialUsedLive` is not true, and clear `foundingLock` on test-mode subscriptions.
+- **A plan moved to an unsold price** (a portal or Dashboard change to a v4.1 or closed price)
+  that raises the tier keeps the previous plan and grants no credits until a human reviews the
+  `plan_change_to_unsold_price` alert (`held: true`).
 - **API version — pinned everywhere** to `2026-02-25.clover` (`src/config/stripeApiVersion.js`).
 
 ## Rollback
@@ -149,3 +200,19 @@ price catalog was not ready yet: Stripe retries) and re-run `verifyStripePrices`
 Revert `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_CONNECT_WEBHOOK_SECRET` to their
 test values and redeploy. In test mode the backend resolves (or creates) the v2 test prices by
 lookup key. Test-mode subscriptions are unaffected by live-mode objects.
+
+### Rolling the CODE back below this release (pre-release backend e574639)
+
+1. **v2 prices on the old backend.** It maps only env or hardcoded price ids: a
+   `checkout.session.completed` for a v2 price is logged "Unknown price ID", acknowledged, and the
+   subscription is lost. BEFORE rolling back, set `STRIPE_{STANDARD,PRO}_{MONTHLY,YEARLY}_PRICE_ID`,
+   `STRIPE_AGENCY_MONTHLY_PRICE_ID` and the two monthly seat price vars to the v2 ids stored in the
+   `stripepricecatalogs` document for the current mode (`prices.<key>.priceId`).
+2. **Tracker prompts.** The old code does not know the plan clamp: resume prompts with
+   `pausedBy: 'plan'` (`active: true, pausedBy: null`) and restore `frequency: 'Daily'` where
+   `cadenceBeforeClamp` is `'Daily'`.
+3. **Writing engine.** Roll it back only with `MODEL_WRITER` set to a live model: the pre-release
+   default `google/gemini-2.5-flash` is retired.
+4. **Article counters.** Paid article counts now live on billing-cycle keys (`cYYYY-MM-DD`). The
+   old code reads calendar keys (`YYYY-MM`), so a rollback gives paid orgs a fresh count for the
+   rest of the month (no data loss; it only under-counts once).

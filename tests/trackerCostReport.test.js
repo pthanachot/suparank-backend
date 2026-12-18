@@ -249,3 +249,23 @@ test('loadRows: matches tracker rows with a run id in the window and groups per 
   assert.equal(out[0].platform, 'gemini');
   near(out[0].costUsd, 0.04);
 });
+
+test('Tracker 2.0 (T4): a run that carried engines (askedCount < platformCount) is never a full refresh', () => {
+  const carriedRun = (runId, promptId) => refreshRows({ runId, promptId, engines: { chatgpt: 0.012, gemini: 0.036 }, platformCount: 4 })
+    .map((row) => ({ ...row, askedCount: 2 }));
+  const fullRun = (runId, promptId) => refreshRows({ runId, promptId, platformCount: 4 }).map((row) => ({ ...row, askedCount: 4 }));
+  const units = r.foldUnits([...carriedRun('c1', 'p1'), ...fullRun('f1', 'p1'), ...refreshRows({ runId: 'old', promptId: 'p1' })]);
+  const byRun = (id) => units.find((u) => u.runId === id);
+  assert.equal(byRun('c1').carried, true);
+  assert.equal(byRun('c1').full, false, 'both asked engines searched, but two were carried');
+  assert.equal(byRun('f1').carried, false);
+  assert.equal(byRun('f1').full, true);
+  assert.equal(byRun('old').carried, false, 'rows from before askedCount read as before');
+  assert.equal(byRun('old').full, true);
+  const sum = r.summarize(units);
+  assert.equal(sum.refreshes.scheduledFull.n, 2);
+  assert.equal(sum.refreshes.scheduledCarried.n, 1);
+  near(sum.refreshes.scheduledCarried.p50, 0.012 + 0.036 + 0.002);
+  assert.ok(sum.warnings.some((w) => /asked only some engines/.test(w)));
+  assert.equal(sum.warnings.some((w) => /are partial/.test(w)), false, 'a carried run is not a failed (partial) refresh');
+});

@@ -173,6 +173,20 @@ describe('carried entries (pure)', () => {
     }
   });
 
+  it('review fix: a pair whose interval is longer than 14 days keeps its carry until its next ask (maxAgeDaysOf)', async () => {
+    const now = new Date(Date.UTC(2026, 11, 20));
+    const promptId = oid();
+    const src = scanDoc({ at: new Date(now.getTime() - 20 * DAY), results: [{ promptId, platforms: [answer('claude')] }] });
+    const Scan = { find: () => ({ select: () => ({ lean: async () => [src] }), sort: () => ({ limit: () => ({ select: () => ({ lean: async () => [src] }) }) }) }) };
+    const prompts = [{ _id: promptId, frequency: 'Daily', engineState: { claude: { lastScanId: src._id } } }];
+    const plan = new Map([[String(promptId), { carry: ['claude'] }]]);
+    const base = { trackerId: oid(), prompts, plan, now, engineStateOf: cadence.engineStateOf, Scan };
+    const dropped = await carry.loadCarriedEntries(base);
+    assert.equal(dropped.size, 0, '20 days > the 14-day default');
+    const kept = await carry.loadCarriedEntries({ ...base, maxAgeDaysOf: (p, e) => cadence.carryMaxAgeDaysFor(p, e, { minFrequency: 'Monthly' }) });
+    assert.equal(kept.get(String(promptId)).length, 1, 'a Monthly cadence keeps it (37 days)');
+  });
+
   it('appendCarried never duplicates an engine the run asked', () => {
     const pid = oid();
     const results = [{ promptId: pid, platforms: [answer('chatgpt')] }];
@@ -276,6 +290,50 @@ describe('readers: a carried day reads the same as a fresh day with the same ans
     const day3Changes = computeChanges(day3, w.carried2, [day3, w.carried2, w.day1], opts);
     assert.ok(day3Changes.some((c) => c.platformId === 'perplexity' && c.type === 'lost'), 'lost mention on Perplexity');
     assert.equal(day3Changes.some((c) => c.platformId === 'chatgpt'), false, 'the carried ChatGPT answer is no change');
+  });
+
+  it('review fix: range changes: a carried end answer whose source is inside the range is compared (not skipped)', () => {
+    // start: Perplexity mentioned (fresh). mid: Perplexity asked, not mentioned.
+    // end: Perplexity carried from mid. The range start..end lost the mention.
+    const promptId = oid();
+    const P = 'best ai visibility tool';
+    const t0 = new Date(Date.UTC(2026, 11, 1, 3, 0));
+    const start = scanDoc({ at: t0, results: [{ promptId, prompt: P, platforms: [answer('chatgpt'), answer('perplexity')] }] });
+    const mid = scanDoc({ at: new Date(t0.getTime() + 2 * DAY), results: [{ promptId, prompt: P, platforms: [answer('chatgpt'), answer('perplexity', { mentioned: false, cited: false })] }] });
+    const end = scanDoc({ at: new Date(t0.getTime() + 4 * DAY), results: [{ promptId, prompt: P, platforms: [
+      answer('chatgpt'), carry.composeCarriedEntry(mid.results[0].platforms[1], mid),
+    ] }] });
+    view.normalizeScansInPlace([start, mid, end], ownBrand);
+    const history = [end, mid, start];
+    const active = new Set([String(promptId)]);
+    const startView = buildEffectiveScan(history, active, ownBrand, [], { atOrBefore: start.completedAt });
+    const endView = buildEffectiveScan(history, active, ownBrand, []);
+    const opts = { activeIds: active, ownBrand, domain: DOMAIN, totals: false };
+    // As getRangeChanges calls it: views (no _id), the history as sources.
+    const ranged = computeChanges(
+      { results: endView.results, completedAt: end.completedAt },
+      { results: startView.results, completedAt: start.completedAt },
+      null, { ...opts, sourceScans: history },
+    );
+    assert.ok(ranged.some((c) => c.platformId === 'perplexity' && c.type === 'lost'), 'lost mention on Perplexity over the range');
+    // Day to day (end vs mid): the same answer again, no change.
+    const dayToDay = computeChanges(end, mid, history, opts);
+    assert.deepEqual(dayToDay.filter((c) => c.platformId === 'perplexity'), []);
+    // Unknown previous source (no sources given): no change, as before.
+    const unknown = computeChanges(
+      { results: endView.results, completedAt: end.completedAt },
+      { results: startView.results, completedAt: start.completedAt },
+      null, opts,
+    );
+    assert.deepEqual(unknown.filter((c) => c.platformId === 'perplexity'), []);
+  });
+
+  it('review fix: scan email rows leave carried answers out', () => {
+    const w = worlds();
+    const { withoutCarried } = aiTrackerController.__test;
+    const r = withoutCarried(w.carried2.results[0]);
+    assert.deepEqual(r.platforms.map((p) => p.platformId), ['chatgpt']);
+    assert.equal(w.carried2.results[0].platforms.length, 2, 'the stored result is not changed');
   });
 
   it('a carried noAnswer stays "no AI answer" (not a measured answer)', () => {
@@ -403,18 +461,78 @@ describe('executeScan: scheduled scan asks only the due engines', () => {
     assert.equal(t.scanStatus, 'ready');
   });
 
-  it('every asked engine failed: not delivered (scan failed, nothing advanced) although Perplexity was carried', { timeout: 60_000 }, async () => {
+  it('every asked engine failed: not delivered (scan failed, not billed), the monitor stays ready (Perplexity carried); a 401 waits the interval', { timeout: 60_000 }, async () => {
     const { tracker } = await seedMonitor();
-    const { prompt, src } = await seedDailyPrompt(tracker);
+    const { prompt, src, chatAnchor } = await seedDailyPrompt(tracker);
     vendors({ chatgptFails: true });
     await aiTrackerController.executeScan(tracker._id, null, { trigger: 'cron' });
     const scan = await AiTrackerScan.findOne({ trackerId: tracker._id, _id: { $ne: src._id } }).lean();
-    assert.equal(scan.status, 'failed', 'carried answers alone are no delivery');
+    assert.equal(scan.status, 'failed', 'carried answers alone are no delivery (kept out of history)');
     const t = await AiTracker.findById(tracker._id).lean();
-    assert.equal(t.scanStatus, 'failed');
+    // Review fix: the view is unchanged (every prompt still holds its carried
+    // answers): no failure state and no banner.
+    assert.equal(t.scanStatus, 'ready');
+    assert.equal(t.scanError, null);
     const p = await AiTrackerPrompt.findById(prompt._id).lean();
-    assert.equal(p.engineState.chatgpt.lastScannedAt.getTime(), prompt.engineState.get('chatgpt').lastScannedAt.getTime(), 'ChatGPT stays due');
+    // 401 is a no-retry error (err.noRetry): stored on the entry, and the
+    // engine waits its interval (one day for a Daily ChatGPT) instead of a retry.
+    assert.equal(scan.results[0].platforms.find((x) => x.platformId === 'chatgpt').errorNoRetry, true);
+    assert.equal(p.engineState.chatgpt.lastScannedAt.getTime(), chatAnchor.getTime() + DAY, 'no-retry: the full interval');
+    assert.equal(p.engineState.chatgpt.failedAsks, 0);
+    assert.equal(String(p.engineState.chatgpt.lastScanId), String(src._id), 'pointer kept');
     assert.equal(p.lastScannedAt.getTime(), prompt.lastScannedAt.getTime());
+  });
+
+  it('review fix: Weekly monitor, Perplexity failing three days in a row: monitor stays ready, ChatGPT carried, Perplexity retried twice then waits a week', { timeout: 120_000 }, async () => {
+    const { tracker } = await seedMonitor();
+    const now = Date.now();
+    const promptId = oid();
+    const src = await seedSourceScan(tracker._id, promptId, new Date(now - DAY));
+    const pplxAnchor = new Date(now - 7 * DAY - HOUR); // due now
+    const chatAnchor = new Date(now - DAY - HOUR); // asked yesterday: due in 6 days
+    await AiTrackerPrompt.create({
+      _id: promptId, trackerId: tracker._id, prompt: 'carry prompt', models: ['chatgpt', 'perplexity'], frequency: 'Weekly', active: true,
+      lastScannedAt: chatAnchor,
+      engineState: {
+        chatgpt: { lastScannedAt: chatAnchor, lastAnsweredAt: src.completedAt, lastScanId: src._id },
+        perplexity: { lastScannedAt: pplxAnchor, lastAnsweredAt: new Date(now - 8 * DAY), lastScanId: src._id },
+      },
+    });
+    const pplxDown = () => vendorMock.script({
+      chatgpt: [{ ...vendorMock.jsonReply(chatgptFixture), repeat: true }],
+      perplexity: [{ status: 500, text: 'upstream down', repeat: true }],
+      kimi: [{ ...vendorMock.jsonReply(kimiFixture), repeat: true }],
+    });
+
+    for (let day = 1; day <= 3; day++) {
+      pplxDown();
+      await aiTrackerController.executeScan(tracker._id, null, { trigger: 'cron' });
+      assert.equal(callsTo('chatgpt'), 0, `day ${day}: ChatGPT not due, carried`);
+      assert.ok(callsTo('perplexity') >= 1, `day ${day}: Perplexity asked`);
+      const t = await AiTracker.findById(tracker._id).lean();
+      assert.equal(t.scanStatus, 'ready', `day ${day}: monitor stays ready`);
+      assert.equal(t.scanError, null, `day ${day}: no banner`);
+      const p = await AiTrackerPrompt.findById(promptId).lean();
+      assert.equal(String(p.engineState.perplexity.lastScanId), String(src._id), 'carry pointer kept');
+      assert.equal(p.engineState.chatgpt.lastScannedAt.getTime(), chatAnchor.getTime() - (day - 1) * DAY, 'ChatGPT anchor untouched');
+      if (day < 3) {
+        assert.equal(p.engineState.perplexity.failedAsks, day);
+        assert.ok(t.nextScanAt.getTime() <= Date.now(), `day ${day}: Perplexity retried at the next daily tick`);
+      } else {
+        assert.equal(p.engineState.perplexity.failedAsks, 0, 'third failure: count reset');
+        const pplxDue = p.engineState.perplexity.lastScannedAt.getTime() + 7 * DAY;
+        assert.ok(pplxDue > Date.now() + 3 * DAY, 'third failure: Perplexity waits its interval (no more daily asks)');
+        assert.ok(t.nextScanAt.getTime() > Date.now(), 'nothing due now: nextScanAt in the future');
+      }
+      // "The next day": move every stored date one day back.
+      await AiTrackerPrompt.updateOne({ _id: promptId }, { $set: {
+        'engineState.perplexity.lastScannedAt': new Date(p.engineState.perplexity.lastScannedAt.getTime() - DAY),
+        'engineState.chatgpt.lastScannedAt': new Date(p.engineState.chatgpt.lastScannedAt.getTime() - DAY),
+      } });
+      await AiTracker.updateOne({ _id: tracker._id }, { $set: { scanStatus: 'ready', currentScanId: null } });
+    }
+    const failed = await AiTrackerScan.countDocuments({ trackerId: tracker._id, status: 'failed' });
+    assert.equal(failed, 3, 'every run kept out of history');
   });
 
   it('a carried answer older than 14 days is dropped', { timeout: 60_000 }, async () => {
@@ -507,6 +625,49 @@ describe('carried answers in views and series', () => {
     assert.equal(lean.results[0].platforms[1].carried, true);
     assert.equal(lean.results[0].platforms[1].aiResponse, 'The weekly Perplexity answer.');
     assert.ok(lean.results[0].platforms[0].aiResponse.includes('SupaRank'), 'fresh text patched as before');
+  });
+
+  it('review fix: patchCarriedAnswers reuses a loaded source scan and reads only the wanted pairs of the others', { timeout: 60_000 }, async () => {
+    const { tracker } = await seedMonitor();
+    const [pa, pb, pc] = [oid(), oid(), oid()];
+    const mk = (at, rows) => AiTrackerScan.create({
+      trackerId: tracker._id, startedAt: at, completedAt: at, status: 'ready', trigger: 'cron',
+      results: rows.map(([promptId, text]) => ({ promptId, prompt: 'p', platforms: [answer('chatgpt'), { ...answer('perplexity'), aiResponse: text }] })),
+    });
+    const s1 = await mk(new Date(Date.now() - 3 * DAY), [[pa, 'A from s1'], [pb, 'B from s1'], [pc, 'C from s1']]);
+    const s2 = await mk(new Date(Date.now() - 2 * DAY), [[pa, 'A from s2'], [pb, 'B from s2']]);
+    const lean1 = await AiTrackerScan.findById(s1._id).lean();
+    const lean2 = await AiTrackerScan.findById(s2._id).lean();
+    const day = {
+      _id: oid(),
+      results: [
+        { promptId: pa, platforms: [carry.composeCarriedEntry(lean1.results[0].platforms[1], lean1)] },
+        { promptId: pb, platforms: [carry.composeCarriedEntry(lean2.results[1].platforms[1], lean2)] },
+      ],
+    };
+    let aggregates = 0;
+    const Scan = {
+      aggregate: (pipeline) => { aggregates++; return AiTrackerScan.aggregate(pipeline); },
+    };
+    // s2 is loaded with its text: used as is; s1 is read for prompt A only.
+    const n = await carry.patchCarriedAnswers([day], { Scan, sources: [lean2] });
+    assert.equal(n, 2);
+    assert.equal(day.results[0].platforms[0].aiResponse, 'A from s1');
+    assert.equal(day.results[1].platforms[0].aiResponse, 'B from s2');
+    assert.equal(aggregates, 1, 'one read for the sources not loaded');
+    const rows = await AiTrackerScan.aggregate([
+      { $match: { _id: s1._id } },
+      { $project: { 'results.promptId': 1, 'results.platforms.platformId': 1, 'results.platforms.carried': 1, 'results.platforms.aiResponse': 1 } },
+      { $unwind: '$results' },
+      { $match: { $or: [{ _id: s1._id, 'results.promptId': { $in: [pa] } }] } },
+    ]);
+    assert.equal(rows.length, 1, 'the read keeps the wanted prompt only');
+    // Everything loaded: no read at all.
+    const again = { _id: oid(), results: [{ promptId: pb, platforms: [carry.composeCarriedEntry(lean2.results[1].platforms[1], lean2)] }] };
+    aggregates = 0;
+    await carry.patchCarriedAnswers([again], { Scan, sources: [lean2] });
+    assert.equal(again.results[0].platforms[0].aiResponse, 'B from s2');
+    assert.equal(aggregates, 0);
   });
 
   it('per-day series: a carried day reads like a fresh day; a day with only carried answers is a gap', { timeout: 60_000 }, async () => {

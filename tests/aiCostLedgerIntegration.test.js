@@ -468,6 +468,46 @@ test('runScan: a multi-prompt scan books every row under its own prompt (no spli
   assert.equal(ctx.promptId, null, 'the caller ctx is not mutated');
 });
 
+test('runScan (Tracker 2.0, T4): carried engines stay in platformCount; askedCount = the engines asked', async () => {
+  process.env.CHATGPT_API_KEY = '';
+  process.env.PERPLEXITY_API_KEY = '';
+  process.env.ANTHROPIC_API_KEY = 'test'; // claude can run, but this run carries it (not asked)
+  process.env.OPENROUTER_API_KEY = '';
+  process.env.GEMINI_API_KEY = 'test';
+  global.fetch = async (url) => {
+    const u = String(url);
+    const jsonRes = (obj) => ({ ok: true, status: 200, json: async () => obj, text: async () => '', headers: { get: () => null } });
+    if (u.includes('generativelanguage')) {
+      return jsonRes({
+        candidates: [{ content: { parts: [{ text: '{"mentioned":true,"brandRanking":[]}' }] } }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+      });
+    }
+    throw new Error(`unexpected fetch in test: ${u}`);
+  };
+  const ctx = {
+    organizationId: 'org1', workspaceId: 'ws1', userId: null, tier: 'agency', trackerId: 't1',
+    runId: 'scan-3', trigger: 'cron', promptId: null, promptCount: 1, platformCount: 2,
+  };
+  await runScan({ domain: 'x.com', defaultModels: ['gemini', 'claude'] }, [{ _id: 'p1', prompt: 'q' }], [], async () => {}, ctx,
+    { plan: new Map([['p1', ['gemini']]]) });
+  await settle();
+  assert.ok(rows.length >= 1);
+  for (const r of rows) {
+    assert.equal(r.metadata.platformCount, 2, 'the gate still counts every engine the prompt runs on');
+    assert.equal(r.metadata.askedCount, 1);
+  }
+  const report = require('../src/services/trackerCostReport');
+  const units = report.foldUnits(rows.map((r) => ({
+    runId: r.runId, promptId: r.promptId, platform: r.metadata.platform, engine: r.metadata.engine, step: r.metadata.step,
+    costUsd: r.costUsd, rows: 1, trigger: r.metadata.trigger, promptCount: r.metadata.promptCount,
+    platformCount: r.metadata.platformCount, askedCount: r.metadata.askedCount, at: new Date(), models: [r.model],
+  })));
+  assert.equal(units.length, 1);
+  assert.equal(units[0].carried, true);
+  assert.equal(units[0].full, false, 'a carried run is not a full refresh');
+});
+
 test('runScan: no ctx (legacy/test callers) → scan works, nothing recorded', async () => {
   process.env.CHATGPT_API_KEY = '';
   process.env.PERPLEXITY_API_KEY = '';

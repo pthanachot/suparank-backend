@@ -15,6 +15,11 @@
  *    produced at least one search row (metadata.platformCount engines: the
  *    monitor's engines that have a key and are switched on, narrowed by the
  *    prompt's own engine list).
+ *  - carried unit (Tracker 2.0, T4): the run asked fewer engines than the
+ *    prompt runs on (metadata.askedCount < platformCount: Claude/Perplexity
+ *    carried between their weekly asks). Never 'full', so the gate keeps
+ *    measuring one refresh on every engine; its per-run cost is reported on
+ *    its own (refreshes.scheduledCarried).
  *  - scheduled = trigger 'cron'. Manual = everything else (manual, single,
  *    refresh_all). The gate counts scheduled full refreshes only.
  *
@@ -124,6 +129,7 @@ async function loadRows({ since, until = new Date(), orgId = null, trackerId = n
         trigger: { $first: '$metadata.trigger' },
         promptCount: { $max: '$metadata.promptCount' },
         platformCount: { $max: '$metadata.platformCount' },
+        askedCount: { $max: '$metadata.askedCount' },
         at: { $min: '$createdAt' },
         models: { $addToSet: '$model' },
       },
@@ -140,6 +146,7 @@ function emptyUnit(runId, promptId, base, split) {
     trigger: base.trigger || null,
     at: base.at || null,
     platformCount: base.platformCount || 0,
+    askedCount: Number.isFinite(base.askedCount) ? base.askedCount : null,
     costUsd: 0,
     feeUsd: 0,
     tokenCostUsd: 0,
@@ -168,6 +175,7 @@ function addTo(unit, row, share) {
   if (!unit.trigger && row.trigger) unit.trigger = row.trigger;
   if (!unit.trackerId && row.trackerId) unit.trackerId = row.trackerId;
   if ((row.platformCount || 0) > unit.platformCount) unit.platformCount = row.platformCount;
+  if (Number.isFinite(row.askedCount) && (unit.askedCount == null || row.askedCount > unit.askedCount)) unit.askedCount = row.askedCount;
 }
 
 /**
@@ -207,7 +215,9 @@ function foldUnits(rows) {
     for (const u of runUnits.values()) units.push(u);
   }
   for (const u of units) {
-    u.full = u.platformCount > 0 && u.searchPlatforms.size >= u.platformCount;
+    // Tracker 2.0 (T4): a run that carried some engines is not a full refresh.
+    u.carried = Number.isFinite(u.askedCount) && u.askedCount < u.platformCount;
+    u.full = !u.carried && u.platformCount > 0 && u.searchPlatforms.size >= u.platformCount;
     u.searchPlatformCount = u.searchPlatforms.size;
     delete u.searchPlatforms;
     for (const p of Object.values(u.platforms)) p.models = [...p.models];
@@ -298,7 +308,9 @@ function summarize(units, { since = null, until = null, gate = gateConfig() } = 
   if (splitUnits) warnings.push(`${splitUnits} of ${units.length} refreshes were split evenly from scan totals (no per-prompt ledger rows), so their spread is flattened. The gate and the cost guard leave them out.`);
   // Why the gate can stay INSUFFICIENT on a busy monitor: a refresh is full
   // only when every engine it was asked on booked a search row.
-  const partialScheduled = scheduled.length - scheduledFull.length;
+  const carriedScheduled = scheduled.filter((u) => u.carried);
+  if (carriedScheduled.length) warnings.push(`${carriedScheduled.length} of ${scheduled.length} scheduled refreshes asked only some engines (per-engine cadence: the others were carried). The gate counts refreshes on every engine only; their per-run cost is under refreshes.scheduledCarried.`);
+  const partialScheduled = scheduled.length - scheduledFull.length - carriedScheduled.length;
   if (partialScheduled) warnings.push(`${partialScheduled} of ${scheduled.length} scheduled refreshes are partial: an engine it was asked on booked no answer (the call failed). The gate counts full refreshes only.`);
   if (total > 0 && estimated / total > 0.05) warnings.push(`Assumed vendor fees are ${Math.round((estimated / total) * 100)}% of this cost.`);
   return {
@@ -311,6 +323,7 @@ function summarize(units, { since = null, until = null, gate = gateConfig() } = 
       full: stats(units.filter((u) => u.full).map((u) => u.costUsd)),
       scheduled: stats(scheduled.map((u) => u.costUsd)),
       scheduledFull: stats(scheduledFull.map((u) => u.costUsd)),
+      scheduledCarried: stats(carriedScheduled.map((u) => u.costUsd)),
       manual: stats(manual.map((u) => u.costUsd)),
       manualFull: stats(manual.filter((u) => u.full).map((u) => u.costUsd)),
     },

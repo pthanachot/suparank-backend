@@ -1107,6 +1107,26 @@ function countChangeText(from, to) {
 }
 
 /**
+ * Tracker 2.0 (T4): true when the carried answer `plat` is the previous
+ * result's answer of that engine again: the previous entry's source (its own
+ * carriedFrom, or the scan holding it when fresh) is the carried source. With
+ * no previous entry for the engine, true unless the carried answer was given
+ * after the previous result's scan. `scanOfResult`: result → its scan.
+ */
+function carriedSameAsBefore(plat, prevResult, scanOfResult) {
+  const from = plat && plat.carriedFrom;
+  if (!from || !from.scanId) return true;
+  const prevScan = scanOfResult.get(prevResult) || null;
+  const prevPlat = (prevResult.platforms || []).find((pp) => pp.platformId === plat.platformId);
+  if (!prevPlat) {
+    if (!prevScan || !prevScan.completedAt || !from.answeredAt) return true;
+    return new Date(from.answeredAt) <= new Date(prevScan.completedAt);
+  }
+  const prevSource = prevPlat.carried ? prevPlat.carriedFrom?.scanId : prevScan?._id;
+  return !prevSource || String(prevSource) === String(from.scanId);
+}
+
+/**
  * The changes between each prompt's current answer and its previous
  * delivered answer, per engine. Retest 3 (T1, D-T1):
  *  - Own-brand items come first (`own: true`): mention gained or lost, rank
@@ -1152,7 +1172,7 @@ function countChangeText(from, to) {
 function computeChanges(latestScan, previousScan, carryScans, {
   activeIds = null, hiddenNames = [], competitorMoves = true, refreshedIds = null,
   ownBrand = null, brandName = null, resolveName = null, domain = null, totalsScan = null,
-  totals = true,
+  totals = true, sourceScans = null,
 } = {}) {
   if (!latestScan) return [];
   // The scan whose stored competitorResults are the latest totals (trace
@@ -1178,6 +1198,15 @@ function computeChanges(latestScan, previousScan, carryScans, {
   // result, which hid real changes.
   const prevMap = previousResultMap(latestScan, previousScan, carryScans, refreshedIds);
   if (!prevMap) return [];
+  // Tracker 2.0 (T4): the scan each previous result belongs to, so a carried
+  // current answer is matched with the previous answer's SOURCE (below).
+  // `sourceScans` (optional): the scans a caller's own views were built from
+  // (getRangeChanges' history).
+  const scanOfResult = new WeakMap();
+  for (const sc of [previousScan, ...(Array.isArray(carryScans) ? carryScans : []), ...(Array.isArray(sourceScans) ? sourceScans : [])]) {
+    if (!sc || !sc._id) continue;
+    for (const r of sc.results || []) if (r && typeof r === 'object') scanOfResult.set(r, sc);
+  }
 
   const ownItems = [];
   const moveItems = [];
@@ -1217,10 +1246,14 @@ function computeChanges(latestScan, previousScan, carryScans, {
     };
 
     for (const plat of (result.platforms || [])) {
-      // Tracker 2.0 (T4): a carried answer (the engine was not asked on this
-      // run) is the engine's earlier answer again, never a change. The day it
-      // is asked again, its fresh answer is compared with this copy.
-      if (plat.carried) continue;
+      // Tracker 2.0 (T4, tracker2.md 4.6.3): a carried answer (the engine was
+      // not asked on this run) is no change when the previous answer has the
+      // same source (the same answer again: day to day, always). Over a range
+      // whose end carries an answer given INSIDE the range, the sources differ
+      // and it is compared like a fresh answer. Unknown previous source: no
+      // change (as before). The day the engine is asked again, its fresh
+      // answer is compared with the carried copy.
+      if (plat.carried && carriedSameAsBefore(plat, prevResult, scanOfResult)) continue;
       const prevPlat = (prevResult.platforms || []).find((pp) => pp.platformId === plat.platformId);
       const m = platMeta(plat);
       const item = (fields) => ({ ...fields, ...base, ...m });
@@ -2185,6 +2218,9 @@ function tracker2Cadence(tracker, { scanStart, timeScale = 1, toleranceMs = 0, s
         try {
           carry = await trackerCarry.loadCarriedEntries({
             trackerId, prompts, plan, now: scanStart, timeScale, engineStateOf: trackerCadence.engineStateOf,
+            // Never drop a carry before the pair's next planned ask (a floor
+            // or cost-guard cadence longer than the 14-day max age).
+            maxAgeDaysOf: (p, e) => trackerCadence.carryMaxAgeDaysFor(viewOf(p), e, { minFrequency: minFrequencyOf ? minFrequencyOf(e) : null }),
           });
         } catch (err) {
           console.error(`[ai-tracker-scan] loading carried answers failed for tracker ${trackerId}:`, err.message);
@@ -2251,6 +2287,11 @@ function scanEmailNumbers(metrics, summary) {
     citationRate: m.citationRate || 0,
     avgSentiment: m.avgSentiment ?? null,
   };
+}
+
+/** Tracker 2.0 (T4): a result copy without its carried entries (scan email rows). */
+function withoutCarried(r) {
+  return { ...r, platforms: (r.platforms || []).filter((p) => !(p && p.carried)) };
 }
 
 /**
@@ -2918,6 +2959,16 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     // healthy monitor.
     const engineRan = results.some((r) => Array.isArray(r.platforms) && r.platforms.length > 0);
     const nothingDelivered = engineRan && deliveredPromptCount(results) === 0;
+    // Tracker 2.0 (T4, review fix): a scheduled run that asked only some
+    // engines (the others carried), all of which failed, while every prompt
+    // it ran still holds carried answers: the view is unchanged (readers keep
+    // each prompt's previous delivered result). The scan is still kept out of
+    // history ('failed', not billed), but the monitor shows no failure, and
+    // the failed engines retry tomorrow (aiTrackerCadence.engineStateWrites).
+    const carryCovered = nothingDelivered && results
+      .filter((r) => Array.isArray(r.platforms) && r.platforms.length > 0)
+      .every((r) => r.platforms.some((p) => p && p.carried));
+    const monitorFailed = nothingDelivered && !carryCovered;
     // None of this monitor's engines can run on this server: no key, or
     // TRACKER_GOOGLE_ENGINES off for a monitor that uses only the Google
     // engines. This is not F4-19, where the engines are available and only
@@ -3023,9 +3074,9 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     const recurring = !!orgId && scanTier !== 'free';
     await AiTracker.findByIdAndUpdate(trackerId, {
       $set: {
-        scanStatus: nothingDelivered ? 'failed' : 'ready',
+        scanStatus: monitorFailed ? 'failed' : 'ready',
         scanProgress: 100,
-        scanError: nothingDelivered
+        scanError: monitorFailed
           ? 'No AI engine returned an answer. Nothing was charged.'
           : (enginesUnavailable ? ENGINES_UNAVAILABLE_MESSAGE : null),
         // Gate A1: a run where no engine ran (no key for the monitor's engines,
@@ -3127,8 +3178,15 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
         } else if (owner.preferences?.emailNotifications === false) {
           console.log(`[ai-tracker-scan] skipping email for tracker ${trackerId}: emailNotifications disabled for ${owner.email}`);
         } else {
+          // Tracker 2.0 (T4, tracker2.md 4.6.4): the email's "this run" rows
+          // count what this run asked only: carried answers leave the fresh
+          // prompt rows and the per-engine rows (the headline metrics keep
+          // them: the latest known answers, as on the dashboard), and a prompt
+          // whose asked engines all failed shows its last delivered answer
+          // from history.
+          const emailFresh = results.filter(promptDelivered);
           // Build carry-forward results for prompts not scanned this run
-          const scannedIds = new Set(results.map((r) => r.promptId?.toString()).filter(Boolean));
+          const scannedIds = new Set(emailFresh.map((r) => r.promptId?.toString()).filter(Boolean));
           const notScannedPrompts = allActivePrompts.filter((p) => !scannedIds.has(p._id.toString()));
           let carryForwardResults = [];
           if (notScannedPrompts.length > 0) {
@@ -3169,7 +3227,7 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
 
           // Combined: newly scanned (fresh) + carry-forward (historical, last known)
           const allEmailResults = [
-            ...results.map((r) => ({ ...r, _isCarryForward: false })),
+            ...emailFresh.map((r) => ({ ...r, _isCarryForward: false })),
             ...carryForwardResults,
           ];
 
@@ -3178,8 +3236,9 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
           // just recorded (the notification, Scan History and the monitor
           // card show them); the email's own read only for other runs.
           const metrics = scanEmailNumbers(computeMetrics(fakeScan, allActivePrompts.length, undefined, tracker.domain), summary);
-          // Platform stats reflect only current scan (represents actual API calls made this run)
-          const platStats = computePlatformStats({ results, competitorResults: competitorResults || [] }, tracker.domain);
+          // Platform stats reflect only current scan (represents actual API calls made this run;
+          // Tracker 2.0: carried answers left out, failures kept for the error notes)
+          const platStats = computePlatformStats({ results: results.map(withoutCarried), competitorResults: competitorResults || [] }, tracker.domain);
           // UX audit H7: items the team marked done or dismissed stay out of
           // the email too (the email shows the top 5 of the rest).
           const emailSettled = settledKeys(await loadActionStates(tracker._id));
@@ -3209,7 +3268,7 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
             || scanRows.emptyRow(5, 'No AI engine ran this scan');
           // Per-prompt rows count measured answers only (buildPromptRows uses
           // isMeasured): a noAnswer result is left out of the rates.
-          const promptRows = scanRows.buildPromptRows(allEmailResults);
+          const promptRows = scanRows.buildPromptRows(allEmailResults.map((r) => (r._isCarryForward ? r : withoutCarried(r))));
           const competitorRows = scanRows.buildCompetitorRows(sortedCompetitors);
 
           // The impact column is a brand accent, so it tracks primaryColor the
@@ -3247,9 +3306,9 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
               trackerName: htmlEscape(tracker.name || tracker.domain),
               domain: htmlEscape(tracker.domain),
               scanDate: now.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }),
-              promptsScanned: results.length === allActivePrompts.length
-                ? `${results.length} scanned`
-                : `${results.length} scanned, ${carryForwardResults.length} from history`,
+              promptsScanned: emailFresh.length === allActivePrompts.length
+                ? `${emailFresh.length} scanned`
+                : `${emailFresh.length} scanned, ${carryForwardResults.length} from history`,
               visibility: metrics.visibility,
               mentionRate: metrics.mentionRate,
               shareOfVoice: metrics.shareOfVoice,
@@ -3549,8 +3608,9 @@ async function patchAnswers(scans, scanIds) {
       });
     });
   }
-  // Tracker 2.0 (T4): a carried answer's text lives in its source scan.
-  await trackerCarry.patchCarriedAnswers(patched);
+  // Tracker 2.0 (T4): a carried answer's text lives in its source scan (one
+  // already loaded here is used as is).
+  await trackerCarry.patchCarriedAnswers(patched, { sources: scans });
 }
 
 // True when some engine's answer was measured by a different counting rule
@@ -6862,6 +6922,8 @@ const getRangeChanges = async (req, res) => {
           activeIds, hiddenNames: hidden, refreshedIds, ownBrand,
           brandName: brandDisplayName(endView.results, tracker.domain), resolveName, domain: tracker.domain,
           totals: false,
+          // Tracker 2.0 (T4): the start view's sources, for carried end answers.
+          sourceScans: history,
         },
       );
     }
@@ -7440,4 +7502,4 @@ module.exports.__test = {
 // UX audit (tables lane): the competitor table rows (previousVisibility, M1).
 module.exports.__test.formatCompetitors = formatCompetitors;
 // Tracker 2.0 (T4, tracker2-cadence lane): per-engine cadence and carry seams.
-Object.assign(module.exports.__test, { tracker2Cadence, carriedFields, freshAnswerCount, earlierDate, patchAnswers });
+Object.assign(module.exports.__test, { tracker2Cadence, carriedFields, freshAnswerCount, earlierDate, patchAnswers, withoutCarried, carriedSameAsBefore });

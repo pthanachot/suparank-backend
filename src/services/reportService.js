@@ -1395,7 +1395,7 @@ async function _loadMonitorView(tracker, latestScan, hidden, { end, baselineAt =
     }
     // Tracker 2.0 (T4): a carried answer's text lives in its source scan
     // (the highlights quote it like a fresh one).
-    await patchCarriedAnswers(carryScans.filter((sc) => sc._id && needAnswers.has(sc._id.toString())));
+    await patchCarriedAnswers(carryScans.filter((sc) => sc._id && needAnswers.has(sc._id.toString())), { sources: carryScans });
   }
 
   const ownBrand = tracker.domain ? extractBrand(tracker.domain) : null;

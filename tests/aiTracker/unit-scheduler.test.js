@@ -443,7 +443,10 @@ describe('Tracker 2.0: due-ness per (prompt, engine)', () => {
       const p = { _id: new ObjectId(), frequency: 'Daily' };
       const next = cadence.advanceEngineScannedAt(p, 'claude', { scanStart, now: scanStart, timeScale: 1 });
       const due = next.getTime() + 7 * DAY;
-      assert.ok(due > scanStart.getTime() && due <= scanStart.getTime() + 7 * DAY, 'next ask within a week');
+      // Review fix: staggered FORWARD, so the second ask is never sooner than
+      // the weekly floor (SPEC T4 "at most weekly"), and comes before the
+      // 14-day carry max age.
+      assert.ok(due >= scanStart.getTime() + 7 * DAY && due < scanStart.getTime() + 14 * DAY, 'next ask after 7 to 13 days');
       days.add(Math.round((due - scanStart.getTime()) / DAY));
     }
     assert.ok(days.size >= 5, `spread over ${days.size} days`);
@@ -494,7 +497,7 @@ describe('Tracker 2.0: run plans', () => {
     for (const e of ENG) assert.equal(set[`engineState.${e}.lastScannedAt`].getTime(), now.getTime(), e);
   });
 
-  it('a failed engine keeps its state (stays due); a carried engine is never written as answered', () => {
+  it('a failed engine keeps its pointer and stays due (counted); a carried engine is never written as answered', () => {
     const p = promptOf();
     p.engineState.claude.lastScanId = 'OLD';
     const plan = cadence.planPromptEngines(p, ENG, { scanStart, timeScale: 1 });
@@ -504,9 +507,70 @@ describe('Tracker 2.0: run plans', () => {
       { platformId: 'claude', carried: true, carriedFrom: { scanId: 'OLD', answeredAt: at } },
     ] };
     const set = cadence.engineStateWrites(p, result, plan, { scanId: 'S', scanStart, now, timeScale: 1 });
-    assert.equal(Object.keys(set).some((k) => k.startsWith('engineState.chatgpt.')), false, 'failed: untouched');
+    assert.equal(set['engineState.chatgpt.lastScanId'], undefined, 'failed: no new pointer');
+    assert.equal(set['engineState.chatgpt.lastAnsweredAt'], undefined);
+    assert.equal(set['engineState.chatgpt.lastScannedAt'], undefined, 'stays due: the next daily tick retries it');
+    assert.equal(set['engineState.chatgpt.failedAsks'], 1);
     assert.ok(set['engineState.gemini.lastScannedAt']);
     assert.equal(Object.keys(set).some((k) => k.startsWith('engineState.claude.')), false, 'carried with a pointer: untouched');
+  });
+
+  it('review fix: a failed weekly engine is retried at the next ticks, at most 3 times; a no-retry error waits the interval', () => {
+    // Weekly prompt: every engine weekly. Perplexity due at scanStart (anchor 7 days back).
+    const anchor = new Date(BASE - 5 * DAY);
+    const weekly = (st = {}) => ({
+      _id: new ObjectId(), frequency: 'Weekly', lastScannedAt: anchor,
+      engineState: { chatgpt: { lastScannedAt: new Date(BASE + DAY) }, perplexity: { lastScannedAt: anchor, lastScanId: 'OLD', ...st } },
+    });
+    const run = (p, platforms, opts = {}) => {
+      const plan = cadence.planPromptEngines(p, ['chatgpt', 'perplexity'], { scanStart, timeScale: 1, ...opts });
+      return { plan, set: cadence.engineStateWrites(p, { platforms }, plan, { scanId: 'S', scanStart, now, timeScale: 1, ...opts }) };
+    };
+    const failed = [{ platformId: 'perplexity', error: true }, { platformId: 'chatgpt', carried: true, carriedFrom: { scanId: 'C', answeredAt: at } }];
+    const { plan, set } = run(weekly(), failed);
+    assert.deepEqual(plan.ask, ['perplexity']);
+    assert.equal(set['engineState.perplexity.lastScannedAt'], undefined, 'first failure: stays due (next tick)');
+    assert.equal(set['engineState.perplexity.failedAsks'], 1);
+    assert.equal(set['engineState.perplexity.lastScanId'], undefined, 'the carry pointer stays on the last answer');
+    assert.equal(run(weekly({ failedAsks: 1 }), failed).set['engineState.perplexity.failedAsks'], 2);
+    // The third failed ask in a row waits the full interval (and resets the count).
+    const third = run(weekly({ failedAsks: 2 }), failed).set;
+    assert.equal(third['engineState.perplexity.lastScannedAt'].getTime(), anchor.getTime() + 7 * DAY, 'full interval');
+    assert.equal(third['engineState.perplexity.failedAsks'], 0);
+    // A no-retry error (refusal, 401/403) waits the full interval at once.
+    const refused = run(weekly(), [{ platformId: 'perplexity', error: true, errorNoRetry: true }]).set;
+    assert.equal(refused['engineState.perplexity.lastScannedAt'].getTime(), anchor.getTime() + 7 * DAY);
+    // A delivery resets the count.
+    const ok = run(weekly({ failedAsks: 2 }), [{ platformId: 'perplexity' }]).set;
+    assert.equal(ok['engineState.perplexity.failedAsks'], 0);
+    assert.equal(ok['engineState.perplexity.lastScanId'], 'S');
+    // A one-prompt refresh that fails leaves the engine as it was.
+    const single = run(weekly(), [{ platformId: 'perplexity', error: true }, { platformId: 'chatgpt' }], { singlePrompt: true }).set;
+    assert.equal(Object.keys(single).some((k) => k.startsWith('engineState.perplexity.')), false);
+    // Never asked (no anchor) and refused: first-answer rule, a week (+ stagger) out.
+    const fresh = { _id: new ObjectId(), frequency: 'Daily', engineState: { chatgpt: { lastScannedAt: at } } };
+    const p2 = cadence.planPromptEngines(fresh, ['claude'], { scanStart, timeScale: 1 });
+    const s2 = cadence.engineStateWrites(fresh, { platforms: [{ platformId: 'claude', error: true, errorNoRetry: true }] }, p2, { scanId: 'S', scanStart, now, timeScale: 1 });
+    assert.ok(s2['engineState.claude.lastScannedAt'].getTime() >= now.getTime());
+  });
+
+  it('review fix: the carry max age never ends before the pair\'s next planned ask', () => {
+    const daily = { _id: new ObjectId(), frequency: 'Daily' };
+    assert.equal(cadence.carryMaxAgeDaysFor(daily, 'claude'), 14, 'weekly engine: the 14-day default');
+    assert.equal(cadence.carryMaxAgeDaysFor(daily, 'chatgpt'), 14);
+    assert.equal(cadence.carryMaxAgeDaysFor(daily, 'claude', { minFrequency: 'Monthly' }), 37, 'cost guard Monthly: interval + the longest stagger');
+    const prev = process.env.TRACKER_ENGINE_FLOOR_DAYS;
+    process.env.TRACKER_ENGINE_FLOOR_DAYS = '{"claude":30,"perplexity":7.5}';
+    try {
+      assert.equal(cadence.engineIntervalDays(daily, 'claude'), 30);
+      assert.equal(cadence.engineIntervalDays(daily, 'perplexity'), 7, 'a fractional floor is ignored (default kept)');
+      assert.equal(cadence.carryMaxAgeDaysFor(daily, 'claude'), 37);
+      assert.ok(cadence.staggerDays(daily._id, 'claude', 30) >= 0);
+      assert.ok(cadence.staggerMs(daily, 'claude') < 7 * DAY, 'stagger spread over a week at most');
+    } finally {
+      if (prev === undefined) delete process.env.TRACKER_ENGINE_FLOOR_DAYS;
+      else process.env.TRACKER_ENGINE_FLOOR_DAYS = prev;
+    }
   });
 
   it('nextScanAt: the earliest due (prompt, engine) pair', () => {

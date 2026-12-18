@@ -33,7 +33,7 @@
  */
 
 const crypto = require('crypto');
-const { engineFloorDays } = require('../config/aiTrackerEngines');
+const { engineFloorDays, carryMaxAgeDays } = require('../config/aiTrackerEngines');
 
 // Same table as aiTrackerController FREQ_DAYS (a test pins them equal).
 const FREQ_DAYS = Object.freeze({ Daily: 1, Weekly: 7, 'Bi-weekly': 14, Monthly: 30 });
@@ -86,6 +86,14 @@ function engineIntervalMs(prompt, engineId, timeScale = 1, opts = {}) {
   return daysMs(engineIntervalDays(prompt, engineId, opts), timeScale);
 }
 
+// D8 spreads a slow engine over at most a week (a 30-day floor is spread over
+// 7 days too), which also bounds the first carry window (carryMaxAgeDaysFor).
+const STAGGER_MAX_DAYS = 7;
+// Review fix: a due pair whose ask failed stays due (the next daily tick
+// retries it), at most MAX_FAILED_ASKS failed asks in a row; then it waits
+// its full interval.
+const MAX_FAILED_ASKS = 3;
+
 /** D8: hash(promptId + engine) % span, a whole number of days. */
 function staggerDays(promptId, engineId, spanDays = 7) {
   const span = Math.max(1, Math.floor(spanDays));
@@ -102,7 +110,7 @@ function staggerDays(promptId, engineId, spanDays = 7) {
 function staggerMs(prompt, engineId, timeScale = 1) {
   const floor = engineFloorDays(engineId);
   if (!prompt || !(floor > freqDaysOf(prompt.baseFrequency || prompt.frequency))) return 0;
-  return daysMs(staggerDays(prompt._id, engineId, floor), timeScale);
+  return daysMs(staggerDays(prompt._id, engineId, Math.min(floor, STAGGER_MAX_DAYS)), timeScale);
 }
 
 /** The pair's schedule anchor (see the module note), or null = due now. */
@@ -152,8 +160,11 @@ function planPromptEngines(prompt, engines, {
  * The pair's new anchor after it delivered on a run where it was due
  * (advanceLastScannedAt's rules, per engine): a one-prompt refresh anchors to
  * now; a past anchor jumps to the latest interval boundary at or before
- * scanStart; no anchor (first answer) is now, minus the stagger for a slow
- * engine (D8); a future anchor (clock skew) normalizes to now.
+ * scanStart; no anchor (first answer) is now PLUS the stagger for a slow
+ * engine (D8, review fix: forward, so the second ask comes 7 + s days after
+ * the first and never sooner than the weekly floor; only the legacy anchor in
+ * engineAnchor staggers back, where the engine really was asked daily); a
+ * future anchor (clock skew) normalizes to now.
  */
 function advanceEngineScannedAt(prompt, engineId, { scanStart, now, timeScale = 1, singlePrompt = false, minFrequency = null }) {
   if (singlePrompt) return now;
@@ -164,7 +175,17 @@ function advanceEngineScannedAt(prompt, engineId, { scanStart, now, timeScale = 
     return new Date(anchor.getTime() + intervals * ms);
   }
   if (anchor) return now;
-  return new Date(now.getTime() - staggerMs(prompt, engineId, timeScale));
+  return new Date(now.getTime() + staggerMs(prompt, engineId, timeScale));
+}
+
+/**
+ * The oldest carried answer of this pair a scan keeps, in days: the carry max
+ * age (14), or the pair's interval plus the longest D8 stagger when that is
+ * longer (TRACKER_ENGINE_FLOOR_DAYS {"claude":30}, or the cost guard's Monthly
+ * floor): a carry is never dropped between two planned asks.
+ */
+function carryMaxAgeDaysFor(prompt, engineId, { minFrequency = null } = {}) {
+  return Math.max(carryMaxAgeDays(), engineIntervalDays(prompt, engineId, { minFrequency }) + STAGGER_MAX_DAYS);
 }
 
 /**
@@ -188,7 +209,13 @@ function nextPromptDueAt(prompt, engines, { scanStart, timeScale = 1, minFrequen
  *    not carried): lastAnsweredAt (the answer's answeredAt, else `now`) and
  *    lastScanId = this scan (the carry pointer); lastScannedAt advances when
  *    the engine was due (every engine on a one-prompt refresh);
- *  - an asked engine that failed: nothing (it stays due);
+ *  - an asked engine that failed: no pointer change. When it was due (review
+ *    fix): `failedAsks` + 1 and it stays due, so the next daily tick retries
+ *    it; a no-retry error (`errorNoRetry` on the entry: a refusal, 401/402/
+ *    403, a rejected task, which a retry cannot fix and may bill again) or the
+ *    MAX_FAILED_ASKS-th failure in a row advances its anchor a full interval
+ *    (as a delivery would) and resets the count. A delivery resets it too. A
+ *    one-prompt refresh leaves a failed engine as it was;
  *  - a carried engine with no stored pointer: the pointer of the answer it
  *    carried (so the next run reads it directly);
  *  - a prompt with no engine state yet: every other engine's anchor is
@@ -203,8 +230,29 @@ function engineStateWrites(prompt, result, plan, { scanId, scanStart, now, timeS
   const written = new Set();
   for (const e of plan.ask || []) {
     const entry = platforms.find((p) => p && p.platformId === e && !p.carried && !p.error);
-    if (!entry) continue;
+    if (!entry) {
+      // Review fix: a due engine that failed stays due (the next daily tick
+      // retries it) at most MAX_FAILED_ASKS times in a row; a no-retry error
+      // or the last strike waits its full interval (pointer unchanged).
+      const failed = platforms.find((p) => p && p.platformId === e && !p.carried && p.error);
+      if (failed && !singlePrompt && (plan.due || []).includes(e)) {
+        written.add(e);
+        const st = engineStateOf(prompt, e);
+        const fails = (st && Number(st.failedAsks)) || 0;
+        if (failed.errorNoRetry === true || fails + 1 >= MAX_FAILED_ASKS) {
+          set[path(e, 'lastScannedAt')] = advanceEngineScannedAt(prompt, e, {
+            scanStart, now, timeScale, minFrequency: guardOf(minFrequencyOf, e),
+          });
+          set[path(e, 'failedAsks')] = 0;
+        } else {
+          set[path(e, 'failedAsks')] = fails + 1;
+        }
+      }
+      continue;
+    }
     written.add(e);
+    const st = engineStateOf(prompt, e);
+    if (st && Number(st.failedAsks) > 0) set[path(e, 'failedAsks')] = 0;
     set[path(e, 'lastAnsweredAt')] = entry.answeredAt ? new Date(entry.answeredAt) : now;
     set[path(e, 'lastScanId')] = scanId;
     if (singlePrompt || (plan.due || []).includes(e)) {
@@ -245,6 +293,9 @@ module.exports = {
   isEngineDue,
   planPromptEngines,
   advanceEngineScannedAt,
+  carryMaxAgeDaysFor,
+  STAGGER_MAX_DAYS,
+  MAX_FAILED_ASKS,
   nextPromptDueAt,
   engineStateWrites,
 };

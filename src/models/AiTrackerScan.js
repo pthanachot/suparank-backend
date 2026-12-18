@@ -82,6 +82,10 @@ const platformResultSchema = new mongoose.Schema({
     }, { _id: false }),
     default: undefined,
   },
+  // Tracker 2.0 (T4, review fix): the failed ask will not change on a retry
+  // (a refusal, 401/402/403, a rejected task: err.noRetry). The engine then
+  // waits its full interval instead of a daily retry (aiTrackerCadence).
+  errorNoRetry: { type: Boolean, default: undefined },
 }, { _id: false });
 
 const promptResultSchema = new mongoose.Schema({

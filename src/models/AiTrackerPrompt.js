@@ -39,6 +39,9 @@ const aiTrackerPromptSchema = new mongoose.Schema({
       lastScannedAt: { type: Date, default: null },
       lastAnsweredAt: { type: Date, default: null },
       lastScanId: { type: mongoose.Schema.Types.ObjectId, default: null },
+      // Failed asks in a row while due (retried daily, at most 3 times;
+      // a delivery resets it).
+      failedAsks: { type: Number, default: undefined },
     }, { _id: false }),
     default: undefined,
   },

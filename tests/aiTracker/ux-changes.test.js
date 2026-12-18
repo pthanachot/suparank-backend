@@ -125,9 +125,11 @@ describe('M13: refreshedAt', () => {
 
 // Tracker 2.0 (T4, tracker2-cadence lane): a scheduled scan carries the
 // engines it did not ask (Claude weekly on a Daily prompt). The carried copy
-// is never a change, even when the previous answer differs from it (the
-// change was listed on the day the engine answered); the day the engine is
-// asked again, its fresh answer is compared with the carried copy.
+// is no change against the answer it copies (the change was listed on the day
+// the engine answered); against an older answer (a range that contains the
+// source day) it is compared like a fresh answer (review fix, tracker2.md
+// 4.6.3); the day the engine is asked again, its fresh answer is compared
+// with the carried copy.
 describe('Tracker 2.0: carried answers are never changes', () => {
   const carry = require('../../src/services/aiTrackerCarry');
   it('no item for a carried engine; a re-asked engine compares with its carried copy', () => {
@@ -139,9 +141,13 @@ describe('Tracker 2.0: carried answers are never changes', () => {
     const d3 = { _id: '200000000000000000000043', trigger: 'cron', completedAt: new Date('2026-12-10T03:00:00Z'),
       results: [{ promptId: P1, prompt: 'prompt 21', platforms: [answer('chatgpt', LIST), { ...carry.composeCarriedEntry(d2.results[0].platforms[1], d2), aiResponse: d2.results[0].platforms[1].aiResponse }] }], competitorResults: [] };
     normalizeScansInPlace([d3, d2, d1], OWN);
-    // Compared with day 1 (Claude did not name Pipedrive then): still no Claude item.
+    // Day to day (day 2 is the previous answer, the carried one's source): no Claude item.
+    const vsDay2 = computeChanges(d3, d2, [d3, d2, d1], OPTS);
+    assert.deepEqual(vsDay2.filter((c) => c.platformId === 'claude'), []);
+    // Compared with day 1 (Claude did not name Pipedrive then; its day-2 answer
+    // did, inside the range): the gain is listed.
     const vsDay1 = computeChanges(d3, d1, [d1], OPTS);
-    assert.deepEqual(vsDay1.filter((c) => c.platformId === 'claude'), []);
+    assert.deepEqual(vsDay1.filter((c) => c.platformId === 'claude').map((c) => c.type), ['gained']);
     // Day 4: Claude asked again and drops Pipedrive: compared with the carried copy.
     const d4 = { _id: '200000000000000000000044', trigger: 'cron', completedAt: new Date('2026-12-11T03:00:00Z'),
       results: [{ promptId: P1, prompt: 'prompt 21', platforms: [answer('chatgpt', LIST), answer('claude', ['HubSpot', 'Salesforce'])] }], competitorResults: [] };

@@ -81,6 +81,9 @@ function recordTrackerCost(ctx, { model, engine, step, tokensIn = 0, tokensOut =
       ...(ctx.trigger && { trigger: ctx.trigger }),
       ...(Number.isFinite(ctx.promptCount) && { promptCount: ctx.promptCount }),
       ...(Number.isFinite(ctx.platformCount) && { platformCount: ctx.platformCount }),
+      // Tracker 2.0 (T4): engines asked on this run (< platformCount when the
+      // others were carried); trackerCostReport keeps such units out of 'full'.
+      ...(Number.isFinite(ctx.askedCount) && { askedCount: ctx.askedCount }),
       ...(freeQuotaEligible && { freeQuotaEligible: true }),
     },
   });
@@ -3237,9 +3240,12 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx, { plan = 
   const costCtxOf = (platform, prompt) => {
     if (!ctx) return ctx;
     const own = prompt.models && prompt.models.length > 0 ? prompt.models : null;
-    // Tracker 2.0 (T4): only the engines this run really asks (carried ones are free).
-    const asked = availablePlatforms.filter((p) => (!own || own.includes(p.id)) && isAsked(p, prompt)).length;
-    return { ...ctx, promptId: String(prompt._id), platform: platform.id, platformCount: asked };
+    const runsOn = availablePlatforms.filter((p) => !own || own.includes(p.id));
+    // Tracker 2.0 (T4): platformCount stays every engine the prompt runs on
+    // (the gate's "full refresh"); askedCount = those asked this run (carried
+    // ones are free), so the cost report can tell a carried run apart.
+    const askedCount = runsOn.filter((p) => isAsked(p, prompt)).length;
+    return { ...ctx, promptId: String(prompt._id), platform: platform.id, platformCount: runsOn.length, askedCount };
   };
 
   // `ctx` here is the per-call cost ctx (costCtxOf), shadowing runScan's.
@@ -3357,6 +3363,8 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx, { plan = 
     } catch (err) {
       console.error(`[ai-tracker] ${platform.id} failed for "${prompt.prompt.slice(0, 40)}": ${err.message}`);
       platformResult.error = true;
+      // Tracker 2.0 (T4): a failure a retry cannot fix waits its full interval.
+      if (err && err.noRetry) platformResult.errorNoRetry = true;
     }
 
     promptResultMap.get(prompt._id.toString()).platforms.push(platformResult);

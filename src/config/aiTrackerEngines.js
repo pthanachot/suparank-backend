@@ -113,8 +113,12 @@ let floorCache = { raw: undefined, map: ENGINE_FLOOR_DAYS };
 /**
  * The floors in effect: ENGINE_FLOOR_DAYS with the JSON override
  * TRACKER_ENGINE_FLOOR_DAYS (e.g. {"claude":1,"perplexity":14}) applied. Only
- * known engine ids with a number from 1 to 90 are taken; anything else (bad
- * JSON included) keeps the default, with one warning per value.
+ * known engine ids with a WHOLE number from 1 to 90 are taken (a fractional
+ * floor would move anchors off the 03:00 grid); anything else (bad JSON
+ * included) keeps the default, with one warning per value. A floor longer
+ * than the carry max age is allowed (services/aiTrackerCarry keeps a carry
+ * for the pair's whole interval, aiTrackerCadence.carryMaxAgeDaysFor), with
+ * a warning so the owner knows carried answers get that old.
  */
 function engineFloorDaysMap() {
   const raw = process.env.TRACKER_ENGINE_FLOOR_DAYS;
@@ -127,8 +131,10 @@ function engineFloorDaysMap() {
       const out = { ...ENGINE_FLOOR_DAYS };
       for (const [id, value] of Object.entries(parsed)) {
         const n = Number(value);
-        if (PLATFORM_IDS.includes(id) && Number.isFinite(n) && n >= 1 && n <= MAX_FLOOR_DAYS) out[id] = n;
-        else console.warn(`[ai-tracker] TRACKER_ENGINE_FLOOR_DAYS: ignored ${id}=${value}`);
+        if (PLATFORM_IDS.includes(id) && Number.isInteger(n) && n >= 1 && n <= MAX_FLOOR_DAYS) {
+          out[id] = n;
+          if (n > carryMaxAgeDays()) console.warn(`[ai-tracker] TRACKER_ENGINE_FLOOR_DAYS: ${id}=${n} is longer than the carry max age (${carryMaxAgeDays()} days); its carried answers are kept for its whole interval`);
+        } else console.warn(`[ai-tracker] TRACKER_ENGINE_FLOOR_DAYS: ignored ${id}=${value} (a whole number of days from 1 to ${MAX_FLOOR_DAYS})`);
       }
       map = Object.freeze(out);
     } catch (err) {

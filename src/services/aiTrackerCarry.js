@@ -15,11 +15,15 @@
  *
  * Carried entries are:
  *  - never billed and never "delivered" (aiTrackerView.promptDelivered skips
- *    them: a run where every asked engine failed is not billed and stays due);
+ *    them: a run where every asked engine failed is not billed, and its
+ *    failed engines retry the next day, aiTrackerCadence.engineStateWrites);
  *  - never analysed (runScan appends them after the engine loop);
- *  - never a change (computeChanges skips a carried current answer);
- *  - dropped once older than TRACKER_CARRY_MAX_AGE_DAYS (14): the engine
- *    then leaves the prompt's metrics until it is asked again.
+ *  - never a change against an answer from the same source (computeChanges:
+ *    carriedSameAsBefore; over a range they are compared with the start);
+ *  - dropped once older than TRACKER_CARRY_MAX_AGE_DAYS (14), or the pair's
+ *    interval + 7 days when that is longer (aiTrackerCadence
+ *    .carryMaxAgeDaysFor): the engine then leaves the prompt's metrics until
+ *    it is asked again.
  * A carried answer that is copied again keeps its original `carriedFrom`, so
  * pointers never chain.
  */
@@ -145,9 +149,12 @@ const WINDOW_SCANS_CAP = 100;
  * that engine (prompts from before Tracker 2.0, before the migration ran).
  * Stale answers are dropped. Answer text is never read. `Scan` is the
  * AiTrackerScan model (injected for tests; required lazily otherwise).
+ * `maxAgeDaysOf(prompt, engine)` (optional, review fix): the pair's own
+ * maximum age (aiTrackerCadence.carryMaxAgeDaysFor: never shorter than its
+ * interval), else `maxAgeDays` for every pair.
  */
 async function loadCarriedEntries({
-  trackerId, prompts, plan, now, timeScale = 1, engineStateOf, Scan = null, maxAgeDays = carryMaxAgeDays(),
+  trackerId, prompts, plan, now, timeScale = 1, engineStateOf, Scan = null, maxAgeDays = carryMaxAgeDays(), maxAgeDaysOf = null,
 } = {}) {
   const out = new Map();
   if (!plan || typeof plan.get !== 'function') return out;
@@ -156,7 +163,11 @@ async function loadCarriedEntries({
     const entry = plan.get(String(p._id));
     for (const e of (entry && entry.carry) || []) {
       const st = typeof engineStateOf === 'function' ? engineStateOf(p, e) : null;
-      needs.push({ pid: String(p._id), engine: e, pointer: st && st.lastScanId ? String(st.lastScanId) : null });
+      const age = typeof maxAgeDaysOf === 'function' ? Number(maxAgeDaysOf(p, e)) : NaN;
+      needs.push({
+        pid: String(p._id), engine: e, pointer: st && st.lastScanId ? String(st.lastScanId) : null,
+        maxAgeDays: Number.isFinite(age) && age > 0 ? age : maxAgeDays,
+      });
     }
   }
   if (needs.length === 0) return out;
@@ -176,7 +187,8 @@ async function loadCarriedEntries({
 
   const missing = needs.filter((n) => !found.has(`${n.pid}:${n.engine}`));
   if (missing.length > 0) {
-    const since = new Date(now.getTime() - (maxAgeDays * DAY_MS) / (timeScale || 1));
+    const windowDays = Math.max(maxAgeDays, ...missing.map((n) => n.maxAgeDays));
+    const since = new Date(now.getTime() - (windowDays * DAY_MS) / (timeScale || 1));
     const scans = await Model.find({ trackerId, status: 'ready', completedAt: { $gte: since } })
       .sort({ completedAt: -1 }).limit(WINDOW_SCANS_CAP).select(CARRY_SOURCE_PROJECTION).lean();
     for (const n of missing) {
@@ -192,24 +204,31 @@ async function loadCarriedEntries({
 
   for (const n of needs) {
     const c = found.get(`${n.pid}:${n.engine}`);
-    if (!c || isStaleCarry(c, now, { maxAgeDays, timeScale })) continue;
+    if (!c || isStaleCarry(c, now, { maxAgeDays: n.maxAgeDays, timeScale })) continue;
     if (!out.has(n.pid)) out.set(n.pid, []);
     out.get(n.pid).push(c);
   }
   return out;
 }
 
-const ANSWER_TEXT_PROJECTION = 'results.promptId results.platforms.platformId results.platforms.aiResponse';
-
 /**
  * Read back the answer text of carried entries from their source scans, in
  * place, for views that show or re-measure the text (answer view, change
  * re-measure, report highlights). Only carried entries without text are
  * patched. `Scan` as in loadCarriedEntries. Returns the number patched.
+ * Review fix (dashboard reads): a source scan that is itself in `scans` with
+ * its text loaded (the dashboard's carry window, after patchAnswers) is used
+ * as is; the others are read for the wanted (prompt, engine) pairs only (one
+ * aggregation that keeps just those prompts' results and those engines'
+ * texts), never every prompt's answers of a source scan. `sources`
+ * (optional iterable): more loaded scans to take text from.
  */
-async function patchCarriedAnswers(scans, { Scan = null } = {}) {
+async function patchCarriedAnswers(scans, { Scan = null, sources = null } = {}) {
   const wanting = [];
+  const loaded = new Map();
+  for (const scan of sources || []) if (scan && scan._id) loaded.set(String(scan._id), scan);
   for (const scan of scans || []) {
+    if (scan && scan._id) loaded.set(String(scan._id), scan);
     for (const r of (scan && scan.results) || []) {
       for (const p of (r && r.platforms) || []) {
         if (!isCarried(p) || !p.carriedFrom || !p.carriedFrom.scanId) continue;
@@ -219,24 +238,63 @@ async function patchCarriedAnswers(scans, { Scan = null } = {}) {
     }
   }
   if (wanting.length === 0) return 0;
-  const Model = Scan || require('../models/AiTrackerScan');
-  const ids = [...new Set(wanting.map((w) => String(w.p.carriedFrom.scanId)))];
-  // One prompt (the answer view, prompt history): read only its result of
-  // each source scan, not every prompt's answers.
-  const promptIds = [...new Set(wanting.map((w) => w.promptId))];
-  const { Types } = require('mongoose');
-  const onePrompt = promptIds.length === 1 && Types.ObjectId.isValid(promptIds[0]);
-  const sources = await Model.find({ _id: { $in: ids } })
-    .select(onePrompt ? { results: { $elemMatch: { promptId: new Types.ObjectId(promptIds[0]) } } } : ANSWER_TEXT_PROJECTION)
-    .lean();
-  const byId = new Map((sources || []).map((s) => [String(s._id), s]));
-  let n = 0;
-  for (const w of wanting) {
-    const src = byId.get(String(w.p.carriedFrom.scanId));
+  const textIn = (src, w) => {
     const r = ((src && src.results) || []).find((x) => x && String(x.promptId) === w.promptId);
-    const fp = r && (r.platforms || []).find((x) => x && x.platformId === w.p.platformId && typeof x.aiResponse === 'string');
-    if (fp && fp.aiResponse) {
-      w.p.aiResponse = fp.aiResponse;
+    const fp = r && (r.platforms || []).find((x) => x && x.platformId === w.p.platformId && !x.carried && typeof x.aiResponse === 'string');
+    return fp && fp.aiResponse ? fp.aiResponse : null;
+  };
+  let n = 0;
+  const toRead = [];
+  for (const w of wanting) {
+    const text = textIn(loaded.get(String(w.p.carriedFrom.scanId)), w);
+    if (text) {
+      w.p.aiResponse = text;
+      n++;
+    } else toRead.push(w);
+  }
+  if (toRead.length === 0) return n;
+  const { Types } = require('mongoose');
+  const toId = (v) => (v instanceof Types.ObjectId ? v : (Types.ObjectId.isValid(String(v)) ? new Types.ObjectId(String(v)) : null));
+  const promptsBySource = new Map();
+  const engines = new Set();
+  for (const w of toRead) {
+    const sid = String(w.p.carriedFrom.scanId);
+    if (!promptsBySource.has(sid)) promptsBySource.set(sid, new Set());
+    promptsBySource.get(sid).add(w.promptId);
+    engines.add(w.p.platformId);
+  }
+  const match = [];
+  for (const [sid, pids] of promptsBySource) {
+    const id = toId(sid);
+    const promptIds = [...pids].map(toId).filter(Boolean);
+    if (id && promptIds.length) match.push({ _id: id, 'results.promptId': { $in: promptIds } });
+  }
+  if (match.length === 0) return n;
+  const Model = Scan || require('../models/AiTrackerScan');
+  const rows = await Model.aggregate([
+    { $match: { _id: { $in: match.map((m) => m._id) } } },
+    { $project: { 'results.promptId': 1, 'results.platforms.platformId': 1, 'results.platforms.carried': 1, 'results.platforms.aiResponse': 1 } },
+    { $unwind: '$results' },
+    { $match: { $or: match } },
+    {
+      $project: {
+        promptId: '$results.promptId',
+        platforms: {
+          $filter: { input: '$results.platforms', as: 'p', cond: { $in: ['$$p.platformId', [...engines]] } },
+        },
+      },
+    },
+  ]);
+  const bySource = new Map();
+  for (const row of rows || []) {
+    const sid = String(row._id);
+    if (!bySource.has(sid)) bySource.set(sid, { results: [] });
+    bySource.get(sid).results.push({ promptId: row.promptId, platforms: row.platforms || [] });
+  }
+  for (const w of toRead) {
+    const text = textIn(bySource.get(String(w.p.carriedFrom.scanId)), w);
+    if (text) {
+      w.p.aiResponse = text;
       n++;
     }
   }

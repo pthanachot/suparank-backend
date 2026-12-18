@@ -162,7 +162,7 @@ const auditResultSchema = new mongoose.Schema(
     criteria: { type: [auditCriterionSchema], required: true },
     contentHash: { type: String, required: true },
     createdAt: { type: Number, required: true },
-    model: { type: String, default: 'moonshotai/kimi-k2-0905' },
+    model: { type: String, default: 'moonshotai/kimi-k2.5' }, // label only; the audit stores the model that answered
   },
   { _id: false }
 );

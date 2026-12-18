@@ -65,9 +65,10 @@ async function resolvePreset(req) {
 
 // Default writing-engine models per SSE source, used only when the engine's
 // usage event does not tag the serving model. Chat uses the `writer` role,
-// agent uses the `agent` role — both default to gemini-2.5-flash in models.json.
+// agent uses the `agent` role — both default to gemini-3.5-flash-lite in
+// models.json since 2026-12 (gemini-2.5-flash was retired by OpenRouter).
 // Phase 4 (tier-aware presets) will make the engine always tag the real model.
-const WRITING_ENGINE_DEFAULT_MODEL = 'google/gemini-2.5-flash';
+const WRITING_ENGINE_DEFAULT_MODEL = 'google/gemini-3.5-flash-lite';
 // Only used when the engine's image_usage event reports images but no model
 // name (older engine build). The engine normally reports the model it resolved
 // from models.json, so the ledger prices what actually ran instead of drifting
@@ -287,6 +288,12 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
   let passingLongLine = false;
   let inputTokens = 0;
   let outputTokens = 0;
+  // SPEC M7: OpenRouter's own charge per turn (usage.cost on the engine's
+  // usage event). Booked only when EVERY turn of the run reported one, so a
+  // run is never half list-price, half real cost.
+  let usageEvents = 0;
+  let usageCostEvents = 0;
+  let usageCostUsd = 0;
   // QA B04: the LARGEST single-turn input, alongside the sum. Each loop turn
   // re-sends the prompt, tools and document, so the sum grows with the turn
   // count rather than with the message — pricing chat on it pushed almost
@@ -590,6 +597,13 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
             inputTokens += turnIn;
             if (turnIn > maxTurnInputTokens) maxTurnInputTokens = turnIn;
             outputTokens += Number(ev.usage.output_tokens ?? ev.usage.outputTokens) || 0;
+            usageEvents++;
+            const turnCost = Number(ev.usage.cost);
+            // Clamped like the token counts: it is summed into a currency figure.
+            if (Number.isFinite(turnCost) && turnCost > 0 && turnCost < 100) {
+              usageCostEvents++;
+              usageCostUsd += turnCost;
+            }
             // The engine tags the serving model on the usage event; keep the last.
             if (ev.model) model = ev.model;
           } else if (ev && ev.type === 'document_diff') {
@@ -637,7 +651,7 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
       return shown === ev ? rest : Buffer.from(`data: ${JSON.stringify(shown)}`, 'utf8');
     },
     snapshot() {
-      return { inputTokens, outputTokens, maxTurnInputTokens, model, docWrites, stopReason, images, imageModel, documentChanged, refusedEdits, refusedReason, refusalRule, unlinked, editorStopsAtError, voiceReverted };
+      return { inputTokens, outputTokens, maxTurnInputTokens, model, usageCostUsd: usageEvents > 0 && usageCostEvents === usageEvents ? usageCostUsd : undefined, docWrites, stopReason, images, imageModel, documentChanged, refusedEdits, refusedReason, refusalRule, unlinked, editorStopsAtError, voiceReverted };
     },
     // QA B54: the last full document the engine streamed (null when it sent none).
     lastDocumentContent() {
@@ -961,6 +975,9 @@ async function persistUsage(req, content, tap, source, runMeta = {}) {
       model: totals.model || WRITING_ENGINE_DEFAULT_MODEL,
       tokensIn: totals.inputTokens,
       tokensOut: totals.outputTokens,
+      // SPEC M7: OpenRouter's billed cost when every turn reported it
+      // (undefined → registry list price, as before).
+      costUsdOverride: totals.usageCostUsd,
       organizationId: orgId,
       workspaceId: content.workspaceId,
       userId: req?.user?.userId || null,
@@ -4304,7 +4321,7 @@ const generateImage = async (req, res) => {
           action: 'image',
           model: isPng
             ? (result.model || 'google/gemini-2.5-flash-image')
-            : (result.model || 'google/gemini-2.5-flash'),
+            : (result.model || WRITING_ENGINE_DEFAULT_MODEL),
           images: isPng ? 1 : undefined,
           tokensIn: isPng ? 0 : (result.usage?.input_tokens || 0),
           tokensOut: isPng ? 0 : (result.usage?.output_tokens || 0),

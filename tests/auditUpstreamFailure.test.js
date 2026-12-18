@@ -223,7 +223,7 @@ test('the request carries a fallback models list and the answering model is reco
   global.fetch = async (url, opts) => {
     sent = JSON.parse(opts.body);
     const chunks = [
-      `data: ${JSON.stringify({ model: 'google/gemini-2.5-flash', choices: [{ delta: { content: auditJson } }] })}\n\n`,
+      `data: ${JSON.stringify({ model: 'moonshotai/kimi-k2.6', choices: [{ delta: { content: auditJson } }] })}\n\n`,
       'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n',
       'data: [DONE]\n\n',
     ];
@@ -239,11 +239,15 @@ test('the request carries a fallback models list and the answering model is reco
 
   assert.ok(Array.isArray(sent.models) && sent.models.length >= 2, 'a fallback list is sent');
   assert.equal(sent.models[0], sent.model, 'the primary leads the list');
-  assert.equal(sent.model, 'moonshotai/kimi-k2-0905');
+  assert.equal(sent.model, 'moonshotai/kimi-k2.5');
+  // Models lane (SPEC M3): Kimi thinks by default; the audit turns it off
+  // with OpenRouter's nested reasoning object (never the flat field).
+  assert.deepEqual(sent.reasoning, { enabled: false });
+  assert.equal(sent.reasoning_effort, undefined);
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].model, 'google/gemini-2.5-flash', 'ledger records the model that answered');
+  assert.equal(rows[0].model, 'moonshotai/kimi-k2.6', 'ledger records the model that answered');
   const complete = res.written.find((w) => w.includes('"type":"complete"'));
-  assert.ok(complete && complete.includes('"model":"google/gemini-2.5-flash"'), 'stored audit names the model that answered');
+  assert.ok(complete && complete.includes('"model":"moonshotai/kimi-k2.6"'), 'stored audit names the model that answered');
 });
 
 test('a stream that dies part way logs, records cost and sends a coded error', async () => {
@@ -278,7 +282,7 @@ test('a stream that stalls after its first byte ends on the idle timeout: coded 
       ok: true, status: 200,
       body: { getReader: () => ({
         read: () => {
-          if (n++ === 0) return Promise.resolve({ done: false, value: Buffer.from('data: {"model":"moonshotai/kimi-k2-0905","choices":[{"delta":{"content":"{"}}]}\n\n') });
+          if (n++ === 0) return Promise.resolve({ done: false, value: Buffer.from('data: {"model":"moonshotai/kimi-k2.5","choices":[{"delta":{"content":"{"}}]}\n\n') });
           return new Promise(() => {}); // the upstream goes silent and never closes
         },
         cancel: async () => { cancelled = true; },
@@ -300,7 +304,7 @@ test('a stream that stalls after its first byte ends on the idle timeout: coded 
   assert.ok(!errEvt.includes('—'), 'no em dash');
   assert.ok(logs.some((l) => l.includes('stream idle for 60ms')));
   assert.equal(rows.length, 1, 'the cost of the partial stream is recorded');
-  assert.equal(rows[0].model, 'moonshotai/kimi-k2-0905');
+  assert.equal(rows[0].model, 'moonshotai/kimi-k2.5');
   assert.equal(deducted, 0, 'the writer is not charged');
   assert.equal(cancelled, true, 'the upstream reader is cancelled');
 });

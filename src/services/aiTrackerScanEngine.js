@@ -20,6 +20,9 @@ const {
 // Google surfaces: the one "is this result scored" rule (not errored, not
 // noAnswer). aiTrackerVisibility has no requires, so there is no cycle.
 const { isMeasured } = require('./aiTrackerVisibility');
+// Tracker 2.0 (T4): carried entries for the engines a run does not ask.
+// aiTrackerCarry requires only config, so there is no cycle.
+const { appendCarried } = require('./aiTrackerCarry');
 
 /**
  * Record one tracker LLM call to the AI cost ledger (Phase 1). ctx is threaded
@@ -3135,9 +3138,15 @@ function aggregateCompetitors(results, ownBrand, { isExcluded = null } = {}) {
  * @param {Array} prompts - Array of AiTrackerPrompt documents (needs ._id, .prompt)
  * @param {Array} competitors - Array of AiTrackerCompetitor documents (needs ._id, .name, .isOwn)
  * @param {Function} onProgress - async callback(progressPercent, platformStatuses)
+ * @param {Object} [ctx] - cost-ledger context
+ * @param {Object} [cadence] - Tracker 2.0 (T4) per-engine cadence, from executeScan:
+ *   `plan`  Map promptId → engine ids to ask this run (a prompt not in it is
+ *           asked on every engine, as before); the others are skipped;
+ *   `carry` Map promptId → carried entries (services/aiTrackerCarry), appended
+ *           to the prompt's result before the competitor table is built.
  * @returns {Promise<{ results: Array, competitorResults: Array }>}
  */
-async function runScan(tracker, prompts, competitors, onProgress, ctx) {
+async function runScan(tracker, prompts, competitors, onProgress, ctx, { plan = null, carry = null } = {}) {
   // Phase 9 observability: wall-clock + analyzer-fallback rate per scan.
   // Fallback rate is the alert signal for "analyzer key dead / vendor down"
   // — the failure mode that silently degrades every metric (F3-13).
@@ -3212,6 +3221,12 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
     await onProgress(pct, buildPlatformStatuses());
   };
 
+  // Tracker 2.0 (T4): is this engine asked for this prompt on this run? Not
+  // when executeScan's plan leaves it out (not due: it is carried instead).
+  const isAsked = (platform, prompt) => {
+    const ask = plan && typeof plan.get === 'function' ? plan.get(String(prompt._id)) : null;
+    return !Array.isArray(ask) || ask.includes(platform.id);
+  };
   // Pricing launch (T5): each (prompt, engine) call gets its own cost ctx, so
   // every ledger row it writes carries the prompt (a refresh unit is runId +
   // promptId in services/trackerCostReport.js), the answer engine (analyzer
@@ -3222,7 +3237,8 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   const costCtxOf = (platform, prompt) => {
     if (!ctx) return ctx;
     const own = prompt.models && prompt.models.length > 0 ? prompt.models : null;
-    const asked = own ? availablePlatforms.filter((p) => own.includes(p.id)).length : availablePlatforms.length;
+    // Tracker 2.0 (T4): only the engines this run really asks (carried ones are free).
+    const asked = availablePlatforms.filter((p) => (!own || own.includes(p.id)) && isAsked(p, prompt)).length;
     return { ...ctx, promptId: String(prompt._id), platform: platform.id, platformCount: asked };
   };
 
@@ -3355,6 +3371,13 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   // Each platform runs its prompts sequentially; platforms run in parallel.
   const platformPromises = availablePlatforms.map(async (platform) => {
     for (const prompt of prompts) {
+      // Tracker 2.0 (T4): a not-due engine is not asked; it counts as done at
+      // once (in prompt order, so promptStatesOf's prefix rule holds) and
+      // its last answer is carried below.
+      if (!isAsked(platform, prompt)) {
+        platformProgress.get(platform.id).completed++;
+        continue;
+      }
       await scanOnePromptOnPlatform(platform, prompt, costCtxOf(platform, prompt));
     }
     platformProgress.get(platform.id).status = 'completed';
@@ -3364,6 +3387,11 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
 
   // Collect all prompt results
   const results = Array.from(promptResultMap.values());
+
+  // Tracker 2.0 (T4): the not-asked engines' last answers join their prompt's
+  // result (never analysed, billed or counted as delivered), so the competitor
+  // table and every reader see each engine's latest known answer.
+  const carriedCount = carry ? appendCarried(results, carry) : 0;
 
   // ── Post-scan: aggregate competitors from per-prompt brand rankings ──
   // Shared with the dashboard's carry-forward view (aggregateCompetitors).
@@ -3386,7 +3414,8 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   console.log(
     `[ai-tracker] scan complete: prompts=${results.length} platforms=${availablePlatforms.length} ` +
     `errors=${errorCount} noAnswers=${noAnswerCount} words=${totalAnswerWords} competitors=${detectedCompetitorCount} ` +
-    `durationMs=${durationMs} analyzerCalls=${analyzerCalls} fallbacks=${fallbackCount} fallbackRate=${fallbackRate}%`
+    `durationMs=${durationMs} analyzerCalls=${analyzerCalls} fallbacks=${fallbackCount} fallbackRate=${fallbackRate}% ` +
+    `carried=${carriedCount}`
   );
 
   return {
@@ -3394,7 +3423,8 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
     availablePlatformIds: availablePlatforms.map((p) => p.id),
     // Phase 9 telemetry — consumed by executeScan's completion log.
     // noAnswerCount (Google surfaces): results with no Google AI answer.
-    telemetry: { durationMs, errorCount, noAnswerCount, analyzerCalls, fallbackCount, fallbackRate },
+    // carriedCount (Tracker 2.0): carried entries appended (not asked).
+    telemetry: { durationMs, errorCount, noAnswerCount, analyzerCalls, fallbackCount, fallbackRate, carriedCount },
     // Explicit flag for the caller/UI: at least one answer was analysed by the
     // regex fallback only.
     degraded: fallbackCount > 0,

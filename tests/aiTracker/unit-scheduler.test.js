@@ -268,3 +268,278 @@ describe('cronToleranceMs', () => {
     assert.equal(cronToleranceMs([], 1), 120_000);
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Tracker 2.0 (T4, tracker2-cadence lane): per-engine cadence
+// (services/aiTrackerCadence). Pure: prompts are plain objects, engine state
+// a plain object (the lean shape) or a Map (the hydrated shape).
+// ═══════════════════════════════════════════════════════════════════════════
+const cadence = require('../../src/services/aiTrackerCadence');
+const engines = require('../../src/config/aiTrackerEngines');
+const { Types: { ObjectId } } = require('mongoose');
+
+const SIX = ['chatgpt', 'gemini', 'claude', 'perplexity', 'ai_overview', 'ai_mode'];
+
+function withFloorEnv(value, fn) {
+  const saved = process.env.TRACKER_ENGINE_FLOOR_DAYS;
+  if (value === undefined) delete process.env.TRACKER_ENGINE_FLOOR_DAYS;
+  else process.env.TRACKER_ENGINE_FLOOR_DAYS = value;
+  try { return fn(); } finally {
+    if (saved === undefined) delete process.env.TRACKER_ENGINE_FLOOR_DAYS;
+    else process.env.TRACKER_ENGINE_FLOOR_DAYS = saved;
+  }
+}
+
+/**
+ * Drive a prompt through `days` daily cron ticks (03:00 UTC), with every
+ * asked engine answering, the way executeScan does: plan, then the state
+ * writes applied to the prompt. Returns how many times each engine was asked.
+ */
+function simulateTicks(prompt, days, { start = BASE + 3 * 3600 * 1000, engineList = SIX } = {}) {
+  const asked = Object.fromEntries(engineList.map((e) => [e, 0]));
+  for (let d = 0; d < days; d++) {
+    const scanStart = new Date(start + d * DAY);
+    const now = new Date(scanStart.getTime() + 60_000);
+    const plan = cadence.planPromptEngines(prompt, engineList, { scanStart, timeScale: 1, toleranceMs: 120_000 });
+    if (plan.ask.length === 0) continue;
+    for (const e of plan.ask) asked[e]++;
+    const result = { promptId: prompt._id, platforms: plan.ask.map((e) => ({ platformId: e, error: false })) };
+    const set = cadence.engineStateWrites(prompt, result, plan, { scanId: `scan-${d}`, scanStart, now, timeScale: 1 });
+    prompt.engineState = prompt.engineState || {};
+    for (const [path, value] of Object.entries(set)) {
+      const [, engine, field] = path.split('.');
+      prompt.engineState[engine] = { ...(prompt.engineState[engine] || {}), [field]: value };
+    }
+  }
+  return asked;
+}
+
+describe('Tracker 2.0: engine floors (config)', () => {
+  it('defaults: ChatGPT, Gemini, AI Overviews, AI Mode follow the prompt (1); Claude and Perplexity weekly (7)', () => {
+    withFloorEnv(undefined, () => {
+      assert.deepEqual({ ...engines.engineFloorDaysMap() }, { chatgpt: 1, gemini: 1, claude: 7, perplexity: 7, ai_overview: 1, ai_mode: 1 });
+      assert.equal(engines.engineFloorDays('unknown-engine'), 1);
+    });
+  });
+
+  it('TRACKER_ENGINE_FLOOR_DAYS overrides per engine; bad values and bad JSON keep the defaults', () => {
+    withFloorEnv('{"claude":1,"perplexity":14,"gemini":0,"nope":3}', () => {
+      assert.equal(engines.engineFloorDays('claude'), 1);
+      assert.equal(engines.engineFloorDays('perplexity'), 14);
+      assert.equal(engines.engineFloorDays('gemini'), 1, 'below 1 ignored');
+    });
+    withFloorEnv('not json', () => assert.equal(engines.engineFloorDays('claude'), 7));
+    withFloorEnv('[1,2]', () => assert.equal(engines.engineFloorDays('claude'), 7));
+  });
+
+  it('the cadence FREQ_DAYS table is the controller one', () => {
+    assert.deepEqual({ ...cadence.FREQ_DAYS }, { ...FREQ_DAYS });
+  });
+});
+
+describe('Tracker 2.0: effective interval = max(prompt cadence, engine floor)', () => {
+  it('table', () => {
+    const daily = { frequency: 'Daily' };
+    const weekly = { frequency: 'Weekly' };
+    const monthly = { frequency: 'Monthly' };
+    assert.equal(cadence.engineIntervalDays(daily, 'chatgpt'), 1);
+    assert.equal(cadence.engineIntervalDays(daily, 'ai_mode'), 1);
+    assert.equal(cadence.engineIntervalDays(daily, 'claude'), 7);
+    assert.equal(cadence.engineIntervalDays(daily, 'perplexity'), 7);
+    assert.equal(cadence.engineIntervalDays(weekly, 'chatgpt'), 7);
+    assert.equal(cadence.engineIntervalDays(weekly, 'claude'), 7);
+    assert.equal(cadence.engineIntervalDays(monthly, 'claude'), 30);
+    assert.equal(cadence.engineIntervalMs(daily, 'claude', 1), 7 * DAY);
+    assert.equal(cadence.engineIntervalMs(daily, 'claude', 24), (7 * DAY) / 24, 'dev time scale');
+  });
+
+  it('the cost guard floor (engineMinFrequency) is a third floor', () => {
+    assert.equal(cadence.engineIntervalDays({ frequency: 'Daily' }, 'chatgpt', { minFrequency: 'Weekly' }), 7);
+    assert.equal(cadence.engineIntervalDays({ frequency: 'Daily' }, 'chatgpt', { minFrequency: 'Bogus' }), 1, 'unknown guard frequency ignored');
+  });
+
+  it('property: never shorter than the prompt cadence nor the engine floor', () => {
+    fc.assert(
+      fc.property(freqArb, fc.constantFrom(...SIX), (freq, e) => {
+        const days = cadence.engineIntervalDays({ frequency: freq }, e);
+        return days >= (FREQ_DAYS[freq] || 7) && days >= engines.engineFloorDays(e);
+      }),
+      { numRuns: 500 },
+    );
+  });
+});
+
+describe('Tracker 2.0: due-ness per (prompt, engine)', () => {
+  it('a Daily prompt asks ChatGPT every day and Claude / Perplexity once a week (simulated 28 ticks)', () => {
+    const prompt = { _id: new ObjectId(), frequency: 'Daily', lastScannedAt: null };
+    const asked = simulateTicks(prompt, 28);
+    assert.equal(asked.chatgpt, 28);
+    assert.equal(asked.gemini, 28);
+    assert.equal(asked.ai_overview, 28);
+    assert.equal(asked.ai_mode, 28);
+    // Day 0 (never asked: due now), then once per 7 days (staggered first gap).
+    assert.ok(asked.claude >= 4 && asked.claude <= 5, `claude asked ${asked.claude} times in 28 days`);
+    assert.ok(asked.perplexity >= 4 && asked.perplexity <= 5, `perplexity asked ${asked.perplexity}`);
+  });
+
+  it('a Weekly prompt asks every engine weekly, all on the same day (no stagger when the floor equals the cadence)', () => {
+    const prompt = { _id: new ObjectId(), frequency: 'Weekly', lastScannedAt: null };
+    const asked = simulateTicks(prompt, 28);
+    for (const e of SIX) assert.equal(asked[e], 4, `${e} asked weekly`);
+  });
+
+  it('a prompt with state for some engines: an engine with no state is due now', () => {
+    const at = new Date(BASE);
+    const prompt = {
+      _id: new ObjectId(), frequency: 'Daily', lastScannedAt: at,
+      engineState: { chatgpt: { lastScannedAt: at }, claude: { lastScannedAt: at } },
+    };
+    const scanStart = new Date(BASE + 3600 * 1000);
+    assert.equal(cadence.isEngineDue(prompt, 'ai_mode', scanStart, 1, 0), true, 'ai_mode has no state: due');
+    assert.equal(cadence.isEngineDue(prompt, 'chatgpt', scanStart, 1, 0), false);
+    assert.equal(cadence.isEngineDue(prompt, 'claude', scanStart, 1, 0), false);
+    // The hydrated Map shape reads the same.
+    const hydrated = { ...prompt, engineState: new Map(Object.entries(prompt.engineState)) };
+    assert.equal(cadence.isEngineDue(hydrated, 'ai_mode', scanStart, 1, 0), true);
+    assert.equal(cadence.isEngineDue(hydrated, 'claude', scanStart, 1, 0), false);
+  });
+
+  it('a prompt from before Tracker 2.0 (no engine state) anchors every engine on its lastScannedAt; a slow engine staggered back', () => {
+    const last = new Date(BASE);
+    const prompt = { _id: new ObjectId(), frequency: 'Daily', lastScannedAt: last };
+    assert.equal(cadence.engineAnchor(prompt, 'chatgpt').getTime(), last.getTime());
+    const k = cadence.staggerDays(prompt._id, 'claude', 7);
+    assert.equal(cadence.engineAnchor(prompt, 'claude').getTime(), last.getTime() - k * DAY);
+    assert.equal(cadence.engineDueAt(prompt, 'claude').getTime(), last.getTime() + (7 - k) * DAY);
+    // Never scanned at all: due now.
+    assert.equal(cadence.engineAnchor({ _id: prompt._id, frequency: 'Daily' }, 'claude'), null);
+  });
+
+  it('D8 stagger: deterministic, in 0..6, and spread across prompts', () => {
+    const seen = new Set();
+    for (let i = 0; i < 300; i++) {
+      const id = new ObjectId();
+      const k = cadence.staggerDays(id, 'claude', 7);
+      assert.equal(k, cadence.staggerDays(String(id), 'claude', 7), 'same id, same day');
+      assert.ok(Number.isInteger(k) && k >= 0 && k < 7);
+      seen.add(k);
+    }
+    assert.equal(seen.size, 7, 'every weekday used');
+    // Only an engine slower than its prompt is staggered.
+    const id = new ObjectId();
+    assert.equal(cadence.staggerMs({ _id: id, frequency: 'Weekly' }, 'claude'), 0);
+    assert.equal(cadence.staggerMs({ _id: id, frequency: 'Daily' }, 'chatgpt'), 0);
+    // A scheduler view that slowed the prompt keeps the stored cadence's stagger.
+    assert.equal(
+      cadence.staggerMs({ _id: id, frequency: 'Weekly', baseFrequency: 'Daily' }, 'claude'),
+      cadence.staggerMs({ _id: id, frequency: 'Daily' }, 'claude'),
+    );
+  });
+
+  it('first answers of a Daily prompt: the weekly engines of 50 prompts land on different days', () => {
+    const scanStart = new Date(BASE);
+    const days = new Set();
+    for (let i = 0; i < 50; i++) {
+      const p = { _id: new ObjectId(), frequency: 'Daily' };
+      const next = cadence.advanceEngineScannedAt(p, 'claude', { scanStart, now: scanStart, timeScale: 1 });
+      const due = next.getTime() + 7 * DAY;
+      assert.ok(due > scanStart.getTime() && due <= scanStart.getTime() + 7 * DAY, 'next ask within a week');
+      days.add(Math.round((due - scanStart.getTime()) / DAY));
+    }
+    assert.ok(days.size >= 5, `spread over ${days.size} days`);
+  });
+});
+
+describe('Tracker 2.0: run plans', () => {
+  const at = new Date(BASE);
+  const scanStart = new Date(BASE + 2 * DAY);
+  const now = new Date(scanStart.getTime() + 5000);
+  const promptOf = () => ({
+    _id: new ObjectId(), frequency: 'Daily', lastScannedAt: at,
+    engineState: {
+      chatgpt: { lastScannedAt: at }, gemini: { lastScannedAt: at },
+      claude: { lastScannedAt: new Date(BASE - DAY) }, perplexity: { lastScannedAt: new Date(BASE - DAY) },
+    },
+  });
+  const ENG = ['chatgpt', 'gemini', 'claude', 'perplexity'];
+
+  it('scheduled: only the due engines are asked; the others are carried', () => {
+    const plan = cadence.planPromptEngines(promptOf(), ENG, { scanStart, timeScale: 1 });
+    assert.deepEqual(plan.ask, ['chatgpt', 'gemini']);
+    assert.deepEqual(plan.due, ['chatgpt', 'gemini']);
+    assert.deepEqual(plan.carry, ['claude', 'perplexity']);
+  });
+
+  it('refresh all (force): every engine asked, only the due engines reset', () => {
+    const p = promptOf();
+    const plan = cadence.planPromptEngines(p, ENG, { scanStart, timeScale: 1, force: true });
+    assert.deepEqual(plan.ask, ENG);
+    assert.deepEqual(plan.due, ['chatgpt', 'gemini']);
+    assert.deepEqual(plan.carry, []);
+    const result = { platforms: ENG.map((e) => ({ platformId: e })) };
+    const set = cadence.engineStateWrites(p, result, plan, { scanId: 'S', scanStart, now, timeScale: 1 });
+    assert.equal(set['engineState.chatgpt.lastScannedAt'].getTime(), BASE + 2 * DAY, 'fixed-rate advance');
+    assert.equal(set['engineState.claude.lastScannedAt'], undefined, 'claude was not due: timer kept');
+    assert.equal(set['engineState.claude.lastScanId'], 'S', 'but its fresh answer is the new carry source');
+    assert.equal(set['engineState.claude.lastAnsweredAt'].getTime(), now.getTime());
+  });
+
+  it('single refresh: every engine asked and every engine reset to now', () => {
+    const p = promptOf();
+    const plan = cadence.planPromptEngines(p, ENG, { scanStart, timeScale: 1, singlePrompt: true });
+    assert.deepEqual(plan.ask, ENG);
+    assert.deepEqual(plan.due, ENG);
+    const result = { platforms: ENG.map((e) => ({ platformId: e })) };
+    const set = cadence.engineStateWrites(p, result, plan, { scanId: 'S', scanStart, now, timeScale: 1, singlePrompt: true });
+    for (const e of ENG) assert.equal(set[`engineState.${e}.lastScannedAt`].getTime(), now.getTime(), e);
+  });
+
+  it('a failed engine keeps its state (stays due); a carried engine is never written as answered', () => {
+    const p = promptOf();
+    p.engineState.claude.lastScanId = 'OLD';
+    const plan = cadence.planPromptEngines(p, ENG, { scanStart, timeScale: 1 });
+    const result = { platforms: [
+      { platformId: 'chatgpt', error: true },
+      { platformId: 'gemini' },
+      { platformId: 'claude', carried: true, carriedFrom: { scanId: 'OLD', answeredAt: at } },
+    ] };
+    const set = cadence.engineStateWrites(p, result, plan, { scanId: 'S', scanStart, now, timeScale: 1 });
+    assert.equal(Object.keys(set).some((k) => k.startsWith('engineState.chatgpt.')), false, 'failed: untouched');
+    assert.ok(set['engineState.gemini.lastScannedAt']);
+    assert.equal(Object.keys(set).some((k) => k.startsWith('engineState.claude.')), false, 'carried with a pointer: untouched');
+  });
+
+  it('nextScanAt: the earliest due (prompt, engine) pair', () => {
+    const p = promptOf();
+    // chatgpt/gemini due BASE + 1d; claude/perplexity BASE + 6d.
+    assert.equal(cadence.nextPromptDueAt(p, ENG, { scanStart }).getTime(), BASE + DAY);
+    assert.equal(cadence.nextPromptDueAt(p, ['claude', 'perplexity'], { scanStart }).getTime(), BASE + 6 * DAY);
+    assert.equal(cadence.nextPromptDueAt(p, ['ai_mode'], { scanStart }).getTime(), scanStart.getTime(), 'never asked: due now');
+    assert.equal(cadence.nextPromptDueAt(p, [], { scanStart }), null);
+  });
+
+  it('a legacy prompt pins every engine anchor at its first per-engine run (so a slow engine stops sliding)', () => {
+    const p = { _id: new ObjectId(), frequency: 'Daily', lastScannedAt: new Date(BASE + DAY) };
+    const plan = cadence.planPromptEngines(p, ENG, { scanStart, timeScale: 1 });
+    const result = { platforms: plan.ask.map((e) => ({ platformId: e })) };
+    const set = cadence.engineStateWrites(p, result, plan, { scanId: 'S', scanStart, now, timeScale: 1 });
+    for (const e of ENG) assert.ok(set[`engineState.${e}.lastScannedAt`] instanceof Date, `${e} anchored`);
+    for (const e of plan.carry) {
+      assert.equal(set[`engineState.${e}.lastScannedAt`].getTime(), cadence.engineAnchor(p, e).getTime(), `${e} keeps its legacy anchor`);
+    }
+  });
+
+  it('property: an engine is never asked twice within its interval on scheduled ticks', () => {
+    fc.assert(
+      fc.property(freqArb, fc.integer({ min: 1, max: 40 }), (freq, days) => {
+        const prompt = { _id: new ObjectId(), frequency: freq };
+        const asked = simulateTicks(prompt, days);
+        return SIX.every((e) => {
+          const interval = cadence.engineIntervalDays(prompt, e);
+          return asked[e] <= Math.ceil(days / interval) + 1;
+        });
+      }),
+      { numRuns: 200 },
+    );
+  });
+});

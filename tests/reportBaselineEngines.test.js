@@ -540,7 +540,9 @@ describe('tracker.baseline.engines compares like with like (review #22)', () => 
   // Google surfaces (gsport): + noAnswer, so a "no AI answer" at the baseline
   // is not an answered question (_engineQuestions).
   const BASELINE_SELECT =
-    'completedAt results.promptId results.platforms.platformId results.platforms.mentioned results.platforms.cited results.platforms.error results.platforms.noAnswer';
+    'completedAt results.promptId results.platforms.platformId results.platforms.mentioned results.platforms.cited results.platforms.error results.platforms.noAnswer '
+    // Tracker 2.0 (T4): a carried answer is not a delivery (promptDelivered).
+    + 'results.platforms.carried';
   /** The view reads: no trigger filter, not the answers read by _id, not the
    *  trend's carry-forward read (UX audit review: its own metrics-projection
    *  read, one per monitor with trend points; see trendCarryReads). */

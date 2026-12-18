@@ -38,6 +38,8 @@ src/routes/devRoutes.js
 !/scripts/checkModelCatalog.js
 # Pricing launch (T5): the AI Tracker cost report / launch gate CLI.
 !/scripts/trackerCostReport.js
+# Tracker 2.0 (T4): one-off data migrations (engine state seed, ...).
+!/scripts/migrations/
 
 # Rendered email previews (scripts/previewEmails.js output) — build artifact
 /.preview/

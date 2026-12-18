@@ -17,6 +17,9 @@ const tierService = require('./tierService');
 const flagService = require('./flagService');
 const { can } = require('../middleware/permissions.policy');
 const { isMeasured } = require('./aiTrackerVisibility');
+// Tracker 2.0 (T4): same "delivered" rule as every other reader. Lazy: the
+// view module loads the scan engine.
+const promptDelivered = (r) => require('./aiTrackerView').promptDelivered(r);
 
 const SERIES_DAYS = 30;
 
@@ -33,6 +36,8 @@ const SERIES_PROJECTION = {
   'results.platforms.error': 1,
   // Google surfaces: needed to skip "no AI Overview / AI Mode answer" results.
   'results.platforms.noAnswer': 1,
+  // Tracker 2.0 (T4): carried answers (engine not asked that day).
+  'results.platforms.carried': 1,
 };
 
 const norm = (s) => String(s == null ? '' : s).trim().toLowerCase();
@@ -114,6 +119,12 @@ async function seriesFromScans(trackerIds, prompts, days) {
     let counted = false;
     for (const r of scan.results || []) {
       if (!wanted.has(norm(r.prompt))) continue;
+      // Tracker 2.0 (T4): a result whose asked engines all failed is not a
+      // delivery (promptDelivered): its carried answers alone do not make the
+      // day. On a delivered day the carried answers count like fresh ones (a
+      // weekly engine keeps its last answer, so "mentioned" does not flip on
+      // the days it is not asked).
+      if (!promptDelivered(r)) continue;
       for (const pf of r.platforms || []) {
         // AI Search audit B11: an errored engine produced no answer. Counting
         // it read as "not visible"; skip it like every scan-engine reader does.

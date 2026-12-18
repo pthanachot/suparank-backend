@@ -1809,16 +1809,43 @@ async function canAffordAction(action, { orgId, userId, ctx = {} } = {}) {
  *
  * @returns {{ scanned: number, refundedGroups: number, failed: number }}
  */
+// Tracker review: an AI Tracker scan hold is live while its monitor is still
+// scanning and was written in the last 30 minutes (the stuck rule
+// recoverStuckScans uses). Tracker 2.0 scans of a large monitor run 40 to 70
+// minutes, so a 30-minute-old hold is not an orphan by age alone. A hold older
+// than this is swept whatever the monitor says.
+const TRACKER_HOLD_MAX_MS = 6 * 60 * 60 * 1000;
+
+async function _liveTrackerHold(orphan, staleBefore, now) {
+  const md = orphan && orphan.metadata;
+  if (!md || md.feature !== 'aiTrackerScan' || !md.trackerId) return false;
+  if (orphan.createdAt && now - new Date(orphan.createdAt).getTime() > TRACKER_HOLD_MAX_MS) return false;
+  try {
+    const AiTracker = require('../models/AiTracker');
+    const t = await AiTracker.findById(md.trackerId).select('scanStatus updatedAt').lean();
+    return Boolean(t && ['scanning', 'pending'].includes(t.scanStatus)
+      && t.updatedAt && new Date(t.updatedAt) >= staleBefore);
+  } catch {
+    return false;
+  }
+}
+
 async function sweepOrphanedPendingCredits({ olderThanMs = 30 * 60 * 1000, logPrefix = '[credit-sweep]' } = {}) {
-  const cutoff = new Date(Date.now() - olderThanMs);
+  const now = Date.now();
+  const cutoff = new Date(now - olderThanMs);
   const orphans = await CreditTransaction.find({
     status: 'pending',
     createdAt: { $lt: cutoff },
-  }).select('_id').lean();
+  }).select('_id metadata createdAt').lean();
 
   let refundedGroups = 0;
   let failed = 0;
+  let skippedLive = 0;
   for (const orphan of orphans) {
+    if (await _liveTrackerHold(orphan, cutoff, now)) {
+      skippedLive++;
+      continue;
+    }
     try {
       const result = await refund(orphan._id.toString());
       if (result.refunded > 0) refundedGroups++;
@@ -1830,7 +1857,8 @@ async function sweepOrphanedPendingCredits({ olderThanMs = 30 * 60 * 1000, logPr
   if (refundedGroups > 0) {
     console.log(`${logPrefix} refunded ${refundedGroups} orphaned credit transaction group(s)`);
   }
-  return { scanned: orphans.length, refundedGroups, failed };
+  if (skippedLive > 0) console.log(`${logPrefix} kept ${skippedLive} hold(s) of AI Tracker scans still running`);
+  return { scanned: orphans.length, refundedGroups, failed, skippedLive };
 }
 
 module.exports = {

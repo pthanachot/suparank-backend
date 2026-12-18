@@ -502,6 +502,10 @@ async function reconcile(orgId, { reason = 'manual', notify = true, tierInfo = n
         if (used + extra > lim.limitUnits) break;
         restoreIds.push(p._id);
         used += extra;
+        // Tracker review: the monitor's nextScanAt was computed under the
+        // weekly cadence (up to 6 days out). Kick it so the restored Daily
+        // prompts are asked at the next scheduled run, not the old weekly date.
+        kicked.add(String(p.trackerId));
       }
     }
 
@@ -525,7 +529,6 @@ async function reconcile(orgId, { reason = 'manual', notify = true, tierInfo = n
           { $set: { active: true, pausedBy: null, pausedAt: null } },
         );
         result.resumed = r?.modifiedCount ?? 0;
-        await kickTrackers([...kicked]);
       }
       if (restoreIds.length) {
         const r = await AiTrackerPrompt.updateMany(
@@ -534,6 +537,7 @@ async function reconcile(orgId, { reason = 'manual', notify = true, tierInfo = n
         );
         result.restored = r?.modifiedCount ?? 0;
       }
+      if (resumeIds.length || restoreIds.length) await kickTrackers([...kicked]);
     }
     result.usedUnits = used;
     return result;

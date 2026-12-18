@@ -18,6 +18,7 @@ const { __test } = require('../../src/controllers/aiTrackerController');
 const { FREQ_DAYS, freqMsOf, cronToleranceMs, isPromptDue, advanceLastScannedAt } = __test;
 
 const DAY = 24 * 60 * 60 * 1000;
+const HOUR = 60 * 60 * 1000;
 const BASE = Date.UTC(2026, 0, 1); // fixed anchor — properties never read the clock
 
 // Time scales chosen so freqMs stays an integer (86_400_000 divides cleanly),
@@ -552,6 +553,56 @@ describe('Tracker 2.0: run plans', () => {
     const p2 = cadence.planPromptEngines(fresh, ['claude'], { scanStart, timeScale: 1 });
     const s2 = cadence.engineStateWrites(fresh, { platforms: [{ platformId: 'claude', error: true, errorNoRetry: true }] }, p2, { scanId: 'S', scanStart, now, timeScale: 1 });
     assert.ok(s2['engineState.claude.lastScannedAt'].getTime() >= now.getTime());
+  });
+
+  it('tracker review (D8): a Weekly prompt whose Claude kept a Daily-era stagger is realigned to the ChatGPT day on its next answer', () => {
+    // Legacy Daily prompt changed to Weekly: ChatGPT next due BASE+2d, Claude due BASE (staggered phase).
+    const chatAnchor = new Date(BASE - 5 * DAY);
+    const claudeAnchor = new Date(BASE - 7 * DAY);
+    const p = {
+      _id: new ObjectId(), frequency: 'Weekly', lastScannedAt: chatAnchor,
+      engineState: { chatgpt: { lastScannedAt: chatAnchor }, claude: { lastScannedAt: claudeAnchor } },
+    };
+    const start = new Date(BASE + HOUR);
+    const plan = cadence.planPromptEngines(p, ['chatgpt', 'claude'], { scanStart: start, timeScale: 1 });
+    assert.deepEqual(plan.ask, ['claude']);
+    const set = cadence.engineStateWrites(p, { platforms: [{ platformId: 'claude' }, { platformId: 'chatgpt', carried: true }] }, plan, { scanId: 'S', scanStart: start, now: start, timeScale: 1 });
+    assert.equal(set['engineState.claude.lastScannedAt'].getTime(), chatAnchor.getTime(), 'Claude now shares the ChatGPT anchor');
+    const after = { ...p, engineState: { ...p.engineState, claude: { lastScannedAt: set['engineState.claude.lastScannedAt'] } } };
+    assert.equal(cadence.engineDueAt(after, 'claude').getTime(), cadence.engineDueAt(after, 'chatgpt').getTime(), 'one scan day a week');
+    // A Daily prompt keeps its stagger (Claude is slower than the prompt there).
+    const daily = { ...p, frequency: 'Daily' };
+    const dPlan = cadence.planPromptEngines(daily, ['chatgpt', 'claude'], { scanStart: start, timeScale: 1 });
+    const dSet = cadence.engineStateWrites(daily, { platforms: [{ platformId: 'claude' }, { platformId: 'chatgpt' }] }, dPlan, { scanId: 'S', scanStart: start, now: start, timeScale: 1 });
+    assert.equal(dSet['engineState.claude.lastScannedAt'].getTime(), claudeAnchor.getTime() + 7 * DAY, 'fixed-rate advance, no realign');
+    // A fast engine that is overdue (failing for days) does not drag Claude into daily asks.
+    const stale = { ...p, engineState: { chatgpt: { lastScannedAt: new Date(BASE - 20 * DAY) }, claude: { lastScannedAt: claudeAnchor } } };
+    const sPlan = cadence.planPromptEngines(stale, ['chatgpt', 'claude'], { scanStart: start, timeScale: 1 });
+    const sSet = cadence.engineStateWrites(stale, { platforms: [{ platformId: 'claude' }, { platformId: 'chatgpt', error: true, errorTransient: true }] }, sPlan, { scanId: 'S', scanStart: start, now: start, timeScale: 1 });
+    assert.equal(sSet['engineState.claude.lastScannedAt'].getTime(), claudeAnchor.getTime() + 7 * DAY);
+  });
+
+  it('tracker review: a capped or account failure is transient: the pair stays due with no strike, asked again next tick', () => {
+    const anchor = new Date(BASE - 5 * DAY);
+    const weekly = (st = {}) => ({
+      _id: new ObjectId(), frequency: 'Weekly', lastScannedAt: anchor,
+      engineState: { chatgpt: { lastScannedAt: anchor, lastScanId: 'OLD', ...st } },
+    });
+    const plan = cadence.planPromptEngines(weekly(), ['chatgpt'], { scanStart, timeScale: 1 });
+    assert.deepEqual(plan.due, ['chatgpt']);
+    const capped = cadence.engineStateWrites(weekly({ failedAsks: 2 }), { platforms: [{ platformId: 'chatgpt', error: true, errorTransient: true }] }, plan, { scanId: 'S', scanStart, now, timeScale: 1 });
+    assert.equal(capped['engineState.chatgpt.lastScannedAt'], undefined, 'not pushed a week out');
+    assert.equal(capped['engineState.chatgpt.failedAsks'], undefined, 'no strike (not even the third)');
+    // The next day it is still due, so the daily tick asks it again.
+    const nextDay = cadence.planPromptEngines(weekly({ failedAsks: 2 }), ['chatgpt'], { scanStart: new Date(scanStart.getTime() + DAY), timeScale: 1 });
+    assert.deepEqual(nextDay.due, ['chatgpt']);
+
+    // The scan engine stores the flag from the error.
+    const { failureFlags } = require('../../src/services/aiTrackerScanEngine');
+    assert.deepEqual(failureFlags(Object.assign(new Error('cap'), { noRetry: true, fallbackCapped: true })), { errorTransient: true });
+    assert.deepEqual(failureFlags(Object.assign(new Error('funds'), { noRetry: true, account: true })), { errorTransient: true });
+    assert.deepEqual(failureFlags(Object.assign(new Error('refusal'), { noRetry: true })), { errorNoRetry: true });
+    assert.deepEqual(failureFlags(new Error('timeout')), {});
   });
 
   it('review fix: the carry max age never ends before the pair\'s next planned ask', () => {

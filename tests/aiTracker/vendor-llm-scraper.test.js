@@ -605,6 +605,31 @@ describe('runScan with app answers', () => {
     assert.deepEqual(pr.sources, [{ url: 'https://a.com/x', domain: 'a.com' }]);
     assert.equal(pr.source, 'api');
   });
+
+  it('tracker review: Claude sources are the URLs its answer cites, not every page its web search returned', async () => {
+    process.env.ANTHROPIC_API_KEY = 'test-key';
+    vendorMock.script({
+      claude: [vendorMock.jsonReply({
+        content: [
+          {
+            type: 'web_search_tool_result',
+            content: [
+              { type: 'web_search_result', url: 'https://cited.com/a' },
+              { type: 'web_search_result', url: 'https://yourpage.com/not-cited' },
+            ],
+          },
+          { type: 'text', text: 'Cited leads this space.', citations: [{ type: 'web_search_result_location', url: 'https://cited.com/a' }] },
+        ],
+        usage: { input_tokens: 60, output_tokens: 25 },
+      })],
+    });
+    const result = await searchPlatform('claude', 'best crm', ctx);
+    assert.deepEqual(result.citedUrls, ['https://cited.com/a']);
+    assert.ok(result.citations.includes('https://yourpage.com/not-cited'), 'citations keep every search result (embed path)');
+    const pr = { platformId: 'claude' };
+    copyAnswerSource(pr, result);
+    assert.deepEqual(pr.sources.map((x) => x.url), ['https://cited.com/a']);
+  });
 });
 
 describe('answerSourceFields (what the API serves)', () => {

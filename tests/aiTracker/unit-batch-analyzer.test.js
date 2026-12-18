@@ -637,7 +637,8 @@ describe('runScan with the batched analyzer', () => {
     assert.equal(out.telemetry.analyzerMode, 'batched');
     assert.equal(out.telemetry.analyzerBatches, 2);
     assert.equal(out.telemetry.analyzerPerAnswer, 0);
-    assert.equal(out.telemetry.analyzerCalls, 6, 'answers analysed');
+    assert.equal(out.telemetry.analyzerCalls, 2, 'e2e review: real calls, one per prompt batch');
+    assert.equal(out.telemetry.answersAnalyzed, 6, 'answers analysed');
     assert.equal(out.telemetry.fallbackCount, 0);
     assert.ok(out.competitorResults.some((c) => c.name === 'Ahrefs'));
   });
@@ -657,6 +658,7 @@ describe('runScan with the batched analyzer', () => {
     assert.equal(rows.filter((r) => r.metadata.step === 'analyze_batch').length, 0);
     assert.equal(out.telemetry.analyzerMode, 'per_answer');
     assert.equal(out.telemetry.analyzerCalls, 3);
+    assert.equal(out.telemetry.answersAnalyzed, 3);
   });
 
   it('batched but no Anthropic key: runs per answer (claude engine is off too)', async () => {

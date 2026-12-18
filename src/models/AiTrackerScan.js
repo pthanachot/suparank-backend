@@ -132,6 +132,10 @@ const platformResultSchema = new mongoose.Schema({
   // (a refusal, 401/402/403, a rejected task: err.noRetry). The engine then
   // waits its full interval instead of a daily retry (aiTrackerCadence).
   errorNoRetry: { type: Boolean, default: undefined },
+  // Tracker review: a failure from a platform-level condition that clears on
+  // its own (the daily API fallback cap, a DataForSEO account/funds problem).
+  // The pair stays due (aiTrackerCadence.engineStateWrites).
+  errorTransient: { type: Boolean, default: undefined },
 }, { _id: false });
 
 const promptResultSchema = new mongoose.Schema({

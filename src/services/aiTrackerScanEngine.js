@@ -759,6 +759,12 @@ async function searchClaude(query, ctx) {
     // web_search blocks in a single response; the same query across blocks
     // would otherwise be stored as duplicates.
     const fanoutSet = new Set();
+    // Tracker review: the URLs the answer itself cites (text-block citations),
+    // without the rest of what the one web search returned. The answer card's
+    // "Sources" list reads these, so a page the answer did not cite is never
+    // listed (and marked "Your page") under it.
+    const citedUrls = [];
+    const citedSeen = new Set();
     const textBlocks = []; // Keep full blocks for citation position embedding
     if (Array.isArray(data.content)) {
       for (const block of data.content) {
@@ -781,6 +787,10 @@ async function searchClaude(query, ctx) {
           // Extract citation URLs from text block citations (web_search_result_location)
           if (Array.isArray(block.citations)) {
             for (const cite of block.citations) {
+              if (cite.url && isSafeCitationURL(cite.url) && !citedSeen.has(cite.url)) {
+                citedSeen.add(cite.url);
+                citedUrls.push(cite.url);
+              }
               if (cite.url && !seen.has(cite.url) && isSafeCitationURL(cite.url)) {
                 seen.add(cite.url);
                 citations.push(cite.url);
@@ -801,6 +811,15 @@ async function searchClaude(query, ctx) {
         }
       }
     }
+    // Markdown links in the answer are cited by it too (no structured citation).
+    if (citedUrls.length === 0 && answer) {
+      for (const url of extractCitationsFromText(answer)) {
+        if (!citedSeen.has(url) && isSafeCitationURL(url)) {
+          citedSeen.add(url);
+          citedUrls.push(url);
+        }
+      }
+    }
 
     // (Cost recorded above, right after the body was read.)
     if (!answer || answer.trim().length === 0) {
@@ -810,7 +829,7 @@ async function searchClaude(query, ctx) {
     const fanoutQueries = [...fanoutSet];
     const blockCiteCount = textBlocks.reduce((n, b) => n + (Array.isArray(b.citations) ? b.citations.length : 0), 0);
     console.log(`[claude] model=${model} query_len=${query.length} answer_len=${answer.length} citations=${citations.length} blockCitations=${blockCiteCount} blocks=${textBlocks.length} fanout=${fanoutQueries.length}`);
-    return { answer, citations, fanoutQueries, blocks: textBlocks, modelVariant: model, ...(claudeTruncated && { truncated: true }), ...apiSource('anthropic') };
+    return { answer, citations, citedUrls, fanoutQueries, blocks: textBlocks, modelVariant: model, ...(claudeTruncated && { truncated: true }), ...apiSource('anthropic') };
   } finally {
     clearTimeout(timeout);
   }
@@ -1097,8 +1116,12 @@ async function searchGoogleSurface(engineId, query, ctx, { market: marketIn = nu
     if (!res.ok) {
       const text = await Promise.resolve().then(() => res.text()).catch(() => '');
       const err = new Error(`DataForSEO (${surface.label}) returned status ${res.status}: ${String(text).slice(0, 200)}`);
-      // Refused credentials, no funds, no access: the same on every retry.
-      if (res.status === 401 || res.status === 402 || res.status === 403) err.noRetry = true;
+      // Refused credentials, no funds, no access: the same on every retry,
+      // but an account condition (clears after a top-up), not the prompt's.
+      if (res.status === 401 || res.status === 402 || res.status === 403) {
+        err.noRetry = true;
+        err.account = true;
+      }
       throw err;
     }
 
@@ -1127,7 +1150,10 @@ async function searchGoogleSurface(engineId, query, ctx, { market: marketIn = nu
     const topCode = Number(data.status_code) || 0;
     if (topCode && topCode !== DFS_OK) {
       const err = new Error(`DataForSEO (${surface.label}) error ${topCode}: ${data.status_message || 'unknown'}`);
-      if (dataForSeoAccountCode(topCode)) err.noRetry = true;
+      if (dataForSeoAccountCode(topCode)) {
+        err.noRetry = true;
+        err.account = true;
+      }
       throw err;
     }
 
@@ -1151,6 +1177,7 @@ async function searchGoogleSurface(engineId, query, ctx, { market: marketIn = nu
       // A request rejection (e.g. AI Mode not offered for the market) and an
       // account code (auth, funds) fail the same way on a retry.
       if (dataForSeoTaskRejection(code) || dataForSeoAccountCode(code)) err.noRetry = true;
+      if (dataForSeoAccountCode(code)) err.account = true;
       throw err;
     }
 
@@ -4035,6 +4062,19 @@ const API_KEY_OF = Object.freeze({ chatgpt: 'CHATGPT_API_KEY', gemini: 'GEMINI_A
  *  - Every other engine, and ChatGPT / Gemini without the scraper: today's
  *    policy, 3 tries with backoff, noRetry errors stop early.
  */
+/**
+ * The cadence flags a failed engine answer stores (pure). noRetry stops
+ * withRetry; it is stored as errorNoRetry (wait the full interval) only for a
+ * failure of THIS ask (a refusal, a rejected task). A platform-level
+ * condition that clears on its own (today's API fallback cap, a DataForSEO
+ * account or funds problem) is errorTransient: the pair stays due.
+ */
+function failureFlags(err) {
+  if (!err || !err.noRetry) return {};
+  if (err.fallbackCapped || err.account) return { errorTransient: true };
+  return { errorNoRetry: true };
+}
+
 async function searchPlatform(platformId, query, ctx, opts = {}) {
   if (!scraperOnFor(platformId)) {
     return withRetry(() => searchPlatformDirect(platformId, query, ctx, opts));
@@ -4079,6 +4119,12 @@ function copyAnswerSource(platformResult, result) {
   if (result.fallbackFrom === 'scraper') platformResult.fallbackFrom = 'scraper';
   if (Array.isArray(result.sources)) {
     platformResult.sources = result.sources.slice(0, 30);
+  } else if (Array.isArray(result.citedUrls) && !result.noAnswer) {
+    // Claude (tracker review): only the URLs the answer cites. `citations`
+    // also holds every page its web search returned, cited or not.
+    if (result.citedUrls.length > 0) {
+      platformResult.sources = result.citedUrls.slice(0, 30).map((url) => ({ url, domain: extractDomainFromURL(url) }));
+    }
   } else if (Array.isArray(result.citations) && result.citations.length > 0 && !result.noAnswer) {
     // API engines: their cited URLs as a compact source list.
     platformResult.sources = result.citations.slice(0, 30).map((url) => ({ url, domain: extractDomainFromURL(url) }));
@@ -4397,6 +4443,8 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx, { plan = 
 
   // Copy one answer's analysis onto its platform result (both analyzer modes).
   const applyAnalysis = (platformResult, analysis) => {
+    // Answers analysed (the fallback rate's base). Per-answer mode makes one
+    // analyzer call per answer; batched mode counts its real calls below.
     analyzerCalls++;
     if (analysis?.fallback) fallbackCount++;
 
@@ -4535,7 +4583,11 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx, { plan = 
       platformResult.error = true;
       batchItem = null;
       // Tracker 2.0 (T4): a failure a retry cannot fix waits its full interval.
-      if (err && err.noRetry) platformResult.errorNoRetry = true;
+      // Tracker review: noRetry also stops withRetry for platform-level
+      // conditions that clear on their own (today's API fallback cap, a
+      // DataForSEO account or funds problem). Those are stored as transient:
+      // the pair stays due and is asked again at the next daily tick.
+      Object.assign(platformResult, failureFlags(err));
     }
     // Batched mode: every asked engine reports the prompt once (null = no answer to analyze).
     if (batcher) batcher.report(prompt._id.toString(), batchItem);
@@ -4607,11 +4659,15 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx, { plan = 
   // conditions live in docs/ai-tracker-observability.md — fallbackRate>5%
   // means the analyzer is degraded and every downstream metric is suspect.
   const durationMs = Date.now() - runStartedAt;
-  const fallbackRate = analyzerCalls > 0 ? Math.round((fallbackCount / analyzerCalls) * 100) : 0;
+  const answersAnalyzed = analyzerCalls;
+  // e2e review: batched mode makes one call per prompt batch (plus the
+  // per-answer calls of answers a batch did not cover), not one per answer.
+  if (batcher) analyzerCalls = batcher.counters.batches + batcher.counters.perAnswer;
+  const fallbackRate = answersAnalyzed > 0 ? Math.round((fallbackCount / answersAnalyzed) * 100) : 0;
   console.log(
     `[ai-tracker] scan complete: prompts=${results.length} platforms=${availablePlatforms.length} ` +
     `errors=${errorCount} noAnswers=${noAnswerCount} words=${totalAnswerWords} competitors=${detectedCompetitorCount} ` +
-    `durationMs=${durationMs} analyzerCalls=${analyzerCalls} fallbacks=${fallbackCount} fallbackRate=${fallbackRate}% ` +
+    `durationMs=${durationMs} analyzerCalls=${analyzerCalls} answersAnalyzed=${answersAnalyzed} fallbacks=${fallbackCount} fallbackRate=${fallbackRate}% ` +
     `carried=${carriedCount}` +
     (batcher ? ` analyzerMode=batched batches=${batcher.counters.batches} perAnswerFallbacks=${batcher.counters.perAnswer}` : '')
   );
@@ -4625,7 +4681,7 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx, { plan = 
     // that went to the per-answer chain (additive keys). carriedCount: carried
     // entries appended (not asked).
     telemetry: {
-      durationMs, errorCount, noAnswerCount, analyzerCalls, fallbackCount, fallbackRate, carriedCount,
+      durationMs, errorCount, noAnswerCount, analyzerCalls, answersAnalyzed, fallbackCount, fallbackRate, carriedCount,
       analyzerMode: batcher ? 'batched' : 'per_answer',
       analyzerBatches: batcher ? batcher.counters.batches : 0,
       analyzerPerAnswer: batcher ? batcher.counters.perAnswer : 0,
@@ -4640,6 +4696,7 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx, { plan = 
 module.exports = {
   runScan,
   aggregateCompetitors,
+  failureFlags,
   // Re-exported from config/aiTrackerEngines (the single source) for old callers.
   PLATFORMS,
   PLATFORM_IDS,

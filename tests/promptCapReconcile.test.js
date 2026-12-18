@@ -237,6 +237,23 @@ describe('reconcile: under the cap', () => {
     assert.equal(last.cadenceBeforeClamp, 'Daily');
   });
 
+  it('tracker review: an upgrade that only restores Daily cadences kicks the monitor (no wait for the old weekly date)', async () => {
+    const org = await seedOrg('professional');
+    const weekOut = new Date(Date.now() + 6 * 86400000);
+    const t = await seedTracker(await seedWs(org._id), { scanStatus: 'ready', nextScanAt: weekOut });
+    const other = await seedTracker(await seedWs(org._id), { scanStatus: 'ready', nextScanAt: weekOut });
+    await seedPrompts(t, Array.from({ length: 3 }, () => ({ frequency: 'Weekly', cadenceBeforeClamp: 'Daily' })));
+    await seedPrompts(other, weekly(2));
+    const before = Date.now();
+    const r = await cap.reconcile(org._id);
+    assert.equal(r.resumed, 0);
+    assert.equal(r.restored, 3);
+    const tr = await AiTracker.findById(t._id).lean();
+    assert.ok(tr.nextScanAt.getTime() <= Date.now() && tr.nextScanAt.getTime() >= before - 1000, 'due now');
+    const untouched = await AiTracker.findById(other._id).lean();
+    assert.equal(untouched.nextScanAt.getTime(), weekOut.getTime(), 'a monitor with nothing restored keeps its date');
+  });
+
   it('a resumed prompt whose Daily cadence was clamped gets it back in the same run (no second-run change)', async () => {
     const org = await seedOrg('professional', { maxAiTrackerDailyPrompts: 3 }); // 15 units
     const t = await seedTracker(await seedWs(org._id));

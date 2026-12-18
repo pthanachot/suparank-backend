@@ -202,6 +202,39 @@ function nextPromptDueAt(prompt, engines, { scanStart, timeScale = 1, minFrequen
 }
 
 /**
+ * Tracker review (D8): "a Weekly prompt asks all engines the same day". The
+ * stagger applies only while an engine's floor is longer than the prompt's
+ * cadence. After a cadence change (Daily -> Weekly by the user, a downgrade
+ * clamp, a migration order) a slow engine kept its staggered phase, so a
+ * Weekly monitor ran (and emailed) on up to 3 days a week. When such an
+ * engine (no stagger now) delivers on a due ask, its new anchor is the
+ * prompt's fast-engine anchor (the latest of the floor-1 engines), so both
+ * come due together from then on. Only when that anchor is on schedule (its
+ * next due date is after this run), so a failing fast engine never drags the
+ * slow one into daily asks. Mutates `set`.
+ */
+function realignUnstaggered(prompt, plan, set, { scanStart, timeScale = 1, singlePrompt = false, path, delivered }) {
+  if (singlePrompt || !scanStart) return;
+  const engines = plan.engines || [];
+  let ref = null;
+  for (const f of engines) {
+    if (engineFloorDays(f) > 1) continue;
+    const raw = set[path(f, 'lastScannedAt')] || (engineStateOf(prompt, f) || {}).lastScannedAt;
+    if (!raw) continue;
+    const at = new Date(raw);
+    if (!Number.isNaN(at.getTime()) && (!ref || at > ref)) ref = at;
+  }
+  if (!ref) return;
+  for (const e of plan.ask || []) {
+    if (!delivered.has(e) || engineFloorDays(e) <= 1 || staggerMs(prompt, e, timeScale) !== 0) continue;
+    const mine = set[path(e, 'lastScannedAt')];
+    if (!mine || new Date(mine).getTime() === ref.getTime()) continue;
+    if (ref.getTime() + engineIntervalMs(prompt, e, timeScale) <= scanStart.getTime()) continue;
+    set[path(e, 'lastScannedAt')] = new Date(ref);
+  }
+}
+
+/**
  * The `$set` paths a finished run writes for one prompt (empty object when
  * nothing changes). `result` is the prompt's result of this run, `plan` its
  * planPromptEngines() entry.
@@ -215,6 +248,8 @@ function nextPromptDueAt(prompt, engines, { scanStart, timeScale = 1, minFrequen
  *    403, a rejected task, which a retry cannot fix and may bill again) or the
  *    MAX_FAILED_ASKS-th failure in a row advances its anchor a full interval
  *    (as a delivery would) and resets the count. A delivery resets it too. A
+ *    transient platform failure (`errorTransient`: the daily API fallback cap,
+ *    a DataForSEO account/funds problem) stays due with no strike. A
  *    one-prompt refresh leaves a failed engine as it was;
  *  - a carried engine with no stored pointer: the pointer of the answer it
  *    carried (so the next run reads it directly);
@@ -228,6 +263,7 @@ function engineStateWrites(prompt, result, plan, { scanId, scanStart, now, timeS
   const platforms = result && Array.isArray(result.platforms) ? result.platforms : [];
   const path = (e, field) => `engineState.${e}.${field}`;
   const written = new Set();
+  const delivered = new Set();
   for (const e of plan.ask || []) {
     const entry = platforms.find((p) => p && p.platformId === e && !p.carried && !p.error);
     if (!entry) {
@@ -237,6 +273,12 @@ function engineStateWrites(prompt, result, plan, { scanId, scanStart, now, timeS
       const failed = platforms.find((p) => p && p.platformId === e && !p.carried && p.error);
       if (failed && !singlePrompt && (plan.due || []).includes(e)) {
         written.add(e);
+        // Tracker review: a platform-level condition (today's API fallback
+        // cap used up, a DataForSEO account or funds problem) is not this
+        // pair's fault and clears on its own (the cap resets at the next UTC
+        // day, an owner top-up). The pair stays due with no strike, so the
+        // next daily tick asks it again instead of waiting 7 to 30 days.
+        if (failed.errorTransient === true) continue;
         const st = engineStateOf(prompt, e);
         const fails = (st && Number(st.failedAsks)) || 0;
         if (failed.errorNoRetry === true || fails + 1 >= MAX_FAILED_ASKS) {
@@ -251,6 +293,7 @@ function engineStateWrites(prompt, result, plan, { scanId, scanStart, now, timeS
       continue;
     }
     written.add(e);
+    delivered.add(e);
     const st = engineStateOf(prompt, e);
     if (st && Number(st.failedAsks) > 0) set[path(e, 'failedAsks')] = 0;
     set[path(e, 'lastAnsweredAt')] = entry.answeredAt ? new Date(entry.answeredAt) : now;
@@ -261,6 +304,7 @@ function engineStateWrites(prompt, result, plan, { scanId, scanStart, now, timeS
       });
     }
   }
+  realignUnstaggered(prompt, plan, set, { scanStart, timeScale, singlePrompt, path, delivered });
   for (const p of platforms) {
     if (!p || !p.carried || !p.carriedFrom || !p.carriedFrom.scanId || written.has(p.platformId)) continue;
     const st = engineStateOf(prompt, p.platformId);

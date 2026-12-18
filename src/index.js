@@ -552,6 +552,23 @@ cron.schedule(cronSchedule, async () => {
     // px/SPEC.md T1 safety net: clamp each due org's active-prompt pool once
     // before its scans (missed webhook, admin edit, restore). Never throws.
     await require('./services/trackerPromptCapacity').reconcileForTrackers(dueTrackers, { reason: 'cron' });
+    // Tracker review: the reconcile above may resume plan-paused prompts or
+    // restore Daily cadences on monitors that were not due yet, and kicks
+    // them (nextScanAt = now). Pick those up in this tick instead of the next
+    // day's.
+    try {
+      const kickedNow = await AiTracker.find({
+        _id: { $nin: dueTrackers.map((t) => t._id) },
+        scanStatus: { $in: ['ready', 'failed'] },
+        nextScanAt: { $lte: new Date() },
+      });
+      if (kickedNow.length) {
+        console.log(`[cron] ${kickedNow.length} tracker(s) became due in the reconcile`);
+        dueTrackers = dueTrackers.concat(kickedNow);
+      }
+    } catch (e) {
+      console.error('[cron] re-query after the reconcile failed:', e.message);
+    }
 
     await Promise.allSettled(dueTrackers.map(async (tracker) => {
       try {

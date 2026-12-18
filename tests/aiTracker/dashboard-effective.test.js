@@ -468,7 +468,10 @@ describe('Tracker 2.0: carried answers on the dashboard', () => {
     });
     const res = await call(aiTrackerController.getMonitor, { workspace: ws, params: { monitorId: tracker._id.toString() } });
     assert.equal(res.statusCode, 200);
-    return res.body;
+    // The answer view's history (one entry per scan, newest first).
+    const hist = await call(aiTrackerController.getPromptHistory, { workspace: ws, params: { monitorId: tracker._id.toString(), promptId: p._id.toString() }, query: {} });
+    assert.equal(hist.statusCode, 200);
+    return { ...res.body, history: hist.body };
   }
 
   const strip = (x) => JSON.parse(JSON.stringify(x, (k, v) => (['carried', 'carriedFrom', 'id', 'scanId', 'promptId', 'lastChecked', 'lastCheckedAt', 'createdAt'].includes(k) ? undefined : v)));
@@ -489,5 +492,10 @@ describe('Tracker 2.0: carried answers on the dashboard', () => {
     // No "Lost/Now mentioned on Perplexity" for the carried day.
     const changes = (carried.changes || []).filter((c) => c.platformId === 'perplexity');
     assert.deepEqual(changes, []);
+    // Prompt history: the carried day's Perplexity entry has the source text and says it is carried.
+    assert.deepEqual(strip(carried.history.entries.map((e) => e.platforms)), strip(fresh.history.entries.map((e) => e.platforms)));
+    const histCell = carried.history.entries[0].platforms.find((pl) => pl.platformId === 'perplexity');
+    assert.equal(histCell.carried, true);
+    assert.equal(histCell.aiResponse, 'Suparank and Ahrefs, says Perplexity.');
   });
 });

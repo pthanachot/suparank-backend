@@ -221,7 +221,14 @@ async function patchCarriedAnswers(scans, { Scan = null } = {}) {
   if (wanting.length === 0) return 0;
   const Model = Scan || require('../models/AiTrackerScan');
   const ids = [...new Set(wanting.map((w) => String(w.p.carriedFrom.scanId)))];
-  const sources = await Model.find({ _id: { $in: ids } }).select(ANSWER_TEXT_PROJECTION).lean();
+  // One prompt (the answer view, prompt history): read only its result of
+  // each source scan, not every prompt's answers.
+  const promptIds = [...new Set(wanting.map((w) => w.promptId))];
+  const { Types } = require('mongoose');
+  const onePrompt = promptIds.length === 1 && Types.ObjectId.isValid(promptIds[0]);
+  const sources = await Model.find({ _id: { $in: ids } })
+    .select(onePrompt ? { results: { $elemMatch: { promptId: new Types.ObjectId(promptIds[0]) } } } : ANSWER_TEXT_PROJECTION)
+    .lean();
   const byId = new Map((sources || []).map((s) => [String(s._id), s]));
   let n = 0;
   for (const w of wanting) {

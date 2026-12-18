@@ -17,9 +17,10 @@ const TIERS = [
     displayName: 'Free',
     monthlyPrice: 0,
     yearlyPrice: 0,
-    // v4.1 Table 1 — Free: fixed lifetime bundles (3 articles, 5 audits, 50 keywords,
-    // 5 one-off tracker checks), budget model preset, 0 monitors, 2 engines.
-    maxArticlesPerMonth: 3,
+    // Launch pricing (2026-12-18, px/SPEC.md P1) — Free: fixed lifetime bundles
+    // (2 articles, 5 audits, 20 keyword searches, 5 one-off tracker checks on 2
+    // engines), budget model preset, 0 recurring monitors, 50-credit sample.
+    maxArticlesPerMonth: 2,
     articleLimitType: 'lifetime',
     maxAiTrackerPromptsPerMonth: 5,
     aiTrackerPromptLimitType: 'lifetime',
@@ -36,14 +37,20 @@ const TIERS = [
     // gets 1 instance for 5 manual checks and 0 recurring scans — exactly Table 1.
     maxAiTrackerMonitors: 1,
     maxAiTrackerPlatforms: 2,
+    // Free has no scheduled scans, so no active-prompt pool (null = not applicable).
+    maxAiTrackerDailyPrompts: null,
+    aiTrackerExtraClientDailyPrompts: 0,
+    maxAiTrackerPromptsPerMonitor: 5,
     aiTrackerRefreshInterval: 'weekly',
-    maxKeywordLookupsPerMonth: 50,
+    maxKeywordLookupsPerMonth: 20,
     keywordLimitType: 'lifetime',
     maxAuditsPerMonth: 5,
     auditLimitType: 'lifetime',
     maxBrandVoices: 1,
     maxAvatars: 1,
     maxWorkspaces: 1,
+    maxExtraClients: 0,
+    extraClientPrice: 0,
 
     maxSites: 1,
     sitesSyncFrequency: 'weekly',
@@ -79,15 +86,21 @@ const TIERS = [
     tier: 'standard',
     displayName: 'Standard',
     monthlyPrice: 29,
-    yearlyPrice: 276,
-    // v4.1 Table 1 — Standard $29: 20 articles/mo, 25 prompts weekly, all 4 engines,
-    // 2 workspaces, 2 seats + 3 client viewers.
-    maxArticlesPerMonth: 20,
+    yearlyPrice: 290, // 2 months free
+    // Launch pricing (px/SPEC.md P1) — Standard $29: 1 workspace, 10 articles/mo,
+    // 25 active prompts weekly (= 5 daily-equivalent; weekly-only plan), 6 engines,
+    // 2 seats + 3 client viewers, 2,000 credits.
+    maxArticlesPerMonth: 10,
     articleLimitType: 'monthly',
-    maxAiTrackerPromptsPerMonth: 25,
+    // Churn guard only (new prompts per month). The real cap is the ACTIVE
+    // pool below (maxAiTrackerDailyPrompts, daily-equivalent; 1 daily = 5 weekly).
+    maxAiTrackerPromptsPerMonth: 50,
     aiTrackerPromptLimitType: 'monthly',
     maxAiTrackerMonitors: 3,
-    maxAiTrackerPlatforms: 4,
+    maxAiTrackerPlatforms: 6,
+    maxAiTrackerDailyPrompts: 5,
+    aiTrackerExtraClientDailyPrompts: 0,
+    maxAiTrackerPromptsPerMonitor: 100,
     aiTrackerRefreshInterval: 'weekly',
     maxKeywordLookupsPerMonth: 1000,
     keywordLimitType: 'monthly',
@@ -95,7 +108,9 @@ const TIERS = [
     auditLimitType: 'monthly',
     maxBrandVoices: 1,
     maxAvatars: 2,
-    maxWorkspaces: 2,
+    maxWorkspaces: 1,
+    maxExtraClients: 0,
+    extraClientPrice: 0,
     maxSites: 3,
     sitesSyncFrequency: 'weekly',
     maxSitemaps: 5,
@@ -106,7 +121,7 @@ const TIERS = [
     extraSeatPrice: 0,
     clientViewers: 3,
     supportTier: 'email24h',
-    creditsPerMonth: 3000,
+    creditsPerMonth: 2000,
     creditLimitType: 'monthly',
     contentVersionHistoryDays: 30,
     custom: {
@@ -124,16 +139,20 @@ const TIERS = [
   {
     tier: 'professional',
     displayName: 'Professional',
-    monthlyPrice: 99,
-    yearlyPrice: 948,
-    // v4.1 Table 1 — Professional $99: 50 articles/mo, 30 prompts daily, all 4 engines,
-    // 5 voices/avatars, 5 workspaces, 5 seats (+$10) + 10 client viewers, 10 monitors.
-    maxArticlesPerMonth: 50,
+    monthlyPrice: 129,
+    yearlyPrice: 1290, // 2 months free
+    // Launch pricing (px/SPEC.md P1) — Pro $129: 5 client workspaces, 40 articles/mo,
+    // 50 daily prompts (or 250 weekly), 6 engines, branded PDF client reports,
+    // 5 seats (+$10) + 10 client viewers, 6,000 credits.
+    maxArticlesPerMonth: 40,
     articleLimitType: 'monthly',
-    maxAiTrackerPromptsPerMonth: 30,
+    maxAiTrackerPromptsPerMonth: 500, // churn guard (new prompts per month)
     aiTrackerPromptLimitType: 'monthly',
     maxAiTrackerMonitors: 10,
-    maxAiTrackerPlatforms: 4,
+    maxAiTrackerPlatforms: 6,
+    maxAiTrackerDailyPrompts: 50,
+    aiTrackerExtraClientDailyPrompts: 0,
+    maxAiTrackerPromptsPerMonitor: 100,
     aiTrackerRefreshInterval: 'daily',
     maxKeywordLookupsPerMonth: 5000,
     keywordLimitType: 'monthly',
@@ -142,6 +161,8 @@ const TIERS = [
     maxBrandVoices: 5,
     maxAvatars: 5,
     maxWorkspaces: 5,
+    maxExtraClients: 0,
+    extraClientPrice: 0,
     maxSites: 10,
     sitesSyncFrequency: 'daily',
     maxSitemaps: 15,
@@ -152,10 +173,15 @@ const TIERS = [
     extraSeatPrice: 10,
     clientViewers: 10,
     supportTier: 'priority12h',
-    creditsPerMonth: 10000, // Phase 7: Table-1 Pro allocation
+    creditsPerMonth: 6000, // launch pricing (px/SPEC.md P1)
     creditLimitType: 'monthly',
     contentVersionHistoryDays: 90,
     custom: {
+      // Own logo and colours on client report PDFs ("Prepared by"), px/SPEC.md P7.
+      // Full white-label (domain, email, portal) stays Agency-only (whiteLabel).
+      brandedReports: true,
+      // 14-day card trial allowed on this plan (px/SPEC.md P11).
+      trialEligible: true,
       creditDeductionFlags: {
         aiChat: true,
         aiAgent: true,
@@ -171,15 +197,22 @@ const TIERS = [
     tier: 'agency',
     displayName: 'Agency',
     monthlyPrice: 299,
-    yearlyPrice: 2868,
-    // v4.1 Table 1 — Agency $299: 300 articles/mo, 100 pooled prompts daily, all 4
-    // engines, 10 workspaces, 15 seats (+$10) + unlimited client viewers, 25k crawl.
-    maxArticlesPerMonth: 300,
+    // Annual is closed for Agency at launch (px/SPEC.md P1): null = not sold.
+    yearlyPrice: null,
+    // Launch pricing (px/SPEC.md P1) — Agency $299: 15 client workspaces, then $19
+    // per extra client (each +1 workspace and +10 daily prompts) up to 40; 150
+    // articles/mo; 150 daily prompts (or 750 weekly); 6 engines; white-label
+    // reports and monthly client emails; 15 seats (+$10) + unlimited client
+    // viewers; 15,000 credits; onboarding call.
+    maxArticlesPerMonth: 150,
     articleLimitType: 'monthly',
-    maxAiTrackerPromptsPerMonth: 100,
+    maxAiTrackerPromptsPerMonth: 1500, // churn guard (new prompts per month)
     aiTrackerPromptLimitType: 'monthly',
     maxAiTrackerMonitors: null,  // unlimited
-    maxAiTrackerPlatforms: 4,
+    maxAiTrackerPlatforms: 6,
+    maxAiTrackerDailyPrompts: 150,
+    aiTrackerExtraClientDailyPrompts: 10,
+    maxAiTrackerPromptsPerMonitor: 100,
     aiTrackerRefreshInterval: 'daily',
     maxKeywordLookupsPerMonth: 25000,
     keywordLimitType: 'monthly',
@@ -187,7 +220,11 @@ const TIERS = [
     auditLimitType: 'monthly',
     maxBrandVoices: null,   // unlimited
     maxAvatars: null,       // unlimited
-    maxWorkspaces: 10,
+    maxWorkspaces: 15,
+    // Extra client workspaces bought at $19/mo each (Stripe add-on item). The
+    // effective cap is maxWorkspaces + purchased (tierService overlay), max 40.
+    maxExtraClients: 25,
+    extraClientPrice: 19,
     maxSites: null,          // unlimited
     sitesSyncFrequency: 'daily',
     maxSitemaps: 50,
@@ -198,10 +235,16 @@ const TIERS = [
     extraSeatPrice: 10,
     clientViewers: null,     // unlimited
     supportTier: 'slack',
-    creditsPerMonth: 30000, // Phase 7: Table-1 Agency allocation
+    creditsPerMonth: 15000, // launch pricing (px/SPEC.md P1)
     creditLimitType: 'monthly',
     contentVersionHistoryDays: 365, // v4.1: 12 months
     custom: {
+      // Pro + Agency: own logo and colours on client report PDFs (px/SPEC.md P7).
+      brandedReports: true,
+      // Agency only: scheduled monthly client report emails (px/SPEC.md P8).
+      monthlyClientEmails: true,
+      // 14-day card trial allowed on this plan (px/SPEC.md P11).
+      trialEligible: true,
       // White-label entitlement — gates BrandConfig (custom branding),
       // and later tenant domains + per-tenant email (Phases 8-12).
       whiteLabel: true,

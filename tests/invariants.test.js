@@ -260,10 +260,10 @@ test('inv8: roadmap credit policy gates map to NO active cost (inert)', () => {
 
 test('per-tier smoke: tier config + preset + representative cost line up', () => {
   const expected = {
-    free: { creditsPerMonth: 0, maxArticlesPerMonth: 3, supportTier: 'docs', preset: 'budget' },
-    standard: { creditsPerMonth: 3000, maxArticlesPerMonth: 20, supportTier: 'email24h', preset: '' },
-    professional: { creditsPerMonth: 10000, maxArticlesPerMonth: 50, supportTier: 'priority12h', preset: '' },
-    agency: { creditsPerMonth: 30000, maxArticlesPerMonth: 300, supportTier: 'slack', preset: '' },
+    free: { creditsPerMonth: 0, maxArticlesPerMonth: 2, supportTier: 'docs', preset: 'budget' },
+    standard: { creditsPerMonth: 2000, maxArticlesPerMonth: 10, supportTier: 'email24h', preset: '' },
+    professional: { creditsPerMonth: 6000, maxArticlesPerMonth: 40, supportTier: 'priority12h', preset: '' },
+    agency: { creditsPerMonth: 15000, maxArticlesPerMonth: 150, supportTier: 'slack', preset: '' },
   };
   for (const [name, exp] of Object.entries(expected)) {
     const cfg = tier(name);

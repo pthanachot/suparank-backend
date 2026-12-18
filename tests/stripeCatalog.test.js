@@ -55,12 +55,12 @@ test('subscription amounts match configTiers monthly/yearly prices', () => {
 
 test('concrete expected cents match v4.1 pricing (guards against config edits)', () => {
   const byKey = Object.fromEntries(buildPriceManifest().map((x) => [x.key, x.unitAmount]));
+  // Launch pricing (px/SPEC.md P1): $29/$290, $129/$1,290, Agency $299 monthly only.
   assert.strictEqual(byKey['standard-monthly'], 2900);
-  assert.strictEqual(byKey['standard-yearly'], 27600);
-  assert.strictEqual(byKey['pro-monthly'], 9900);
-  assert.strictEqual(byKey['pro-yearly'], 94800);
+  assert.strictEqual(byKey['standard-yearly'], 29000);
+  assert.strictEqual(byKey['pro-monthly'], 12900);
+  assert.strictEqual(byKey['pro-yearly'], 129000);
   assert.strictEqual(byKey['agency-monthly'], 29900);
-  assert.strictEqual(byKey['agency-yearly'], 286800);
 });
 
 test('extra-seat prices are monthly and match extraSeatPrice', () => {

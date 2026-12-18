@@ -16,9 +16,10 @@ const {
 } = require('../src/config/creditRules');
 
 // v4.1 Table 2 — credit cost of each ACTIVE (exists-today) action, paid tier,
-// default single-unit context.
+// default single-unit context. Launch pricing (px/SPEC.md P15): an article is a
+// count only (0 credits on every tier) and a manual tracker refresh is 15.
 const EXPECTED_PAID = {
-  articleGenerate: 100,
+  articleGenerate: 0,
   // fullDocRewrite (50) is DEFERRED/inactive — the /rewrite full-regenerate action
   // is unshipped; full-doc rewrites bill fullDocPass/articleGenerate. See the
   // "roadmap / not-built" test below. (Phase-14 review.)
@@ -31,8 +32,8 @@ const EXPECTED_PAID = {
   importUrl: 5,
   keywordLookup: 1, // 1 row
   promptResearch: 10,
-  trackerRefreshAll: 5, // 1 active prompt
-  trackerRefreshSingle: 5, // Phase 8: on-demand single-prompt refresh (flat 5)
+  trackerRefreshAll: 15, // 1 active prompt (P15: 15 per prompt)
+  trackerRefreshSingle: 15, // Phase 8: on-demand single-prompt refresh (P15: flat 15)
   contentAudit: 5,
   internalLinks: 10,
   // voiceExtraction is INACTIVE (Phase 6): no distinct endpoint — voice use during
@@ -69,12 +70,23 @@ test('Option B — Free fixed-bundle actions deduct 0 (count-gated elsewhere)', 
     ['articleGenerate', 'contentAudit', 'keywordLookup'].sort());
   for (const a of FIXED_BUNDLE_ACTIONS) {
     assert.equal(resolveCredits(a, { tier: 'free' }), 0, `${a} is 0 for Free`);
-    assert.ok(resolveCredits(a, { tier: 'professional' }) > 0, `${a} is >0 for paid`);
+    // P15: articleGenerate is count-only (0 on every tier, slot-gated).
+    if (CREDIT_COSTS[a].countOnly) assert.equal(resolveCredits(a, { tier: 'professional' }), 0, `${a} is count-only`);
+    else assert.ok(resolveCredits(a, { tier: 'professional' }) > 0, `${a} is >0 for paid`);
   }
 });
 
+test('P15: articleGenerate is count-only on every tier (the slot gate meters it)', () => {
+  assert.equal(CREDIT_COSTS.articleGenerate.countOnly, true);
+  for (const tier of ['free', 'standard', 'professional', 'agency']) {
+    assert.equal(resolveCredits('articleGenerate', { tier }), 0, tier);
+  }
+  // The only count-only action: nothing else silently became free.
+  assert.deepEqual(Object.keys(CREDIT_COSTS).filter((k) => CREDIT_COSTS[k].countOnly), ['articleGenerate']);
+});
+
 test('Option B — Free à-la-carte actions still cost full price (drawn from sample pool)', () => {
-  // Not in the fixed bundle → Free pays from its 200 sample pool, same as paid.
+  // Not in the fixed bundle → Free pays from its 50 sample pool, same as paid.
   for (const a of ['aiChatMessage', 'inlineAction', 'imageGenerate',
     'fullDocPass', 'briefOutline', 'reScore', 'importUrl']) {
     assert.equal(resolveCredits(a, { tier: 'free' }), resolveCredits(a, { tier: 'professional' }),
@@ -102,9 +114,9 @@ test('per-row cost — keyword lookup: 1/row, capped at 50', () => {
   assert.equal(resolveCredits('keywordLookup', { tier: 'standard', rows: 0 }), 0);
 });
 
-test('per-prompt cost — refresh-all: 5 × active prompts', () => {
-  assert.equal(resolveCredits('trackerRefreshAll', { tier: 'agency', activePrompts: 1 }), 5);
-  assert.equal(resolveCredits('trackerRefreshAll', { tier: 'agency', activePrompts: 12 }), 60);
+test('per-prompt cost — refresh-all: 15 × active prompts (P15)', () => {
+  assert.equal(resolveCredits('trackerRefreshAll', { tier: 'agency', activePrompts: 1 }), 15);
+  assert.equal(resolveCredits('trackerRefreshAll', { tier: 'agency', activePrompts: 12 }), 180);
   assert.equal(resolveCredits('trackerRefreshAll', { tier: 'agency', activePrompts: 0 }), 0);
 });
 
@@ -156,9 +168,9 @@ test('non-numeric / NaN / negative unit counts never leak a NaN or negative cred
 });
 
 test('ctx may be omitted entirely (defaults to a single paid unit)', () => {
-  assert.equal(resolveCredits('articleGenerate'), 100);
+  assert.equal(resolveCredits('articleGenerate'), 0); // P15: count only
   assert.equal(resolveCredits('keywordLookup'), 1);
-  assert.equal(resolveCredits('trackerRefreshAll'), 5);
+  assert.equal(resolveCredits('trackerRefreshAll'), 15);
 });
 
 test('Free + variable chat above 8K still costs 2 (à-la-carte from sample pool)', () => {

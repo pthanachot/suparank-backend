@@ -117,7 +117,7 @@ describe('ChatGPT two-API ladder', () => {
     assert.deepEqual(chatgptCalls.map((c) => JSON.parse(c.body).model), ['gpt-4o-mini', 'gpt-4.1-mini']);
     assert.ok(chatgptCalls.every((c) => c.url.includes('/v1/responses')), 'both rungs use the Responses API');
     assert.equal(p.modelVariant, 'gpt-4.1-mini-responses-fallback');
-    await ledger.assertConservation(beforeBal, orgId, { settled: 5, label: 'ladder' });
+    await ledger.assertConservation(beforeBal, orgId, { settled: 15, label: 'ladder' });
   });
 
   it('BOTH APIs fail across all retries → error:true, while the next prompt succeeds untouched (per-prompt isolation)', { timeout: 60_000 }, async () => {
@@ -153,7 +153,7 @@ describe('ChatGPT two-API ladder', () => {
     // Billing (AI Tracker audit 2026-12-05): refresh-all settles 5 × prompts
     // that DELIVERED. The prompt whose every engine failed is refunded; only
     // the answered one is billed. (Was: 10, the user paid for a failed pair.)
-    await ledger.assertConservation(beforeBal, orgId, { settled: 5, label: 'isolation' });
+    await ledger.assertConservation(beforeBal, orgId, { settled: 15, label: 'isolation' });
     await ledger.assertNoPendingTx({ organizationId: orgId }, 'isolation');
   });
 

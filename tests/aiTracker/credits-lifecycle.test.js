@@ -102,8 +102,8 @@ beforeEach(() => {
   vendorMock.script({}); // default: ANY vendor call throws unless a test scripts it
 });
 
-describe('scenario 1 — happy refresh-all: preDeduct 5×n, settle 5×n', () => {
-  it('2 prompts → exactly 10 credits settled, all txs terminal, usage counter raised', { timeout: 60_000 }, async () => {
+describe('scenario 1 — happy refresh-all: preDeduct 15×n, settle 15×n (P15)', () => {
+  it('2 prompts → exactly 30 credits settled, all txs terminal, usage counter raised', { timeout: 60_000 }, async () => {
     const { orgId, tracker } = await seedWorld({ prompts: 2 });
     happyVendors();
     const before = await ledger.snapshot(orgId);
@@ -111,7 +111,7 @@ describe('scenario 1 — happy refresh-all: preDeduct 5×n, settle 5×n', () => 
 
     await aiTrackerController.executeScan(tracker._id, null, { force: true, costAction: 'trackerRefreshAll', bill: true });
 
-    await ledger.assertConservation(before, orgId, { settled: 10, label: 'S1' });
+    await ledger.assertConservation(before, orgId, { settled: 30, label: 'S1' });
     await ledger.assertNoPendingTx({ organizationId: orgId }, 'S1');
 
     const trackerAfter = await AiTracker.findById(tracker._id).lean();
@@ -119,12 +119,12 @@ describe('scenario 1 — happy refresh-all: preDeduct 5×n, settle 5×n', () => 
 
     const period = tierService.getPeriod('monthly');
     const usage = await UsageTracker.findOne({ organizationId: orgId, period }).lean();
-    assert.equal(usage.creditsUsed, 10, 'F10-03: usage counter matches the settled charge');
+    assert.equal(usage.creditsUsed, 30, 'F10-03: usage counter matches the settled charge');
   });
 });
 
 describe('scenario 2 — single on-demand refresh', () => {
-  it('with results → flat 5 settled', { timeout: 60_000 }, async () => {
+  it('with results → flat 15 settled (P15)', { timeout: 60_000 }, async () => {
     const { orgId, tracker, promptDocs } = await seedWorld({ prompts: 1 });
     happyVendors();
     const before = await ledger.snapshot(orgId);
@@ -133,7 +133,7 @@ describe('scenario 2 — single on-demand refresh', () => {
       promptIds: [promptDocs[0]._id], costAction: 'trackerRefreshSingle', bill: true,
     });
 
-    await ledger.assertConservation(before, orgId, { settled: 5, label: 'S2a' });
+    await ledger.assertConservation(before, orgId, { settled: 15, label: 'S2a' });
     await ledger.assertNoPendingTx({ organizationId: orgId }, 'S2a');
   });
 
@@ -231,9 +231,9 @@ describe('scenario 5 — settle AND refund both fail: loss is logged, detectable
       console.error = origConsoleError;
     }
 
-    // The loss is real (5 deducted, nothing settled) and it is LOGGED.
+    // The loss is real (15 deducted, nothing settled) and it is LOGGED.
     const after = await creditService.getBalance(orgId);
-    assert.equal(before.total - after.total, 5, 'credits are stuck in pending');
+    assert.equal(before.total - after.total, 15, 'credits are stuck in pending');
     assert.ok(errors.some((e) => e.includes('refund also failed')), 'double-failure is logged');
 
     // Reconciliation detects the orphan once it ages past the cutoff.

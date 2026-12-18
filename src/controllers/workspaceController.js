@@ -315,7 +315,14 @@ const createWorkspace = async (req, res) => {
       if (maxWs != null) {
         const wsCount = await Workspace.countDocuments({ organizationId: auth.org._id, locked: { $ne: true } });
         if (wsCount >= maxWs) {
-          return { quota: { limit: maxWs, used: wsCount, tier, limitKey: 'maxWorkspaces' }, displayName: config.displayName || tier };
+          // px/SPEC.md P6: on Agency, offer an extra client workspace ($19/mo)
+          // while extras remain (not during a trial: no add-ons then).
+          const extras = config.effective?.extraClients || 0;
+          const maxExtra = Number(config.maxExtraClients) || 0;
+          const addOn = tier === 'agency' && maxExtra > 0 && !config.effective?.trial
+            ? { kind: 'extra-client', price: Number(config.extraClientPrice) || 0, remaining: Math.max(0, maxExtra - extras) }
+            : null;
+          return { quota: { limit: maxWs, used: wsCount, tier, limitKey: 'maxWorkspaces' }, displayName: config.displayName || tier, addOn };
         }
       }
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -338,10 +345,15 @@ const createWorkspace = async (req, res) => {
       return null;
     });
     if (result?.quota) {
+      const addOn = result.addOn || null;
+      let error = `Your ${result.displayName} plan allows ${result.quota.limit} workspace(s). Upgrade for more.`;
+      if (addOn && addOn.remaining > 0) error = `Your ${result.displayName} plan has ${result.quota.limit} workspaces. Add a client workspace for $${addOn.price} a month.`;
+      else if (addOn) error = `Your ${result.displayName} plan has ${result.quota.limit} workspaces. Talk to sales for more clients.`;
       return res.status(429).json({
-        error: `Your ${result.displayName} plan allows ${result.quota.limit} workspace(s). Upgrade for more.`,
+        error,
         code: 'QUOTA_EXCEEDED',
         quota: result.quota,
+        ...(addOn ? { addOn } : {}),
       });
     }
     const workspace = result.workspace;

@@ -72,6 +72,52 @@ const subscriptionSchema = new mongoose.Schema(
     purchasedExtraSeats: { type: Number, default: 0 },
     stripeExtraSeatItemId: { type: String, default: null },
     extraSeatsUpdatedAt: { type: Date, default: null },
+    // ── Extra clients (px/SPEC.md P6, K3) ──
+    // Agency add-on: each extra client is +1 workspace, +10 daily prompts and
+    // +100 new prompts per month (tierService.getOrgTierConfig overlay).
+    purchasedExtraClients: { type: Number, default: 0, min: 0 },
+    stripeExtraClientItemId: { type: String, default: null },
+    extraClientsUpdatedAt: { type: Date, default: null },
+    // ── Trial (P11, K3) ──
+    trialStartedAt: { type: Date, default: null },
+    trialEndsAt: { type: Date, default: null },
+    trialConvertedAt: { type: Date, default: null },
+    // Fingerprint of the card the trial was started with (abuse guard).
+    cardFingerprint: { type: String, default: null },
+    // trial_will_end email sent for this trial end (idempotency).
+    trialEndingNotifiedFor: { type: Date, default: null },
+    // ── Founding offer (P13, K3) ──
+    // A promise to keep this subscription off any price migration until
+    // lockedUntil. Same Stripe prices as list today.
+    foundingLock: {
+      type: new mongoose.Schema({
+        slot: Number,
+        claimedAt: Date,
+        lockedUntil: Date,
+        planPriceId: String,
+        extraClientPriceId: String,
+        caseStudyAgreed: { type: Boolean, default: false },
+      }, { _id: false }),
+      default: null,
+    },
+    // ── Refunds and risk (P12) ──
+    refunds: [
+      {
+        refundId: String,
+        invoiceId: String,
+        paymentIntentId: String,
+        amount: Number, // USD
+        currency: String,
+        usage: Number, // 0..1 at the time of the refund
+        reason: String, // 'usage_policy' | 'early_fraud_warning' | 'stripe'
+        actorUserId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+        createdAt: { type: Date, default: Date.now },
+      },
+    ],
+    // Set by charge.dispute.created; cleared by an admin. New paid usage on
+    // Agency is held while it is set (billing alert raised).
+    disputedAt: { type: Date, default: null },
+    riskFlag: { type: String, default: null }, // 'dispute' | 'early_fraud_warning'
     defaultPaymentMethod: {
       brand: String,
       last4: String,
@@ -89,6 +135,11 @@ const subscriptionSchema = new mongoose.Schema(
         invoiceUrl: String,
         pdfUrl: String,
         date: Date,
+        // P12: what a refund needs (charge.refunded marks the row refunded).
+        paymentIntentId: String,
+        chargeId: String,
+        amountRefunded: Number, // USD
+        billingReason: String,
       },
     ],
   },

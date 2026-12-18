@@ -34,6 +34,9 @@ src/routes/devRoutes.js
 !/scripts/previewEmails.js
 !/scripts/smoke-telemetry-backend.js
 !/scripts/smoke-telemetry-server.js
+# px/SPEC.md P4: the owner runs these at the live Stripe cutover (no secrets inside).
+!/scripts/createStripePrices.js
+!/scripts/verifyStripePrices.js
 
 # Rendered email previews (scripts/previewEmails.js output) — build artifact
 /.preview/

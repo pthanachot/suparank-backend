@@ -357,6 +357,26 @@ async function _orgIsPaid(orgId) {
   return Boolean(await Subscription.exists({ ...paidSubFilter(), organizationId: orgId }));
 }
 
+/**
+ * px/SPEC.md P8: scheduled monthly client emails are an Agency feature
+ * (custom.monthlyClientEmails). A schedule on another paid plan is KEPT (not
+ * deleted) and simply does not send; the panel shows an upgrade note. When
+ * the TierConfig row is missing the static tier config decides.
+ */
+async function orgAllowsMonthlyEmails(orgId) {
+  if (!(await _orgIsPaid(orgId))) return false;
+  try {
+    const { tier, config } = await require('./tierService').getOrgTierConfig(orgId);
+    const custom = config
+      ? config.custom
+      : ((require('../scripts/configTiers').TIERS.find((t) => t.tier === tier) || {}).custom);
+    return Boolean(custom && custom.monthlyClientEmails);
+  } catch (err) {
+    console.error(`[monthly-report] plan lookup failed for org=${orgId}:`, err.message);
+    return false;
+  }
+}
+
 // ─── Binding ────────────────────────────────────────────────────
 
 /** The workspace's default design (lean, with the fields a binding reads), or null. */
@@ -531,6 +551,8 @@ async function ensurePhase({ now = new Date(), result = {} } = {}) {
     try {
       const org = await Organization.findById(orgId).select('ownerId lifecycleStatus').lean();
       if (!org) continue;
+      // P8: only plans with monthly client emails (Agency) get deliveries.
+      if (!(await orgAllowsMonthlyEmails(orgId))) continue;
       const workspaces = (await Workspace.find({
         organizationId: orgId,
         locked: { $ne: true },
@@ -648,6 +670,10 @@ async function _loadContext(workspaceId) {
     : null;
   if (!_lifecycleAllows(org, workspace) || !(await _orgIsPaid(workspace.organizationId))) {
     return { workspace, org, reason: 'org_inactive' };
+  }
+  // P8: a schedule on a plan without monthly client emails stops sending.
+  if (!(await orgAllowsMonthlyEmails(workspace.organizationId))) {
+    return { workspace, org, reason: 'plan_no_monthly_emails' };
   }
   const { schedule } = await reportEmailService.getSchedule(workspace._id);
   if (!schedule.enabled) return { workspace, org, schedule, reason: 'disabled' };
@@ -1771,6 +1797,7 @@ module.exports = {
   manualHash,
   EMPTY_MANUAL_HASH,
   lifecycleAllowsWorkspace: _lifecycleAllows,
+  orgAllowsMonthlyEmails,
   settleStatus,
   nextTickAt,
   nextSendInfo,

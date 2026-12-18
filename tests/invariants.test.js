@@ -189,13 +189,15 @@ test('inv5: Free fixed-bundle actions resolve to 0 credits (Option B)', () => {
   assert.deepStrictEqual([...FIXED_BUNDLE_ACTIONS].sort(), ['articleGenerate', 'contentAudit', 'keywordLookup']);
   for (const action of FIXED_BUNDLE_ACTIONS) {
     assert.strictEqual(resolveCredits(action, { tier: 'free' }), 0, `${action} must be 0 for Free`);
-    // …but the SAME action costs the full amount on a paid tier.
-    assert.ok(resolveCredits(action, { tier: 'standard' }) > 0, `${action} must be > 0 for paid`);
+    // …but the SAME action costs the full amount on a paid tier, except a
+    // count-only action (P15: articleGenerate is 0 everywhere, slot-gated).
+    if (action === 'articleGenerate') assert.strictEqual(resolveCredits(action, { tier: 'standard' }), 0, 'article is count-only');
+    else assert.ok(resolveCredits(action, { tier: 'standard' }) > 0, `${action} must be > 0 for paid`);
   }
 });
 
-test('inv5: the one-time Free sample pool is 200 credits, and Free has no monthly pool', () => {
-  assert.strictEqual(FREE_SAMPLE_POOL_CREDITS, 200);
+test('inv5: the one-time Free sample pool is 50 credits (P15), and Free has no monthly pool', () => {
+  assert.strictEqual(FREE_SAMPLE_POOL_CREDITS, 50);
   assert.strictEqual(tier('free').creditsPerMonth, 0, 'Free must have no recurring credit pool');
 });
 
@@ -272,7 +274,7 @@ test('per-tier smoke: tier config + preset + representative cost line up', () =>
     assert.strictEqual(cfg.maxArticlesPerMonth, exp.maxArticlesPerMonth, `${name} maxArticlesPerMonth`);
     assert.strictEqual(cfg.supportTier, exp.supportTier, `${name} supportTier`);
     assert.strictEqual(tierToPreset(name), exp.preset, `${name} preset`);
-    // an article costs 0 on Free (bundle) and 100 on paid.
-    assert.strictEqual(resolveCredits('articleGenerate', { tier: name }), name === 'free' ? 0 : 100, `${name} article cost`);
+    // P15: an article is a count only (0 credits) on every tier.
+    assert.strictEqual(resolveCredits('articleGenerate', { tier: name }), 0, `${name} article cost`);
   }
 });

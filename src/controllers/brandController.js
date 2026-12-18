@@ -98,15 +98,29 @@ const updateOrgBrand = async (req, res) => {
       return res.status(403).json({ error: 'You do not have access to brand settings' });
     }
 
+    // P7: Pro (custom.brandedReports) may set the report brand fields only
+    // (name, logo, colour); the rest of white-label stays Agency.
+    let body = req.body;
     if (!(await brandService.isWhiteLabelEntitled(org._id))) {
-      return res.status(403).json({
-        error: 'White-label branding requires the Agency plan',
-        code: 'UPGRADE_REQUIRED',
-      });
+      if (!(await brandService.isBrandedReportsEntitled(org._id))) {
+        return res.status(403).json({
+          error: 'Branded client reports start on the Pro plan',
+          code: 'UPGRADE_REQUIRED',
+        });
+      }
+      const extra = Object.keys(body || {}).filter((k) => !brandService.REPORT_BRAND_FIELDS.includes(k));
+      if (extra.length > 0) {
+        return res.status(403).json({
+          error: 'Your plan can set the report name, logo and colour. Full white-label requires the Agency plan.',
+          code: 'UPGRADE_REQUIRED',
+          fields: extra,
+        });
+      }
+      body = Object.fromEntries(Object.entries(body || {}).filter(([k]) => brandService.REPORT_BRAND_FIELDS.includes(k)));
     }
 
     // D7: org docs take absolute https URLs only (max 2048 characters).
-    const validated = brandService.validateBrandPatch(req.body, { scope: 'org' });
+    const validated = brandService.validateBrandPatch(body, { scope: 'org' });
     if (!validated.ok) {
       return res.status(400).json({ error: validated.error });
     }
@@ -150,7 +164,7 @@ const updateOrgBrand = async (req, res) => {
       ip: req.ip,
     });
 
-    res.json({ brand, config: doc, entitled: true });
+    res.json({ brand, config: doc, entitled: true, reportBrand: await brandService.getReportBrandForOrg(org._id).catch(() => null) });
   } catch (error) {
     console.error('Update org brand error:', error);
     res.status(500).json({ error: 'Failed to update brand settings' });

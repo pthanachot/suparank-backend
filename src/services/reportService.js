@@ -3829,7 +3829,16 @@ async function _publicReportBrand(orgId) {
     const b = resolved.brand || {};
     const isCustom = Boolean(b.isCustom);
     const contactEmail = _agencyContactEmail(b);
+    // P7: a Pro org (custom.brandedReports, no white-label) shows its own
+    // name, logo and colour as "Prepared by" while the SupaRank footer stays.
+    const cfgDoc = resolved.config;
+    const hasReportFields = Boolean(cfgDoc) && ['productName', 'logoUrl', 'logoIconUrl', 'primaryColor']
+      .some((f) => typeof cfgDoc[f] === 'string' && cfgDoc[f].trim());
+    const reportBrand = !isCustom && orgId && hasReportFields && brandService.getReportBrandForOrg
+      ? await brandService.getReportBrandForOrg(orgId, { strict: true })
+      : null;
     return {
+      ...(reportBrand ? { reportBrand } : {}),
       // Custom brands always carry a product name (D6). The SupaRank
       // fallback is for the platform brand only.
       productName: b.productName || (isCustom ? '' : 'SupaRank'),

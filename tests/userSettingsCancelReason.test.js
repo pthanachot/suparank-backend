@@ -37,6 +37,9 @@ const Organization = require('../src/models/Organization');
 const Subscription = require('../src/models/Subscription');
 const billingController = require('../src/controllers/billingController');
 const webhookController = require('../src/controllers/webhookController');
+
+// px/SPEC.md P4: the webhook answers 503 until the v2 price catalog is ready.
+require('../src/services/billing/priceCatalog')._setForTests();
 const userController = require('../src/controllers/userController');
 
 before(async () => {

@@ -139,7 +139,7 @@ describe('harness demo — executeScan end-to-end, offline', () => {
     // ── Money: preDeduct 5 × 1 prompt, settled at 5 → 95 remaining.
     //    Ledger conservation: balance moved by exactly the settled amount. ──
     const balanceAfter = await creditService.getBalance(orgId.toString());
-    assert.equal(balanceAfter.total, 95, 'exactly 5 credits settled for 1 prompt × trackerRefreshAll');
+    assert.equal(balanceAfter.total, 85, 'exactly 15 credits settled for 1 prompt × trackerRefreshAll (P15)');
 
     // ── Hermeticity: exactly one search + one analyzer call, nothing else ──
     const byVendor = vendorMock.calls.reduce((acc, c) => {

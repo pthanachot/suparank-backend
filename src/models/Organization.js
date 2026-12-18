@@ -52,6 +52,15 @@ const organizationSchema = new mongoose.Schema(
     connectDetailsSubmitted: { type: Boolean, default: false },
     connectOnboardedAt: { type: Date, default: null },
 
+    // ─── Launch pricing (px/SPEC.md P6, P11, K2) ────────────────────
+    // Admin-only entitlement overrides for deals above 40 clients (no UI yet).
+    // Applied LAST by tierService.getOrgTierConfig: numeric TierConfig fields
+    // (maxWorkspaces, maxAiTrackerDailyPrompts, maxExtraClients, ...) and a
+    // `custom` object of booleans. null = none.
+    entitlementOverrides: { type: mongoose.Schema.Types.Mixed, default: null },
+    // One 14-day trial per org (P11).
+    trialUsedAt: { type: Date, default: null },
+
     // ─── Tenant lifecycle (Phase 18) ────────────────────────────────
     // Agency offboarding state machine (see services/lifecycleService.js). An org
     // only ever leaves 'active' when saasMode is LIVE and the agency loses its

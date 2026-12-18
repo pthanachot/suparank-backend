@@ -22,6 +22,7 @@ const ADMIN_AUDIT_ACTIONS = Object.freeze({
 
   // billing
   SUB_UPDATE: 'admin.sub.update',
+  SUB_REFUND: 'admin.sub.refund',
   CREDITS_BULK: 'admin.credits.bulk',
 
   // system

@@ -22,6 +22,12 @@ router.get('/cancel-preview', rf('billing'), billingController.getCancelPreview)
 router.post('/reactivate', rf('billing'), billingController.reactivateSubscription);
 router.get('/invoices', rf('billing'), billingController.getInvoices);
 router.post('/extra-seats', rf('billing'), billingController.updateExtraSeats);
+// Launch pricing (px/SPEC.md K6): extra client workspaces (Agency), in-app plan
+// change (multi-item subscriptions), ending a trial early, refund preview.
+router.post('/extra-clients', rf('billing'), billingController.updateExtraClients);
+router.post('/change-plan', rf('billing'), billingController.changePlan);
+router.post('/end-trial', rf('billing'), billingController.endTrial);
+router.get('/refund-preview', rf('billing'), billingController.getRefundPreview);
 
 // Credit top-up packs (one-time purchases → non-expiring general credits)
 router.get('/credit-packs', billingController.getCreditPacks);

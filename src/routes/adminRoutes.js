@@ -70,6 +70,8 @@ router.put('/organizations/:orgId/quota', adminMiddleware, adminController.manag
 router.post('/organizations/:orgId/reset-to-free', adminMiddleware, adminController.resetOrgToFree);
 router.put('/organizations/:orgId/plan', adminMiddleware, adminController.overrideOrgPlan);
 router.put('/subscriptions/:subId', adminMiddleware, adminController.updateSubscription);
+// px/SPEC.md P12: refund by usage (preview without confirm, executes with { confirm: true }).
+router.post('/subscriptions/:subId/refund', adminMiddleware, adminController.refundSubscription);
 router.get('/credits/stats', adminMiddleware, adminController.getCreditStats);
 router.get('/credits/accounts', adminMiddleware, adminController.getCreditAccounts);
 router.get('/credits/organizations', adminMiddleware, adminController.getCreditOrganizations);

@@ -24,6 +24,9 @@
  * audit, keyword, tracker check). For a Free org these deduct 0 and are instead
  * count-gated by the tier's lifetime limits (Option B — see creditRules.js).
  *
+ * `countOnly: true` (launch pricing, P15) marks an action that costs 0 credits
+ * on EVERY tier and is metered by a count gate instead (articleGenerate).
+ *
  * `markupClass` ties the action to one of the three cost-basis classes used for
  * top-up/pack pricing (see creditRules.MARKUP_CLASSES).
  *
@@ -42,15 +45,20 @@ const IMAGE_MAX_BILLED_IMAGES = 4;
 
 // ─── Content Editor ──────────────────────────────────────────
 const CONTENT = {
+  // Launch pricing (px/SPEC.md P15): an article is a COUNT only, on every
+  // tier. countOnly makes resolveCredits return 0, so the article slot gate
+  // (aiController.checkArticleAllowance / articleQuotaService) is the only
+  // meter. `credits` stays 0 so any direct reader of the table agrees.
   articleGenerate: {
-    credits: 100, active: true, fixedBundleFree: true, markupClass: 'platform_ai',
-    note: 'Full article (research→draft→optimize→score). Free bundle = 0, count-gated (3 lifetime).',
+    credits: 0, countOnly: true, active: true, fixedBundleFree: true, markupClass: 'platform_ai',
+    note: 'Full article (research→draft→optimize→score). Count only: 0 credits on every tier; '
+      + 'each article takes one slot of the plan allowance (Free: 2 lifetime).',
   },
   fullDocRewrite: {
     credits: 50, active: false, markupClass: 'platform_ai',
     note: 'DEFERRED — the distinct "full-document regenerate" /rewrite action is not '
       + 'wired: no route resolves it. Operationally, full-doc rewrites bill fullDocPass (25) '
-      + 'or articleGenerate (100) via the agent path. Per Table 2 ("wired only for existing '
+      + 'or take an article slot (articleGenerate, count only) via the agent path. Per Table 2 ("wired only for existing '
       + 'actions; deferred actions not billed until shipped") this stays inactive until the '
       + 'writing-engine /rewrite ships as its own metered action. (Phase-14 review.)',
   },
@@ -128,14 +136,16 @@ const KEYWORDS = {
 
 // ─── AI Tracker ──────────────────────────────────────────────
 const TRACKER = {
+  // Launch pricing (px/SPEC.md P15): a manual refresh is 15 credits per prompt
+  // (single and refresh-all), up from 5. Scheduled scans stay 0.
   trackerRefreshAll: {
-    credits: 5, perActivePrompt: true, active: true, markupClass: 'platform_ai',
-    note: 'Refresh-all (Admin+): 5 × active prompts. In-allowance scheduled scans are 0 (zero-credit list).',
+    credits: 15, perActivePrompt: true, active: true, markupClass: 'platform_ai',
+    note: 'Refresh-all (Admin+): 15 × active prompts. In-allowance scheduled scans are 0 (zero-credit list).',
   },
   trackerRefreshSingle: {
-    credits: 5, active: true, markupClass: 'platform_ai',
+    credits: 15, active: true, markupClass: 'platform_ai',
     note: 'On-demand refresh, single prompt all engines (Editor+). Phase 8: POST '
-      + '.../prompts/:promptId/refresh. Flat 5 (one prompt); refresh-all is 5×n.',
+      + '.../prompts/:promptId/refresh. Flat 15 (one prompt); refresh-all is 15×n.',
   },
   extraPromptSlotDaily: {
     credits: 150, active: false, markupClass: 'platform_ai',

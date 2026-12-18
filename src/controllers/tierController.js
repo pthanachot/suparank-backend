@@ -22,7 +22,9 @@ const { pinnedOrgId, refuseOutsidePin } = require('../utils/orgPin');
 // marketing name and the white-label / SaaS switches say what the agency buys
 // from SupaRank and for how much. The remaining limits stay: the app gates
 // features on them for every role.
-const REDACTED_CONFIG_FIELDS = ['monthlyPrice', 'yearlyPrice', 'extraSeatPrice', 'displayName', 'custom', 'description', 'stripePriceIds'];
+// Launch pricing: the extra-client price and the effective overlay (add-ons,
+// trial) are the agency's SupaRank deal too (px/SPEC.md K2).
+const REDACTED_CONFIG_FIELDS = ['monthlyPrice', 'yearlyPrice', 'extraSeatPrice', 'extraClientPrice', 'displayName', 'custom', 'description', 'stripePriceIds', 'effective'];
 
 function redactConfig(config) {
   if (!config) return config;
@@ -258,11 +260,11 @@ const getTierInfo = async (req, res) => {
     const freeQuotaSlots = freeTierConfig ? {
       articlesCreated: {
         used: userLifetimeUsage?.articlesCreated ?? 0,
-        limit: freeTierConfig.maxArticlesPerMonth ?? 3,
+        limit: freeTierConfig.maxArticlesPerMonth ?? 2,
       },
       keywordSearches: {
         used: userLifetimeUsage?.keywordSearches ?? 0,
-        limit: freeTierConfig.maxKeywordLookupsPerMonth ?? 50,
+        limit: freeTierConfig.maxKeywordLookupsPerMonth ?? 20,
       },
       aiTrackerPromptsCreated: {
         used: userLifetimeUsage?.aiTrackerPromptsCreated ?? 0,

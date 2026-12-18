@@ -141,19 +141,19 @@ describe('grantMonthlyCreditsIfDue — idempotency + rollover', () => {
   });
 });
 
-describe('org bootstrap — Free 200 sample seed', () => {
+describe('org bootstrap — Free 50 sample seed (P15)', () => {
   let grantCalls;
   beforeEach(() => {
     grantCalls = [];
     creditService.grantFreeCreditsIfNew = async (userId, amount) => { grantCalls.push({ userId, amount }); };
   });
 
-  it('Free tier org seeds the 200-credit lifetime sample', async () => {
+  it('Free tier org seeds the 50-credit lifetime sample', async () => {
     tierService.getOrgTierConfig = async () => ({ tier: 'free', config: {} });
     await orgBootstrap.grantOrgFreeCredits('u1', 'org1');
     assert.equal(grantCalls.length, 1);
     assert.equal(grantCalls[0].amount, FREE_SAMPLE_POOL_CREDITS);
-    assert.equal(FREE_SAMPLE_POOL_CREDITS, 200, 'sample pool is 200');
+    assert.equal(FREE_SAMPLE_POOL_CREDITS, 50, 'sample pool is 50 (launch pricing P15)');
   });
 
   it('paid tier does NOT seed the sample (credits come via the subscription webhook)', async () => {

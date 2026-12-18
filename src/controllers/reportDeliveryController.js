@@ -209,12 +209,22 @@ async function _scheduleResponse(workspaceId, { canManage = true } = {}) {
  * Without an org the workspace is judged on the paid plan alone (as before).
  * The reason fields are present only when `eligible` is false (additive).
  */
-function _eligibility({ paid, org, ws }) {
+function _eligibility({ paid, org, ws, planAllows = true }) {
   if (!paid) {
     return {
       eligible: false,
       ineligibleReason: 'no_paid_plan',
       ineligibleMessage: 'Monthly emails need a paid plan.',
+    };
+  }
+  // px/SPEC.md P8: monthly client emails are an Agency feature. The schedule
+  // is kept and starts sending again after an upgrade.
+  if (!planAllows) {
+    return {
+      eligible: false,
+      ineligibleReason: 'plan_no_monthly_emails',
+      ineligibleMessage: 'Monthly client emails are part of the Agency plan. Your schedule is kept. It starts sending when you upgrade.',
+      upgradeUrl: '/pricing',
     };
   }
   if (org && !monthlyReportService.lifecycleAllowsWorkspace(org, ws)) {
@@ -240,7 +250,8 @@ async function emailEligibility(ws) {
       : Promise.resolve(null),
     orgId ? Organization.findById(orgId).select('lifecycleStatus').lean() : Promise.resolve(null),
   ]);
-  return _eligibility({ paid, org, ws });
+  const planAllows = paid ? await monthlyReportService.orgAllowsMonthlyEmails(orgId) : false;
+  return _eligibility({ paid, org, ws, planAllows });
 }
 
 /**
@@ -322,7 +333,10 @@ const getReportEmail = _handle('Get report email', 'Failed to load the monthly e
     // Additive: monthly emails go out only for paid orgs. The org lifecycle
     // (agency wind-down or suspension) holds back only workspaces a client
     // subscription provisioned (LIFE-15, same rule as the job).
-    ..._eligibility({ paid, org, ws }),
+    ..._eligibility({
+      paid, org, ws,
+      planAllows: paid && ws.organizationId ? await monthlyReportService.orgAllowsMonthlyEmails(ws.organizationId) : true,
+    }),
   });
 });
 

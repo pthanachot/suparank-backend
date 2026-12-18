@@ -96,7 +96,7 @@ test('CONFORMANCE: every agent-invoking slash command in the frontend registry i
   assert.deepEqual(unclassified, [],
     `New slash command(s) shipped without a billing classification in ` +
     `backend/src/config/agentBilling.js: ${unclassified.join(', ')}. ` +
-    `Add each to COMMAND_BILLING (falls back to articleGenerate=100+count-gate at runtime).`);
+    `Add each to COMMAND_BILLING (falls back to articleGenerate: an article slot at runtime).`);
 
   // And no zombie entries: everything classified still exists in the registry
   // (or is intentionally absent — keep the map honest).
@@ -435,13 +435,14 @@ test('AT-1e: paid monthly limit blocks with reset-cycle copy (counts silently, n
 // ─── AT-2: spoof backstop (pricing only — bounded, not free) ─
 
 test('AT-2: spoofing down lands on finite-pool pricing; unknown lands on the gated action', () => {
-  // Spoofed edit-command: pays 25 from Free's finite 200 sample pool → ≤8 runs lifetime.
+  // Spoofed edit-command: pays 25 from Free's finite 50 sample pool → ≤2 runs lifetime.
   assert.equal(resolveCredits(classifyAgentRun({ mode: 'sequential', commandName: 'humanize' }),
     { tier: 'free' }), 25);
-  // Unknown command: articleGenerate → Free 0-credit BUT count-gated (AT-1), paid 100.
+  // Unknown command: articleGenerate → 0 credits on every tier (P15: count
+  // only) BUT slot-gated (AT-1), so a spoof costs an article slot, never free work.
   const unknown = classifyAgentRun({ mode: 'sequential', commandName: 'spoofed-cmd' });
   assert.equal(unknown, 'articleGenerate');
-  assert.equal(resolveCredits(unknown, { tier: 'professional' }), 100);
+  assert.equal(resolveCredits(unknown, { tier: 'professional' }), 0);
 });
 
 // ─── Phase 5: per-command edit policy ───────────────────────

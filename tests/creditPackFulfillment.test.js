@@ -100,11 +100,13 @@ function makePaymentSession(overrides = {}) {
   return {
     id: 'cs_test_123',
     mode: 'payment',
+    payment_status: 'paid',
+    payment_intent: 'pi_pack_1',
     metadata: {
       organizationId: 'org-1',
       userId: 'user-1',
-      creditPackId: 'credits-5k',
-      credits: '5000',
+      creditPackId: 'credits-1k',
+      credits: '1000',
     },
     ...overrides,
   };
@@ -118,22 +120,38 @@ describe('fulfillCreditPackPurchase — happy path', () => {
 
     assert.equal(grantCalls.length, 1);
     assert.equal(grantCalls[0].orgId, 'org-1');
-    assert.equal(grantCalls[0].amount, 5000);
-    assert.match(grantCalls[0].description, /Credit pack: 5,000 credits/);
+    assert.equal(grantCalls[0].amount, 1000);
+    assert.match(grantCalls[0].description, /Credit pack: 1,000 credits/);
 
     // The grant must carry the session id as its idempotency key + pack meta.
     assert.equal(grantCalls[0].opts.idempotencyKey, 'cs_test_123');
     assert.equal(grantCalls[0].opts.userId, 'user-1');
-    assert.equal(grantCalls[0].opts.meta.creditPackId, 'credits-5k');
-    assert.equal(grantCalls[0].opts.meta.credits, 5000);
+    assert.equal(grantCalls[0].opts.meta.creditPackId, 'credits-1k');
+    assert.equal(grantCalls[0].opts.meta.credits, 1000);
+    // P14: the payment intent rides on the marker so charge.refunded finds it.
+    assert.equal(grantCalls[0].opts.meta.paymentIntentId, 'pi_pack_1');
+  });
+
+  it('P14: an old pack id (credits-5k) still fulfils from metadata.credits', async () => {
+    await webhookController.fulfillCreditPackPurchase(makePaymentSession({
+      id: 'cs_old', metadata: { organizationId: 'org-1', creditPackId: 'credits-5k', credits: '5000' },
+    }));
+    assert.equal(grantCalls.length, 1);
+    assert.equal(grantCalls[0].amount, 5000);
+  });
+
+  it('P14: grants nothing until payment_status is paid', async () => {
+    await webhookController.fulfillCreditPackPurchase(makePaymentSession({ payment_status: 'unpaid' }));
+    await webhookController.fulfillCreditPackPurchase(makePaymentSession({ payment_status: 'no_payment_required' }));
+    assert.equal(grantCalls.length, 0);
   });
 
   it('records a billing.credits_purchased audit entry', async () => {
     await webhookController.fulfillCreditPackPurchase(makePaymentSession());
     const audit = auditCalls.find((a) => a.action === 'billing.credits_purchased');
     assert.ok(audit, 'audit entry recorded');
-    assert.equal(audit.meta.credits, 5000);
-    assert.equal(audit.meta.packId, 'credits-5k');
+    assert.equal(audit.meta.credits, 1000);
+    assert.equal(audit.meta.packId, 'credits-1k');
     assert.equal(audit.meta.sessionId, 'cs_test_123');
   });
 });
@@ -161,14 +179,14 @@ describe('fulfillCreditPackPurchase — idempotency (Stripe redelivery)', () => 
 
 describe('fulfillCreditPackPurchase — permanent failures return without granting', () => {
   it('skips when org cannot be resolved', async () => {
-    const session = makePaymentSession({ metadata: { creditPackId: 'credits-5k', credits: '5000' } });
+    const session = makePaymentSession({ metadata: { creditPackId: 'credits-1k', credits: '1000' } });
     await webhookController.fulfillCreditPackPurchase(session);
     assert.equal(grantCalls.length, 0);
   });
 
   it('skips when credits amount is invalid', async () => {
     const session = makePaymentSession({
-      metadata: { organizationId: 'org-1', creditPackId: 'credits-5k', credits: 'not-a-number' },
+      metadata: { organizationId: 'org-1', creditPackId: 'credits-1k', credits: 'not-a-number' },
     });
     await webhookController.fulfillCreditPackPurchase(session);
     assert.equal(grantCalls.length, 0);

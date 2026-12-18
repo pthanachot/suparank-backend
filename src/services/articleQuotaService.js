@@ -64,6 +64,22 @@ function quotaCtxFromReq(tierQuota, quotaSource) {
   };
 }
 
+/**
+ * Launch pricing (px/SPEC.md P1): the Free refusal names the smallest paid
+ * article allowance, read from the tier config so the copy never drifts
+ * ("Paid plans start at 10 articles per month.").
+ */
+function paidPlansStartAt() {
+  try {
+    const { TIERS } = require('../scripts/configTiers');
+    const n = Math.min(...TIERS
+      .filter((t) => t.tier !== 'free' && Number(t.maxArticlesPerMonth) > 0)
+      .map((t) => Number(t.maxArticlesPerMonth)));
+    if (Number.isFinite(n)) return `Paid plans start at ${n} articles per month.`;
+  } catch { /* fall through */ }
+  return 'Paid plans include more articles every month.';
+}
+
 /** Rebuild the incrementQuota argument with CURRENT periods. */
 function tierQuotaFromCtx(ctx) {
   if (!ctx) return null;
@@ -101,7 +117,7 @@ async function _orgRoom(ctx) {
         ok: false,
         payload: {
           error: tier === 'free'
-            ? `You've used all ${limit} articles included in the free plan. Upgrade to keep writing. Paid plans start at 20 articles per month.`
+            ? `You've used all ${limit} articles included in the free plan. Upgrade to keep writing. ${paidPlansStartAt()}`
             : `You've reached your plan's article limit (${used} of ${limit} used). Your allowance resets next billing cycle, or upgrade for a higher limit.`,
           code: 'ARTICLE_LIMIT_REACHED',
           quota: { used, limit, tier, limitKey: 'maxArticlesPerMonth', limitType },
@@ -254,6 +270,7 @@ async function checkPendingRoom(content) {
 }
 
 module.exports = {
+  paidPlansStartAt,
   claimArticleSlot,
   checkPendingRoom,
   quotaCtxFromReq,

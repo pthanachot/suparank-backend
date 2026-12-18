@@ -216,4 +216,33 @@ describe('Google surfaces (noAnswer)', () => {
     const html = buildPlatformRows([{ name: 'X', visibility: 0, mentionCount: 1, citationCount: 0, errorCount: 1 }], 4);
     assert.match(html, />1 \/ 3</);
   });
+
+  // Review fix: an engine where Google showed no AI answer on every prompt
+  // (computePlatformStats: visibility 0, visibilityScored false,
+  // notScoredReason 'no_answer') reads "No AI answer", never a false 0%.
+  it('an engine with no AI answer on every prompt reads "No AI answer", not 0%', () => {
+    const html = buildPlatformRows(
+      [{ platformId: 'ai_overview', name: 'AI Overviews', visibility: 0, visibilityScored: false, notScoredReason: 'no_answer', mentionCount: 0, citationCount: 0, errorCount: 0, answeredCount: 0, noAnswerCount: 3 }],
+      3
+    );
+    assert.equal((html.match(/<tr/g) || []).length, 1, 'the row is kept');
+    assert.match(html, />No AI answer</);
+    assert.doesNotMatch(html, />0%</);
+    assert.match(html, /3 with no AI Overview/);
+    assert.match(html, new RegExp(`color:#9CA3AF;font-size:12px;">No AI answer<`), 'muted, like the other neutral notes');
+    const bare = cells(html).filter((c) => !c.includes('font-family') && c !== '<td>');
+    assert.deepEqual(bare, []);
+  });
+
+  it('a subject-only engine reads "Not scored"; a scored engine keeps its %', () => {
+    const html = buildPlatformRows(
+      [
+        { platformId: 'chatgpt', name: 'ChatGPT', visibility: 0, visibilityScored: false, notScoredReason: 'subject', mentionCount: 0, citationCount: 0, errorCount: 0, answeredCount: 2, noAnswerCount: 0 },
+        { platformId: 'gemini', name: 'Gemini', visibility: 0, mentionCount: 0, citationCount: 0, errorCount: 0, answeredCount: 2, noAnswerCount: 0 },
+      ],
+      2
+    );
+    assert.match(html, />Not scored</);
+    assert.equal((html.match(/>0%</g) || []).length, 1, 'only the scored engine shows 0%');
+  });
 });

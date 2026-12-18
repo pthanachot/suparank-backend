@@ -252,8 +252,9 @@ describe('searchGoogleAiMode / searchGoogleAiOverview: requests and market', () 
     assert.deepEqual(engine.googleMarket(), { locationCode: 2840, languageCode: 'en', label: 'United States, English', country: 'US' });
     process.env.TRACKER_GOOGLE_LOCATION_CODE = '2826';
     process.env.TRACKER_GOOGLE_LANGUAGE_CODE = 'de';
-    // Port (D9): + the country the location code belongs to.
-    assert.deepEqual(engine.googleMarket(), { locationCode: 2826, languageCode: 'de', label: 'location 2826, de', country: 'GB' });
+    // Port (D9): + the country the location code belongs to. Review fix: a
+    // known country reads by name, not by raw codes.
+    assert.deepEqual(engine.googleMarket(), { locationCode: 2826, languageCode: 'de', label: 'United Kingdom, German', country: 'GB' });
     vendorMock.script({ dataforseo: [vendorMock.jsonReply(live), vendorMock.jsonReply(live)] });
     await engine.searchGoogleAiMode('q', null);
     await engine.searchGoogleAiOverview('q', null);

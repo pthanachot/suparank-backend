@@ -994,7 +994,8 @@ function _comparableBaselineEngines(views, baseViews) {
  * Build the enriched tracker sections from each monitor's current view
  * (each active prompt's latest delivered answer, hidden competitors left
  * out). Returns null when no monitor has an answer (keys stay absent,
- * legacy-safe).
+ * legacy-safe). Google surfaces: when no answer was measured but Google
+ * showed no AI answer, only `{ engines: [], noAnswerEngines }`.
  */
 function _trackerEnrichment(perMonitor) {
   const withScans = perMonitor.filter((m) => m.view && m.view.results.length > 0);
@@ -1030,7 +1031,24 @@ function _trackerEnrichment(perMonitor) {
       });
     }
   }
-  if (entries.length === 0) return null;
+  const engineRank = (id) => {
+    const i = ENGINE_ORDER.indexOf(id);
+    return i === -1 ? ENGINE_ORDER.length : i;
+  };
+  // Google surfaces: an engine that showed no AI answer for ANY prompt has no
+  // numbers (no `engines` row); listed apart so the report can say so.
+  const noAnswerEnginesOf = (byEngine) => [...noAnswerByEngine.entries()]
+    .filter(([id]) => !byEngine.has(id))
+    .sort((a, b) => engineRank(a[0]) - engineRank(b[0]) || a[0].localeCompare(b[0]))
+    .map(([platformId, n]) => ({ platformId, noAnswer: n }));
+  if (entries.length === 0) {
+    // Review fix (D16): nothing was measured, but Google showed no AI answer
+    // (e.g. a Google-only monitor): a minimal enrichment, so the report's
+    // engine section can still say "no AI answer on N prompts". The other
+    // keys stay absent (their sections drop out, as before). Null otherwise.
+    const noAnswerOnly = noAnswerEnginesOf(new Map());
+    return noAnswerOnly.length > 0 ? { engines: [], noAnswerEngines: noAnswerOnly } : null;
+  }
 
   // ── Engines: per-platform roll-up (never a blended-only score) ──
   const byEngine = new Map();
@@ -1040,10 +1058,6 @@ function _trackerEnrichment(perMonitor) {
       byEngine.get(p.platformId).push(p);
     }
   }
-  const engineRank = (id) => {
-    const i = ENGINE_ORDER.indexOf(id);
-    return i === -1 ? ENGINE_ORDER.length : i;
-  };
   const engines = [...byEngine.entries()]
     .sort((a, b) => engineRank(a[0]) - engineRank(b[0]) || a[0].localeCompare(b[0]))
     .map(([platformId, ps]) => ({
@@ -1058,12 +1072,7 @@ function _trackerEnrichment(perMonitor) {
       // X = prompts, Y = prompts + noAnswer).
       ...(noAnswerByEngine.has(platformId) ? { noAnswer: noAnswerByEngine.get(platformId) } : {}),
     }));
-  // Google surfaces: an engine that showed no AI answer for ANY prompt has no
-  // numbers (no row above); listed apart so the report can say so.
-  const noAnswerEngines = [...noAnswerByEngine.entries()]
-    .filter(([id]) => !byEngine.has(id))
-    .sort((a, b) => engineRank(a[0]) - engineRank(b[0]) || a[0].localeCompare(b[0]))
-    .map(([platformId, n]) => ({ platformId, noAnswer: n }));
+  const noAnswerEngines = noAnswerEnginesOf(byEngine);
 
   // ── Funnel: prompt-level mention → citation (named vs linked) ──
   const funnel = {

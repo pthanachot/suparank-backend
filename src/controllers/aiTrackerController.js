@@ -1646,10 +1646,16 @@ function sameScannedPrompts(a, b) {
 // Review round (#1): the answers a scan delivered, as sorted
 // "promptId:platformId" keys (errored answers left out). Memoised per scan
 // object: each scan is compared twice in the trend.
-// Google surfaces (D12): noAnswer results are left out too (isMeasured). An AI
-// Overview shows for a prompt on one day and not the next far more often than
-// an engine errors; counting it would block the scan-wide totals block on
-// most scans of a monitor that tracks the Google engines.
+// Google surfaces (D12): noAnswer results are left out too (isMeasured), like
+// errored ones: a noAnswer adds no brands to the totals. So when an AI
+// Overview (or AI Mode answer) appears or disappears for a prompt between the
+// two scans, the keys differ and sameDeliveredAnswers skips the scan-wide
+// totals block (own mentions total, competitor total changes) for that pair.
+// That is on purpose: comparing those totals would report the answer coming
+// or going as phantom mention gains or losses. On a monitor that tracks AI
+// Overviews this skips the totals block on most scans; per-answer items are
+// not affected. (Changeable: compare totals over the measured
+// prompt-engine pairs both scans share instead of requiring equal keys.)
 const deliveredKeyMemo = new WeakMap();
 function deliveredAnswerKey(scan) {
   if (!scan || typeof scan !== 'object') return '';

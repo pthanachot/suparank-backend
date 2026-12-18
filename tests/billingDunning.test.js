@@ -71,6 +71,9 @@ const ProcessedWebhookEvent = require('../src/models/ProcessedWebhookEvent');
 const tierService = require('../src/services/tierService');
 const domainService = require('../src/services/domainService');
 const webhookController = require('../src/controllers/webhookController');
+
+// px/SPEC.md P4: the webhook answers 503 until the v2 price catalog is ready.
+require('../src/services/billing/priceCatalog')._setForTests();
 const billingController = require('../src/controllers/billingController');
 const { PRICE_TO_PLAN } = require('../src/config/stripePrices');
 const { appUrl } = require('../src/config/appUrl');
@@ -379,7 +382,7 @@ describe('billing endpoints', () => {
   test('checkout is refused with 409 SUBSCRIPTION_EXISTS while a past_due subscription exists', async () => {
     const { user, org } = await owner();
     await paidSub(org, { status: 'past_due', pastDueSince: new Date() });
-    const r = await run(billingController.createCheckoutSession, asOwner(user, { body: { priceId: AGENCY_MONTHLY_PRICE, orgId: String(org._id) } }));
+    const r = await run(billingController.createCheckoutSession, asOwner(user, { body: { plan: 'agency', interval: 'month', orgId: String(org._id) } }));
     assert.equal(r.status, 409);
     assert.equal(r.body.code, 'SUBSCRIPTION_EXISTS');
     assert.equal(stripeState.sessions.length, 0);
@@ -389,7 +392,7 @@ describe('billing endpoints', () => {
     const { user, org } = await owner();
     await paidSub(org, { status: 'canceled' });
     stripeState.list = [{ id: 'sub_x', status: 'unpaid' }];
-    const r = await run(billingController.createCheckoutSession, asOwner(user, { body: { priceId: AGENCY_MONTHLY_PRICE, orgId: String(org._id) } }));
+    const r = await run(billingController.createCheckoutSession, asOwner(user, { body: { plan: 'agency', interval: 'month', orgId: String(org._id) } }));
     assert.equal(r.status, 409);
     assert.equal(r.body.code, 'SUBSCRIPTION_EXISTS');
   });
@@ -398,7 +401,7 @@ describe('billing endpoints', () => {
     const { user, org } = await owner();
     await paidSub(org, { status: 'canceled' });
     stripeState.list = [{ id: 'sub_x', status: 'incomplete_expired' }];
-    const r = await run(billingController.createCheckoutSession, asOwner(user, { body: { priceId: AGENCY_MONTHLY_PRICE, orgId: String(org._id) } }));
+    const r = await run(billingController.createCheckoutSession, asOwner(user, { body: { plan: 'agency', interval: 'month', orgId: String(org._id) } }));
     assert.equal(r.status, 200);
     assert.equal(stripeState.sessions[0].success_url.startsWith(appUrl()), true);
   });
@@ -424,13 +427,13 @@ describe('billing endpoints', () => {
     const realResolve = domainService.resolveTenantFromRequest;
     try {
       domainService.resolveTenantFromRequest = async () => ({ hostname: 'app.acme.test', orgId: String(org._id) });
-      let r = await run(billingController.createCheckoutSession, asOwner(user, { body: { priceId: AGENCY_MONTHLY_PRICE, orgId: String(org._id) } }));
+      let r = await run(billingController.createCheckoutSession, asOwner(user, { body: { plan: 'agency', interval: 'month', orgId: String(org._id) } }));
       assert.equal(r.status, 200);
       assert.equal(stripeState.sessions[0].success_url, 'https://app.acme.test/settings/billing?session_id={CHECKOUT_SESSION_ID}');
       assert.equal(stripeState.sessions[0].cancel_url, 'https://app.acme.test/settings/billing');
 
       domainService.resolveTenantFromRequest = async () => ({ hostname: 'app.other.test', orgId: 'someone-else' });
-      r = await run(billingController.createCheckoutSession, asOwner(user, { body: { priceId: AGENCY_MONTHLY_PRICE, orgId: String(org._id) } }));
+      r = await run(billingController.createCheckoutSession, asOwner(user, { body: { plan: 'agency', interval: 'month', orgId: String(org._id) } }));
       assert.equal(stripeState.sessions[1].success_url.startsWith(appUrl()), true);
       assert.equal(stripeState.sessions[1].cancel_url, `${appUrl()}/pricing`);
     } finally {

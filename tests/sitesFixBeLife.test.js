@@ -70,6 +70,9 @@ const auditService = require('../src/services/auditService');
 const tierService = require('../src/services/tierService');
 const userController = require('../src/controllers/userController');
 const webhookController = require('../src/controllers/webhookController');
+
+// px/SPEC.md P4: the webhook answers 503 until the v2 price catalog is ready.
+require('../src/services/billing/priceCatalog')._setForTests();
 const adminController = require('../src/controllers/adminController');
 const workspaceController = require('../src/controllers/workspaceController');
 

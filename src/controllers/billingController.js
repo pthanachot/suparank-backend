@@ -7,8 +7,13 @@ const Subscription = require('../models/Subscription');
 const tierService = require('../services/tierService');
 const { clearTierCache, invalidateOrgEntitlement, getOrgTierConfig, LIVE_STATUSES, TERMINAL_STATUSES } = tierService;
 const { applyLocksForOrg } = require('../services/downgradeService');
-const { getPlanFromPriceId, PRICE_TO_PLAN, EXTRA_SEAT_PRICES } = require('../config/stripePrices');
-const { CREDIT_PACKS, getPackById } = require('../config/creditPacks');
+const { getPlanFromPriceId, EXTRA_SEAT_PRICES } = require('../config/stripePrices');
+const { CREDIT_PACKS, getPackById, PACKS_REQUIRE_PAID_TIER } = require('../config/creditPacks');
+const priceCatalog = require('../services/billing/priceCatalog');
+const billingPolicy = require('../config/billingPolicy');
+const trialService = require('../services/billing/trialService');
+const foundingService = require('../services/billing/foundingService');
+const planChange = require('../services/billing/planChange');
 const auditService = require('../services/auditService');
 const { pinnedOrgId, refuseOutsidePin } = require('../utils/orgPin');
 
@@ -164,6 +169,121 @@ const PLAN_INFO = {
   'agency-monthly': { name: 'Agency', optimizations: -1, aiModel: 'Advanced' },
   'agency-yearly': { name: 'Agency', optimizations: -1, aiModel: 'Advanced' },
 };
+
+// ─── LAUNCH PRICING HELPERS (px/SPEC.md P4-P16) ──────────────
+
+// How long a request waits for the v2 price catalog before answering 503.
+let CATALOG_WAIT_MS = 3000;
+
+function pricesUnavailable(res, what = 'Prices') {
+  return res.status(503).json({
+    error: `${what} are not available right now. Please try again in a minute.`,
+    code: 'PRICES_UNAVAILABLE',
+  });
+}
+
+const PUBLIC_PLANS = ['standard', 'pro', 'agency'];
+const INTERVALS = ['month', 'year'];
+
+function tierOfPlan(plan) {
+  return billingPolicy.PLAN_TO_TIER[plan] || null;
+}
+
+function tierOfPlanId(planId) {
+  const p = String(planId || '').split('-')[0];
+  return p === 'pro' ? 'professional' : p;
+}
+
+/** The plan line item of a subscription's items (planItem) and the add-ons. */
+function subscriptionItemsByKind(stripeSub) {
+  const items = stripeSub?.items?.data || [];
+  const plan = planItem(stripeSub);
+  const seat = items.find((it) => priceCatalog.addOnKindForPriceId(it?.price?.id) === 'extra-seat') || null;
+  const client = items.find((it) => priceCatalog.addOnKindForPriceId(it?.price?.id) === 'extra-client') || null;
+  return { plan, seat, client, items };
+}
+
+/** Monthly-cycle total of every item (plan + seats + extra clients), in USD. */
+function itemsTotal(stripeSub) {
+  const items = stripeSub?.items?.data || [];
+  let cents = 0;
+  for (const it of items) cents += (it?.price?.unit_amount || 0) * (it?.quantity || 1);
+  return cents / 100;
+}
+
+// ─── Charge-now changes (P6, P9, P10, P11 review fix) ────────
+//
+// An upgrade, an extra-client or seat increase and an early trial end are
+// charged at once (always_invoice). Stripe's default payment_behavior
+// (allow_incomplete) applies the change even when that charge fails and marks
+// the subscription past_due, which the D4 grace keeps paid for 30 days. These
+// calls use pending_if_incomplete instead: the change applies only once the
+// invoice is paid. A declined card or a 3DS request leaves a `pending_update`
+// on the subscription (Stripe drops it after about 23 hours) and nothing
+// changes here; the owner gets the invoice link. Pending updates cannot
+// delete an item, so a change that drops one uses error_if_incomplete (a
+// failed charge is an error and nothing changes).
+const PAY_NOW_PENDING = 'pending_if_incomplete';
+const PAY_NOW_STRICT = 'error_if_incomplete';
+
+function hostedInvoiceUrl(stripeSub) {
+  const inv = stripeSub?.latest_invoice;
+  const url = inv && typeof inv === 'object' ? inv.hosted_invoice_url : null;
+  return typeof url === 'string' && /^https:\/\//i.test(url) ? url : null;
+}
+
+/** 402 PAYMENT_PENDING: the change waits for the open invoice. */
+function paymentPending(res, stripeSub) {
+  return res.status(402).json({
+    error: 'The payment did not go through, so nothing changed yet. Pay the invoice to finish the change.',
+    code: 'PAYMENT_PENDING',
+    invoiceUrl: hostedInvoiceUrl(stripeSub),
+  });
+}
+
+/** A Stripe card or payment error (402), as opposed to a server failure. */
+function isPaymentError(err) {
+  return Boolean(err && (err.type === 'StripeCardError' || err.statusCode === 402
+    || err.code === 'card_declined' || err.code === 'authentication_required'));
+}
+
+/** 402 PAYMENT_FAILED: Stripe refused the charge and applied nothing. */
+function paymentFailed(res) {
+  return res.status(402).json({
+    error: 'The payment did not go through, so nothing changed. Update your card and try again.',
+    code: 'PAYMENT_FAILED',
+  });
+}
+
+/** Re-read the subscription with its latest invoice (pending update check). */
+async function readPendingUpdate(stripeSubscriptionId) {
+  const live = await stripe.subscriptions.retrieve(stripeSubscriptionId, { expand: ['latest_invoice'] });
+  return live?.pending_update ? live : null;
+}
+
+/** Stable idempotency key per org, minute and request body (P5). */
+function checkoutIdempotencyKey(orgId, body, now = Date.now()) {
+  const crypto = require('crypto');
+  const minute = Math.floor(now / 60000);
+  const hash = crypto.createHash('sha256').update(JSON.stringify(body)).digest('hex').slice(0, 24);
+  return `checkout-${String(orgId)}-${minute}-${hash}`;
+}
+
+/** Extra-client facts for getSubscription and the endpoint. */
+function extraClientInfo(sub, config) {
+  const max = Number(config?.maxExtraClients) || 0;
+  const onAgencyMonthly = sub?.planId === 'agency-monthly';
+  const trialing = sub?.status === 'trialing';
+  return {
+    extraClients: sub?.purchasedExtraClients || 0,
+    maxExtraClients: max,
+    extraClientPrice: Number(config?.extraClientPrice) || 0,
+    extraClientsPurchasable: Boolean(onAgencyMonthly && max > 0 && !trialing),
+    extraClientsUnavailableCode: !onAgencyMonthly ? 'EXTRA_CLIENTS_AGENCY_ONLY' : trialing ? 'TRIAL_NO_ADDONS' : max > 0 ? null : 'EXTRA_CLIENTS_UNAVAILABLE',
+    salesThreshold: billingPolicy.SALES_CLIENT_THRESHOLD,
+    salesUrl: billingPolicy.SALES_CONTACT_URL,
+  };
+}
 
 // ─── HELPERS ─────────────────────────────────────────────────
 
@@ -322,17 +442,26 @@ const getSubscription = async (req, res) => {
     // D18d: one Subscription row per org, so the live row (or the ended one)
     // carries the billing-contact notice state. Owner only (validateOrgOwner).
     const billingContactChanged = billingContactNoticeDue(sub || existingSub);
-    const freeAnswer = () => res.json({
-      subscription: null,
-      plan: PLAN_INFO.free,
-      planId: 'free',
-      status: 'active',
-      billingContactChanged,
-    });
+    const freeAnswer = async () => {
+      // P11: whether a Pro / Agency trial can be started from this org.
+      const trial = await trialService.trialEligibility({ orgId, userId: req.user.userId, tier: 'professional' })
+        .catch(() => ({ eligible: false, reason: null }));
+      return res.json({
+        subscription: null,
+        plan: PLAN_INFO.free,
+        planId: 'free',
+        status: 'active',
+        billingContactChanged,
+        trialEligible: trial.eligible,
+        trialDays: billingPolicy.TRIAL_DAYS,
+      });
+    };
 
-    if (!sub) return freeAnswer();
+    if (!sub) return await freeAnswer();
 
     const planInfo = PLAN_INFO[sub.planId] || PLAN_INFO.free;
+    // Raw plan config (no overlay) for the add-on facts below.
+    const rawConfig = await tierService.getTierConfig(tierOfPlanId(sub.planId)).catch(() => null);
 
     // Fetch live subscription from Stripe for price info and schedule checks
     let pendingPlanChange = null;
@@ -347,7 +476,7 @@ const getSubscription = async (req, res) => {
     }
     // R3-3: a stale local row (Stripe already ended it) is written back, so
     // the page shows Free and checkout is offered again.
-    if (stripeSub && await endIfGoneInStripe(sub, stripeSub)) return freeAnswer();
+    if (stripeSub && await endIfGoneInStripe(sub, stripeSub)) return await freeAnswer();
     if (stripeSub) try {
       // Extract actual price from Stripe
       const subItem = planItem(stripeSub);
@@ -357,6 +486,8 @@ const getSubscription = async (req, res) => {
           currency: (subItem.price.currency || 'usd').toUpperCase(),
           interval: subItem.price.recurring?.interval || 'month',       // "month" | "year"
           intervalCount: subItem.price.recurring?.interval_count || 1,
+          // P6: the plan plus every add-on item (seats, extra clients).
+          totalAmount: itemsTotal(stripeSub),
         };
       }
 
@@ -366,8 +497,10 @@ const getSubscription = async (req, res) => {
         const nextPhase = schedule.phases?.find((p) => p.start_date > now);
 
         if (nextPhase) {
-          const nextPriceId = nextPhase.items?.[0]?.price;
-          const priceIdStr = typeof nextPriceId === 'string' ? nextPriceId : nextPriceId?.id;
+          // P10: a phase may hold seat and client items too: read the plan item.
+          const priceIdOf = (it) => (typeof it?.price === 'string' ? it.price : it?.price?.id);
+          const nextPlanItem = (nextPhase.items || []).find((it) => getPlanFromPriceId(priceIdOf(it))) || nextPhase.items?.[0];
+          const priceIdStr = priceIdOf(nextPlanItem);
           const nextPlanId = getPlanFromPriceId(priceIdStr);
 
           if (nextPlanId && nextPlanId !== sub.planId) {
@@ -423,9 +556,20 @@ const getSubscription = async (req, res) => {
       paidAccess: tierService.isPaidSubscription(sub),
       latestInvoiceUrl,
       extraSeats: sub.purchasedExtraSeats || 0,
-      // R6-3: false on plans that cannot buy seats (yearly today), with the
-      // code POST /billing/extra-seats would answer.
+      // R6-3: false on plans that cannot buy seats, with the code
+      // POST /billing/extra-seats would answer.
       ...seatPurchaseInfo(sub.planId),
+      // P6: extra client workspaces (Agency monthly).
+      ...extraClientInfo(sub, rawConfig),
+      // P11: the trial end while trialing, and when it converted.
+      trial: sub.status === 'trialing'
+        ? { endsAt: sub.trialEndsAt || sub.currentPeriodEnd || null, days: billingPolicy.TRIAL_DAYS }
+        : null,
+      trialConvertedAt: sub.trialConvertedAt || null,
+      // P13: the founding price lock, when the org holds one.
+      founding: sub.foundingLock?.slot
+        ? { slot: sub.foundingLock.slot, lockedUntil: sub.foundingLock.lockedUntil || null }
+        : null,
       billing,
       pendingPlanChange,
       billingContactChanged,
@@ -463,21 +607,112 @@ const markBillingContactNoticeSeen = async (req, res) => {
 
 // ─── CREATE CHECKOUT SESSION ──────────────────────────────────
 
+/**
+ * POST /billing/create-checkout-session (px/SPEC.md P5, P11, P13, P16).
+ *
+ * Body: { orgId, plan: 'standard'|'pro'|'agency', interval: 'month'|'year',
+ *         extraClients?: 0..25, trial?: bool, founding?: bool, caseStudy?: bool,
+ *         surface? }
+ * A legacy `priceId` is accepted only when it is a SELLABLE v2 plan price
+ * (closes the old $99 Pro hole: legacy and add-on ids answer 400).
+ */
 const createCheckoutSession = async (req, res) => {
   try {
-    const { priceId } = req.body;
-    const orgId = pinnedOrgId(req, req.body?.orgId);
+    const body = req.body || {};
+    const orgId = pinnedOrgId(req, body.orgId);
 
-    if (!priceId) {
-      return res.status(400).json({ error: 'Price ID is required' });
+    // ── Which plan ──
+    let plan = typeof body.plan === 'string' ? body.plan.trim().toLowerCase() : null;
+    if (plan === 'professional') plan = 'pro';
+    let interval = typeof body.interval === 'string' ? body.interval.trim().toLowerCase() : null;
+    if (interval === 'monthly') interval = 'month';
+    if (interval === 'yearly') interval = 'year';
+
+    if (!plan && !body.priceId) {
+      return res.status(400).json({ error: 'Choose a plan.', code: 'PLAN_REQUIRED' });
     }
 
     const org = await validateOrgOwner(req, res, orgId);
     if (!org) return;
 
+    const ready = await priceCatalog.waitReady(CATALOG_WAIT_MS);
+    if (!plan && body.priceId) {
+      // Legacy body: only a sellable v2 PLAN price.
+      if (!ready) return pricesUnavailable(res);
+      const entry = priceCatalog.entryForPriceId(String(body.priceId));
+      if (!entry || !entry.sellable || entry.role !== 'plan') {
+        return res.status(400).json({ error: 'This price is not for sale.', code: 'PRICE_NOT_SELLABLE' });
+      }
+      [plan] = entry.planId.split('-');
+      interval = entry.interval;
+    }
+    if (!PUBLIC_PLANS.includes(plan)) {
+      return res.status(400).json({ error: 'Unknown plan.', code: 'PLAN_INVALID' });
+    }
+    if (!interval) interval = 'month';
+    if (!INTERVALS.includes(interval)) {
+      return res.status(400).json({ error: 'Unknown billing interval.', code: 'INTERVAL_INVALID' });
+    }
+    if (plan === 'agency' && interval === 'year') {
+      return res.status(400).json({ error: 'Agency is billed monthly only.', code: 'INTERVAL_UNAVAILABLE' });
+    }
+    const tier = tierOfPlan(plan);
+
+    // ── Options ──
+    const wantsTrial = body.trial === true || body.trial === 'true' || body.trial === 1;
+    const wantsFounding = body.founding === true || body.founding === 'true' || body.founding === 1;
+    const caseStudy = body.caseStudy === true || body.caseStudy === 'true';
+    const extraClients = body.extraClients == null || body.extraClients === '' ? 0 : Number(body.extraClients);
+    if (!Number.isInteger(extraClients) || extraClients < 0) {
+      return res.status(400).json({ error: 'Extra clients must be a whole number of 0 or more.', code: 'EXTRA_CLIENTS_INVALID' });
+    }
+    const rawCfg = await tierService.getTierConfig(tier).catch(() => null);
+    const maxExtra = Number(rawCfg?.maxExtraClients) || 0;
+    if (extraClients > 0 && plan !== 'agency') {
+      return res.status(400).json({ error: 'Extra clients are part of the Agency plan.', code: 'EXTRA_CLIENTS_AGENCY_ONLY' });
+    }
+    if (extraClients > maxExtra) {
+      return res.status(400).json({
+        error: `Agency includes up to ${maxExtra} extra clients. Talk to sales for more.`,
+        code: 'EXTRA_CLIENTS_MAX',
+        maxExtraClients: maxExtra,
+        salesUrl: billingPolicy.SALES_CONTACT_URL,
+      });
+    }
+    if (wantsTrial && extraClients > 0) {
+      return res.status(400).json({ error: 'Add extra clients after the trial ends.', code: 'TRIAL_NO_ADDONS' });
+    }
+    if (wantsFounding && !billingPolicy.FOUNDING_TIERS.includes(tier)) {
+      return res.status(400).json({ error: 'The founding offer is for the Agency plan.', code: 'FOUNDING_AGENCY_ONLY' });
+    }
+
+    // ── Prices (v2 catalog) ──
+    if (!ready) return pricesUnavailable(res);
+    const planPriceId = priceCatalog.planPriceId(plan, interval);
+    if (!planPriceId) return pricesUnavailable(res, 'This plan');
+    const clientPriceId = extraClients > 0 ? priceCatalog.priceIdFor('agency-extra-client-monthly') : null;
+    if (extraClients > 0 && !clientPriceId) return pricesUnavailable(res, 'Extra clients');
+
     const user = await User.findById(req.user.userId);
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
+    }
+
+    if (wantsTrial) {
+      const elig = await trialService.trialEligibility({ orgId, userId: user._id, tier, interval });
+      if (!elig.eligible) {
+        return res.status(409).json({
+          error: 'A free trial is not available for this account. You can still subscribe.',
+          code: 'TRIAL_NOT_ELIGIBLE',
+          reason: elig.reason,
+        });
+      }
+    }
+    if (wantsFounding) {
+      const remaining = await foundingService.foundingRemaining();
+      if (remaining <= 0) {
+        return res.status(409).json({ error: 'The founding offer is full.', code: 'FOUNDING_FULL' });
+      }
     }
 
     // Create or retrieve Stripe customer per organization
@@ -515,36 +750,71 @@ const createCheckoutSession = async (req, res) => {
     // metadata so a completed subscription can be attributed to the surface
     // that sold it — client events alone stop at checkout-start. Strictly
     // sanitized: client-supplied, and Stripe metadata is forever.
-    const surface = typeof req.body?.surface === 'string' && /^[a-z0-9][a-z0-9-]{0,39}$/.test(req.body.surface)
-      ? req.body.surface
+    const surface = typeof body.surface === 'string' && /^[a-z0-9][a-z0-9-]{0,39}$/.test(body.surface)
+      ? body.surface
       : null;
+    const planId = `${plan}-${interval === 'year' ? 'yearly' : 'monthly'}`;
+
+    // P16: tier / founding / trial in subscription + customer metadata, so the
+    // owner's Radar rules can target Agency.
+    const riskMeta = {
+      tier,
+      plan,
+      interval,
+      ...(wantsTrial ? { trial: '1' } : {}),
+      ...(wantsFounding ? { founding: '1', case_study: caseStudy ? '1' : '0' } : {}),
+      ...(extraClients > 0 ? { extra_clients: String(extraClients) } : {}),
+    };
+    const baseMeta = {
+      organizationId: orgId.toString(),
+      userId: user._id.toString(),
+      ...(surface ? { surface } : {}),
+    };
+
+    const lineItems = [{ price: planPriceId, quantity: 1 }];
+    if (extraClients > 0) lineItems.push({ price: clientPriceId, quantity: extraClients });
 
     // BIL-16: return to the host the owner started on. On a tenant host the
     // marketing /pricing page does not exist, so cancel goes to billing.
     const base = await returnBaseUrl(req, orgId);
-    const session = await stripe.checkout.sessions.create({
+    const params = {
       customer: customerId,
       mode: 'subscription',
       payment_method_types: ['card'],
-      payment_method_collection: 'if_required',
-      line_items: [{ price: priceId, quantity: 1 }],
+      // P11: a trial always collects a card.
+      payment_method_collection: wantsTrial ? 'always' : 'if_required',
+      line_items: lineItems,
       success_url: `${base}/settings/billing?session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: base === APP_URL ? `${APP_URL}/pricing` : `${base}/settings/billing`,
-      metadata: {
-        organizationId: orgId.toString(),
-        userId: user._id.toString(),
-        ...(surface ? { surface } : {}),
-      },
+      metadata: { ...baseMeta, ...riskMeta },
       subscription_data: {
-        metadata: {
-          organizationId: orgId.toString(),
-          userId: user._id.toString(),
-          ...(surface ? { surface } : {}),
-        },
+        metadata: { ...baseMeta, ...riskMeta },
+        ...(wantsTrial ? {
+          trial_period_days: billingPolicy.TRIAL_DAYS,
+          trial_settings: { end_behavior: { missing_payment_method: 'cancel' } },
+        } : {}),
       },
+    };
+    // P16 / D21: 3DS on the INITIAL Agency payment only (renewals stay off-session).
+    if (billingPolicy.THREE_DS_TIERS.includes(tier)) {
+      params.payment_method_options = { card: { request_three_d_secure: 'any' } };
+    }
+
+    // Customer metadata for Radar (best effort: never blocks checkout).
+    try {
+      if (stripe.customers?.update) await stripe.customers.update(customerId, { metadata: riskMeta });
+    } catch (err) {
+      console.error(`[billing] customer metadata update failed for org=${orgId}:`, err.message);
+    }
+
+    // P5: a double click within the same minute reuses the same session.
+    const session = await stripe.checkout.sessions.create(params, {
+      idempotencyKey: checkoutIdempotencyKey(orgId, { plan, interval, extraClients, wantsTrial, wantsFounding, caseStudy, surface }),
     });
 
-    auditBilling(req, org, 'billing.checkout_started', { priceId, plan: PRICE_TO_PLAN[priceId] || null, surface });
+    auditBilling(req, org, 'billing.checkout_started', {
+      priceId: planPriceId, plan: planId, surface, trial: wantsTrial, founding: wantsFounding, extraClients,
+    });
 
     // Wave 5 (§9 P3-1): recorded SERVER-side. The client also emits this, but
     // only from /pricing and /settings/billing — routes with no
@@ -558,7 +828,7 @@ const createCheckoutSession = async (req, res) => {
       const { recordObservation } = require('./observeController');
       recordObservation(
         'checkout_started',
-        { orgId, surface, plan: PRICE_TO_PLAN[priceId] || null },
+        { orgId, surface, plan: planId },
         req.user?.userId,
         req.user?.impersonatedBy
       );
@@ -595,32 +865,22 @@ const createCustomerPortal = async (req, res) => {
       return_url: `${await returnBaseUrl(req, orgId)}/settings/billing`,
     };
 
-    // If flow is 'subscription_update', go directly to plan switching
+    // P10 review fix: plan changes happen in the app only
+    // (POST /billing/change-plan). Stripe's plan picker lists whatever prices
+    // the Dashboard portal configuration holds, which still includes the v4.1
+    // prices ($99 Pro, Agency yearly), and it cannot change a subscription
+    // with add-on items. The plain portal (card, invoices) stays.
     if (flow === 'subscription_update') {
-      const activeSub = await Subscription.findOne({
+      const liveSub = await Subscription.findOne({
         organizationId: orgId,
-        status: { $in: ['active', 'trialing'] },
+        status: { $in: LIVE_STATUSES },
         stripeSubscriptionId: { $exists: true, $ne: null },
-      });
-
-      if (activeSub) {
-        // Release any pending schedule first — Stripe blocks flow_data when a schedule exists
-        try {
-          const stripeSub = await stripe.subscriptions.retrieve(activeSub.stripeSubscriptionId);
-          if (stripeSub.schedule) {
-            await stripe.subscriptionSchedules.release(stripeSub.schedule);
-            console.log(`Released schedule ${stripeSub.schedule} before portal update flow`);
-          }
-        } catch (err) {
-          console.error('Failed to release schedule before portal:', err.message);
-        }
-
-        portalParams.flow_data = {
-          type: 'subscription_update',
-          subscription_update: {
-            subscription: activeSub.stripeSubscriptionId,
-          },
-        };
+      }).select('_id').lean();
+      if (liveSub) {
+        return res.status(409).json({
+          error: 'Change your plan on the Billing page.',
+          code: 'USE_CHANGE_PLAN',
+        });
       }
     }
 
@@ -973,7 +1233,14 @@ const updateExtraSeats = async (req, res) => {
       });
     }
 
+    // P11: no add-ons while trialing (removing is always allowed).
+    if (sub.status === 'trialing' && qty > (sub.purchasedExtraSeats || 0)) {
+      return res.status(409).json({ error: 'Add seats after the trial ends.', code: 'TRIAL_NO_ADDONS' });
+    }
+
     // Get the correct extra seat price ID for this plan's billing interval
+    // (v2 catalog: $10/mo on Pro and Agency monthly, $120/yr on Pro yearly).
+    await priceCatalog.waitReady(CATALOG_WAIT_MS);
     const seatPriceId = EXTRA_SEAT_PRICES[sub.planId];
     if (!seatPriceId && !removingAll) {
       const { extraSeatsUnavailableCode: code } = seatPurchaseInfo(sub.planId);
@@ -1002,25 +1269,41 @@ const updateExtraSeats = async (req, res) => {
     }
 
     // Apply changes to Stripe subscription.
-    // 'always_invoice' charges immediately when adding/increasing seats,
-    // preventing free usage if the card later declines.
+    // 'always_invoice' charges immediately when adding/increasing seats, and
+    // pending_if_incomplete applies the increase only once that charge is
+    // paid (a declined card gets no seats; see PAY_NOW_PENDING).
     // Removals use 'create_prorations' (credit applied to next invoice).
-    if (qty > 0 && !sub.stripeExtraSeatItemId) {
-      // Create new subscription item — charge immediately
-      const item = await stripe.subscriptionItems.create({
-        subscription: sub.stripeSubscriptionId,
-        price: seatPriceId,
-        quantity: qty,
-        proration_behavior: 'always_invoice',
-      });
-      sub.stripeExtraSeatItemId = item.id;
-    } else if (qty > 0 && sub.stripeExtraSeatItemId) {
-      // Update existing subscription item — charge immediately if increasing
-      await stripe.subscriptionItems.update(sub.stripeExtraSeatItemId, {
-        quantity: qty,
-        proration_behavior: qty > (sub.purchasedExtraSeats || 0) ? 'always_invoice' : 'create_prorations',
-      });
-    } else if (qty === 0 && sub.stripeExtraSeatItemId) {
+    const seatIncrease = qty > (sub.purchasedExtraSeats || 0);
+    try {
+      if (qty > 0 && !sub.stripeExtraSeatItemId) {
+        // Create new subscription item — charge immediately
+        const item = await stripe.subscriptionItems.create({
+          subscription: sub.stripeSubscriptionId,
+          price: seatPriceId,
+          quantity: qty,
+          proration_behavior: 'always_invoice',
+          payment_behavior: PAY_NOW_PENDING,
+        });
+        const pending = await readPendingUpdate(sub.stripeSubscriptionId);
+        if (pending) return paymentPending(res, pending);
+        sub.stripeExtraSeatItemId = item.id;
+      } else if (qty > 0 && sub.stripeExtraSeatItemId) {
+        // Update existing subscription item — charge immediately if increasing
+        await stripe.subscriptionItems.update(sub.stripeExtraSeatItemId, {
+          quantity: qty,
+          proration_behavior: seatIncrease ? 'always_invoice' : 'create_prorations',
+          ...(seatIncrease ? { payment_behavior: PAY_NOW_PENDING } : {}),
+        });
+        if (seatIncrease) {
+          const pending = await readPendingUpdate(sub.stripeSubscriptionId);
+          if (pending) return paymentPending(res, pending);
+        }
+      }
+    } catch (err) {
+      if (isPaymentError(err)) return paymentFailed(res);
+      throw err;
+    }
+    if (qty === 0 && sub.stripeExtraSeatItemId) {
       // Remove subscription item — credit on next invoice
       await stripe.subscriptionItems.del(sub.stripeExtraSeatItemId, {
         proration_behavior: 'create_prorations',
@@ -1065,46 +1348,374 @@ const updateExtraSeats = async (req, res) => {
   }
 };
 
+// ─── EXTRA CLIENTS (px/SPEC.md P6) ───────────────────────────
+
+/**
+ * POST /billing/extra-clients { orgId, quantity } — Agency only, 0..25.
+ * Stripe subscription item: always_invoice on an increase, create_prorations
+ * on a decrease. A reduction is allowed: the newest workspaces over the new
+ * cap lock read-only (downgradeService.lockWorkspaces reads the overlay).
+ */
+const updateExtraClients = async (req, res) => {
+  try {
+    const orgId = pinnedOrgId(req, req.body?.orgId);
+    const org = await validateOrgOwner(req, res, orgId);
+    if (!org) return;
+
+    const qty = Number(req.body?.quantity);
+    if (!Number.isInteger(qty) || qty < 0) {
+      return res.status(400).json({ error: 'Quantity must be a whole number of 0 or more.', code: 'EXTRA_CLIENTS_INVALID' });
+    }
+
+    const sub = await Subscription.findOne({
+      organizationId: orgId,
+      status: { $in: ['active', 'trialing'] },
+      stripeSubscriptionId: { $exists: true, $ne: null },
+    });
+    if (!sub) return res.status(400).json({ error: 'No active subscription found', code: 'NO_SUBSCRIPTION' });
+
+    const current = sub.purchasedExtraClients || 0;
+    if (sub.planId !== 'agency-monthly' && qty > 0) {
+      return res.status(400).json({ error: 'Extra clients are part of the Agency plan.', code: 'EXTRA_CLIENTS_AGENCY_ONLY' });
+    }
+    if (sub.status === 'trialing' && qty > current) {
+      return res.status(409).json({ error: 'Add extra clients after the trial ends.', code: 'TRIAL_NO_ADDONS' });
+    }
+    if (sub.disputedAt && qty > current) {
+      return res.status(409).json({ error: 'Your account is under review. Contact support to add clients.', code: 'ACCOUNT_UNDER_REVIEW' });
+    }
+
+    const { config } = await getOrgTierConfig(orgId);
+    const rawCfg = await tierService.getTierConfig('agency').catch(() => null);
+    const maxExtra = Math.max(Number(rawCfg?.maxExtraClients) || 0, Number(config?.maxExtraClients) || 0);
+    if (qty > maxExtra) {
+      return res.status(400).json({
+        error: `Agency includes up to ${maxExtra} extra clients. Talk to sales for more.`,
+        code: 'EXTRA_CLIENTS_MAX',
+        maxExtraClients: maxExtra,
+        salesUrl: billingPolicy.SALES_CONTACT_URL,
+      });
+    }
+
+    // P13: a valid founding lock keeps the extra-client price it was sold at.
+    let priceId = null;
+    if (qty > 0) {
+      await priceCatalog.waitReady(CATALOG_WAIT_MS);
+      priceId = (foundingService.foundingLockActive(sub) && sub.foundingLock?.extraClientPriceId)
+        || priceCatalog.extraClientPriceIdForPlan(sub.planId);
+      if (!priceId) return pricesUnavailable(res, 'Extra clients');
+    }
+
+    // An increase is charged now and applied only once paid (PAY_NOW_PENDING):
+    // a declined card gets no extra clients and nothing is written here.
+    try {
+      if (qty > 0 && !sub.stripeExtraClientItemId) {
+        const item = await stripe.subscriptionItems.create({
+          subscription: sub.stripeSubscriptionId,
+          price: priceId,
+          quantity: qty,
+          proration_behavior: 'always_invoice',
+          payment_behavior: PAY_NOW_PENDING,
+        });
+        const pending = await readPendingUpdate(sub.stripeSubscriptionId);
+        if (pending) return paymentPending(res, pending);
+        sub.stripeExtraClientItemId = item.id;
+      } else if (qty > 0 && sub.stripeExtraClientItemId && qty !== current) {
+        const increase = qty > current;
+        await stripe.subscriptionItems.update(sub.stripeExtraClientItemId, {
+          quantity: qty,
+          proration_behavior: increase ? 'always_invoice' : 'create_prorations',
+          ...(increase ? { payment_behavior: PAY_NOW_PENDING } : {}),
+        });
+        if (increase) {
+          const pending = await readPendingUpdate(sub.stripeSubscriptionId);
+          if (pending) return paymentPending(res, pending);
+        }
+      }
+    } catch (err) {
+      if (isPaymentError(err)) return paymentFailed(res);
+      throw err;
+    }
+    if (qty === 0 && sub.stripeExtraClientItemId) {
+      await stripe.subscriptionItems.del(sub.stripeExtraClientItemId, { proration_behavior: 'create_prorations' });
+      sub.stripeExtraClientItemId = null;
+    }
+
+    sub.purchasedExtraClients = qty;
+    sub.extraClientsUpdatedAt = new Date();
+    await sub.save();
+
+    invalidateOrgEntitlement(orgId);
+    applyLocksForOrg(orgId).catch((err) =>
+      console.error(`[downgradeService] extra clients lock error for org=${orgId}:`, err.message)
+    );
+
+    auditBilling(req, org, 'billing.extra_clients_updated', { extraClients: qty, previousExtraClients: current });
+
+    const baseWorkspaces = Number(rawCfg?.maxWorkspaces) || 0;
+    const price = Number(rawCfg?.extraClientPrice) || 0;
+    res.json({
+      extraClients: qty,
+      maxExtraClients: maxExtra,
+      pricePerClient: price,
+      monthlyCost: price * qty,
+      effectiveMaxWorkspaces: baseWorkspaces + qty,
+    });
+  } catch (error) {
+    if (error?.name === 'CastError') return res.status(400).json({ error: 'Invalid orgId' });
+    console.error('Update extra clients error:', error);
+    res.status(500).json({ error: 'Failed to update extra clients' });
+  }
+};
+
+// ─── CHANGE PLAN IN-APP (px/SPEC.md P10) ─────────────────────
+
+/**
+ * POST /billing/change-plan { orgId, plan, interval }. Upgrade now
+ * (always_invoice), downgrade at the period end (subscription schedule).
+ * Leaving Agency drops the extra-client item; a plan without extra seats
+ * drops the seat item; seat items move to the new interval's seat price.
+ */
+const changePlan = async (req, res) => {
+  try {
+    const orgId = pinnedOrgId(req, req.body?.orgId);
+    const org = await validateOrgOwner(req, res, orgId);
+    if (!org) return;
+
+    let plan = typeof req.body?.plan === 'string' ? req.body.plan.trim().toLowerCase() : '';
+    if (plan === 'professional') plan = 'pro';
+    const interval = req.body?.interval === 'year' ? 'year' : req.body?.interval === 'month' || req.body?.interval == null ? 'month' : null;
+    if (!PUBLIC_PLANS.includes(plan) || !interval) {
+      return res.status(400).json({ error: 'Choose a plan and a billing interval.', code: 'PLAN_INVALID' });
+    }
+    if (plan === 'agency' && interval === 'year') {
+      return res.status(400).json({ error: 'Agency is billed monthly only.', code: 'INTERVAL_UNAVAILABLE' });
+    }
+
+    const sub = await Subscription.findOne({
+      organizationId: orgId,
+      status: { $in: ['active', 'trialing'] },
+      stripeSubscriptionId: { $exists: true, $ne: null },
+    });
+    if (!sub) return res.status(400).json({ error: 'No active subscription found', code: 'NO_SUBSCRIPTION' });
+    if (sub.status === 'trialing') {
+      return res.status(409).json({ error: 'End the trial first, or cancel it and choose another plan.', code: 'TRIAL_ACTIVE' });
+    }
+
+    const toPlanId = `${plan}-${interval === 'year' ? 'yearly' : 'monthly'}`;
+    const direction = planChange.changeDirection(sub.planId, toPlanId);
+    if (direction === 'same') return res.status(400).json({ error: 'You are already on this plan.', code: 'SAME_PLAN' });
+
+    if (!(await priceCatalog.waitReady(CATALOG_WAIT_MS))) return pricesUnavailable(res);
+    const toPriceId = priceCatalog.planPriceId(plan, interval);
+    if (!toPriceId) return pricesUnavailable(res, 'This plan');
+
+    const stripeSub = await stripe.subscriptions.retrieve(sub.stripeSubscriptionId);
+    const { plan: planLine, items } = subscriptionItemsByKind(stripeSub);
+    if (!planLine?.id) return res.status(409).json({ error: 'Could not read the current plan. Try again.', code: 'PLAN_ITEM_MISSING' });
+
+    const founding = foundingService.foundingLockActive(sub) && sub.foundingLock?.extraClientPriceId;
+    const toClientPriceId = toPlanId === 'agency-monthly'
+      ? (founding || priceCatalog.extraClientPriceIdForPlan(toPlanId))
+      : null;
+    const { updateItems, phaseItems, dropped } = planChange.itemChanges({
+      items,
+      planItemId: planLine.id,
+      toPlanId,
+      toPriceId,
+      kindOf: priceCatalog.addOnKindForPriceId,
+      toSeatPriceId: priceCatalog.seatPriceIdForPlan(toPlanId),
+      toClientPriceId,
+    });
+    const tier = tierOfPlanId(toPlanId);
+    const meta = { tier, plan, interval };
+
+    // A pending change is replaced by this one.
+    if (stripeSub.schedule) {
+      const scheduleId = typeof stripeSub.schedule === 'string' ? stripeSub.schedule : stripeSub.schedule.id;
+      await stripe.subscriptionSchedules.release(scheduleId);
+    }
+
+    let effectiveAt = null;
+    if (direction === 'upgrade') {
+      // Charged now, applied only once paid (PAY_NOW_PENDING). Pending updates
+      // cannot delete an item, so an upgrade that drops one fails hard instead.
+      const dropsItem = updateItems.some((it) => it.deleted);
+      let updated;
+      try {
+        updated = await stripe.subscriptions.update(sub.stripeSubscriptionId, {
+          items: updateItems,
+          proration_behavior: 'always_invoice',
+          payment_behavior: dropsItem ? PAY_NOW_STRICT : PAY_NOW_PENDING,
+          expand: ['latest_invoice'],
+        });
+      } catch (err) {
+        if (isPaymentError(err)) return paymentFailed(res);
+        throw err;
+      }
+      if (updated?.pending_update) return paymentPending(res, updated);
+      // Metadata (Radar rules, P16) in its own call: pending updates do not
+      // take every parameter, and it must only change once the plan did.
+      try {
+        await stripe.subscriptions.update(sub.stripeSubscriptionId, { metadata: meta });
+      } catch (err) {
+        console.error(`[billing] plan metadata update failed for sub=${sub.stripeSubscriptionId}:`, err.message);
+      }
+      effectiveAt = new Date();
+    } else {
+      const schedule = await stripe.subscriptionSchedules.create({ from_subscription: sub.stripeSubscriptionId });
+      const phase = (schedule.phases || [])[0] || {};
+      const currentItems = items.map((it) => ({ price: it.price?.id || it.price, quantity: it.quantity || 1 }));
+      const start = phase.start_date;
+      const end = phase.end_date || Math.floor(new Date(sub.currentPeriodEnd || Date.now()).getTime() / 1000);
+      await stripe.subscriptionSchedules.update(schedule.id, {
+        end_behavior: 'release',
+        phases: [
+          { items: currentItems, start_date: start, end_date: end },
+          {
+            items: phaseItems,
+            start_date: end,
+            end_date: planChange.addInterval(end, interval),
+            proration_behavior: 'none',
+            metadata: meta,
+          },
+        ],
+      });
+      effectiveAt = new Date(end * 1000);
+    }
+
+    auditBilling(req, org, 'billing.plan_change_requested', {
+      from: sub.planId, to: toPlanId, direction, droppedSeats: dropped.seats, droppedClients: dropped.clients,
+    });
+
+    res.json({
+      direction,
+      planId: toPlanId,
+      effectiveAt,
+      dropped,
+      message: direction === 'upgrade'
+        ? 'Your plan changed. We charged the difference to your card.'
+        : 'Your plan changes at the end of this billing period.',
+    });
+  } catch (error) {
+    console.error('Change plan error:', error);
+    res.status(500).json({ error: 'Failed to change the plan' });
+  }
+};
+
+// ─── END TRIAL NOW (px/SPEC.md P11) ──────────────────────────
+
+/** POST /billing/end-trial { orgId } — charge now and lift the trial caps. */
+const endTrial = async (req, res) => {
+  try {
+    const orgId = pinnedOrgId(req, req.body?.orgId);
+    const org = await validateOrgOwner(req, res, orgId);
+    if (!org) return;
+    const sub = await Subscription.findOne({ organizationId: orgId, status: 'trialing', stripeSubscriptionId: { $ne: null } });
+    if (!sub) return res.status(400).json({ error: 'There is no trial to end.', code: 'NO_TRIAL' });
+    // PAY_NOW_PENDING: a declined card keeps the trial running (the trial is
+    // not lost to a failed early charge, and no unpaid past_due starts).
+    let updated;
+    try {
+      updated = await stripe.subscriptions.update(sub.stripeSubscriptionId, {
+        trial_end: 'now',
+        proration_behavior: 'none',
+        payment_behavior: PAY_NOW_PENDING,
+        expand: ['latest_invoice'],
+      });
+    } catch (err) {
+      if (isPaymentError(err)) return paymentFailed(res);
+      throw err;
+    }
+    if (updated?.pending_update) return paymentPending(res, updated);
+    auditBilling(req, org, 'billing.trial_ended_early');
+    res.json({ message: 'Your trial ended. Your plan now has its full limits.' });
+  } catch (error) {
+    console.error('End trial error:', error);
+    res.status(500).json({ error: 'Failed to end the trial' });
+  }
+};
+
+// ─── REFUND PREVIEW (px/SPEC.md P12) ─────────────────────────
+
+/**
+ * GET /billing/refund-preview?orgId= — read-only. What a refund would be now
+ * under the usage policy. A platform admin executes it
+ * (POST /api/admin/subscriptions/:subId/refund).
+ */
+const getRefundPreview = async (req, res) => {
+  try {
+    const orgId = pinnedOrgId(req, req.query.orgId);
+    const org = await validateOrgOwner(req, res, orgId);
+    if (!org) return;
+    const preview = await require('../services/billing/refundPolicy').computeRefund(orgId);
+    res.json(preview);
+  } catch (error) {
+    if (error?.name === 'CastError') return res.status(400).json({ error: 'Invalid orgId' });
+    console.error('Refund preview error:', error);
+    res.status(500).json({ error: 'Failed to load the refund preview' });
+  }
+};
+
 // ─── GET PLAN PRICES (public, cached) ────────────────────────
 
 let _priceCache = null;
 let _priceCacheExpiry = 0;
 const PRICE_CACHE_TTL = 10 * 60 * 1000; // 10 minutes
 
+/**
+ * GET /billing/prices (public, K5). Served from the v2 catalog only (never a
+ * legacy id). The amounts are the manifest amounts the catalog verified
+ * against Stripe, so no Stripe call happens here.
+ *
+ * { plans: { standard: {month, year}, pro: {month, year}, agency: {month} },
+ *   addOns: { extraClient: { month }, extraSeat: { month, year } },
+ *   founding: { total, remaining }, trial: { days, tiers }, creditPacks: [...] }
+ * The frontend renders a tier from whatever intervals exist (Agency monthly).
+ */
 const getPrices = async (_req, res) => {
   try {
-    if (_priceCache && Date.now() < _priceCacheExpiry) {
-      return res.json(_priceCache);
-    }
-
-    // Fetch all plan prices from Stripe in parallel
-    const priceIds = Object.keys(PRICE_TO_PLAN);
-    const stripeResults = await Promise.all(
-      priceIds.map((id) => stripe.prices.retrieve(id).catch(() => null))
-    );
-
-    const plans = {};
-    for (let i = 0; i < priceIds.length; i++) {
-      const sp = stripeResults[i];
-      if (!sp) continue;
-      const planId = PRICE_TO_PLAN[priceIds[i]]; // e.g. "standard-monthly"
-      const tier = planId.split('-')[0];          // e.g. "standard"
-      const interval = planId.includes('yearly') ? 'year' : 'month';
-
-      if (!plans[tier]) plans[tier] = {};
-      plans[tier][interval] = {
-        priceId: sp.id,
-        amount: (sp.unit_amount || 0) / 100,
-        currency: (sp.currency || 'usd').toUpperCase(),
-        interval,
+    const ready = await priceCatalog.waitReady(CATALOG_WAIT_MS);
+    if (!(_priceCache && Date.now() < _priceCacheExpiry)) {
+      const plans = {};
+      const addOns = { extraClient: {}, extraSeat: {} };
+      if (ready) {
+        for (const e of priceCatalog.resolvedEntries()) {
+          const price = {
+            priceId: e.priceId,
+            amount: e.unitAmount / 100,
+            currency: (e.currency || 'usd').toUpperCase(),
+            ...(e.interval ? { interval: e.interval } : {}),
+          };
+          if (e.role === 'plan') {
+            const [plan] = e.planId.split('-');
+            if (!plans[plan]) plans[plan] = {};
+            plans[plan][e.interval] = price;
+          } else if (e.role === 'extra-client') {
+            addOns.extraClient[e.interval] = price;
+          } else if (e.role === 'extra-seat') {
+            // Pro and Agency seats cost the same: one entry per interval.
+            if (!addOns.extraSeat[e.interval]) addOns.extraSeat[e.interval] = price;
+          }
+        }
+      }
+      const result = {
+        plans,
+        addOns,
+        trial: {
+          days: billingPolicy.TRIAL_DAYS,
+          tiers: billingPolicy.TRIAL_TIERS.map((t) => billingPolicy.TIER_TO_PLAN[t] || t),
+        },
+        creditPacks: CREDIT_PACKS.map((p) => ({ id: p.id, label: p.label, credits: p.credits, priceUsd: p.priceUsd })),
       };
+      if (!ready) return res.json({ ...result, founding: { total: billingPolicy.FOUNDING_SLOTS, remaining: 0 }, pricesReady: false });
+      _priceCache = result;
+      _priceCacheExpiry = Date.now() + PRICE_CACHE_TTL;
     }
 
-    const result = { plans };
-    _priceCache = result;
-    _priceCacheExpiry = Date.now() + PRICE_CACHE_TTL;
-
-    res.json(result);
+    // Founding slots change with every claim: never cached.
+    const remaining = await foundingService.foundingRemaining().catch(() => 0);
+    res.json({ ..._priceCache, founding: { total: billingPolicy.FOUNDING_SLOTS, remaining } });
   } catch (error) {
     console.error('Get prices error:', error);
     res.status(500).json({ error: 'Failed to fetch prices' });
@@ -1150,6 +1761,16 @@ const createCreditPackCheckout = async (req, res) => {
       return res.status(400).json({ error: 'Invalid credit pack' });
     }
 
+    // P14: packs are sold to paid plans only.
+    if (PACKS_REQUIRE_PAID_TIER && (await tierService.getOrgTier(orgId)) === 'free') {
+      return res.status(403).json({
+        error: 'Credit packs are for paid plans. Upgrade to buy more credits.',
+        code: 'PACKS_PAID_ONLY',
+        upgradeUrl: '/pricing',
+      });
+    }
+    await priceCatalog.waitReady(CATALOG_WAIT_MS);
+
     // Dark-ship friendly: the pack exists in the catalog but its Stripe
     // one-time Price hasn't been wired up yet. Let the UI render it but
     // refuse checkout instead of creating a broken session.
@@ -1180,6 +1801,14 @@ const createCreditPackCheckout = async (req, res) => {
         userId: user._id.toString(),
         creditPackId: pack.id,
         credits: String(pack.credits),
+      },
+      // P14: the same facts on the payment, so a refund can find the pack.
+      payment_intent_data: {
+        metadata: {
+          organizationId: orgId.toString(),
+          creditPackId: pack.id,
+          credits: String(pack.credits),
+        },
       },
     });
 
@@ -1345,6 +1974,10 @@ module.exports = {
   getSubscription,
   markBillingContactNoticeSeen,
   createCheckoutSession,
+  updateExtraClients,
+  changePlan,
+  endTrial,
+  getRefundPreview,
   createCustomerPortal,
   revokeScheduledChange,
   cancelSubscription,
@@ -1358,5 +1991,8 @@ module.exports = {
   requestTopup,
   // tests
   _resetTopupCooldown: () => _topupRequests.clear(),
+  _resetPriceCache: () => { _priceCache = null; _priceCacheExpiry = 0; },
+  _setCatalogWaitMs: (ms) => { CATALOG_WAIT_MS = ms; },
+  checkoutIdempotencyKey,
   TOPUP_REQUEST_COOLDOWN_MS,
 };

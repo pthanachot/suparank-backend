@@ -83,6 +83,8 @@ const userSchema = new mongoose.Schema(
     },
 
     stripeCustomerId: String,
+    // One 14-day platform trial per owner (px/SPEC.md P11).
+    trialUsedAt: { type: Date, default: null },
     activeWorkspaceId: { type: mongoose.Schema.Types.ObjectId, ref: 'Workspace', default: null },
 
     lastLogin: Date,

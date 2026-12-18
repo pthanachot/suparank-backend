@@ -202,6 +202,13 @@ connectDB()
     }
   })
   .then(() => syncConfig())
+  .then(() => {
+    // px/SPEC.md P4: resolve the v2 Stripe price catalog (env override, lookup
+    // key, test-mode auto-create). Not awaited: it retries in the background and
+    // the webhook answers 503 until it is ready.
+    require('./services/billing/priceCatalog').start().catch((e) =>
+      console.error('[price-catalog] start failed:', e.message));
+  })
   .then(() => systemSettingsService.loadSettings())
   .then(() => console.log('Database ready'))
   .catch((error) => {

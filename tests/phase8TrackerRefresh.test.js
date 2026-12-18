@@ -72,13 +72,14 @@ describe('deliveredPromptCount — refreshes bill only real work', () => {
 
 // ─── credit costs ───────────────────────────────────────────────────────────
 describe('tracker refresh costs', () => {
-  it('single on-demand refresh is a flat 5', () => {
-    assert.equal(resolveCredits('trackerRefreshSingle'), 5);
-    assert.equal(resolveCredits('trackerRefreshSingle', { tier: 'professional', activePrompts: 99 }), 5);
+  // Launch pricing (px/SPEC.md P15): 15 credits per prompt.
+  it('single on-demand refresh is a flat 15', () => {
+    assert.equal(resolveCredits('trackerRefreshSingle'), 15);
+    assert.equal(resolveCredits('trackerRefreshSingle', { tier: 'professional', activePrompts: 99 }), 15);
   });
-  it('refresh-all is 5 × active prompts', () => {
-    assert.equal(resolveCredits('trackerRefreshAll', { activePrompts: 1 }), 5);
-    assert.equal(resolveCredits('trackerRefreshAll', { activePrompts: 12 }), 60);
+  it('refresh-all is 15 × active prompts', () => {
+    assert.equal(resolveCredits('trackerRefreshAll', { activePrompts: 1 }), 15);
+    assert.equal(resolveCredits('trackerRefreshAll', { activePrompts: 12 }), 180);
   });
 });
 
@@ -88,7 +89,7 @@ describe('Phase 8 tracker RBAC', () => {
     for (const rr of ['owner', 'admin', 'editor']) assert.equal(can(rr, 'tracker.managePrompts'), true, rr);
     for (const rr of ['viewer', 'client']) assert.equal(can(rr, 'tracker.managePrompts'), false, rr);
   });
-  it('refreshOne = Editor+ (on-demand single, 5 cr)', () => {
+  it('refreshOne = Editor+ (on-demand single, 15 cr)', () => {
     assert.equal(can('editor', 'tracker.refreshOne'), true);
     assert.equal(can('viewer', 'tracker.refreshOne'), false);
   });

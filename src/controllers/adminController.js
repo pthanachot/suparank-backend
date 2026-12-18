@@ -92,15 +92,22 @@ async function loadTierPriceMap() {
 
 function subMonthlyRevenue(sub, priceMap) {
   if (!sub?.planId || sub.planId === 'free') return 0;
+  // px/SPEC.md P11: a trial pays nothing yet, so it is not revenue.
+  if (sub.status === 'trialing') return 0;
   const [rawTier, billing] = sub.planId.split('-');
   const tier = rawTier === 'pro' ? 'professional' : rawTier; // normalise legacy alias
   const cfg = priceMap[tier];
   if (!cfg) return 0;
+  // Agency yearly is closed (yearlyPrice null): a legacy yearly sub is priced
+  // at 12 x monthly / 12 rather than $0.
   let mrr = billing === 'yearly'
-    ? Math.round((cfg.yearlyPrice || 0) / 12)
+    ? (cfg.yearlyPrice != null ? Math.round(cfg.yearlyPrice / 12) : (cfg.monthlyPrice || 0))
     : (cfg.monthlyPrice || 0);
   const extra = sub.purchasedExtraSeats || 0;
   if (extra > 0) mrr += extra * (cfg.extraSeatPrice || 0);
+  // P6: extra client workspaces ($19/mo each on Agency).
+  const clients = sub.purchasedExtraClients || 0;
+  if (clients > 0) mrr += clients * (cfg.extraClientPrice || 0);
   return mrr;
 }
 
@@ -226,7 +233,7 @@ const getDashboardStats = async (req, res) => {
     const subscriptions = await Subscription.find({
       status: { $in: ['active', 'trialing'] },
     })
-      .select('planId purchasedExtraSeats')
+      .select('planId status purchasedExtraSeats purchasedExtraClients')
       .lean();
 
     const priceMap = await loadTierPriceMap();
@@ -838,6 +845,172 @@ const manageOrgCredits = async (req, res) => {
   }
 };
 
+// ─── Entitlement overrides (px/SPEC.md P6, D18) ─────────────
+
+const OVERRIDE_NUMBER_FIELDS = [
+  'maxWorkspaces', 'maxExtraClients', 'maxAiTrackerDailyPrompts', 'maxAiTrackerPromptsPerMonth',
+  'maxSeats', 'maxArticlesPerMonth', 'creditsPerMonth', 'clientViewers',
+];
+const OVERRIDE_CUSTOM_FLAGS = ['whiteLabel', 'brandedReports', 'monthlyClientEmails'];
+
+/**
+ * PUT /api/admin/organizations/:orgId/entitlement-overrides { overrides }
+ * Deals above 40 clients (and other admin exceptions): numbers (or null for
+ * unlimited) and custom flags, applied last by tierService.getOrgTierConfig.
+ * `overrides: null` clears them. Admin only, audited.
+ */
+const updateEntitlementOverrides = async (req, res) => {
+  try {
+    const { orgId } = req.params;
+    const raw = req.body?.overrides;
+    let clean = null;
+    if (raw !== null) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return res.status(400).json({ error: 'overrides must be an object or null' });
+      }
+      clean = {};
+      for (const [k, v] of Object.entries(raw)) {
+        if (k === 'custom') {
+          if (!v || typeof v !== 'object' || Array.isArray(v)) return res.status(400).json({ error: 'custom must be an object' });
+          for (const [flag, on] of Object.entries(v)) {
+            if (!OVERRIDE_CUSTOM_FLAGS.includes(flag) || typeof on !== 'boolean') {
+              return res.status(400).json({ error: `custom.${flag} is not an overridable flag` });
+            }
+          }
+          clean.custom = { ...v };
+        } else if (OVERRIDE_NUMBER_FIELDS.includes(k)) {
+          if (v !== null && !(Number.isInteger(v) && v >= 0 && v <= 100000)) {
+            return res.status(400).json({ error: `${k} must be a whole number of 0 or more, or null` });
+          }
+          clean[k] = v;
+        } else {
+          return res.status(400).json({ error: `${k} is not an overridable field` });
+        }
+      }
+      if (Object.keys(clean).length === 0) clean = null;
+    }
+    const org = await Organization.findById(orgId).select('entitlementOverrides').lean();
+    if (!org) return res.status(404).json({ error: 'Organization not found' });
+    await Organization.updateOne({ _id: orgId }, { $set: { entitlementOverrides: clean } });
+    tierService.invalidateOrgEntitlement(orgId);
+    require('../services/downgradeService').applyLocksForOrg(orgId).catch((err) =>
+      console.error(`[admin] entitlement override lock error for org=${orgId}:`, err.message));
+    adminAudit.fromReq(req, {
+      action: AUDIT.ORG_ENTITLEMENTS,
+      targetType: 'org',
+      targetId: orgId,
+      ...adminAudit.withDiff({ entitlementOverrides: org.entitlementOverrides || null }, { entitlementOverrides: clean }),
+    });
+    res.json({ success: true, entitlementOverrides: clean });
+  } catch (error) {
+    if (error?.name === 'CastError') return res.status(400).json({ error: 'Invalid orgId' });
+    console.error('[admin] updateEntitlementOverrides error:', error.message);
+    res.status(500).json({ error: 'Failed to update entitlement overrides' });
+  }
+};
+
+// ─── Refund by usage (px/SPEC.md P12) ───────────────────────
+
+/**
+ * POST /api/admin/subscriptions/:subId/refund { confirm: true } — refunds the
+ * last paid invoice under the usage policy (refundPolicy.computeRefund), then
+ * cancels the subscription at once. The owner sees the same numbers in the
+ * cancel dialog (GET /billing/refund-preview). Admin only, audited.
+ */
+const refundSubscription = async (req, res) => {
+  try {
+    const { subId } = req.params;
+    const sub = await Subscription.findById(subId);
+    if (!sub) return res.status(404).json({ error: 'Subscription not found' });
+    if (!sub.stripeSubscriptionId) return res.status(400).json({ error: 'This subscription has no Stripe record.' });
+
+    const refundPolicy = require('../services/billing/refundPolicy');
+    const preview = await refundPolicy.computeRefund(sub.organizationId, { sub: sub.toObject() });
+    if (req.body?.confirm !== true) return res.json({ preview, executed: false });
+    if (!preview.eligible || !(preview.refundAmount > 0)) {
+      return res.status(409).json({ error: 'No refund is due under the usage policy.', code: preview.reason || 'NOT_ELIGIBLE', preview });
+    }
+
+    const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: STRIPE_API_VERSION });
+    const paymentIntentOf = async (invoice) => {
+      if (invoice?.paymentIntentId) return invoice.paymentIntentId;
+      if (!invoice?.invoiceId) return null;
+      const inv = await stripe.invoices.retrieve(invoice.invoiceId, { expand: ['payments'] });
+      const direct = inv?.payment_intent;
+      let pi = direct ? (typeof direct === 'string' ? direct : direct.id)
+        : ((inv?.payments?.data || []).map((p) => p?.payment?.payment_intent).find(Boolean) || null);
+      if (pi && typeof pi !== 'string') pi = pi.id;
+      return pi || null;
+    };
+
+    // Review fix: one refund per paid invoice of the period (plan payment and
+    // its prorations), each its share of the total. Every payment is found
+    // BEFORE any money moves.
+    const parts = (preview.invoices?.length ? preview.invoices : [{ ...preview.invoice, refundAmount: preview.refundAmount }])
+      .filter((p) => p && Number(p.refundAmount) > 0);
+    for (const part of parts) {
+      part.paymentIntentId = await paymentIntentOf(part);
+      if (!part.paymentIntentId) {
+        return res.status(409).json({ error: `Could not find the payment of invoice ${part.invoiceId}.`, code: 'PAYMENT_NOT_FOUND', preview });
+      }
+    }
+
+    const refunds = [];
+    for (const part of parts) {
+      const refund = await stripe.refunds.create(
+        {
+          payment_intent: part.paymentIntentId,
+          amount: Math.round(part.refundAmount * 100),
+          reason: 'requested_by_customer',
+          metadata: { suparank_reason: 'usage_policy', organizationId: String(sub.organizationId), usage: String(preview.usage?.share ?? '') },
+        },
+        { idempotencyKey: `usage-refund-${sub._id}-${part.invoiceId}` }
+      );
+      refunds.push({ id: refund.id, invoiceId: part.invoiceId, paymentIntentId: part.paymentIntentId, amount: part.refundAmount });
+    }
+    try {
+      await stripe.subscriptions.cancel(sub.stripeSubscriptionId, { prorate: false });
+    } catch (err) {
+      if (err?.code !== 'resource_missing') throw err;
+    }
+
+    for (const r of refunds) {
+      sub.refunds.push({
+        refundId: r.id,
+        invoiceId: r.invoiceId,
+        paymentIntentId: r.paymentIntentId,
+        amount: r.amount,
+        currency: preview.currency,
+        usage: preview.usage?.share ?? null,
+        reason: 'usage_policy',
+        actorUserId: req.user?.userId || null,
+      });
+    }
+    await sub.save();
+
+    adminAudit.fromReq(req, {
+      action: AUDIT.SUB_REFUND,
+      targetType: 'sub',
+      targetId: subId,
+      meta: {
+        refundIds: refunds.map((r) => r.id),
+        amount: preview.refundAmount,
+        usage: preview.usage?.share ?? null,
+        invoiceIds: refunds.map((r) => r.invoiceId),
+      },
+    });
+    res.json({
+      executed: true,
+      refund: { id: refunds[0]?.id || null, amount: preview.refundAmount, currency: preview.currency },
+      refunds,
+      preview,
+    });
+  } catch (error) {
+    console.error('[admin] refundSubscription error:', error.message);
+    res.status(500).json({ error: 'Failed to refund the subscription' });
+  }
+};
+
 // ─── Update subscription (admin override) ───────────────────
 
 const updateSubscription = async (req, res) => {
@@ -1342,7 +1515,7 @@ const overrideOrgPlan = async (req, res) => {
 
 const getSubscriptionStats = async (req, res) => {
   try {
-    const subscriptions = await Subscription.find().select('planId status purchasedExtraSeats').lean();
+    const subscriptions = await Subscription.find().select('planId status purchasedExtraSeats purchasedExtraClients foundingLock').lean();
     const priceMap = await loadTierPriceMap();
 
     let activeCount = 0;
@@ -1350,6 +1523,8 @@ const getSubscriptionStats = async (req, res) => {
     let canceledCount = 0;
     let trialingCount = 0;
     let monthlyRevenue = 0;
+    let foundingCount = 0;
+    let extraClientsCount = 0;
     const planDistribution = {};
 
     for (const sub of subscriptions) {
@@ -1363,10 +1538,13 @@ const getSubscriptionStats = async (req, res) => {
         planDistribution[sub.planId] = (planDistribution[sub.planId] || 0) + 1;
       }
 
-      // MRR from active/trialing subs — canonical tier pricing (see helper).
-      if (sub.status === 'active' || sub.status === 'trialing') {
+      // MRR from active subs — canonical tier pricing (see helper). P11:
+      // trialing subs are counted, not priced (they pay nothing yet).
+      if (sub.status === 'active') {
         monthlyRevenue += subMonthlyRevenue(sub, priceMap);
       }
+      if (sub.foundingLock?.slot && ['active', 'trialing', 'past_due'].includes(sub.status)) foundingCount++;
+      if (sub.status === 'active') extraClientsCount += sub.purchasedExtraClients || 0;
     }
 
     res.json({
@@ -1376,6 +1554,8 @@ const getSubscriptionStats = async (req, res) => {
       trialingCount,
       monthlyRevenue,
       planDistribution,
+      foundingCount,
+      extraClientsCount,
     });
   } catch (error) {
     console.error('[admin] getSubscriptionStats error:', error.message);
@@ -2066,6 +2246,9 @@ module.exports = {
   updateOrganization,
   manageOrgCredits,
   updateSubscription,
+  refundSubscription,
+  updateEntitlementOverrides,
+  subMonthlyRevenue, // exported for tests (P11: trialing is not revenue)
   getUserDetail,
   manageUserQuota,
   manageOrgQuota,

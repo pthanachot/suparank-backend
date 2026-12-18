@@ -113,7 +113,7 @@ describe('R1 — atomic claim under contention', () => {
     await Promise.all([1, 2, 3, 4, 5].map(() => forceScan(tracker._id)));
 
     assert.equal(await AiTrackerScan.countDocuments({ trackerId: tracker._id }), 1, 'B1 claim admits exactly one');
-    await ledger.assertConservation(beforeBal, orgId, { settled: 5, label: 'R1 (single charge)' });
+    await ledger.assertConservation(beforeBal, orgId, { settled: 15, label: 'R1 (single charge)' });
     await ledger.assertNoPendingTx({ organizationId: orgId }, 'R1');
     const trackerAfter = await AiTracker.findById(tracker._id).lean();
     assert.equal(trackerAfter.scanStatus, 'ready');
@@ -137,7 +137,7 @@ describe('R2 — manual trigger vs cron pick', () => {
     assert.equal(await AiTrackerScan.countDocuments({ trackerId: tracker._id }), 1, 'exactly one scan regardless of winner');
     const after = await creditService.getBalance(orgId);
     const moved = beforeBal.total - after.total;
-    assert.ok([0, 5].includes(moved), `billing is 5 if manual won, 0 if cron won (moved ${moved})`);
+    assert.ok([0, 15].includes(moved), `billing is 15 (P15) if manual won, 0 if cron won (moved ${moved})`);
     await ledger.assertNoPendingTx({ organizationId: orgId }, 'R2');
     assert.equal((await AiTracker.findById(tracker._id).lean()).scanStatus, 'ready');
   });
@@ -218,7 +218,7 @@ describe('R5 — recovery sweep false-positive on a live scan', () => {
     assert.equal(final.scanStatus, 'ready', 'the finishing scan overwrites the false recovery');
     assert.equal(final.scanError, null, 'F4-22: bogus recovery error does not stick');
     assert.equal((await AiTrackerScan.findOne({ trackerId: tracker._id }).lean()).status, 'ready');
-    await ledger.assertConservation(beforeBal, orgId, { settled: 5, label: 'R5' });
+    await ledger.assertConservation(beforeBal, orgId, { settled: 15, label: 'R5' });
   });
 });
 
@@ -243,7 +243,7 @@ describe('R6 — re-claim after mid-flight recovery (the documented corruption w
     // (whichever finished last). Per-doc writes serialize in Mongo — no crash,
     // no pending tx — but the user paid twice for one logical scan.
     assert.equal(await AiTrackerScan.countDocuments({ trackerId: tracker._id }), 2, 'both invocations created scans');
-    await ledger.assertConservation(beforeBal, orgId, { settled: 10, label: 'R6 (double charge — known gap)' });
+    await ledger.assertConservation(beforeBal, orgId, { settled: 30, label: 'R6 (double charge — known gap)' });
     await ledger.assertNoPendingTx({ organizationId: orgId }, 'R6');
     assert.equal((await AiTracker.findById(tracker._id).lean()).scanStatus, 'ready');
   });

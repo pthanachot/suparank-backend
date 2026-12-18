@@ -326,7 +326,7 @@ test('B91 follow-up E5: a never-analysed draft on an approved outline is not tol
       quota: FREE_FULL, body,
     });
     assert.equal(res.statusCode, 429);
-    assert.equal(res.jsonBody.error, "You've used all 3 articles included in the free plan. Upgrade to keep writing. Paid plans start at 20 articles per month.");
+    assert.equal(res.jsonBody.error, "You've used all 3 articles included in the free plan. Upgrade to keep writing. Paid plans start at 10 articles per month.");
   }
   // The two "another one" sentences stay where an article was already used.
   const onNewOutline = await runAgent({ content: article1({ mode: 'execute', activePlanId: V2 }), quota: FREE_FULL, body: { goal: 'Write the full draft from the approved plan.', mode: 'execute' } });

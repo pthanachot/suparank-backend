@@ -2,8 +2,8 @@
  * Phase 2 — tracker credit math + live scan-cost estimator.
  *
  * Targets:
- *   - resolveCredits for the three tracker actions (trackerRefreshAll 5×n
- *     uncapped, trackerRefreshSingle flat 5, promptResearch flat 10) plus
+ *   - resolveCredits for the three tracker actions (trackerRefreshAll 15×n
+ *     uncapped, trackerRefreshSingle flat 15 (P15), promptResearch flat 10) plus
  *     the inactive-action and prototype-key guards scoped to tracker use.
  *   - estimateScanCredits (aiTrackerRoutes.__test): the F4-14 live estimator
  *     — happy path 5×active-prompts, and every fallback-to-5 branch.
@@ -23,23 +23,24 @@ const AiTrackerPrompt = require('../../src/models/AiTrackerPrompt');
 const { estimateScanCredits } = routes.__test;
 
 describe('resolveCredits — tracker actions', () => {
-  it('trackerRefreshAll: 5 × activePrompts, uncapped', () => {
+  // Launch pricing (px/SPEC.md P15): 15 credits per prompt.
+  it('trackerRefreshAll: 15 × activePrompts, uncapped', () => {
     assert.equal(resolveCredits('trackerRefreshAll', { activePrompts: 0 }), 0);
-    assert.equal(resolveCredits('trackerRefreshAll', { activePrompts: 1 }), 5);
-    assert.equal(resolveCredits('trackerRefreshAll', { activePrompts: 12 }), 60);
-    assert.equal(resolveCredits('trackerRefreshAll', { activePrompts: 500 }), 2500, 'no cap on this action');
+    assert.equal(resolveCredits('trackerRefreshAll', { activePrompts: 1 }), 15);
+    assert.equal(resolveCredits('trackerRefreshAll', { activePrompts: 12 }), 180);
+    assert.equal(resolveCredits('trackerRefreshAll', { activePrompts: 500 }), 7500, 'no cap on this action');
   });
 
   it('trackerRefreshAll: missing count defaults to 1 unit; NaN/negative coerce to 0', () => {
-    assert.equal(resolveCredits('trackerRefreshAll', {}), 5);
+    assert.equal(resolveCredits('trackerRefreshAll', {}), 15);
     assert.equal(resolveCredits('trackerRefreshAll', { activePrompts: NaN }), 0);
     assert.equal(resolveCredits('trackerRefreshAll', { activePrompts: -3 }), 0);
     assert.equal(resolveCredits('trackerRefreshAll', { activePrompts: 'lots' }), 0);
   });
 
-  it('trackerRefreshSingle: flat 5 regardless of counts', () => {
-    assert.equal(resolveCredits('trackerRefreshSingle'), 5);
-    assert.equal(resolveCredits('trackerRefreshSingle', { activePrompts: 40 }), 5);
+  it('trackerRefreshSingle: flat 15 regardless of counts', () => {
+    assert.equal(resolveCredits('trackerRefreshSingle'), 15);
+    assert.equal(resolveCredits('trackerRefreshSingle', { activePrompts: 40 }), 15);
   });
 
   it('promptResearch: flat 10 — no free-tier Option B (Free draws from the sample pool elsewhere)', () => {
@@ -98,9 +99,9 @@ afterEach(() => {
 });
 
 describe('estimateScanCredits', () => {
-  it('legacy single-monitor path: resolves the workspace tracker and returns 5 × active prompts', async () => {
+  it('legacy single-monitor path: resolves the workspace tracker and returns 15 × active prompts', async () => {
     const req = { params: { workspaceNumber: '123456' }, workspace: { _id: 'ws1' } };
-    assert.equal(await estimateScanCredits(req), 15, '3 active prompts × 5');
+    assert.equal(await estimateScanCredits(req), 45, '3 active prompts × 15');
     assert.equal(countFilter.trackerId, 'tracker1');
     assert.deepEqual(countFilter.active, { $ne: false }, 'counts only active prompts (F4-21)');
     assert.deepEqual(countFilter.locked, { $ne: true }, 'excludes downgrade-locked prompts (F4-21)');
@@ -108,7 +109,7 @@ describe('estimateScanCredits', () => {
 
   it('monitor-scoped path: resolves by monitorId', async () => {
     const req = { params: { workspaceNumber: '123456', monitorId: VALID_MONITOR_ID } };
-    assert.equal(await estimateScanCredits(req), 15);
+    assert.equal(await estimateScanCredits(req), 45);
   });
 
   it('floors at 1 even when zero prompts are active (Math.max guard)', async () => {
@@ -124,26 +125,26 @@ describe('estimateScanCredits', () => {
     assert.equal(await estimateScanCredits({ params: { workspaceNumber: '123456' }, workspace: { _id: 'ws1' } }), 0);
   });
 
-  it('falls back to 5 on: invalid workspaceNumber', async () => {
-    assert.equal(await estimateScanCredits({ params: { workspaceNumber: 'abc' } }), 5);
+  it('falls back to one prompt (15) on: invalid workspaceNumber', async () => {
+    assert.equal(await estimateScanCredits({ params: { workspaceNumber: 'abc' } }), 15);
   });
 
-  it('falls back to 5 on: missing req.workspace (legacy path)', async () => {
-    assert.equal(await estimateScanCredits({ params: { workspaceNumber: '123456' } }), 5);
+  it('falls back to one prompt (15) on: missing req.workspace (legacy path)', async () => {
+    assert.equal(await estimateScanCredits({ params: { workspaceNumber: '123456' } }), 15);
   });
 
-  it('falls back to 5 on: tracker not found', async () => {
+  it('falls back to one prompt (15) on: tracker not found', async () => {
     AiTracker.findOne = () => chainable(null);
     const req = { params: { workspaceNumber: '123456' }, workspace: { _id: 'ws1' } };
-    assert.equal(await estimateScanCredits(req), 5);
+    assert.equal(await estimateScanCredits(req), 15);
   });
 
-  it('falls back to 5 on: a thrown lookup (transient Mongo error must not let a scan through free)', async () => {
+  it('falls back to one prompt (15) on: a thrown lookup (transient Mongo error must not let a scan through free)', async () => {
     AiTrackerPrompt.countDocuments = async () => {
       throw new Error('mongo down');
     };
     const req = { params: { workspaceNumber: '123456' }, workspace: { _id: 'ws1' } };
-    assert.equal(await estimateScanCredits(req), 5);
+    assert.equal(await estimateScanCredits(req), 15);
   });
 
   it('malformed monitorId falls through to the workspace path (regex guard)', async () => {
@@ -153,7 +154,7 @@ describe('estimateScanCredits', () => {
       return chainable(null);
     };
     const req = { params: { workspaceNumber: '123456', monitorId: 'not-hex!' }, workspace: { _id: 'ws1' } };
-    assert.equal(await estimateScanCredits(req), 15, 'uses the workspace tracker instead');
+    assert.equal(await estimateScanCredits(req), 45, 'uses the workspace tracker instead');
     assert.equal(findByIdCalled, false, 'never queries by a malformed id');
   });
 });

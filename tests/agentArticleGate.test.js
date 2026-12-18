@@ -1303,16 +1303,18 @@ async function draftRun(body, { contentOver = {}, quota, events, tier, ...rest }
   return { ...out, estimatedCredits, usedAfter: quota.used + out.captured.incremented };
 }
 
-test('draft run: first draft reserves and charges the article price, paid 100 and free 0, in both shapes', async () => {
+// Launch pricing (px/SPEC.md P15): an article is a COUNT only, 0 credits on
+// every tier; the slot gate is the only meter. (The settlement semantics for a
+// non-zero reservation stay covered by the tests that pass estimatedCredits.)
+test('draft run: first draft prices the article at 0 credits (count only), paid and free, in both shapes', async () => {
   for (const body of [NEW_SHAPE, OLD_SHAPE]) {
     const paid = await draftRun(body, {
       contentOver: { articleQuotaState: 'counted' },
       quota: { tier: 'professional', limit: 50, limitType: 'monthly', used: 10 },
       events: cutShort('writing_complete'),
     });
-    assert.equal(paid.estimatedCredits, 100, `${body.mode}: articleGenerate is 100 on a paid tier`);
-    assert.equal(paid.captured.preDeduct, 100, `${body.mode}: reserved 100`);
-    assert.deepEqual(paid.captured.settle, { txId: 'tx1', actual: 100 }, `${body.mode}: settled 100 at stream end, not held`);
+    assert.equal(paid.estimatedCredits, 0, `${body.mode}: articleGenerate is count-only on a paid tier`);
+    assert.equal(paid.captured.settle, null, `${body.mode}: nothing reserved, nothing settled`);
     assert.equal(paid.captured.refunded, 0);
     assert.equal(paid.captured.startAgent.mode, 'execute', `${body.mode}: the engine is told "execute"`);
     assert.equal(paid.captured.startAgent.allowedTools, undefined);
@@ -1371,16 +1373,15 @@ test('draft run: Continue (new shape) costs the small fee, uses no slot, and cle
   assert.equal(atLimit.usedAfter, 3);
 });
 
-test('draft run: a draft that wrote nothing charges 0 and uses no slot; Stop after a write keeps the article price (both shapes)', async () => {
+test('draft run: a draft that wrote nothing charges 0 and uses no slot; Stop after a write charges no credits (count only, both shapes)', async () => {
   const paidQuota = { tier: 'professional', limit: 50, limitType: 'monthly', used: 10 };
   for (const body of [NEW_SHAPE, OLD_SHAPE]) {
     const noWrite = await draftRun(body, {
       contentOver: { articleQuotaState: 'counted' }, quota: paidQuota,
       events: [{ type: 'text_delta', text: 'thinking' }, { type: 'complete', completion: { stopReason: 'done', documentChanged: false } }],
     });
-    assert.equal(noWrite.captured.preDeduct, 100);
+    assert.ok(!noWrite.captured.preDeduct, `${body.mode}: P15 nothing reserved`);
     assert.equal(noWrite.captured.settle, null, `${body.mode}: no charge`);
-    assert.equal(noWrite.captured.refunded, 1, `${body.mode}: refunded in full`);
     assert.equal(noWrite.captured.stamped, null);
     assert.equal(noWrite.usedAfter, 10);
 
@@ -1388,7 +1389,7 @@ test('draft run: a draft that wrote nothing charges 0 and uses no slot; Stop aft
       contentOver: { articleQuotaState: 'counted' }, quota: paidQuota,
       events: [{ type: 'document_diff', patches: [{ op: 'replace' }] }], abortAfterLast: true,
     });
-    assert.deepEqual(stopped.captured.settle, { txId: 'tx1', actual: 100 }, `${body.mode}: Stop after a write settles the article price (as at pre-qa-r4)`);
+    assert.equal(stopped.captured.settle, null, `${body.mode}: P15 a stopped draft costs no credits`);
     assert.equal(stopped.captured.modeSet, null, `${body.mode}: a stopped draft stays in execute mode`);
   }
 });
@@ -1399,7 +1400,7 @@ test('QA R5 E1: a draft whose writer leaves mid-run (no Stop) is detached: it fi
     // Back to articles after the first section: the socket goes, the run does not.
     const left = await draftRun(body, { contentOver: { articleQuotaState: 'counted' }, quota: paidQuota, events: cutShort('writing_complete'), dropAt: 1 });
     assert.equal(left.captured.refunded, 0, `${body.mode}: the article was written, nothing refunded`);
-    assert.deepEqual(left.captured.settle, { txId: 'tx1', actual: 100 }, `${body.mode}: the article price`);
+    assert.equal(left.captured.settle, null, `${body.mode}: P15 the article costs no credits (count only)`);
     assert.equal(left.captured.stamped.articleGenIncomplete, false, `${body.mode}: a finished draft, not a stopped one`);
     assert.equal(left.captured.modeSet?.mode, 'chat', `${body.mode}: the article goes back to chat mode for the reopened editor`);
     assert.equal(left.res.chunks.some((c) => c.includes('"complete"')), false, `${body.mode}: nothing is sent after the writer left`);

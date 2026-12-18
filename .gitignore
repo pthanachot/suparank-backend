@@ -38,6 +38,9 @@ src/routes/devRoutes.js
 !/scripts/checkModelCatalog.js
 # Pricing launch (T5): the AI Tracker cost report / launch gate CLI.
 !/scripts/trackerCostReport.js
+# px/SPEC.md P4: the owner runs these at the live Stripe cutover (no secrets inside).
+!/scripts/createStripePrices.js
+!/scripts/verifyStripePrices.js
 
 # Rendered email previews (scripts/previewEmails.js output) — build artifact
 /.preview/

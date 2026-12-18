@@ -76,7 +76,11 @@ router.put('/users/:userId/quota', adminMiddleware, adminController.manageUserQu
 router.put('/organizations/:orgId/quota', adminMiddleware, adminController.manageOrgQuota);
 router.post('/organizations/:orgId/reset-to-free', adminMiddleware, adminController.resetOrgToFree);
 router.put('/organizations/:orgId/plan', adminMiddleware, adminController.overrideOrgPlan);
+// px/SPEC.md P6 / D18: deals above 40 clients (applied last by the entitlement overlay).
+router.put('/organizations/:orgId/entitlement-overrides', adminMiddleware, adminController.updateEntitlementOverrides);
 router.put('/subscriptions/:subId', adminMiddleware, adminController.updateSubscription);
+// px/SPEC.md P12: refund by usage (preview without confirm, executes with { confirm: true }).
+router.post('/subscriptions/:subId/refund', adminMiddleware, adminController.refundSubscription);
 router.get('/credits/stats', adminMiddleware, adminController.getCreditStats);
 router.get('/credits/accounts', adminMiddleware, adminController.getCreditAccounts);
 router.get('/credits/organizations', adminMiddleware, adminController.getCreditOrganizations);

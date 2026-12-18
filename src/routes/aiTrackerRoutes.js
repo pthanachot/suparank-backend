@@ -22,14 +22,16 @@ const { resolveCredits } = require('../config/creditRules');
 // (user clicks "Scan", nothing happens). The live estimate counts the active
 // prompts that will actually run.
 //
-// Phase 6: on-demand refresh-all costs 5 × active prompts (Table 2), matching
+// Phase 6: on-demand refresh-all costs 15 × active prompts (P15), matching
 // executeScan's fixed per-prompt deduction (was prompts × platforms × 4).
 // Falls back to a small constant on lookup error (rather than 0) so a
 // transient Mongo issue doesn't accidentally let a free scan through.
 async function estimateScanCredits(req) {
+  // px/SPEC.md P15: the fallback is one prompt's refresh price (15).
+  const onePrompt = () => resolveCredits('trackerRefreshAll', { activePrompts: 1 });
   try {
     const wsNum = Number(req.params.workspaceNumber);
-    if (!wsNum) return 5;
+    if (!wsNum) return onePrompt();
     // Resolve tracker: legacy single-monitor by workspace, multi-monitor by id
     let tracker;
     if (req.params.monitorId && /^[0-9a-fA-F]{24}$/.test(req.params.monitorId)) {
@@ -39,10 +41,10 @@ async function estimateScanCredits(req) {
       // req.workspace here (middleware chain order — actually we DO since
       // rwr ran before us, but lean and minimal).
       const ws = req.workspace;
-      if (!ws) return 5;
+      if (!ws) return onePrompt();
       tracker = await AiTracker.findOne({ workspaceId: ws._id }).select('_id workspaceId defaultModels lastScanAt').lean();
     }
-    if (!tracker) return 5;
+    if (!tracker) return onePrompt();
     // A monitor whose first scan never finished re-runs that free first scan
     // (the controller bills it 0), so the gate must not ask for credits.
     if (!tracker.lastScanAt) return 0;
@@ -53,8 +55,8 @@ async function estimateScanCredits(req) {
     });
     return Math.max(1, resolveCredits('trackerRefreshAll', { activePrompts: promptCount }));
   } catch (e) {
-    console.warn('[ai-tracker] estimateScanCredits fallback to 5:', e.message);
-    return 5;
+    console.warn('[ai-tracker] estimateScanCredits fallback to one prompt:', e.message);
+    return onePrompt();
   }
 }
 

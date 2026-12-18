@@ -20,7 +20,7 @@ function buildCreditCosts(tier) {
 
 test('paid tier: editor actions carry their standard credit prices', () => {
   const c = buildCreditCosts('pro');
-  assert.equal(c.articleGenerate, 100);
+  assert.equal(c.articleGenerate, 0); // P15: an article is a count only (slot-gated)
   assert.equal(c.fullDocPass, 25);
   assert.equal(c.inlineAction, 2);
   assert.equal(c.imageGenerate, 10);

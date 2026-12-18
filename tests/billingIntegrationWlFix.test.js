@@ -71,6 +71,9 @@ const workspaceQuotaService = require('../src/services/workspaceQuotaService');
 const creditService = require('../src/services/creditService');
 const accountDeletion = require('../src/services/accountDeletion');
 const webhookController = require('../src/controllers/webhookController');
+
+// px/SPEC.md P4: the webhook answers 503 until the v2 price catalog is ready.
+require('../src/services/billing/priceCatalog')._setForTests();
 const billingController = require('../src/controllers/billingController');
 const { PRICE_TO_PLAN } = require('../src/config/stripePrices');
 

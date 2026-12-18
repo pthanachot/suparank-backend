@@ -1257,7 +1257,7 @@ async function checkArticleAllowance(req, content) {
         error: withheld
           ? freeBundle.WITHHELD_ERROR
           : isFree
-            ? `You've used all ${limit} articles included in the free plan.${why} Upgrade to keep writing. Paid plans start at 20 articles per month.`
+            ? `You've used all ${limit} articles included in the free plan.${why} Upgrade to keep writing. ${require('../services/articleQuotaService').paidPlansStartAt()}`
             : `You've reached your plan's monthly article limit (${used} of ${limit} used).${why} Your allowance resets next billing cycle, or upgrade for a higher limit.`,
         code: 'ARTICLE_LIMIT_REACHED',
         quota: { used, limit, tier, limitKey: 'maxArticlesPerMonth', limitType, ...(withheld ? { freeBundleWithheld: true } : {}) },

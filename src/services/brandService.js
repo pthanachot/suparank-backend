@@ -203,6 +203,55 @@ async function isWhiteLabelEntitled(organizationId, { strict = false } = {}) {
   }
 }
 
+// ─── Branded client reports (px/SPEC.md P7) ─────────────────────
+
+/**
+ * The brand fields a Pro org (custom.brandedReports, no white-label) may set:
+ * its name for "Prepared by", its logo and its colour on client report pages
+ * and PDFs. Everything else (domain, email, portal, hiding the SupaRank
+ * footer) stays white-label (Agency).
+ */
+const REPORT_BRAND_FIELDS = Object.freeze(['productName', 'logoUrl', 'logoIconUrl', 'primaryColor']);
+
+/** true when the org may brand its client reports (white-label implies it). */
+async function isBrandedReportsEntitled(organizationId, { strict = false } = {}) {
+  if (!organizationId) return false;
+  try {
+    const { config } = await tierService.getOrgTierConfig(organizationId);
+    return Boolean(config?.custom?.brandedReports || config?.custom?.whiteLabel);
+  } catch (err) {
+    if (strict) throw new BrandLookupError('Branded reports entitlement lookup failed', err);
+    return false;
+  }
+}
+
+/**
+ * The report-only brand of an org that is entitled to branded reports:
+ * { preparedBy, logoUrl, logoIconUrl, primaryColor } or null (not entitled,
+ * or nothing saved). Client report pages and PDFs show it with the SupaRank
+ * footer kept ("Prepared by <agency>").
+ */
+async function getReportBrandForOrg(organizationId, { strict = false } = {}) {
+  if (!organizationId) return null;
+  if (!(await isBrandedReportsEntitled(organizationId, { strict }))) return null;
+  let doc;
+  try {
+    doc = _sanitizeOrgDoc(await _getDoc(BrandConfig.scopeKeyFor(organizationId)));
+  } catch (err) {
+    if (strict) throw new BrandLookupError('Brand config lookup failed', err);
+    return null;
+  }
+  if (!doc) return null;
+  const pick = (f) => (typeof doc[f] === 'string' && doc[f].trim() ? doc[f].trim() : '');
+  const out = {
+    preparedBy: pick('productName'),
+    logoUrl: pick('logoUrl'),
+    logoIconUrl: pick('logoIconUrl'),
+    primaryColor: pick('primaryColor'),
+  };
+  return out.preparedBy || out.logoUrl || out.logoIconUrl || out.primaryColor ? out : null;
+}
+
 /**
  * True when the org's tier carries the SaaS-mode entitlement (Phase 16).
  * Deliberately TIER ONLY: lifecycleService.reconcile uses it to detect a
@@ -755,6 +804,9 @@ module.exports = {
   getBrandForOrg,
   resolveBrandByHost,
   isWhiteLabelEntitled,
+  isBrandedReportsEntitled,
+  getReportBrandForOrg,
+  REPORT_BRAND_FIELDS,
   isSaasModeEntitled,
   validateBrandPatch,
   updateBrand,

@@ -77,6 +77,9 @@ const tierService = require('../src/services/tierService');
 const creditService = require('../src/services/creditService');
 const trackerScheduleService = require('../src/services/trackerScheduleService');
 const webhookController = require('../src/controllers/webhookController');
+
+// px/SPEC.md P4: the webhook answers 503 until the v2 price catalog is ready.
+require('../src/services/billing/priceCatalog')._setForTests();
 const billingController = require('../src/controllers/billingController');
 const creditController = require('../src/controllers/creditController');
 const { PRICE_TO_PLAN } = require('../src/config/stripePrices');
@@ -175,7 +178,7 @@ describe('D36: billing and credits honor the D11 tenant pin', () => {
     ['cancel', 'cancelSubscription', (o) => ({ body: { orgId: String(o._id) } })],
     ['customer portal', 'createCustomerPortal', (o) => ({ body: { orgId: String(o._id) } })],
     ['subscription', 'getSubscription', (o) => ({ query: { orgId: String(o._id) } })],
-    ['checkout', 'createCheckoutSession', (o) => ({ body: { orgId: String(o._id), priceId: AGENCY_MONTHLY_PRICE } })],
+    ['checkout', 'createCheckoutSession', (o) => ({ body: { orgId: String(o._id), plan: 'agency', interval: 'month' } })],
     ['reactivate', 'reactivateSubscription', (o) => ({ body: { orgId: String(o._id) } })],
     ['invoices', 'getInvoices', (o) => ({ query: { orgId: String(o._id) } })],
     ['cancel preview', 'getCancelPreview', (o) => ({ query: { orgId: String(o._id) } })],
@@ -325,7 +328,7 @@ describe('R3-2: anchored monthly grants follow Stripe periods', () => {
 // ─── R3-3: a stale local LIVE row ───────────────────────────────────────────
 
 describe('R3-3: a local live row Stripe already ended does not block checkout', () => {
-  const checkout = (user, org) => run(billingController.createCheckoutSession, as(user, { body: { priceId: AGENCY_MONTHLY_PRICE, orgId: String(org._id) } }));
+  const checkout = (user, org) => run(billingController.createCheckoutSession, as(user, { body: { plan: 'agency', interval: 'month', orgId: String(org._id) } }));
 
   test('incomplete row, Stripe says incomplete_expired: the row is ended and checkout goes on', async () => {
     const user = await makeUser();

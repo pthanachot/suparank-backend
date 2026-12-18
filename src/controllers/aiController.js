@@ -42,6 +42,7 @@ const UsageTracker = require('../models/UsageTracker');
 const UserUsageTracker = require('../models/UserUsageTracker');
 const costLedger = require('../services/costLedgerService');
 const tierService = require('../services/tierService');
+const freeBundle = require('../services/freeBundle');
 const threadService = require('../services/threadService');
 const { storedCommandReply, withoutEngineVocabulary, runSummaryLine, stoppedRunSummary, unsavedRunLine, TRUNCATED_STOPS, KEPT_EDITS_STOPS } = require('../services/commandRunReply');
 const clientPresenter = require('../services/clientPresenter');
@@ -1162,7 +1163,9 @@ async function checkArticleAllowance(req, content) {
     || null;
   if (!orgId) return { isFirstGen, slotPending, coveredRetry, blocked: false, quotaCtx: null };
 
-  const { tier, config } = await tierService.getOrgTierConfig(orgId);
+  const { tier, config: orgConfig } = await tierService.getOrgTierConfig(orgId);
+  // P17: a withheld Free bundle has a Free article allowance of 0.
+  const config = tier === 'free' ? await freeBundle.applyToFreeConfig(orgConfig, { req }) : orgConfig;
   const limit = config?.maxArticlesPerMonth;
   const limitType = config?.articleLimitType || 'monthly';
   const period = tierService.getPeriod(limitType);
@@ -1194,16 +1197,20 @@ async function checkArticleAllowance(req, content) {
         ? ' Writing the article from its new outline would use another one.'
         : ' Regenerating an article uses another one.';
     }
+    // P17: a withheld Free bundle says why the allowance is 0.
+    const withheld = freeBundle.isWithheldLimit(config, 'maxArticlesPerMonth');
     return {
       isFirstGen,
       slotPending,
       blocked: true,
       payload: {
-        error: isFree
-          ? `You've used all ${limit} articles included in the free plan.${why} Upgrade to keep writing. Paid plans start at 20 articles per month.`
-          : `You've reached your plan's monthly article limit (${used} of ${limit} used).${why} Your allowance resets next billing cycle, or upgrade for a higher limit.`,
+        error: withheld
+          ? freeBundle.WITHHELD_ERROR
+          : isFree
+            ? `You've used all ${limit} articles included in the free plan.${why} Upgrade to keep writing. Paid plans start at 20 articles per month.`
+            : `You've reached your plan's monthly article limit (${used} of ${limit} used).${why} Your allowance resets next billing cycle, or upgrade for a higher limit.`,
         code: 'ARTICLE_LIMIT_REACHED',
-        quota: { used, limit, tier, limitKey: 'maxArticlesPerMonth', limitType },
+        quota: { used, limit, tier, limitKey: 'maxArticlesPerMonth', limitType, ...(withheld ? { freeBundleWithheld: true } : {}) },
         upgradeUrl: '/pricing',
       },
     };

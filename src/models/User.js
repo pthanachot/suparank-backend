@@ -119,6 +119,26 @@ const userSchema = new mongoose.Schema(
     // `acquisition.campaignId` is simply absent and the sparse index below
     // only ever holds the accounts we can actually attribute.
     acquisition: { type: acquisitionSchema, default: null },
+
+    // ── P17 Free abuse controls (px/SPEC.md; services/freeBundle.js) ──
+    // The address with gmail dots and any "+tag" removed
+    // (utils/emailCanonical.js). Detection only: `email` stays the login.
+    // Set at signup; older rows by src/scripts/migrateEmailCanonical.js.
+    emailCanonical: { type: String, default: undefined },
+    // Only on a DELETED account: HMAC of the canonical address, kept instead
+    // of the plain one so a repeat signup is still recognised (freeBundle.js).
+    emailCanonicalHash: { type: String, default: undefined },
+    // The browser's first-party `sr_did` cookie at signup (a random id).
+    signupDeviceId: { type: String, default: undefined },
+    // HMAC-SHA256 of the signup IP (never the IP itself). Stored for review,
+    // not used to withhold: offices and mobile networks share IPs.
+    signupIpHash: { type: String, default: undefined },
+    // This device or canonical email already had the Free bundle, so this
+    // account got none: no sample credits and a Free article, keyword,
+    // audit and tracker allowance of 0. Paid plans are not affected.
+    freeBundleWithheld: { type: Boolean, default: false },
+    freeBundleWithheldReason: { type: String, enum: ['email', 'device', 'admin'], default: undefined },
+    freeBundleWithheldAt: { type: Date, default: undefined },
   },
   { timestamps: true }
 );
@@ -136,6 +156,21 @@ userSchema.index({ pendingEmailTokenHash: 1 }, { sparse: true });
 // "How many accounts did this issue bring?" (newsletter campaign report and
 // the growth tab). Sparse: attributed accounts are a small minority.
 userSchema.index({ 'acquisition.campaignId': 1 }, { sparse: true });
+// P17: repeat-signup lookups (services/freeBundle.js). Partial, not unique: a
+// repeat is allowed an account, it only gets no Free bundle, and older rows
+// may already share a canonical address.
+userSchema.index(
+  { emailCanonical: 1 },
+  { partialFilterExpression: { emailCanonical: { $type: 'string' } } }
+);
+userSchema.index(
+  { signupDeviceId: 1 },
+  { partialFilterExpression: { signupDeviceId: { $type: 'string' } } }
+);
+userSchema.index(
+  { emailCanonicalHash: 1 },
+  { partialFilterExpression: { emailCanonicalHash: { $type: 'string' } } }
+);
 
 // Hash password before save
 userSchema.pre('save', async function (next) {
@@ -246,6 +281,10 @@ userSchema.set('toJSON', {
     delete ret.tokenVersion;
     delete ret.failedLoginAttempts;
     delete ret.lockUntil;
+    // P17 abuse signals stay server side.
+    delete ret.signupDeviceId;
+    delete ret.signupIpHash;
+    delete ret.emailCanonicalHash;
     delete ret.__v;
     return ret;
   },

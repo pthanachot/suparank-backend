@@ -11,11 +11,14 @@ const db = require('./aiTracker/helpers/db');
 
 const Organization = require('../src/models/Organization');
 const Workspace = require('../src/models/Workspace');
+const User = require('../src/models/User');
 const { bootstrapNewUser } = require('../src/services/orgBootstrapService');
 
 before(async () => {
   await db.connect();
-  await Promise.all([Organization.init(), Workspace.init()]);
+  // P17: the users collection and its index builds must be done before the
+  // bootstrap transaction writes to it (catalog-change error 112 otherwise).
+  await Promise.all([Organization.init(), Workspace.init(), User.init()]);
 });
 after(async () => {
   await db.disconnect();

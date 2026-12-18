@@ -14,6 +14,10 @@ const router = express.Router();
 const publicToolsService = require('../services/publicToolsService');
 const publicToolsGuard = require('../middleware/publicToolsGuard');
 const publicToolsController = require('../controllers/publicToolsController');
+// P17/S3: Turnstile on the three paid-call tools (K8). 'tool' mode fails
+// closed in production when TURNSTILE_SECRET_KEY is unset (503 paused).
+const { requireTurnstile } = require('../middleware/turnstile');
+const turnstileTool = requireTurnstile({ mode: 'tool' });
 const {
   validateVisibilityCheck,
   visibilityCacheInput,
@@ -54,6 +58,7 @@ router.get('/status', async (req, res, next) => {
  */
 router.post(
   '/visibility-check',
+  turnstileTool,
   publicToolsGuard({
     toolId: 'visibility-check',
     maxPerDay: 3,
@@ -70,6 +75,7 @@ router.post(
  */
 router.post(
   '/content-brief',
+  turnstileTool,
   publicToolsGuard({
     toolId: 'content-brief',
     maxPerDay: 2,
@@ -86,6 +92,7 @@ router.post(
  */
 router.post(
   '/share-of-voice',
+  turnstileTool,
   publicToolsGuard({
     toolId: 'share-of-voice',
     maxPerDay: 2,

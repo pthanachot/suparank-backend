@@ -266,6 +266,24 @@ const COMMAND_EDIT_POLICY = {
 const COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION = new Set(['research', 'external-link', 'facts']);
 
 /**
+ * Pricing launch S4: one-click Auto-Fix. The editor's sidebar button runs
+ * /auto-optimize with exactly this instruction, which answers both of its
+ * questions (areas: all, aggressiveness: moderate), so that run is not
+ * offered AskUserTool. A typed /auto-optimize, with or without other words,
+ * keeps its questions. Mirrored by AUTO_FIX_ONE_CLICK_INSTRUCTION in the
+ * editor's commands/registry.ts (conformance-tested).
+ */
+const AUTO_FIX_ONE_CLICK_INSTRUCTION = 'All areas, moderate';
+
+/** True when this run's instruction already answers the command's questions. */
+function skipsQuestions(name, body) {
+  const instruction = runInstruction(body);
+  if (!instruction) return false;
+  if (COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION.has(name)) return true;
+  return name === 'auto-optimize' && instruction === AUTO_FIX_ONE_CLICK_INSTRUCTION;
+}
+
+/**
  * QA R9 5: commands that take a scope ("Apply to" in the editor, or a part
  * named in the instruction), enforced by the engine (services/commandScope).
  * Mirrors the editor's SCOPED_COMMANDS (commands/commandScope.ts), checked by
@@ -346,7 +364,11 @@ const DEFAULT_DISABLED_AGENT_COMMANDS = Object.freeze([
   // size cap. Enabling is a runtime admin setting (SystemSettings.
   // disabledAgentCommands — no deploy), to be done once that is closed and on
   // a deployment where the ENGINE has B2 configured.
-  'image', 'alt-text', 'title', 'auto-optimize',
+  //
+  // Pricing launch S4: /auto-optimize (one-click Auto-Fix) is ON. The editor's
+  // sidebar button sends it with the instruction "All areas, moderate", so the
+  // two questions are skipped (AUTO_FIX_ONE_CLICK_INSTRUCTION).
+  'image', 'alt-text', 'title',
 ]);
 
 /**
@@ -481,7 +503,7 @@ function resolveAgentRun(body = {}, content = null, disabledCommands = DEFAULT_D
   // A copy, not the live registry array: a downstream mutation of this value
   // would otherwise rewrite the whitelist process-wide for every tenant.
   let runTools = tools.slice();
-  if (COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION.has(name) && runInstruction(body)) {
+  if (skipsQuestions(name, body)) {
     const withoutAsk = runTools.filter((t) => t !== 'AskUserTool');
     // Never forward an empty list (the engine reads that as "no restriction").
     if (withoutAsk.length > 0) runTools = withoutAsk;
@@ -633,7 +655,7 @@ module.exports = {
   isDraftRun, engineAgentParams, engineSessionMode, requestsDraft, DRAFT_ENGINE_MODE,
   commandDeliverable, externalLinkUrls, commandWordsChanged, COMMAND_CHARGED_FOR_WORDS,
   COMMAND_BILLING, COMMAND_TOOLS, COMMAND_IMAGE_PASS, COMMAND_IMAGE_BUDGET, COMMAND_EDIT_POLICY,
-  ENGINE_EDIT_POLICIES, NO_EDIT_POLICY, COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION, COMMAND_SCOPE,
+  ENGINE_EDIT_POLICIES, NO_EDIT_POLICY, COMMAND_SKIPS_QUESTIONS_WITH_INSTRUCTION, AUTO_FIX_ONE_CLICK_INSTRUCTION, skipsQuestions, COMMAND_SCOPE,
   IMAGE_BUDGET_PER_RUN, DEFAULT_DISABLED_AGENT_COMMANDS,
   RETIRED_AGENT_COMMANDS, withoutRetiredCommands,
   classifyAgentRun, isPlanArticleWrite, resolveAgentRun, canonicalMode,

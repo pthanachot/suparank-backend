@@ -26,6 +26,7 @@ function auditOrg(req, org, action, resourceId, meta) {
 const Subscription = require('../models/Subscription');
 const Role = require('../models/Role');
 const FeatureFlag = require('../models/FeatureFlag');
+const featureReadiness = require('../services/featureReadiness');
 const tierService = require('../services/tierService');
 const seatService = require('../services/seatService');
 
@@ -1198,12 +1199,42 @@ const listRoles = async (req, res) => {
 
 // ─── LIST FEATURE FLAGS ─────────────────────────────────────────
 // GET /api/org/feature-flags — returns enabled flags for frontend
+//
+// Pricing launch S1: `implemented` here means "usable now" = built in code
+// AND its platform setup is ready (featureReadiness), so an older frontend
+// keeps hiding a feature that is not set up. Two extra fields:
+//   ready         env + dependencies are in place
+//   setupPending  built and switched on in code, waiting for platform setup
+//                 (the settings pages show a "not set up yet" state for it)
+// Missing env NAMES are never sent here (admin board only).
+
+async function shapeFeatureFlags(flags, { readinessFn = featureReadiness.readiness } = {}) {
+  return Promise.all(
+    flags.map(async (f) => {
+      let ready = true;
+      if (f.implemented && featureReadiness.hasRequirements(f.key)) {
+        try {
+          ready = (await readinessFn(f.key)).ready;
+        } catch {
+          ready = false; // fail closed on an entry surface
+        }
+      }
+      return {
+        ...f,
+        implemented: Boolean(f.implemented) && ready,
+        ready,
+        setupPending: Boolean(f.implemented) && !ready,
+      };
+    })
+  );
+}
 
 const listFeatureFlags = async (req, res) => {
   try {
-    const flags = await FeatureFlag.find({ enabled: true })
+    const raw = await FeatureFlag.find({ enabled: true })
       .select('key displayName description implemented conditions')
       .lean();
+    const flags = await shapeFeatureFlags(raw);
     res.json({ flags });
   } catch (error) {
     console.error('List feature flags error:', error);
@@ -1595,6 +1626,7 @@ module.exports = {
   listAuditLog,
   listRoles,
   listFeatureFlags,
+  shapeFeatureFlags,
   transferOwnership,
   leaveOrganization,
   // R2-7: inviteService.acceptInvite re-checks capacity for a sendFailed invite.

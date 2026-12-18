@@ -147,9 +147,17 @@ async function visibilityCheck(req, res, next) {
 /* ── Content Brief Generator ─────────────────────────────────────────────── */
 
 const BRIEF_CACHE_TTL_SECONDS = 7 * 24 * 3600; // briefs are highly cacheable
-// Flat COGS estimate per brief run (Serper query + budget-preset outline LLM).
-// Recorded via costUsdOverride so the tools' budget kill-switch sees it.
-const BRIEF_COST_ESTIMATE_USD = 0.02;
+// Flat COGS estimate per brief run (live SERP discover with its data fees +
+// budget-preset outline LLM). Recorded via costUsdOverride so the tools'
+// budget kill-switch sees it.
+// LEDGER-FEES: pricing launch S3 raised the estimate from $0.02 to the
+// review's measured ~$0.08 per run (PRICING-REVIEW-2026-12-11 cogs_data.md:
+// 225-232), and the outline-failure estimate (discover leg only) to $0.04.
+// Integrator: once the ledger lane books the engine's reported `data_costs`
+// for discover/outline (K7, ledger.md step 6), record those instead and drop
+// both constants.
+const BRIEF_COST_ESTIMATE_USD = 0.08;
+const BRIEF_DISCOVER_COST_ESTIMATE_USD = 0.04;
 
 /** Strict shape check — runs in the guard BEFORE anything is metered. */
 function validateContentBrief(req) {
@@ -242,7 +250,7 @@ async function contentBrief(req, res, next) {
         .record({
           action: publicToolsService.LEDGER_ACTION,
           model: 'brief-lite-pipeline',
-          costUsdOverride: 0.005,
+          costUsdOverride: BRIEF_DISCOVER_COST_ESTIMATE_USD,
           metadata: { tool: 'content-brief', keyword, failed: 'outline' },
         })
         .catch(() => {});
@@ -434,4 +442,6 @@ module.exports = {
   _normalizeQuestions: normalizeQuestions,
   _normalizeRelated: normalizeRelated,
   _computeSov: computeSov,
+  BRIEF_COST_ESTIMATE_USD,
+  BRIEF_DISCOVER_COST_ESTIMATE_USD,
 };

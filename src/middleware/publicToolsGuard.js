@@ -13,10 +13,38 @@
  *
  * On a cache hit the guard responds directly with the cached payload
  * ({ cached: true, ...payload }) and never calls the controller.
- * When the budget is exhausted it responds 503 { degraded: true } — the
- * frontend switches to "email me my result" mode instead of showing an error.
+ * When the budget is exhausted, or the tool's global daily run cap is reached
+ * (pricing launch S3), it responds 503 { degraded: true } — the frontend
+ * shows a "come back tomorrow" state instead of an error.
+ *
+ * toolGate(endpoint) runs BEFORE Turnstile and this guard on the paid-call
+ * routes: a tool switched off by env, or (production) a paid-call tool while
+ * Turnstile is not configured, answers 404 TOOL_PAUSED.
  */
 const publicToolsService = require('../services/publicToolsService');
+
+const PAUSED_BODY = Object.freeze({
+  error: 'This tool is paused right now.',
+  code: 'TOOL_PAUSED',
+  paused: true,
+});
+
+const CAPACITY_BODY = Object.freeze({
+  degraded: true,
+  message: "Today's free-tool capacity is used up. Come back tomorrow, or sign up free to run it from your account.",
+});
+
+/** Per-tool switch + Turnstile readiness for one endpoint (see publicToolsService.TOOL_SWITCHES). */
+function toolGate(endpoint) {
+  return function gate(req, res, next) {
+    const toolId = publicToolsService.toolForRequest(endpoint, req.body);
+    // No page tool matches (an unknown engine): the guard's validation answers 400.
+    if (!toolId) return next();
+    const { available } = publicToolsService.toolAvailability(toolId);
+    if (!available) return res.status(404).json({ ...PAUSED_BODY });
+    return next();
+  };
+}
 
 function publicToolsGuard({ toolId, maxPerDay, cacheInput, validate }) {
   if (!toolId || !maxPerDay || typeof cacheInput !== 'function') {
@@ -45,13 +73,14 @@ function publicToolsGuard({ toolId, maxPerDay, cacheInput, validate }) {
         return res.json({ cached: true, ...cached });
       }
 
-      // 4. Global daily budget kill-switch — checked BEFORE the per-IP
-      //    counter so a degraded window doesn't burn anyone's allowance.
+      // 4. Global daily budget kill-switch (fee-aware) and the global
+      //    per-tool run cap — checked BEFORE the per-IP counter so a
+      //    degraded window doesn't burn anyone's allowance.
       if (await publicToolsService.budgetExhausted()) {
-        return res.status(503).json({
-          degraded: true,
-          message: "Today's free-tool capacity is used up. Come back tomorrow, or sign up free to run it from your account.",
-        });
+        return res.status(503).json({ ...CAPACITY_BODY });
+      }
+      if (await publicToolsService.globalCapReached(toolId)) {
+        return res.status(503).json({ ...CAPACITY_BODY });
       }
 
       // 5. Per-IP daily cap.
@@ -68,6 +97,13 @@ function publicToolsGuard({ toolId, maxPerDay, cacheInput, validate }) {
         });
       }
 
+      // 6. Take the global run (a race past the read-only check above gives
+      //    the visitor's check back).
+      if (!(await publicToolsService.consumeGlobalRun(toolId))) {
+        await publicToolsService.refundRateLimit(req.ip, toolId).catch(() => {});
+        return res.status(503).json({ ...CAPACITY_BODY });
+      }
+
       // Expose plumbing to the controller for caching + cost logging.
       req.publicTool = { toolId, input };
       return next();
@@ -76,5 +112,9 @@ function publicToolsGuard({ toolId, maxPerDay, cacheInput, validate }) {
     }
   };
 }
+
+publicToolsGuard.toolGate = toolGate;
+publicToolsGuard.PAUSED_BODY = PAUSED_BODY;
+publicToolsGuard.CAPACITY_BODY = CAPACITY_BODY;
 
 module.exports = publicToolsGuard;

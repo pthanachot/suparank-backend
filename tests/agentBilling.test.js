@@ -222,7 +222,9 @@ test('resolveAgentRun: a non-canonical mode cannot skip the command gate', () =>
   // Previously: "SEQUENTIAL" → gate said freeform (ok, no checks) while the
   // biller said sequential (command pricing).
   for (const mode of ['SEQUENTIAL', 'Sequential', ' sequential ']) {
-    const gate = resolveAgentRun({ mode, commandName: 'auto-optimize' }, null);
+    // Pricing launch S4: /auto-optimize is on now; /image is the canonical
+    // default-disabled command.
+    const gate = resolveAgentRun({ mode, commandName: 'image' }, null);
     assert.equal(gate.ok, false, `${JSON.stringify(mode)} must still hit the disabled check`);
     assert.equal(gate.code, 'COMMAND_DISABLED');
   }
@@ -553,6 +555,38 @@ test('resolveAgentRun: an instruction removes AskUserTool for the commands scope
     assert.ok(run(name, 'something').allowedTools.includes('AskUserTool'), name);
   }
   assert.ok(COMMAND_TOOLS.research.includes('AskUserTool'), 'the registry itself is not mutated');
+});
+
+// Pricing launch S4: one-click Auto-Fix runs "All areas, moderate" without
+// the two questions; a typed /auto-optimize keeps them.
+test('resolveAgentRun: the one-click Auto-Fix instruction skips the questions, nothing else does', () => {
+  const { AUTO_FIX_ONE_CLICK_INSTRUCTION, DEFAULT_DISABLED_AGENT_COMMANDS } = require('../src/config/agentBilling');
+  assert.equal(AUTO_FIX_ONE_CLICK_INSTRUCTION, 'All areas, moderate');
+  assert.equal(DEFAULT_DISABLED_AGENT_COMMANDS.includes('auto-optimize'), false, 'Auto-Fix is on by default');
+  const run = (instruction) => resolveAgentRun({ mode: 'sequential', commandName: 'auto-optimize', instruction }, null);
+  const oneClick = run(AUTO_FIX_ONE_CLICK_INSTRUCTION);
+  assert.equal(oneClick.ok, true, 'not disabled by the default list');
+  assert.equal(oneClick.allowedTools.includes('AskUserTool'), false, 'one click: no questions');
+  assert.ok(oneClick.allowedTools.includes('EditTool'), 'keeps its edit tool');
+  assert.ok(run(`  ${AUTO_FIX_ONE_CLICK_INSTRUCTION} `).allowedTools.includes('AskUserTool') === false, 'trimmed like any instruction');
+  for (const instruction of [undefined, '', 'focus on headings', 'All areas, heavy']) {
+    assert.ok(run(instruction).allowedTools.includes('AskUserTool'), `typed ${JSON.stringify(instruction)} keeps the questions`);
+  }
+  // The instruction is scoped to /auto-optimize: /title with the same words still asks.
+  const title = resolveAgentRun({ mode: 'sequential', commandName: 'title', instruction: AUTO_FIX_ONE_CLICK_INSTRUCTION }, null, []);
+  assert.ok(title.allowedTools.includes('AskUserTool'));
+  assert.ok(COMMAND_TOOLS['auto-optimize'].includes('AskUserTool'), 'the registry itself is not mutated');
+});
+
+test('AUTO_FIX_ONE_CLICK_INSTRUCTION matches the editor registry literal', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const { AUTO_FIX_ONE_CLICK_INSTRUCTION } = require('../src/config/agentBilling');
+  const file = path.join(__dirname, '..', '..', 'suparank', 'components', 'editor', 'commands', 'registry.ts');
+  if (!fs.existsSync(file)) return; // sibling checkout absent (CI of the backend alone)
+  const m = fs.readFileSync(file, 'utf8').match(/export const AUTO_FIX_ONE_CLICK_INSTRUCTION = "([^"]+)";/);
+  assert.ok(m, 'found the editor literal');
+  assert.equal(m[1], AUTO_FIX_ONE_CLICK_INSTRUCTION);
 });
 
 // QA R8 (B53, B112, N10): "/faq" with nothing typed asked "How many new FAQ

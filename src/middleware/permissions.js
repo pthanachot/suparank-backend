@@ -19,6 +19,9 @@ const Subscription = require('../models/Subscription');
 // D4: a past_due subscription inside the dunning grace keeps its plan. Only
 // models are loaded by tierService, so this require adds no cycle.
 const tierService = require('../services/tierService');
+// Pricing launch S1: env + dependency readiness on entry surfaces. Loads only
+// config at require time (flagService is required lazily inside it).
+const featureReadiness = require('../services/featureReadiness');
 
 // SAAS-3 / D27 rule, owned by clientBilling (C5). Loaded lazily: clientBilling
 // pulls in the Stripe and audit services, which must not load with this file.
@@ -318,12 +321,26 @@ function requirePermission(resource, action) {
 //   With workspace context  → checks allowedRoles against req.workspaceRole
 //   Without workspace context → skips allowedRoles check
 //
-// Checks: enabled → implemented → minimumPlan → allowedRoles
+// Checks: enabled → implemented → readiness (featureReadiness, 404
+// FEATURE_NOT_READY) → minimumPlan → allowedRoles
 // Stores the flag on req.featureFlag for downstream use.
 //
+// opts.readiness (pricing launch S1):
+//   'entry' (default)  the route creates something: it needs the platform
+//                      setup (Cloudflare, live Stripe, ...).
+//   'manage'           the route reads or winds down what the org already
+//                      has (list/delete domains, Connect status/disconnect,
+//                      console, detach): it passes while not ready when the
+//                      org has something set up (req.params.orgId,
+//                      featureReadiness.hasExistingSetup). An org with nothing
+//                      set up still gets FEATURE_NOT_READY ("not set up yet").
+//
 
-function requireFeature(featureKey) {
-  return async (req, res, next) => {
+function requireFeature(featureKey, { readiness: readinessMode = 'entry' } = {}) {
+  if (readinessMode !== 'entry' && readinessMode !== 'manage') {
+    throw new Error(`requireFeature: unknown readiness mode "${readinessMode}"`);
+  }
+  const gate = async (req, res, next) => {
     try {
       // Load feature flag (cached by key)
       const cacheKey = `ff:${featureKey}`;
@@ -339,6 +356,20 @@ function requireFeature(featureKey) {
 
       if (!flag.implemented) {
         return res.status(404).json({ error: 'Feature coming soon' });
+      }
+
+      // Pricing launch S1: a feature built and switched on in code still
+      // waits for its platform setup (Cloudflare, live Stripe, ...). Entry
+      // surface only: runtime paths read flagService.isFlagLive, never this.
+      // A 'manage' route lets an org that already has domains or billed
+      // clients keep managing them if the setup drops out after launch.
+      if (featureReadiness.hasRequirements(featureKey)) {
+        const { ready } = await featureReadiness.readiness(featureKey);
+        if (!ready) {
+          const keepManaging = readinessMode === 'manage'
+            && await featureReadiness.hasExistingSetup(featureKey, req.params && req.params.orgId);
+          if (!keepManaging) return res.status(404).json({ ...featureReadiness.NOT_READY_BODY });
+        }
       }
 
       // wl-fix D3: a feature used inside a workspace needs that workspace's org
@@ -433,6 +464,10 @@ function requireFeature(featureKey) {
       return res.status(500).json({ error: 'Feature check failed' });
     }
   };
+  // Lets tests read a route's gate (tests/featureReadiness.test.js).
+  gate.featureKey = featureKey;
+  gate.readinessMode = readinessMode;
+  return gate;
 }
 
 module.exports = {

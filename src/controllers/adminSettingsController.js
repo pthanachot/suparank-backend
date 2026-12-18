@@ -4,7 +4,7 @@
  * ADMIN_EMAILS + ADMIN_EMAILS_2..5 in Railway. The add/remove endpoints were
  * retired; listing reflects the env slots via utils/adminEmails.
  */
-const { getSettings, updateSettings } = require('../services/systemSettingsService');
+const { getSettings, updateSettings, ghostTextEnvOff } = require('../services/systemSettingsService');
 const { adminEmailSet } = require('../utils/adminEmails');
 const User = require('../models/User');
 const adminAudit = require('../services/adminAuditService');
@@ -30,13 +30,24 @@ const getSystemSettings = async (req, res) => {
     settings: { ...settings, disabledAgentCommands: withoutRetiredCommands(settings.disabledAgentCommands) },
     knownAgentCommands: Object.keys(COMMAND_TOOLS).sort(),
     defaultDisabledAgentCommands: [...DEFAULT_DISABLED_AGENT_COMMANDS].sort(),
+    // Pricing launch S5: env GHOST_TEXT_ENABLED=off wins over the stored
+    // toggle, so the console shows the switch as forced off (read-only).
+    ghostTextEnvOff: ghostTextEnvOff(),
   });
 };
 
 const updateSystemSettings = async (req, res) => {
   try {
-    const { maintenanceMode, emailNotificationsEnabled, rateLimit, backup, disabledAgentCommands } = req.body || {};
+    const { maintenanceMode, emailNotificationsEnabled, rateLimit, backup, disabledAgentCommands, ghostTextEnabled } = req.body || {};
     const patch = {};
+
+    // Pricing launch S5: ghost-text autocomplete runtime kill switch.
+    if (ghostTextEnabled !== undefined) {
+      if (typeof ghostTextEnabled !== 'boolean') {
+        return res.status(400).json({ error: 'ghostTextEnabled must be a boolean' });
+      }
+      patch.ghostTextEnabled = ghostTextEnabled;
+    }
 
     if (maintenanceMode !== undefined) {
       if (typeof maintenanceMode !== 'boolean') {

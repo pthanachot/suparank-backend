@@ -4614,6 +4614,12 @@ const inlineEdit = async (req, res) => {
 const AUTOCOMPLETE_TIMEOUT_MS = 5000;
 
 const autocomplete = async (req, res) => {
+  // Pricing launch S5: the backend kill switch (env GHOST_TEXT_ENABLED or
+  // SystemSettings.ghostTextEnabled). An editor that has not re-read
+  // tier-info yet gets "no suggestion", never an error, and no engine call.
+  // `disabled: true` tells the editor to stop asking for this session.
+  if (!systemSettings.isGhostTextEnabled()) return res.json({ completion: '', disabled: true });
+
   // resolveContent runs its OWN indexed Mongo read; on a transient DB error (or
   // a CastError) it REJECTS. This is the highest-QPS AI handler, so an unguarded
   // reject here would both violate the soft-fail contract AND (Express 4 doesn't

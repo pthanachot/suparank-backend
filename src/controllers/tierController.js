@@ -318,6 +318,9 @@ const getTierInfo = async (req, res) => {
     // build-time literal and an admin toggle needed a frontend rebuild to
     // become visible. Sync, no DB hit.
     const disabledCommands = systemSettings.getSettings().disabledAgentCommands;
+    // Pricing launch S5: ghost-text autocomplete runtime switch (env +
+    // SystemSettings). The editor stops calling it without a rebuild.
+    const ghostTextEnabled = systemSettings.isGhostTextEnabled();
 
     // QA retest 4 (R2): Free has no scheduled AI Tracker scans (the scheduler
     // refuses on the tier), but its stored config says 'weekly'. Served as
@@ -348,6 +351,7 @@ const getTierInfo = async (req, res) => {
         creditCostShapes,
         disabledCommands,
         freeBundleWithheld,
+        ghostTextEnabled,
       });
     }
 
@@ -356,7 +360,7 @@ const getTierInfo = async (req, res) => {
       // D35: assigned admins/editors get the limits, not prices or plan name.
       config: planHidden ? redactConfig(servedConfig) : servedConfig,
       usage, creditBalance, freeQuotaSlots,
-      creditCosts, creditCostShapes, disabledCommands,
+      creditCosts, creditCostShapes, disabledCommands, ghostTextEnabled,
       freeBundleWithheld,
     });
   } catch (err) {

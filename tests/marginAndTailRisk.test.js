@@ -80,7 +80,10 @@ test('countHighVolumeOrgs queries the right period + >threshold', async () => {
   try {
     const n = await countHighVolumeOrgs({ period: '2026-07' });
     assert.strictEqual(n, 4);
-    assert.strictEqual(captured.period, '2026-07');
+    assert.strictEqual(captured.$or[0].period, '2026-07');
+    // Paid orgs count on billing-cycle keys that start in the month.
+    assert.ok(captured.$or[1].period.test('c2026-07-25'));
+    assert.ok(!captured.$or[1].period.test('c2026-08-01'));
     assert.deepStrictEqual(captured.articlesCreated, { $gt: 200 });
   } finally {
     UsageTracker.countDocuments = real;

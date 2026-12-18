@@ -320,7 +320,15 @@ describe('the three paid public tools carry the tool gate', () => {
     base = `http://127.0.0.1:${server.address().port}`;
   });
 
-  afterEach(() => { server && server.close(); });
+  // Close the server AND its keep-alive sockets before the next test: a
+  // pooled connection to the previous server (same port reused under load)
+  // must never answer the next request.
+  afterEach(async () => {
+    if (!server) return;
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise((r) => server.close(() => r()));
+    server = null;
+  });
 
   // Integrated order (switch-on lane): toolGate runs first, then Turnstile.
   // Bodies name a real tool (visibility-check picks its tool by engine), so the

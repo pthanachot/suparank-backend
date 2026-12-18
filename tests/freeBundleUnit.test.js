@@ -384,7 +384,7 @@ describe('review fixes: the tracker bulk create and article gates use the withhe
       const res = mockRes();
       await aiTrackerController[handler](trackerReq(false, 6), res);
       assert.equal(res.statusCode, 429);
-      assert.match(res.body.error, /allows 5 AI Tracker prompts/);
+      assert.match(res.body.error, /^Your Free plan includes 5 AI Tracker prompts. You have used 0.$/);
       assert.equal(res.body.quota.freeBundleWithheld, undefined);
     });
   }

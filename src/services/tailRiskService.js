@@ -6,7 +6,7 @@
  * watchable (per Table 3's usage-analytics row).
  *
  * Backed by the monthly UsageTracker.articlesCreated counter (org-scoped,
- * period = 'YYYY-MM').
+ * period = 'YYYY-MM', or the billing-cycle key 'cYYYY-MM-DD' of a paid org).
  */
 
 const UsageTracker = require('../models/UsageTracker');
@@ -28,7 +28,14 @@ function currentPeriod(now = new Date()) {
  * @returns {Promise<number>}
  */
 async function countHighVolumeOrgs({ period = currentPeriod(), threshold = ARTICLE_TAIL_RISK_THRESHOLD } = {}) {
-  return UsageTracker.countDocuments({ period, articlesCreated: { $gt: threshold } });
+  // Pricing launch money review: a paid org's article counter is keyed to its
+  // billing cycle ("cYYYY-MM-DD", tierService.getArticlePeriod). The month's
+  // rows are its calendar row and the cycles that started in it.
+  const cycleRe = new RegExp(`^c${String(period).replace(/[^0-9-]/g, '')}-`);
+  return UsageTracker.countDocuments({
+    $or: [{ period }, { period: cycleRe }],
+    articlesCreated: { $gt: threshold },
+  });
 }
 
 module.exports = { countHighVolumeOrgs, currentPeriod, ARTICLE_TAIL_RISK_THRESHOLD };

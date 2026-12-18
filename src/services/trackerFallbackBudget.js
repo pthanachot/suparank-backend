@@ -10,11 +10,14 @@
  * ChatGPT and Gemini answer would go to the APIs, so the fallback is capped
  * per UTC day across the whole platform:
  *
- *   TRACKER_API_FALLBACK_DAILY_CAP   calls per UTC day (default 500; 0 = no fallback calls)
+ *   TRACKER_API_FALLBACK_DAILY_CAP   calls per UTC day (default 500; 0 = no
+ *                                    fallback calls: searchPlatform then treats
+ *                                    the fallback as off and opens no alert)
  *
- * Over the cap the engine result is an error for that prompt (not billed; the
- * (prompt, engine) pair stays due and the next scan asks again), and an ops
- * alert opens once.
+ * Over the cap the engine result is an error for that prompt (not billed),
+ * and an ops alert opens once. Whether that engine stays due for the prompt
+ * needs the cadence lane's per-engine state; until then the prompt-level rule
+ * applies (the prompt advances when another engine answered).
  *
  * Counted in Mongo (one tiny document per day, `_id` = the day, so the unique
  * key makes the conditional upsert safe across replicas) when the database is

@@ -319,7 +319,7 @@ function alertCopy(key, cause, doc = {}) {
     problem = 'AI Tracker API fallback cap reached';
     const detail = String(doc.detail || '').replace(/\s+/g, ' ').trim();
     what = detail || "Today's ChatGPT and Gemini API fallback calls are used.";
-    impact = 'ChatGPT and Gemini answers that the app scraper cannot read fail until tomorrow (UTC). Those prompts stay due.';
+    impact = 'ChatGPT and Gemini answers that the app scraper cannot read fail until tomorrow (UTC).';
     fix = 'Check why the DataForSEO LLM Scraper fails (backend log "[ai-tracker] ... app answer failed"). Raise TRACKER_API_FALLBACK_DAILY_CAP only if the spend is fine.';
     fixedProblem = 'AI Tracker API fallback is under its cap again';
   } else if (isPublishKey(key)) {

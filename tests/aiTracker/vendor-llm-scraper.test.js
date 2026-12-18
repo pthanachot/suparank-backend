@@ -49,6 +49,20 @@ const MARKET = { locationCode: 2840, languageCode: 'en', label: 'United States, 
 const scraperCalls = () => vendorMock.calls.filter((c) => c.vendor === 'dataforseoLlmScraper');
 const openAiCalls = () => vendorMock.calls.filter((c) => c.vendor === 'chatgpt');
 
+/**
+ * Ops alert spy: the scan engine requires opsAlert at call time and calls
+ * ops.raise / ops.resolve on its exports, so swapping them records alerts.
+ */
+const opsAlert = require('../../src/services/opsAlert');
+function spyOps() {
+  const realRaise = opsAlert.raise;
+  const realResolve = opsAlert.resolve;
+  const raised = [];
+  opsAlert.raise = async (a) => { raised.push(a); return null; };
+  opsAlert.resolve = async () => null;
+  return { raised, restore() { opsAlert.raise = realRaise; opsAlert.resolve = realResolve; } };
+}
+
 /** A DataForSEO envelope with one task status. */
 function envelope({ top = 20000, task = 20000, cost = 0.004, result = null, message = 'Error.' } = {}) {
   return {
@@ -124,15 +138,24 @@ describe('llmScraper: request', () => {
 
 describe('llmScraper: error mapping', () => {
   const cases = [
-    ['HTTP 401', { status: 401, text: 'Unauthorized' }, { noRetry: true, account: true, kind: 'account', costUsd: 0 }],
-    ['HTTP 402', { status: 402, text: 'Payment Required' }, { noRetry: true, account: true, kind: 'account', costUsd: 0 }],
-    ['HTTP 403', { status: 403, text: 'Forbidden' }, { noRetry: true, account: true, kind: 'account', costUsd: 0 }],
+    ['HTTP 401', { status: 401, text: 'Unauthorized' }, { noRetry: true, account: true, accountCause: 'account', kind: 'account', costUsd: 0 }],
+    ['HTTP 402', { status: 402, text: 'Payment Required' }, { noRetry: true, account: true, accountCause: 'funds', kind: 'account', costUsd: 0 }],
+    ['HTTP 403', { status: 403, text: 'Forbidden' }, { noRetry: true, account: true, accountCause: 'account', kind: 'account', costUsd: 0 }],
     ['HTTP 500', { status: 500, text: 'boom' }, { noRetry: false, account: false, kind: 'http' }],
-    ['HTTP 429', { status: 429, text: 'slow down' }, { noRetry: false, account: false, kind: 'http' }],
-    ['top 40100 (auth)', vendorMock.jsonReply(envelope({ top: 40100, cost: 0 })), { noRetry: true, account: true, kind: 'account' }],
-    ['top 40200 (funds)', vendorMock.jsonReply(envelope({ top: 40200, cost: 0 })), { noRetry: true, account: true, kind: 'account' }],
+    ['HTTP 429', { status: 429, text: 'slow down', headers: { 'Retry-After': '7' } }, { noRetry: false, account: false, kind: 'http', retryAfterMs: 7000 }],
+    ['top 40100 (auth)', vendorMock.jsonReply(envelope({ top: 40100, cost: 0 })), { noRetry: true, account: true, accountCause: 'account', kind: 'account' }],
+    ['top 40200 (funds)', vendorMock.jsonReply(envelope({ top: 40200, cost: 0 })), { noRetry: true, account: true, accountCause: 'funds', kind: 'account' }],
     ['task 40102 no results: an error, not noAnswer', vendorMock.jsonReply(envelope({ task: 40102, cost: 0.004 })), { noRetry: true, account: false, kind: 'no_results', costUsd: 0.004 }],
-    ['task 40301 (access)', vendorMock.jsonReply(envelope({ task: 40301, cost: 0 })), { noRetry: true, account: true, kind: 'account' }],
+    ['task 40204 (no subscription / access)', vendorMock.jsonReply(envelope({ task: 40204, cost: 0 })), { noRetry: true, account: true, accountCause: 'account', kind: 'account' }],
+    ['task 40210 (insufficient funds)', vendorMock.jsonReply(envelope({ task: 40210, cost: 0 })), { noRetry: true, account: true, accountCause: 'funds', kind: 'account' }],
+    // Review fix: the 401xx / 402xx families are not all account problems.
+    ['task 40107 (model response timeout): retryable, not the account', vendorMock.jsonReply(envelope({ task: 40107, cost: 0 })), { noRetry: false, account: false, accountCause: null, kind: 'vendor' }],
+    ['task 40101 (internal SE server error): retryable', vendorMock.jsonReply(envelope({ task: 40101, cost: 0 })), { noRetry: false, account: false, kind: 'vendor' }],
+    ['task 40103 (resubmit): retryable', vendorMock.jsonReply(envelope({ task: 40103, cost: 0 })), { noRetry: false, account: false, kind: 'vendor' }],
+    ['top 40202 (rate limit per minute): retryable after a pause, not funds', vendorMock.jsonReply(envelope({ top: 40202, cost: 0 })), { noRetry: false, account: false, accountCause: null, kind: 'rate_limit', retryAfterMs: 15000 }],
+    ['top 40209 (too many simultaneous queries): Retry-After wins', vendorMock.jsonReply(envelope({ top: 40209, cost: 0 }), { headers: { 'retry-after': '3' } }), { noRetry: false, account: false, kind: 'rate_limit', retryAfterMs: 3000 }],
+    ['task 40209 without Retry-After: the 5 s default', vendorMock.jsonReply(envelope({ task: 40209, cost: 0 })), { noRetry: false, account: false, kind: 'rate_limit', retryAfterMs: 5000 }],
+    ['task 40205 (duplicate-task limit per hour): noRetry, not the account', vendorMock.jsonReply(envelope({ task: 40205, cost: 0 })), { noRetry: true, account: false, kind: 'task' }],
     ['task 40501 (invalid field)', vendorMock.jsonReply(envelope({ task: 40501, cost: 0 })), { noRetry: true, account: false, kind: 'task' }],
     ['task 50000 (vendor side)', vendorMock.jsonReply(envelope({ task: 50000, cost: 0 })), { noRetry: false, account: false, kind: 'task' }],
     ['body not JSON', { status: 200, text: '<html>' }, { noRetry: false, kind: 'parse' }],
@@ -148,6 +171,26 @@ describe('llmScraper: error mapping', () => {
       });
     });
   }
+
+  it('classifyCode: every code of the errors appendix 401xx / 402xx families, one by one', () => {
+    const want = {
+      40100: 'account', 40101: 'retry', 40102: 'no_results', 40103: 'retry', 40104: 'account', 40105: 'reject', 40106: 'retry', 40107: 'retry',
+      40200: 'funds', 40201: 'account', 40202: 'retry', 40203: 'funds', 40204: 'account', 40205: 'reject', 40206: 'reject',
+      40207: 'account', 40208: 'account', 40209: 'retry', 40210: 'funds', 40501: 'reject', 50000: 'retry',
+    };
+    for (const [code, w] of Object.entries(want)) {
+      const k = llmScraper.classifyCode(Number(code));
+      const got = k.account ? k.accountCause : k.kind === 'no_results' ? 'no_results' : k.retryable ? 'retry' : 'reject';
+      assert.equal(got, w, `code ${code}`);
+      assert.equal(llmScraper.isAccountCode(Number(code)), w === 'account' || w === 'funds', `isAccountCode ${code}`);
+    }
+  });
+
+  it('live timeout defaults to 150 s (past the vendor\'s 120 s limit); TRACKER_SCRAPER_TIMEOUT_MS overrides', () => {
+    assert.equal(llmScraper.__test.timeoutMs(), 150000);
+    process.env.TRACKER_SCRAPER_TIMEOUT_MS = '90000';
+    assert.equal(llmScraper.__test.timeoutMs(), 90000);
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -376,12 +419,86 @@ describe('provider chain (searchPlatform): scraper first, API fallback with a da
     assert.equal(openAiCalls().length, 1, 'the second prompt never reached the API');
   });
 
-  it('cap 0 means no fallback calls at all', async () => {
+  it('cap 0 means no fallback at all: the scraper error is the result, no cap alert (review fix)', async () => {
     process.env.CHATGPT_API_KEY = 'sk-test';
     process.env.TRACKER_API_FALLBACK_DAILY_CAP = '0';
-    vendorMock.script({ dataforseoLlmScraper: [vendorMock.jsonReply(envelope({ task: 40102 }))] });
-    await assert.rejects(() => searchPlatform('chatgpt', 'q', ctx, { market: MARKET }), (e) => e.fallbackCapped === true);
-    assert.equal(openAiCalls().length, 0);
+    const ops = spyOps();
+    try {
+      vendorMock.script({ dataforseoLlmScraper: [vendorMock.jsonReply(envelope({ task: 40102 }))] });
+      await assert.rejects(() => searchPlatform('chatgpt', 'q', ctx, { market: MARKET }), (e) => e.kind === 'no_results' && !e.fallbackCapped);
+      assert.equal(openAiCalls().length, 0);
+      assert.deepEqual(ops.raised.map((a) => a.key), [], 'no tracker.api-fallback-cap alert');
+    } finally {
+      ops.restore();
+    }
+  });
+
+  it('task 40107 (model response timeout): one scraper retry, then the app answers; no account alert (review fix)', { timeout: 20_000 }, async () => {
+    process.env.CHATGPT_API_KEY = 'sk-test';
+    const ops = spyOps();
+    try {
+      vendorMock.script({ dataforseoLlmScraper: [vendorMock.jsonReply(envelope({ task: 40107, cost: 0 })), vendorMock.jsonReply(chatgptLive)] });
+      const r = await searchPlatform('chatgpt', 'q', ctx, { market: MARKET });
+      assert.equal(r.source, 'app');
+      assert.equal(scraperCalls().length, 2);
+      assert.equal(openAiCalls().length, 0, 'no paid API fallback');
+      assert.deepEqual(ops.raised, []);
+    } finally {
+      ops.restore();
+    }
+  });
+
+  it('top 40209 (too many simultaneous queries): retried after Retry-After, no alert; 40202 never reads as "no funds"', { timeout: 20_000 }, async () => {
+    process.env.CHATGPT_API_KEY = 'sk-test';
+    const ops = spyOps();
+    try {
+      vendorMock.script({ dataforseoLlmScraper: [vendorMock.jsonReply(envelope({ top: 40209, cost: 0 }), { headers: { 'Retry-After': '1' } }), vendorMock.jsonReply(chatgptLive)] });
+      const r = await searchPlatform('chatgpt', 'q', ctx, { market: MARKET });
+      assert.equal(r.source, 'app');
+      assert.equal(scraperCalls().length, 2);
+      assert.deepEqual(ops.raised, []);
+    } finally {
+      ops.restore();
+    }
+  });
+
+  it('withRetry waits a vendor\'s retryAfterMs when it is longer than the backoff (capped at 60 s)', { timeout: 20_000 }, async () => {
+    let n = 0;
+    const t0 = Date.now();
+    const out = await engine.__test.withRetry(async () => {
+      n++;
+      if (n === 1) throw new llmScraper.ScraperError('rate limited', { kind: 'rate_limit', retryAfterMs: 1600 });
+      return 'ok';
+    }, 1);
+    assert.equal(out, 'ok');
+    assert.ok(Date.now() - t0 >= 1500, `waited ${Date.now() - t0} ms`);
+  });
+
+  it('alerts: 40210 opens tracker.llm-scraper as funds, 40100 as account; rate limits and 40107 open none', async () => {
+    const ops = spyOps();
+    try {
+      vendorMock.script({ dataforseoLlmScraper: [
+        vendorMock.jsonReply(envelope({ task: 40210, cost: 0 })),
+        vendorMock.jsonReply(envelope({ top: 40100, cost: 0 })),
+        vendorMock.jsonReply(envelope({ top: 40202, cost: 0 })),
+        vendorMock.jsonReply(envelope({ task: 40107, cost: 0 })),
+      ] });
+      for (let i = 0; i < 4; i++) await assert.rejects(() => engine.searchChatGPTScraper('q', ctx, { market: MARKET }));
+      assert.deepEqual(ops.raised.map((a) => [a.key, a.cause]), [['tracker.llm-scraper', 'funds'], ['tracker.llm-scraper', 'account']]);
+    } finally {
+      ops.restore();
+    }
+  });
+
+  it('a client-side timeout books the list price as an estimate (the vendor most likely billed it)', async () => {
+    // What fetch throws when our AbortController fires.
+    const aborted = Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+    vendorMock.script({ dataforseoLlmScraper: [{ error: aborted }] });
+    await assert.rejects(() => engine.searchChatGPTScraper('q', ctx, { market: MARKET }), (e) => e.kind === 'timeout' && e.noRetry === false);
+    await settle();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].pricing, 'estimate');
+    assert.deepEqual(rows[0].fees, [{ vendor: 'dataforseo', kind: 'llm_scraper_chat_gpt_timeout', units: 1, unitUsd: 0.004, usd: 0.004 }]);
   });
 
   it('TRACKER_SCRAPER_ENGINES=gemini: ChatGPT goes to its API directly (source api, no fallbackFrom)', async () => {
@@ -469,9 +586,10 @@ describe('runScan with app answers', () => {
     assert.equal(stored.sources[0].domain, 'hubspot.com');
   });
 
-  it('a capped fallback is an error result for that engine (not billed, stays due)', async () => {
+  it('a capped fallback is an error result for that engine (not billed)', async () => {
     process.env.CHATGPT_API_KEY = 'sk-test';
-    process.env.TRACKER_API_FALLBACK_DAILY_CAP = '0';
+    process.env.TRACKER_API_FALLBACK_DAILY_CAP = '1';
+    assert.equal((await fallbackBudget.take('chatgpt')).ok, true, 'today\'s one fallback call is used up front');
     const t = { domain: 'hubspot.com', defaultModels: ['chatgpt'] };
     vendorMock.script({ dataforseoLlmScraper: [vendorMock.jsonReply(envelope({ task: 40102 }))] });
     const out = await engine.runScan(t, prompts, [], async () => {}, ctx);
@@ -527,7 +645,8 @@ describe('Claude on Haiku 5.5', () => {
     assert.equal(body.model, 'claude-haiku-5-5');
     assert.deepEqual(body.thinking, { type: 'disabled' });
     for (const k of ['temperature', 'top_p', 'top_k']) assert.equal(k in body, false, `${k} not sent`);
-    assert.equal(body.max_tokens, 2048);
+    assert.equal(body.max_tokens, 4096, 'Haiku 5.5 counts about 30% more tokens: room for a full cited answer');
+    assert.equal('output_config' in body, false, 'Haiku: no effort field');
     assert.deepEqual(body.tools, [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }]);
     assert.equal(vendorMock.calls[0].url, 'https://api.anthropic.com/v1/messages');
     // The clean fixture still parses (content blocks read by type).
@@ -539,13 +658,43 @@ describe('Claude on Haiku 5.5', () => {
     assert.equal(r.provider, 'anthropic');
   });
 
-  it('TRACKER_CLAUDE_MODEL overrides the model, request and ledger', async () => {
+  it('TRACKER_CLAUDE_MODEL overrides the model, request and ledger; Sonnet 5.5 gets effort low, never thinking disabled (a 400 there)', async () => {
     process.env.TRACKER_CLAUDE_MODEL = 'claude-sonnet-5-5';
     vendorMock.script({ claude: [vendorMock.jsonReply(claudeClean)] });
     await engine.searchClaude('q', ctx);
     await settle();
-    assert.equal(JSON.parse(vendorMock.calls[0].body).model, 'claude-sonnet-5-5');
+    const body = JSON.parse(vendorMock.calls[0].body);
+    assert.equal(body.model, 'claude-sonnet-5-5');
+    assert.equal('thinking' in body, false);
+    assert.deepEqual(body.output_config, { effort: 'low' });
     assert.equal(rows[0].model, 'claude-sonnet-5-5');
+  });
+
+  it('thinking / effort fields per model (review fix: disabled only for the Haiku family)', () => {
+    const f = engine.__test.claudeThinkingFields;
+    const disabled = { thinking: { type: 'disabled' } };
+    const low = { output_config: { effort: 'low' } };
+    assert.deepEqual(f('claude-haiku-5-5'), disabled);
+    assert.deepEqual(f('claude-haiku-4-5'), disabled);
+    assert.deepEqual(f('claude-haiku-4-5-20251001'), disabled, 'the Haiku 4.5 rollback id');
+    assert.deepEqual(f('claude-opus-5-5'), low);
+    assert.deepEqual(f('claude-sonnet-5-5'), low);
+    assert.deepEqual(f('claude-opus-5'), low);
+    assert.deepEqual(f('claude-fable-5-2'), low);
+    assert.deepEqual(f('claude-opus-4-6'), low);
+    assert.deepEqual(f('claude-opus-4-5-20251101'), low, 'Opus 4.5 takes effort');
+    assert.deepEqual(f('claude-sonnet-4-5'), {}, 'Sonnet 4.5 rejects effort');
+    assert.deepEqual(f('claude-sonnet-4-20250514'), {}, 'a date suffix is not a minor version');
+    assert.deepEqual(f('claude-3-5-haiku-latest'), {});
+  });
+
+  it('stop_reason max_tokens: the truncated answer is kept and flagged (logged, as Gemini MAX_TOKENS)', async () => {
+    const d = clone(claudeClean);
+    d.stop_reason = 'max_tokens';
+    vendorMock.script({ claude: [vendorMock.jsonReply(d)] });
+    const r = await engine.searchClaude('q', ctx);
+    assert.equal(r.truncated, true);
+    assert.match(r.answer, /SupaRank stands out/);
   });
 
   it('thinking blocks are skipped: only text blocks make the answer', async () => {
@@ -771,7 +920,7 @@ describe('ledger fee rows at the other engine call sites (K7)', () => {
 // ─────────────────────────────────────────────────────────────────────────
 describe('priority mode (optional, TRACKER_SCRAPER_MODE_SCHEDULED=priority; default live)', () => {
   /** A scripted DataForSEO LLM Scraper: task_post creates ids from the tags; task_get pending N times then ready. */
-  function queueVendor({ pendingReads = 1, postCost = 0.0024, failTag = null } = {}) {
+  function queueVendor({ pendingReads = 1, postCost = 0.0024, failTag = null, firstRead = null, taskCode = null } = {}) {
     const reads = new Map();
     const fn = (url, init) => {
       if (url.endsWith('/task_post')) {
@@ -787,7 +936,9 @@ describe('priority mode (optional, TRACKER_SCRAPER_MODE_SCHEDULED=priority; defa
       if (m) {
         const n = (reads.get(m[1]) || 0) + 1;
         reads.set(m[1], n);
+        if (n === 1 && firstRead) return firstRead;
         if (n <= pendingReads) return vendorMock.jsonReply({ status_code: 20000, cost: 0, tasks: [{ id: m[1], status_code: 40602, status_message: 'Task In Queue.', result: null }] });
+        if (taskCode) return vendorMock.jsonReply(envelope({ task: taskCode, cost: 0 }));
         return vendorMock.jsonReply(chatgptLive);
       }
       return vendorMock.jsonReply(chatgptLive); // live/advanced
@@ -839,6 +990,62 @@ describe('priority mode (optional, TRACKER_SCRAPER_MODE_SCHEDULED=priority; defa
     await assert.rejects(() => llmScraper.getTaskAdvanced('chatgpt', 'abc'), (e) => e.kind === 'no_results');
     assert.match(scraperCalls()[0].url, /\/chat_gpt\/llm_scraper\/task_get\/advanced\/abc$/);
     assert.equal(scraperCalls()[0].method, 'GET');
+  });
+
+  it('llmScraper.getTaskAdvanced: noRetry = "reading again cannot help" (review fix)', async () => {
+    vendorMock.script({ dataforseoLlmScraper: [
+      { status: 503, text: 'down' },
+      { error: new Error('ECONNRESET') },
+      { status: 200, text: '<html>' },
+      vendorMock.jsonReply(envelope({ top: 40209, cost: 0 })),
+      { status: 404, text: 'nope' },
+      vendorMock.jsonReply(envelope({ task: 40107, cost: 0 })),
+      vendorMock.jsonReply(envelope({ top: 40210, cost: 0 })),
+    ] });
+    const want = [
+      { noRetry: false, kind: 'http' },
+      { noRetry: false, kind: 'network' },
+      { noRetry: false, kind: 'parse' },
+      { noRetry: false, kind: 'rate_limit', account: false },
+      { noRetry: true, kind: 'http' },
+      { noRetry: true, kind: 'vendor', account: false },
+      { noRetry: true, kind: 'account', account: true, accountCause: 'funds' },
+    ];
+    for (const w of want) {
+      await assert.rejects(() => llmScraper.getTaskAdvanced('chatgpt', 'abc'), (e) => {
+        for (const [k, v] of Object.entries(w)) assert.equal(e[k], v, `${k}: ${e.message}`);
+        return true;
+      });
+    }
+  });
+
+  it('a transient read error (HTTP 503) is polled again, not asked live (review fix)', async () => {
+    process.env.TRACKER_SCRAPER_MODE_SCHEDULED = 'priority';
+    vendorMock.script({ dataforseoLlmScraper: [queueVendor({ pendingReads: 0, firstRead: { status: 503, text: 'down' } })] });
+    const out = await engine.runScan(tracker, prompts, [], async () => {}, cronCtx);
+    assert.deepEqual(kinds(), ['post', 'get', 'get', 'get', 'get']);
+    assert.ok(out.results.every((r) => r.platforms[0].error === false && r.platforms[0].source === 'app'));
+  });
+
+  it('a queued task with no results (40102) is not asked live (it would repeat and pay again); the API fallback answers', async () => {
+    process.env.TRACKER_SCRAPER_MODE_SCHEDULED = 'priority';
+    process.env.CHATGPT_API_KEY = 'sk-test';
+    // Search answers from Responses; the backup analyzer (same host) is
+    // refused, so the scan uses its regex analysis.
+    const openAi = Object.assign((url) => (url.endsWith('/responses') ? vendorMock.jsonReply(chatgptResponses) : { status: 400, text: 'not scripted' }), { repeat: true });
+    vendorMock.script({ dataforseoLlmScraper: [queueVendor({ pendingReads: 0, taskCode: 40102 })], chatgpt: [openAi] });
+    const out = await engine.runScan(tracker, prompts, [], async () => {}, cronCtx);
+    assert.deepEqual(kinds(), ['post', 'get', 'get']);
+    assert.equal(openAiCalls().filter((c) => c.url.endsWith('/responses')).length, 2);
+    assert.ok(out.results.every((r) => r.platforms[0].source === 'api' && r.platforms[0].fallbackFrom === 'scraper'));
+  });
+
+  it('a queued task that failed (40107) is asked live once', async () => {
+    process.env.TRACKER_SCRAPER_MODE_SCHEDULED = 'priority';
+    vendorMock.script({ dataforseoLlmScraper: [queueVendor({ pendingReads: 0, taskCode: 40107 })] });
+    const out = await engine.runScan(tracker, prompts, [], async () => {}, cronCtx);
+    assert.deepEqual(kinds(), ['post', 'get', 'live', 'get', 'live']);
+    assert.ok(out.results.every((r) => r.platforms[0].error === false));
   });
 
   it('a scheduled scan queues every question once, reads them by id, and never calls live', async () => {

@@ -106,7 +106,11 @@ async function withRetry(fn, maxRetries = 2) {
       // on a retry — retrying only burns time and records vendor cost per
       // attempt. Callers set err.noRetry for those.
       if (err?.noRetry) throw err;
-      const delay = Math.min(1000 * Math.pow(2, attempt), 8000);
+      // tracker2-engines: a vendor that said how long to wait (Retry-After,
+      // DataForSEO rate-limit codes; only ScraperError sets retryAfterMs)
+      // gets that pause, at most 60 s.
+      const backoff = Math.min(1000 * Math.pow(2, attempt), 8000);
+      const delay = Number.isFinite(err?.retryAfterMs) && err.retryAfterMs > backoff ? Math.min(err.retryAfterMs, 60000) : backoff;
       console.log(`[ai-tracker] retry ${attempt + 1}/${maxRetries} after ${delay}ms: ${err.message}`);
       await new Promise((r) => setTimeout(r, delay));
     }
@@ -623,6 +627,34 @@ async function searchPerplexity(query, ctx) {
 const CLAUDE_DEFAULT_MODEL = 'claude-haiku-5-5';
 const claudeModel = () => String(process.env.TRACKER_CLAUDE_MODEL || '').trim() || CLAUDE_DEFAULT_MODEL;
 
+/**
+ * The thinking / effort fields for the Claude search model. A search answer
+ * does not need thinking, but how to say so depends on the model:
+ *  - Haiku 5.5 and Haiku 4.5: thinking {type:'disabled'} (accepted on Haiku
+ *    5.5 at its default effort, medium; Haiku 4.5 rejects `effort`).
+ *  - Opus / Sonnet / Fable / Mythos 4.6 and later, and Opus 4.5: `disabled` is
+ *    a 400 on several of them (Opus 5.5, Sonnet 5.5, Fable), so no thinking
+ *    field and output_config.effort 'low' instead.
+ *  - anything else (older ids): neither field, the model's defaults.
+ */
+function claudeThinkingFields(model) {
+  const m = String(model || '').toLowerCase();
+  if (/^claude-haiku-(5-5|4-5)/.test(m)) return { thinking: { type: 'disabled' } };
+  // family-major[-minor], then a date suffix or the end
+  // (claude-sonnet-4-20250514 reads 4.0, claude-opus-4-5-20251101 reads 4.5).
+  const v = m.match(/^claude-(opus|sonnet|fable|mythos)-(\d{1,2})(?:-(\d{1,2}))?(?:-|$)/);
+  if (v) {
+    const family = v[1];
+    const major = Number(v[2]);
+    const minor = Number(v[3] || 0);
+    if (family === 'fable' || family === 'mythos' || major >= 5
+      || (major === 4 && (minor >= 6 || (family === 'opus' && minor === 5)))) {
+      return { output_config: { effort: 'low' } };
+    }
+  }
+  return {};
+}
+
 async function searchClaude(query, ctx) {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) throw new Error('ANTHROPIC_API_KEY not configured');
@@ -641,11 +673,16 @@ async function searchClaude(query, ctx) {
       },
       body: JSON.stringify({
         model,
-        max_tokens: 2048,
+        // Haiku 5.5 counts the same text as about 30% more tokens than 4.5
+        // did, and the prompt asks for a full answer with a link after every
+        // claim: 4096 (output $0.50/M, at most $0.002). stop_reason
+        // 'max_tokens' is logged below.
+        max_tokens: 4096,
         // Haiku 5.5 thinks by default and the thinking counts toward
-        // max_tokens; a search answer does not need it. No temperature,
-        // top_p or top_k: Haiku 5.5 rejects non-default sampling values.
-        thinking: { type: 'disabled' },
+        // max_tokens; a search answer does not need it (per model, see
+        // claudeThinkingFields). No temperature, top_p or top_k: Haiku 5.5
+        // rejects non-default sampling values.
+        ...claudeThinkingFields(model),
         system: currentDateLine() + ' You MUST search the web thoroughly for current information before answering. Perform MULTIPLE web searches covering different aspects of the question — search for specific brands, products, comparisons, rankings, and recent news separately. For EVERY claim or fact, cite the source immediately after it using markdown link format: [domain.com](full_url). Example: "Google holds 90% market share [mangools.com](https://mangools.com/blog/search-engines/)." NEVER list sources at the end. NEVER use numbered references like [1] or [2]. Always inline the citation right after the statement it supports. Answer directly and comprehensively. NEVER ask clarifying questions, follow-up questions, or ask what the user means. If the query is ambiguous, interpret it broadly and answer all reasonable interpretations. Do not answer from memory alone — always search first.',
         messages: [{ role: 'user', content: query }],
         // max_uses limits how many web searches Claude can perform per call.
@@ -700,6 +737,11 @@ async function searchClaude(query, ctx) {
       err.noRetry = true;
       err.refusal = true;
       throw err;
+    }
+    // A real but TRUNCATED answer (as Gemini's MAX_TOKENS): kept, logged.
+    const claudeTruncated = data.stop_reason === 'max_tokens';
+    if (claudeTruncated) {
+      console.warn(`[claude] answer truncated by max_tokens (${model}): brand/citation extraction may be incomplete`);
     }
 
     // Claude web search response: content blocks include text (with citations),
@@ -759,7 +801,7 @@ async function searchClaude(query, ctx) {
     const fanoutQueries = [...fanoutSet];
     const blockCiteCount = textBlocks.reduce((n, b) => n + (Array.isArray(b.citations) ? b.citations.length : 0), 0);
     console.log(`[claude] model=${model} query_len=${query.length} answer_len=${answer.length} citations=${citations.length} blockCitations=${blockCiteCount} blocks=${textBlocks.length} fanout=${fanoutQueries.length}`);
-    return { answer, citations, fanoutQueries, blocks: textBlocks, modelVariant: model, ...apiSource('anthropic') };
+    return { answer, citations, fanoutQueries, blocks: textBlocks, modelVariant: model, ...(claudeTruncated && { truncated: true }), ...apiSource('anthropic') };
   } finally {
     clearTimeout(timeout);
   }
@@ -800,19 +842,25 @@ const DFS_NO_RESULTS = 40102; // "No Search Results.": nothing to show, not a fa
 // googleMarket() (the market both surfaces are asked in) lives in
 // config/aiTrackerEngines.js (a pure env read); re-exported below.
 
-/** 401xx authentication, 402xx payment and rate limits, 403xx access: the account, not this request. */
+/**
+ * Account and funds codes (auth, verification, paused, access, IP, balance,
+ * cost limit). tracker2-engines review: listed one by one in
+ * llmScraper.classifyCode; the 401xx / 402xx families also hold rate limits
+ * (40202, 40209) and transient vendor errors (40101, 40103, 40107), which a
+ * retry can clear.
+ */
 function dataForSeoAccountCode(code) {
-  const family = Math.floor(code / 100);
-  return family === 401 || family === 402 || family === 403;
+  return llmScraper.classifyCode(code).account;
 }
 
 /**
- * serpai.go taskRejection: a 4xxxx task code outside the account families
- * rejects this request only (for example AI Mode not offered for the market,
- * or an invalid field). It will fail the same way on a retry.
+ * serpai.go taskRejection: a 4xxxx task code that is not an account code and
+ * that a retry cannot clear rejects this request only (for example AI Mode not
+ * offered for the market, or an invalid field).
  */
 function dataForSeoTaskRejection(code) {
-  return code >= 40000 && code < 50000 && !dataForSeoAccountCode(code);
+  const k = llmScraper.classifyCode(code);
+  return code >= 40000 && code < 50000 && !k.account && !k.retryable;
 }
 
 const asList = (v) => (Array.isArray(v) ? v : []);
@@ -1148,9 +1196,11 @@ async function searchScraperApp(engineId, query, ctx, { market: marketIn = null,
 
   // Priority mode (scheduled scans, TRACKER_SCRAPER_MODE_SCHEDULED=priority):
   // the question was queued when the scan started (prefetchScraperTasks, its
-  // cost booked then). Read it by id; any problem (still pending at the
-  // deadline, task error, empty answer) falls through to a live call. Once
-  // per task: a retry of this function goes straight to live.
+  // cost booked then). Read it by id (awaitQueuedAnswer polls through
+  // transient read errors); still pending at the deadline, a failed task or
+  // an empty answer falls through to a live call; "no results" (40102) throws
+  // (asking live would repeat it and pay again; the API fallback may answer).
+  // Once per task: a retry of this function goes straight to live.
   if (queuedTask && queuedTask.id && !queuedTask.consumed) {
     queuedTask.consumed = true;
     const data = await awaitQueuedAnswer(engineId, queuedTask);
@@ -1173,6 +1223,16 @@ async function searchScraperApp(engineId, query, ctx, { market: marketIn = null,
   } catch (err) {
     // A response that came back with an error status was still billed.
     if (err && err.costUsd > 0) book(err.costUsd);
+    // Our timeout fired (150 s, past the vendor's 120 s limit): DataForSEO
+    // most likely finished and billed an answer we never read. Book the list
+    // price as an estimate so the ledger does not miss it.
+    if (err && err.kind === 'timeout') {
+      recordTrackerCost(ctx, {
+        model: SCRAPER_LEDGER_MODEL[engineId], engine: engineId, step: 'search',
+        fees: [vendorFees.feeItem('dataforseo', `llm_scraper_${llmScraper.SE_OF[engineId]}_timeout`, 1, llmScraper.LIVE_LIST_PRICE_USD)],
+        pricing: 'estimate',
+      });
+    }
     if (err && err.account) noteScraperAccountProblem(err);
     throw err;
   }
@@ -1250,7 +1310,11 @@ function envMs(name, fallback, min = 0) {
  * Poll one queued task until its result is in. Every
  * TRACKER_SCRAPER_POLL_MS (default 20 s) until TRACKER_SCRAPER_PRIORITY_WAIT_MS
  * (default 10 min) after posting. Resolves the response, or null (pending at
- * the deadline, or a task error): the caller then asks live.
+ * the deadline, or the task failed): the caller then asks live. A read that
+ * failed for a passing reason (network, HTTP 5xx / 429, unreadable body, rate
+ * limit: err.noRetry false) is polled again until the deadline: the result
+ * is probably there on the next read. Throws the "no results" (40102) task
+ * error: a live call would repeat it and pay again.
  */
 async function awaitQueuedAnswer(engineId, task) {
   const pollMs = envMs('TRACKER_SCRAPER_POLL_MS', 20000, 0);
@@ -1260,8 +1324,17 @@ async function awaitQueuedAnswer(engineId, task) {
     try {
       r = await llmScraper.getTaskAdvanced(engineId, task.id);
     } catch (err) {
-      console.warn(`[${engineId}-app] queued task ${task.id} failed (${err && err.message}); asking live`);
       if (err && err.account) noteScraperAccountProblem(err);
+      if (err && err.kind === 'no_results') {
+        console.warn(`[${engineId}-app] queued task ${task.id}: no results; not asking live`);
+        throw err;
+      }
+      if (err && !err.noRetry && Date.now() + pollMs < deadline) {
+        console.warn(`[${engineId}-app] queued task ${task.id} read failed (${err.message}); polling again`);
+        await new Promise((resolve) => setTimeout(resolve, pollMs));
+        continue;
+      }
+      console.warn(`[${engineId}-app] queued task ${task.id} failed (${err && err.message}); asking live`);
       return null;
     }
     if (r.status === 'ready') return r.data;
@@ -1341,7 +1414,9 @@ function searchGeminiScraper(query, ctx, opts) {
 function noteScraperAccountProblem(err) {
   try {
     const ops = require('./opsAlert');
-    const cause = err.status === 402 || Math.floor(Number(err.code) / 100) === 402 ? 'funds' : 'account';
+    // llmScraper.classifyCode / HTTP status: 'funds' (402, 40200, 40203,
+    // 40210) or 'account'. Rate limits and transient codes never get here.
+    const cause = err.accountCause === 'funds' ? 'funds' : 'account';
     ops.raise({ key: ops.KEYS.TRACKER_SCRAPER || 'tracker.llm-scraper', cause, detail: String(err.message || '').slice(0, 200) });
   } catch { /* best effort */ }
 }
@@ -3372,8 +3447,9 @@ const API_KEY_OF = Object.freeze({ chatgpt: 'CHATGPT_API_KEY', gemini: 'GEMINI_A
  *    is on and the API key is set, the API answers once (its own retry
  *    policy), labelled source 'api' with fallbackFrom 'scraper', within the
  *    platform-wide daily cap (TRACKER_API_FALLBACK_DAILY_CAP). Over the cap
- *    the engine errors for this prompt (not billed; the pair stays due) and
- *    an ops alert opens.
+ *    the engine errors for this prompt (not billed) and an ops alert opens.
+ *    A cap of 0 means no fallback at all (as TRACKER_API_FALLBACK=off): the
+ *    scraper error is the result and no cap alert opens.
  *  - Every other engine, and ChatGPT / Gemini without the scraper: today's
  *    policy, 3 tries with backoff, noRetry errors stop early.
  */
@@ -3388,7 +3464,8 @@ async function searchPlatform(platformId, query, ctx, opts = {}) {
     scraperErr = err;
   }
   const key = API_KEY_OF[platformId];
-  const canFallBack = apiFallbackOn() && !!(key && process.env[key]);
+  // TRACKER_API_FALLBACK_DAILY_CAP=0 is "no fallback", not "always capped".
+  const canFallBack = apiFallbackOn() && fallbackBudget.dailyCap() > 0 && !!(key && process.env[key]);
   console.warn(`[ai-tracker] ${platformId} app answer failed (${scraperErr && scraperErr.message}); ${canFallBack ? 'trying the API' : 'no API fallback'}`);
   if (!canFallBack) throw scraperErr;
   const budget = await fallbackBudget.take(platformId);
@@ -3982,6 +4059,6 @@ module.exports = {
     parseGoogleAiResult, normalizeGoogleAnswer, googleAnswerHasProse, getAvailablePlatforms, platformUnavailableReason,
     // Tracker 2.0 engines lane
     searchPlatform, copyAnswerSource, backupAnalyzerBody, chatgptModel, chatgptFallbackModel, claudeModel, ANALYZER_JSON_SCHEMA,
-    prefetchScraperTasks, stripMarkdownImages,
+    prefetchScraperTasks, stripMarkdownImages, claudeThinkingFields, withRetry,
   },
 };

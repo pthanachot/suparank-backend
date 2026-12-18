@@ -43,6 +43,7 @@ const UsageTracker = require('../models/UsageTracker');
 const UserUsageTracker = require('../models/UserUsageTracker');
 const tierService = require('./tierService');
 const workspaceQuotaService = require('./workspaceQuotaService');
+const freeBundle = require('./freeBundle');
 
 const COUNTER_KEY = 'articlesCreated';
 
@@ -90,6 +91,8 @@ async function _orgRoom(ctx) {
       config = await tierService.getTierConfig('free');
       tier = 'free';
     }
+    // P17: a withheld Free bundle has a Free article allowance of 0.
+    if (tier === 'free') config = await freeBundle.applyToFreeConfig(config, { userId: ctx.userId });
     const limit = config?.maxArticlesPerMonth;
     if (limit == null) return { ok: true };
     const limitType = config?.articleLimitType || 'monthly';

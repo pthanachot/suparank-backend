@@ -31,6 +31,7 @@ const UsageTracker = require('../models/UsageTracker');
 const UserUsageTracker = require('../models/UserUsageTracker');
 const WorkspaceUsageTracker = require('../models/WorkspaceUsageTracker');
 const tierService = require('../services/tierService');
+const freeBundle = require('../services/freeBundle');
 const workspaceQuotaService = require('../services/workspaceQuotaService');
 const creditService = require('../services/creditService');
 const { resolveCredits } = require('../config/creditRules');
@@ -3964,7 +3965,9 @@ const setup = async (req, res) => {
     let selectedPlatforms = validPlatformIds; // default: all
     const orgId = workspace.organizationId;
     if (orgId) {
-      const { config, tier } = await tierService.getOrgTierConfig(orgId);
+      const { config: orgConfig, tier } = await tierService.getOrgTierConfig(orgId);
+      // P17: a withheld Free bundle has a Free tracker prompt allowance of 0.
+      const config = tier === 'free' ? await freeBundle.applyToFreeConfig(orgConfig, { req }) : orgConfig;
 
       // Check monitor count limit (per workspace, tier from org)
       if (config?.maxAiTrackerMonitors != null) {
@@ -5415,7 +5418,9 @@ const createMonitor = async (req, res) => {
     let selectedPlatforms = validPlatformIds; // default: all
     const orgId = workspace.organizationId;
     if (orgId) {
-      const { config, tier } = await tierService.getOrgTierConfig(orgId);
+      const { config: orgConfig, tier } = await tierService.getOrgTierConfig(orgId);
+      // P17: a withheld Free bundle has a Free tracker prompt allowance of 0.
+      const config = tier === 'free' ? await freeBundle.applyToFreeConfig(orgConfig, { req }) : orgConfig;
 
       // Check monitor count limit (per workspace, tier from org)
       if (config?.maxAiTrackerMonitors != null) {
@@ -6532,6 +6537,8 @@ async function checkTrackPromptQuota(req, workspace, tierInfo, count) {
       activeConfig = freeConfig;
       activeTier = 'free';
     }
+    // P17: a withheld Free bundle has a Free tracker prompt allowance of 0.
+    if (activeTier === 'free') activeConfig = await freeBundle.applyToFreeConfig(activeConfig, { req });
 
     let wsQuota = {};
     const wsLimits = await workspaceQuotaService.resolveWorkspacePlanLimits(workspace._id, { organizationId: workspace.organizationId });

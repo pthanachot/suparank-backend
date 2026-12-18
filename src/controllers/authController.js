@@ -35,6 +35,28 @@ const { reserveLoginAttempt, clearLoginFailures } = require('../services/passwor
 const { htmlEscape } = require('../utils/htmlEscape');
 const { isDuplicateKeyError } = require('../utils/mongoErrors');
 const { NAME_MAX } = require('../validators/authValidators');
+// P17 Free abuse controls (px/SPEC.md, K8).
+const { requireTurnstile } = require('../middleware/turnstile');
+const { isDisposableEmail } = require('../config/disposableDomains');
+const freeBundle = require('../services/freeBundle');
+
+/**
+ * P17: the Turnstile bot check, run inline on the paths that only sometimes
+ * create an account (code signup without an invite, a new Google account
+ * without an invite). Resolves true when the request may go on; otherwise the
+ * gate has already answered (403/503).
+ */
+const turnstileSignupGate = requireTurnstile({ mode: 'signup' });
+async function passTurnstile(req, res) {
+  let passed = false;
+  await turnstileSignupGate(req, res, () => { passed = true; });
+  return passed;
+}
+
+const EMAIL_DISPOSABLE_BODY = Object.freeze({
+  error: 'This email address is from a throwaway email service. Please sign up with your work or personal email.',
+  code: 'EMAIL_DISPOSABLE',
+});
 
 // Auto-increment userId
 async function getNextUserId() {
@@ -443,6 +465,8 @@ const emailSignup = async (req, res) => {
       if (!verificationCode) {
         return res.status(400).json({ error: 'Verification code required', code: 'CODE_REQUIRED' });
       }
+      // P17: the bot check before the code is spent (an invite skips both).
+      if (!(await passTurnstile(req, res))) return undefined;
       const check = await consumeCode(email, 'signup', verificationCode);
       if (check.reason === 'daily_limit') return res.status(429).json(CODE_DAILY_LIMIT_BODY);
       if (!check.ok) {
@@ -468,6 +492,8 @@ const emailSignup = async (req, res) => {
       // Which newsletter issue brought this account, when the browser knows.
       // Part of the same insert: no extra round trip, no extra failure mode.
       acquisition: acquisitionOf(req.body),
+      // P17: canonical email, sr_did device id, hashed IP (repeat detection).
+      ...freeBundle.signalsFromRequest(req, email),
     });
     await user.save();
 
@@ -710,6 +736,13 @@ const sendVerificationCode = async (req, res) => {
     if (codeTenant) {
       return res.status(403).json({ ...INVITE_REQUIRED_BODY });
     }
+
+    // P17: no code for a throwaway address, and the bot check before a mail
+    // goes out (the disposable check first, so it never spends a token).
+    if (isDisposableEmail(email)) {
+      return res.status(400).json({ ...EMAIL_DISPOSABLE_BODY });
+    }
+    if (!(await passTurnstile(req, res))) return undefined;
 
     const issued = await issueCode(email, type);
     if (issued.retryAfter) {
@@ -1013,6 +1046,17 @@ const googleAuth = async (req, res) => {
           return res.status(403).json({ ...INVITE_REQUIRED_BODY });
         }
       }
+      // P17: a self-serve Google account (no invite for this address) passes
+      // the disposable check and the bot check before it is created.
+      let platformInvite = null;
+      if (!tenant && inviteToken) {
+        const candidate = await inviteService.findValidInvite(inviteToken).catch(() => null);
+        if (candidate && candidate.email === googleEmail) platformInvite = candidate;
+      }
+      if (!tenant && !platformInvite) {
+        if (isDisposableEmail(googleEmail)) return res.status(400).json({ ...EMAIL_DISPOSABLE_BODY });
+        if (!(await passTurnstile(req, res))) return undefined;
+      }
       isNewUser = true;
       const userId = await getNextUserId();
       user = await User.create({
@@ -1027,8 +1071,10 @@ const googleAuth = async (req, res) => {
         // in from a newsletter click keeps the first touch they were created
         // with; a login is not an acquisition.
         acquisition: acquisitionOf(req.body),
+        // P17: canonical email, sr_did device id, hashed IP (repeat detection).
+        ...freeBundle.signalsFromRequest(req, googleEmail),
       });
-      activeWorkspaceId = await provisionNewAccount(user, { inviteToken, invite: tenantInvite, tenantOrgId });
+      activeWorkspaceId = await provisionNewAccount(user, { inviteToken, invite: tenantInvite || platformInvite, tenantOrgId });
     }
 
     const session = await createSession(req, user, tenantOrgId);

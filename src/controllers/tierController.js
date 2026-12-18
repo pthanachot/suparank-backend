@@ -9,6 +9,7 @@ const Credit = require('../models/Credit');
 const UserCredit = require('../models/UserCredit');
 const UserUsageTracker = require('../models/UserUsageTracker');
 const tierService = require('../services/tierService');
+const freeBundle = require('../services/freeBundle');
 const seatService = require('../services/seatService');
 const systemSettings = require('../services/systemSettingsService');
 const Site = require('../models/Site');
@@ -327,6 +328,11 @@ const getTierInfo = async (req, res) => {
       ? { ...config, aiTrackerRefreshInterval: 'manual' }
       : config;
 
+    // P17: this reader's account got no Free bundle (repeat device or
+    // email). Their Free allowances read 0 and the app shows a trial CTA.
+    const freeBundleWithheld = await freeBundle.isWithheld({ req });
+    if (freeBundleWithheld) freeBundle.zeroWithheldUsage(usage, freeQuotaSlots, tier);
+
     if (redacted) {
       // C12: { redacted: true, tier, features... } with no prices, plan name or
       // org usage. creditBalance is the reader's own sample pool only (the org
@@ -341,6 +347,7 @@ const getTierInfo = async (req, res) => {
         creditCosts,
         creditCostShapes,
         disabledCommands,
+        freeBundleWithheld,
       });
     }
 
@@ -350,6 +357,7 @@ const getTierInfo = async (req, res) => {
       config: planHidden ? redactConfig(servedConfig) : servedConfig,
       usage, creditBalance, freeQuotaSlots,
       creditCosts, creditCostShapes, disabledCommands,
+      freeBundleWithheld,
     });
   } catch (err) {
     // KR-41: Organization.findById('not-an-id') throws a CastError.

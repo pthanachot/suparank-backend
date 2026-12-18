@@ -42,6 +42,7 @@ const UsageTracker = require('../models/UsageTracker');
 const UserUsageTracker = require('../models/UserUsageTracker');
 const costLedger = require('../services/costLedgerService');
 const tierService = require('../services/tierService');
+const freeBundle = require('../services/freeBundle');
 const threadService = require('../services/threadService');
 const { storedCommandReply, withoutEngineVocabulary, runSummaryLine, stoppedRunSummary, unsavedRunLine, TRUNCATED_STOPS, KEPT_EDITS_STOPS } = require('../services/commandRunReply');
 const clientPresenter = require('../services/clientPresenter');
@@ -1124,7 +1125,9 @@ async function checkArticleAllowance(req, content) {
     || null;
   if (!orgId) return { isFirstGen, slotPending, coveredRetry, blocked: false, quotaCtx: null };
 
-  const { tier, config } = await tierService.getOrgTierConfig(orgId);
+  const { tier, config: orgConfig } = await tierService.getOrgTierConfig(orgId);
+  // P17: a withheld Free bundle has a Free article allowance of 0.
+  const config = tier === 'free' ? await freeBundle.applyToFreeConfig(orgConfig, { req }) : orgConfig;
   const limit = config?.maxArticlesPerMonth;
   const limitType = config?.articleLimitType || 'monthly';
   const period = tierService.getPeriod(limitType);

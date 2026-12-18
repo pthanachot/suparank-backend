@@ -66,6 +66,9 @@ function configStatus() {
     // AI Visits (aiv/SPEC.md D18): false while the kill switch
     // AI_VISITS_INGEST=off makes the public ingest answer 503.
     aiVisitsIngestEnabled: String(process.env.AI_VISITS_INGEST || '').trim().toLowerCase() !== 'off',
+    // P17 (K8): the Turnstile bot check. Unset in production = signup runs
+    // without it and the three paid free tools answer 503 (paused).
+    turnstileConfigured: present('TURNSTILE_SECRET_KEY'),
   };
 }
 

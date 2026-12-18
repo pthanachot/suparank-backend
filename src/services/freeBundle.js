@@ -27,7 +27,8 @@
  * Deleted accounts (services/accountDeletion.js) keep no readable address:
  * the plain emailCanonical and the IP hash are removed and an HMAC of the
  * canonical address (emailCanonicalHash) is kept, with the device id, so a
- * delete-and-sign-up-again still gets no second bundle.
+ * delete-and-sign-up-again still gets no second bundle. Both go 12 months
+ * after deletion (Privacy page; accountDeletion.purgeExpiredDeletedAccountSignals).
  */
 
 const crypto = require('crypto');

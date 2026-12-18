@@ -422,12 +422,46 @@ describe('account deletion keeps a hash, not the address', () => {
     assert.equal(gone.emailCanonicalHash, freeBundle.hashCanonicalEmail('delme@gmail.com'));
     assert.equal(gone.signupDeviceId, DEVICE_A, 'the random device id stays (abuse signal)');
     assert.ok(!JSON.stringify(gone).toLowerCase().includes('delme'), 'no readable address left');
+    assert.ok(gone.deletedAt instanceof Date, 'the 12-month clock starts');
 
     // Same mailbox, other device: recognised through the hash.
     assert.equal((await signup('delme@gmail.com', { device: DEVICE_B })).status, 201);
     const again = await userBy('delme@gmail.com');
     assert.equal(again.freeBundleWithheld, true);
     assert.equal(again.freeBundleWithheldReason, 'email');
+  });
+
+  it('12 months after deletion the hash and device id are gone, and a new signup gets the Free bundle', async () => {
+    assert.equal((await signup('year.later@gmail.com', { device: DEVICE_A })).status, 201);
+    const before = await userBy('year.later@gmail.com');
+    await accountDeletion.finalizeAccountDeletion(before, { notify: false });
+    const deletedAt = (await User.findById(before._id).lean()).deletedAt;
+
+    // A second pass over the deleted row keeps the first deletion time.
+    await accountDeletion.finalizeAccountDeletion(await User.findById(before._id).lean(), { notify: false });
+    const twice = await User.findById(before._id).lean();
+    assert.equal(twice.deletedAt.getTime(), deletedAt.getTime());
+    assert.equal(twice.emailCanonicalHash, freeBundle.hashCanonicalEmail('yearlater@gmail.com'));
+
+    // One day short of 12 months: kept.
+    const almost = new Date(deletedAt);
+    almost.setUTCMonth(almost.getUTCMonth() + 12);
+    almost.setUTCDate(almost.getUTCDate() - 1);
+    assert.equal((await accountDeletion.purgeExpiredDeletedAccountSignals({ now: almost })).purged, 0);
+
+    const yearOn = new Date(deletedAt);
+    yearOn.setUTCMonth(yearOn.getUTCMonth() + 12);
+    assert.equal((await accountDeletion.purgeExpiredDeletedAccountSignals({ now: yearOn })).purged, 1);
+    const purged = await User.findById(before._id).lean();
+    assert.equal(purged.emailCanonicalHash, undefined);
+    assert.equal(purged.signupDeviceId, undefined);
+    assert.equal(purged.status, 'deleted');
+
+    // Same mailbox and device: nothing left to match, so the bundle is given.
+    assert.equal((await signup('yearlater@gmail.com', { device: DEVICE_A })).status, 201);
+    const fresh = await userBy('yearlater@gmail.com');
+    assert.equal(fresh.freeBundleWithheld, false);
+    assert.equal((await sampleOf(fresh))?.freeCredits, FREE_SAMPLE_POOL_CREDITS);
   });
 });
 

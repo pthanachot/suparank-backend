@@ -913,6 +913,23 @@ cron.schedule('10 4 * * *', async () => {
   }
 }, { timezone: 'Etc/UTC' });
 
+// ─── Privacy retention: repeat-signup signals on deleted accounts ───────────
+// The Privacy page promises that a deleted account's email HMAC and signup
+// device id (P17, services/freeBundle.js) are kept 12 months, then removed.
+// One idempotent updateMany (accountDeletion.purgeExpiredDeletedAccountSignals),
+// so every replica may run it. 04:25 UTC, after the thread prune.
+cron.schedule('25 4 * * *', async () => {
+  if (require('mongoose').connection.readyState !== 1) return;
+  try {
+    const r = await require('./services/accountDeletion').purgeExpiredDeletedAccountSignals();
+    if (r.purged > 0) {
+      console.log(`[cron] deleted-account signals: removed from ${r.purged} account(s) deleted on or before ${r.cutoff.toISOString()}`);
+    }
+  } catch (err) {
+    console.error('[cron] deleted-account signal cleanup failed:', err.message);
+  }
+}, { timezone: 'Etc/UTC' });
+
 // ─── Wave 0 (§3.6): nightly observation rollups ────────────────────────────
 // ObservationEvent TTLs at 90d and AuditLog at 180d; per-day aggregates
 // (event × org × workspace) are folded into the no-TTL ObservationDailyRollup

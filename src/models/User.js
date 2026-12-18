@@ -134,7 +134,11 @@ const userSchema = new mongoose.Schema(
     emailCanonical: { type: String, default: undefined },
     // Only on a DELETED account: HMAC of the canonical address, kept instead
     // of the plain one so a repeat signup is still recognised (freeBundle.js).
+    // Removed with signupDeviceId 12 months after deletedAt (Privacy page;
+    // accountDeletion.purgeExpiredDeletedAccountSignals, daily cron).
     emailCanonicalHash: { type: String, default: undefined },
+    // When the account was deleted (accountDeletion.finalizeAccountDeletion).
+    deletedAt: { type: Date, default: undefined },
     // The browser's first-party `sr_did` cookie at signup (a random id).
     signupDeviceId: { type: String, default: undefined },
     // HMAC-SHA256 of the signup IP (never the IP itself). Stored for review,

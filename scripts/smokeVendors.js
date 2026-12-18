@@ -154,6 +154,25 @@ const PROBES = [
       return null;
     },
   },
+  // Tracker 2.0 (T4): ChatGPT and Gemini app answers through the DataForSEO
+  // LLM Scraper (live, about $0.004 each). Skipped when the scraper is off for
+  // the engine (TRACKER_SCRAPER_ENGINES). An app answer may cite nothing
+  // (ChatGPT without force_web_search), so zero citations is not drift here;
+  // an empty answer or a lost `sources` list is.
+  ...['chatgpt', 'gemini'].map((id) => ({
+    id: `${id}_app`,
+    key: ['DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD'],
+    off: () => !require(path.join(__dirname, '../src/config/aiTrackerEngines')).scraperEngines().includes(id),
+    offReason: `TRACKER_SCRAPER_ENGINES leaves ${id} out`,
+    run: () => (id === 'chatgpt' ? engine.searchChatGPTScraper : engine.searchGeminiScraper)(QUERY, null),
+    verify: (r) => {
+      if (!r?.answer?.trim()) return 'empty answer (markdown moved?)';
+      if (r.source !== 'app') return `source is ${r.source}, not app`;
+      if (!Array.isArray(r.sources)) return 'sources not an array';
+      if (!r.vendorModel) return 'no model in the result (result.model moved?)';
+      return null;
+    },
+  })),
   {
     id: 'analyzer(kimi)',
     key: 'OPENROUTER_API_KEY',
@@ -322,7 +341,7 @@ function probeSkipReason(probe) {
   const needed = Array.isArray(probe.key) ? probe.key : [probe.key];
   const missing = needed.filter((k) => !process.env[k]);
   if (missing.length) return `${missing.join(', ')} not set`;
-  if (typeof probe.off === 'function' && probe.off()) return 'TRACKER_GOOGLE_ENGINES is off';
+  if (typeof probe.off === 'function' && probe.off()) return probe.offReason || 'TRACKER_GOOGLE_ENGINES is off';
   return '';
 }
 

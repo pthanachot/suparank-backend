@@ -114,9 +114,13 @@ describe('ChatGPT two-API ladder', () => {
     assert.equal(p.mentioned, true);
     const chatgptCalls = vendorMock.calls.filter((c) => c.vendor === 'chatgpt');
     assert.equal(chatgptCalls.length, 2, 'primary + fallback model');
-    assert.deepEqual(chatgptCalls.map((c) => JSON.parse(c.body).model), ['gpt-4o-mini', 'gpt-4.1-mini']);
+    // Tracker 2.0 (T4, R11): gpt-6-luna, then gpt-5.6-luna (gpt-4o-mini and
+    // gpt-4.1-mini shut down 2027-01-14).
+    assert.deepEqual(chatgptCalls.map((c) => JSON.parse(c.body).model), ['gpt-6-luna', 'gpt-5.6-luna']);
     assert.ok(chatgptCalls.every((c) => c.url.includes('/v1/responses')), 'both rungs use the Responses API');
-    assert.equal(p.modelVariant, 'gpt-4.1-mini-responses-fallback');
+    assert.equal(p.modelVariant, 'gpt-5.6-luna-responses-fallback');
+    assert.equal(p.source, 'api');
+    assert.equal(p.provider, 'openai_responses');
     await ledger.assertConservation(beforeBal, orgId, { settled: 5, label: 'ladder' });
   });
 

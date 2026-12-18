@@ -68,6 +68,52 @@ const platformResultSchema = new mongoose.Schema({
     }],
     default: undefined,
   },
+  // ── Tracker 2.0 (T4, tracker2-engines lane): where the answer came from ──
+  // All optional and absent on older scans (readers treat a missing `source`
+  // as 'api': every older answer came from an API).
+  // 'app' = what a person sees (ChatGPT / Gemini apps through the DataForSEO
+  // LLM Scraper, Google AI Overviews / AI Mode); 'api' = the vendor API
+  // (Claude, Perplexity, and any ChatGPT / Gemini API fallback answer).
+  source: { type: String, enum: ['app', 'api', null], default: undefined },
+  // dataforseo_llm_scraper | dataforseo_serp | openai_responses | gemini_api | anthropic | perplexity
+  provider: { type: String, default: undefined },
+  // When the vendor produced the answer (the scraper's datetime, else the
+  // time the response came back).
+  answeredAt: { type: Date, default: undefined },
+  // 'scraper' when the app answer failed and the engine's API answered instead.
+  fallbackFrom: { type: String, enum: ['scraper', null], default: undefined },
+  // Compact evidence: the pages the answer cited (max 30, snippet max 300).
+  sources: {
+    type: [{
+      _id: false,
+      url: { type: String, required: true },
+      domain: { type: String, default: null },
+      title: { type: String, default: null },
+      snippet: { type: String, default: null },
+      sourceName: { type: String, default: null },
+      publicationDate: { type: Date, default: null },
+    }],
+    default: undefined,
+  },
+  // ChatGPT app: how many pages it read (search_results), cited or not.
+  searchResultsCount: { type: Number, default: undefined },
+  // ChatGPT app: the brands the app itself marked (title, category).
+  brandEntities: {
+    type: [{ _id: false, title: { type: String, required: true }, category: { type: String, default: null } }],
+    default: undefined,
+  },
+  checkUrl: { type: String, default: undefined },
+  // The scraper's own model name ("gpt-4o", "Fast"); modelVariant stays ours.
+  vendorModel: { type: String, default: undefined },
+  // The DataForSEO market the answer was read in (app and Google answers).
+  market: {
+    type: new mongoose.Schema({
+      locationCode: { type: Number },
+      languageCode: { type: String },
+      label: { type: String },
+    }, { _id: false }),
+    default: undefined,
+  },
 }, { _id: false });
 
 const promptResultSchema = new mongoose.Schema({

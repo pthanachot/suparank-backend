@@ -1,0 +1,11 @@
+{
+  "_fixture": "SYNTHETIC. Anthropic Messages API, HTTP 200 with stop_reason \"refusal\" (Claude Haiku 5.5 safety classifiers decline a request this way; docs: Stop reasons and fallback). Shape hand-made; the content array is empty and usage shows one billed web search.",
+  "id": "msg_synthetic_refusal",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-haiku-5-5",
+  "content": [],
+  "stop_reason": "refusal",
+  "stop_sequence": null,
+  "usage": { "input_tokens": 180, "output_tokens": 0, "server_tool_use": { "web_search_requests": 1 } }
+}

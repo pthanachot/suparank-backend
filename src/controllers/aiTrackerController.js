@@ -782,6 +782,8 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
         // Which model answered (M13 label) and whether only the regex fallback
         // read the answer (gate C L-1: these came only from the history route).
         ...(pl.modelVariant ? { modelVariant: pl.modelVariant } : {}),
+        // Tracker 2.0 (T4): App / API label, provider, answered time, market.
+        ...require('../services/aiTrackerAnswerSource').answerSourceFields(pl),
         ...(pl.analysisDegraded ? { analysisDegraded: true } : {}),
         ...(pl.rankMethod ? { rankMethod: pl.rankMethod } : {}),
         // F11-02: surface the fallback-mode signal so UI can disambiguate
@@ -4027,6 +4029,38 @@ Examples for suparank.com (SEO/AI visibility tool):
         }));
     };
 
+    // Tracker 2.0 (T4, R11): gpt-6-luna (TRACKER_OPENAI_UTILITY_MODEL
+    // overrides); gpt-4o-mini shuts down 2027-01-14. Reasoning models take no
+    // temperature; JSON through Structured Outputs (the model pages list it,
+    // not JSON mode). A non-reasoning override keeps json_object.
+    const scanEngine = require('../services/aiTrackerScanEngine');
+    const suggestModel = scanEngine.openAiUtilityModel();
+    const suggestReasoning = scanEngine.isOpenAiReasoningModel(suggestModel);
+    const suggestSchema = {
+      name: 'prompt_suggestions',
+      strict: true,
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['suggestions'],
+        properties: {
+          suggestions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['prompt', 'category', 'reason'],
+              properties: {
+                prompt: { type: 'string' },
+                category: { type: 'string', enum: ['brand', 'feature', 'comparison', 'industry'] },
+                reason: { type: 'string' },
+              },
+            },
+          },
+        },
+      },
+    };
+
     // Primary: Responses API with web_search (can look up unknown domains)
     let valid = [];
     const controller = new AbortController();
@@ -4039,11 +4073,13 @@ Examples for suparank.com (SEO/AI visibility tool):
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          model: 'gpt-4o-mini',
+          model: suggestModel,
           instructions: suggestSystemPrompt,
           input: `Domain: ${domainTrimmed}`,
           tools: [{ type: 'web_search', search_context_size: 'low' }],
-          text: { format: { type: 'json_object' } },
+          // Web search needs some reasoning: "low" (as the tracker's ChatGPT engine).
+          ...(suggestReasoning && { reasoning: { effort: scanEngine.openAiReasoningEffort(suggestModel, 'low') } }),
+          text: { format: suggestReasoning ? { type: 'json_schema', ...suggestSchema } : { type: 'json_object' } },
           store: false,
         }),
         signal: controller.signal,
@@ -4052,7 +4088,7 @@ Examples for suparank.com (SEO/AI visibility tool):
       if (response.ok) {
         const data = await response.json();
         // Pricing launch (T5): book prompt research (tokens + web search fees).
-        require('../services/vendorCostLedger').recordPromptResearch(req, { api: 'responses', model: 'gpt-4o-mini', data });
+        require('../services/vendorCostLedger').recordPromptResearch(req, { api: 'responses', model: suggestModel, data });
         // Extract text content from Responses API output
         let content = '';
         for (const item of (data.output || [])) {
@@ -4088,19 +4124,26 @@ Examples for suparank.com (SEO/AI visibility tool):
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
-            model: 'gpt-4o-mini',
+            model: suggestModel,
             messages: [
               { role: 'system', content: suggestSystemPrompt },
               { role: 'user', content: `Domain: ${domainTrimmed}` },
             ],
-            response_format: { type: 'json_object' },
+            // Tracker 2.0: reasoning off, max_completion_tokens, Structured Outputs.
+            ...(suggestReasoning
+              ? {
+                reasoning_effort: scanEngine.openAiReasoningEffort(suggestModel, 'none'),
+                max_completion_tokens: 2048,
+                response_format: { type: 'json_schema', json_schema: suggestSchema },
+              }
+              : { response_format: { type: 'json_object' } }),
           }),
           signal: controller2.signal,
         });
 
         if (response.ok) {
           const data = await response.json();
-          require('../services/vendorCostLedger').recordPromptResearch(req, { api: 'chat', model: 'gpt-4o-mini', data }); // Pricing launch (T5)
+          require('../services/vendorCostLedger').recordPromptResearch(req, { api: 'chat', model: suggestModel, data }); // Pricing launch (T5)
           const content = data.choices?.[0]?.message?.content;
           if (content) {
             try {
@@ -6573,6 +6616,8 @@ const getScanDetails = async (req, res) => {
         noAnswer: !!pl.noAnswer,
         fanoutQueries: pl.fanoutQueries || [],
         ...(pl.modelVariant ? { modelVariant: pl.modelVariant } : {}),
+        // Tracker 2.0 (T4): source label plus the compact evidence (sources).
+        ...require('../services/aiTrackerAnswerSource').answerSourceFields(pl, { evidence: true }),
         // F11-02: see buildDashboardResponse for rationale.
         ...(pl.fanoutUnavailable ? { fanoutUnavailable: true } : {}),
         ...(pl.analysisDegraded ? { analysisDegraded: true } : {}),
@@ -6802,6 +6847,8 @@ const getPromptHistory = async (req, res) => {
           noAnswer: !!pl.noAnswer,
           analysisDegraded: !!pl.analysisDegraded,
           modelVariant: pl.modelVariant || null,
+          // Tracker 2.0 (T4): source label plus the compact evidence (sources).
+          ...require('../services/aiTrackerAnswerSource').answerSourceFields(pl, { evidence: true }),
           // Served on the dashboard and scan details already; the answer
           // view reads them here too (place badges need text-order ranks).
           ...(pl.rankMethod ? { rankMethod: pl.rankMethod } : {}),

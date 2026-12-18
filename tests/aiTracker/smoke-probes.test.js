@@ -39,6 +39,8 @@ describe('smoke probes — the surface is complete', () => {
     assert.deepEqual(ids, [
       'ai_mode', 'ai_overview', 'analyzer(kimi)', 'chatgpt', 'claude', 'dataforseo',
       'dataforseo-location-codes', 'gemini', 'perplexity', 'serper',
+      // Tracker 2.0 (T4): ChatGPT / Gemini app answers (DataForSEO LLM Scraper).
+      'chatgpt_app', 'gemini_app',
     ].sort());
   });
 
@@ -107,6 +109,39 @@ describe('Google surface probes treat a silent noAnswer as drift', () => {
   it('both need the DataForSEO login and password', () => {
     for (const id of ['ai_mode', 'ai_overview']) {
       assert.deepEqual(byId(id).key, ['DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD'], id);
+    }
+  });
+});
+
+// Tracker 2.0 (T4): the app answers through the DataForSEO LLM Scraper.
+describe('app answer probes (chatgpt_app, gemini_app)', () => {
+  const { probeSkipReason } = require('../../scripts/smokeVendors');
+  const app = { answer: goodAnswer, citations: [], sources: [], source: 'app', vendorModel: 'gpt-4o' };
+
+  it('a healthy app answer passes, even with no citations (the app may cite nothing)', () => {
+    for (const id of ['chatgpt_app', 'gemini_app']) assert.equal(byId(id).verify(app), null, id);
+  });
+
+  it('flags an empty answer, a non-app source, a lost sources list or model', () => {
+    const p = byId('chatgpt_app');
+    assert.match(p.verify({ ...app, answer: '' }), /empty/);
+    assert.match(p.verify({ ...app, source: 'api' }), /not app/);
+    assert.match(p.verify({ ...app, sources: undefined }), /sources/);
+    assert.match(p.verify({ ...app, vendorModel: null }), /model/);
+  });
+
+  it('skips when the scraper is off for the engine, with its own reason', () => {
+    const saved = { l: process.env.DATAFORSEO_LOGIN, p: process.env.DATAFORSEO_PASSWORD, s: process.env.TRACKER_SCRAPER_ENGINES };
+    try {
+      process.env.DATAFORSEO_LOGIN = 'x';
+      process.env.DATAFORSEO_PASSWORD = 'y';
+      process.env.TRACKER_SCRAPER_ENGINES = 'gemini';
+      assert.match(probeSkipReason(byId('chatgpt_app')), /TRACKER_SCRAPER_ENGINES leaves chatgpt out/);
+      assert.equal(probeSkipReason(byId('gemini_app')), '');
+    } finally {
+      for (const [k, v] of [['DATAFORSEO_LOGIN', saved.l], ['DATAFORSEO_PASSWORD', saved.p], ['TRACKER_SCRAPER_ENGINES', saved.s]]) {
+        if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      }
     }
   });
 });

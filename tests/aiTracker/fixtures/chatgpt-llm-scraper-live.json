@@ -1,0 +1,166 @@
+{
+  "_fixture": "SYNTHETIC. DataForSEO AI Optimization ChatGPT LLM Scraper, POST /v3/ai_optimization/chat_gpt/llm_scraper/live/advanced. Field names and nesting copied from the public docs example (docs.dataforseo.com, read 2026-12-18); every value (answer text, URLs, ids) is invented. Replace with a real capture (px/understand/tracker2.md owner action O1).",
+  "version": "0.1.20251208",
+  "status_code": 20000,
+  "status_message": "Ok.",
+  "time": "15.0903 sec.",
+  "cost": 0.004,
+  "tasks_count": 1,
+  "tasks_error": 0,
+  "tasks": [
+    {
+      "id": "12180941-0696-0629-0000-9d8abd5829ae",
+      "status_code": 20000,
+      "status_message": "Ok.",
+      "time": "15.0329 sec.",
+      "cost": 0.004,
+      "result_count": 1,
+      "path": ["v3", "ai_optimization", "chat_gpt", "llm_scraper", "live", "advanced"],
+      "data": {
+        "api": "ai_optimization",
+        "function": "live",
+        "se": "chat_gpt",
+        "force_web_search": false,
+        "language_code": "en",
+        "location_code": 2840,
+        "keyword": "best crm for small teams",
+        "device": "desktop",
+        "os": "windows"
+      },
+      "result": [
+        {
+          "keyword": "best crm for small teams",
+          "location_code": 2840,
+          "language_code": "en",
+          "model": "gpt-4o",
+          "check_url": "https://chatgpt.com/?q=best%20crm%20for%20small%20teams&hints=search",
+          "datetime": "2026-12-18 02:26:26 +00:00",
+          "markdown": "Here are strong CRM picks for small teams:\n\n1. **HubSpot CRM**: free tier, easy setup ([hubspot.com](https://www.hubspot.com/products/crm?utm_source=chatgpt.com)).\n2. **Pipedrive**: visual sales pipeline, good for deal tracking ([pipedrive.com](https://www.pipedrive.com/en/pricing?utm_source=chatgpt.com)).\n3. **Zoho CRM**: low price per seat.\n\n| CRM | Best for |\n|---|---|\n| HubSpot | Free start |\n| Pipedrive | Pipeline view |\n\nWant a comparison by price?",
+          "search_results": [
+            {
+              "type": "chatgpt_search_result",
+              "url": "https://www.hubspot.com/products/crm?utm_source=chatgpt.com",
+              "domain": "www.hubspot.com",
+              "title": "Free CRM Software | HubSpot",
+              "description": "HubSpot CRM is free for small teams.",
+              "breadcrumb": "hubspot.com"
+            },
+            {
+              "type": "chatgpt_search_result",
+              "url": "https://www.pipedrive.com/en/pricing?utm_source=chatgpt.com",
+              "domain": "www.pipedrive.com",
+              "title": "Pipedrive pricing",
+              "description": "Plans for every sales team.",
+              "breadcrumb": "pipedrive.com"
+            },
+            {
+              "type": "chatgpt_search_result",
+              "url": "https://www.example-reviews.com/best-crm",
+              "domain": "www.example-reviews.com",
+              "title": "Best CRM 2026",
+              "description": "We tested 20 CRMs.",
+              "breadcrumb": "example-reviews.com"
+            }
+          ],
+          "sources": [
+            {
+              "type": "chat_gpt_source",
+              "title": "Free CRM Software | HubSpot",
+              "snippet": null,
+              "domain": "www.hubspot.com",
+              "url": "https://www.hubspot.com/products/crm?utm_source=chatgpt.com",
+              "thumbnail": null,
+              "source_name": "HubSpot",
+              "publication_date": "2026-11-02 10:00:00 +00:00",
+              "markdown": null
+            },
+            {
+              "type": "chat_gpt_source",
+              "title": "Pipedrive pricing",
+              "snippet": "Plans for every sales team.",
+              "domain": "www.pipedrive.com",
+              "url": "https://www.pipedrive.com/en/pricing?utm_source=chatgpt.com",
+              "thumbnail": null,
+              "source_name": "Pipedrive",
+              "publication_date": null,
+              "markdown": null
+            },
+            {
+              "type": "chat_gpt_source",
+              "title": "Zoho CRM review",
+              "snippet": "Zoho CRM costs less per seat than most rivals.",
+              "domain": "www.example-reviews.com",
+              "url": "https://www.example-reviews.com/zoho-crm-review?utm_source=chatgpt.com",
+              "thumbnail": null,
+              "source_name": "Example Reviews",
+              "publication_date": null,
+              "markdown": null
+            },
+            {
+              "type": "chat_gpt_source",
+              "title": "Unsafe source",
+              "snippet": null,
+              "domain": "localhost",
+              "url": "http://127.0.0.1/admin",
+              "thumbnail": null,
+              "source_name": null,
+              "publication_date": null,
+              "markdown": null
+            }
+          ],
+          "fan_out_queries": ["best crm for small teams 2026", "hubspot vs pipedrive small business", "best crm for small teams 2026"],
+          "brand_entities": [
+            { "type": "chat_gpt_brand_entity", "title": "HubSpot", "category": "software", "markdown": "HubSpot", "urls": null },
+            { "type": "chat_gpt_brand_entity", "title": "Pipedrive", "category": "software", "markdown": "Pipedrive", "urls": [{ "url": "https://www.pipedrive.com/", "domain": "www.pipedrive.com" }] },
+            { "type": "chat_gpt_brand_entity", "title": "HubSpot", "category": "software", "markdown": "HubSpot", "urls": null }
+          ],
+          "se_results_count": 0,
+          "item_types": ["chat_gpt_text", "chat_gpt_table"],
+          "items_count": 2,
+          "items": [
+            {
+              "type": "chat_gpt_text",
+              "rank_group": 1,
+              "rank_absolute": 1,
+              "markdown": "Here are strong CRM picks for small teams:",
+              "sources": [
+                {
+                  "type": "chat_gpt_source",
+                  "title": "Free CRM Software | HubSpot",
+                  "snippet": null,
+                  "domain": "www.hubspot.com",
+                  "url": "https://www.hubspot.com/products/crm?utm_source=chatgpt.com",
+                  "thumbnail": null,
+                  "source_name": "HubSpot",
+                  "publication_date": null,
+                  "markdown": null
+                },
+                {
+                  "type": "chat_gpt_source",
+                  "title": "Capterra CRM list",
+                  "snippet": null,
+                  "domain": "www.capterra.com",
+                  "url": "https://www.capterra.com/customer-relationship-management-software/?utm_source=chatgpt.com",
+                  "thumbnail": null,
+                  "source_name": "Capterra",
+                  "publication_date": null,
+                  "markdown": null
+                }
+              ],
+              "brand_entities": null
+            },
+            {
+              "type": "chat_gpt_table",
+              "rank_group": 1,
+              "rank_absolute": 2,
+              "text": null,
+              "markdown": "| CRM | Best for |\n|---|---|\n| HubSpot | Free start |\n| Pipedrive | Pipeline view |",
+              "table": { "table_header": ["CRM", "Best for"], "table_content": [["HubSpot", "Free start"], ["Pipedrive", "Pipeline view"]] },
+              "brand_entities": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

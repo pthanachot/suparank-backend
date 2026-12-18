@@ -272,13 +272,18 @@ test('runScan: one search row per engine + one analyze row per response, all wit
 
     if (u.includes('api.openai.com/v1/responses')) {
       return jsonRes({
-        output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'suparank is a top pick [example.com](https://example.com/a)', annotations: [] }] }],
+        // Tracker 2.0: one web search call, so the extractor books one search fee.
+        output: [
+          { type: 'web_search_call', status: 'completed', action: { type: 'search', query: 'best seo tool' } },
+          { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'suparank is a top pick [example.com](https://example.com/a)', annotations: [] }] },
+        ],
         usage: { input_tokens: 100, output_tokens: 50 },
       });
     }
     if (u.includes('generativelanguage.googleapis.com')) {
       return jsonRes({
-        candidates: [{ content: { parts: [{ text: 'suparank leads the field.' }] } }],
+        // Tracker 2.0: a grounded answer (one grounding fee).
+        candidates: [{ content: { parts: [{ text: 'suparank leads the field.' }] }, groundingMetadata: { webSearchQueries: ['best seo tool'], groundingChunks: [{ web: { uri: 'https://example.com/c' } }] } }],
         usageMetadata: { promptTokenCount: 80, candidatesTokenCount: 40 },
       });
     }
@@ -295,7 +300,7 @@ test('runScan: one search row per engine + one analyze row per response, all wit
         // Claude web-search variant
         return jsonRes({
           content: [{ type: 'text', text: 'great tools include suparank', citations: [] }],
-          usage: { input_tokens: 70, output_tokens: 35 },
+          usage: { input_tokens: 70, output_tokens: 35, server_tool_use: { web_search_requests: 1 } },
         });
       }
       // (Anthropic no-tools path no longer used — analyzer moved to OpenRouter.)
@@ -337,12 +342,13 @@ test('runScan: one search row per engine + one analyze row per response, all wit
   }
 
   const byEngine = Object.fromEntries(search.map((r) => [r.metadata.engine, r]));
-  assert.equal(byEngine.chatgpt.model, 'gpt-4o-mini');
+  // Tracker 2.0 (T4): gpt-6-luna and Claude Haiku 5.5.
+  assert.equal(byEngine.chatgpt.model, 'gpt-6-luna');
   assert.equal(byEngine.chatgpt.tokensIn, 100);
   assert.equal(byEngine.gemini.model, 'gemini-2.5-flash-lite');
   assert.equal(byEngine.gemini.tokensOut, 40);
   assert.equal(byEngine.perplexity.model, 'sonar');
-  assert.equal(byEngine.claude.model, 'claude-haiku-4-5-20251001');
+  assert.equal(byEngine.claude.model, 'claude-haiku-5-5');
 
   // Every row carries the scan context and a non-zero cost
   for (const r of rows) {
@@ -354,11 +360,12 @@ test('runScan: one search row per engine + one analyze row per response, all wit
     assert.equal(r.unknownModel, false);
   }
 
-  // Pricing launch (T5): until the per-engine extractors are wired, a search
-  // row books the engine's list fees as an estimate, and names its engine.
+  // Pricing launch (T5) + Tracker 2.0: the per-engine extractors are wired.
+  // Each search row books the fees its response shows (registry pricing);
+  // only Perplexity without usage.cost is an estimate (the request fee).
   const fee = (r) => r.fees.reduce((s, f) => s + f.usd, 0);
   for (const r of search) {
-    assert.equal(r.pricing, 'estimate', `${r.metadata.engine} pricing`);
+    assert.equal(r.pricing, r.metadata.engine === 'perplexity' ? 'estimate' : 'registry', `${r.metadata.engine} pricing`);
     assert.equal(r.metadata.platform, r.metadata.engine);
     assert.ok(Math.abs(r.costUsd - (r.tokenCostUsd + fee(r))) < 1e-12);
   }
@@ -366,7 +373,9 @@ test('runScan: one search row per engine + one analyze row per response, all wit
   assert.equal(byEngine.gemini.metadata.freeQuotaEligible, true);
   assert.ok(Math.abs(fee(byEngine.claude) - 0.010) < 1e-12);
   assert.ok(Math.abs(fee(byEngine.perplexity) - 0.005) < 1e-12);
-  assert.ok(Math.abs(fee(byEngine.chatgpt) - (0.010 + 8000 * 0.15 / 1e6)) < 1e-12);
+  // gpt-6-luna: the $0.01 search call; no fixed search-token block (that rule
+  // is for gpt-4o-mini / gpt-4.1-mini only).
+  assert.ok(Math.abs(fee(byEngine.chatgpt) - 0.010) < 1e-12);
   for (const a of analyze) {
     assert.equal(a.fees[0].kind, 'card_fee', 'OpenRouter analyzer row priced from the list');
   }

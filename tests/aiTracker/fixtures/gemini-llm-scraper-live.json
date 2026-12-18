@@ -1,0 +1,90 @@
+{
+  "_fixture": "SYNTHETIC. DataForSEO AI Optimization Gemini LLM Scraper, POST /v3/ai_optimization/gemini/llm_scraper/live/advanced. Field names and nesting copied from the public docs example (docs.dataforseo.com, read 2026-12-18: model \"Fast\", sources of type gemini_source, items gemini_text / gemini_table, no fan_out_queries / search_results / brand_entities / check_url); every value is invented. Replace with a real capture (px/understand/tracker2.md owner action O1).",
+  "version": "0.1.20260218",
+  "status_code": 20000,
+  "status_message": "Ok.",
+  "time": "27.1013 sec.",
+  "cost": 0.004,
+  "tasks_count": 1,
+  "tasks_error": 0,
+  "tasks": [
+    {
+      "id": "12181522-1535-0629-0000-6d7325b7b32c",
+      "status_code": 20000,
+      "status_message": "Ok.",
+      "time": "27.0670 sec.",
+      "cost": 0.004,
+      "result_count": 1,
+      "path": ["v3", "ai_optimization", "gemini", "llm_scraper", "live", "advanced"],
+      "data": {
+        "api": "ai_optimization",
+        "function": "live",
+        "se": "gemini",
+        "language_code": "en",
+        "location_code": 2840,
+        "keyword": "best crm for small teams",
+        "device": "desktop",
+        "os": "windows"
+      },
+      "result": [
+        {
+          "keyword": "best crm for small teams",
+          "location_code": 2840,
+          "language_code": "en",
+          "model": "Fast",
+          "datetime": "2026-12-18 02:30:00 +00:00",
+          "markdown": "For a small team, **Zoho CRM** and **HubSpot** are the usual first picks. Freshsales is a cheaper option [1](https://www.freshworks.com/crm/sales/).",
+          "sources": [
+            {
+              "type": "gemini_source",
+              "title": "Freshsales CRM",
+              "snippet": "Freshsales is the sales CRM from Freshworks.",
+              "domain": "www.freshworks.com",
+              "url": "https://www.freshworks.com/crm/sales/",
+              "thumbnail": "https://www.freshworks.com/thumb.png",
+              "source_name": "Freshworks",
+              "publication_date": null,
+              "markdown": "Freshsales is the sales CRM from Freshworks."
+            },
+            {
+              "type": "gemini_source",
+              "title": "Zoho CRM",
+              "snippet": "Zoho CRM for small business.",
+              "domain": "www.zoho.com",
+              "url": "https://www.zoho.com/crm/",
+              "thumbnail": null,
+              "source_name": "Zoho",
+              "publication_date": "2026-10-01 00:00:00 +00:00",
+              "markdown": null
+            }
+          ],
+          "se_results_count": 0,
+          "item_types": ["gemini_text"],
+          "items_count": 1,
+          "items": [
+            {
+              "type": "gemini_text",
+              "rank_group": 1,
+              "rank_absolute": 1,
+              "markdown": "For a small team, **Zoho CRM** and **HubSpot** are the usual first picks.",
+              "original_text": "For a small team, Zoho CRM and HubSpot are the usual first picks.",
+              "sources": [
+                {
+                  "type": "gemini_source",
+                  "title": "Zoho CRM",
+                  "snippet": "Zoho CRM for small business.",
+                  "domain": "www.zoho.com",
+                  "url": "https://www.zoho.com/crm/",
+                  "thumbnail": null,
+                  "source_name": "Zoho",
+                  "publication_date": null,
+                  "markdown": null
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

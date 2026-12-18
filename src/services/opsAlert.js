@@ -51,6 +51,10 @@ const KEYS = Object.freeze({
   CONNECT_CLIENT_BILLING: 'connect.client-billing',
   // Pricing launch (T5): the AI Tracker cost guard tripped (services/trackerCostGuard.js).
   TRACKER_COST_GUARD: 'tracker.cost-guard',
+  // Tracker 2.0 (T4, tracker2-engines): the DataForSEO LLM Scraper refused the
+  // account (auth, funds, access); the API fallback daily cap was reached.
+  TRACKER_SCRAPER: 'tracker.llm-scraper',
+  TRACKER_FALLBACK_CAP: 'tracker.api-fallback-cap',
 });
 
 // Where an alert notification takes an admin: the health board, or the
@@ -303,6 +307,21 @@ function alertCopy(key, cause, doc = {}) {
     else impact = 'No cadence change: the guard is in observe mode.';
     fix = 'Open Admin > Costs to see which engine moved.';
     fixedProblem = 'AI Tracker refresh cost is back under its limit';
+  } else if (key === KEYS.TRACKER_SCRAPER) {
+    problem = c === 'funds' ? 'the DataForSEO balance is too low for AI Tracker' : 'DataForSEO refused the AI Tracker account';
+    what = c === 'funds'
+      ? 'DataForSEO answered that the account has no funds.'
+      : 'DataForSEO refused DATAFORSEO_LOGIN / DATAFORSEO_PASSWORD or the account has no AI Optimization access.';
+    impact = 'ChatGPT and Gemini app answers, AI Overviews and AI Mode fail. ChatGPT and Gemini use their APIs within the daily fallback cap.';
+    fix = 'Check the DataForSEO account (balance and API access) and the credentials on the backend service in Railway.';
+    fixedProblem = 'DataForSEO answers AI Tracker again';
+  } else if (key === KEYS.TRACKER_FALLBACK_CAP) {
+    problem = 'AI Tracker API fallback cap reached';
+    const detail = String(doc.detail || '').replace(/\s+/g, ' ').trim();
+    what = detail || "Today's ChatGPT and Gemini API fallback calls are used.";
+    impact = 'ChatGPT and Gemini answers that the app scraper cannot read fail until tomorrow (UTC).';
+    fix = 'Check why the DataForSEO LLM Scraper fails (backend log "[ai-tracker] ... app answer failed"). Raise TRACKER_API_FALLBACK_DAILY_CAP only if the spend is fine.';
+    fixedProblem = 'AI Tracker API fallback is under its cap again';
   } else if (isPublishKey(key)) {
     ({ problem, what, impact, fix, fixedProblem } = publishAlertCopy(key, doc));
   } else {

@@ -107,6 +107,9 @@ function computePolicy(cfg, doc) {
  * DataForSEO scraper: it changes this one function so both lanes agree.
  */
 function enginePath(platformId) {
+  // Tracker 2.0 (tracker2-engines): ChatGPT / Gemini asked through the LLM
+  // Scraper first are 'vendor' (their API is only the capped fallback).
+  if (require('../config/aiTrackerEngines').scraperOnFor(platformId)) return 'vendor';
   return SEARCH_ENGINES.includes(platformId) ? 'api' : 'vendor';
 }
 

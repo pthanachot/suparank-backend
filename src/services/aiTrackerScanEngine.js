@@ -16,7 +16,14 @@ const { openRouterKey, readUpstreamFailure } = require('./openRouter');
 // PLATFORMS / PLATFORM_IDS for the callers that read them from here.
 const {
   PLATFORMS, PLATFORM_IDS, GOOGLE_PLATFORM_IDS, googleMarket, googleEnginesSwitchedOff,
+  // Tracker 2.0 engine sources (tracker2-engines lane)
+  scraperOnFor, apiFallbackOn, trackerMarket,
 } = require('../config/aiTrackerEngines');
+// Tracker 2.0 (T4): ChatGPT / Gemini app answers (DataForSEO LLM Scraper), the
+// per-call vendor fees (K7) and the platform-wide API fallback budget.
+const llmScraper = require('./llmScraper');
+const vendorFees = require('../config/vendorFees');
+const fallbackBudget = require('./trackerFallbackBudget');
 // Google surfaces: the one "is this result scored" rule (not errored, not
 // noAnswer). aiTrackerVisibility has no requires, so there is no cycle.
 const { isMeasured } = require('./aiTrackerVisibility');
@@ -42,12 +49,13 @@ const { isMeasured } = require('./aiTrackerVisibility');
  *  - meta (Tracker 2.0, batched analyzer): extra metadata keys, e.g.
  *    { answers: n } on an analyze_batch row. The keys above always win.
  */
-function recordTrackerCost(ctx, { model, engine, step, tokensIn = 0, tokensOut = 0, costUsd, fees, pricing, platform, meta } = {}) {
+function recordTrackerCost(ctx, { model, engine, step, tokensIn = 0, tokensOut = 0, costUsd, fees, pricing, platform, meta, freeQuotaEligible: freeQuota = false } = {}) {
   if (!ctx) return;
   const reported = typeof costUsd === 'number' && Number.isFinite(costUsd);
   let rowFees = Array.isArray(fees) ? fees : [];
   let assumed = false;
-  let freeQuotaEligible = false;
+  // Tracker 2.0: the Gemini grounding extractor says it per call.
+  let freeQuotaEligible = !!freeQuota;
   if (!Array.isArray(fees) && !reported && step === 'search') {
     const d = require('../config/vendorFees').defaultSearchFees(engine, model);
     rowFees = d.fees;
@@ -101,7 +109,11 @@ async function withRetry(fn, maxRetries = 2) {
       // on a retry — retrying only burns time and records vendor cost per
       // attempt. Callers set err.noRetry for those.
       if (err?.noRetry) throw err;
-      const delay = Math.min(1000 * Math.pow(2, attempt), 8000);
+      // tracker2-engines: a vendor that said how long to wait (Retry-After,
+      // DataForSEO rate-limit codes; only ScraperError sets retryAfterMs)
+      // gets that pause, at most 60 s.
+      const backoff = Math.min(1000 * Math.pow(2, attempt), 8000);
+      const delay = Number.isFinite(err?.retryAfterMs) && err.retryAfterMs > backoff ? Math.min(err.retryAfterMs, 60000) : backoff;
       console.log(`[ai-tracker] retry ${attempt + 1}/${maxRetries} after ${delay}ms: ${err.message}`);
       await new Promise((r) => setTimeout(r, delay));
     }
@@ -123,11 +135,92 @@ function currentDateLine(now = new Date()) {
   return `Today's date is ${date}. Search for information that is current as of today.`;
 }
 
-// The ChatGPT engine's models: the Responses API with web_search, and a second
-// Responses model when the first call fails. (The old fallback, Chat
+/**
+ * Tracker 2.0 (T4, D11): where an API engine's answer came from. Every search
+ * function returns it so runScan stores source / provider / answeredAt for
+ * every engine (the LLM Scraper and the Google surfaces return source 'app').
+ */
+function apiSource(provider) {
+  return { source: 'api', provider, answeredAt: new Date() };
+}
+
+// The ChatGPT engine's API models: the Responses API with web_search, and a
+// second Responses model when the first call fails. (The old fallback, Chat
 // Completions with gpt-4o-mini-search-preview, is retired: OpenAI answers 404.)
-const CHATGPT_MODEL = 'gpt-4o-mini';
-const CHATGPT_FALLBACK_MODEL = 'gpt-4.1-mini';
+// Tracker 2.0 (T4, R11/D16): gpt-4o-mini and gpt-4.1-mini shut down on
+// 2027-01-14; the defaults are gpt-6-luna and gpt-5.6-luna, both env-overridable
+// (CHATGPT_MODEL, CHATGPT_FALLBACK_MODEL), read per call.
+const CHATGPT_DEFAULT_MODEL = 'gpt-6-luna';
+const CHATGPT_DEFAULT_FALLBACK_MODEL = 'gpt-5.6-luna';
+const chatgptModel = () => String(process.env.CHATGPT_MODEL || '').trim() || CHATGPT_DEFAULT_MODEL;
+const chatgptFallbackModel = () => String(process.env.CHATGPT_FALLBACK_MODEL || '').trim() || CHATGPT_DEFAULT_FALLBACK_MODEL;
+// The backup analyzer and prompt suggestions (aiTrackerController).
+const OPENAI_UTILITY_DEFAULT_MODEL = 'gpt-6-luna';
+const openAiUtilityModel = () => String(process.env.TRACKER_OPENAI_UTILITY_MODEL || '').trim() || OPENAI_UTILITY_DEFAULT_MODEL;
+
+/**
+ * The reasoning effort an OpenAI model accepts for the effort we want, or
+ * null for a model that takes no effort field (a non-reasoning override such
+ * as gpt-4o-mini, or an unknown family: provider default). Mirrors the SEO
+ * engine's openAIReasoningEffort (models lane):
+ *  - gpt-5.1+ and gpt-6+ (gpt-6-luna, gpt-5.6-luna): none / low / medium / high
+ *    (OpenAI model pages, read 2026-12-18): the value as asked;
+ *  - gpt-5 / gpt-5-mini / gpt-5-nano: no "none", so "minimal";
+ *  - o1 / o3 / o3-mini / o4-mini: "low" at least.
+ * Variants (-pro, -chat, -codex, -search, -audio, -realtime) get no field.
+ */
+function openAiReasoningEffort(model, want) {
+  const m = String(model || '').trim().toLowerCase().replace(/^openai\//, '');
+  if (/-(pro|chat|codex|search|audio|realtime|deep-research|image)(\b|-)/.test(m)) return null;
+  if (/^gpt-(5\.[1-9]\d*|[6-9](\.\d+)?)(-[a-z]+)*(-\d{4}-\d{2}-\d{2})?$/.test(m)) return want;
+  if (/^gpt-5(-mini|-nano)?(-\d{4}-\d{2}-\d{2})?$/.test(m)) return want === 'none' ? 'minimal' : want;
+  if (/^o(1|3|4)(-mini)?(-\d{4}-\d{2}-\d{2})?$/.test(m) && m !== 'o1-mini') return want === 'none' || want === 'minimal' ? 'low' : want;
+  return null;
+}
+
+/** A reasoning model: no temperature / top_p, and max_completion_tokens on Chat Completions. */
+function isOpenAiReasoningModel(model) {
+  return openAiReasoningEffort(model, 'low') !== null;
+}
+
+/**
+ * The analyzer's JSON contract as an OpenAI Structured Outputs schema
+ * (json_schema, strict). The OpenAI model pages list structured outputs for
+ * gpt-6-luna and gpt-5.6-luna and do not list JSON mode, so the backup
+ * analyzer asks for the schema. Same fields buildAnalyzerPrompt asks for.
+ */
+const ANALYZER_JSON_SCHEMA = Object.freeze({
+  name: 'tracker_answer_analysis',
+  strict: true,
+  schema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['brands', 'citationUrls', 'sentiment'],
+    properties: {
+      brands: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['name', 'mentions'],
+          properties: { name: { type: 'string' }, mentions: { type: 'integer' } },
+        },
+      },
+      citationUrls: { type: 'array', items: { type: 'string' } },
+      sentiment: {
+        anyOf: [
+          {
+            type: 'object',
+            additionalProperties: false,
+            required: ['label', 'score'],
+            properties: { label: { type: 'string', enum: ['positive', 'neutral', 'negative'] }, score: { type: 'number' } },
+          },
+          { type: 'null' },
+        ],
+      },
+    },
+  },
+});
 
 /**
  * Query ChatGPT through the Responses API with the web_search tool.
@@ -145,21 +238,27 @@ async function searchChatGPT(query, ctx) {
   // The Responses API returns the real fanout queries; on failure, one more
   // Responses call on the fallback model (its variant ends in "-fallback", which
   // the smoke probe flags).
+  const primary = chatgptModel();
+  const fallback = chatgptFallbackModel();
   try {
-    return await _searchChatGPTResponses(query, apiKey, systemPrompt, ctx, CHATGPT_MODEL);
+    return await _searchChatGPTResponses(query, apiKey, systemPrompt, ctx, primary, false);
   } catch (responsesErr) {
     // A refused key or an exhausted account fails the same way on any model:
     // no fallback, and noRetry stops withRetry too (it was 6 calls per prompt).
     if (responsesErr?.noRetry) throw responsesErr;
-    console.warn(`[chatgpt] Responses API failed on ${CHATGPT_MODEL}, retrying on ${CHATGPT_FALLBACK_MODEL}: ${responsesErr.message}`);
-    return _searchChatGPTResponses(query, apiKey, systemPrompt, ctx, CHATGPT_FALLBACK_MODEL);
+    console.warn(`[chatgpt] Responses API failed on ${primary}, retrying on ${fallback}: ${responsesErr.message}`);
+    return _searchChatGPTResponses(query, apiKey, systemPrompt, ctx, fallback, true);
   }
 }
 
 /** ChatGPT via Responses API — returns real web_search_call fanout queries */
-async function _searchChatGPTResponses(query, apiKey, systemPrompt, ctx, model = CHATGPT_MODEL) {
+async function _searchChatGPTResponses(query, apiKey, systemPrompt, ctx, model = chatgptModel(), isFallback = false) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 90000);
+  // Tracker 2.0: gpt-6-luna reasons at "medium" by default; a search answer
+  // needs little, so "low" (the SEO engine's AI search uses the same). No
+  // temperature: reasoning models reject it (none was ever sent here).
+  const effort = openAiReasoningEffort(model, 'low');
 
   try {
     const res = await fetch('https://api.openai.com/v1/responses', {
@@ -178,6 +277,7 @@ async function _searchChatGPTResponses(query, apiKey, systemPrompt, ctx, model =
             search_context_size: 'low',
           },
         ],
+        ...(effort && { reasoning: { effort } }),
         store: false,
       }),
       signal: controller.signal,
@@ -244,9 +344,12 @@ async function _searchChatGPTResponses(query, apiKey, systemPrompt, ctx, model =
     }
 
     // Record before the empty-answer throw — an empty response was still billed.
+    // K7: tokens plus the web search fee per web_search_call item.
+    const searchFees = vendorFees.openAiWebSearchFees(data, model, { toolSent: true });
     recordTrackerCost(ctx, {
       model, engine: 'chatgpt', step: 'search',
       tokensIn: data.usage?.input_tokens || 0, tokensOut: data.usage?.output_tokens || 0,
+      fees: searchFees.fees, ...(searchFees.estimated && { pricing: 'estimate' }),
     });
 
     if (!answer || answer.trim().length === 0) {
@@ -254,8 +357,12 @@ async function _searchChatGPTResponses(query, apiKey, systemPrompt, ctx, model =
     }
 
     const fanoutQueries = [...fanoutSet];
-    console.log(`[chatgpt-responses] query_len=${query.length} answer_len=${answer.length} citations=${citations.length} fanout=${fanoutQueries.length}`);
-    return { answer, citations, fanoutQueries, annotations, modelVariant: model === CHATGPT_MODEL ? `${model}-responses` : `${model}-responses-fallback` };
+    console.log(`[chatgpt-responses] model=${model} query_len=${query.length} answer_len=${answer.length} citations=${citations.length} fanout=${fanoutQueries.length}`);
+    return {
+      answer, citations, fanoutQueries, annotations,
+      modelVariant: isFallback ? `${model}-responses-fallback` : `${model}-responses`,
+      ...apiSource('openai_responses'),
+    };
   } finally {
     clearTimeout(timeout);
   }
@@ -272,7 +379,10 @@ async function searchGemini(query, ctx) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) throw new Error('GEMINI_API_KEY not configured');
 
-  const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent';
+  // Tracker 2.0: the API path is the fallback for the Gemini app answers;
+  // TRACKER_GEMINI_MODEL overrides the model (same default as before).
+  const geminiModel = String(process.env.TRACKER_GEMINI_MODEL || '').trim() || 'gemini-2.5-flash-lite';
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent`;
 
   // 90s timeout harmonized across all platform clients so a slow vendor
   // doesn't get killed while another would have succeeded at the same time.
@@ -382,9 +492,12 @@ async function searchGemini(query, ctx) {
     }
 
     // Record before the empty-answer throw — an empty response was still billed.
+    // K7: tokens plus the grounding fee (list price, per grounded prompt).
+    const grounding = vendorFees.geminiGroundingFees(data);
     recordTrackerCost(ctx, {
-      model: 'gemini-2.5-flash-lite', engine: 'gemini', step: 'search',
+      model: geminiModel, engine: 'gemini', step: 'search',
       tokensIn: data.usageMetadata?.promptTokenCount || 0, tokensOut: data.usageMetadata?.candidatesTokenCount || 0,
+      fees: grounding.fees, freeQuotaEligible: grounding.freeQuotaEligible,
     });
 
     if (!answer || answer.trim().length === 0) {
@@ -413,7 +526,7 @@ async function searchGemini(query, ctx) {
       console.warn('[gemini] answer truncated by MAX_TOKENS — brand/citation extraction may be incomplete');
     }
     console.log(`[gemini] query_len=${query.length} answer_len=${answer.length} citations=${citations.length} fanout=${fanoutQueries.length}`);
-    return { answer, citations, fanoutQueries, groundingSupports, groundingChunks, chunkUrls };
+    return { answer, citations, fanoutQueries, groundingSupports, groundingChunks, chunkUrls, modelVariant: geminiModel, ...apiSource('gemini_api') };
   } finally {
     clearTimeout(timeout);
   }
@@ -477,9 +590,16 @@ async function searchPerplexity(query, ctx) {
     }
 
     // Record before the empty-answer throw — an empty response was still billed.
+    // K7: Perplexity's own usage.cost when it reports one (booked as is: it
+    // already holds tokens and the request fee), else tokens plus the list
+    // request fee as an estimate.
+    const pplx = vendorFees.perplexityFees(data);
     recordTrackerCost(ctx, {
       model: 'sonar', engine: 'perplexity', step: 'search',
       tokensIn: data.usage?.prompt_tokens || 0, tokensOut: data.usage?.completion_tokens || 0,
+      ...(pplx.reportedUsd != null
+        ? { costUsd: pplx.reportedUsd, fees: [] }
+        : { fees: pplx.fees, ...(pplx.estimated && { pricing: 'estimate' }) }),
     });
 
     if (!answer || answer.trim().length === 0) {
@@ -492,7 +612,7 @@ async function searchPerplexity(query, ctx) {
       ? [...new Set(data.related_questions.filter((q) => typeof q === 'string' && q.trim()))]
       : [];
     console.log(`[perplexity] query_len=${query.length} answer_len=${answer.length} citations=${citations.length} fanout=${fanoutQueries.length}`);
-    return { answer, citations, fanoutQueries };
+    return { answer, citations, fanoutQueries, modelVariant: 'sonar', ...apiSource('perplexity') };
   } finally {
     clearTimeout(timeout);
   }
@@ -506,9 +626,42 @@ async function searchPerplexity(query, ctx) {
  * @param {string} query - The prompt to search
  * @returns {Promise<{ answer: string, citations: string[] }>}
  */
+// Tracker 2.0 (T4, plan 4.3): Claude Haiku 5.5. TRACKER_CLAUDE_MODEL overrides.
+const CLAUDE_DEFAULT_MODEL = 'claude-haiku-5-5';
+const claudeModel = () => String(process.env.TRACKER_CLAUDE_MODEL || '').trim() || CLAUDE_DEFAULT_MODEL;
+
+/**
+ * The thinking / effort fields for the Claude search model. A search answer
+ * does not need thinking, but how to say so depends on the model:
+ *  - Haiku 5.5 and Haiku 4.5: thinking {type:'disabled'} (accepted on Haiku
+ *    5.5 at its default effort, medium; Haiku 4.5 rejects `effort`).
+ *  - Opus / Sonnet / Fable / Mythos 4.6 and later, and Opus 4.5: `disabled` is
+ *    a 400 on several of them (Opus 5.5, Sonnet 5.5, Fable), so no thinking
+ *    field and output_config.effort 'low' instead.
+ *  - anything else (older ids): neither field, the model's defaults.
+ */
+function claudeThinkingFields(model) {
+  const m = String(model || '').toLowerCase();
+  if (/^claude-haiku-(5-5|4-5)/.test(m)) return { thinking: { type: 'disabled' } };
+  // family-major[-minor], then a date suffix or the end
+  // (claude-sonnet-4-20250514 reads 4.0, claude-opus-4-5-20251101 reads 4.5).
+  const v = m.match(/^claude-(opus|sonnet|fable|mythos)-(\d{1,2})(?:-(\d{1,2}))?(?:-|$)/);
+  if (v) {
+    const family = v[1];
+    const major = Number(v[2]);
+    const minor = Number(v[3] || 0);
+    if (family === 'fable' || family === 'mythos' || major >= 5
+      || (major === 4 && (minor >= 6 || (family === 'opus' && minor === 5)))) {
+      return { output_config: { effort: 'low' } };
+    }
+  }
+  return {};
+}
+
 async function searchClaude(query, ctx) {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) throw new Error('ANTHROPIC_API_KEY not configured');
+  const model = claudeModel();
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 90000);
@@ -522,8 +675,17 @@ async function searchClaude(query, ctx) {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        model: 'claude-haiku-4-5-20251001',
-        max_tokens: 2048,
+        model,
+        // Haiku 5.5 counts the same text as about 30% more tokens than 4.5
+        // did, and the prompt asks for a full answer with a link after every
+        // claim: 4096 (output $0.50/M, at most $0.002). stop_reason
+        // 'max_tokens' is logged below.
+        max_tokens: 4096,
+        // Haiku 5.5 thinks by default and the thinking counts toward
+        // max_tokens; a search answer does not need it (per model, see
+        // claudeThinkingFields). No temperature, top_p or top_k: Haiku 5.5
+        // rejects non-default sampling values.
+        ...claudeThinkingFields(model),
         system: currentDateLine() + ' You MUST search the web thoroughly for current information before answering. Perform MULTIPLE web searches covering different aspects of the question — search for specific brands, products, comparisons, rankings, and recent news separately. For EVERY claim or fact, cite the source immediately after it using markdown link format: [domain.com](full_url). Example: "Google holds 90% market share [mangools.com](https://mangools.com/blog/search-engines/)." NEVER list sources at the end. NEVER use numbered references like [1] or [2]. Always inline the citation right after the statement it supports. Answer directly and comprehensively. NEVER ask clarifying questions, follow-up questions, or ask what the user means. If the query is ambiguous, interpret it broadly and answer all reasonable interpretations. Do not answer from memory alone — always search first.',
         messages: [{ role: 'user', content: query }],
         // max_uses limits how many web searches Claude can perform per call.
@@ -548,13 +710,42 @@ async function searchClaude(query, ctx) {
 
     if (!res.ok) {
       const text = await res.text();
-      throw new Error(`Claude returned status ${res.status}: ${text.slice(0, 200)}`);
+      const err = new Error(`Claude returned status ${res.status}: ${text.slice(0, 200)}`);
+      // A refused key, no credit or a rejected request (400 invalid params)
+      // fails the same way on a retry.
+      if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404) err.noRetry = true;
+      throw err;
     }
 
     const data = await res.json();
     let answer = '';
     const citations = [];
     const seen = new Set();
+
+    // K7: book tokens plus $0.01 per web search
+    // (usage.server_tool_use.web_search_requests) before any throw below:
+    // a refusal or an empty answer was still billed.
+    const claudeFees = vendorFees.claudeWebSearchFees(data);
+    recordTrackerCost(ctx, {
+      model, engine: 'claude', step: 'search',
+      tokensIn: data.usage?.input_tokens || 0, tokensOut: data.usage?.output_tokens || 0,
+      fees: claudeFees.fees, ...(claudeFees.estimated && { pricing: 'estimate' }),
+    });
+
+    // Haiku 5.5's safety classifiers can decline with HTTP 200 and
+    // stop_reason "refusal". There is no server-side fallback for it and a
+    // retry usually refuses again: noRetry.
+    if (data.stop_reason === 'refusal') {
+      const err = new Error('Claude declined to answer (stop_reason: refusal)');
+      err.noRetry = true;
+      err.refusal = true;
+      throw err;
+    }
+    // A real but TRUNCATED answer (as Gemini's MAX_TOKENS): kept, logged.
+    const claudeTruncated = data.stop_reason === 'max_tokens';
+    if (claudeTruncated) {
+      console.warn(`[claude] answer truncated by max_tokens (${model}): brand/citation extraction may be incomplete`);
+    }
 
     // Claude web search response: content blocks include text (with citations),
     // server_tool_use (web search calls), and web_search_tool_result.
@@ -605,20 +796,15 @@ async function searchClaude(query, ctx) {
       }
     }
 
-    // Record before the empty-answer throw — an empty response was still billed.
-    recordTrackerCost(ctx, {
-      model: 'claude-haiku-4-5-20251001', engine: 'claude', step: 'search',
-      tokensIn: data.usage?.input_tokens || 0, tokensOut: data.usage?.output_tokens || 0,
-    });
-
+    // (Cost recorded above, right after the body was read.)
     if (!answer || answer.trim().length === 0) {
       throw new Error('Claude returned empty response');
     }
 
     const fanoutQueries = [...fanoutSet];
     const blockCiteCount = textBlocks.reduce((n, b) => n + (Array.isArray(b.citations) ? b.citations.length : 0), 0);
-    console.log(`[claude] query_len=${query.length} answer_len=${answer.length} citations=${citations.length} blockCitations=${blockCiteCount} blocks=${textBlocks.length} fanout=${fanoutQueries.length}`);
-    return { answer, citations, fanoutQueries, blocks: textBlocks };
+    console.log(`[claude] model=${model} query_len=${query.length} answer_len=${answer.length} citations=${citations.length} blockCitations=${blockCiteCount} blocks=${textBlocks.length} fanout=${fanoutQueries.length}`);
+    return { answer, citations, fanoutQueries, blocks: textBlocks, modelVariant: model, ...(claudeTruncated && { truncated: true }), ...apiSource('anthropic') };
   } finally {
     clearTimeout(timeout);
   }
@@ -659,19 +845,25 @@ const DFS_NO_RESULTS = 40102; // "No Search Results.": nothing to show, not a fa
 // googleMarket() (the market both surfaces are asked in) lives in
 // config/aiTrackerEngines.js (a pure env read); re-exported below.
 
-/** 401xx authentication, 402xx payment and rate limits, 403xx access: the account, not this request. */
+/**
+ * Account and funds codes (auth, verification, paused, access, IP, balance,
+ * cost limit). tracker2-engines review: listed one by one in
+ * llmScraper.classifyCode; the 401xx / 402xx families also hold rate limits
+ * (40202, 40209) and transient vendor errors (40101, 40103, 40107), which a
+ * retry can clear.
+ */
 function dataForSeoAccountCode(code) {
-  const family = Math.floor(code / 100);
-  return family === 401 || family === 402 || family === 403;
+  return llmScraper.classifyCode(code).account;
 }
 
 /**
- * serpai.go taskRejection: a 4xxxx task code outside the account families
- * rejects this request only (for example AI Mode not offered for the market,
- * or an invalid field). It will fail the same way on a retry.
+ * serpai.go taskRejection: a 4xxxx task code that is not an account code and
+ * that a retry cannot clear rejects this request only (for example AI Mode not
+ * offered for the market, or an invalid field).
  */
 function dataForSeoTaskRejection(code) {
-  return code >= 40000 && code < 50000 && !dataForSeoAccountCode(code);
+  const k = llmScraper.classifyCode(code);
+  return code >= 40000 && code < 50000 && !k.account && !k.retryable;
 }
 
 const asList = (v) => (Array.isArray(v) ? v : []);
@@ -913,10 +1105,13 @@ async function searchGoogleSurface(engineId, query, ctx, { market: marketIn = nu
     // DataForSEO bills a request that came back, whatever it holds: record the
     // reported price BEFORE any throw below (an unreadable body reports none).
     const costUsd = typeof data?.cost === 'number' && Number.isFinite(data.cost) && data.cost > 0 ? data.cost : 0;
-    // LEDGER-FEES: DataForSEO SERP request fee, booked as costUsdOverride until
-    // the ledger lane's fees[] lands (K7). Convert to
-    // fees: [{ vendor: 'dataforseo', kind: 'serp_<surface>', units: 1, unitUsd: costUsd, usd: costUsd }].
-    recordTrackerCost(ctx, { model: surface.model, engine: engineId, step: 'search', costUsd });
+    // K7 (tracker2-engines): the DataForSEO SERP request fee as a fee line,
+    // the price the response reported (the model row prices no tokens).
+    recordTrackerCost(ctx, {
+      model: surface.model, engine: engineId, step: 'search',
+      fees: costUsd > 0 ? [vendorFees.feeItem('dataforseo', `serp_${engineId}`, 1, costUsd)] : [],
+      pricing: 'vendor_reported',
+    });
     if (!data || typeof data !== 'object') {
       throw new Error(`DataForSEO (${surface.label}) returned a body that is not JSON`);
     }
@@ -930,7 +1125,12 @@ async function searchGoogleSurface(engineId, query, ctx, { market: marketIn = nu
       throw err;
     }
 
-    const noAnswer = { noAnswer: true, answer: '', citations: [], fanoutQueries: [], modelVariant: surface.modelVariant, costUsd };
+    // Tracker 2.0 (D11): a Google surface is what the person sees: label "App".
+    const appSource = {
+      source: 'app', provider: 'dataforseo_serp', answeredAt: new Date(),
+      market: { locationCode: market.locationCode, languageCode: market.languageCode, ...(market.label && { label: market.label }) },
+    };
+    const noAnswer = { noAnswer: true, answer: '', citations: [], fanoutQueries: [], modelVariant: surface.modelVariant, costUsd, ...appSource };
     // serpai.go taskError: parse when a task succeeded; "No Search Results" on
     // every task is no answer; any other task failure is an error.
     const tasks = asList(data.tasks);
@@ -964,10 +1164,282 @@ async function searchGoogleSurface(engineId, query, ctx, { market: marketIn = nu
       return noAnswer;
     }
     console.log(`[${engineId}] query_len=${query.length} answer_len=${answer.length} citations=${parsed.citations.length} cost=${costUsd}`);
-    return { answer, citations: parsed.citations, fanoutQueries: [], modelVariant: surface.modelVariant, costUsd };
+    return { answer, citations: parsed.citations, fanoutQueries: [], modelVariant: surface.modelVariant, costUsd, ...appSource };
   } finally {
     clearTimeout(timeout);
   }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CHATGPT AND GEMINI APP ANSWERS (DataForSEO LLM Scraper, Tracker 2.0 T4)
+// ═══════════════════════════════════════════════════════════════════════════
+
+const SCRAPER_LEDGER_MODEL = Object.freeze({
+  chatgpt: 'dataforseo/llm_scraper/chat_gpt',
+  gemini: 'dataforseo/llm_scraper/gemini',
+});
+
+/**
+ * One prompt on the ChatGPT or Gemini app through the LLM Scraper (live).
+ * No system prompt and no date line: this is the real app, asked what a
+ * person would type. Returns the shape every engine returns plus the
+ * evidence runScan stores (source 'app', provider, answeredAt, sources,
+ * searchResultsCount, brandEntities, checkUrl, vendorModel, market).
+ *
+ * The answer is the vendor's markdown with its links normalised like the
+ * Google surfaces' answers (normalizeGoogleAnswer: unsafe links removed,
+ * numbered markers named by domain, cited sources the text does not link
+ * appended as "Sources: ..."), so answerProse, the analyzer and the citation
+ * rules apply unchanged. An answer without prose is an ERROR (the apps always
+ * answer), never noAnswer. Cost: the response's `cost`, booked whenever a
+ * response came back (DataForSEO bills it), before any throw.
+ */
+async function searchScraperApp(engineId, query, ctx, { market: marketIn = null, queuedTask = null } = {}) {
+  const market = marketIn && Number.isInteger(marketIn.locationCode) && marketIn.languageCode ? marketIn : trackerMarket();
+
+  // Priority mode (scheduled scans, TRACKER_SCRAPER_MODE_SCHEDULED=priority):
+  // the question was queued when the scan started (prefetchScraperTasks, its
+  // cost booked then). Read it by id (awaitQueuedAnswer polls through
+  // transient read errors); still pending at the deadline, a failed task or
+  // an empty answer falls through to a live call; "no results" (40102) throws
+  // (asking live would repeat it and pay again; the API fallback may answer).
+  // Once per task: a retry of this function goes straight to live.
+  if (queuedTask && queuedTask.id && !queuedTask.consumed) {
+    queuedTask.consumed = true;
+    const data = await awaitQueuedAnswer(engineId, queuedTask);
+    if (data) {
+      const parsed = llmScraper.parseLlmScraperResult(engineId, data);
+      const built = buildScraperAnswer(engineId, query, parsed, market, { queued: true });
+      if (built) return built;
+      console.warn(`[${engineId}-app] queued task ${queuedTask.id} had no answer text; asking live`);
+    }
+  }
+
+  const book = (costUsd) => recordTrackerCost(ctx, {
+    model: SCRAPER_LEDGER_MODEL[engineId], engine: engineId, step: 'search',
+    fees: costUsd > 0 ? [vendorFees.feeItem('dataforseo', `llm_scraper_${llmScraper.SE_OF[engineId]}`, 1, costUsd)] : [],
+    pricing: 'vendor_reported',
+  });
+  let data;
+  try {
+    ({ data } = await llmScraper.liveAdvanced(engineId, query, { market }));
+  } catch (err) {
+    // A response that came back with an error status was still billed.
+    if (err && err.costUsd > 0) book(err.costUsd);
+    // Our timeout fired (150 s, past the vendor's 120 s limit): DataForSEO
+    // most likely finished and billed an answer we never read. Book the list
+    // price as an estimate so the ledger does not miss it.
+    if (err && err.kind === 'timeout') {
+      recordTrackerCost(ctx, {
+        model: SCRAPER_LEDGER_MODEL[engineId], engine: engineId, step: 'search',
+        fees: [vendorFees.feeItem('dataforseo', `llm_scraper_${llmScraper.SE_OF[engineId]}_timeout`, 1, llmScraper.LIVE_LIST_PRICE_USD)],
+        pricing: 'estimate',
+      });
+    }
+    if (err && err.account) noteScraperAccountProblem(err);
+    throw err;
+  }
+  const parsed = llmScraper.parseLlmScraperResult(engineId, data);
+  book(parsed.costUsd);
+  const built = buildScraperAnswer(engineId, query, parsed, market);
+  if (!built) {
+    throw new llmScraper.ScraperError(`LLM Scraper (${llmScraper.SE_OF[engineId]}) returned no answer text`, { kind: 'empty', costUsd: parsed.costUsd });
+  }
+  return built;
+}
+
+/**
+ * The engine result for a parsed scraper response, or null when the answer
+ * has no prose (an error for the app engines, never noAnswer).
+ */
+function buildScraperAnswer(engineId, query, parsed, market, { queued = false } = {}) {
+  noteScraperWorks();
+  // App answers can open with image blocks ("![alt](image url)", the docs
+  // sample does): not prose, and their URLs would read as cited pages.
+  const text = stripMarkdownImages(parsed.markdown);
+  const answer = text ? normalizeGoogleAnswer(text, parsed.citations) : '';
+  if (!answer || !googleAnswerHasProse(answer)) return null;
+  console.log(`[${engineId}-app] ${queued ? 'queued ' : ''}query_len=${query.length} answer_len=${answer.length} citations=${parsed.citations.length} sources=${parsed.sources.length} fanout=${parsed.fanoutQueries.length} cost=${parsed.costUsd}`);
+  return {
+    answer,
+    citations: parsed.citations,
+    fanoutQueries: parsed.fanoutQueries,
+    ...(parsed.fanoutUnavailable && { fanoutUnavailable: true }),
+    // Already normalised: runScan must not embed citations again.
+    citationsEmbedded: true,
+    modelVariant: parsed.modelVariant,
+    costUsd: parsed.costUsd,
+    source: 'app',
+    provider: 'dataforseo_llm_scraper',
+    answeredAt: parsed.answeredAt || new Date(),
+    sources: parsed.sources,
+    searchResultsCount: parsed.searchResultsCount,
+    brandEntities: parsed.brandEntities,
+    checkUrl: parsed.checkUrl,
+    vendorModel: parsed.vendorModel,
+    market: { locationCode: market.locationCode, languageCode: market.languageCode, ...(market.label && { label: market.label }) },
+  };
+}
+
+/** Markdown without its images (`![alt](url)`, nested brackets and parentheses allowed). */
+function stripMarkdownImages(text) {
+  const s = typeof text === 'string' ? text : '';
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const at = s.indexOf('![', i);
+    if (at === -1) {
+      out += s.slice(i);
+      break;
+    }
+    const link = readMarkdownLink(s, at + 1);
+    if (!link) {
+      out += s.slice(i, at + 2);
+      i = at + 2;
+      continue;
+    }
+    out += s.slice(i, at);
+    i = link.end;
+  }
+  return out.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function envMs(name, fallback, min = 0) {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n >= min ? n : fallback;
+}
+
+/**
+ * Poll one queued task until its result is in. Every
+ * TRACKER_SCRAPER_POLL_MS (default 20 s) until TRACKER_SCRAPER_PRIORITY_WAIT_MS
+ * (default 10 min) after posting. Resolves the response, or null (pending at
+ * the deadline, or the task failed): the caller then asks live. A read that
+ * failed for a passing reason (network, HTTP 5xx / 429, unreadable body, rate
+ * limit: err.noRetry false) is polled again until the deadline: the result
+ * is probably there on the next read. Throws the "no results" (40102) task
+ * error: a live call would repeat it and pay again.
+ */
+async function awaitQueuedAnswer(engineId, task) {
+  const pollMs = envMs('TRACKER_SCRAPER_POLL_MS', 20000, 0);
+  const deadline = (task.postedAt || Date.now()) + envMs('TRACKER_SCRAPER_PRIORITY_WAIT_MS', 600000, 0);
+  for (;;) {
+    let r;
+    try {
+      r = await llmScraper.getTaskAdvanced(engineId, task.id);
+    } catch (err) {
+      if (err && err.account) noteScraperAccountProblem(err);
+      if (err && err.kind === 'no_results') {
+        console.warn(`[${engineId}-app] queued task ${task.id}: no results; not asking live`);
+        throw err;
+      }
+      if (err && !err.noRetry && Date.now() + pollMs < deadline) {
+        console.warn(`[${engineId}-app] queued task ${task.id} read failed (${err.message}); polling again`);
+        await new Promise((resolve) => setTimeout(resolve, pollMs));
+        continue;
+      }
+      console.warn(`[${engineId}-app] queued task ${task.id} failed (${err && err.message}); asking live`);
+      return null;
+    }
+    if (r.status === 'ready') return r.data;
+    if (Date.now() + pollMs >= deadline) {
+      console.warn(`[${engineId}-app] queued task ${task.id} still pending at the deadline; asking live`);
+      return null;
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+}
+
+/**
+ * Priority mode (Tracker 2.0 T4, plan 4.8, optional, default off): for a
+ * SCHEDULED scan (ctx.trigger 'cron') with TRACKER_SCRAPER_MODE_SCHEDULED=
+ * priority, post every app question of the run at once (priority 2, 100 per
+ * POST, tag `runId|promptId|engine`), so DataForSEO works on them in parallel
+ * while the scan walks the prompts. Each post is booked to its prompt's cost
+ * ctx (charged at posting, $0.0024). Manual scans and live mode: an empty map.
+ *
+ * @param {Array<{ platformId, prompt, ctx }>} pairs the (engine, prompt) pairs
+ *   this scan asks; ctx = the per-call cost ctx.
+ * @returns {Promise<Map<string, { id, postedAt, consumed }>>} keyed `${platformId}|${promptId}`
+ */
+async function prefetchScraperTasks(pairs, market, runCtx) {
+  const out = new Map();
+  if (!runCtx || runCtx.trigger !== 'cron' || llmScraper.scheduledMode() !== 'priority') return out;
+  const byEngine = new Map();
+  for (const p of pairs || []) {
+    if (!p || !p.prompt || !scraperOnFor(p.platformId)) continue;
+    if (!byEngine.has(p.platformId)) byEngine.set(p.platformId, []);
+    byEngine.get(p.platformId).push(p);
+  }
+  await Promise.all([...byEngine.entries()].map(async ([engineId, list]) => {
+    const tagOf = (p) => `${runCtx.runId || 'run'}|${String(p.prompt._id)}|${engineId}`;
+    const postedAt = Date.now();
+    let posted;
+    try {
+      posted = await llmScraper.postTasks(engineId, list.map((p) => ({ prompt: p.prompt.prompt, tag: tagOf(p) })), { market, priority: 2 });
+    } catch (err) {
+      console.warn(`[${engineId}-app] queueing failed (${err && err.message}); this scan asks live`);
+      return;
+    }
+    let queued = 0;
+    posted.forEach((r, i) => {
+      const pair = list[i];
+      if (r.costUsd > 0) {
+        recordTrackerCost(pair.ctx, {
+          model: SCRAPER_LEDGER_MODEL[engineId], engine: engineId, step: 'search',
+          fees: [vendorFees.feeItem('dataforseo', `llm_scraper_${llmScraper.SE_OF[engineId]}_priority`, 1, r.costUsd)],
+          pricing: 'vendor_reported',
+        });
+      }
+      if (r.id) {
+        queued++;
+        out.set(`${engineId}|${String(pair.prompt._id)}`, { id: r.id, postedAt, consumed: false });
+      }
+    });
+    console.log(`[${engineId}-app] queued ${queued}/${list.length} questions (priority)`);
+  }));
+  return out;
+}
+
+/** ChatGPT app answer (DataForSEO LLM Scraper, live). See searchScraperApp. */
+function searchChatGPTScraper(query, ctx, opts) {
+  return searchScraperApp('chatgpt', query, ctx, opts);
+}
+
+/** Gemini app answer (DataForSEO LLM Scraper, live). See searchScraperApp. */
+function searchGeminiScraper(query, ctx, opts) {
+  return searchScraperApp('gemini', query, ctx, opts);
+}
+
+// Ops alerts (best effort, never throw, quiet under test): a DataForSEO
+// account problem (auth, funds, access) stops ChatGPT and Gemini app answers,
+// AI Overviews and AI Mode at once (risk R1); the API fallback covers the
+// first two only within its daily cap.
+function noteScraperAccountProblem(err) {
+  try {
+    const ops = require('./opsAlert');
+    // llmScraper.classifyCode / HTTP status: 'funds' (402, 40200, 40203,
+    // 40210) or 'account'. Rate limits and transient codes never get here.
+    const cause = err.accountCause === 'funds' ? 'funds' : 'account';
+    ops.raise({ key: ops.KEYS.TRACKER_SCRAPER || 'tracker.llm-scraper', cause, detail: String(err.message || '').slice(0, 200) });
+  } catch { /* best effort */ }
+}
+function noteScraperWorks() {
+  try {
+    const ops = require('./opsAlert');
+    ops.resolve(ops.KEYS.TRACKER_SCRAPER || 'tracker.llm-scraper');
+  } catch { /* best effort */ }
+}
+function noteFallbackCapReached(engineId, cap) {
+  try {
+    const ops = require('./opsAlert');
+    ops.raise({ key: ops.KEYS.TRACKER_FALLBACK_CAP || 'tracker.api-fallback-cap', cause: 'cap_reached', detail: `${engineId}: the ${cap} API fallback calls for today are used.` });
+  } catch { /* best effort */ }
+}
+function noteFallbackUnderCap() {
+  try {
+    const ops = require('./opsAlert');
+    ops.resolve(ops.KEYS.TRACKER_FALLBACK_CAP || 'tracker.api-fallback-cap');
+  } catch { /* best effort */ }
 }
 
 /** Google AI Overviews for one prompt (DataForSEO organic SERP). See searchGoogleSurface. */
@@ -1603,7 +2075,7 @@ async function callOpenRouterAnalyzer(userPrompt, ctx) {
 // time (the answers themselves came back), so the analyzer now falls back to
 // them before giving up: the ChatGPT engine's OpenAI key, then the Gemini
 // engine's key. Same prompt, JSON output, small models.
-const BACKUP_ANALYZER_MODEL = 'gpt-4o-mini';
+// (The OpenAI backup's model is openAiUtilityModel(): gpt-6-luna by default.)
 const GEMINI_ANALYZER_MODEL = 'gemini-2.5-flash-lite';
 
 /** Provider error text made safe for one log line: no key, bounded. */
@@ -1627,19 +2099,40 @@ function usableKey(name) {
   return key;
 }
 
+/**
+ * The backup analyzer's Chat Completions body. Tracker 2.0 (T4, R11): on
+ * gpt-6-luna (TRACKER_OPENAI_UTILITY_MODEL overrides) with reasoning_effort
+ * "none", no temperature (reasoning models reject it), max_completion_tokens
+ * (max_tokens is refused by reasoning models), and Structured Outputs
+ * (json_schema, strict) since the model pages list structured outputs, not
+ * JSON mode. A non-reasoning override (gpt-4o-mini) keeps the old shape.
+ */
+function backupAnalyzerBody(userPrompt, model = openAiUtilityModel()) {
+  const effort = openAiReasoningEffort(model, 'none');
+  if (effort === null) {
+    return {
+      model, max_tokens: 4096, temperature: 0,
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'user', content: userPrompt }],
+    };
+  }
+  return {
+    model,
+    reasoning_effort: effort,
+    max_completion_tokens: 4096,
+    response_format: { type: 'json_schema', json_schema: ANALYZER_JSON_SCHEMA },
+    messages: [{ role: 'user', content: userPrompt }],
+  };
+}
+
 async function callBackupAnalyzer(userPrompt, ctx) {
   const apiKey = usableKey('CHATGPT_API_KEY');
   if (!apiKey) return null;
+  const body = backupAnalyzerBody(userPrompt);
   const data = await postAnalyzerRequest(
     'https://api.openai.com/v1/chat/completions',
     { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-    {
-      model: BACKUP_ANALYZER_MODEL,
-      max_tokens: 4096,
-      temperature: 0,
-      response_format: { type: 'json_object' },
-      messages: [{ role: 'user', content: userPrompt }],
-    },
+    body,
     'analyzeResponse backup',
     async (res) => {
       const text = await Promise.resolve().then(() => res.text()).catch(() => '');
@@ -1648,9 +2141,10 @@ async function callBackupAnalyzer(userPrompt, ctx) {
   );
   if (!data) return null;
   recordTrackerCost(ctx, {
-    model: BACKUP_ANALYZER_MODEL, engine: 'openai', step: 'analyze',
+    model: body.model, engine: 'openai', step: 'analyze',
     tokensIn: data.usage?.prompt_tokens || 0, tokensOut: data.usage?.completion_tokens || 0,
   });
+  // A Structured Outputs refusal comes back as message.refusal with no content.
   return data.choices?.[0]?.message?.content?.trim() || null;
 }
 
@@ -3457,6 +3951,10 @@ const PLATFORM_ENV = {
 function platformUnavailableReason(id) {
   const needed = PLATFORM_ENV[id];
   if (!needed) return 'no search function for this engine';
+  // Tracker 2.0 (T4): ChatGPT and Gemini run when the LLM Scraper is on for
+  // them (TRACKER_SCRAPER_ENGINES + both DataForSEO credentials) OR their
+  // API key is set (the fallback, or the only path).
+  if (scraperOnFor(id)) return '';
   const reasons = [];
   const missing = needed.filter((k) => !process.env[k]);
   if (missing.length > 0) reasons.push(`${missing.join(' and ')} not set`);
@@ -3496,10 +3994,8 @@ function getAvailablePlatforms() {
   return available;
 }
 
-/**
- * Call the appropriate platform's search function.
- */
-async function searchPlatform(platformId, query, ctx, opts = {}) {
+/** The one call of an engine's own path (no retries here). */
+function searchPlatformDirect(platformId, query, ctx, opts = {}) {
   if (platformId === 'chatgpt') return searchChatGPT(query, ctx);
   if (platformId === 'gemini') return searchGemini(query, ctx);
   if (platformId === 'claude') return searchClaude(query, ctx);
@@ -3509,6 +4005,81 @@ async function searchPlatform(platformId, query, ctx, opts = {}) {
   if (platformId === 'ai_overview') return searchGoogleAiOverview(query, ctx, opts);
   if (platformId === 'ai_mode') return searchGoogleAiMode(query, ctx, opts);
   throw new Error(`Unknown platform: ${platformId}`);
+}
+
+const API_KEY_OF = Object.freeze({ chatgpt: 'CHATGPT_API_KEY', gemini: 'GEMINI_API_KEY' });
+
+/**
+ * Ask one engine for one prompt, with its retry policy and (Tracker 2.0, T4,
+ * plan 4.1) its provider chain. runScan calls this once per (prompt, engine);
+ * there is no outer retry around it any more.
+ *
+ *  - ChatGPT / Gemini with the LLM Scraper on: the app answer first (one try
+ *    plus one retry on a 5xx, network error, timeout or empty answer; never
+ *    three tries around a 120 s call). When it fails and TRACKER_API_FALLBACK
+ *    is on and the API key is set, the API answers once (its own retry
+ *    policy), labelled source 'api' with fallbackFrom 'scraper', within the
+ *    platform-wide daily cap (TRACKER_API_FALLBACK_DAILY_CAP). Over the cap
+ *    the engine errors for this prompt (not billed) and an ops alert opens.
+ *    A cap of 0 means no fallback at all (as TRACKER_API_FALLBACK=off): the
+ *    scraper error is the result and no cap alert opens.
+ *  - Every other engine, and ChatGPT / Gemini without the scraper: today's
+ *    policy, 3 tries with backoff, noRetry errors stop early.
+ */
+async function searchPlatform(platformId, query, ctx, opts = {}) {
+  if (!scraperOnFor(platformId)) {
+    return withRetry(() => searchPlatformDirect(platformId, query, ctx, opts));
+  }
+  let scraperErr;
+  try {
+    return await withRetry(() => searchScraperApp(platformId, query, ctx, opts), 1);
+  } catch (err) {
+    scraperErr = err;
+  }
+  const key = API_KEY_OF[platformId];
+  // TRACKER_API_FALLBACK_DAILY_CAP=0 is "no fallback", not "always capped".
+  const canFallBack = apiFallbackOn() && fallbackBudget.dailyCap() > 0 && !!(key && process.env[key]);
+  console.warn(`[ai-tracker] ${platformId} app answer failed (${scraperErr && scraperErr.message}); ${canFallBack ? 'trying the API' : 'no API fallback'}`);
+  if (!canFallBack) throw scraperErr;
+  const budget = await fallbackBudget.take(platformId);
+  if (!budget.ok) {
+    noteFallbackCapReached(platformId, budget.cap);
+    const err = new Error(`${platformId}: app answer failed and today's API fallback cap (${budget.cap}) is used: ${scraperErr && scraperErr.message}`);
+    err.noRetry = true;
+    err.fallbackCapped = true;
+    throw err;
+  }
+  noteFallbackUnderCap();
+  const result = await withRetry(() => searchPlatformDirect(platformId, query, ctx, opts));
+  return { ...result, fallbackFrom: 'scraper', fallbackReason: String((scraperErr && (scraperErr.kind || scraperErr.message)) || '').slice(0, 60) };
+}
+
+/**
+ * Tracker 2.0 (T4, plan 4.9): copy where an answer came from, and its
+ * compact evidence, onto the stored platform result. Every engine returns
+ * source / provider / answeredAt / modelVariant; the LLM Scraper adds the
+ * sources it cited, how many pages it read, brand entities and the market.
+ * Only fields that are present are written (older readers see no change).
+ */
+function copyAnswerSource(platformResult, result) {
+  if (!result || typeof result !== 'object') return platformResult;
+  if (result.modelVariant) platformResult.modelVariant = result.modelVariant;
+  if (result.source === 'app' || result.source === 'api') platformResult.source = result.source;
+  if (typeof result.provider === 'string' && result.provider) platformResult.provider = result.provider;
+  if (result.answeredAt instanceof Date && !Number.isNaN(result.answeredAt.getTime())) platformResult.answeredAt = result.answeredAt;
+  if (result.fallbackFrom === 'scraper') platformResult.fallbackFrom = 'scraper';
+  if (Array.isArray(result.sources)) {
+    platformResult.sources = result.sources.slice(0, 30);
+  } else if (Array.isArray(result.citations) && result.citations.length > 0 && !result.noAnswer) {
+    // API engines: their cited URLs as a compact source list.
+    platformResult.sources = result.citations.slice(0, 30).map((url) => ({ url, domain: extractDomainFromURL(url) }));
+  }
+  if (Number.isFinite(result.searchResultsCount)) platformResult.searchResultsCount = result.searchResultsCount;
+  if (Array.isArray(result.brandEntities) && result.brandEntities.length > 0) platformResult.brandEntities = result.brandEntities.slice(0, 50);
+  if (typeof result.checkUrl === 'string' && result.checkUrl) platformResult.checkUrl = result.checkUrl;
+  if (typeof result.vendorModel === 'string' && result.vendorModel) platformResult.vendorModel = result.vendorModel;
+  if (result.market && Number.isInteger(result.market.locationCode)) platformResult.market = result.market;
+  return platformResult;
 }
 
 /**
@@ -3870,8 +4441,16 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
     let batchItem = null; // batched analyzer: this answer, for the prompt's barrier
 
     try {
-      // Step 1: Search platform
-      const result = await withRetry(() => searchPlatform(platform.id, prompt.prompt, ctx, { market: googleMarketOfScan }));
+      // Step 1: Search platform. Tracker 2.0 (engines lane): searchPlatform
+      // applies each engine's retry policy and provider chain itself (no
+      // outer withRetry: three tries around a 120 s scraper call is too long).
+      const result = await searchPlatform(platform.id, prompt.prompt, ctx, {
+        market: googleMarketOfScan,
+        // Priority mode: the app question queued at scan start, if any.
+        queuedTask: queuedScraperTasks.get(`${platform.id}|${String(prompt._id)}`) || null,
+      });
+      // Tracker 2.0: source / provider / answeredAt / evidence, every engine.
+      copyAnswerSource(platformResult, result);
 
       if (result?.noAnswer) {
         // Google surfaces: Google showed no AI Overview / AI Mode answer for
@@ -3898,7 +4477,8 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
 
         // Step 2: Embed structured citations for Gemini/Claude. (The Google
         // surfaces' answers come back already normalised: normalizeGoogleAnswer.)
-        if (platform.id === 'gemini' || platform.id === 'claude') {
+        // Tracker 2.0: app answers (LLM Scraper) come back already normalised.
+        if ((platform.id === 'gemini' || platform.id === 'claude') && !result.citationsEmbedded) {
           answer = embedCitationsInAnswer(answer, result.citations, platform.id, {
             blocks: result.blocks || [],
             groundingSupports: result.groundingSupports || [],
@@ -3941,6 +4521,19 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   // UX audit H6: report once before any answer, so the first prompt reads
   // "Scanning" from second 0 (the first answer can take a minute or more).
   await emitProgress();
+
+  // Tracker 2.0 (engines lane): a scheduled scan in priority mode
+  // (TRACKER_SCRAPER_MODE_SCHEDULED=priority) queues every ChatGPT / Gemini
+  // app question of the run first; otherwise (default, and every manual
+  // scan) this is an empty map and every answer is a live call.
+  // INTEGRATION (cadence lane): build these pairs from the same per-engine
+  // due plan the loop below asks, so no task is posted for a pair this scan skips.
+  const queuedScraperTasks = await prefetchScraperTasks(
+    availablePlatforms.flatMap((platform) => prompts
+      .filter((prompt) => !(prompt.models && prompt.models.length > 0 && !prompt.models.includes(platform.id)))
+      .map((prompt) => ({ platformId: platform.id, prompt, ctx: costCtxOf(platform, prompt) }))),
+    googleMarketOfScan, ctx,
+  );
 
   // Each platform runs its prompts sequentially; platforms run in parallel.
   const platformPromises = availablePlatforms.map(async (platform) => {
@@ -4019,6 +4612,17 @@ module.exports = {
   searchGoogleAiOverview,
   searchGoogleAiMode,
   googleMarket,
+  // Tracker 2.0 (T4): ChatGPT / Gemini app answers (DataForSEO LLM Scraper),
+  // also for the public free tools (D15) when they are switched on. The
+  // OpenAI helpers are shared with the prompt suggestions (aiTrackerController).
+  searchChatGPTScraper,
+  searchGeminiScraper,
+  // The provider chain (scraper first, capped API fallback) for one engine:
+  // what the public tools should call to get the same answers as a scan.
+  searchPlatform,
+  openAiReasoningEffort,
+  isOpenAiReasoningModel,
+  openAiUtilityModel,
   normalizeBrandKey,
   isSameBrand,
   canonicalBrandName,
@@ -4063,5 +4667,8 @@ module.exports = {
     // Google surfaces: the DataForSEO parser and answer normaliser, and the
     // availability log (its warning names the missing env var(s)).
     parseGoogleAiResult, normalizeGoogleAnswer, googleAnswerHasProse, getAvailablePlatforms, platformUnavailableReason,
+    // Tracker 2.0 engines lane
+    searchPlatform, copyAnswerSource, backupAnalyzerBody, chatgptModel, chatgptFallbackModel, claudeModel, ANALYZER_JSON_SCHEMA,
+    prefetchScraperTasks, stripMarkdownImages, claudeThinkingFields, withRetry,
   },
 };

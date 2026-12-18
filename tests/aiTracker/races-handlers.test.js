@@ -151,7 +151,7 @@ describe('R7 — workspace concurrent-scan cap under 3-way trigger (F4-04)', () 
       `scans(${scanDocs}) must be ≥1 and ≤ accepted(${accepted}); tracker/scan states: ${statuses.join(', ')}`,
     );
     await ledger.assertConservation(beforeBal, orgId.toString(), {
-      settled: 5 * readyScans,
+      settled: 15 * readyScans, // manual refresh is 15 credits per prompt (SPEC P15)
       label: `R7 (billed for ${readyScans} completed scan(s); ${statuses.join(', ')})`,
     });
     await ledger.assertNoPendingTx({ organizationId: orgId.toString() }, 'R7');

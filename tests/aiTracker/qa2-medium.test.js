@@ -315,7 +315,7 @@ describe('H1: the backup analyzers (gate A test gap)', () => {
   const analysis = { brands: [{ name: 'Salesforce', mentions: 2 }, { name: 'Pipedrive', mentions: 3 }, { name: 'HubSpot', mentions: 1 }], citationUrls: ['https://www.pipedrive.com/en/pricing?utm_source=openai'], sentiment: { label: 'positive', score: 80 } };
   const openAiReply = (content) => ({ choices: [{ message: { content } }], usage: { prompt_tokens: 10, completion_tokens: 10 }, model: 'gpt-4o-mini' });
 
-  it('with no OpenRouter key, the OpenAI backup answers in JSON mode and the result is a real analysis', { timeout: 30_000 }, async () => {
+  it('with no OpenRouter key, the OpenAI backup answers with Structured Outputs and the result is a real analysis', { timeout: 30_000 }, async () => {
     const savedKey = process.env.OPENROUTER_API_KEY;
     delete process.env.OPENROUTER_API_KEY;
     try {
@@ -332,8 +332,15 @@ describe('H1: the backup analyzers (gate A test gap)', () => {
       const call = vendorMock.calls.find((c) => c.vendor === 'chatgpt');
       const body = JSON.parse(call.body);
       assert.match(call.url, /api\.openai\.com\/v1\/chat\/completions/);
-      assert.equal(body.model, 'gpt-4o-mini');
-      assert.deepEqual(body.response_format, { type: 'json_object' });
+      // Tracker 2.0 (T4, R11): gpt-6-luna, reasoning off, no temperature,
+      // max_completion_tokens, json_schema (strict).
+      assert.equal(body.model, 'gpt-6-luna');
+      assert.equal(body.reasoning_effort, 'none');
+      assert.equal('temperature' in body, false);
+      assert.equal('max_tokens' in body, false);
+      assert.equal(body.max_completion_tokens, 4096);
+      assert.equal(body.response_format.type, 'json_schema');
+      assert.equal(body.response_format.json_schema.strict, true);
       assert.match(body.messages[0].content, /List each brand ONCE/);
     } finally {
       process.env.OPENROUTER_API_KEY = savedKey;

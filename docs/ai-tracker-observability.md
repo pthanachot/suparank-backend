@@ -161,3 +161,52 @@ Overrides act in enforce mode only: observe never changes a cadence, force
 slow is refused outside enforce, and a force slow set under enforce stops
 (monitors re-armed at the next check) once the env moves to observe or off.
 Keep `observe` until the new stack passes the gate.
+
+## Engine sources: app answers and the API fallback (Tracker 2.0, T4)
+
+ChatGPT and Gemini are read from the real apps through the DataForSEO LLM Scraper
+(`services/llmScraper.js`, live endpoint, about $0.004 per answer, up to 120 s at the vendor). Their own
+APIs are the fallback. Claude (Haiku 5.5) and Perplexity are API only; AI Overviews and
+AI Mode are DataForSEO SERP reads. Every stored result carries `source` (`app` | `api`),
+`provider`, `answeredAt`, `modelVariant`, and `fallbackFrom: 'scraper'` when the API
+answered instead of the app.
+
+| Env | Default | Meaning |
+|---|---|---|
+| `TRACKER_SCRAPER_ENGINES` | `chatgpt,gemini` | engines asked through the LLM Scraper first; `off` = none (API only, today's path) |
+| `TRACKER_API_FALLBACK` | on | `off` = a failed app answer is an error, never an API call |
+| `TRACKER_API_FALLBACK_DAILY_CAP` | 500 | API fallback calls per UTC day, platform-wide (Mongo `trackerfallbackbudgets`, memory when the DB is down); `0` = no fallback calls (same as `TRACKER_API_FALLBACK=off`, no cap alert) |
+| `TRACKER_CHATGPT_FORCE_WEB_SEARCH` | false | ChatGPT scraper `force_web_search` (D2) |
+| `TRACKER_SCRAPER_TIMEOUT_MS` | 150000 | live call timeout (the vendor's limit is 120 s; a timeout books the $0.004 list price as an estimate, fee kind `llm_scraper_<se>_timeout`) |
+| `TRACKER_SCRAPER_MODE_SCHEDULED` | `live` | `priority`: scheduled (cron) scans queue every ChatGPT / Gemini question at scan start (task_post, priority 2, $0.0024) and read each by id; manual scans are always live |
+| `TRACKER_SCRAPER_POLL_MS` / `TRACKER_SCRAPER_PRIORITY_WAIT_MS` | 20000 / 600000 | priority mode: poll interval, and how long after posting a still-pending question waits before it is asked live |
+| `TRACKER_CLAUDE_MODEL` | `claude-haiku-5-5` | Claude engine model |
+| `CHATGPT_MODEL` / `CHATGPT_FALLBACK_MODEL` | `gpt-6-luna` / `gpt-5.6-luna` | ChatGPT API path (Responses + web_search, reasoning effort low) |
+| `TRACKER_OPENAI_UTILITY_MODEL` | `gpt-6-luna` | backup analyzer and prompt suggestions (reasoning none, Structured Outputs) |
+| `TRACKER_GEMINI_MODEL` | `gemini-2.5-flash-lite` | Gemini API path |
+
+Retry policy: an app answer gets one try plus one retry (5xx, 429, network, timeout, empty
+answer, and the transient DataForSEO codes 40101, 40103, 40106, 40107 "Response timeout",
+40202 / 40209 rate limits, the last two after Retry-After or a 15 s / 5 s pause). Account
+codes (HTTP 401/403, 40100, 40104, 40201, 40204, 40207, 40208), funds codes (HTTP 402, 40200,
+40203, 40210) and request rejections (40205 / 40206 duplicate-task limits, other 4xxxx,
+including 40102 "No Search Results", which is an error for these engines, not "No AI answer")
+are not retried and go straight to the API fallback. Only account and funds codes open the
+`tracker.llm-scraper` alert (`llmScraper.classifyCode`; the Google surfaces use the same sets).
+Over the daily cap the engine result is an error for that prompt (not billed).
+
+Ops alerts: `tracker.llm-scraper` (DataForSEO refused the account or has no funds; resolves
+on the next app answer) and `tracker.api-fallback-cap` (the daily cap was reached; resolves on
+the next fallback under the cap). Log lines: `[chatgpt-app]` / `[gemini-app]` per answer,
+`[ai-tracker] <engine> app answer failed (...); trying the API`.
+
+Ledger: one row per call. App answers: model `dataforseo/llm_scraper/chat_gpt|gemini`, fee
+line `{ vendor: 'dataforseo', kind: 'llm_scraper_<se>' }` at the response's `cost`, pricing
+`vendor_reported`, booked whenever a response came back (also on a task error). API engines
+book tokens plus the fee their response shows (`config/vendorFees.js` extractors): OpenAI $0.01
+per `web_search_call`, Gemini $0.035 per grounded prompt, Claude $0.01 per
+`usage.server_tool_use.web_search_requests`, Perplexity `usage.cost` or the $0.005 request fee
+(estimate). Google surfaces book the response `cost` as a `serp_<engine>` fee line.
+
+Smoke: `SMOKE=1 node scripts/smokeVendors.js` now also probes `chatgpt_app` and `gemini_app`
+(billed, about $0.008).

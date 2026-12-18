@@ -101,7 +101,60 @@ function googleEnginesSwitchedOff() {
   return /^(off|false|0)$/i.test(String(process.env.TRACKER_GOOGLE_ENGINES || '').trim());
 }
 
+// ─── Tracker 2.0 engine sources (T4, tracker2-engines lane) ─────────────────
+// ChatGPT and Gemini are read from the real apps through DataForSEO's LLM
+// Scraper (label "App"); their own APIs stay as a tested fallback (label
+// "API"). Claude and Perplexity are API only; the Google surfaces are
+// DataForSEO SERP reads (label "App"). Pure env reads, like the rest of this file.
+
+/** Engines the DataForSEO LLM Scraper can answer for. */
+const SCRAPER_PLATFORM_IDS = Object.freeze(['chatgpt', 'gemini']);
+
+/** Both DataForSEO credentials are set (LLM Scraper and Google surfaces). */
+function dataForSeoConfigured() {
+  return !!(process.env.DATAFORSEO_LOGIN && process.env.DATAFORSEO_PASSWORD);
+}
+
+/**
+ * The engines asked through the LLM Scraper first: TRACKER_SCRAPER_ENGINES
+ * (comma list, default "chatgpt,gemini"; "off" / "none" / "false" / "0" = none).
+ * Unknown ids are ignored.
+ */
+function scraperEngines() {
+  const raw = process.env.TRACKER_SCRAPER_ENGINES;
+  if (raw == null || String(raw).trim() === '') return [...SCRAPER_PLATFORM_IDS];
+  if (/^(off|none|false|0)$/i.test(String(raw).trim())) return [];
+  const want = String(raw).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  return SCRAPER_PLATFORM_IDS.filter((id) => want.includes(id));
+}
+
+/** This engine is asked through the LLM Scraper first (listed and credentials set). */
+function scraperOnFor(id) {
+  return dataForSeoConfigured() && scraperEngines().includes(id);
+}
+
+/** TRACKER_API_FALLBACK (default on): a failed scraper answer may fall back to the engine's API. */
+function apiFallbackOn() {
+  return !/^(off|false|0|no)$/i.test(String(process.env.TRACKER_API_FALLBACK || '').trim());
+}
+
+/**
+ * The market the DataForSEO engines (LLM Scraper and Google surfaces) are asked
+ * in: one market for all four, the monitor's (googleCountry) else the server
+ * default. Same value as googleMarket(); the plan's name for it.
+ */
+function trackerMarket(tracker = null) {
+  return googleMarket(tracker);
+}
+
 module.exports = {
+  // Tracker 2.0 engine sources (tracker2-engines lane)
+  SCRAPER_PLATFORM_IDS,
+  dataForSeoConfigured,
+  scraperEngines,
+  scraperOnFor,
+  apiFallbackOn,
+  trackerMarket,
   PLATFORMS,
   PLATFORM_IDS,
   GOOGLE_PLATFORM_IDS,

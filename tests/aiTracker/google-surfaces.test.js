@@ -283,7 +283,13 @@ describe('searchGoogleAiMode: no answer, errors, retries', () => {
       status_code: 20000, cost: 0, tasks: [{ status_code: 40102, status_message: 'No Search Results.', result: null }],
     })] });
     const r = await engine.searchGoogleAiMode('q', null);
-    assert.deepEqual(r, { noAnswer: true, answer: '', citations: [], fanoutQueries: [], modelVariant: 'dataforseo-ai-mode', costUsd: 0 });
+    // Tracker 2.0 (T4): every engine also says where the answer came from.
+    const { source, provider, answeredAt, market, ...rest } = r;
+    assert.equal(source, 'app');
+    assert.equal(provider, 'dataforseo_serp');
+    assert.ok(answeredAt instanceof Date);
+    assert.equal(market.locationCode, 2840);
+    assert.deepEqual(rest, { noAnswer: true, answer: '', citations: [], fanoutQueries: [], modelVariant: 'dataforseo-ai-mode', costUsd: 0 });
   });
 
   it('a page with no ai_* block is no answer (Google showed no AI Overview)', async () => {

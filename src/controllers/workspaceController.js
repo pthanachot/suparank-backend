@@ -348,7 +348,8 @@ const createWorkspace = async (req, res) => {
     });
     if (result?.quota) {
       const addOn = result.addOn || null;
-      let error = `Your ${result.displayName} plan allows ${result.quota.limit} workspace(s). Upgrade for more.`;
+      const n = result.quota.limit;
+      let error = `Your ${result.displayName} plan allows ${n} workspace${n === 1 ? '' : 's'}. Upgrade for more.`;
       if (addOn && addOn.remaining > 0) error = `Your ${result.displayName} plan has ${result.quota.limit} workspaces. Add a client workspace for $${addOn.price} a month.`;
       else if (addOn) error = `Your ${result.displayName} plan has ${result.quota.limit} workspaces. Talk to sales for more clients.`;
       return res.status(429).json({

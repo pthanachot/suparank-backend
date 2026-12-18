@@ -138,7 +138,7 @@ const TIERS = [
   },
   {
     tier: 'professional',
-    displayName: 'Professional',
+    displayName: 'Pro', // the name every page sells (tier id stays 'professional')
     monthlyPrice: 129,
     yearlyPrice: 1290, // 2 months free
     // Launch pricing (px/SPEC.md P1) — Pro $129: 5 client workspaces, 40 articles/mo,

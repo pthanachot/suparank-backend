@@ -46,6 +46,20 @@ const { applyCustomTemplate } = require('./emailPortalController');
 const promptRules = require('../services/aiTrackerPromptRules');
 // px/SPEC.md T1: the org's active-prompt pool (count + write under orgLock).
 const promptCapacity = require('../services/trackerPromptCapacity');
+
+// Copy review: refusals name the plan as the pricing page does ("Pro", not
+// the tier id "professional"). The monthly prompt counter is a churn guard
+// now (new prompts a month), not the plan's headline prompt allowance.
+function planLabel(tier) {
+  return (promptCapacity.PLAN_LABEL && promptCapacity.PLAN_LABEL[tier]) || tier;
+}
+function promptChurnMessage(tier, config, used) {
+  const limit = config.maxAiTrackerPromptsPerMonth;
+  if ((config.aiTrackerPromptLimitType || 'monthly') === 'lifetime') {
+    return `Your ${planLabel(tier)} plan includes ${limit} AI Tracker prompts. You have used ${used}.`;
+  }
+  return `Your ${planLabel(tier)} plan adds up to ${limit} new prompts a month. You added ${used} this month.`;
+}
 // Tracker 2.0 (T4): per-engine cadence (pure rules) and write-time carry-forward.
 const trackerCadence = require('../services/aiTrackerCadence');
 const trackerCarry = require('../services/aiTrackerCarry');
@@ -3809,7 +3823,7 @@ function perMonitorCapDeny(tierInfo, count) {
   const cap = tierInfo?.config?.maxAiTrackerPromptsPerMonitor;
   if (cap == null || count <= cap) return null;
   return {
-    error: `Your ${tierInfo.tier} plan allows up to ${cap} active prompts per monitor`,
+    error: `Your ${planLabel(tierInfo.tier)} plan allows up to ${cap} active prompts per monitor.`,
     code: 'PROMPT_CAP_REACHED',
     quota: { limit: cap, used: 0, requested: count, tier: tierInfo.tier, limitKey: 'maxAiTrackerPromptsPerMonitor' },
   };
@@ -4205,7 +4219,7 @@ const updateTracker = async (req, res) => {
         const maxPlatforms = config?.maxAiTrackerPlatforms ?? validPlatformIds.length;
         if (filtered.length > maxPlatforms) {
           return res.status(400).json({
-            error: `Your ${tier} plan allows up to ${maxPlatforms} AI platform${maxPlatforms !== 1 ? 's' : ''}`,
+            error: `Your ${planLabel(tier)} plan allows up to ${maxPlatforms} AI engine${maxPlatforms !== 1 ? 's' : ''}.`,
             code: 'PLATFORM_LIMIT',
             quota: { limit: maxPlatforms, requested: filtered.length, tier },
           });
@@ -4551,7 +4565,7 @@ const setup = async (req, res) => {
         const monitorCount = await AiTracker.countDocuments({ workspaceId: workspace._id });
         if (monitorCount >= config.maxAiTrackerMonitors) {
           return res.status(429).json({
-            error: `Your ${tier} plan allows up to ${config.maxAiTrackerMonitors} AI Tracker monitor${config.maxAiTrackerMonitors !== 1 ? 's' : ''} per workspace`,
+            error: `Your ${planLabel(tier)} plan allows up to ${config.maxAiTrackerMonitors} AI Tracker monitor${config.maxAiTrackerMonitors !== 1 ? 's' : ''} per workspace.`,
             code: 'QUOTA_EXCEEDED',
             quota: { limit: config.maxAiTrackerMonitors, used: monitorCount, tier, limitKey: 'maxAiTrackerMonitors' },
           });
@@ -4599,7 +4613,7 @@ const setup = async (req, res) => {
           return res.status(429).json({
             error: withheld
               ? freeBundle.WITHHELD_ERROR
-              : `Your ${tier} plan allows ${config.maxAiTrackerPromptsPerMonth} AI Tracker prompts (${used} used, ${promptCount} requested)`,
+              : promptChurnMessage(tier, config, used),
             code: 'QUOTA_EXCEEDED',
             quota: { limit: config.maxAiTrackerPromptsPerMonth, used, tier, limitKey: 'maxAiTrackerPromptsPerMonth', ...(withheld ? { freeBundleWithheld: true } : {}) },
           });
@@ -4652,7 +4666,7 @@ const setup = async (req, res) => {
           // F1-06: roll back the prompt-quota increment before the 400.
           if (promptQuotaRollback) await promptQuotaRollback();
           return res.status(400).json({
-            error: `Your ${tier} plan allows up to ${maxPlatforms} AI platform${maxPlatforms !== 1 ? 's' : ''}`,
+            error: `Your ${planLabel(tier)} plan allows up to ${maxPlatforms} AI engine${maxPlatforms !== 1 ? 's' : ''}.`,
             code: 'PLATFORM_LIMIT',
             quota: { limit: maxPlatforms, requested: selectedPlatforms.length, tier },
           });
@@ -5157,7 +5171,7 @@ const addPrompt = async (req, res) => {
         });
         if (active >= cap) {
           return res.status(429).json({
-            error: `Your ${tier} plan allows up to ${cap} active prompts per monitor`,
+            error: `Your ${planLabel(tier)} plan allows up to ${cap} active prompts per monitor.`,
             code: 'PROMPT_CAP_REACHED',
             quota: { limit: cap, used: active, tier, limitKey: 'maxAiTrackerPromptsPerMonitor' },
           });
@@ -5332,7 +5346,7 @@ const updatePrompt = async (req, res) => {
           });
           if (activeCount >= cap) {
             return res.status(429).json({
-              error: `Your ${tier} plan allows up to ${cap} active prompts per monitor`,
+              error: `Your ${planLabel(tier)} plan allows up to ${cap} active prompts per monitor.`,
               code: 'PROMPT_CAP_REACHED',
               quota: { limit: cap, used: activeCount, tier, limitKey: 'maxAiTrackerPromptsPerMonitor' },
             });
@@ -5740,7 +5754,7 @@ const bulkUpdatePrompts = async (req, res) => {
         ]);
         if (resuming > 0 && activeCount + resuming > cap) {
           return res.status(429).json({
-            error: `Your ${tierInfo.tier} plan allows up to ${cap} active prompts per monitor`,
+            error: `Your ${planLabel(tierInfo.tier)} plan allows up to ${cap} active prompts per monitor.`,
             code: 'PROMPT_CAP_REACHED',
             quota: { limit: cap, used: activeCount, requested: resuming, tier: tierInfo.tier, limitKey: 'maxAiTrackerPromptsPerMonitor' },
           });
@@ -6152,7 +6166,7 @@ const createMonitor = async (req, res) => {
         const monitorCount = await AiTracker.countDocuments({ workspaceId: workspace._id });
         if (monitorCount >= config.maxAiTrackerMonitors) {
           return res.status(429).json({
-            error: `Your ${tier} plan allows up to ${config.maxAiTrackerMonitors} AI Tracker monitor${config.maxAiTrackerMonitors !== 1 ? 's' : ''} per workspace`,
+            error: `Your ${planLabel(tier)} plan allows up to ${config.maxAiTrackerMonitors} AI Tracker monitor${config.maxAiTrackerMonitors !== 1 ? 's' : ''} per workspace.`,
             code: 'QUOTA_EXCEEDED',
             quota: { limit: config.maxAiTrackerMonitors, used: monitorCount, tier, limitKey: 'maxAiTrackerMonitors' },
           });
@@ -6200,7 +6214,7 @@ const createMonitor = async (req, res) => {
           return res.status(429).json({
             error: withheld
               ? freeBundle.WITHHELD_ERROR
-              : `Your ${tier} plan allows ${config.maxAiTrackerPromptsPerMonth} AI Tracker prompts (${used} used, ${promptCount} requested)`,
+              : promptChurnMessage(tier, config, used),
             code: 'QUOTA_EXCEEDED',
             quota: { limit: config.maxAiTrackerPromptsPerMonth, used, tier, limitKey: 'maxAiTrackerPromptsPerMonth', ...(withheld ? { freeBundleWithheld: true } : {}) },
           });
@@ -6253,7 +6267,7 @@ const createMonitor = async (req, res) => {
           // F1-06: roll back the prompt-quota increment before the 400.
           if (promptQuotaRollback) await promptQuotaRollback();
           return res.status(400).json({
-            error: `Your ${tier} plan allows up to ${maxPlatforms} AI platform${maxPlatforms !== 1 ? 's' : ''}`,
+            error: `Your ${planLabel(tier)} plan allows up to ${maxPlatforms} AI engine${maxPlatforms !== 1 ? 's' : ''}.`,
             code: 'PLATFORM_LIMIT',
             quota: { limit: maxPlatforms, requested: selectedPlatforms.length, tier },
           });
@@ -6458,7 +6472,7 @@ const updateMonitor = async (req, res) => {
         const maxPlatforms = config?.maxAiTrackerPlatforms ?? validPlatformIds.length;
         if (filtered.length > maxPlatforms) {
           return res.status(400).json({
-            error: `Your ${tier} plan allows up to ${maxPlatforms} AI platform${maxPlatforms !== 1 ? 's' : ''}`,
+            error: `Your ${planLabel(tier)} plan allows up to ${maxPlatforms} AI engine${maxPlatforms !== 1 ? 's' : ''}.`,
             code: 'PLATFORM_LIMIT',
             quota: { limit: maxPlatforms, requested: filtered.length, tier },
           });
@@ -6577,7 +6591,7 @@ const addMonitorPrompt = async (req, res) => {
         });
         if (active >= cap) {
           return res.status(429).json({
-            error: `Your ${tier} plan allows up to ${cap} active prompts per monitor`,
+            error: `Your ${planLabel(tier)} plan allows up to ${cap} active prompts per monitor.`,
             code: 'PROMPT_CAP_REACHED',
             quota: { limit: cap, used: active, tier, limitKey: 'maxAiTrackerPromptsPerMonitor' },
           });
@@ -6710,7 +6724,7 @@ const updateMonitorPrompt = async (req, res) => {
           });
           if (activeCount >= cap) {
             return res.status(429).json({
-              error: `Your ${tier} plan allows up to ${cap} active prompts per monitor`,
+              error: `Your ${planLabel(tier)} plan allows up to ${cap} active prompts per monitor.`,
               code: 'PROMPT_CAP_REACHED',
               quota: { limit: cap, used: activeCount, tier, limitKey: 'maxAiTrackerPromptsPerMonitor' },
             });
@@ -7459,7 +7473,7 @@ const trackContentKeyword = async (req, res) => {
         const monitorCount = await AiTracker.countDocuments({ workspaceId: workspace._id });
         if (monitorCount >= monitorCap) {
           return res.status(429).json({
-            error: `Your ${tierInfo.tier} plan allows up to ${monitorCap} AI Tracker monitor${monitorCap !== 1 ? 's' : ''} per workspace`,
+            error: `Your ${planLabel(tierInfo.tier)} plan allows up to ${monitorCap} AI Tracker monitor${monitorCap !== 1 ? 's' : ''} per workspace.`,
             code: 'QUOTA_EXCEEDED',
             quota: { limit: monitorCap, used: monitorCount, tier: tierInfo.tier, limitKey: 'maxAiTrackerMonitors' },
           });
@@ -7525,7 +7539,7 @@ const trackContentKeyword = async (req, res) => {
         : 0;
       if (active + adding > promptCap) {
         return res.status(429).json({
-          error: `Your ${tierInfo.tier} plan allows up to ${promptCap} active prompts per monitor`,
+          error: `Your ${planLabel(tierInfo.tier)} plan allows up to ${promptCap} active prompts per monitor.`,
           code: 'PROMPT_CAP_REACHED',
           quota: { limit: promptCap, used: active, tier: tierInfo.tier, limitKey: 'maxAiTrackerPromptsPerMonitor' },
         });
@@ -7753,3 +7767,4 @@ module.exports.__test = {
 module.exports.__test.formatCompetitors = formatCompetitors;
 // Tracker 2.0 (T4, tracker2-cadence lane): per-engine cadence and carry seams.
 Object.assign(module.exports.__test, { tracker2Cadence, carriedFields, freshAnswerCount, earlierDate, patchAnswers, withoutCarried, carriedSameAsBefore });
+Object.assign(module.exports.__test, { planLabel, promptChurnMessage });

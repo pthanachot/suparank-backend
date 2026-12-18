@@ -293,10 +293,14 @@ const TIER_ORDER = ['free', 'standard', 'professional', 'agency'];
 /**
  * Build a short upgrade hint, e.g. "Upgrade to Professional for 50 articles/month".
  */
+// Plan names as the pricing page prints them (copy review: never a tier id).
+const TIER_LABEL = Object.freeze({ free: 'Free', standard: 'Standard', professional: 'Pro', agency: 'Agency' });
+
 function _upgradeHint(currentTier, limitKey) {
   const idx = TIER_ORDER.indexOf(currentTier);
   if (idx < 0 || idx >= TIER_ORDER.length - 1) return null;
-  return `Upgrade to ${TIER_ORDER[idx + 1]} for higher limits`;
+  const next = TIER_ORDER[idx + 1];
+  return `Upgrade to ${TIER_LABEL[next] || next} for higher limits.`;
 }
 
 /**

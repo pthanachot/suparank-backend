@@ -36,8 +36,7 @@ const orgLock = require('./orgLock');
 const UNITS_PER_DAILY = 5;
 const UNITS = Object.freeze({ Daily: 5, Weekly: 1, 'Bi-weekly': 1, Monthly: 1 });
 const FREQUENCIES = Object.freeze(['Daily', 'Weekly', 'Bi-weekly', 'Monthly']);
-// Plan names as the pricing page prints them (the stored displayName of the
-// professional tier is "Professional").
+// Plan names as the pricing page prints them (keyed by tier id).
 const PLAN_LABEL = Object.freeze({ free: 'Free', standard: 'Standard', professional: 'Pro', agency: 'Agency' });
 const NEXT_PLAN = Object.freeze({ standard: 'professional', professional: 'agency' });
 
@@ -620,6 +619,7 @@ async function ignoreFreeQuotaSourceOnPaid(req, res, next) {
 }
 
 module.exports = {
+  PLAN_LABEL,
   UNITS,
   UNITS_PER_DAILY,
   FREQUENCIES,

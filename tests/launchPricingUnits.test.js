@@ -546,3 +546,22 @@ describe('deploy review: test-mode checkout guard (pure)', () => {
     if (m) assert.equal(m[1], 'support@suparank.ai');
   });
 });
+
+describe('copy review: the plan is "Pro" wherever it is printed', () => {
+  test('tier display name, Stripe product name, upgrade hint and tracker refusals', () => {
+    const { TIERS } = require('../src/scripts/configTiers');
+    assert.equal(TIERS.find((t) => t.tier === 'professional').displayName, 'Pro');
+    const { buildPriceManifest } = require('../src/config/stripeCatalog');
+    const pro = buildPriceManifest().find((m) => m.key === 'pro-monthly');
+    assert.equal(pro.product.name, 'SupaRank Pro');
+    const tierService = require('../src/services/tierService');
+    assert.equal(tierService._upgradeHint('standard'), 'Upgrade to Pro for higher limits.');
+    const { planLabel, promptChurnMessage } = require('../src/controllers/aiTrackerController').__test;
+    assert.equal(planLabel('professional'), 'Pro');
+    assert.equal(promptChurnMessage('standard', { maxAiTrackerPromptsPerMonth: 50 }, 50),
+      'Your Standard plan adds up to 50 new prompts a month. You added 50 this month.');
+    assert.equal(promptChurnMessage('free', { maxAiTrackerPromptsPerMonth: 5, aiTrackerPromptLimitType: 'lifetime' }, 5),
+      'Your Free plan includes 5 AI Tracker prompts. You have used 5.');
+    assert.doesNotMatch(promptChurnMessage('professional', { maxAiTrackerPromptsPerMonth: 500 }, 3), /professional|\u2014/);
+  });
+});

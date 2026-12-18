@@ -21,6 +21,8 @@
 
 const { htmlEscape } = require('./htmlEscape');
 const { FONT_STACK } = require('./emailTheme');
+// Google surfaces: the one "can this result be scored" rule (no error, not noAnswer).
+const { isMeasured } = require('../services/aiTrackerVisibility');
 
 const BORDER = '#F3F4F6';
 const FG = '#111827';
@@ -29,14 +31,40 @@ const FG_MUTED = '#9CA3AF';
 
 const cell = (extra = '') => `font-family:${FONT_STACK};${extra}`;
 
-/** Per-platform visibility/mentions/citations, current scan only. */
+/**
+ * Google surfaces: what a noAnswer result means for each engine, in the
+ * neutral note next to the platform row ("3 with no AI Overview").
+ */
+const NO_ANSWER_LABEL = { ai_overview: 'no AI Overview', ai_mode: 'no AI Mode answer' };
+
+/**
+ * Per-platform visibility/mentions/citations, current scan only.
+ *
+ * Google surfaces: when the stats carry answeredCount (computePlatformStats),
+ * the Mentions denominator is the engine's measured answers, so a prompt where
+ * Google showed no AI answer (noAnswerCount) is left out like an errored one,
+ * and an engine that did not run in this scan (no result at all, e.g. a
+ * monitor that never turned the Google engines on) gets no row. Older stats
+ * without the counts keep the old resultCount - errorCount denominator.
+ */
 function buildPlatformRows(platStats = [], resultCount = 0) {
   return platStats
+    .filter((p) => !Number.isFinite(p.answeredCount)
+      || p.answeredCount + (p.errorCount || 0) + (p.noAnswerCount || 0) > 0)
     .map((p) => {
-      const total = resultCount - p.errorCount;
+      const noAnswer = p.noAnswerCount || 0;
+      const total = Number.isFinite(p.answeredCount) ? p.answeredCount : resultCount - p.errorCount - noAnswer;
+      const notes = [];
+      if (p.errorCount > 0) {
+        notes.push(`<span style="color:#EF4444;">${htmlEscape(p.errorCount)} error${p.errorCount > 1 ? 's' : ''}</span>`);
+      }
+      // Neutral (muted, not red): no AI answer is a measurement, not a failure.
+      if (noAnswer > 0) {
+        notes.push(`<span style="color:${FG_MUTED};">${htmlEscape(noAnswer)} with ${htmlEscape(NO_ANSWER_LABEL[p.platformId] || 'no AI answer')}</span>`);
+      }
       const errorCell =
-        p.errorCount > 0
-          ? `<td style="${cell('padding:10px 16px;color:#EF4444;font-size:12px;')}">${p.errorCount} error${p.errorCount > 1 ? 's' : ''}</td>`
+        notes.length > 0
+          ? `<td style="${cell('padding:10px 16px;font-size:12px;')}">${notes.join('<br>')}</td>`
           : '<td></td>';
       return (
         `<tr style="border-bottom:1px solid ${BORDER};">` +
@@ -50,17 +78,24 @@ function buildPlatformRows(platStats = [], resultCount = 0) {
     .join('');
 }
 
-/** Per-prompt rows: scanned-this-run first (green badge), then carry-forward. */
+/**
+ * Per-prompt rows: scanned-this-run first (green badge), then carry-forward.
+ * Google surfaces: a noAnswer engine (no AI Overview / AI Mode answer) is left
+ * out of the rates like an errored one; it is not "not mentioned". A prompt
+ * whose delivered engines ALL showed no AI answer reads "No AI answer" (not
+ * "0/0 0% 0%", TRACE leftover d) and sorts after the measured rows.
+ */
 function buildPromptRows(allEmailResults = []) {
   return allEmailResults
     .map((r) => {
-      const valid = r.platforms.filter((p) => !p.error);
+      const valid = r.platforms.filter(isMeasured);
       const mentioned = valid.filter((p) => p.mentioned).length;
       const cited = valid.filter((p) => p.cited).length;
       return {
         prompt: r.prompt,
         mentioned,
         total: valid.length,
+        noAnswer: valid.length === 0 && r.platforms.some((p) => p && !p.error && p.noAnswer),
         mRate: valid.length > 0 ? Math.round((mentioned / valid.length) * 100) : 0,
         cRate: valid.length > 0 ? Math.round((cited / valid.length) * 100) : 0,
         isCarryForward: r._isCarryForward,
@@ -69,6 +104,7 @@ function buildPromptRows(allEmailResults = []) {
     })
     .sort((a, b) => {
       if (a.isCarryForward !== b.isCarryForward) return a.isCarryForward ? 1 : -1;
+      if (a.noAnswer !== b.noAnswer) return a.noAnswer ? 1 : -1;
       return b.mRate - a.mRate;
     })
     .map((r, i) => {
@@ -86,9 +122,12 @@ function buildPromptRows(allEmailResults = []) {
         `<tr style="border-bottom:1px solid ${BORDER};">${statusCell}` +
         `<td style="${cell(`padding:9px 14px;color:${FG_MUTED};font-size:12px;`)}">${i + 1}</td>` +
         `<td style="${cell(`padding:9px 14px;color:${FG};font-size:13px;`)}">${htmlEscape(truncated)}</td>` +
-        `<td style="${cell(`padding:9px 14px;color:${FG_2};font-size:13px;`)}">${htmlEscape(r.mentioned)}/${htmlEscape(r.total)}</td>` +
+        (r.noAnswer
+          // Neutral (muted): Google showed no AI answer, nothing to rate.
+          ? `<td colspan="3" style="${cell(`padding:9px 14px;color:${FG_MUTED};font-size:12px;`)}">No AI answer</td></tr>`
+          : `<td style="${cell(`padding:9px 14px;color:${FG_2};font-size:13px;`)}">${htmlEscape(r.mentioned)}/${htmlEscape(r.total)}</td>` +
         `<td style="${cell(`padding:9px 14px;color:${FG_2};font-size:13px;`)}">${htmlEscape(r.mRate)}%</td>` +
-        `<td style="${cell(`padding:9px 14px;color:${FG_2};font-size:13px;`)}">${htmlEscape(r.cRate)}%</td></tr>`
+        `<td style="${cell(`padding:9px 14px;color:${FG_2};font-size:13px;`)}">${htmlEscape(r.cRate)}%</td></tr>`)
       );
     })
     .join('');

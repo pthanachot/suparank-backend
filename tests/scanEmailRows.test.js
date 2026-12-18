@@ -160,3 +160,60 @@ describe('empty input', () => {
     assert.equal(buildActionRows(), '');
   });
 });
+
+describe('Google surfaces (noAnswer)', () => {
+  it('leaves a noAnswer engine out of the prompt rates, like an errored one', () => {
+    const html = buildPromptRows([
+      {
+        prompt: 'p',
+        platforms: [
+          { platformId: 'chatgpt', mentioned: true, cited: true },
+          { platformId: 'ai_overview', mentioned: false, cited: false, noAnswer: true },
+          { platformId: 'gemini', mentioned: false, cited: false, error: true },
+        ],
+      },
+    ]);
+    // 1 of 1 measured answer, not 1 of 2 (or 3).
+    assert.match(html, />1\/1</);
+    assert.match(html, />100%</);
+  });
+
+  it('uses answeredCount as the Mentions denominator and adds a neutral no-answer note', () => {
+    const html = buildPlatformRows(
+      [{ platformId: 'ai_overview', name: 'AI Overviews', visibility: 40, mentionCount: 2, citationCount: 1, errorCount: 0, answeredCount: 7, noAnswerCount: 5 }],
+      12
+    );
+    assert.match(html, />2 \/ 7</);
+    assert.match(html, /5 with no AI Overview/);
+    assert.doesNotMatch(html, /error/);
+    assert.doesNotMatch(html, /#EF4444/, 'no AI answer is not styled as a failure');
+  });
+
+  it('names the AI Mode case and shows errors and no-answers side by side', () => {
+    const html = buildPlatformRows(
+      [{ platformId: 'ai_mode', name: 'AI Mode', visibility: 0, mentionCount: 0, citationCount: 0, errorCount: 1, answeredCount: 2, noAnswerCount: 1 }],
+      4
+    );
+    assert.match(html, /1 error</);
+    assert.match(html, /1 with no AI Mode answer/);
+    const bare = cells(html).filter((c) => !c.includes('font-family') && c !== '<td>');
+    assert.deepEqual(bare, []);
+  });
+
+  it('drops the row of an engine that did not run in this scan', () => {
+    const html = buildPlatformRows(
+      [
+        { platformId: 'chatgpt', name: 'ChatGPT', visibility: 50, mentionCount: 1, citationCount: 0, errorCount: 0, answeredCount: 2, noAnswerCount: 0 },
+        { platformId: 'ai_mode', name: 'AI Mode', visibility: 0, mentionCount: 0, citationCount: 0, errorCount: 0, answeredCount: 0, noAnswerCount: 0 },
+      ],
+      2
+    );
+    assert.equal((html.match(/<tr/g) || []).length, 1);
+    assert.doesNotMatch(html, /AI Mode/);
+  });
+
+  it('keeps the old denominator for stats without answeredCount', () => {
+    const html = buildPlatformRows([{ name: 'X', visibility: 0, mentionCount: 1, citationCount: 0, errorCount: 1 }], 4);
+    assert.match(html, />1 \/ 3</);
+  });
+});

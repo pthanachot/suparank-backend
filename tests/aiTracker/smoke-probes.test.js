@@ -34,10 +34,10 @@ const byId = (id) => {
 const goodAnswer = 'SupaRank leads AI visibility tracking; Ahrefs is strong for backlinks.';
 
 describe('smoke probes — the surface is complete', () => {
-  it('covers all six vendors plus the location-code check', () => {
+  it('covers every vendor surface plus the location-code check', () => {
     const ids = PROBES.map((p) => p.id).sort();
     assert.deepEqual(ids, [
-      'analyzer(kimi)', 'chatgpt', 'claude', 'dataforseo',
+      'ai_mode', 'ai_overview', 'analyzer(kimi)', 'chatgpt', 'claude', 'dataforseo',
       'dataforseo-location-codes', 'gemini', 'perplexity', 'serper',
     ].sort());
   });
@@ -83,6 +83,30 @@ describe('AI vendor probes reject the real drift signatures', () => {
   it('a missing citations field is drift', () => {
     for (const id of AI) {
       assert.ok(byId(id).verify({ answer: goodAnswer, fanoutQueries: [] }), `${id}`);
+    }
+  });
+});
+
+describe('Google surface probes treat a silent noAnswer as drift', () => {
+  const ok = { answer: goodAnswer, citations: ['https://suparank.com/features'], fanoutQueries: [], modelVariant: 'dataforseo-ai-mode' };
+
+  it('ai_mode: healthy passes, noAnswer / empty / zero citations are drift', () => {
+    assert.equal(byId('ai_mode').verify(ok), null);
+    assert.match(byId('ai_mode').verify({ noAnswer: true, answer: '', citations: [] }), /no answer/i);
+    assert.ok(byId('ai_mode').verify({ ...ok, answer: '  ' }));
+    assert.match(byId('ai_mode').verify({ ...ok, citations: [] }), /citation/i);
+    assert.ok(byId('ai_mode').verify(null));
+  });
+
+  it('ai_overview: one answered query passes, all-noAnswer is drift', () => {
+    assert.equal(byId('ai_overview').verify({ ...ok, modelVariant: 'dataforseo-ai-overview', tried: 2 }), null);
+    assert.match(byId('ai_overview').verify({ noAnswer: true, answer: '', citations: [], tried: 3 }), /no AI Overview/i);
+    assert.match(byId('ai_overview').verify({ ...ok, citations: [] }), /citation/i);
+  });
+
+  it('both need the DataForSEO login and password', () => {
+    for (const id of ['ai_mode', 'ai_overview']) {
+      assert.deepEqual(byId(id).key, ['DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD'], id);
     }
   });
 });

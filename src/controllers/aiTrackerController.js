@@ -7,6 +7,10 @@ const AiTrackerScan = require('../models/AiTrackerScan');
 const Workspace = require('../models/Workspace');
 const User = require('../models/User');
 const { runScan, aggregateCompetitors, isSameBrand, normalizeBrandKey, canonicalBrandName, getAvailablePlatformIdsSilent, urlMatchesDomain, extractBrand, normalizeCitationUrl, isNonCompetitorBrand, isPublisherName } = require('../services/aiTrackerScanEngine');
+// The engine ids (Google surfaces added ai_overview / ai_mode): one list for
+// validation, defaults and the platform display below; googleMarket() is the
+// market the Google engines are asked in (a pure env read).
+const { PLATFORM_IDS, GOOGLE_PLATFORM_IDS, platformName, googleMarket, googleCountryOf } = require('../config/aiTrackerEngines');
 const { ownCitationTotals } = require('../services/aiTrackerCitations');
 // The read-side view shared with the client report (QA retest 2, N7).
 const aiTrackerView = require('../services/aiTrackerView');
@@ -73,6 +77,15 @@ const PLATFORM_DISPLAY = [
   {
     platformId: 'perplexity', name: 'Perplexity', letter: 'P',
     color: 'text-cyan-600', bgColor: 'bg-cyan-50', borderColor: 'border-cyan-200',
+  },
+  // Google surfaces (read through DataForSEO). Same order as PLATFORM_IDS.
+  {
+    platformId: 'ai_overview', name: 'AI Overviews', letter: 'G',
+    color: 'text-violet-600', bgColor: 'bg-violet-50', borderColor: 'border-violet-200',
+  },
+  {
+    platformId: 'ai_mode', name: 'AI Mode', letter: 'G',
+    color: 'text-rose-600', bgColor: 'bg-rose-50', borderColor: 'border-rose-200',
   },
 ];
 
@@ -144,9 +157,16 @@ async function isDailyFrequencyAllowed(workspace) {
 // AI Tracker UX audit (D1/D2): the Visibility score is the average of the
 // prompt scores (averagePromptVisibility); subject-only answers are not
 // scorable. Every score below goes through these helpers.
+// Google surfaces: isMeasured(p) = the engine answered AND there is an answer
+// to score. A noAnswer result (Google showed no AI Overview / AI Mode answer)
+// is left out of every metric exactly like an errored one, while delivery,
+// billing and the schedule keep counting it (promptDelivered uses !p.error).
+// A prompt with nothing measured has no score for its own reason, "No AI
+// answer" (promptNullReason / scoreNullReason 'no_answer'), never "Not scored"
+// (the subject-only reason).
 const {
   computeWeightedVisibility, promptVisibility, averagePromptVisibility, averageAnswerVisibility, SCORE_VERSION,
-  trendPointScore,
+  trendPointScore, isMeasured, promptNullReason, scoreNullReason,
 } = require('../services/aiTrackerVisibility');
 // UX audit H7/H2: action items with stable keys, per-item uplift, per-engine
 // lists and the team's done / dismissed / started states.
@@ -173,7 +193,7 @@ const {
  * scaled 1-10 `position`.
  */
 function realRankOf(p) {
-  if (!p || p.error || !p.mentioned) return { rank: null, rankTotal: null };
+  if (!isMeasured(p) || !p.mentioned) return { rank: null, rankTotal: null };
   if (Number.isFinite(p.rank) && p.rank >= 1) {
     // Fix round (FE review LOW): with no stored total, the answer's brand
     // list gives it ("3rd of 5", not a bare "3rd") when it is long enough.
@@ -204,7 +224,8 @@ function pooledMetrics(results, competitorResults, domain) {
   let totalValid = 0;
   for (const r of results) {
     for (const p of (r.platforms || [])) {
-      if (p.error) continue;
+      // Google surfaces: no AI answer is not "not mentioned" (left out).
+      if (!isMeasured(p)) continue;
       totalValid++;
       if (p.mentioned) totalMentions++;
       // Gate A2: a citation counts toward the rate only when the answer also
@@ -227,7 +248,7 @@ function pooledMetrics(results, competitorResults, domain) {
 
   const allPlatforms = results.flatMap((r) => r.platforms || []);
   const sentimentScores = allPlatforms
-    .filter((p) => p.sentimentScore != null && p.mentioned && !p.error)
+    .filter((p) => p.sentimentScore != null && p.mentioned && isMeasured(p))
     .map((p) => p.sentimentScore);
   const avgSentiment = sentimentScores.length > 0
     ? Math.round(sentimentScores.reduce((sum, v) => sum + v, 0) / sentimentScores.length)
@@ -242,7 +263,7 @@ function pooledMetrics(results, competitorResults, domain) {
   // hostname match, so "realsuparank.com" never counts for "suparank.com").
   let totalCitationCount = 0;
   for (const p of allPlatforms) {
-    if (p.error || !domain) continue;
+    if (!isMeasured(p) || !domain) continue;
     if (p.citedUrls && p.citedUrls.length > 0) {
       // Normalized on read too, so scans stored before tracking parameters
       // were stripped do not count one page twice (gate A16).
@@ -279,12 +300,26 @@ function computeMetrics(latestScan, promptCount, carryScans, domain) {
   const avg = averagePromptVisibility(results);
   const visibility = avg.score ?? 0;
   const pooled = pooledMetrics(results, latestScan.competitorResults || [], domain);
+  // Google surfaces: how many answers the numbers above measure. 0 (every
+  // prompt's latest answer is "no AI answer" or errored) means "no data", not
+  // 0%: the stat cards say "No data" (TRACE leftover 2). The metrics stay an
+  // object (null metrics means "no completed scan yet" to the client).
+  const measuredAnswers = results.reduce((n, r) => n + (r.platforms || []).filter(isMeasured).length, 0);
+  const nullReason = scoreNullReason(avg);
   return {
     visibility, ...pooled, promptCount,
     scoredPromptCount: avg.scored, notScoredPromptCount: avg.notScored, scoreVersion: SCORE_VERSION,
-    // Review fix (D2): false when no prompt is scored (all subject-only);
-    // `visibility` stays 0 then for older frontends.
-    visibilityScored: !(avg.score == null && avg.notScored > 0),
+    // Google surfaces: prompts whose delivered engines all showed no AI answer
+    // (left out of the score, not "Not scored").
+    noAnswerPromptCount: avg.noAnswer,
+    measured: measuredAnswers > 0,
+    measuredAnswers,
+    // Review fix (D2): false when no prompt is scored (all subject-only, or,
+    // Google surfaces, nothing measured: no AI answer); `visibility` stays 0
+    // then for older frontends. notScoredReason says which: 'subject' ("Not
+    // scored") or 'no_answer' ("No AI answer"), null when scored.
+    visibilityScored: nullReason == null,
+    notScoredReason: nullReason,
   };
 }
 
@@ -301,15 +336,25 @@ function generatePromptSuggestions(scanResult, prevResult) {
   }
 
   const suggestions = [];
-  const valid = scanResult.platforms.filter((p) => !p.error);
+  // Google surfaces: only measured answers (isMeasured) count, so an engine
+  // where Google showed no AI answer is never "improve visibility on" it.
+  const valid = scanResult.platforms.filter(isMeasured);
+  // Nothing measured (e.g. every engine it ran on showed no AI answer): the
+  // generic list, as for a prompt never scanned, not "not mentioned" advice.
+  if (valid.length === 0) return generatePromptSuggestions(null, null);
   const mentioned = valid.filter((p) => p.mentioned);
   const cited = valid.filter((p) => p.cited);
   const notMentioned = valid.filter((p) => !p.mentioned);
 
   // Compute previous scan stats for comparison
-  const prevValid = prevResult ? prevResult.platforms.filter((p) => !p.error) : [];
+  const prevValid = prevResult ? prevResult.platforms.filter(isMeasured) : [];
   const prevMentioned = prevValid.filter((p) => p.mentioned);
   const prevCited = prevValid.filter((p) => p.cited);
+  // Lost / gained items compare only engines measured in BOTH answers (the
+  // computeChanges rule): an AI Overview that did not show this time is not
+  // a lost mention or a lost citation.
+  const measuredBoth = (p) => valid.some((v) => v.platformId === p.platformId)
+    && prevValid.some((v) => v.platformId === p.platformId);
 
   // ── Mention-based suggestions ──
   if (mentioned.length === 0) {
@@ -324,10 +369,11 @@ function generatePromptSuggestions(scanResult, prevResult) {
     suggestions.push(`Improve visibility on ${names.join(', ')} with platform-specific content`);
   }
 
-  // ── Lost mention detection ──
-  if (prevResult && prevMentioned.length > mentioned.length) {
+  // ── Lost mention detection ── (engines measured in both answers only; no
+  // count gate, so another engine's noAnswer/error flip cannot hide a loss)
+  if (prevResult) {
     const lostPlatforms = prevMentioned
-      .filter((pm) => !mentioned.some((m) => m.platformId === pm.platformId))
+      .filter((pm) => measuredBoth(pm) && !mentioned.some((m) => m.platformId === pm.platformId))
       .map((p) => {
         const display = PLATFORM_DISPLAY.find((d) => d.platformId === p.platformId);
         return display ? display.name : p.platformId;
@@ -351,10 +397,12 @@ function generatePromptSuggestions(scanResult, prevResult) {
     suggestions.push(`Not cited on ${uncitedNames.join(', ')} despite mention: add structured data and source links`);
   }
 
-  // ── Citation gained/lost ──
-  if (prevResult && cited.length > prevCited.length) {
+  // ── Citation gained/lost ── (engines measured in both answers only)
+  const citedBoth = cited.filter(measuredBoth);
+  const prevCitedBoth = prevCited.filter(measuredBoth);
+  if (prevResult && citedBoth.length > prevCitedBoth.length) {
     suggestions.push('Citations growing: keep content fresh and add more authoritative sources');
-  } else if (prevResult && prevCited.length > 0 && cited.length < prevCited.length) {
+  } else if (prevResult && prevCitedBoth.length > 0 && citedBoth.length < prevCitedBoth.length) {
     suggestions.push('Lost citations since last scan: update content with recent data and statistics');
   }
 
@@ -423,7 +471,8 @@ function promptCompetitorChips(result, matchers, { ownBrand = null, resolveName 
     return chip;
   };
   for (const pl of result.platforms || []) {
-    if (pl.error) continue;
+    // Google surfaces: a noAnswer result names no competitor.
+    if (!isMeasured(pl)) continue;
     const ranking = Array.isArray(pl.brandRanking) ? pl.brandRanking : [];
     const listed = ranking.length > 0 && !pl.analysisDegraded;
     if (listed) {
@@ -441,7 +490,7 @@ function promptCompetitorChips(result, matchers, { ownBrand = null, resolveName 
     }
   }
   for (const cm of matchers) {
-    if (!(result.platforms || []).some((pl) => !pl.error && Array.isArray(pl.citedUrls) && pl.citedUrls.some((u) => cm.slugPattern.test(u)))) continue;
+    if (!(result.platforms || []).some((pl) => isMeasured(pl) && Array.isArray(pl.citedUrls) && pl.citedUrls.some((u) => cm.slugPattern.test(u)))) continue;
     const chip = add(name(cm.name), 0, Number.MAX_SAFE_INTEGER);
     if (chip) chip.cited = true;
   }
@@ -472,10 +521,15 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
   // prompt's "latest" result: visibility 0, trend "down", a zero dip in its
   // history, while the headline kept the last delivered answer.
   const scansOldestFirst = [...(recentScans || [])].reverse();
+  // Google surfaces (D6): a delivered result can hold nothing measured (every
+  // engine showed no AI answer, or no answer plus errors). The history arrays
+  // and the trend read MEASURED results only, so such a result carries the
+  // earlier value forward exactly like an errored one (TRACE leftover 5).
+  const promptMeasured = (r) => Array.isArray(r?.platforms) && r.platforms.some(isMeasured);
   const scanResultMaps = scansOldestFirst.map((scan) => {
     const m = new Map();
     for (const r of (scan.results || [])) {
-      if (r.promptId && promptDelivered(r)) m.set(r.promptId.toString(), r);
+      if (r.promptId && promptMeasured(r)) m.set(r.promptId.toString(), r);
     }
     return m;
   });
@@ -483,7 +537,7 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
     const m = new Map();
     for (const r of (scan.results || [])) {
       const key = (r.prompt || '').trim().toLowerCase();
-      if (key && promptDelivered(r)) m.set(key, r);
+      if (key && promptMeasured(r)) m.set(key, r);
     }
     return m;
   });
@@ -563,6 +617,11 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
   const seenCount = new Map();
   const latestMap = new Map();
   const prevMap = new Map();
+  // Google surfaces: the trend compares the last two MEASURED results
+  // (measuredLatestMap + prevMap); latestMap stays on the latest DELIVERED
+  // one for the row (a no-answer-only result still shows "No AI Overview").
+  const measuredLatestMap = new Map();
+  const measuredLatestByText = new Map();
   // When each prompt's latest delivered result was produced (S5: "Last
   // checked" is when an engine last answered it, not the schedule anchor).
   const latestAtMap = new Map();
@@ -585,12 +644,6 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       if (anyText && !latestAnyByText.has(anyText)) latestAnyByText.set(anyText, r);
       if (!promptDelivered(r)) continue;
       const pid = r.promptId?.toString();
-      if (pid) {
-        const n = (seenCount.get(pid) || 0) + 1;
-        seenCount.set(pid, n);
-        if (n === 1) { latestMap.set(pid, r); latestAtMap.set(pid, scan.completedAt || null); }
-        else if (n === 2) prevMap.set(pid, r);
-      }
       // Always build text-based fallback for cases where promptIds don't
       // match (prompts regenerated, monitor migrated, etc.).
       //
@@ -601,10 +654,22 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       // rename race). Acceptable; the primary lookup is always promptId,
       // so well-behaved data is unaffected.
       const textKey = (r.prompt || '').trim().toLowerCase();
+      // Display + "Last checked": the latest DELIVERED result.
+      if (pid && !latestMap.has(pid)) { latestMap.set(pid, r); latestAtMap.set(pid, scan.completedAt || null); }
+      if (textKey && !latestMapByText.has(textKey)) { latestMapByText.set(textKey, r); latestAtByText.set(textKey, scan.completedAt || null); }
+      // Trend: the last two MEASURED results (a no-answer-only result is
+      // skipped like an errored one).
+      if (!promptMeasured(r)) continue;
+      if (pid) {
+        const n = (seenCount.get(pid) || 0) + 1;
+        seenCount.set(pid, n);
+        if (n === 1) measuredLatestMap.set(pid, r);
+        else if (n === 2) prevMap.set(pid, r);
+      }
       if (textKey) {
         const nt = (seenCountByText.get(textKey) || 0) + 1;
         seenCountByText.set(textKey, nt);
-        if (nt === 1) { latestMapByText.set(textKey, r); latestAtByText.set(textKey, scan.completedAt || null); }
+        if (nt === 1) measuredLatestByText.set(textKey, r);
         else if (nt === 2) prevMapByText.set(textKey, r);
       }
     }
@@ -649,7 +714,11 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
     // Weighted visibility for current and previous scans
     // UX audit (D2): a prompt with no scorable answer (subject-only) has no
     // score; its trend stays 'stable' rather than a fake move to or from 0.
-    const currentScore = scanResult ? promptVisibility(scanResult.platforms) : null;
+    // Google surfaces (D6): the trend compares the last two MEASURED results;
+    // a delivered answer with nothing to score (every engine it ran on showed
+    // no AI answer) is skipped like an errored one.
+    const trendCurr = measuredLatestMap.get(pid) || measuredLatestByText.get(textKey) || null;
+    const currentScore = trendCurr ? promptVisibility(trendCurr.platforms) : null;
     const prevScore = prevResult ? promptVisibility(prevResult.platforms) : null;
     const currentVisibility = currentScore ?? 0;
     const prevVisibility = currentScore == null ? currentVisibility : (prevScore ?? currentVisibility);
@@ -706,6 +775,9 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
         sentiment: pl.sentiment || null,
         sentimentScore: pl.sentimentScore ?? null,
         error: pl.error || false,
+        // Google surfaces: the engine ran but Google showed no AI answer for
+        // this prompt ("No AI Overview"), a neutral state, not an error.
+        noAnswer: !!pl.noAnswer,
         fanoutQueries: pl.fanoutQueries || [],
         // Which model answered (M13 label) and whether only the regex fallback
         // read the answer (gate C L-1: these came only from the history route).
@@ -722,6 +794,9 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
         ...(pl.normalizedPosition != null ? { normalizedPosition: pl.normalizedPosition } : {}),
       })),
       competitors: promptCompetitors,
+      // Google surfaces (additive): why the row has no score, 'subject' ("Not
+      // scored") or 'no_answer' ("No AI answer"); null when it has one.
+      notScoredReason: scanResult ? promptNullReason(scanResult.platforms) : null,
       // F18-01 + QA S5: per-prompt last-check time = when the scan holding
       // this prompt's latest delivered answer completed. lastScannedAt is the
       // schedule anchor, which Scan Now deliberately leaves alone, so it kept
@@ -747,7 +822,8 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       // mention the brand count, the headline rule (0..100).
       citationHistory: effectiveResults.map((r) => {
         if (!r) return null;
-        const valid = (r.platforms || []).filter((pl) => !pl.error);
+        // Google surfaces: measured answers only (isMeasured).
+        const valid = (r.platforms || []).filter(isMeasured);
         const mentionedCount = valid.filter((pl) => pl.mentioned).length;
         if (mentionedCount === 0) return null;
         const citedCount = valid.filter((pl) => pl.mentioned && pl.cited).length;
@@ -755,7 +831,7 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       }),
       mentionRateHistory: effectiveResults.map((r) => {
         if (!r) return 0;
-        const valid = (r.platforms || []).filter((pl) => !pl.error);
+        const valid = (r.platforms || []).filter(isMeasured);
         if (valid.length === 0) return 0;
         return Math.round((valid.filter((pl) => pl.mentioned).length / valid.length) * 100);
       }),
@@ -764,7 +840,7 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       positionHistory: effectiveResults.map((r) => (r ? averageRealRank(r.platforms) : null)),
       sentimentHistory: effectiveResults.map((r) => {
         if (!r) return null;
-        const scores = (r.platforms || []).filter((pl) => pl.mentioned && !pl.error && pl.sentimentScore != null).map((pl) => pl.sentimentScore);
+        const scores = (r.platforms || []).filter((pl) => pl.mentioned && isMeasured(pl) && pl.sentimentScore != null).map((pl) => pl.sentimentScore);
         if (scores.length === 0) return null;
         return Math.round(scores.reduce((s, v) => s + v, 0) / scores.length);
       }),
@@ -827,7 +903,8 @@ function formatCompetitors(latestScan, previousScan, domain) {
 // result). An empty list counts as unranked too, so a degraded answer is
 // never read as "every competitor left".
 function rankedBrands(plat) {
-  if (!plat || plat.error || plat.analysisDegraded) return null;
+  // Google surfaces: a noAnswer result was never ranked either (isMeasured).
+  if (!isMeasured(plat) || plat.analysisDegraded) return null;
   const list = Array.isArray(plat.brandRanking)
     ? plat.brandRanking.filter((b) => b && typeof b.brandName === 'string' && b.brandName.trim())
     : [];
@@ -885,7 +962,7 @@ function mergedCompetitorTotals(scan, ownBrand = null) {
   let hasRankings = false;
   for (const r of scan.results || []) {
     for (const p of r?.platforms || []) {
-      if (!p || p.error || !Array.isArray(p.brandRanking) || p.brandRanking.length === 0) continue;
+      if (!isMeasured(p) || !Array.isArray(p.brandRanking) || p.brandRanking.length === 0) continue;
       hasRankings = true;
       for (const b of p.brandRanking) {
         if (b && !b.isTargetBrand && typeof b.brandName === 'string' && b.brandName.trim()) rankedNames.add(b.brandName);
@@ -967,6 +1044,8 @@ function ownCitedPagesUncached(citedUrls, domain) {
 // same engine, both delivered) was measured the same way: the same counting
 // rule (rankMethod) and neither side alone read by the regex fallback
 // (analysisDegraded). Only then is the own brand's scan-wide total compared.
+// Google surfaces: an answer that is noAnswer on either side is not shared
+// (isMeasured): nothing was measured there, so it cannot differ in method.
 function measuredAlike(a, b, { rule = true } = {}) {
   const prevByPrompt = new Map();
   for (const r of b?.results || []) {
@@ -977,9 +1056,9 @@ function measuredAlike(a, b, { rule = true } = {}) {
     const prev = prevByPrompt.get(r.promptId?.toString());
     if (!prev) continue;
     for (const p of r.platforms || []) {
-      if (!p || p.error) continue;
+      if (!isMeasured(p)) continue;
       const pp = (prev.platforms || []).find((x) => x && x.platformId === p.platformId);
-      if (!pp || pp.error) continue;
+      if (!isMeasured(pp)) continue;
       if (rule && (pp.rankMethod || null) !== (p.rankMethod || null)) return false;
       if (!!pp.analysisDegraded !== !!p.analysisDegraded) return false;
     }
@@ -1087,6 +1166,9 @@ function computeChanges(latestScan, previousScan, carryScans, {
     // set, so this only matters for legacy results with stripped fields.
     const pid = plat.platformId || '?';
     return {
+      // Google surfaces (additive): the engine id, so the frontend stops
+      // mapping engines by display name.
+      ...(plat.platformId ? { platformId: plat.platformId } : {}),
       platform: meta ? meta.name : pid,
       platformLetter: meta ? meta.letter : pid[0].toUpperCase(),
       platformColor: meta ? meta.color : 'text-gray-600',
@@ -1117,8 +1199,9 @@ function computeChanges(latestScan, previousScan, carryScans, {
       // ── New platform (not scanned previously) ──
       if (!prevPlat) {
         // Don't report "newly tracked" for an errored platform — we don't
-        // actually know whether it was mentioned yet.
-        if (plat.error) continue;
+        // actually know whether it was mentioned yet. Google surfaces: nor
+        // for a noAnswer one (no AI answer to be mentioned in).
+        if (!isMeasured(plat)) continue;
         if (plat.mentioned) {
           ownItems.push(item({ type: 'gained', own: true, detail: `Now mentioned on ${m.platform} (newly tracked)` }));
           if (plat.cited) {
@@ -1133,7 +1216,9 @@ function computeChanges(latestScan, previousScan, carryScans, {
       // ghost changes like "Lost mention on ChatGPT" when really the scan
       // just failed. Errored ticks create gaps in the change log — a
       // deliberate accuracy-over-completeness trade.
-      if (plat.error || prevPlat.error) continue;
+      // Google surfaces: same when either side is noAnswer (no "Lost mention
+      // on AI Overviews" because Google did not show an AI Overview).
+      if (!isMeasured(plat) || !isMeasured(prevPlat)) continue;
 
       // The previous answer measured the way the current one is. Same rule:
       // as stored. Across the rule change: re-measured in memory (T1).
@@ -1554,6 +1639,10 @@ function sameScannedPrompts(a, b) {
 // Review round (#1): the answers a scan delivered, as sorted
 // "promptId:platformId" keys (errored answers left out). Memoised per scan
 // object: each scan is compared twice in the trend.
+// Google surfaces (D12): noAnswer results are left out too (isMeasured). An AI
+// Overview shows for a prompt on one day and not the next far more often than
+// an engine errors; counting it would block the scan-wide totals block on
+// most scans of a monitor that tracks the Google engines.
 const deliveredKeyMemo = new WeakMap();
 function deliveredAnswerKey(scan) {
   if (!scan || typeof scan !== 'object') return '';
@@ -1564,7 +1653,7 @@ function deliveredAnswerKey(scan) {
     const pid = r?.promptId?.toString();
     if (!pid) continue;
     for (const p of r.platforms || []) {
-      if (p && !p.error && p.platformId) keys.push(`${pid}:${p.platformId}`);
+      if (isMeasured(p) && p.platformId) keys.push(`${pid}:${p.platformId}`);
     }
   }
   const key = keys.sort().join(',');
@@ -1612,7 +1701,7 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
     const others = new Map();
     for (const r of pointResults) {
       for (const p of (r.platforms || [])) {
-        if (p.error) continue;
+        if (!isMeasured(p)) continue; // Google surfaces: noAnswer has no brands
         const ranking = Array.isArray(p.brandRanking) ? p.brandRanking : [];
         const own = ranking.find((b) => b.isTargetBrand);
         if (own) ownMentions += own.mentionCount || 1;
@@ -1686,6 +1775,12 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
     // answers stored on the scans (the same method as the headline).
     const pointAvg = averagePromptVisibility(pointResults);
     const value = pointAvg.score ?? 0;
+    // Google surfaces (D5): every counted prompt's latest delivered answer is
+    // "no AI answer" (or errored): the point measures nothing. Main's gap flags
+    // (notScored / valueNotScored) plus `noAnswerOnly`, so the chart leaves a
+    // gap and the stat-card histories (pooled 0s below) are not read as 0%.
+    const noAnswerOnly = !pointResults.some((r) => (r.platforms || []).some(isMeasured))
+      && pointResults.some((r) => (r.platforms || []).some((p) => p && !p.error && p.noAnswer));
     // Single-prompt refreshes after the newest point, which its numbers include.
     let refreshedAt = null;
     if (idx === 0 && carryDesc) {
@@ -1715,6 +1810,7 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
         date: d.toISOString(), value, recordedValue,
         ...(recordedScore == null ? { notScored: true } : {}),
         ...(pointAvg.score == null ? { valueNotScored: true } : {}),
+        ...(noAnswerOnly ? { noAnswerOnly: true } : {}),
         scanId: scan._id ? scan._id.toString() : null,
       };
     }
@@ -1756,6 +1852,7 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
       // above stay 0 for older frontends; newer ones draw a gap / "Not scored".
       ...(recordedScore == null ? { notScored: true } : {}),
       ...(pointAvg.score == null ? { valueNotScored: true } : {}),
+      ...(noAnswerOnly ? { noAnswerOnly: true } : {}),
       scanId: scan._id ? scan._id.toString() : null,
       trigger: scan.trigger || null,
       changes: [], changeCount, unranked,
@@ -1771,7 +1868,9 @@ function isUnrankedScan(scan) {
   let ranked = 0;
   for (const r of scan?.results || []) {
     for (const p of r.platforms || []) {
-      if (p.error) continue;
+      // Google surfaces: a noAnswer result has nothing to rank, so a scan of
+      // only "no AI Overview" results is not "unranked".
+      if (!isMeasured(p)) continue;
       answered++;
       if (!p.analysisDegraded && Array.isArray(p.brandRanking) && p.brandRanking.length > 0) ranked++;
     }
@@ -1786,6 +1885,12 @@ function computePlatformStats(latestScan, _domain) {
     let citationCount = 0;
     let totalCitationUrls = 0;
     let errorCount = 0;
+    // Google surfaces: coverage. answeredCount = results that can be scored
+    // (isMeasured), noAnswerCount = prompts where Google showed no AI answer,
+    // so the UI can say "AI Overview shown for 7 of 12 prompts". The counts
+    // and visibility stay over measured results only.
+    let answeredCount = 0;
+    let noAnswerCount = 0;
 
     if (latestScan) {
       for (const r of (latestScan.results || [])) {
@@ -1793,6 +1898,8 @@ function computePlatformStats(latestScan, _domain) {
         if (plat) {
           platformResults.push(plat);
           if (plat.error) { errorCount++; continue; }
+          if (plat.noAnswer) { noAnswerCount++; continue; }
+          answeredCount++;
           if (plat.mentioned) mentionCount++;
           if (plat.cited) citationCount++;
           if (plat.citationCount != null) {
@@ -1805,6 +1912,9 @@ function computePlatformStats(latestScan, _domain) {
     }
 
     const engineAvg = averageAnswerVisibility(platformResults);
+    // Why the card has no score: 'subject' ("Not scored") or, Google
+    // surfaces, 'no_answer' (the engine showed no AI answer for any prompt).
+    const engineNullReason = scoreNullReason(engineAvg);
     return {
       platformId: p.platformId,
       name: p.name,
@@ -1816,11 +1926,13 @@ function computePlatformStats(latestScan, _domain) {
       // per prompt), so the cards match the headline's method. Review fix
       // (D2): 0 for older clients when nothing is scored, flagged.
       visibility: engineAvg.score ?? 0,
-      ...(engineAvg.score == null && engineAvg.notScored > 0 ? { visibilityScored: false } : {}),
+      ...(engineNullReason ? { visibilityScored: false, notScoredReason: engineNullReason } : {}),
       mentionCount,
       citationCount,
       totalCitationUrls,
       errorCount,
+      answeredCount,
+      noAnswerCount,
     };
   });
 }
@@ -1905,8 +2017,9 @@ async function recoverIfStuck(tracker) {
 
 /**
  * Phase 8 — clamp a monitor's engine list to the tier's per-scan engine cap
- * (maxAiTrackerPlatforms: 2 Free / 4 paid). Pure; returns the same array when no
- * clamp is needed (null/absent cap, or already within cap). Enforced at scan
+ * (maxAiTrackerPlatforms: 2 Free / 6 paid since the Google surfaces). Pure;
+ * returns the same array when no clamp is needed (null/absent cap, or already
+ * within cap). Enforced at scan
  * time so a downgrade that left a monitor over-provisioned can't keep querying
  * extra engines.
  */
@@ -2004,13 +2117,16 @@ function advanceLastScannedAt(p, { scanStart, now, timeScale, singlePrompt = fal
  * card), and "Not scored" when no prompt could be scored. Other runs (a
  * single-prompt scan, or nothing recorded) use the email's own read
  * (`metrics`, computeMetrics). Rates are whole percentages, 0 when unknown.
+ * Google surfaces: "No AI answer" instead when the score is missing because
+ * Google showed no AI answer for any prompt (notScoredReason 'no_answer').
  */
 function scanEmailNumbers(metrics, summary) {
   const rec = summary && summary.recorded && typeof summary.recorded === 'object' ? summary.recorded : null;
   const m = rec || metrics || {};
   const notScored = rec ? rec.visibility === null : m.visibilityScored === false;
+  const noAnswer = notScored && m.notScoredReason === 'no_answer';
   return {
-    visibility: notScored ? 'Not scored' : (Number.isFinite(m.visibility) ? m.visibility : 0),
+    visibility: notScored ? (noAnswer ? 'No AI answer' : 'Not scored') : (Number.isFinite(m.visibility) ? m.visibility : 0),
     mentionRate: m.mentionRate || 0,
     shareOfVoice: m.shareOfVoice || 0,
     citationRate: m.citationRate || 0,
@@ -2039,8 +2155,12 @@ async function recordFullScanMetrics(tracker, scanId, { summary = true } = {}) {
     if (!metrics) return null;
     const recorded = {
       // Review fix (D2): null, not 0, when no prompt is scored (every answer
-      // names the brand only as the subject), read as "Not scored".
+      // names the brand only as the subject), read as "Not scored". Google
+      // surfaces: also null when nothing was measured (no AI answer), with
+      // the reason recorded so readers say "No AI answer" instead.
       visibility: metrics.visibilityScored === false ? null : metrics.visibility,
+      ...(metrics.notScoredReason ? { notScoredReason: metrics.notScoredReason } : {}),
+      noAnswerPromptCount: metrics.noAnswerPromptCount || 0,
       mentionRate: metrics.mentionRate,
       citationRate: metrics.citationRate,
       shareOfVoice: metrics.shareOfVoice,
@@ -2049,6 +2169,8 @@ async function recordFullScanMetrics(tracker, scanId, { summary = true } = {}) {
       totalCitationCount: metrics.totalCitationCount,
       ownPagesCited: metrics.ownPagesCited,
       answersCitingYou: metrics.answersCitingYou,
+      // Google surfaces: noAnswer results are not measured answers
+      // (ownCitationTotals uses isMeasured).
       answersMeasured: metrics.answersMeasured,
       promptCount: activeIds.size,
       pausedCount,
@@ -2158,9 +2280,14 @@ function truncateWords(text, max) {
 function singleRefreshNotice(name, result) {
   const promptText = truncateWords(result?.prompt || 'your prompt', 80);
   const platforms = Array.isArray(result?.platforms) ? result.platforms : [];
-  const answered = platforms.filter((p) => p && !p.error);
+  // Google surfaces: an engine that showed no AI answer delivered (it is not
+  // a failure) but answered nothing to score (isMeasured).
+  const answered = platforms.filter(isMeasured);
+  const noAnswerOnly = answered.length === 0 && platforms.some((p) => p && !p.error && p.noAnswer);
   const parts = [`“${name}”: “${promptText}” was scanned again.`];
-  if (answered.length > 0) {
+  if (noAnswerOnly) {
+    parts.push('Google showed no AI answer for this prompt.');
+  } else if (answered.length > 0) {
     // UX audit (D2): a prompt that names the brand only as the subject of
     // the question has no score.
     const score = promptVisibility(answered);
@@ -2199,6 +2326,15 @@ function scanReadyLink({ workspaceNumber, trackerId, trigger, nothingDelivered, 
  */
 function scanReadyBody(name, answered, total, summary) {
   const parts = [`“${name}”: ${answered} of ${total} prompt${total === 1 ? '' : 's'} answered.`];
+  // Google surfaces (D4): a prompt whose engines all showed no AI answer was
+  // checked (it counts as answered above), but it has nothing to score.
+  const noAnswerPrompts = summary?.recorded?.noAnswerPromptCount;
+  if (Number.isFinite(noAnswerPrompts) && noAnswerPrompts > 0) {
+    parts.push(`${noAnswerPrompts} had no Google AI answer.`);
+  }
+  if (summary && summary.recorded && summary.recorded.visibility === null && summary.recorded.notScoredReason === 'no_answer') {
+    parts.push('No score: Google showed no AI answer to measure.');
+  }
   if (summary && summary.recorded && Number.isFinite(summary.recorded.visibility)) {
     const v = summary.recorded.visibility;
     const prev = summary.previousVisibility;
@@ -2625,6 +2761,14 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     // healthy monitor.
     const engineRan = results.some((r) => Array.isArray(r.platforms) && r.platforms.length > 0);
     const nothingDelivered = engineRan && deliveredPromptCount(results) === 0;
+    // None of this monitor's engines can run on this server: no key, or
+    // TRACKER_GOOGLE_ENGINES off for a monitor that uses only the Google
+    // engines. This is not F4-19, where the engines are available and only
+    // the prompts' lists leave them out (availablePlatformIds is not empty
+    // there). The monitor shows no failure, but the banner says why.
+    const enginesUnavailable = !engineRan
+      && Array.isArray(availablePlatformIds) && availablePlatformIds.length === 0
+      && (tracker.defaultModels || []).length > 0;
     await AiTrackerScan.findByIdAndUpdate(scan._id, {
       $set: {
         // Gate B M8: a run where no engine ran is kept out of history (it
@@ -2716,7 +2860,9 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       $set: {
         scanStatus: nothingDelivered ? 'failed' : 'ready',
         scanProgress: 100,
-        scanError: nothingDelivered ? 'No AI engine returned an answer. Nothing was charged.' : null,
+        scanError: nothingDelivered
+          ? 'No AI engine returned an answer. Nothing was charged.'
+          : (enginesUnavailable ? ENGINES_UNAVAILABLE_MESSAGE : null),
         // Gate A1: a run where no engine ran (no key for the monitor's engines,
         // or no prompt asks for them) is not a scan either: it must not use
         // up a free first scan or count as the last scan.
@@ -2742,6 +2888,8 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
       `[ai-tracker-scan] COMPLETE tracker=${trackerId} action=${costAction} ` +
       `durationMs=${Date.now() - executeStartedAt} prompts=${prompts.length} ` +
       `platforms=${completedPlatforms.length} errors=${telemetry?.errorCount ?? 0} ` +
+      // Google surfaces: results where Google showed no AI answer (not errors).
+      `noAnswers=${telemetry?.noAnswerCount ?? 0} ` +
       `fallbackRate=${telemetry?.fallbackRate ?? 0}% credits=${settledCredits} ` +
       `scanId=${scanDocId}`
     );
@@ -2885,7 +3033,17 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
           // drifted out of the Phase 1 token sweep and spent a while rendering
           // the retired palette while the shipped email rendered the new one.
           const scanRows = require('../utils/scanEmailRows');
-          const platformRows = scanRows.buildPlatformRows(platStats, results.length);
+          // Google surfaces: buildPlatformRows reads the per-engine counts of
+          // computePlatformStats itself. It drops the row of an engine that did
+          // not run this scan (computePlatformStats lists all six, so a monitor
+          // without the Google engines would get rows of zeros), uses
+          // answeredCount as each row's "mentions / total" denominator (a prompt
+          // where Google showed no AI answer is not "not mentioned") and adds a
+          // neutral "<n> with no AI Overview" note.
+          const platformRows = scanRows.buildPlatformRows(platStats, results.length)
+            || scanRows.emptyRow(5, 'No AI engine ran this scan');
+          // Per-prompt rows count measured answers only (buildPromptRows uses
+          // isMeasured): a noAnswer result is left out of the rates.
           const promptRows = scanRows.buildPromptRows(allEmailResults);
           const competitorRows = scanRows.buildCompetitorRows(sortedCompetitors);
 
@@ -3231,11 +3389,15 @@ async function patchAnswers(scans, scanIds) {
 // Review round (REVIEW-BE #4): a pair with a degraded (regex fallback) answer
 // is never compared for mentions or ranks (computeChanges), so it is no rule
 // change either: its answers are not loaded for a re-measure.
+// Google surfaces (performance trap): a noAnswer result has rankMethod null,
+// so next to a measured 'text-order' answer it read as a counting-rule change
+// and both scans' answer text was loaded on every dashboard read. It is never
+// compared (computeChanges skips it, isMeasured), so it is skipped here too.
 function crossesRuleChange(a, b) {
   for (const p of a?.platforms || []) {
-    if (p.error || p.analysisDegraded) continue;
+    if (!isMeasured(p) || p.analysisDegraded) continue;
     const q = (b?.platforms || []).find((x) => x.platformId === p.platformId);
-    if (q && !q.error && !q.analysisDegraded && (q.rankMethod || null) !== (p.rankMethod || null)) return true;
+    if (isMeasured(q) && !q.analysisDegraded && (q.rankMethod || null) !== (p.rankMethod || null)) return true;
   }
   return false;
 }
@@ -3303,7 +3465,9 @@ async function refreshAllCooldownUntil(trackerId) {
   if (process.env.NODE_ENV === 'development') return null;
   const since = new Date(Date.now() - REFRESH_ALL_COOLDOWN_MS);
   // Only a Refresh all that delivered an answer counts (gate A1: a run where
-  // no engine ran used to lock Scan Now for an hour).
+  // no engine ran used to lock Scan Now for an hour). Google surfaces: a
+  // noAnswer result has error: false, so it counts as delivered here, like
+  // promptDelivered (it was billed).
   const last = await AiTrackerScan.findOne({
     trackerId, status: 'ready', trigger: 'refresh_all', completedAt: { $gt: since },
     'results.platforms.error': false,
@@ -3444,12 +3608,16 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
     const unbrandedResults = (effective?.results || []).filter((r) => !brandedIds.has(r.promptId?.toString()));
     // UX audit (D1): the average of the unbranded prompts' scores.
     const unbrandedAvg = averagePromptVisibility(unbrandedResults);
+    // Google surfaces: no score over the unbranded prompts says why
+    // ('subject' or 'no_answer'), so the line never reads a false 0.
+    const unbrandedNullReason = scoreNullReason(unbrandedAvg);
     metrics.unbranded = unbrandedResults.length > 0 && brandedIds.size > 0
       ? {
         promptCount: unbrandedResults.length,
         visibility: unbrandedAvg.score ?? 0,
         scoredPromptCount: unbrandedAvg.scored,
         mentionRate: pooledMetrics(unbrandedResults, [], tracker.domain).mentionRate,
+        ...(unbrandedNullReason ? { visibilityScored: false, notScoredReason: unbrandedNullReason } : {}),
       }
       : null;
   }
@@ -3591,14 +3759,15 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
   let answers = 0;
   for (const r of (effective?.results || [])) {
     for (const p of (r.platforms || [])) {
-      if (p.error) continue;
+      // Google surfaces: "no AI answer" is not an answer to analyse.
+      if (!isMeasured(p)) continue;
       answers++;
       if (p.analysisDegraded) unrankedAnswers++;
     }
   }
 
   return {
-    tracker: tracker.toTrackerState({ scheduled }),
+    tracker: trackerStateOf(tracker, { scheduled }),
     metrics,
     // Top-level count so the scanning view (F14-07) can show real numbers
     // during the first scan, when `metrics` is still null (no completed
@@ -3608,6 +3777,13 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
     // Retest 3 (T13): paused prompts left out of the headline and deltas.
     pausedPromptCount,
     availablePlatformIds: computeAvailablePlatformIds(tracker),
+    // The engines this server can run at all (availablePlatformIds is this
+    // monitor's), so the engine pickers can mark the others as turned off.
+    serverPlatformIds: getAvailablePlatformIdsSilent(),
+    // Google surfaces: the market the Google engines read ("United States,
+    // English"), for "Google results for <market>" and the no-answer note.
+    // The monitor's own country when it has one (D9).
+    googleMarket: googleMarket(tracker),
     trackedPrompts,
     competitors: formattedCompetitors,
     brandDisplayName: displayName,
@@ -3647,6 +3823,9 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
 // before, it reached only setup prompts (which held all four engines) and not
 // prompts added later (which held the defaults of that moment). A prompt with
 // an empty list already runs every engine, so it is left alone.
+// Google surfaces: this is how an existing monitor's prompts (saved with the
+// four chat engines) start running ai_overview / ai_mode once the user turns
+// them on in the monitor's engine settings (existing monitors opt in, T3).
 async function addEnginesToPrompts(trackerId, previous, next) {
   const added = (next || []).filter((m) => !(previous || []).includes(m));
   if (added.length === 0) return;
@@ -3662,7 +3841,13 @@ const getTracker = async (req, res) => {
 
     const tracker = await AiTracker.findOne({ workspaceId: workspace._id });
     if (!tracker) {
-      return res.status(404).json({ error: 'AI Tracker not set up' });
+      // The setup screen's engine picker reads these: the engines this
+      // server can run, and the Google engines' market.
+      return res.status(404).json({
+        error: 'AI Tracker not set up',
+        serverPlatformIds: getAvailablePlatformIdsSilent(),
+        googleMarket: googleMarket(),
+      });
     }
 
     res.json(await buildDashboardResponse(tracker, { workspace }));
@@ -3685,8 +3870,8 @@ const updateTracker = async (req, res) => {
 
     const update = {};
     if (Array.isArray(defaultModels)) {
-      // Validate against tier limit
-      const validPlatformIds = PLATFORM_DISPLAY.map((p) => p.platformId);
+      // Validate against tier limit (the 6 engine ids, Google surfaces included)
+      const validPlatformIds = [...PLATFORM_IDS];
       const filtered = defaultModels.filter((p) => validPlatformIds.includes(p));
       // F19-03: reject empty (or all-filtered-out) defaultModels. Without this,
       // `update.defaultModels = []` would re-trigger needsPlatformReselection
@@ -3696,6 +3881,11 @@ const updateTracker = async (req, res) => {
       // unknown platform IDs) could otherwise wedge the tracker.
       if (filtered.length === 0) {
         return res.status(400).json({ error: 'At least one valid platform must be selected' });
+      }
+      // None of the picked engines can run on this server: the monitor would
+      // scan nothing with no reason shown (a mixed pick is kept as chosen).
+      if (!filtered.some((p) => getAvailablePlatformIdsSilent().includes(p))) {
+        return res.status(400).json(unavailableEnginesError(filtered));
       }
       const orgId = workspace.organizationId;
       if (orgId) {
@@ -3729,7 +3919,7 @@ const updateTracker = async (req, res) => {
     if (update.defaultModels) await addEnginesToPrompts(tracker._id, tracker.defaultModels, update.defaultModels);
     const doc = await AiTracker.findByIdAndUpdate(tracker._id, { $set: update }, { new: true });
 
-    res.json({ tracker: doc.toTrackerState() });
+    res.json({ tracker: trackerStateOf(doc) });
   } catch (err) {
     console.error('updateTracker error:', err.message);
     res.status(500).json({ error: 'Failed to update tracker' });
@@ -3954,7 +4144,7 @@ const setup = async (req, res) => {
   try {
     const workspace = req.workspace;
 
-    const { domain, name, prompts, platforms } = req.body;
+    const { domain, name, prompts, platforms, googleCountry } = req.body;
 
     if (!domain || typeof domain !== 'string' || !domain.trim()) {
       return res.status(400).json({ error: 'Domain is required' });
@@ -3979,9 +4169,23 @@ const setup = async (req, res) => {
       return res.status(400).json({ error: 'Monitor name must be 100 characters or fewer' });
     }
 
-    // Validate platforms and monitor count against tier limits
-    const validPlatformIds = PLATFORM_DISPLAY.map((p) => p.platformId);
+    // Validate platforms and monitor count against tier limits. Google
+    // surfaces: the 6 engine ids; the tier cap below still limits the count.
+    const validPlatformIds = [...PLATFORM_IDS];
     let selectedPlatforms = validPlatformIds; // default: all
+    // Keep the user's engine choice whether or not the workspace has an org
+    // (an org-less workspace used to get all of them, Google surfaces included).
+    const platformsGiven = Array.isArray(platforms) && platforms.length > 0;
+    if (platformsGiven) {
+      const chosen = checkChosenPlatforms(platforms, validPlatformIds);
+      // Gate A14 + unavailable engines: checked before any quota increment,
+      // so there is nothing to roll back.
+      if (chosen.error) return res.status(400).json(chosen.error);
+      selectedPlatforms = chosen.selected;
+    }
+    // Google surfaces (D9): the Google market, fixed at creation.
+    const market = readGoogleCountry(googleCountry);
+    if (market.error) return res.status(400).json(market.error);
     const orgId = workspace.organizationId;
     if (orgId) {
       const { config, tier } = await tierService.getOrgTierConfig(orgId);
@@ -4078,12 +4282,8 @@ const setup = async (req, res) => {
 
       // Validate platform count
       const maxPlatforms = config?.maxAiTrackerPlatforms ?? validPlatformIds.length;
-      if (Array.isArray(platforms) && platforms.length > 0) {
-        selectedPlatforms = platforms.filter((p) => validPlatformIds.includes(p));
-        // Gate A14: a list with no valid engine made a monitor that never scans.
-        if (selectedPlatforms.length === 0) {
-          return res.status(400).json({ error: 'At least one valid platform must be selected' });
-        }
+      if (platformsGiven) {
+        // selectedPlatforms was checked above (valid ids, one can run here).
         if (selectedPlatforms.length > maxPlatforms) {
           // F1-06: roll back the prompt-quota increment before the 400.
           if (promptQuotaRollback) await promptQuotaRollback();
@@ -4094,7 +4294,9 @@ const setup = async (req, res) => {
           });
         }
       } else {
-        selectedPlatforms = validPlatformIds.slice(0, maxPlatforms);
+        // No pick sent: prefer engines that can run on this server, so a
+        // capped plan does not default to engines that never scan here.
+        selectedPlatforms = defaultPlatformPick(validPlatformIds, maxPlatforms);
       }
     }
 
@@ -4129,6 +4331,7 @@ const setup = async (req, res) => {
         name: monitorName,
         domain: domain.trim(),
         defaultModels: selectedPlatforms,
+        ...(market.country ? { googleCountry: market.country } : {}),
         scanStatus: 'pending',
         nextScanAt: new Date(),
       });
@@ -4219,6 +4422,63 @@ function computeAvailablePlatformIds(tracker) {
   return env.filter((id) => dm.includes(id));
 }
 
+// The banner text when a scan ran nothing because none of the monitor's
+// engines can run on this server (executeScan, step 10).
+const ENGINES_UNAVAILABLE_MESSAGE = 'The AI engines this monitor uses are not available right now. Nothing was charged.';
+
+// 400 body when none of the chosen engines can run on this server (missing
+// credentials, or TRACKER_GOOGLE_ENGINES off for the Google ones). Such a
+// monitor would scan nothing and show no reason.
+function unavailableEnginesError(ids) {
+  const names = ids.map(platformName);
+  const list = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0];
+  return {
+    error: `${list} ${ids.length === 1 ? 'is' : 'are'} turned off right now. Pick another engine.`,
+    code: 'PLATFORM_UNAVAILABLE',
+    unavailable: ids,
+  };
+}
+
+// The engines a create request picked: the valid ids (deduped), or the 400
+// body. A mixed pick (an engine that runs plus Google ones that are off) is
+// kept as chosen, so the Google engines start once they are turned back on,
+// the rule runScan and computeAvailablePlatformIds already follow.
+function checkChosenPlatforms(platforms, validPlatformIds) {
+  const selected = [...new Set(platforms.filter((p) => validPlatformIds.includes(p)))];
+  // Gate A14: a list with no valid engine made a monitor that never scans.
+  if (selected.length === 0) return { error: { error: 'At least one valid platform must be selected' } };
+  const runnable = getAvailablePlatformIdsSilent();
+  if (!selected.some((p) => runnable.includes(p))) return { error: unavailableEnginesError(selected) };
+  return { selected };
+}
+
+// The default engines when a create request sends none: the plan's first
+// engines among those that can run here (all ids when none can). Free (2):
+// ChatGPT and Gemini, as before (D13).
+function defaultPlatformPick(validPlatformIds, maxPlatforms) {
+  const runnable = getAvailablePlatformIdsSilent();
+  const pool = validPlatformIds.filter((p) => runnable.includes(p));
+  return (pool.length ? pool : validPlatformIds).slice(0, maxPlatforms);
+}
+
+// Google surfaces (D9): the optional `googleCountry` of a create request.
+// Absent or empty = the server default market; else a COUNTRY_LOCALES key
+// ('DE'), or a 400 the picker can show as is.
+function readGoogleCountry(value) {
+  if (value == null || (typeof value === 'string' && value.trim() === '')) return { country: null };
+  const country = googleCountryOf(value);
+  if (!country) return { error: { error: 'Pick a Google market from the list.', code: 'INVALID_GOOGLE_COUNTRY' } };
+  return { country };
+}
+
+// The monitor state sent to the client, with the Google surfaces' market
+// next to its engine list (defaultModels), so every response that carries
+// the tracker state carries the market label too. `opts` passes through to
+// toTrackerState ({ scheduled }).
+function trackerStateOf(doc, opts) {
+  return { ...doc.toTrackerState(opts), googleMarket: googleMarket(doc) };
+}
+
 // The scan-status body (both route families). Retest 3 (UX5/R9): plus the
 // per-prompt progress of the running scan (null when none runs).
 // The per-prompt progress of no run (set when a scan is queued).
@@ -4242,6 +4502,7 @@ function scanStatusBody(tracker) {
     progress: tracker.scanProgress,
     platformStatuses: tracker.platformStatuses || [],
     availablePlatformIds: computeAvailablePlatformIds(tracker),
+    googleMarket: googleMarket(tracker), // Google surfaces (see buildDashboardResponse)
     scanScope: tracker.scanScope || 'all',
     scanPromptId: tracker.scanPromptId ? tracker.scanPromptId.toString() : null,
     promptsDone: progress.scanPromptsDone,
@@ -4466,7 +4727,10 @@ const addPrompt = async (req, res) => {
     // Sanitize models to only valid platform IDs. An explicit list with no
     // valid engine is refused (gate C L-3: it was stored as all four engines,
     // the schema default); leaving `models` out still means the defaults.
-    const VALID_PLATFORMS = ['chatgpt', 'gemini', 'claude', 'perplexity'];
+    // Google surfaces: the 6 engine ids. A prompt's list only filters the
+    // monitor's engines at scan time, so the tier cap on the monitor's
+    // engines (defaultModels, clampEnginesToTier) still bounds what runs.
+    const VALID_PLATFORMS = PLATFORM_IDS;
     const sanitizedModels = Array.isArray(models)
       ? models.filter((m) => VALID_PLATFORMS.includes(m))
       : undefined;
@@ -4607,7 +4871,10 @@ const updatePrompt = async (req, res) => {
 
     const { models, frequency, active } = req.body;
 
-    const VALID_PLATFORMS = ['chatgpt', 'gemini', 'claude', 'perplexity'];
+    // Google surfaces: the 6 engine ids. A prompt's list only filters the
+    // monitor's engines at scan time, so the tier cap on the monitor's
+    // engines (defaultModels, clampEnginesToTier) still bounds what runs.
+    const VALID_PLATFORMS = PLATFORM_IDS;
     const update = {};
     if (Array.isArray(models)) {
       const kept = models.filter((m) => VALID_PLATFORMS.includes(m));
@@ -5121,7 +5388,9 @@ const bulkUpdatePrompts = async (req, res) => {
  * ready full scan (others are left out: no score on the card).
  *  - visibility: the score the newest full scan recorded at completion (the
  *    dashboard headline of that moment) when it was recorded with the current
- *    method; null with notScored = no prompt could be scored.
+ *    method; null with notScored = no prompt could be scored (subject only),
+ *    null with noAnswer (Google surfaces) = Google showed no AI answer for
+ *    any prompt, so nothing was measured.
  *  - points: the recorded scores of up to MONITOR_HISTORY_POINTS recent full
  *    scans (scoreHistoryPoints), the same numbers Scan History shows.
  * Review fixes: when the newest scan, or any of those recent scans, was
@@ -5141,7 +5410,7 @@ async function monitorCards(trackers) {
     .find({ trackerId: t._id, status: 'ready', ...FULL_SCAN })
     .sort({ completedAt: -1 })
     .limit(MONITOR_HISTORY_POINTS)
-    .select({ _id: 1, completedAt: 1, 'recorded.visibility': 1, 'recorded.scoreVersion': 1 })
+    .select({ _id: 1, completedAt: 1, 'recorded.visibility': 1, 'recorded.scoreVersion': 1, 'recorded.notScoredReason': 1 })
     .lean()));
   const fromAnswers = [];
   trackers.forEach((t, i) => {
@@ -5149,9 +5418,13 @@ async function monitorCards(trackers) {
     if (scans.length === 0) return;
     const newestOk = hasCurrentRecordedScore(scans[0]);
     const historyOk = scans.every((s) => recordedScoreVersion(s?.recorded) === version);
+    const nullScore = newestOk && scans[0].recorded.visibility === null;
+    const noAnswerReason = nullScore && scans[0].recorded.notScoredReason === 'no_answer';
     const card = {
       visibility: newestOk ? scans[0].recorded.visibility : null,
-      notScored: newestOk && scans[0].recorded.visibility === null,
+      notScored: nullScore && !noAnswerReason,
+      // Google surfaces: no score because nothing was measured (no AI answer).
+      noAnswer: noAnswerReason,
       points: historyOk ? scoreHistoryPoints(scans, version) : [],
     };
     out.set(String(t._id), card);
@@ -5168,6 +5441,7 @@ async function monitorCards(trackers) {
         if (!job.newestOk) {
           job.card.visibility = computed.score;
           job.card.notScored = computed.notScored;
+          job.card.noAnswer = computed.noAnswer;
         }
         if (!job.historyOk) job.card.points = computed.points;
       } catch (err) {
@@ -5257,7 +5531,10 @@ async function computeMonitorCardFromAnswers(tracker, prompts) {
   // "not scored" only when prompts were left out as subject-only).
   const effective = buildEffectiveScan(carryScans, activeIds, ownBrand, hidden);
   const avg = averagePromptVisibility(effective?.results || []);
-  const notScored = avg.score == null && avg.notScored > 0;
+  // 'subject' = "Not scored"; Google surfaces: 'no_answer' = nothing measured.
+  const nullReason = scoreNullReason(avg);
+  const notScored = nullReason === 'subject';
+  const noAnswer = nullReason === 'no_answer';
   // The trend chart's points (recordedValue, what Scan History shows), newest
   // first, as scoreHistoryPoints reads recorded scans.
   const version = currentScoreVersion();
@@ -5267,8 +5544,9 @@ async function computeMonitorCardFromAnswers(tracker, prompts) {
     recorded: { visibility: p.notScored ? null : p.recordedValue, scoreVersion: version },
   }));
   return {
-    score: notScored ? null : (avg.score ?? 0),
+    score: notScored || noAnswer ? null : (avg.score ?? 0),
     notScored,
+    noAnswer,
     points: scoreHistoryPoints(asRecorded, version),
   };
 }
@@ -5378,6 +5656,10 @@ const listMonitors = async (req, res) => {
         // Review fix: only then (a monitor whose prompts are all paused is
         // not "subject only"; it reads 0, like its dashboard).
         ...(card && card.notScored ? { notScored: true } : {}),
+        // Google surfaces: scanned, but Google showed no AI answer for any
+        // prompt (nothing measured): the card says "No AI answer", not
+        // "Not scored" (that one is the subject-only reason).
+        ...(card && card.noAnswer ? { noAnswer: true } : {}),
         // UX audit M17 (all additive): freshness inputs, the running scan's
         // progress ("Scanning 1 of 5"), and the recent full-scan scores.
         scheduled,
@@ -5389,10 +5671,15 @@ const listMonitors = async (req, res) => {
         scanStartedAt: progress.scanStartedAt,
         // Same method as `visibility`, and its last point IS `visibility`.
         ...monitorScoreTrend(card ? card.points : [], card ? card.visibility : null),
+        // Google surfaces (D9, additive): the monitor's Google market.
+        googleCountry: t.googleCountry || null,
+        googleMarket: googleMarket(t),
       };
     });
 
-    res.json({ monitors });
+    // Google surfaces (additive): the add-monitor flow's engine picker reads
+    // the engines this server can run and the Google engines' market.
+    res.json({ monitors, serverPlatformIds: getAvailablePlatformIdsSilent(), googleMarket: googleMarket() });
   } catch (err) {
     console.error('listMonitors error:', err.message);
     res.status(500).json({ error: 'Failed to list monitors' });
@@ -5408,7 +5695,7 @@ const createMonitor = async (req, res) => {
   try {
     const workspace = req.workspace;
 
-    const { domain, name, prompts, platforms } = req.body;
+    const { domain, name, prompts, platforms, googleCountry } = req.body;
 
     if (!domain || typeof domain !== 'string' || !domain.trim()) {
       return res.status(400).json({ error: 'Domain is required' });
@@ -5430,9 +5717,22 @@ const createMonitor = async (req, res) => {
       return res.status(400).json({ error: 'Monitor name must be 100 characters or fewer' });
     }
 
-    // Validate platforms, monitor count, and prompt quota against tier limits
-    const validPlatformIds = PLATFORM_DISPLAY.map((p) => p.platformId);
+    // Validate platforms, monitor count, and prompt quota against tier limits.
+    // Google surfaces: the 6 engine ids; the tier cap below still limits the count.
+    const validPlatformIds = [...PLATFORM_IDS];
     let selectedPlatforms = validPlatformIds; // default: all
+    // Keep the user's engine choice whether or not the workspace has an org
+    // (see setup).
+    const platformsGiven = Array.isArray(platforms) && platforms.length > 0;
+    if (platformsGiven) {
+      const chosen = checkChosenPlatforms(platforms, validPlatformIds);
+      // Checked before any quota increment, so there is nothing to roll back.
+      if (chosen.error) return res.status(400).json(chosen.error);
+      selectedPlatforms = chosen.selected;
+    }
+    // Google surfaces (D9): the Google market, fixed at creation.
+    const market = readGoogleCountry(googleCountry);
+    if (market.error) return res.status(400).json(market.error);
     const orgId = workspace.organizationId;
     if (orgId) {
       const { config, tier } = await tierService.getOrgTierConfig(orgId);
@@ -5529,12 +5829,8 @@ const createMonitor = async (req, res) => {
 
       // Validate platform count
       const maxPlatforms = config?.maxAiTrackerPlatforms ?? validPlatformIds.length;
-      if (Array.isArray(platforms) && platforms.length > 0) {
-        selectedPlatforms = platforms.filter((p) => validPlatformIds.includes(p));
-        // Gate A14: a list with no valid engine made a monitor that never scans.
-        if (selectedPlatforms.length === 0) {
-          return res.status(400).json({ error: 'At least one valid platform must be selected' });
-        }
+      if (platformsGiven) {
+        // selectedPlatforms was checked above (valid ids, one can run here).
         if (selectedPlatforms.length > maxPlatforms) {
           // F1-06: roll back the prompt-quota increment before the 400.
           if (promptQuotaRollback) await promptQuotaRollback();
@@ -5545,7 +5841,9 @@ const createMonitor = async (req, res) => {
           });
         }
       } else {
-        selectedPlatforms = validPlatformIds.slice(0, maxPlatforms);
+        // No pick sent: prefer engines that can run on this server, so a
+        // capped plan does not default to engines that never scan here.
+        selectedPlatforms = defaultPlatformPick(validPlatformIds, maxPlatforms);
       }
     }
 
@@ -5581,6 +5879,7 @@ const createMonitor = async (req, res) => {
         name: monitorName,
         domain: domain.trim(),
         defaultModels: selectedPlatforms,
+        ...(market.country ? { googleCountry: market.country } : {}),
         scanStatus: 'pending',
         nextScanAt: new Date(),
       });
@@ -5706,11 +6005,16 @@ const updateMonitor = async (req, res) => {
 
     const update = {};
     if (Array.isArray(defaultModels)) {
-      const validPlatformIds = PLATFORM_DISPLAY.map((p) => p.platformId);
+      const validPlatformIds = [...PLATFORM_IDS]; // Google surfaces: 6 engine ids
       const filtered = defaultModels.filter((p) => validPlatformIds.includes(p));
       // F19-03: see updateTracker for rationale.
       if (filtered.length === 0) {
         return res.status(400).json({ error: 'At least one valid platform must be selected' });
+      }
+      // None of the picked engines can run on this server: the monitor would
+      // scan nothing with no reason shown (a mixed pick is kept as chosen).
+      if (!filtered.some((p) => getAvailablePlatformIdsSilent().includes(p))) {
+        return res.status(400).json(unavailableEnginesError(filtered));
       }
       const orgId = workspace.organizationId;
       if (orgId) {
@@ -5754,7 +6058,7 @@ const updateMonitor = async (req, res) => {
       }
       throw updateErr;
     }
-    res.json({ tracker: doc.toTrackerState() });
+    res.json({ tracker: trackerStateOf(doc) });
   } catch (err) {
     console.error('updateMonitor error:', err.message);
     res.status(500).json({ error: 'Failed to update monitor' });
@@ -5796,7 +6100,10 @@ const addMonitorPrompt = async (req, res) => {
     // Sanitize models to only valid platform IDs. An explicit list with no
     // valid engine is refused (gate C L-3: it was stored as all four engines,
     // the schema default); leaving `models` out still means the defaults.
-    const VALID_PLATFORMS = ['chatgpt', 'gemini', 'claude', 'perplexity'];
+    // Google surfaces: the 6 engine ids. A prompt's list only filters the
+    // monitor's engines at scan time, so the tier cap on the monitor's
+    // engines (defaultModels, clampEnginesToTier) still bounds what runs.
+    const VALID_PLATFORMS = PLATFORM_IDS;
     const sanitizedModels = Array.isArray(models)
       ? models.filter((m) => VALID_PLATFORMS.includes(m))
       : undefined;
@@ -5887,7 +6194,10 @@ const updateMonitorPrompt = async (req, res) => {
 
     const { models, frequency, active } = req.body;
 
-    const VALID_PLATFORMS = ['chatgpt', 'gemini', 'claude', 'perplexity'];
+    // Google surfaces: the 6 engine ids. A prompt's list only filters the
+    // monitor's engines at scan time, so the tier cap on the monitor's
+    // engines (defaultModels, clampEnginesToTier) still bounds what runs.
+    const VALID_PLATFORMS = PLATFORM_IDS;
     const update = {};
     if (Array.isArray(models)) {
       const kept = models.filter((m) => VALID_PLATFORMS.includes(m));
@@ -6259,7 +6569,10 @@ const getScanDetails = async (req, res) => {
         sentiment: pl.sentiment || null,
         sentimentScore: pl.sentimentScore ?? null,
         error: pl.error || false,
+        // Google surfaces: no AI answer shown (neutral, see formatTrackedPrompts).
+        noAnswer: !!pl.noAnswer,
         fanoutQueries: pl.fanoutQueries || [],
+        ...(pl.modelVariant ? { modelVariant: pl.modelVariant } : {}),
         // F11-02: see buildDashboardResponse for rationale.
         ...(pl.fanoutUnavailable ? { fanoutUnavailable: true } : {}),
         ...(pl.analysisDegraded ? { analysisDegraded: true } : {}),
@@ -6485,6 +6798,8 @@ const getPromptHistory = async (req, res) => {
           ...realRankOf(pl),
           ownSubjectOnly: pl.ownSubjectOnly === true,
           error: !!pl.error,
+          // Google surfaces: no AI answer shown (neutral, not an error).
+          noAnswer: !!pl.noAnswer,
           analysisDegraded: !!pl.analysisDegraded,
           modelVariant: pl.modelVariant || null,
           // Served on the dashboard and scan details already; the answer
@@ -6758,14 +7073,16 @@ const trackContentKeyword = async (req, res) => {
     if (!tracker) {
       // Engines: setup's default (all, clamped to the tier). Name = domain.
       // No forced first scan (that path bills): the cron's scheduled scan is free.
-      const platformIds = PLATFORM_DISPLAY.map((p) => p.platformId);
+      // Google surfaces: the 6 engine ids, clamped to the tier's engine cap,
+      // engines this server can run first (defaultPlatformPick).
+      const platformIds = [...PLATFORM_IDS];
       const maxPlatforms = tierConfig?.maxAiTrackerPlatforms ?? platformIds.length;
       try {
         const created = await AiTracker.create({
           workspaceId: workspace._id,
           name: newTrackerDomain,
           domain: newTrackerDomain,
-          defaultModels: platformIds.slice(0, maxPlatforms),
+          defaultModels: defaultPlatformPick(platformIds, maxPlatforms),
         });
         tracker = { _id: created._id, scanStatus: created.scanStatus, nextScanAt: created.nextScanAt };
       } catch (createErr) {
@@ -6937,6 +7254,11 @@ module.exports.__test = {
   monitorCardFromAnswers, loadDashboardScans, scanEmailNumbers,
   clearMonitorCardMemo: () => cardMemo.clear(),
   monitorCardMemoSize: () => cardMemo.size,
+  // Google surfaces (gsport): the noAnswer rules and the engine availability
+  // seams.
+  isUnrankedScan, PLATFORM_DISPLAY, deliveredAnswerKey, measuredAlike, crossesRuleChange,
+  generatePromptSuggestions, computeAvailablePlatformIds, checkChosenPlatforms, defaultPlatformPick,
+  unavailableEnginesError, trackerStateOf, ENGINES_UNAVAILABLE_MESSAGE, readGoogleCountry,
 };
 // UX audit (tables lane): the competitor table rows (previousVisibility, M1).
 module.exports.__test.formatCompetitors = formatCompetitors;

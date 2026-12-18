@@ -106,26 +106,28 @@ describe('one prompt score core (promptScoreRaw)', () => {
   });
 });
 
+// Google surfaces (gsport): + `noAnswer`, the prompts whose delivered engines
+// all showed no AI answer (their own reason, 0 in these fixtures).
 describe('D1: the score is the average of the prompt scores', () => {
   it('averages the rounded prompt scores and counts the not-scored prompts', () => {
     const avg = vis.averagePromptVisibility(fixtureResults());
-    assert.deepEqual(avg, { score: 50, scored: 3, notScored: 1 });
+    assert.deepEqual(avg, { score: 50, scored: 3, notScored: 1, noAnswer: 0 });
   });
 
   it('a prompt where every engine failed is neither scored nor "not scored"', () => {
     const avg = vis.averagePromptVisibility([...fixtureResults(), { promptId: 'x', platforms: [plat('chatgpt', { error: true })] }]);
-    assert.deepEqual(avg, { score: 50, scored: 3, notScored: 1 });
+    assert.deepEqual(avg, { score: 50, scored: 3, notScored: 1, noAnswer: 0 });
   });
 
   it('null when no prompt is scored', () => {
-    assert.deepEqual(vis.averagePromptVisibility([fixtureResults()[2]]), { score: null, scored: 0, notScored: 1 });
-    assert.deepEqual(vis.averagePromptVisibility([]), { score: null, scored: 0, notScored: 0 });
+    assert.deepEqual(vis.averagePromptVisibility([fixtureResults()[2]]), { score: null, scored: 0, notScored: 1, noAnswer: 0 });
+    assert.deepEqual(vis.averagePromptVisibility([]), { score: null, scored: 0, notScored: 0, noAnswer: 0 });
   });
 
   it('an engine score is the average of its answers, one per prompt', () => {
     // ChatGPT: P1 100, P2 70 (named 1st, not cited), P3 not scored, P4 0 → (100 + 70 + 0) / 3 = 56.7 → 57.
     const chatgpt = fixtureResults().map((r) => r.platforms.find((p) => p.platformId === 'chatgpt'));
-    assert.deepEqual(vis.averageAnswerVisibility(chatgpt), { score: 57, scored: 3, notScored: 1 });
+    assert.deepEqual(vis.averageAnswerVisibility(chatgpt), { score: 57, scored: 3, notScored: 1, noAnswer: 0 });
   });
 
   it('computeMetrics: the headline equals the mean of the prompt scores; the rates stay pooled over every answer', () => {

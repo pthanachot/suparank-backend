@@ -537,8 +537,10 @@ describe('tracker.baseline.engines compares like with like (review #22)', () => 
 
   // ─── What the view reads cost (regression review, finding 14) ──────
 
+  // Google surfaces (gsport): + noAnswer, so a "no AI answer" at the baseline
+  // is not an answered question (_engineQuestions).
   const BASELINE_SELECT =
-    'completedAt results.promptId results.platforms.platformId results.platforms.mentioned results.platforms.cited results.platforms.error';
+    'completedAt results.promptId results.platforms.platformId results.platforms.mentioned results.platforms.cited results.platforms.error results.platforms.noAnswer';
   /** The view reads: no trigger filter, not the answers read by _id, not the
    *  trend's carry-forward read (UX audit review: its own metrics-projection
    *  read, one per monitor with trend points; see trendCarryReads). */

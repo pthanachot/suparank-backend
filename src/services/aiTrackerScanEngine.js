@@ -1,21 +1,25 @@
 /**
  * AI Tracker Scan Engine — Real Implementation
  *
- * Queries ChatGPT and Gemini with tracked prompts, then analyzes responses
- * for brand mentions and citations. Ported from Go engine patterns at
- * engine/internal/aisearch/chatgpt.go and gemini.go.
+ * Asks every tracked prompt on the engines listed in config/aiTrackerEngines.js:
+ * ChatGPT, Gemini, Claude and Perplexity on their own APIs, and (Google
+ * surfaces) Google AI Overviews and Google AI Mode through DataForSEO's SERP
+ * API. Then analyzes the answers for brand mentions and citations. Ported from
+ * Go engine patterns at engine/internal/aisearch/chatgpt.go and gemini.go, and
+ * engine/internal/dataforseo/serpai.go for the Google surfaces.
  */
 
 const costLedger = require('./costLedgerService');
 const { auditModels } = require('./auditModels');
 const { openRouterKey, readUpstreamFailure } = require('./openRouter');
-
-const PLATFORMS = [
-  { id: 'chatgpt', name: 'ChatGPT' },
-  { id: 'gemini', name: 'Gemini' },
-  { id: 'claude', name: 'Claude' },
-  { id: 'perplexity', name: 'Perplexity' },
-];
+// Google surfaces: one engine list for the whole backend. Re-exported below as
+// PLATFORMS / PLATFORM_IDS for the callers that read them from here.
+const {
+  PLATFORMS, PLATFORM_IDS, GOOGLE_PLATFORM_IDS, googleMarket, googleEnginesSwitchedOff,
+} = require('../config/aiTrackerEngines');
+// Google surfaces: the one "is this result scored" rule (not errored, not
+// noAnswer). aiTrackerVisibility has no requires, so there is no cycle.
+const { isMeasured } = require('./aiTrackerVisibility');
 
 /**
  * Record one tracker LLM call to the AI cost ledger (Phase 1). ctx is threaded
@@ -492,8 +496,9 @@ async function searchPerplexity(query, ctx) {
 }
 
 /**
- * Query Claude via Anthropic Messages API (plain completion, no web search).
- * Claude cannot search the web — brand detection is text-only, no citations.
+ * Query Claude via the Anthropic Messages API with the web_search tool
+ * (max_uses 1: one search per call, see the tools note below). Citations come
+ * from the text blocks' citations and the web_search_tool_result blocks.
  *
  * @param {string} query - The prompt to search
  * @returns {Promise<{ answer: string, citations: string[] }>}
@@ -614,6 +619,362 @@ async function searchClaude(query, ctx) {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// GOOGLE SURFACES (AI Overviews + AI Mode, through DataForSEO)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Google surfaces: Google has no API for its AI answers, so both engines read
+// them from DataForSEO's SERP API, on the account Keyword Research already
+// uses (DATAFORSEO_LOGIN + DATAFORSEO_PASSWORD, HTTP Basic). Port of
+// engine/internal/dataforseo/serpai.go (FetchAIAnswer, taskError,
+// taskRejection, parseAIResult).
+const GOOGLE_SURFACES = {
+  ai_overview: {
+    label: 'Google AI Overviews',
+    // The AI Overview is a block of the ordinary results page. Google loads
+    // some of them after the page itself; DataForSEO waits for those only when
+    // asked to (load_async_ai_overview), otherwise they read as "no AI Overview".
+    url: 'https://api.dataforseo.com/v3/serp/google/organic/live/advanced',
+    extra: { device: 'desktop', load_async_ai_overview: true },
+    model: 'dataforseo/ai_overview',
+    modelVariant: 'dataforseo-ai-overview',
+  },
+  ai_mode: {
+    label: 'Google AI Mode',
+    url: 'https://api.dataforseo.com/v3/serp/google/ai_mode/live/advanced',
+    extra: {},
+    model: 'dataforseo/ai_mode',
+    modelVariant: 'dataforseo-ai-mode',
+  },
+};
+
+// DataForSEO status codes (top level and per task).
+const DFS_OK = 20000;
+const DFS_NO_RESULTS = 40102; // "No Search Results.": nothing to show, not a failure
+// googleMarket() (the market both surfaces are asked in) lives in
+// config/aiTrackerEngines.js (a pure env read); re-exported below.
+
+/** 401xx authentication, 402xx payment and rate limits, 403xx access: the account, not this request. */
+function dataForSeoAccountCode(code) {
+  const family = Math.floor(code / 100);
+  return family === 401 || family === 402 || family === 403;
+}
+
+/**
+ * serpai.go taskRejection: a 4xxxx task code outside the account families
+ * rejects this request only (for example AI Mode not offered for the market,
+ * or an invalid field). It will fail the same way on a retry.
+ */
+function dataForSeoTaskRejection(code) {
+  return code >= 40000 && code < 50000 && !dataForSeoAccountCode(code);
+}
+
+const asList = (v) => (Array.isArray(v) ? v : []);
+
+/**
+ * serpai.go parseAIResult: the AI answer text and its source URLs from a
+ * DataForSEO SERP response. Only items whose type starts with "ai_" (and their
+ * descendants) count, so the organic endpoint's ordinary results never leak
+ * in. An item's own text is `markdown` first, else `text`; once an item gives
+ * text, its children (fragments of the same answer) give references only.
+ * Tasks that did not succeed are skipped. Returns { answer, citations }; an
+ * empty answer means Google showed no AI answer.
+ */
+function parseGoogleAiResult(data) {
+  const parts = [];
+  const citations = [];
+  const seen = new Set();
+  const addURL = (raw) => {
+    if (typeof raw !== 'string') return;
+    const url = raw.trim();
+    if (!url || seen.has(url) || !isSafeCitationURL(url)) return;
+    seen.add(url);
+    citations.push(url);
+  };
+  const addRefs = (it) => {
+    for (const ref of asList(it.references)) addURL(ref?.url);
+    for (const ln of asList(it.links)) addURL(ln?.url);
+  };
+  // References of an item and all its descendants, without their text.
+  const collectRefs = (it) => {
+    if (!it || typeof it !== 'object') return;
+    addRefs(it);
+    for (const child of asList(it.items)) collectRefs(child);
+  };
+  const walk = (it, insideAI) => {
+    if (!it || typeof it !== 'object') return;
+    const ai = insideAI || (typeof it.type === 'string' && it.type.startsWith('ai_'));
+    if (!ai) {
+      for (const child of asList(it.items)) walk(child, false);
+      return;
+    }
+    addRefs(it);
+    const own = (typeof it.markdown === 'string' ? it.markdown.trim() : '')
+      || (typeof it.text === 'string' ? it.text.trim() : '');
+    if (own) {
+      parts.push(own);
+      for (const child of asList(it.items)) collectRefs(child);
+      return;
+    }
+    for (const child of asList(it.items)) walk(child, true);
+  };
+  for (const task of asList(data?.tasks)) {
+    if (Number(task?.status_code) !== DFS_OK) continue;
+    for (const res of asList(task.result)) {
+      for (const it of asList(res?.items)) walk(it, false);
+    }
+  }
+  return { answer: parts.join('\n\n').trim(), citations };
+}
+
+/**
+ * One markdown link at s[i] === '[': { label, url, end } or null. The label
+ * may hold brackets ("[[1]](url)", Google's numbered markers); the URL may
+ * hold balanced parentheses (Wikipedia) but no whitespace.
+ */
+function readMarkdownLink(s, i) {
+  let j = i + 1;
+  let depth = 1;
+  for (; j < s.length; j++) {
+    const ch = s[j];
+    if (ch === '\n') return null;
+    if (ch === '[') depth++;
+    else if (ch === ']') {
+      depth--;
+      if (depth === 0) break;
+    }
+  }
+  if (j >= s.length || s[j + 1] !== '(') return null;
+  let k = j + 2;
+  let parens = 1;
+  for (; k < s.length; k++) {
+    const ch = s[k];
+    if (/\s/.test(ch)) return null;
+    if (ch === '(') parens++;
+    else if (ch === ')') {
+      parens--;
+      if (parens === 0) break;
+    }
+  }
+  if (k >= s.length || k === j + 2) return null;
+  return { label: s.slice(i + 1, j), url: s.slice(j + 2, k), end: k + 1 };
+}
+
+// A citation marker, not text: "", "1" or "[1]".
+const CITATION_MARKER_LABEL = /^\s*(\[\s*\d+\s*\]|\d+)?\s*$/;
+
+/**
+ * Google surfaces: make a Google answer read like the other engines' answers,
+ * so the prose rules (answerProse) and the citation extraction apply as they
+ * are. Google marks sources as "[](url) [[1]](url)[[2]](url2)":
+ *  - an empty or numbered label becomes the domain: [hopkinsmedicine.org](url);
+ *  - an identical link right after itself (only spaces between, on the same
+ *    line, so a paragraph break is never merged away) is dropped, and two
+ *    links written back to back get one space between them;
+ *  - a link to an unsafe URL is removed, its text kept (a marker has no text);
+ *  - source URLs the text does not link are appended as "Sources: [domain](url)"
+ *    (the same shape as appendGeminiSources).
+ */
+function normalizeGoogleAnswer(text, citations = []) {
+  const s = typeof text === 'string' ? text : '';
+  let out = '';
+  let lastLink = null; // the markdown of the last link written
+  let lastLinkEnd = -1; // out.length right after it
+  let i = 0;
+  while (i < s.length) {
+    const at = s.indexOf('[', i);
+    if (at === -1) {
+      out += s.slice(i);
+      break;
+    }
+    const link = readMarkdownLink(s, at);
+    if (!link) {
+      out += s.slice(i, at + 1);
+      i = at + 1;
+      continue;
+    }
+    out += s.slice(i, at);
+    i = link.end;
+    const marker = CITATION_MARKER_LABEL.test(link.label);
+    const safe = isSafeCitationURL(link.url);
+    if (at > 0 && s[at - 1] === '!') {
+      // An image: kept as written when its URL is safe; else its alt text only.
+      if (safe) out += s.slice(at, link.end);
+      else out = out.slice(0, -1) + link.label;
+      continue;
+    }
+    if (!safe) {
+      if (!marker) out += link.label;
+      continue;
+    }
+    const md = `[${marker ? extractDomainFromURL(link.url) : link.label}](${link.url})`;
+    if (lastLink !== null && /^[ \t]*$/.test(out.slice(lastLinkEnd))) {
+      if (md === lastLink) {
+        out = out.slice(0, lastLinkEnd);
+        continue;
+      }
+      if (out.length === lastLinkEnd) out += ' ';
+    }
+    out += md;
+    lastLink = md;
+    lastLinkEnd = out.length;
+  }
+  const linked = new Set(extractCitationsFromText(out).map(normalizeCitationUrl));
+  const unlinked = asList(citations).filter((u) => typeof u === 'string' && !linked.has(normalizeCitationUrl(u)));
+  return appendGeminiSources(out.trim(), unlinked);
+}
+
+/**
+ * Google surfaces: does a normalised answer hold any answer text, beyond its
+ * source links? The trailing "Sources:" line goes, and so does every link
+ * whose label is only its domain (a citation marker, see normalizeGoogleAnswer);
+ * other links keep their label. Letters or digits left means prose.
+ */
+function googleAnswerHasProse(answer) {
+  let s = typeof answer === 'string' ? answer : '';
+  s = s.replace(/(^|\n\n)Sources: [^\n]*\s*$/, '');
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const at = s.indexOf('[', i);
+    if (at === -1) {
+      out += s.slice(i);
+      break;
+    }
+    const link = readMarkdownLink(s, at);
+    if (!link) {
+      out += s.slice(i, at + 1);
+      i = at + 1;
+      continue;
+    }
+    out += s.slice(i, at);
+    if (link.label !== extractDomainFromURL(link.url)) out += link.label;
+    i = link.end;
+  }
+  return /[\p{L}\p{N}]/u.test(out);
+}
+
+/**
+ * Google surfaces: one DataForSEO request for one prompt on one surface.
+ * Returns { answer, citations, fanoutQueries: [], modelVariant, costUsd }, or
+ * { noAnswer: true, answer: '', ... } when Google showed no AI answer for the
+ * prompt (a measurement, not a failure). Throws on a failed request; err.noRetry
+ * when a retry cannot help (refused credentials, no funds, request rejected).
+ */
+async function searchGoogleSurface(engineId, query, ctx, { market: marketIn = null } = {}) {
+  const surface = GOOGLE_SURFACES[engineId];
+  if (!surface) throw new Error(`Unknown Google surface: ${engineId}`);
+  const login = process.env.DATAFORSEO_LOGIN;
+  const password = process.env.DATAFORSEO_PASSWORD;
+  if (!login || !password) throw new Error('DATAFORSEO_LOGIN / DATAFORSEO_PASSWORD not configured');
+  // The monitor's market (runScan passes googleMarket(tracker), D9), else the
+  // server default.
+  const market = marketIn && Number.isInteger(marketIn.locationCode) && marketIn.languageCode ? marketIn : googleMarket();
+
+  // 90s like the other engines.
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 90000);
+
+  try {
+    const res = await fetch(surface.url, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Basic ${Buffer.from(`${login}:${password}`).toString('base64')}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify([{
+        keyword: query,
+        location_code: market.locationCode,
+        language_code: market.languageCode,
+        ...surface.extra,
+      }]),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const text = await Promise.resolve().then(() => res.text()).catch(() => '');
+      const err = new Error(`DataForSEO (${surface.label}) returned status ${res.status}: ${String(text).slice(0, 200)}`);
+      // Refused credentials, no funds, no access: the same on every retry.
+      if (res.status === 401 || res.status === 402 || res.status === 403) err.noRetry = true;
+      throw err;
+    }
+
+    let data;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    // DataForSEO bills a request that came back, whatever it holds: record the
+    // reported price BEFORE any throw below (an unreadable body reports none).
+    const costUsd = typeof data?.cost === 'number' && Number.isFinite(data.cost) && data.cost > 0 ? data.cost : 0;
+    // LEDGER-FEES: DataForSEO SERP request fee, booked as costUsdOverride until
+    // the ledger lane's fees[] lands (K7). Convert to
+    // fees: [{ vendor: 'dataforseo', kind: 'serp_<surface>', units: 1, unitUsd: costUsd, usd: costUsd }].
+    recordTrackerCost(ctx, { model: surface.model, engine: engineId, step: 'search', costUsd });
+    if (!data || typeof data !== 'object') {
+      throw new Error(`DataForSEO (${surface.label}) returned a body that is not JSON`);
+    }
+
+    // Account problems (authentication, money) come back as HTTP 200 with a
+    // top-level error status. Without this they would read as "no AI answer".
+    const topCode = Number(data.status_code) || 0;
+    if (topCode && topCode !== DFS_OK) {
+      const err = new Error(`DataForSEO (${surface.label}) error ${topCode}: ${data.status_message || 'unknown'}`);
+      if (dataForSeoAccountCode(topCode)) err.noRetry = true;
+      throw err;
+    }
+
+    const noAnswer = { noAnswer: true, answer: '', citations: [], fanoutQueries: [], modelVariant: surface.modelVariant, costUsd };
+    // serpai.go taskError: parse when a task succeeded; "No Search Results" on
+    // every task is no answer; any other task failure is an error.
+    const tasks = asList(data.tasks);
+    if (!tasks.some((t) => Number(t?.status_code) === DFS_OK)) {
+      const failed = tasks.find((t) => Number(t?.status_code) !== DFS_NO_RESULTS);
+      if (!failed) {
+        console.log(`[${engineId}] query_len=${query.length} no answer (no search results)`);
+        return noAnswer;
+      }
+      const code = Number(failed?.status_code) || 0;
+      const err = new Error(`DataForSEO (${surface.label}) task error ${code}: ${failed?.status_message || 'unknown'}`);
+      // A request rejection (e.g. AI Mode not offered for the market) and an
+      // account code (auth, funds) fail the same way on a retry.
+      if (dataForSeoTaskRejection(code) || dataForSeoAccountCode(code)) err.noRetry = true;
+      throw err;
+    }
+
+    const parsed = parseGoogleAiResult(data);
+    if (!parsed.answer) {
+      console.log(`[${engineId}] query_len=${query.length} no answer (no AI block on the page)`);
+      return noAnswer;
+    }
+    const answer = normalizeGoogleAnswer(parsed.answer, parsed.citations);
+    // Normalisation can empty the text (an AI block made only of unsafe links
+    // or markers, with no safe text or sources), or leave only source links
+    // (TRACE leftover 7: an unsafe-only block whose references survive as a
+    // "Sources:" line). That is still "no AI answer", never a measured "not
+    // mentioned". The cost was recorded above.
+    if (!googleAnswerHasProse(answer)) {
+      console.log(`[${engineId}] query_len=${query.length} no answer (empty after normalisation)`);
+      return noAnswer;
+    }
+    console.log(`[${engineId}] query_len=${query.length} answer_len=${answer.length} citations=${parsed.citations.length} cost=${costUsd}`);
+    return { answer, citations: parsed.citations, fanoutQueries: [], modelVariant: surface.modelVariant, costUsd };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/** Google AI Overviews for one prompt (DataForSEO organic SERP). See searchGoogleSurface. */
+function searchGoogleAiOverview(query, ctx, opts) {
+  return searchGoogleSurface('ai_overview', query, ctx, opts);
+}
+
+/** Google AI Mode for one prompt (DataForSEO AI Mode SERP). See searchGoogleSurface. */
+function searchGoogleAiMode(query, ctx, opts) {
+  return searchGoogleSurface('ai_mode', query, ctx, opts);
 }
 
 /**
@@ -2258,15 +2619,17 @@ async function analyzeResponse(aiResponse, query, targetBrand, domain, ctx) {
 }
 
 /**
- * Fallback analysis when Claude Haiku is unavailable — uses regex detection.
+ * Fallback analysis when every LLM analyzer failed (the chain in
+ * analyzeResponse: OpenRouter Kimi, then the OpenAI backup, then the Gemini
+ * backup). Uses regex detection.
  *
  * Returns intentionally limited data: position is null (not a fake constant),
- * sentiment is null, brandRanking has at most the target. Downstream metrics
+ * sentiment is null, brandRanking is empty. Downstream metrics
  * gracefully handle null position and skip the prompt from position-derived
  * aggregations rather than corrupting them.
  *
  * Emits a single warn log per invocation (F3-13) so operators can grep for
- * `analyzeResponse fallback` and detect Anthropic outages or key misconfig
+ * `analyzeResponse fallback` and detect analyzer outages or key misconfig
  * before they show up as dashboard data corruption.
  */
 function _fallbackAnalysis(aiResponse, targetBrand, domain) {
@@ -2502,39 +2865,57 @@ function preferDisplayName(name, count, current, currentCount) {
 /**
  * Determine which platforms are available based on env vars.
  */
+// The env vars each engine needs. Google surfaces: both DataForSEO credentials.
+const PLATFORM_ENV = {
+  chatgpt: ['CHATGPT_API_KEY'],
+  gemini: ['GEMINI_API_KEY'],
+  claude: ['ANTHROPIC_API_KEY'],
+  perplexity: ['PERPLEXITY_API_KEY'],
+  ai_overview: ['DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD'],
+  ai_mode: ['DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD'],
+};
+
+/**
+ * Why an engine cannot run in this environment ('' when it can): the missing
+ * env var(s) by name, and for the Google surfaces the TRACKER_GOOGLE_ENGINES
+ * switch (off / false / 0 turns both off without removing the credentials,
+ * which Keyword Research also uses).
+ */
+function platformUnavailableReason(id) {
+  const needed = PLATFORM_ENV[id];
+  if (!needed) return 'no search function for this engine';
+  const reasons = [];
+  const missing = needed.filter((k) => !process.env[k]);
+  if (missing.length > 0) reasons.push(`${missing.join(' and ')} not set`);
+  if (GOOGLE_PLATFORM_IDS.includes(id) && googleEnginesSwitchedOff()) {
+    reasons.push(`TRACKER_GOOGLE_ENGINES is ${String(process.env.TRACKER_GOOGLE_ENGINES).trim()}`);
+  }
+  return reasons.join('; ');
+}
+
 // Silent variant for callers (e.g. getScanStatus poll handler) that just need
 // the list — no console warnings on missing keys. Use getAvailablePlatforms()
 // when you DO want the operational log (called once per scan from runScan).
 function getAvailablePlatformIdsSilent() {
-  const platformKeyMap = {
-    chatgpt: 'CHATGPT_API_KEY',
-    gemini: 'GEMINI_API_KEY',
-    claude: 'ANTHROPIC_API_KEY',
-    perplexity: 'PERPLEXITY_API_KEY',
-  };
-  return PLATFORMS.filter((p) => process.env[platformKeyMap[p.id]]).map((p) => p.id);
+  return PLATFORMS.filter((p) => !platformUnavailableReason(p.id)).map((p) => p.id);
 }
 
 function getAvailablePlatforms() {
-  const platformKeyMap = {
-    chatgpt: 'CHATGPT_API_KEY',
-    gemini: 'GEMINI_API_KEY',
-    claude: 'ANTHROPIC_API_KEY',
-    perplexity: 'PERPLEXITY_API_KEY',
-  };
   const available = [];
   const dropped = [];
   for (const p of PLATFORMS) {
-    if (process.env[platformKeyMap[p.id]]) {
+    const reason = platformUnavailableReason(p.id);
+    if (!reason) {
       available.push(p);
     } else {
-      dropped.push({ id: p.id, envKey: platformKeyMap[p.id] });
+      dropped.push({ id: p.id, reason });
     }
   }
   // Warn per dropped platform so operators can spot env misconfiguration
   // (the class of bug that hid G-01 — CHATGPT_API_KEY vs CHATGPT_SEARCH_KEY).
+  // The reason names the missing var(s), e.g. "DATAFORSEO_LOGIN not set".
   for (const d of dropped) {
-    console.warn(`[ai-tracker] platform '${d.id}' disabled: ${d.envKey} not set`);
+    console.warn(`[ai-tracker] platform '${d.id}' disabled: ${d.reason}`);
   }
   if (available.length === 0) {
     console.warn('[ai-tracker] No AI API keys configured. Scan will produce empty results.');
@@ -2545,11 +2926,15 @@ function getAvailablePlatforms() {
 /**
  * Call the appropriate platform's search function.
  */
-async function searchPlatform(platformId, query, ctx) {
+async function searchPlatform(platformId, query, ctx, opts = {}) {
   if (platformId === 'chatgpt') return searchChatGPT(query, ctx);
   if (platformId === 'gemini') return searchGemini(query, ctx);
   if (platformId === 'claude') return searchClaude(query, ctx);
   if (platformId === 'perplexity') return searchPerplexity(query, ctx);
+  // Google surfaces (DataForSEO). May return { noAnswer: true } (see runScan).
+  // opts.market: the monitor's Google market (D9).
+  if (platformId === 'ai_overview') return searchGoogleAiOverview(query, ctx, opts);
+  if (platformId === 'ai_mode') return searchGoogleAiMode(query, ctx, opts);
   throw new Error(`Unknown platform: ${platformId}`);
 }
 
@@ -2596,10 +2981,15 @@ function aggregateCompetitors(results, ownBrand, { isExcluded = null } = {}) {
   let ownCitations = 0;
   const competitorMap = new Map(); // normalized key → { name, mentions, citations, appearances }
 
+  // Google surfaces: a noAnswer result (Google showed no AI answer) has no
+  // answer to count, so it is left out exactly like an errored one, in both
+  // passes and in the visibility denominators (isMeasured, the shared rule).
+  const unmeasured = (p) => !isMeasured(p);
+
   // PASS 1: build the complete competitorMap + count own mentions/citations.
   for (const r of results || []) {
     for (const p of r.platforms || []) {
-      if (p.error) continue;
+      if (unmeasured(p)) continue;
 
       // F9-02: count own brand mentions by OCCURRENCE COUNT (from the
       // brandRanking entry with isTargetBrand: true), aligned with how
@@ -2669,7 +3059,7 @@ function aggregateCompetitors(results, ownBrand, { isExcluded = null } = {}) {
   const matchesByUrlBrand = new Map(); // url brand → competitors it matches
   for (const r of results || []) {
     for (const p of r.platforms || []) {
-      if (p.error) continue;
+      if (unmeasured(p)) continue;
       const matched = new Set();
       for (const urlBrand of citedUrlBrands(p.citedUrls)) {
         let hits = matchesByUrlBrand.get(urlBrand);
@@ -2693,14 +3083,14 @@ function aggregateCompetitors(results, ownBrand, { isExcluded = null } = {}) {
   })));
 
   const totalResults = (results || []).reduce(
-    (sum, r) => sum + (r.platforms || []).filter((p) => !p.error).length, 0,
+    (sum, r) => sum + (r.platforms || []).filter((p) => !unmeasured(p)).length, 0,
   );
   // Own visibility is presence-based (platform results where own appeared),
   // like competitor visibility (appearances / totalResults).
   let ownAppearances = 0;
   for (const r of results || []) {
     for (const p of r.platforms || []) {
-      if (p.error) continue;
+      if (unmeasured(p)) continue;
       const hasOwn = (Array.isArray(p.brandRanking) && p.brandRanking.some((b) => b.isTargetBrand)) || p.mentioned;
       if (hasOwn) ownAppearances++;
     }
@@ -2754,6 +3144,11 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   const runStartedAt = Date.now();
   let fallbackCount = 0;
   let analyzerCalls = 0;
+  // Google surfaces: results where Google showed no AI answer (scan summary).
+  let noAnswerCount = 0;
+  // Google surfaces (D9): the market the Google engines are asked in for this
+  // monitor (its googleCountry, else the server default).
+  const googleMarketOfScan = googleMarket(tracker);
   let availablePlatforms = getAvailablePlatforms();
 
   // Filter to only the platforms configured on this tracker (defaultModels)
@@ -2857,68 +3252,91 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
 
     try {
       // Step 1: Search platform
-      const result = await withRetry(() => searchPlatform(platform.id, prompt.prompt, ctx));
-      let answer = result.answer;
-      const fanoutQueries = result.fanoutQueries || [];
+      const result = await withRetry(() => searchPlatform(platform.id, prompt.prompt, ctx, { market: googleMarketOfScan }));
 
-      // Step 2: Embed structured citations for Gemini/Claude
-      if (platform.id === 'gemini' || platform.id === 'claude') {
-        answer = embedCitationsInAnswer(answer, result.citations, platform.id, {
-          blocks: result.blocks || [],
-          groundingSupports: result.groundingSupports || [],
-          groundingChunks: result.groundingChunks || [],
-          chunkUrls: result.chunkUrls || {},
-        });
+      if (result?.noAnswer) {
+        // Google surfaces: Google showed no AI Overview / AI Mode answer for
+        // this prompt. The engine worked (error stays false, so the prompt
+        // counts as delivered), but there is nothing to analyze: no analyzer
+        // call (no cost, not counted in analyzerCalls), and mentioned/cited
+        // false, position null, brandRanking [], aiResponse '' as initialised.
+        // Every metric leaves it out like an errored result (isMeasured).
+        platformResult.noAnswer = true;
+        if (result.modelVariant) platformResult.modelVariant = result.modelVariant;
+        // Port onto score v2: write the measured-answer fields as "measured,
+        // nothing found" so no reader takes the result for a legacy answer.
+        // ownSubjectOnly null is what aiTrackerView.legacySubjectOnlyScanIds
+        // reads as "older scan, re-read its answer text" (a full answer-text
+        // load on every dashboard and report read).
+        platformResult.ownSubjectOnly = false;
+        platformResult.rank = null;
+        platformResult.rankTotal = null;
+        platformResult.excludedBrands = [];
+        noAnswerCount++;
+      } else {
+        let answer = result.answer;
+        const fanoutQueries = result.fanoutQueries || [];
+
+        // Step 2: Embed structured citations for Gemini/Claude. (The Google
+        // surfaces' answers come back already normalised: normalizeGoogleAnswer.)
+        if (platform.id === 'gemini' || platform.id === 'claude') {
+          answer = embedCitationsInAnswer(answer, result.citations, platform.id, {
+            blocks: result.blocks || [],
+            groundingSupports: result.groundingSupports || [],
+            groundingChunks: result.groundingChunks || [],
+            chunkUrls: result.chunkUrls || {},
+          });
+        }
+
+        // Persist answer + fanout NOW (before analyzer) — F2-08 partial-preservation.
+        platformResult.aiResponse = answer;
+        platformResult.fanoutQueries = fanoutQueries;
+        if (result.modelVariant) platformResult.modelVariant = result.modelVariant;
+        // F11-02: propagate the unavailable-flag so the UI can render
+        // "Fanout unavailable (fallback)" instead of "—".
+        if (result.fanoutUnavailable) platformResult.fanoutUnavailable = true;
+
+        if (answer) {
+          totalAnswerWords += answer.trim().split(/\s+/).filter(Boolean).length;
+        }
+
+        // Step 3: Unified analysis
+        const analysis = await analyzeResponse(answer, prompt.prompt, brandName, tracker.domain, ctx);
+        analyzerCalls++;
+        if (analysis?.fallback) fallbackCount++;
+
+        const extractorWords = [
+          ...(analysis.brandRanking || []).map(b => b.brandName),
+          ...(analysis.citedUrls || []),
+          analysis.sentiment || '',
+        ].join(' ').split(/\s+/).filter(Boolean).length;
+        totalAnswerWords += extractorWords;
+
+        platformResult.mentioned = analysis.mentioned;
+        platformResult.position = analysis.position;
+        // QA retest 3 (R1): the real place in the answer ("3rd of 5"); (T6)
+        // named only as the subject of the question.
+        platformResult.rank = analysis.rank ?? null;
+        platformResult.rankTotal = analysis.rankTotal ?? null;
+        platformResult.ownSubjectOnly = analysis.ownSubjectOnly === true;
+        // Review round: what the non-competitor filter dropped, and why (not
+        // scored; kept so a wrong drop can be recovered).
+        platformResult.excludedBrands = Array.isArray(analysis.excludedBrands) ? analysis.excludedBrands : [];
+        platformResult.cited = analysis.cited;
+        platformResult.citationCount = analysis.citationCount;
+        platformResult.citedUrls = analysis.citedUrls;
+        platformResult.brandRanking = analysis.brandRanking;
+        platformResult.sentiment = analysis.sentiment;
+        platformResult.sentimentScore = analysis.sentimentScore;
+        // The LLM analysis failed and the regex fallback answered: position,
+        // ranking and sentiment are absent. The scan is still charged as before,
+        // so the result says so and the UI can show it.
+        platformResult.analysisDegraded = analysis?.fallback === true;
+        // How the brand order was measured ('text-order' = order of first
+        // appearance in the answer text). Ranks are compared only between
+        // answers measured the same way (QA retest 2, N1).
+        platformResult.rankMethod = analysis?.rankMethod || null;
       }
-
-      // Persist answer + fanout NOW (before analyzer) — F2-08 partial-preservation.
-      platformResult.aiResponse = answer;
-      platformResult.fanoutQueries = fanoutQueries;
-      if (result.modelVariant) platformResult.modelVariant = result.modelVariant;
-      // F11-02: propagate the unavailable-flag so the UI can render
-      // "Fanout unavailable (fallback)" instead of "—".
-      if (result.fanoutUnavailable) platformResult.fanoutUnavailable = true;
-
-      if (answer) {
-        totalAnswerWords += answer.trim().split(/\s+/).filter(Boolean).length;
-      }
-
-      // Step 3: Unified analysis
-      const analysis = await analyzeResponse(answer, prompt.prompt, brandName, tracker.domain, ctx);
-      analyzerCalls++;
-      if (analysis?.fallback) fallbackCount++;
-
-      const extractorWords = [
-        ...(analysis.brandRanking || []).map(b => b.brandName),
-        ...(analysis.citedUrls || []),
-        analysis.sentiment || '',
-      ].join(' ').split(/\s+/).filter(Boolean).length;
-      totalAnswerWords += extractorWords;
-
-      platformResult.mentioned = analysis.mentioned;
-      platformResult.position = analysis.position;
-      // QA retest 3 (R1): the real place in the answer ("3rd of 5"); (T6)
-      // named only as the subject of the question.
-      platformResult.rank = analysis.rank ?? null;
-      platformResult.rankTotal = analysis.rankTotal ?? null;
-      platformResult.ownSubjectOnly = analysis.ownSubjectOnly === true;
-      // Review round: what the non-competitor filter dropped, and why (not
-      // scored; kept so a wrong drop can be recovered).
-      platformResult.excludedBrands = Array.isArray(analysis.excludedBrands) ? analysis.excludedBrands : [];
-      platformResult.cited = analysis.cited;
-      platformResult.citationCount = analysis.citationCount;
-      platformResult.citedUrls = analysis.citedUrls;
-      platformResult.brandRanking = analysis.brandRanking;
-      platformResult.sentiment = analysis.sentiment;
-      platformResult.sentimentScore = analysis.sentimentScore;
-      // The LLM analysis failed and the regex fallback answered: position,
-      // ranking and sentiment are absent. The scan is still charged as before,
-      // so the result says so and the UI can show it.
-      platformResult.analysisDegraded = analysis?.fallback === true;
-      // How the brand order was measured ('text-order' = order of first
-      // appearance in the answer text). Ranks are compared only between
-      // answers measured the same way (QA retest 2, N1).
-      platformResult.rankMethod = analysis?.rankMethod || null;
       platformResult.error = false;
     } catch (err) {
       console.error(`[ai-tracker] ${platform.id} failed for "${prompt.prompt.slice(0, 40)}": ${err.message}`);
@@ -2967,7 +3385,7 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   const fallbackRate = analyzerCalls > 0 ? Math.round((fallbackCount / analyzerCalls) * 100) : 0;
   console.log(
     `[ai-tracker] scan complete: prompts=${results.length} platforms=${availablePlatforms.length} ` +
-    `errors=${errorCount} words=${totalAnswerWords} competitors=${detectedCompetitorCount} ` +
+    `errors=${errorCount} noAnswers=${noAnswerCount} words=${totalAnswerWords} competitors=${detectedCompetitorCount} ` +
     `durationMs=${durationMs} analyzerCalls=${analyzerCalls} fallbacks=${fallbackCount} fallbackRate=${fallbackRate}%`
   );
 
@@ -2975,7 +3393,8 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
     results, competitorResults, detectedBrands, totalAnswerWords,
     availablePlatformIds: availablePlatforms.map((p) => p.id),
     // Phase 9 telemetry — consumed by executeScan's completion log.
-    telemetry: { durationMs, errorCount, analyzerCalls, fallbackCount, fallbackRate },
+    // noAnswerCount (Google surfaces): results with no Google AI answer.
+    telemetry: { durationMs, errorCount, noAnswerCount, analyzerCalls, fallbackCount, fallbackRate },
     // Explicit flag for the caller/UI: at least one answer was analysed by the
     // regex fallback only.
     degraded: fallbackCount > 0,
@@ -2986,13 +3405,20 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
 module.exports = {
   runScan,
   aggregateCompetitors,
+  // Re-exported from config/aiTrackerEngines (the single source) for old callers.
   PLATFORMS,
+  PLATFORM_IDS,
   // Single-engine search functions — used by the public free tools
   // (publicToolsController) for one-shot visibility checks.
   searchChatGPT,
   searchGemini,
   searchPerplexity,
   searchClaude,
+  // Google surfaces (DataForSEO). googleMarket() is the market both are asked
+  // in; the dashboard shows its label.
+  searchGoogleAiOverview,
+  searchGoogleAiMode,
+  googleMarket,
   normalizeBrandKey,
   isSameBrand,
   canonicalBrandName,
@@ -3022,5 +3448,10 @@ module.exports = {
   isPublisherName,
   isSourceSiteName,
   preferDisplayName,
-  __test: { embedGeminiCitations, appendGeminiSources, resolveRedirectURL, parseAnalyzerOutput, buildAnalyzerPrompt, currentDateLine, answerProse, rankByAnswerText, ownMentionOffsets, integrationOccurrence, sourceOccurrence, isObjectListGap, nonCompetitorReason },
+  __test: {
+    embedGeminiCitations, appendGeminiSources, resolveRedirectURL, parseAnalyzerOutput, buildAnalyzerPrompt, currentDateLine, answerProse, rankByAnswerText, ownMentionOffsets, integrationOccurrence, sourceOccurrence, isObjectListGap, nonCompetitorReason,
+    // Google surfaces: the DataForSEO parser and answer normaliser, and the
+    // availability log (its warning names the missing env var(s)).
+    parseGoogleAiResult, normalizeGoogleAnswer, googleAnswerHasProse, getAvailablePlatforms, platformUnavailableReason,
+  },
 };

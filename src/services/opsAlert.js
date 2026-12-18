@@ -49,12 +49,15 @@ const KEYS = Object.freeze({
   SEO_ENGINE_PROBE: 'seo-engine.openrouter.probe',
   SEO_ENGINE_AI_SEARCH: 'seo-engine.ai-search',
   CONNECT_CLIENT_BILLING: 'connect.client-billing',
+  // Pricing launch (T5): the AI Tracker cost guard tripped (services/trackerCostGuard.js).
+  TRACKER_COST_GUARD: 'tracker.cost-guard',
 });
 
 // Where an alert notification takes an admin: the health board, or the
 // Publishing page for the provider monitor's alerts (keys 'publish.*').
 const HEALTH_LINK = '/admin-dashboard?tab=health';
 const PUBLISHING_LINK = '/admin-dashboard?tab=publishing';
+const COSTS_LINK = '/admin-dashboard?tab=costs';
 const DEFAULT_REPEAT_HOURS = 6;
 // AI Search failures in a row before seo-engine.ai-search opens: one failed
 // run can be a provider blip, three in a row is a broken key or engine.
@@ -220,6 +223,7 @@ function isPublishKey(key) {
 
 /** Where the in-app notice and the email of alert `key` take an admin. */
 function alertLink(key) {
+  if (key === KEYS.TRACKER_COST_GUARD) return { path: COSTS_LINK, label: 'Open Costs' };
   return isPublishKey(key)
     ? { path: PUBLISHING_LINK, label: 'Open Publishing' }
     : { path: HEALTH_LINK, label: 'Open the health board' };
@@ -290,6 +294,15 @@ function alertCopy(key, cause, doc = {}) {
     const detail = String(doc.detail || '').trim().replace(/[.\s]+$/, '');
     if (detail) what = `${what} Detail: ${detail}.`;
     fixedProblem = 'the client billing case is closed';
+  } else if (key === KEYS.TRACKER_COST_GUARD) {
+    problem = 'AI Tracker refresh cost is over its limit';
+    const detail = String(doc.detail || '').replace(/\s+/g, ' ').trim();
+    what = detail || 'The p90 cost of a scheduled refresh went over the guard limit.';
+    if (c === 'p90_over_enforce') impact = 'Scheduled AI Tracker scans on API engines now run weekly.';
+    else if (c === 'p90_over_override') impact = 'No cadence change: an admin set the guard to force normal.';
+    else impact = 'No cadence change: the guard is in observe mode.';
+    fix = 'Open Admin > Costs to see which engine moved.';
+    fixedProblem = 'AI Tracker refresh cost is back under its limit';
   } else if (isPublishKey(key)) {
     ({ problem, what, impact, fix, fixedProblem } = publishAlertCopy(key, doc));
   } else {

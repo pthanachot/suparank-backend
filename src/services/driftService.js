@@ -105,6 +105,9 @@ async function checkContentDrift(content) {
     throw new Error(`discover returned ${res.status}`);
   }
   const data = await res.json();
+  // Pricing launch (T5): the engine's discover data fees (Serper), when it
+  // reports them (`data_costs`); an older engine sends none and books nothing.
+  require('./vendorCostLedger').recordEngineSteps({ workspaceId: content.workspaceId }, data && data.data_costs, { action: 'drift', metadata: { contentId: content._id?.toString() } });
   const freshUrls = (data.candidates || []).map((c) => c.url).filter(Boolean);
   if (freshUrls.length === 0) {
     // An empty SERP answer is a data problem, not drift.

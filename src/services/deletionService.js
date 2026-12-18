@@ -325,7 +325,8 @@ async function deleteWorkspaceData(workspaceId, counts = {}, opts = {}) {
   try {
     const scrub = await AiCostLedger.updateMany(
       { workspaceId },
-      { $set: { workspaceId: null, organizationId: null, userId: null, metadata: {} } },
+      // Pricing launch (T5): the run/prompt ids link to the erased tenant's scans too.
+      { $set: { workspaceId: null, organizationId: null, userId: null, metadata: {} }, $unset: { runId: '', promptId: '' } },
     );
     if (scrub.modifiedCount) counts.aiCostLedgerScrubbed = (counts.aiCostLedgerScrubbed || 0) + scrub.modifiedCount;
   } catch (err) {
@@ -486,7 +487,8 @@ async function deleteOrgData(orgId, counts = {}, opts = {}) {
     const ledgerFilter = (await scoped(AiCostLedger)) || { organizationId: orgId, workspaceId: null };
     const scrub = await AiCostLedger.updateMany(
       ledgerFilter,
-      { $set: { workspaceId: null, organizationId: null, userId: null, metadata: {} } },
+      // Pricing launch (T5): the run/prompt ids link to the erased tenant's scans too.
+      { $set: { workspaceId: null, organizationId: null, userId: null, metadata: {} }, $unset: { runId: '', promptId: '' } },
     );
     if (scrub.modifiedCount) counts.aiCostLedgerScrubbed = (counts.aiCostLedgerScrubbed || 0) + scrub.modifiedCount;
   } catch (err) {

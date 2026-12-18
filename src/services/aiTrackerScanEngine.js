@@ -21,9 +21,34 @@ const PLATFORMS = [
  * Record one tracker LLM call to the AI cost ledger (Phase 1). ctx is threaded
  * from executeScan → runScan → the per-engine calls; when absent (e.g. a direct
  * unit-test call) this is a no-op. Best-effort — never throws.
+ *
+ * Pricing launch (SPEC T5, ledger contract K7):
+ *  - fees: the call's per-request vendor fees (config/vendorFees.js
+ *    extractors). A SEARCH step whose caller passes no `fees` (and no
+ *    `costUsd`) books the engine's list fees as an estimate (one web search,
+ *    one grounded prompt, one request fee) so a tracker row is never
+ *    tokens-only again. Passing an array, even [], means "these are the real
+ *    fees" and turns that default off (tracker2 wires the extractors).
+ *  - costUsd: a cost the vendor reported (DataForSEO `cost`, OpenRouter
+ *    usage.cost), booked as is (costUsdOverride, pricing 'vendor_reported').
+ *  - runId (the scan id) and promptId come from ctx; metadata gains the answer
+ *    engine (`platform`), the trigger, and the run's prompt and engine counts,
+ *    so services/trackerCostReport.js can build the cost per refresh.
+ *    `engine` keeps its old meaning (the analyzer label on analyze rows).
  */
-function recordTrackerCost(ctx, { model, engine, step, tokensIn = 0, tokensOut = 0 }) {
+function recordTrackerCost(ctx, { model, engine, step, tokensIn = 0, tokensOut = 0, costUsd, fees, pricing, platform } = {}) {
   if (!ctx) return;
+  const reported = typeof costUsd === 'number' && Number.isFinite(costUsd);
+  let rowFees = Array.isArray(fees) ? fees : [];
+  let assumed = false;
+  let freeQuotaEligible = false;
+  if (!Array.isArray(fees) && !reported && step === 'search') {
+    const d = require('../config/vendorFees').defaultSearchFees(engine, model);
+    rowFees = d.fees;
+    assumed = d.estimated && d.fees.length > 0;
+    freeQuotaEligible = !!d.freeQuotaEligible;
+  }
+  const answerEngine = platform || ctx.platform || (step === 'search' ? engine : null);
   costLedger.record({
     // Public free tools reuse the search functions with ctx.ledgerAction =
     // 'public_tool' so their spend lands under the tools' daily budget cap.
@@ -31,12 +56,26 @@ function recordTrackerCost(ctx, { model, engine, step, tokensIn = 0, tokensOut =
     model,
     tokensIn,
     tokensOut,
+    ...(reported && { costUsdOverride: costUsd }),
+    ...(rowFees.length && { fees: rowFees }),
+    pricing: pricing || (reported ? 'vendor_reported' : assumed ? 'estimate' : undefined),
+    runId: ctx.runId || undefined,
+    promptId: ctx.promptId || undefined,
     organizationId: ctx.organizationId || null,
     workspaceId: ctx.workspaceId || null,
     userId: ctx.userId || null,
     tier: ctx.tier || '',
     byok: ctx.byok || false,
-    metadata: { trackerId: ctx.trackerId, engine, step },
+    metadata: {
+      trackerId: ctx.trackerId,
+      engine,
+      step,
+      ...(answerEngine && { platform: answerEngine }),
+      ...(ctx.trigger && { trigger: ctx.trigger }),
+      ...(Number.isFinite(ctx.promptCount) && { promptCount: ctx.promptCount }),
+      ...(Number.isFinite(ctx.platformCount) && { platformCount: ctx.platformCount }),
+      ...(freeQuotaEligible && { freeQuotaEligible: true }),
+    },
   });
 }
 
@@ -2778,7 +2817,22 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
     await onProgress(pct, buildPlatformStatuses());
   };
 
-  const scanOnePromptOnPlatform = async (platform, prompt) => {
+  // Pricing launch (T5): each (prompt, engine) call gets its own cost ctx, so
+  // every ledger row it writes carries the prompt (a refresh unit is runId +
+  // promptId in services/trackerCostReport.js), the answer engine (analyzer
+  // rows too), and the engines this prompt is really asked on: the monitor's
+  // engines that have a key and are on, narrowed by the prompt's own list.
+  // Without it a multi-prompt scan's rows had no promptId and the report
+  // could only split the scan total evenly.
+  const costCtxOf = (platform, prompt) => {
+    if (!ctx) return ctx;
+    const own = prompt.models && prompt.models.length > 0 ? prompt.models : null;
+    const asked = own ? availablePlatforms.filter((p) => own.includes(p.id)).length : availablePlatforms.length;
+    return { ...ctx, promptId: String(prompt._id), platform: platform.id, platformCount: asked };
+  };
+
+  // `ctx` here is the per-call cost ctx (costCtxOf), shadowing runScan's.
+  const scanOnePromptOnPlatform = async (platform, prompt, ctx) => {
     // Skip if this prompt has per-prompt model selection and current platform isn't included
     if (prompt.models && prompt.models.length > 0 && !prompt.models.includes(platform.id)) {
       platformProgress.get(platform.id).completed++;
@@ -2883,7 +2937,7 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx) {
   // Each platform runs its prompts sequentially; platforms run in parallel.
   const platformPromises = availablePlatforms.map(async (platform) => {
     for (const prompt of prompts) {
-      await scanOnePromptOnPlatform(platform, prompt);
+      await scanOnePromptOnPlatform(platform, prompt, costCtxOf(platform, prompt));
     }
     platformProgress.get(platform.id).status = 'completed';
     await emitProgress();

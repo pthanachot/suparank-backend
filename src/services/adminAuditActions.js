@@ -76,6 +76,8 @@ const ADMIN_AUDIT_ACTIONS = Object.freeze({
   PUBLISHING_MONITOR_RUN: 'admin.publishing.monitor_run',
   PUBLISHING_REASON_ACKNOWLEDGE: 'admin.publishing.reason_acknowledge',
   PUBLISHING_VERSION_VERIFY: 'admin.publishing.version_verify',
+  // Pricing launch (T5): the AI Tracker cost guard override (targetType 'system').
+  TRACKER_COST_GUARD_OVERRIDE: 'admin.tracker_cost_guard.override',
 });
 
 module.exports = ADMIN_AUDIT_ACTIONS;

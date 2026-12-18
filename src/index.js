@@ -495,6 +495,14 @@ cron.schedule(cronSchedule, async () => {
     } catch (e) {
       console.error('[cron] orphan credit sweep failed:', e.message);
     }
+    // Pricing launch (T5): the AI Tracker cost guard reads the last days of
+    // scheduled refresh costs once a day, before this tick's scans start.
+    // Idempotent on every replica; evaluate() never throws.
+    try {
+      await require('./services/trackerCostGuard').evaluate();
+    } catch (e) {
+      console.error('[cron] tracker cost guard failed:', e.message);
+    }
 
     // The due-tracker query is the DB-health signal. Failures here drive the
     // circuit breaker. Everything else (handler errors) is logged unconditionally.

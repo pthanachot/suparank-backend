@@ -755,10 +755,15 @@ function edited(doc, fn) {
 }
 
 describe('editor schema and canvas props (outdated editor guard)', () => {
-  it('EDITOR_SCHEMA is 3 (Client Reports v3), from the shared spec; CANVAS_PROPS are the props the upgrade appended, last in spec order', () => {
-    assert.equal(svc.EDITOR_SCHEMA, 3);
-    assert.equal(SPEC.editorSchema, 3);
+  it('EDITOR_SCHEMA is 4 (Dec 19 elements), from the shared spec; CANVAS_PROPS are the props the upgrade appended, last in spec order before the V4_PROPS', () => {
+    assert.equal(svc.EDITOR_SCHEMA, 4);
+    assert.equal(SPEC.editorSchema, 4);
     for (const [type, keys] of Object.entries(svc.CANVAS_PROPS)) {
+      const v4 = svc.V4_PROPS[type] || [];
+      const beforeV4 = Object.keys(SPEC.widgets[type].props).filter((k) => !v4.includes(k));
+      assert.deepStrictEqual(beforeV4.slice(-keys.length), keys, type);
+    }
+    for (const [type, keys] of Object.entries(svc.V4_PROPS)) {
       assert.deepStrictEqual(Object.keys(SPEC.widgets[type].props).slice(-keys.length), keys, type);
     }
   });

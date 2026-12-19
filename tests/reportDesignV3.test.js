@@ -83,7 +83,7 @@ const edited = (doc, fn) => {
 
 describe('v3 spec limits and helpers', () => {
   it('the spec carries the v3 limits the sanitizer reads, and the image url allows asset paths', () => {
-    assert.equal(SPEC.editorSchema, 3);
+    assert.ok(SPEC.editorSchema >= 3, 'schema 3 or later (4 since the Dec 19 elements)');
     assert.deepStrictEqual(SPEC.fonts, ['geist', 'system', 'serif', 'grotesk', 'elegant']);
     for (const k of ['paramClientMax', 'paramPreparedForMax', 'maxGoals', 'goalMax', 'maxFields', 'fieldKeyPattern', 'fieldLabelMax', 'fieldValueMax', 'recipeSectionsMax', 'assetIdPattern', 'assetPathPrefix']) {
       assert.ok(SPEC.limits[k] !== undefined, k);

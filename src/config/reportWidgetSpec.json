@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "editorSchema": 3,
+  "editorSchema": 4,
   "formats": {
     "a4-portrait": {
       "width": 794,
@@ -28,7 +28,7 @@
     "maxPages": 30,
     "maxBlocksPerPage": 80,
     "maxBlocksTotal": 600,
-    "maxDocBytes": 400000,
+    "maxDocBytes": 520000,
     "maxDesignsPerWorkspace": 50,
     "nameMax": 120,
     "pageNameMax": 60,
@@ -293,6 +293,118 @@
             "lg"
           ],
           "default": "none"
+        },
+        "text": {
+          "kind": "text",
+          "max": 600,
+          "default": ""
+        },
+        "textSize": {
+          "kind": "enum",
+          "values": [
+            "sm",
+            "md",
+            "lg",
+            "xl"
+          ],
+          "default": "md"
+        },
+        "textWeight": {
+          "kind": "enum",
+          "values": [
+            "regular",
+            "medium",
+            "semibold",
+            "bold"
+          ],
+          "default": "medium"
+        },
+        "textColor": {
+          "kind": "color",
+          "default": "ink"
+        },
+        "textAlign": {
+          "kind": "enum",
+          "values": [
+            "left",
+            "center",
+            "right"
+          ],
+          "default": "center"
+        },
+        "textValign": {
+          "kind": "enum",
+          "values": [
+            "top",
+            "middle"
+          ],
+          "default": "middle"
+        },
+        "padding": {
+          "kind": "int",
+          "min": 0,
+          "max": 48,
+          "default": 12
+        },
+        "icon": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "trending-up",
+            "trending-down",
+            "arrow-up-right",
+            "arrow-down-right",
+            "arrow-right",
+            "check-circle",
+            "x-circle",
+            "alert-triangle",
+            "info",
+            "star",
+            "trophy",
+            "target",
+            "zap",
+            "rocket",
+            "lightbulb",
+            "flag",
+            "search",
+            "globe",
+            "link",
+            "mail",
+            "calendar",
+            "clock",
+            "users",
+            "user",
+            "bar-chart",
+            "line-chart",
+            "pie-chart",
+            "sparkles",
+            "bot",
+            "message-square",
+            "file-text",
+            "eye",
+            "mouse-pointer",
+            "shield-check",
+            "thumbs-up",
+            "heart"
+          ],
+          "default": "none"
+        },
+        "iconColor": {
+          "kind": "color",
+          "default": "accent"
+        },
+        "link": {
+          "kind": "url",
+          "max": 2048,
+          "default": ""
+        },
+        "fit": {
+          "kind": "enum",
+          "values": [
+            "fixed",
+            "hug"
+          ],
+          "default": "fixed"
         }
       }
     },
@@ -406,6 +518,53 @@
             "center"
           ],
           "default": "left"
+        },
+        "source": {
+          "kind": "enum",
+          "values": [
+            "metric",
+            "typed"
+          ],
+          "default": "metric"
+        },
+        "typedValue": {
+          "kind": "string",
+          "max": 24,
+          "default": ""
+        },
+        "typedChange": {
+          "kind": "string",
+          "max": 16,
+          "default": ""
+        },
+        "typedTrend": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "up",
+            "down",
+            "flat"
+          ],
+          "default": "none"
+        },
+        "typedNote": {
+          "kind": "string",
+          "max": 40,
+          "default": "From your team"
+        },
+        "display": {
+          "kind": "enum",
+          "values": [
+            "number",
+            "ring"
+          ],
+          "default": "number"
+        },
+        "progress": {
+          "kind": "int",
+          "min": 0,
+          "max": 100,
+          "default": 0
         }
       }
     },

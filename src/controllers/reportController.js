@@ -4,6 +4,8 @@
  * Workspace-scoped (after resolveWorkspaceWithRole + requirePermission):
  *   GET    /:workspaceNumber/reports                    analysis:read
  *   POST   /:workspaceNumber/reports/generate           analysis:use
+ *   GET    /:workspaceNumber/reports/:period/preview    analysis:use
+ *          what generate would store for the month, written nowhere (Dec 19)
  *   GET    /:workspaceNumber/reports/:period            analysis:read
  *   POST   /:workspaceNumber/reports/:period/share      members:manage
  *          optional JSON { designId } (Report Builder layout)
@@ -172,6 +174,47 @@ const generateReport = async (req, res) => {
   } catch (error) {
     console.error('Generate report error:', error);
     res.status(500).json({ error: 'Failed to generate report' });
+  }
+};
+
+// ─── PREVIEW (Dec 19, N1) ────────────────────────────────────────
+
+// GET /:workspaceNumber/reports/:period/preview  analysis:use, the same gates
+// as generate. The month's data exactly as POST reports/generate would store
+// it now, written nowhere: no snapshot is created or changed and no audit row
+// is recorded (nothing was generated). The New report wizard shows it for the
+// chosen month. 200 { report: { period, generatedAt: null, preview: true,
+// ...data } } (GET /reports/:period's shape); 400 { error, code:
+// 'invalid_period' } for a malformed month or one that has not started.
+const previewReport = async (req, res) => {
+  try {
+    const { period } = req.params;
+    if (!reportService.isValidPeriod(period)) {
+      return res.status(400).json({ error: 'That is not a valid month.', code: 'invalid_period' });
+    }
+    // Like generate (crq C2): a month that has not started has no data yet.
+    if (period > reportService.currentPeriod()) {
+      return res.status(400).json({ error: 'That month has not started yet.', code: 'invalid_period' });
+    }
+    let data;
+    try {
+      data = await reportService.previewSnapshotData(req.workspace._id, period);
+    } catch (err) {
+      if (err.status) {
+        // 429 preview_busy (the workspace's preview gate) says when to ask again.
+        if (err.retryAfter) res.set('Retry-After', String(err.retryAfter));
+        return res.status(err.status).json({
+          error: err.message,
+          ...(err.code ? { code: err.code } : {}),
+          ...(err.retryAfter ? { retryAfter: err.retryAfter } : {}),
+        });
+      }
+      throw err;
+    }
+    res.json({ report: { ..._serialize({ period, generatedAt: null, data }), preview: true } });
+  } catch (error) {
+    console.error('Preview report error:', error);
+    res.status(500).json({ error: 'Could not load the preview.' });
   }
 };
 
@@ -564,6 +607,7 @@ const publicReportPdf = async (req, res) => {
 module.exports = {
   listReports,
   generateReport,
+  previewReport,
   getReport,
   saveManualValues,
   createShareLink,

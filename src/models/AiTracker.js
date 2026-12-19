@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const { PLATFORM_IDS, GOOGLE_PLATFORM_IDS } = require('../config/aiTrackerEngines');
+const { checksProgressOf } = require('../services/aiTrackerScanProgress');
 
 // The four chat engines: the fallback engine list of a monitor document that
 // has none stored (see defaultModels below).
@@ -12,6 +13,11 @@ const platformStatusSchema = new mongoose.Schema({
   // scan (in the run's prompt order). Must be in the schema: strict mode
   // drops unknown subdocument keys silently.
   completed: { type: Number, min: 0 },
+  // QA 19 Dec (M5, UX #1): one letter per prompt (services/aiTrackerScanProgress),
+  // the time its finished checks took, and when its current check started.
+  cells: { type: String },
+  busyMs: { type: Number, min: 0 },
+  runningSince: { type: Date },
 }, { _id: false });
 
 const aiTrackerSchema = new mongoose.Schema({
@@ -61,6 +67,10 @@ const aiTrackerSchema = new mongoose.Schema({
   // ask them, so each row can say Queued / Scanning / Scanned. Set when a
   // scan is queued (manual) or when its prompts are known (scheduled).
   scanPromptIds: { type: [mongoose.Schema.Types.ObjectId], default: undefined },
+  // QA 19 Dec (M5): when the running scan is expected to end. Only ever moved
+  // earlier during a run ($min), so the time left never goes up. Unset when
+  // a run starts (no default: $min sets a missing field, never a null one).
+  scanEtaAt: { type: Date },
   dismissedCompetitors: { type: [String], default: [] },
 }, { timestamps: true });
 
@@ -110,6 +120,9 @@ function scanProgressFields(doc) {
     scanStartedAt: running && doc.scanStartedAt ? new Date(doc.scanStartedAt).toISOString() : null,
     // UX audit H6: per-prompt states of the running scan (null when idle).
     scanPromptStates: running ? promptStatesOf(doc.scanPromptIds, doc.platformStatuses, doc.scanStatus) : null,
+    // QA 19 Dec (M5, UX #1): engine x prompt checks, the server's time left
+    // and each check's state; every page reads these, so they agree.
+    scanChecks: running ? checksProgressOf(doc, Date.now()) : null,
   };
 }
 

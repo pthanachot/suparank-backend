@@ -404,6 +404,8 @@ function urlHelpers() {
   const eng = require('./aiTrackerScanEngine');
   return { isSafe: eng.isSafeCitationURL, normalize: eng.normalizeCitationUrl };
 }
+// Pure, no requires of its own (C1: Google redirect links).
+const { unwrapGoogleRedirect } = require('./aiTrackerAnswerRepair');
 
 /** "2025-08-14 09:26:26 +00:00" (DataForSEO datetime) -> Date, or null. */
 function parseVendorDate(s) {
@@ -415,10 +417,62 @@ function parseVendorDate(s) {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
-/** The answer text of a result: `markdown`, else its text/table items' markdown in order. */
+// Test report Dec 19 (M3): item types that are the app's own controls, not
+// its answer: follow-up suggestions, buttons, cards, chips ("Compare top CRMs
+// for a small outbound team", "Find my best CRM", "Explore HubSpot").
+const NON_ANSWER_ITEM = /_(?:suggestions?|follow_?ups?|buttons?|cards?|carousels?|chips?|related(?:_\w+)?|prompts?|actions?|quick_replies|cta)$/i;
+
+/** True for an item that is the app's control (NON_ANSWER_ITEM), not answer text. */
+function isNonAnswerItem(it) {
+  return NON_ANSWER_ITEM.test(str(it && it.type));
+}
+
+/** Every text an item shows (its own fields and its children's), trimmed. */
+function itemTexts(it, out = [], depth = 0) {
+  if (!it || typeof it !== 'object' || depth > 3) return out;
+  for (const k of ['markdown', 'text', 'original_text', 'title', 'prompt', 'query']) {
+    const v = str(it[k]).trim();
+    if (v) out.push(v);
+  }
+  for (const child of asList(it.items)) itemTexts(child, out, depth + 1);
+  return out;
+}
+
+const lineKey = (l) => l.replace(/^\s*(?:[-*+•]|\d+[.)])\s+/, '').replace(/[*_`]/g, '').trim().toLowerCase();
+
+/**
+ * The answer markdown without the text of the app's control items: a long or
+ * multi-line text is removed where it appears; a short one only as a whole
+ * line (so "Explore HubSpot" in a sentence stays).
+ */
+function withoutControlTexts(md, items) {
+  const texts = [];
+  const shortTexts = [];
+  for (const it of items) {
+    if (!isNonAnswerItem(it)) continue;
+    const t = itemTexts(it);
+    texts.push(...t);
+    // Cards and carousels can repeat a heading of the answer ("HubSpot"):
+    // their short texts are not removed line by line.
+    if (!/_(?:cards?|carousels?)$/i.test(str(it.type))) shortTexts.push(...t);
+  }
+  if (texts.length === 0) return md;
+  let out = md;
+  const lineKeys = new Set();
+  for (const t of texts) {
+    if ((t.length >= 40 || t.includes('\n')) && out.includes(t)) out = out.split(t).join('');
+  }
+  for (const t of shortTexts) for (const l of t.split('\n')) if (lineKey(l)) lineKeys.add(lineKey(l));
+  out = out.split('\n').filter((l) => !lineKeys.has(lineKey(l)) || !lineKey(l)).join('\n');
+  out = out.replace(/\n{3,}/g, '\n\n').trim();
+  // Never the whole answer: a markdown made only of control text is kept.
+  return /[\p{L}\p{N}]/u.test(out) ? out : md;
+}
+
+/** The answer text of a result: `markdown` (without the app's control items' text), else its text/table items' markdown in order. */
 function answerMarkdownOf(result) {
   const md = str(result && result.markdown).trim();
-  if (md) return md;
+  if (md) return withoutControlTexts(md, asList(result && result.items));
   const parts = [];
   for (const it of asList(result && result.items)) {
     const type = str(it && it.type);
@@ -467,14 +521,15 @@ function parseLlmScraperResult(engineId, data) {
   const seen = new Set();
   const addSource = (s) => {
     if (!s || typeof s !== 'object') return;
-    const raw = str(s.url).trim();
+    // Test report Dec 19 (C1): a Google redirect source is stored as its real page.
+    const raw = unwrapGoogleRedirect(str(s.url).trim());
     if (!raw || !isSafe(raw)) return;
     const url = normalize(raw);
     if (!url || seen.has(url)) return;
     seen.add(url);
     citations.push(url);
     if (sources.length < MAX_SOURCES) {
-      let domain = str(s.domain).trim();
+      let domain = raw === str(s.url).trim() ? str(s.domain).trim() : '';
       if (!domain) { try { domain = new URL(url).hostname; } catch { domain = ''; } }
       sources.push({
         url,
@@ -488,7 +543,11 @@ function parseLlmScraperResult(engineId, data) {
   };
   if (result) {
     for (const s of asList(result.sources)) addSource(s);
-    for (const it of asList(result.items)) for (const s of asList(it && it.sources)) addSource(s);
+    // A suggestion or button item's sources are not the answer's (M3).
+    for (const it of asList(result.items)) {
+      if (isNonAnswerItem(it)) continue;
+      for (const s of asList(it && it.sources)) addSource(s);
+    }
   }
 
   const fanout = [];

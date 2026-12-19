@@ -30,6 +30,9 @@ const { isMeasured } = require('./aiTrackerVisibility');
 // Tracker 2.0 (T4): carried entries for the engines a run does not ask.
 // aiTrackerCarry requires only config, so there is no cycle.
 const { appendCarried } = require('./aiTrackerCarry');
+// Test report Dec 19 (C1, H2, H3, M1, M2, M3): answer text and citation
+// repair, shared with the read paths. It reads this module lazily (no cycle).
+const answerRepair = require('./aiTrackerAnswerRepair');
 
 /**
  * Record one tracker LLM call to the AI cost ledger (Phase 1). ctx is threaded
@@ -766,8 +769,19 @@ async function searchClaude(query, ctx) {
     const citedUrls = [];
     const citedSeen = new Set();
     const textBlocks = []; // Keep full blocks for citation position embedding
+    // Test report Dec 19 (M1): text Claude wrote before its search ("I'll
+    // search for current information on X.") is not the answer. Only the text
+    // blocks after the last web search result are kept, when there are any.
+    // Those blocks are fragments of one answer (a cited span is its own
+    // block), so they are joined as written.
+    const contentList = Array.isArray(data.content) ? data.content : [];
+    let lastToolResult = -1;
+    contentList.forEach((b, idx) => { if (b && b.type === 'web_search_tool_result') lastToolResult = idx; });
+    const finalStart = lastToolResult >= 0 && contentList.slice(lastToolResult + 1).some((b) => b && b.type === 'text' && typeof b.text === 'string' && b.text.trim())
+      ? lastToolResult + 1 : 0;
     if (Array.isArray(data.content)) {
-      for (const block of data.content) {
+      for (const [blockIdx, block] of data.content.entries()) {
+        if (block.type === 'text' && blockIdx < finalStart) continue;
         // Extract the actual search queries Claude sent to its web search tool
         if (block.type === 'server_tool_use' && block.name === 'web_search' && typeof block.input?.query === 'string' && block.input.query.trim()) {
           fanoutSet.add(block.input.query);
@@ -906,15 +920,29 @@ function parseGoogleAiResult(data) {
   const parts = [];
   const citations = [];
   const seen = new Set();
+  // Test report Dec 19 (M2): the references' source names, titles and
+  // domains, so a chip label glued to a sentence can be recognised.
+  const sourceNames = new Set();
+  // Test report Dec 19 (C1): Google links every source through a redirect
+  // ("https://google.com/goto?url=<real>"): the real address (read from the
+  // query string, no network) is checked, deduped and stored.
   const addURL = (raw) => {
     if (typeof raw !== 'string') return;
-    const url = raw.trim();
+    const url = answerRepair.unwrapGoogleRedirect(raw.trim());
     if (!url || seen.has(url) || !isSafeCitationURL(url)) return;
     seen.add(url);
     citations.push(url);
   };
+  const addName = (v) => {
+    if (typeof v === 'string' && v.trim()) sourceNames.add(v.trim());
+  };
   const addRefs = (it) => {
-    for (const ref of asList(it.references)) addURL(ref?.url);
+    for (const ref of asList(it.references)) {
+      addURL(ref?.url);
+      addName(ref?.source);
+      addName(ref?.title);
+      addName(ref?.domain);
+    }
     for (const ln of asList(it.links)) addURL(ln?.url);
   };
   // References of an item and all its descendants, without their text.
@@ -946,7 +974,7 @@ function parseGoogleAiResult(data) {
       for (const it of asList(res?.items)) walk(it, false);
     }
   }
-  return { answer: parts.join('\n\n').trim(), citations };
+  return { answer: parts.join('\n\n').trim(), citations, sourceNames: [...sourceNames] };
 }
 
 /**
@@ -1017,11 +1045,17 @@ function normalizeGoogleAnswer(text, citations = []) {
     }
     out += s.slice(i, at);
     i = link.end;
-    const marker = CITATION_MARKER_LABEL.test(link.label);
+    // Test report Dec 19 (C1): a Google redirect link points at the real page
+    // (its address read from the query string), checked and named by it; a
+    // label that only named Google is a marker.
+    const real = answerRepair.unwrapGoogleRedirect(link.url);
+    const unwrapped = real !== link.url;
+    if (unwrapped) link.url = real;
+    const marker = CITATION_MARKER_LABEL.test(link.label) || (unwrapped && /^\s*(?:www\.)?google\.[a-z.]{2,7}\s*$/i.test(link.label));
     const safe = isSafeCitationURL(link.url);
     if (at > 0 && s[at - 1] === '!') {
       // An image: kept as written when its URL is safe; else its alt text only.
-      if (safe) out += s.slice(at, link.end);
+      if (safe) out += unwrapped ? `[${link.label}](${link.url})` : s.slice(at, link.end);
       else out = out.slice(0, -1) + link.label;
       continue;
     }
@@ -1186,7 +1220,11 @@ async function searchGoogleSurface(engineId, query, ctx, { market: marketIn = nu
       console.log(`[${engineId}] query_len=${query.length} no answer (no AI block on the page)`);
       return noAnswer;
     }
-    const answer = normalizeGoogleAnswer(parsed.answer, parsed.citations);
+    // Test report Dec 19: "[Highlight start]" markers become bold (H2), source
+    // chips glued to sentences go (M2), AI Mode's doubled names are written
+    // once (H3), before the links are normalised (C1 redirects unwrapped there).
+    const cleaned = answerRepair.cleanGoogleText(parsed.answer, { sourceNames: parsed.sourceNames });
+    const answer = normalizeGoogleAnswer(cleaned, parsed.citations);
     // Normalisation can empty the text (an AI block made only of unsafe links
     // or markers, with no safe text or sources), or leave only source links
     // (TRACE leftover 7: an unsafe-only block whose references survive as a
@@ -1289,7 +1327,10 @@ function buildScraperAnswer(engineId, query, parsed, market, { queued = false } 
   noteScraperWorks();
   // App answers can open with image blocks ("![alt](image url)", the docs
   // sample does): not prose, and their URLs would read as cited pages.
-  const text = stripMarkdownImages(parsed.markdown);
+  // Test report Dec 19 (M3): the app's follow-up suggestion lines at the end
+  // ("Compare top CRMs -> ...") are not the answer (llmScraper drops the
+  // suggestion items; this catches any left in the markdown).
+  const text = answerRepair.stripTrailingSuggestions(stripMarkdownImages(parsed.markdown));
   const answer = text ? normalizeGoogleAnswer(text, parsed.citations) : '';
   if (!answer || !googleAnswerHasProse(answer)) return null;
   console.log(`[${engineId}-app] ${queued ? 'queued ' : ''}query_len=${query.length} answer_len=${answer.length} citations=${parsed.citations.length} sources=${parsed.sources.length} fanout=${parsed.fanoutQueries.length} cost=${parsed.costUsd}`);
@@ -1876,7 +1917,8 @@ function urlMatchesDomain(url, targetDomain) {
   const target = extractHostname(targetDomain);
   if (!target) return false;
   try {
-    const h = new URL(url).hostname.replace(/^www\./, '').toLowerCase();
+    // Test report Dec 19 (C1): a Google redirect is matched on its real page.
+    const h = new URL(answerRepair.unwrapGoogleRedirect(url)).hostname.replace(/^www\./, '').toLowerCase();
     return h === target || h.endsWith('.' + target);
   } catch {
     return false;
@@ -2330,8 +2372,9 @@ function parseAnalyzerOutput(rawText, targetBrand, domain, answerText = null) {
 
   // Process citation URLs. F3-08 — funnel through isSafeCitationURL (rejects
   // private-IP targets and javascript:/data:/file: URLs).
+  // Test report Dec 19 (C1): Google redirects stored as their real page.
   const rawCitationUrls = Array.isArray(parsed.citationUrls)
-    ? parsed.citationUrls.filter(u => typeof u === 'string' && isSafeCitationURL(u))
+    ? parsed.citationUrls.map(u => (typeof u === 'string' ? answerRepair.unwrapGoogleRedirect(u) : u)).filter(u => typeof u === 'string' && isSafeCitationURL(u))
     : [];
   const seenUrls = new Set();
   const citedUrls = [];
@@ -3406,7 +3449,8 @@ function answerCitationUrls(answer, citations = []) {
   const out = [];
   const seen = new Set();
   const add = (raw) => {
-    const url = typeof raw === 'string' ? raw.trim() : (raw && typeof raw.url === 'string' ? raw.url.trim() : '');
+    const given = typeof raw === 'string' ? raw.trim() : (raw && typeof raw.url === 'string' ? raw.url.trim() : '');
+    const url = given ? answerRepair.unwrapGoogleRedirect(given) : given; // C1
     if (!url || !isSafeCitationURL(url)) return;
     const norm = normalizeCitationUrl(url);
     if (seen.has(norm)) return;
@@ -4405,15 +4449,39 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx, { plan = 
   }
   // UX audit H6: `completed` (prompts this engine has answered, in order)
   // lets the server say which prompt rows are done, running or queued.
+  // QA 19 Dec (M5, UX #1): each engine's checks, one letter per prompt in run
+  // order (q queued, r running, d done, f failed, n no answer, s skipped: see
+  // services/aiTrackerScanProgress), and its timing for the server's ETA.
+  // Filled once isAsked exists (below), before the first emitProgress.
+  const checkCells = new Map();
+  const checkTiming = new Map();
+  const promptIndex = new Map(prompts.map((p, i) => [p._id.toString(), i]));
+  const setCell = (platformId, prompt, letter) => {
+    const cells = checkCells.get(platformId);
+    const i = promptIndex.get(prompt._id.toString());
+    if (cells && i != null) cells[i] = letter;
+  };
   const buildPlatformStatuses = () => availablePlatforms.map((p) => ({
     platformId: p.id,
     status: platformProgress.get(p.id).status,
     completed: platformProgress.get(p.id).completed,
+    cells: (checkCells.get(p.id) || []).join(''),
+    busyMs: checkTiming.get(p.id)?.busyMs || 0,
+    runningSince: checkTiming.get(p.id)?.runningSince || null,
   }));
+  // The percent is finished checks of the checks this run asks (skipped
+  // ones left out), so the bar matches "12 of 30 checks".
   const emitProgress = async () => {
     let done = 0;
-    for (const [, info] of platformProgress) done += info.completed;
-    const pct = totalSteps > 0 ? Math.round((done / totalSteps) * 100) : 100;
+    let asked = 0;
+    for (const [, cells] of checkCells) {
+      for (const c of cells) {
+        if (c === 's') continue;
+        asked++;
+        if (c === 'd' || c === 'f' || c === 'n') done++;
+      }
+    }
+    const pct = asked > 0 ? Math.round((done / asked) * 100) : (totalSteps > 0 ? 0 : 100);
     await onProgress(pct, buildPlatformStatuses());
   };
 
@@ -4423,6 +4491,14 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx, { plan = 
     const ask = plan && typeof plan.get === 'function' ? plan.get(String(prompt._id)) : null;
     return !Array.isArray(ask) || ask.includes(platform.id);
   };
+  // QA 19 Dec (M5): every check starts queued, or skipped when this run does
+  // not ask it (the prompt is off on this engine, or the engine is not due).
+  for (const platform of availablePlatforms) {
+    checkCells.set(platform.id, prompts.map((prompt) => (
+      (prompt.models && prompt.models.length > 0 && !prompt.models.includes(platform.id)) || !isAsked(platform, prompt) ? 's' : 'q'
+    )));
+    checkTiming.set(platform.id, { busyMs: 0, runningSince: null });
+  }
   // Pricing launch (T5): each (prompt, engine) call gets its own cost ctx, so
   // every ledger row it writes carries the prompt (a refresh unit is runId +
   // promptId in services/trackerCostReport.js), the answer engine (analyzer
@@ -4496,6 +4572,10 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx, { plan = 
       await emitProgress();
       return;
     }
+    // QA 19 Dec (M5): this engine's check of this prompt is running now.
+    const checkStartedAt = Date.now();
+    setCell(platform.id, prompt, 'r');
+    checkTiming.get(platform.id).runningSince = new Date(checkStartedAt);
 
     const platformResult = {
       platformId: platform.id,
@@ -4594,6 +4674,11 @@ async function runScan(tracker, prompts, competitors, onProgress, ctx, { plan = 
 
     promptResultMap.get(prompt._id.toString()).platforms.push(platformResult);
     platformProgress.get(platform.id).completed++;
+    // QA 19 Dec (M5, UX #1): the check's outcome and the time it took.
+    setCell(platform.id, prompt, platformResult.error ? 'f' : platformResult.noAnswer ? 'n' : 'd');
+    const timing = checkTiming.get(platform.id);
+    timing.busyMs += Math.max(0, Date.now() - checkStartedAt);
+    timing.runningSince = null;
     await emitProgress();
   };
 

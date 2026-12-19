@@ -7,6 +7,8 @@ const AiTrackerScan = require('../models/AiTrackerScan');
 const Workspace = require('../models/Workspace');
 const User = require('../models/User');
 const { runScan, aggregateCompetitors, isSameBrand, normalizeBrandKey, canonicalBrandName, getAvailablePlatformIdsSilent, urlMatchesDomain, extractBrand, normalizeCitationUrl, isNonCompetitorBrand, isPublisherName } = require('../services/aiTrackerScanEngine');
+// QA 19 Dec (M5): scan checks and the one server-side time-left estimate.
+const scanProgressSvc = require('../services/aiTrackerScanProgress');
 // The engine ids (Google surfaces added ai_overview / ai_mode): one list for
 // validation, defaults and the platform display below; googleMarket() is the
 // market the Google engines are asked in (a pure env read).
@@ -23,6 +25,7 @@ const { promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt }
 //  - remeasurePlatform: an answer measured again with the current rule.
 //  - brandNameResolver: brand → the competitor table's display name.
 function normalizeScans(scans, ownBrand) {
+  require('../services/aiTrackerAnswerRepair').repairScansInPlace(scans); // Test report Dec 19 (C1, H2, H3, M1, M2, M3): stored answers read clean
   if (ownBrand && Array.isArray(scans) && scans.length > 0) aiTrackerView.normalizeScansInPlace(scans, ownBrand);
 }
 function remeasurePlatform(plat, ownBrand) {
@@ -1195,12 +1198,20 @@ function carriedSameAsBefore(plat, prevResult, scanOfResult) {
 function computeChanges(latestScan, previousScan, carryScans, {
   activeIds = null, hiddenNames = [], competitorMoves = true, refreshedIds = null,
   ownBrand = null, brandName = null, resolveName = null, domain = null, totalsScan = null,
-  totals = true, sourceScans = null,
+  totals = true, sourceScans = null, comparison = undefined,
 } = {}) {
   if (!latestScan) return [];
   // The scan whose stored competitorResults are the latest totals (trace
   // round): `latestScan` itself unless the caller passes a merged view.
   const totalsOf = totalsScan || latestScan;
+  // Dec 19 QA (C2): only the engines both scans have with the same method
+  // (app or API) are compared. `comparison` (aiTrackerView.compareEngineSets)
+  // when the caller has it; by default from the two scans; null = no filter.
+  const cmp = comparison === undefined
+    ? (previousScan ? aiTrackerView.compareEngineSets(totalsOf, previousScan) : null)
+    : comparison;
+  if (cmp && cmp.newBaseline) return [];
+  const comparableEngines = cmp ? new Set(cmp.engines) : null;
   const isHidden = (name) => (hiddenNames || []).some((h) => typeof h === 'string' && isSameBrand(h, name || ''));
   const display = (name) => (typeof resolveName === 'function' ? (resolveName(name) || name) : name);
   const isOwnName = (name) => !!ownBrand && isSameBrand(name || '', ownBrand);
@@ -1277,7 +1288,13 @@ function computeChanges(latestScan, previousScan, carryScans, {
       // change (as before). The day the engine is asked again, its fresh
       // answer is compared with the carried copy.
       if (plat.carried && carriedSameAsBefore(plat, prevResult, scanOfResult)) continue;
+      // Dec 19 QA (C2): an engine added, removed or switched between app and
+      // API since the previous scan starts a new baseline: no items from it.
+      if (comparableEngines && !comparableEngines.has(plat.platformId)) continue;
       const prevPlat = (prevResult.platforms || []).find((pp) => pp.platformId === plat.platformId);
+      // Nor from one answer read another way than its previous one (an app
+      // answer against an API answer, e.g. a scraper fallback).
+      if (prevPlat && !aiTrackerView.sameAnswerSource(plat, prevPlat)) continue;
       const m = platMeta(plat);
       const item = (fields) => ({ ...fields, ...base, ...m });
 
@@ -1514,7 +1531,9 @@ function computeChanges(latestScan, previousScan, carryScans, {
   // mentions" for every rival (and an engine back from an outage as phantom
   // gains). Competitor totals still compare across the 7 Dec counting-rule
   // change (retest 3); the own total does not (measuredAlike below).
+  // Dec 19 QA (C2): scan-wide totals only when the engine set and methods match.
   if (totals && latestScan.competitorResults && previousScan && previousScan.competitorResults
+      && !(cmp && cmp.changed)
       && sameScannedPrompts(totalsOf, previousScan)
       && sameDeliveredAnswers(totalsOf, previousScan)
       && measuredAlike(totalsOf, previousScan, { rule: false })) {
@@ -1846,13 +1865,17 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
     // headline numbers, which the newest point carries, already did) instead
     // of adding a point of its own.
     const cutoff = idx === 0 ? null : scan.completedAt;
-    const resultsFor = (include) => {
-      if (!carryDesc) return (scan.results || []).filter((r) => include(r.promptId?.toString()));
+    // `at` (Dec 19, C2): another cutoff (the point before this one).
+    const resultsFor = (include, at = cutoff) => {
+      if (!carryDesc) {
+        const own = at === cutoff ? scan : (scans.find((s) => s.completedAt === at) || { results: [] });
+        return (own.results || []).filter((r) => include(r.promptId?.toString()));
+      }
       const effectiveMap = new Map();
       // carryDesc is sorted DESC; we want all scans completedAt <= this scan's
       // completedAt, latest-first so "first seen" wins (carry-forward semantic).
       for (const cs of carryDesc) {
-        if (!cs.completedAt || (cutoff && cs.completedAt > cutoff)) continue;
+        if (!cs.completedAt || (at && cs.completedAt > at)) continue;
         for (const r of (cs.results || [])) {
           const pid = r.promptId?.toString();
           // Same rule as buildEffectiveScan: last DELIVERED result per prompt.
@@ -1895,6 +1918,10 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
     );
     const recordedValue = recordedScore ?? 0;
 
+    // Dec 19 QA (C2): this point against the one before it, on the engines
+    // both scans have with the same method (trendPointBaseline).
+    const baseline = trendPointBaseline(scan, scans[idx + 1] || null, pointResults, () => resultsFor(counts, scans[idx + 1].completedAt));
+
     const d = scan.completedAt || scan.startedAt;
     if (scoresOnly) {
       return {
@@ -1903,6 +1930,7 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
         ...(pointAvg.score == null ? { valueNotScored: true } : {}),
         ...(noAnswerOnly ? { noAnswerOnly: true } : {}),
         scanId: scan._id ? scan._id.toString() : null,
+        ...baseline,
       };
     }
     const month = d.toLocaleString('en-US', { month: 'short' });
@@ -1949,8 +1977,111 @@ function computeTrendData(scans, carryScans, activeIds = null, hiddenNames = [],
       changes: [], changeCount, unranked,
       ...(refreshedAt ? { refreshedAt } : {}),
       ...pointMetrics(pointResults),
+      ...baseline,
     };
   }).reverse(); // oldest first
+}
+
+/**
+ * Dec 19 QA (C2): a trend point's engines and how it compares with the point
+ * before it (`older`, the previous full scan). Additive fields:
+ *  - `engines`: [{ id, source }] of the scan (stored, else derived);
+ *  - `comparison`: { engines, excluded, newBaseline } against the point before
+ *    (absent on the oldest point or when either side's engines are unknown);
+ *  - `newBaseline: true` + `baselineReason` ('engines_changed' or
+ *    'method_changed') on the first point after an engine was added or
+ *    switched between app and API (or when no engine is shared): the chart
+ *    marks it and no plain delta is drawn across it;
+ *  - `comparableDelta`: when the engine set changed, this point's score minus
+ *    the point before's, both over the shared engines only (null on a new
+ *    baseline or when either side has no score there). Absent when nothing
+ *    changed (the plain value delta is the fair one then).
+ * `pointResults`: this point's carry-forward results; `olderResults()` builds
+ * the point before's (only called when needed).
+ */
+function trendPointBaseline(scan, older, pointResults, olderResults) {
+  const engines = aiTrackerView.scanEngineSet(scan);
+  const out = engines.length > 0 ? { engines } : {};
+  if (!older) return out;
+  const cmp = aiTrackerView.compareEngineSets(scan, older);
+  if (!cmp) return out;
+  out.comparison = { engines: cmp.engines, excluded: cmp.excluded, newBaseline: cmp.newBaseline };
+  // A removed engine alone (often a run that asked fewer prompts) is no new
+  // baseline: the shared engines still compare.
+  const marks = cmp.newBaseline || cmp.excluded.some((x) => x.reason !== 'removed');
+  if (marks) {
+    out.newBaseline = true;
+    out.baselineReason = cmp.baselineReason || 'engines_changed';
+  }
+  if (cmp.changed) {
+    if (cmp.newBaseline) out.comparableDelta = null;
+    else {
+      const now = averagePromptVisibility(aiTrackerView.restrictToEngines(pointResults, cmp.engines)).score;
+      const before = averagePromptVisibility(aiTrackerView.restrictToEngines(olderResults(), cmp.engines)).score;
+      out.comparableDelta = Number.isFinite(now) && Number.isFinite(before) ? Math.round(now) - Math.round(before) : null;
+    }
+  }
+  return out;
+}
+
+/**
+ * Dec 19 QA (C2, M6): the dashboard's `comparison` (the latest full scan
+ * against the one before, aiTrackerView.compareEngineSets, plus
+ * `visibilityDelta` = the score change over the shared engines when the
+ * engine set changed: null on a new baseline) and `changesMeta`:
+ * { scanRunning, basedOnScanId, previousScanId }. A scan's results are written
+ * only when it ends, so the change list is always the last finished pair;
+ * scanRunning says a newer scan is on its way.
+ */
+function changesComparisonOf(latestScan, previousScan, lastPoint, tracker) {
+  const meta = {
+    scanRunning: scanStillRunning(tracker, latestScan),
+    basedOnScanId: latestScan && latestScan._id ? String(latestScan._id) : null,
+    previousScanId: previousScan && previousScan._id ? String(previousScan._id) : null,
+  };
+  if (!latestScan || !previousScan) return { comparison: null, meta };
+  const cmp = aiTrackerView.compareEngineSets(latestScan, previousScan);
+  if (!cmp) return { comparison: null, meta };
+  const comparison = { scanId: meta.basedOnScanId, previousScanId: meta.previousScanId, ...cmp };
+  if (cmp.changed) {
+    comparison.visibilityDelta = cmp.newBaseline ? null
+      : (lastPoint && lastPoint.scanId === meta.basedOnScanId && lastPoint.comparableDelta !== undefined ? lastPoint.comparableDelta : null);
+  }
+  return { comparison, meta };
+}
+
+/**
+ * Dec 19 review (M6, Low): true while the monitor's scan is pending or
+ * running AND its results are not saved yet. executeScan saves the scan as
+ * 'ready' a moment before the monitor leaves 'scanning' (step 8 vs step 10):
+ * then the latest finished scan IS that run, so nothing is running any more
+ * as far as the change list and Scan History are concerned.
+ */
+function scanStillRunning(tracker, latestScan = null) {
+  if (!tracker || (tracker.scanStatus !== 'scanning' && tracker.scanStatus !== 'pending')) return false;
+  if (tracker.currentScanId && latestScan && latestScan._id && String(tracker.currentScanId) === String(latestScan._id)) return false;
+  return true;
+}
+
+/**
+ * Dec 19 QA (Low): the monitor's full scan in progress as a Scan History
+ * entry, or null (no scan, or a one-prompt scan, which is no history entry).
+ * `latestScan` (optional): the newest finished scan; a run already saved as
+ * it is in the history list, so it is no running entry (no duplicate row).
+ */
+function runningScanEntry(tracker, latestScan = null) {
+  if (!scanStillRunning(tracker, latestScan)) return null;
+  if (tracker.scanScope === 'single') return null;
+  const iso = (d) => (d ? new Date(d).toISOString() : null);
+  return {
+    scanId: tracker.scanStatus === 'scanning' && tracker.currentScanId ? String(tracker.currentScanId) : null,
+    status: 'running',
+    queued: tracker.scanStatus === 'pending',
+    startedAt: iso(tracker.scanStartedAt),
+    trigger: null,
+    promptsDone: Number.isFinite(tracker.scanPromptsDone) ? tracker.scanPromptsDone : null,
+    promptsTotal: Number.isFinite(tracker.scanPromptsTotal) ? tracker.scanPromptsTotal : null,
+  };
 }
 
 /** True when the scan delivered answers but ranked none of them (N6). */
@@ -2003,9 +2134,13 @@ function computePlatformStats(latestScan, _domain) {
     }
 
     const engineAvg = averageAnswerVisibility(platformResults);
+    // Dec 19 QA (H4): an engine with no result in the current view (turned
+    // on, not scanned yet) has no score: `scanned: false`, `score: null`,
+    // notScoredReason 'not_scanned' (never "0/100 Low").
+    const scanned = platformResults.length > 0;
     // Why the card has no score: 'subject' ("Not scored") or, Google
     // surfaces, 'no_answer' (the engine showed no AI answer for any prompt).
-    const engineNullReason = scoreNullReason(engineAvg);
+    const engineNullReason = scanned ? scoreNullReason(engineAvg) : 'not_scanned';
     return {
       platformId: p.platformId,
       name: p.name,
@@ -2018,6 +2153,10 @@ function computePlatformStats(latestScan, _domain) {
       // (D2): 0 for older clients when nothing is scored, flagged.
       visibility: engineAvg.score ?? 0,
       ...(engineNullReason ? { visibilityScored: false, notScoredReason: engineNullReason } : {}),
+      // Dec 19 QA (H4): unambiguous "not scanned yet" and the score or null.
+      scanned,
+      measured: answeredCount,
+      score: scanned && engineAvg.score != null && engineNullReason == null ? engineAvg.score : null,
       mentionCount,
       citationCount,
       totalCitationUrls,
@@ -2394,14 +2533,27 @@ async function recordFullScanMetrics(tracker, scanId, { summary = true } = {}) {
       ? buildEffectiveScan(carryScans, activeIds, ownBrand, hidden, { atOrBefore: previous.completedAt })
       : null;
     const previousVisibility = before ? averagePromptVisibility(before.results).score : null;
+    // Dec 19 QA (C2): the score change over the engines both scans share with
+    // the same method; none on a new baseline (no engine shared).
+    const comparison = previous ? aiTrackerView.compareEngineSets(latest, previous) : null;
+    let scoreDelta;
+    if (comparison && comparison.changed) {
+      const nowShared = comparison.newBaseline ? null : averagePromptVisibility(aiTrackerView.restrictToEngines(effective.results, comparison.engines)).score;
+      const beforeShared = comparison.newBaseline || !before ? null : averagePromptVisibility(aiTrackerView.restrictToEngines(before.results, comparison.engines)).score;
+      scoreDelta = Number.isFinite(nowShared) && Number.isFinite(beforeShared) ? Math.round(nowShared) - Math.round(beforeShared) : null;
+    }
     const tableNames = (effective.competitorResults || []).filter((c) => !c.isOwn).map((c) => c.name);
     const changes = computeChanges(
       { results: effective.results, completedAt: latest.completedAt, competitorResults: latest.competitorResults },
       previous, carryScans,
-      { activeIds, hiddenNames: hidden, ownBrand, brandName: brandDisplayName(effective.results, tracker.domain), resolveName: tableNameResolver(tableNames), domain: tracker.domain },
+      { activeIds, hiddenNames: hidden, ownBrand, brandName: brandDisplayName(effective.results, tracker.domain), resolveName: tableNameResolver(tableNames), domain: tracker.domain, comparison },
     );
     // Retest 4 (N15): own items first, else the biggest competitor item.
-    return { recorded, previousVisibility, topChange: topScanChange(changes) };
+    return {
+      recorded, previousVisibility, topChange: topScanChange(changes),
+      ...(scoreDelta !== undefined ? { scoreDelta } : {}),
+      ...(comparison ? { comparison } : {}),
+    };
   } catch (err) {
     console.error(`[ai-tracker-scan] recording scan metrics failed for tracker ${tracker?._id}:`, err.message);
     return null;
@@ -2545,12 +2697,21 @@ function scanReadyBody(name, answered, total, summary) {
   if (summary && summary.recorded && Number.isFinite(summary.recorded.visibility)) {
     const v = summary.recorded.visibility;
     const prev = summary.previousVisibility;
-    const delta = Number.isFinite(prev) ? v - prev : null;
+    // Dec 19 QA (C2): across an engine or method change, the change over the
+    // shared engines only (scoreDelta; null on a new baseline).
+    const delta = summary.scoreDelta !== undefined
+      ? (Number.isFinite(summary.scoreDelta) ? summary.scoreDelta : null)
+      : (Number.isFinite(prev) ? v - prev : null);
     // Retest 4 (N15): "no change" read as "nothing changed" next to 9 changes.
     // UX audit (M22/D6): a score change is in points, pluralised.
     const pts = (n) => `${n} ${n === 1 ? 'pt' : 'pts'}`;
     const move = delta == null ? '' : delta > 0 ? `, up ${pts(delta)}` : delta < 0 ? `, down ${pts(-delta)}` : ', same as last scan';
     parts.push(`Visibility ${v}/100${move}.`);
+    if (summary.comparison && summary.comparison.newBaseline) {
+      parts.push(summary.comparison.baselineReason === 'method_changed'
+        ? 'New baseline: an engine now answers another way.'
+        : 'New baseline: the engines changed.');
+    }
   }
   const c = summary?.topChange;
   const isTotal = c && c.type !== 'competitor' && (c.kind === 'mentions_down' || c.kind === 'mentions_up')
@@ -2614,6 +2775,9 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
           scanStartedAt: new Date(), scanPromptsDone: 0, platformStatuses: [],
           ...(!force && !singlePrompt ? { scanPromptsTotal: null, scanPromptIds: [] } : {}),
         },
+        // QA 19 Dec (M5): a new run has no expected end yet (the progress
+        // callback below sets it with $min, which needs a missing field).
+        $unset: { scanEtaAt: 1 },
       },
       { new: true }
     );
@@ -2895,11 +3059,18 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     // not-due engines are simply absent from this run's results).
     const runCadence = await cadenceOf.runInput(prompts, enginePlan, trackerId);
 
+    let lastEtaAt = null; // QA 19 Dec (M5): this run's last expected end (ms)
     const { results, competitorResults, detectedBrands, availablePlatformIds, telemetry } = await runScan(
       tracker,
       prompts,
       [], // competitors auto-detected by scan engine
       async (progress, platformStatuses) => {
+        // QA 19 Dec (M5): the expected end, computed here only (the scan
+        // status serves it as seconds left) and never moved later: $min,
+        // plus the run's own last value, so an out-of-order write cannot
+        // raise it either.
+        const etaAt = scanProgressSvc.nextEtaAt(platformStatuses, promptsTotal, Date.now(), lastEtaAt);
+        lastEtaAt = etaAt;
         await AiTracker.findByIdAndUpdate(trackerId, {
           // UX audit H6: prompts EVERY engine has answered (the slowest
           // engine), so the count equals the rows marked Scanned; the
@@ -2909,6 +3080,7 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
             platformStatuses,
             scanPromptsDone: AiTracker.promptsDoneOfStatuses(platformStatuses, promptsTotal) ?? promptsDoneOf(progress, promptsTotal),
           },
+          $min: { scanEtaAt: new Date(etaAt) },
         });
       },
       costCtx,
@@ -3016,6 +3188,8 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
         // The monitor itself shows no failure for it (see the tracker update).
         status: nothingDelivered || !engineRan ? 'failed' : 'ready',
         completedAt: now, results, competitorResults, detectedBrands: detectedBrands || [],
+        // Dec 19 QA (C2): the engine set and method per engine, for fair comparisons.
+        engines: aiTrackerView.deriveEngineSet(results),
       },
     });
     // From here on the user HAS their results. Steps 8b-10 (timer advance,
@@ -3955,6 +4129,8 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
   // (chips, rankings, changes): the competitor table's display name.
   const resolveName = tableNameResolver(formattedCompetitors.filter((c) => !c.isOwn).map((c) => c.name));
   const trackedPrompts = formatTrackedPrompts(prompts, effective, previousScan, carryScans, tracker.domain, { resolveName, hiddenNames: hiddenCompetitors });
+  // Dec 19 (UX #5, manage lane): additive nextCheckAt / nextCheckEngines per prompt.
+  require('../services/aiTrackerNextCheck').addNextChecks(trackedPrompts, prompts, (tracker.defaultModels || []).filter((id) => getAvailablePlatformIdsSilent().includes(id)), { now: new Date(), scheduled: !!scheduled, nextScanAt: tracker.nextScanAt || null });
 
   // Merge in tracked competitors (created via POST /competitors). The dashboard
   // previously surfaced only auto-discovered ones (with synthetic `auto-N` ids),
@@ -4037,6 +4213,8 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
       ownBrand, brandName: displayName, resolveName, domain: tracker.domain,
     }).length;
   }
+  // Dec 19 QA (C2, M6): what "What changed" and the score change compare.
+  const changesComparison = changesComparisonOf(latestScan, previousScan, lastPoint, tracker);
   // Retest 3 (L13): specific, prompt-linked items; prompts that name the
   // brand and subject-only answers give no "get mentioned" advice.
   // UX audit H7/H2 (D8, D28): every item is generated (uncapped) so a gap
@@ -4117,6 +4295,21 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
     // competitor table, share of voice and per-prompt attribution.
     hiddenCompetitors,
     changes,
+    // Dec 19 QA (C2): { scanId, previousScanId, engines, excluded,
+    // newBaseline, changed, baselineReason, visibilityDelta? } (null with
+    // fewer than two full scans). M6: the list above is always the last
+    // FINISHED scan pair; scanRunning / basedOnScanId say so during a scan.
+    comparison: changesComparison.comparison,
+    changesMeta: changesComparison.meta,
+    // Dec 19 review (M6): the same two facts at the top level, where the
+    // overview reads them (as GET /changes serves them): a scan is running,
+    // and the finished scan `changes` is built on.
+    scanRunning: changesComparison.meta.scanRunning,
+    basedOnScanId: changesComparison.meta.basedOnScanId,
+    // Dec 19 QA (Low): the full scan in progress, for the top of Scan History
+    // ({ scanId, status: 'running', startedAt, trigger, promptsDone,
+    // promptsTotal }), null when none. Not a trend point: it has no score.
+    runningScan: runningScanEntry(tracker, latestScan),
     trendData,
     actionItems,
     // UX audit H2: the same items per tracked engine (keys shared with
@@ -4905,6 +5098,11 @@ function scanStatusBody(tracker) {
     // UX audit H6: [{ promptId, state: 'queued'|'scanning'|'done' }] while a
     // scan runs, else null. Older clients ignore it.
     promptStates: progress.scanPromptStates,
+    // QA 19 Dec (M5, UX #1): { checksDone, checksTotal, etaSeconds, cells:
+    // [{ promptId, engine, state }] } while a scan is pending or running,
+    // else null. A queued run counts the engines it will really ask. `progress`
+    // above stays the percent (older clients) and equals checksDone/checksTotal.
+    checks: scanProgressSvc.checksProgressOf(tracker, Date.now(), computeAvailablePlatformIds(tracker)),
     // Retest 4 (S9): the same stamp as the dashboard's tracker.updatedAt. A
     // newer one tells a tab that a scan or refresh ran since it loaded.
     updatedAt: tracker.updatedAt ? new Date(tracker.updatedAt).toISOString() : null,
@@ -5831,7 +6029,12 @@ async function monitorCards(trackers) {
     .find({ trackerId: t._id, status: 'ready', ...FULL_SCAN })
     .sort({ completedAt: -1 })
     .limit(MONITOR_HISTORY_POINTS)
-    .select({ _id: 1, completedAt: 1, 'recorded.visibility': 1, 'recorded.scoreVersion': 1, 'recorded.notScoredReason': 1 })
+    .select({
+      _id: 1, completedAt: 1, 'recorded.visibility': 1, 'recorded.scoreVersion': 1, 'recorded.notScoredReason': 1,
+      // Dec 19 review (C2): the engine set (stored, else from these three
+      // small fields of each answer) for the card's change.
+      engines: 1, 'results.platforms.platformId': 1, 'results.platforms.source': 1, 'results.platforms.error': 1,
+    })
     .lean()));
   const fromAnswers = [];
   trackers.forEach((t, i) => {
@@ -5963,6 +6166,8 @@ async function computeMonitorCardFromAnswers(tracker, prompts) {
   const asRecorded = trend.slice(-MONITOR_HISTORY_POINTS).reverse().map((p) => ({
     completedAt: p.date,
     recorded: { visibility: p.notScored ? null : p.recordedValue, scoreVersion: version },
+    // Dec 19 review (C2): the point's engine set, for the card's change.
+    ...(Array.isArray(p.engines) ? { engines: p.engines } : {}),
   }));
   return {
     score: notScored || noAnswer ? null : (avg.score ?? 0),
@@ -6006,7 +6211,10 @@ function scoreHistoryPoints(scansNewestFirst, version = currentScoreVersion()) {
       if (points.length === 0) break;
       continue;
     }
-    points.push({ at: s.completedAt ? new Date(s.completedAt).toISOString() : null, score, version });
+    // Dec 19 review (C2): the scan's engines and methods, when known, so the
+    // card's change is not measured across an engine or method change.
+    const engineSet = aiTrackerView.scanEngineSet(s);
+    points.push({ at: s.completedAt ? new Date(s.completedAt).toISOString() : null, score, version, ...(engineSet.length > 0 ? { engineSet } : {}) });
   }
   return points.reverse();
 }
@@ -6034,7 +6242,19 @@ function monitorScoreTrend(points, latest) {
   const lastPt = valid[valid.length - 1];
   const prevPt = valid[valid.length - 2];
   const sameMethod = (lastPt.version ?? 1) === (prevPt.version ?? 1);
-  return { scoreHistory, visibilityDelta: sameMethod ? Math.round(lastPt.score) - Math.round(prevPt.score) : null };
+  // Dec 19 review (C2): an engine added or switched between app and API
+  // since the point before starts a new baseline: no change on the card (the
+  // QA scan's "down 2 pts" compared 6 engines with 2). A removed engine
+  // alone is none (as on the overview's trend).
+  const cmp = lastPt.engineSet && prevPt.engineSet
+    ? aiTrackerView.compareEngineSets({ engines: lastPt.engineSet }, { engines: prevPt.engineSet })
+    : null;
+  const baseline = !!cmp && (cmp.newBaseline || cmp.excluded.some((x) => x.reason !== 'removed'));
+  return {
+    scoreHistory,
+    visibilityDelta: sameMethod && !baseline ? Math.round(lastPt.score) - Math.round(prevPt.score) : null,
+    ...(baseline ? { newBaseline: true, baselineReason: cmp.baselineReason || 'engines_changed' } : {}),
+  };
 }
 
 const listMonitors = async (req, res) => {
@@ -7136,6 +7356,10 @@ const getRangeChanges = async (req, res) => {
 
     const startView = buildEffectiveScan(history, activeIds, ownBrand, hidden, { atOrBefore: fromScan.completedAt });
     const endView = buildEffectiveScan(history, activeIds, ownBrand, hidden, endAt ? { atOrBefore: endAt } : {});
+    // Dec 19 QA (C2): only the engines both ends share with the same method
+    // (app or API) are compared; none shared = a new baseline, no changes.
+    const scanById = (id) => history.find((s) => String(s._id) === String(id)) || null;
+    const comparison = aiTrackerView.compareEngineSets(scanById(toScan._id) || endView, scanById(fromScan._id) || startView);
     let changes = [];
     if (startView && endView) {
       const resolveName = tableNameResolver((endView.competitorResults || []).filter((c) => !c.isOwn).map((c) => c.name));
@@ -7154,6 +7378,7 @@ const getRangeChanges = async (req, res) => {
           totals: false,
           // Tracker 2.0 (T4): the start view's sources, for carried end answers.
           sourceScans: history,
+          comparison,
         },
       );
     }
@@ -7162,6 +7387,11 @@ const getRangeChanges = async (req, res) => {
       from: { scanId: String(fromScan._id), date: fromScan.completedAt.toISOString() },
       to: { scanId: String(toScan._id), date: toScan.completedAt.toISOString() },
       changes,
+      // Dec 19 QA (C2): { engines, excluded, newBaseline, changed, baselineReason } or null.
+      comparison: comparison || null,
+      // Dec 19 QA (M6): finished scans only; a running scan is not in this list.
+      scanRunning: scanStillRunning(tracker, newestFull),
+      basedOnScanId: String(toScan._id),
     });
   } catch (err) {
     console.error('getRangeChanges error:', err.message);
@@ -7763,6 +7993,8 @@ module.exports.__test = {
   generatePromptSuggestions, computeAvailablePlatformIds, checkChosenPlatforms, defaultPlatformPick,
   unavailableEnginesError, trackerStateOf, ENGINES_UNAVAILABLE_MESSAGE, readGoogleCountry,
 };
+// Dec 19 QA (baseline lane): C2 comparison, M6 meta, Low running scan seams.
+Object.assign(module.exports.__test, { trendPointBaseline, changesComparisonOf, runningScanEntry, scanStillRunning });
 // UX audit (tables lane): the competitor table rows (previousVisibility, M1).
 module.exports.__test.formatCompetitors = formatCompetitors;
 // Tracker 2.0 (T4, tracker2-cadence lane): per-engine cadence and carry seams.

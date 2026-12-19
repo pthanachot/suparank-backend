@@ -2741,6 +2741,6 @@ describe('reportService Google surfaces (noAnswer)', () => {
         vis: 0,
       },
     ]);
-    assert.ok(out[0].startsWith('Pipedrive is not mentioned by Google AI Overviews for “best crm for agencies”; HubSpot is named first there.'), out[0]);
+    assert.ok(out[0].startsWith('Pipedrive is not mentioned by Google AI Overviews for “best crm for agencies”. HubSpot is named first there.'), out[0]);
   });
 });

@@ -382,7 +382,7 @@ describe('approval on', () => {
     const { wsA } = await setup();
     await tick(REVIEW);
     await assert.rejects(
-      svc.approveDelivery({ workspaceId: wsA._id, period: P, ...seen({ snapshotGeneratedAt: '2026-11-20T00:00:00.000Z' }), userId: null }),
+      svc.approveDelivery({ workspaceId: wsA._id, period: P, ...seen({ snapshotGeneratedAt: '2026-11-20T00:00:00.000Z' }), userId: null, now: at(REVIEW, 30) }),
       (e) => e.status === 409 && e.code === 'stale_review'
     );
     await assert.rejects(
@@ -409,7 +409,7 @@ describe('approval on', () => {
   it('a note edited after approval blocks the send, asks again once, and sends after re-approval', async () => {
     const { wsA } = await setup();
     await tick(REVIEW);
-    await svc.approveDelivery({ workspaceId: wsA._id, period: P, ...seen() });
+    await svc.approveDelivery({ workspaceId: wsA._id, period: P, ...seen(), now: at(REVIEW, 30) });
     await reportService.updateCommentary(wsA._id, P, 'A new note nobody approved.');
     state.sent = [];
 
@@ -430,7 +430,7 @@ describe('approval on', () => {
     assert.equal(digests().filter((e) => e.html.includes('Changed after approval')).length, 2, 'told once');
     assert.equal(digests().length, digestCount, 'the change notice stands in for the reminder: no extra digest');
 
-    d = await svc.approveDelivery({ workspaceId: wsA._id, period: P, ...seen({ commentary: 'A new note nobody approved.' }) });
+    d = await svc.approveDelivery({ workspaceId: wsA._id, period: P, ...seen({ commentary: 'A new note nobody approved.' }), now: hours(SEND, 1) });
     assert.equal(d.changedAfterApproval, false);
     await tick(hours(SEND, 2));
     assert.deepEqual(to(clientEmails()), ['ceo@acme.co']);
@@ -439,8 +439,8 @@ describe('approval on', () => {
   it('a regenerated snapshot or a new default design after approval also blocks the send', async () => {
     const { wsA, wsB, org } = await setup();
     await tick(REVIEW);
-    await svc.approveDelivery({ workspaceId: wsA._id, period: P, ...seen() });
-    await svc.approveDelivery({ workspaceId: wsB._id, period: P, ...seen() });
+    await svc.approveDelivery({ workspaceId: wsA._id, period: P, ...seen(), now: at(REVIEW, 30) });
+    await svc.approveDelivery({ workspaceId: wsB._id, period: P, ...seen(), now: at(REVIEW, 30) });
     await ReportSnapshot.updateOne({ workspaceId: wsA._id, period: P }, { $set: { generatedAt: at(REVIEW, 90) } });
     const design = await ReportDesign.create({ workspaceId: wsB._id, organizationId: org._id, name: 'New look', doc: reportDesignService.emptyDoc() });
     await reportDesignService.setDefault(wsB._id, design._id);
@@ -1225,7 +1225,7 @@ describe('a retry re-checks who gets the email', () => {
     const ws = await seedWorkspace(o);
     await setSchedule(ws, { requireApproval: true, ownerCopy: false, contacts: [contact('a@c.co'), contact('b@c.co')] });
     await tick(REVIEW);
-    await svc.approveDelivery({ workspaceId: ws._id, period: P, ...seen() });
+    await svc.approveDelivery({ workspaceId: ws._id, period: P, ...seen(), now: at(REVIEW, 30) });
     state.sendImpl = (m) => {
       if (m.to === 'b@c.co') throw new Error('421 try later');
     };
@@ -1242,7 +1242,7 @@ describe('a retry re-checks who gets the email', () => {
     await ReportSchedule.updateOne({ workspaceId: ws._id }, { $pull: { contacts: { email: 'b@c.co' } } });
     await ReportSchedule.updateOne({ workspaceId: ws._id }, { $push: { contacts: contact('c@c.co') } });
     await addClientMember(ws, o.org, 'late@client.co');
-    await svc.approveDelivery({ workspaceId: ws._id, period: P, ...seen({ commentary: 'Fixed note.' }) });
+    await svc.approveDelivery({ workspaceId: ws._id, period: P, ...seen({ commentary: 'Fixed note.' }), now: hours(SEND, 1) });
     await tick(hours(SEND, 2));
     await tick(hours(SEND, 3));
     d = await delivery(ws);

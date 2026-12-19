@@ -187,7 +187,7 @@ describe('Mongo write failures land in Phase H', () => {
     const scan = await AiTrackerScan.findOne({ trackerId: tracker._id }).lean();
     assert.ok(Array.isArray(scan.results) && scan.results.length > 0, 'results WERE saved before the failure');
     // Charge stands: 5 settled, no compensation.
-    await ledger.assertConservation(beforeBal, orgId, { settled: 5, label: 'P4-01 boundary (delivered → keep charge)' });
+    await ledger.assertConservation(beforeBal, orgId, { settled: 15, label: 'P4-01 boundary (delivered → keep charge)' });
     await ledger.assertNoPendingTx({ organizationId: orgId }, 'P4-01 boundary');
   });
 

@@ -160,3 +160,89 @@ describe('empty input', () => {
     assert.equal(buildActionRows(), '');
   });
 });
+
+describe('Google surfaces (noAnswer)', () => {
+  it('leaves a noAnswer engine out of the prompt rates, like an errored one', () => {
+    const html = buildPromptRows([
+      {
+        prompt: 'p',
+        platforms: [
+          { platformId: 'chatgpt', mentioned: true, cited: true },
+          { platformId: 'ai_overview', mentioned: false, cited: false, noAnswer: true },
+          { platformId: 'gemini', mentioned: false, cited: false, error: true },
+        ],
+      },
+    ]);
+    // 1 of 1 measured answer, not 1 of 2 (or 3).
+    assert.match(html, />1\/1</);
+    assert.match(html, />100%</);
+  });
+
+  it('uses answeredCount as the Mentions denominator and adds a neutral no-answer note', () => {
+    const html = buildPlatformRows(
+      [{ platformId: 'ai_overview', name: 'AI Overviews', visibility: 40, mentionCount: 2, citationCount: 1, errorCount: 0, answeredCount: 7, noAnswerCount: 5 }],
+      12
+    );
+    assert.match(html, />2 \/ 7</);
+    assert.match(html, /5 with no AI Overview/);
+    assert.doesNotMatch(html, /error/);
+    assert.doesNotMatch(html, /#EF4444/, 'no AI answer is not styled as a failure');
+  });
+
+  it('names the AI Mode case and shows errors and no-answers side by side', () => {
+    const html = buildPlatformRows(
+      [{ platformId: 'ai_mode', name: 'AI Mode', visibility: 0, mentionCount: 0, citationCount: 0, errorCount: 1, answeredCount: 2, noAnswerCount: 1 }],
+      4
+    );
+    assert.match(html, /1 error</);
+    assert.match(html, /1 with no AI Mode answer/);
+    const bare = cells(html).filter((c) => !c.includes('font-family') && c !== '<td>');
+    assert.deepEqual(bare, []);
+  });
+
+  it('drops the row of an engine that did not run in this scan', () => {
+    const html = buildPlatformRows(
+      [
+        { platformId: 'chatgpt', name: 'ChatGPT', visibility: 50, mentionCount: 1, citationCount: 0, errorCount: 0, answeredCount: 2, noAnswerCount: 0 },
+        { platformId: 'ai_mode', name: 'AI Mode', visibility: 0, mentionCount: 0, citationCount: 0, errorCount: 0, answeredCount: 0, noAnswerCount: 0 },
+      ],
+      2
+    );
+    assert.equal((html.match(/<tr/g) || []).length, 1);
+    assert.doesNotMatch(html, /AI Mode/);
+  });
+
+  it('keeps the old denominator for stats without answeredCount', () => {
+    const html = buildPlatformRows([{ name: 'X', visibility: 0, mentionCount: 1, citationCount: 0, errorCount: 1 }], 4);
+    assert.match(html, />1 \/ 3</);
+  });
+
+  // Review fix: an engine where Google showed no AI answer on every prompt
+  // (computePlatformStats: visibility 0, visibilityScored false,
+  // notScoredReason 'no_answer') reads "No AI answer", never a false 0%.
+  it('an engine with no AI answer on every prompt reads "No AI answer", not 0%', () => {
+    const html = buildPlatformRows(
+      [{ platformId: 'ai_overview', name: 'AI Overviews', visibility: 0, visibilityScored: false, notScoredReason: 'no_answer', mentionCount: 0, citationCount: 0, errorCount: 0, answeredCount: 0, noAnswerCount: 3 }],
+      3
+    );
+    assert.equal((html.match(/<tr/g) || []).length, 1, 'the row is kept');
+    assert.match(html, />No AI answer</);
+    assert.doesNotMatch(html, />0%</);
+    assert.match(html, /3 with no AI Overview/);
+    assert.match(html, new RegExp(`color:#9CA3AF;font-size:12px;">No AI answer<`), 'muted, like the other neutral notes');
+    const bare = cells(html).filter((c) => !c.includes('font-family') && c !== '<td>');
+    assert.deepEqual(bare, []);
+  });
+
+  it('a subject-only engine reads "Not scored"; a scored engine keeps its %', () => {
+    const html = buildPlatformRows(
+      [
+        { platformId: 'chatgpt', name: 'ChatGPT', visibility: 0, visibilityScored: false, notScoredReason: 'subject', mentionCount: 0, citationCount: 0, errorCount: 0, answeredCount: 2, noAnswerCount: 0 },
+        { platformId: 'gemini', name: 'Gemini', visibility: 0, mentionCount: 0, citationCount: 0, errorCount: 0, answeredCount: 2, noAnswerCount: 0 },
+      ],
+      2
+    );
+    assert.match(html, />Not scored</);
+    assert.equal((html.match(/>0%</g) || []).length, 1, 'only the scored engine shows 0%');
+  });
+});

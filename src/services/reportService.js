@@ -53,7 +53,14 @@ const brandService = require('./brandService');
 // Brand/URL matching reused from the scan engine so report numbers dedup
 // and attribute exactly like the AI-tracker dashboard.
 const { isSameBrand, extractBrand, urlMatchesDomain, isPublisherName, canonicalBrandName } = require('./aiTrackerScanEngine');
-const { promptVisibility, averagePromptVisibility, averageAnswerVisibility, trendPointScore } = require('./aiTrackerVisibility');
+// isMeasured (Google surfaces): an errored OR noAnswer engine result is left
+// out of every report metric (no AI Overview shown is not "not mentioned").
+const {
+  promptVisibility, averagePromptVisibility, averageAnswerVisibility, trendPointScore, isMeasured,
+} = require('./aiTrackerVisibility');
+const { PLATFORM_IDS, platformFullName } = require('../config/aiTrackerEngines');
+// Tracker 2.0 (T4): carried answers' text, read back from their source scans.
+const { patchCarriedAnswers } = require('./aiTrackerCarry');
 // The dashboard's read-side view (QA retest 2, N7): the report describes the
 // same answers the AI Tracker page shows, each active prompt's latest
 // delivered result minus hidden competitors, never the latest scan document
@@ -161,11 +168,14 @@ async function _aggregateContent(workspaceId, { start, end }) {
  * method (services/aiTrackerVisibility) so report numbers match it: the
  * average of the prompt scores (UX audit D1; each result is one prompt).
  * Mention rate stays pooled over every answer.
+ * Google surfaces: errored and noAnswer results are left out (isMeasured).
+ * With no measured answer at all the 0s are flagged `noData: true` (additive;
+ * the callers below skip such a view, see _hasMeasured).
  */
 function _computeScanMetrics(scan, isHidden = null) {
   const platforms = (scan.results || []).flatMap((r) => r.platforms || []);
-  const valid = platforms.filter((p) => !p.error);
-  if (valid.length === 0) return { visibility: 0, mentionRate: 0, shareOfVoice: 0 };
+  const valid = platforms.filter(isMeasured);
+  if (valid.length === 0) return { visibility: 0, mentionRate: 0, shareOfVoice: 0, noData: true };
 
   const mentioned = valid.filter((p) => p.mentioned);
   const mentionRate = (mentioned.length / valid.length) * 100;
@@ -187,6 +197,16 @@ function _computeScanMetrics(scan, isHidden = null) {
   return { visibility, mentionRate: Math.round(mentionRate), shareOfVoice };
 }
 
+/**
+ * Google surfaces: does any result carry a measured answer? A noAnswer result
+ * counts as delivered (buildEffectiveScan keeps it as the prompt's state), so
+ * a view can hold results with nothing to score; that is "no data", never a
+ * 0% headline, trend point or baseline.
+ */
+function _hasMeasured(results) {
+  return (results || []).some((r) => (r && r.platforms || []).some(isMeasured));
+}
+
 // ─── Phase 4: trend series + deltas + recommendations ───────────
 
 // Trend/baseline scans only need metric fields — this projection drops
@@ -200,11 +220,15 @@ function _computeScanMetrics(scan, isHidden = null) {
 // UX audit review (C2/D2 parity): results.prompt lets the trend find the
 // pre-Dec-8 scans whose subject-only answers need their text read back
 // (legacySubjectOnlyScanIds); the text itself is read for those scans only.
+// Google surfaces: results.platforms.noAnswer so the trend leaves those
+// results out like errored ones (and legacySubjectOnlyScanIds skips them).
 const SCAN_METRICS_PROJECTION =
   'completedAt trigger results.promptId results.prompt results.platforms.platformId results.platforms.mentioned ' +
-  'results.platforms.cited results.platforms.position results.platforms.error ' +
+  'results.platforms.cited results.platforms.position results.platforms.error results.platforms.noAnswer ' +
   'results.platforms.brandRanking results.platforms.excludedBrands results.platforms.sentimentScore ' +
-  'results.platforms.ownSubjectOnly competitorResults recorded.visibility recorded.scoreVersion';
+  'results.platforms.ownSubjectOnly competitorResults recorded.visibility recorded.scoreVersion ' +
+  // Tracker 2.0 (T4): a carried answer is not a delivery (promptDelivered).
+  'results.platforms.carried';
 
 // The carry-forward behind each trend point reaches TREND_CARRY_MS (shared
 // with the dashboard, aiTrackerView) before the oldest point (a monthly
@@ -242,8 +266,13 @@ function _scanTrendPoint(scan, { activeIds = null, isHidden = null, carryDesc = 
   // A scan that answered none of the active prompts says nothing about them:
   // no point (never a synthesized 0).
   if (activeIds && results.length === 0) return null;
+  const valid = results.flatMap((r) => r.platforms || []).filter(isMeasured);
+  // Google surfaces: a scan with no measured answer at all (every engine
+  // errored, or Google showed no AI answer for any prompt of a Google-only
+  // monitor) says nothing either: no point, never a synthesized 0. The date
+  // axis carries the gap, like the dashboard's gap point.
+  if (valid.length === 0) return null;
   const metrics = _computeScanMetrics({ results, competitorResults: scan.competitorResults }, isHidden);
-  const valid = results.flatMap((r) => r.platforms || []).filter((p) => !p.error);
   const mentioned = valid.filter((p) => p.mentioned);
   const cited = valid.filter((p) => p.cited);
   const citationRate = mentioned.length > 0 ? Math.round((cited.length / mentioned.length) * 100) : 0;
@@ -316,7 +345,7 @@ function _cleanCompetitorRows(scan, ownBrand = null) {
   let hasRankings = false;
   for (const r of scan.results || []) {
     for (const p of r?.platforms || []) {
-      if (!p || p.error || !Array.isArray(p.brandRanking) || p.brandRanking.length === 0) continue;
+      if (!isMeasured(p) || !Array.isArray(p.brandRanking) || p.brandRanking.length === 0) continue;
       hasRankings = true;
       for (const b of p.brandRanking) {
         if (b && !b.isTargetBrand && typeof b.brandName === 'string' && b.brandName.trim()) ranked.push(b.brandName);
@@ -432,7 +461,9 @@ const PROMPT_ROWS_CAP = 20;
 const COMPETITORS_CAP = 10; // non-own rows; the own row is always included
 const CITATIONS_CAP = 10;
 const EXCERPT_RADIUS = 200;
-const ENGINE_ORDER = ['chatgpt', 'gemini', 'claude', 'perplexity'];
+// One engine list (config/aiTrackerEngines), so the Google surfaces
+// (ai_overview, ai_mode) sort after the four chat engines like the dashboard.
+const ENGINE_ORDER = [...PLATFORM_IDS];
 
 // ─── Answer text → plain quote (QA retest 4, U14) ──────────────────
 //
@@ -697,7 +728,9 @@ const _visKey = (v) => (v == null ? -1 : v);
 // stored answers only, no LLM call.
 
 const ACTIONS_CAP = 3;
-const PLATFORM_LABELS = { chatgpt: 'ChatGPT', gemini: 'Gemini', claude: 'Claude', perplexity: 'Perplexity' };
+// The labels read in client-facing sentences ("not mentioned by ChatGPT or
+// Google AI Overviews"), so the Google surfaces use their full name.
+const PLATFORM_LABELS = Object.fromEntries(PLATFORM_IDS.map((id) => [id, platformFullName(id)]));
 
 function _platformLabel(id) {
   return PLATFORM_LABELS[id] || String(id || 'an AI engine');
@@ -911,7 +944,8 @@ function _trackerSources(entries) {
  * Report Builder v2: per-engine counts of a (merged) view, the way
  * _trackerEnrichment counts tracker.engines for the current view: one row
  * per engine, `prompts` = the answers it gave, errored answers left out
- * (an outage is not "not named"), sorted by ENGINE_ORDER then id. The caller
+ * (an outage is not "not named"), and Google surfaces' noAnswer results too
+ * (no AI answer shown is not "not named"), sorted by ENGINE_ORDER then id. The caller
  * passes results already filtered to the monitor's active prompts.
  * Display-safe (ids and counts only): it ships to the public payload.
  */
@@ -919,7 +953,7 @@ function _baselineEngines(scan) {
   const byEngine = new Map();
   for (const r of (scan && scan.results) || []) {
     for (const p of (r && r.platforms) || []) {
-      if (!p || p.error || typeof p.platformId !== 'string' || !p.platformId) continue;
+      if (!isMeasured(p) || typeof p.platformId !== 'string' || !p.platformId) continue;
       let row = byEngine.get(p.platformId);
       if (!row) {
         row = { platformId: p.platformId, prompts: 0, mentioned: 0, cited: 0 };
@@ -940,6 +974,9 @@ function _baselineEngines(scan) {
 /**
  * Per engine, the questions it answered (errored answers out) in a list of
  * views, one per monitor: "<monitor index>:<promptId>" keys, sorted.
+ * Google surfaces: a noAnswer is not an answered question either, so an AI
+ * Overview that showed then and not now breaks "same questions" (no baseline
+ * row for that engine) instead of counting as "not named".
  */
 function _engineQuestions(views) {
   const byEngine = new Map();
@@ -947,7 +984,7 @@ function _engineQuestions(views) {
     for (const r of (v && v.results) || []) {
       const pid = r && r.promptId != null ? String(r.promptId) : '';
       for (const p of (r && r.platforms) || []) {
-        if (!p || p.error || typeof p.platformId !== 'string' || !p.platformId) continue;
+        if (!isMeasured(p) || typeof p.platformId !== 'string' || !p.platformId) continue;
         if (!byEngine.has(p.platformId)) byEngine.set(p.platformId, []);
         byEngine.get(p.platformId).push(`${i}:${pid}`);
       }
@@ -982,7 +1019,8 @@ function _comparableBaselineEngines(views, baseViews) {
  * Build the enriched tracker sections from each monitor's current view
  * (each active prompt's latest delivered answer, hidden competitors left
  * out). Returns null when no monitor has an answer (keys stay absent,
- * legacy-safe).
+ * legacy-safe). Google surfaces: when no answer was measured but Google
+ * showed no AI answer, only `{ engines: [], noAnswerEngines }`.
  */
 function _trackerEnrichment(perMonitor) {
   const withScans = perMonitor.filter((m) => m.view && m.view.results.length > 0);
@@ -993,11 +1031,20 @@ function _trackerEnrichment(perMonitor) {
   // platform results are excluded everywhere (S71 convention) — and a
   // prompt whose EVERY engine errored is dropped entirely: it has no data,
   // and counting it in the funnel would present a vendor outage as "not
-  // mentioned" (data absence masquerading as brand absence).
+  // mentioned" (data absence masquerading as brand absence). Google surfaces:
+  // a noAnswer result (no AI Overview / AI Mode answer shown) is left out the
+  // same way (isMeasured), so a prompt with no measured answer is dropped too;
+  // it is counted per engine in `noAnswer` (coverage, D16).
   const entries = [];
+  const noAnswerByEngine = new Map(); // platformId -> prompts with no AI answer
   for (const m of withScans) {
     for (const r of m.view.results) {
-      const platforms = (r.platforms || []).filter((p) => !p.error);
+      for (const p of r.platforms || []) {
+        if (p && !p.error && p.noAnswer && typeof p.platformId === 'string') {
+          noAnswerByEngine.set(p.platformId, (noAnswerByEngine.get(p.platformId) || 0) + 1);
+        }
+      }
+      const platforms = (r.platforms || []).filter(isMeasured);
       if (platforms.length === 0) continue;
       entries.push({
         monitorName: m.tracker.name || m.tracker.domain,
@@ -1009,7 +1056,24 @@ function _trackerEnrichment(perMonitor) {
       });
     }
   }
-  if (entries.length === 0) return null;
+  const engineRank = (id) => {
+    const i = ENGINE_ORDER.indexOf(id);
+    return i === -1 ? ENGINE_ORDER.length : i;
+  };
+  // Google surfaces: an engine that showed no AI answer for ANY prompt has no
+  // numbers (no `engines` row); listed apart so the report can say so.
+  const noAnswerEnginesOf = (byEngine) => [...noAnswerByEngine.entries()]
+    .filter(([id]) => !byEngine.has(id))
+    .sort((a, b) => engineRank(a[0]) - engineRank(b[0]) || a[0].localeCompare(b[0]))
+    .map(([platformId, n]) => ({ platformId, noAnswer: n }));
+  if (entries.length === 0) {
+    // Review fix (D16): nothing was measured, but Google showed no AI answer
+    // (e.g. a Google-only monitor): a minimal enrichment, so the report's
+    // engine section can still say "no AI answer on N prompts". The other
+    // keys stay absent (their sections drop out, as before). Null otherwise.
+    const noAnswerOnly = noAnswerEnginesOf(new Map());
+    return noAnswerOnly.length > 0 ? { engines: [], noAnswerEngines: noAnswerOnly } : null;
+  }
 
   // ── Engines: per-platform roll-up (never a blended-only score) ──
   const byEngine = new Map();
@@ -1019,10 +1083,6 @@ function _trackerEnrichment(perMonitor) {
       byEngine.get(p.platformId).push(p);
     }
   }
-  const engineRank = (id) => {
-    const i = ENGINE_ORDER.indexOf(id);
-    return i === -1 ? ENGINE_ORDER.length : i;
-  };
   const engines = [...byEngine.entries()]
     .sort((a, b) => engineRank(a[0]) - engineRank(b[0]) || a[0].localeCompare(b[0]))
     .map(([platformId, ps]) => ({
@@ -1032,7 +1092,12 @@ function _trackerEnrichment(perMonitor) {
       cited: ps.filter((p) => p.cited).length,
       // UX audit (D1): the average of this engine's prompt scores.
       visibility: averageAnswerVisibility(ps).score ?? 0,
+      // Google surfaces (D16, additive): prompts where Google showed no AI
+      // answer, left out of every count above ("shown for X of Y prompts":
+      // X = prompts, Y = prompts + noAnswer).
+      ...(noAnswerByEngine.has(platformId) ? { noAnswer: noAnswerByEngine.get(platformId) } : {}),
     }));
+  const noAnswerEngines = noAnswerEnginesOf(byEngine);
 
   // ── Funnel: prompt-level mention → citation (named vs linked) ──
   const funnel = {
@@ -1209,6 +1274,7 @@ function _trackerEnrichment(perMonitor) {
 
   return {
     engines,
+    ...(noAnswerEngines.length > 0 ? { noAnswerEngines } : {}),
     funnel,
     competitors,
     ...(competitorsOther ? { competitorsOther } : {}),
@@ -1238,9 +1304,13 @@ const VIEW_ANSWERS_PROJECTION = 'results.promptId results.platforms.platformId r
 // The view at the baseline scan feeds engine counts only
 // (_comparableBaselineEngines): which prompt, which engine, and whether it
 // answered, named or cited the brand. Nothing else is read for it.
+// Google surfaces: noAnswer too, so a "no AI answer" at the baseline is not
+// an answered question (_engineQuestions).
 const VIEW_BASELINE_PROJECTION =
   'completedAt results.promptId results.platforms.platformId results.platforms.mentioned ' +
-  'results.platforms.cited results.platforms.error';
+  'results.platforms.cited results.platforms.error results.platforms.noAnswer ' +
+  // Tracker 2.0 (T4): a carried answer is not a delivery (promptDelivered).
+  'results.platforms.carried';
 
 /**
  * Ids of the scans holding each active prompt's latest delivered result
@@ -1353,6 +1423,9 @@ async function _loadMonitorView(tracker, latestScan, hidden, { end, baselineAt =
         });
       });
     }
+    // Tracker 2.0 (T4): a carried answer's text lives in its source scan
+    // (the highlights quote it like a fresh one).
+    await patchCarriedAnswers(carryScans.filter((sc) => sc._id && needAnswers.has(sc._id.toString())), { sources: carryScans });
   }
 
   const ownBrand = tracker.domain ? extractBrand(tracker.domain) : null;
@@ -1515,7 +1588,9 @@ async function _aggregateTracker(workspaceId, { start, end }) {
     domain: m.tracker.domain,
     ...(m.brandName ? { brandName: m.brandName } : {}),
     scansInPeriod: m.scansInPeriod,
-    latest: m.latestScan && m.view && m.view.results.length > 0
+    // _hasMeasured (Google surfaces): a view whose answers are all "no AI
+    // answer" has no numbers to show, like a monitor with no answer yet.
+    latest: m.latestScan && m.view && m.view.results.length > 0 && _hasMeasured(m.view.results)
       ? {
           ..._computeScanMetrics(m.view),
           scannedAt: m.latestScan.completedAt || null,
@@ -1526,7 +1601,7 @@ async function _aggregateTracker(workspaceId, { start, end }) {
   // Workspace roll-up across every monitor's view (not just the most
   // recently scanned monitor). scannedAt keeps its old semantic: the newest
   // completedAt as of period end.
-  const withScans = perMonitor.filter((m) => m.latestScan && m.view && m.view.results.length > 0);
+  const withScans = perMonitor.filter((m) => m.latestScan && m.view && m.view.results.length > 0 && _hasMeasured(m.view.results));
   let latest = null;
   if (withScans.length > 0) {
     const merged = _mergeLatestScans(withScans.map((m) => m.view));
@@ -1589,6 +1664,10 @@ async function _aggregateTracker(workspaceId, { start, end }) {
           ? (m.baselineScan.results || []).filter((r) => m.activeIds.has(String(r.promptId)))
           : m.baselineScan.results || [];
       if (m.activeIds && results.length === 0) return null;
+      // Google surfaces: same rule as the trend point, a baseline with no
+      // measured answer (all errored / no AI answer) is no baseline, so the
+      // delta never compares against a synthesized 0.
+      if (!_hasMeasured(results)) return null;
       const competitorResults = (m.baselineScan.competitorResults || []).filter(
         (cr) => cr.isOwn || !m.isHidden || !m.isHidden(cr.name)
       );
@@ -3881,7 +3960,16 @@ async function _publicReportBrand(orgId) {
     const b = resolved.brand || {};
     const isCustom = Boolean(b.isCustom);
     const contactEmail = _agencyContactEmail(b);
+    // P7: a Pro org (custom.brandedReports, no white-label) shows its own
+    // name, logo and colour as "Prepared by" while the SupaRank footer stays.
+    const cfgDoc = resolved.config;
+    const hasReportFields = Boolean(cfgDoc) && ['productName', 'logoUrl', 'logoIconUrl', 'primaryColor']
+      .some((f) => typeof cfgDoc[f] === 'string' && cfgDoc[f].trim());
+    const reportBrand = !isCustom && orgId && hasReportFields && brandService.getReportBrandForOrg
+      ? await brandService.getReportBrandForOrg(orgId, { strict: true })
+      : null;
     return {
+      ...(reportBrand ? { reportBrand } : {}),
       // Custom brands always carry a product name (D6). The SupaRank
       // fallback is for the platform brand only.
       productName: b.productName || (isCustom ? '' : 'SupaRank'),
@@ -4306,4 +4394,13 @@ module.exports = {
   _sourceHost,
   // Report Builder v2: per-engine baseline counts, for unit tests.
   _baselineEngines,
+  // Google surfaces (gsport): the noAnswer rules, for unit tests.
+  _engineQuestions,
+  _comparableBaselineEngines,
+  _trackerEnrichment,
+  _computeScanMetrics,
+  _hasMeasured,
+  _platformLabel,
+  VIEW_BASELINE_PROJECTION,
+  ENGINE_ORDER,
 };

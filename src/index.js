@@ -202,6 +202,13 @@ connectDB()
     }
   })
   .then(() => syncConfig())
+  .then(() => {
+    // px/SPEC.md P4: resolve the v2 Stripe price catalog (env override, lookup
+    // key, test-mode auto-create). Not awaited: it retries in the background and
+    // the webhook answers 503 until it is ready.
+    require('./services/billing/priceCatalog').start().catch((e) =>
+      console.error('[price-catalog] start failed:', e.message));
+  })
   .then(() => systemSettingsService.loadSettings())
   .then(() => console.log('Database ready'))
   .catch((error) => {
@@ -495,6 +502,14 @@ cron.schedule(cronSchedule, async () => {
     } catch (e) {
       console.error('[cron] orphan credit sweep failed:', e.message);
     }
+    // Pricing launch (T5): the AI Tracker cost guard reads the last days of
+    // scheduled refresh costs once a day, before this tick's scans start.
+    // Idempotent on every replica; evaluate() never throws.
+    try {
+      await require('./services/trackerCostGuard').evaluate();
+    } catch (e) {
+      console.error('[cron] tracker cost guard failed:', e.message);
+    }
 
     // The due-tracker query is the DB-health signal. Failures here drive the
     // circuit breaker. Everything else (handler errors) is logged unconditionally.
@@ -533,6 +548,27 @@ cron.schedule(cronSchedule, async () => {
     console.log(`[cron] tick — ${dueTrackers.length} tracker(s) due`);
     if (dueTrackers.length === 0) return;
     console.log(`[cron] Found ${dueTrackers.length} tracker(s) due for scan`);
+
+    // px/SPEC.md T1 safety net: clamp each due org's active-prompt pool once
+    // before its scans (missed webhook, admin edit, restore). Never throws.
+    await require('./services/trackerPromptCapacity').reconcileForTrackers(dueTrackers, { reason: 'cron' });
+    // Tracker review: the reconcile above may resume plan-paused prompts or
+    // restore Daily cadences on monitors that were not due yet, and kicks
+    // them (nextScanAt = now). Pick those up in this tick instead of the next
+    // day's.
+    try {
+      const kickedNow = await AiTracker.find({
+        _id: { $nin: dueTrackers.map((t) => t._id) },
+        scanStatus: { $in: ['ready', 'failed'] },
+        nextScanAt: { $lte: new Date() },
+      });
+      if (kickedNow.length) {
+        console.log(`[cron] ${kickedNow.length} tracker(s) became due in the reconcile`);
+        dueTrackers = dueTrackers.concat(kickedNow);
+      }
+    } catch (e) {
+      console.error('[cron] re-query after the reconcile failed:', e.message);
+    }
 
     await Promise.allSettled(dueTrackers.map(async (tracker) => {
       try {
@@ -578,6 +614,15 @@ cron.schedule('* * * * *', async () => {
   } finally {
     analysisSweepRunning = false;
   }
+});
+
+// ─── Pricing launch A3: keyword-volume cache sync (every 2 minutes) ─────────
+// Keeps the SEO engine's DataForSEO volume cache in Mongo (KeywordVolume) and
+// pushes it back after an engine restart, so a deploy no longer re-bills every
+// keyword. Kill switch: VOLUME_CACHE_SYNC=off. See services/volumeCacheSync.
+cron.schedule('*/2 * * * *', async () => {
+  if (require('mongoose').connection.readyState !== 1) return;
+  await require('./services/volumeCacheSync').syncOnce(); // never throws
 });
 
 // ─── Newsletter send worker (every minute) ───────────────────────────────────
@@ -865,6 +910,23 @@ cron.schedule('10 4 * * *', async () => {
     }
   } catch (err) {
     console.error('[cron] thread prune scheduler error:', err.message);
+  }
+}, { timezone: 'Etc/UTC' });
+
+// ─── Privacy retention: repeat-signup signals on deleted accounts ───────────
+// The Privacy page promises that a deleted account's email HMAC and signup
+// device id (P17, services/freeBundle.js) are kept 12 months, then removed.
+// One idempotent updateMany (accountDeletion.purgeExpiredDeletedAccountSignals),
+// so every replica may run it. 04:25 UTC, after the thread prune.
+cron.schedule('25 4 * * *', async () => {
+  if (require('mongoose').connection.readyState !== 1) return;
+  try {
+    const r = await require('./services/accountDeletion').purgeExpiredDeletedAccountSignals();
+    if (r.purged > 0) {
+      console.log(`[cron] deleted-account signals: removed from ${r.purged} account(s) deleted on or before ${r.cutoff.toISOString()}`);
+    }
+  } catch (err) {
+    console.error('[cron] deleted-account signal cleanup failed:', err.message);
   }
 }, { timezone: 'Etc/UTC' });
 

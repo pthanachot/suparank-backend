@@ -23,6 +23,7 @@ const User = require('../models/User');
 const OrgMember = require('../models/OrgMember');
 const tierService = require('./tierService');
 const creditService = require('./creditService');
+const freeBundle = require('./freeBundle');
 const { FREE_SAMPLE_POOL_CREDITS } = require('../config/creditRules');
 
 const BOOTSTRAP_MAX_RETRIES = 3;
@@ -41,6 +42,9 @@ async function grantOrgFreeCredits(userId, orgId) {
   try {
     const { tier } = await tierService.getOrgTierConfig(orgId);
     if (!tier || tier === 'free') {
+      // P17: a repeat device or canonical email gets the account without the
+      // Free bundle (no sample; Free allowances read 0). See freeBundle.js.
+      if (await freeBundle.decide(userId)) return;
       await creditService.grantFreeCreditsIfNew(userId, FREE_SAMPLE_POOL_CREDITS);
     }
   } catch (err) {

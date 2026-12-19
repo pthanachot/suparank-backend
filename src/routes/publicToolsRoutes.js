@@ -1,7 +1,9 @@
 /**
  * Public free-tool endpoints (mounted at /api/public/tools in index.js).
  * UNAUTHENTICATED by design — every route must:
- *   - go through publicToolsGuard (honeypot + IP cap + budget kill-switch + cache)
+ *   - go through toolGate (per-tool switch; production needs Turnstile set up),
+ *     requireTurnstile (K8) and publicToolsGuard (honeypot + budget + global
+ *     run cap + IP cap + cache)
  *   - validate input strictly (these routes touch paid provider APIs)
  *   - never read or return tenant data
  *   - log provider spend to AiCostLedger with action = publicToolsService.LEDGER_ACTION
@@ -14,6 +16,9 @@ const router = express.Router();
 const publicToolsService = require('../services/publicToolsService');
 const publicToolsGuard = require('../middleware/publicToolsGuard');
 const publicToolsController = require('../controllers/publicToolsController');
+// K8 (abuse lane): Cloudflare Turnstile on the three paid-call endpoints.
+const { requireTurnstile } = require('../middleware/turnstile');
+const { toolGate, PAUSED_BODY } = publicToolsGuard;
 const {
   validateVisibilityCheck,
   visibilityCacheInput,
@@ -23,25 +28,39 @@ const {
   shareOfVoiceCacheInput,
 } = publicToolsController;
 
-// MASTER KILL SWITCH — the free tools are hidden until launch. Everything
-// under /api/public/tools 404s unless PUBLIC_TOOLS_ENABLED=true is set
-// (read per-request so ops can flip it without a code change; the frontend
-// twin is TOOLS_ENABLED in components/tools/registry.ts).
+// MASTER KILL SWITCH (pricing launch S3: default ON). Everything under
+// /api/public/tools 404s when PUBLIC_TOOLS_ENABLED=off|false|0 (read
+// per-request so ops can flip it without a code change; the frontend twin is
+// NEXT_PUBLIC_TOOLS_ENABLED, components/tools/registry.ts). Per-tool switches:
+// publicToolsService.TOOL_SWITCHES.
 router.use((req, res, next) => {
-  if (process.env.PUBLIC_TOOLS_ENABLED === 'true') return next();
-  return res.status(404).json({ error: 'not found' });
+  if (publicToolsService.toolsEnabled()) return next();
+  return res.status(404).json({ ...PAUSED_BODY });
 });
+
+const ENDPOINTS = ['visibility-check', 'content-brief', 'share-of-voice'];
 
 /**
  * GET /api/public/tools/status
- * Health + degradation state for the tool pages. The frontend polls this on
- * tool-page load: `degraded: true` switches panels to email-capture mode.
- * Returns no spend numbers — those are internal.
+ * Health + degradation state for the tool pages. The frontend reads this on
+ * tool-page load: `degraded: true` (budget used up) or a tool's
+ * `available: false` switches its panel to a paused / come-back-tomorrow
+ * state. Returns no spend numbers and no config detail.
+ *   tools: { [pageSlug]: { available, paused } }
+ *     paused     switched off (env) or, in production, Turnstile not set up
+ *     available  not paused and today's budget and run cap still have room
  */
 router.get('/status', async (req, res, next) => {
   try {
     const degraded = await publicToolsService.budgetExhausted();
-    res.json({ ok: true, degraded });
+    const capped = {};
+    for (const ep of ENDPOINTS) capped[ep] = await publicToolsService.globalCapReached(ep);
+    const tools = {};
+    for (const [id, t] of Object.entries(publicToolsService.TOOL_SWITCHES)) {
+      const { available } = publicToolsService.toolAvailability(id);
+      tools[id] = { available: available && !degraded && !capped[t.endpoint], paused: !available };
+    }
+    res.json({ ok: true, degraded, tools });
   } catch (err) {
     next(err);
   }
@@ -54,6 +73,8 @@ router.get('/status', async (req, res, next) => {
  */
 router.post(
   '/visibility-check',
+  toolGate('visibility-check'),
+  requireTurnstile({ mode: 'tool' }),
   publicToolsGuard({
     toolId: 'visibility-check',
     maxPerDay: 3,
@@ -70,6 +91,8 @@ router.post(
  */
 router.post(
   '/content-brief',
+  toolGate('content-brief'),
+  requireTurnstile({ mode: 'tool' }),
   publicToolsGuard({
     toolId: 'content-brief',
     maxPerDay: 2,
@@ -86,6 +109,8 @@ router.post(
  */
 router.post(
   '/share-of-voice',
+  toolGate('share-of-voice'),
+  requireTurnstile({ mode: 'tool' }),
   publicToolsGuard({
     toolId: 'share-of-voice',
     maxPerDay: 2,

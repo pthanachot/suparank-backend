@@ -4,7 +4,7 @@ const Workspace = require('../models/Workspace');
 const Avatar = require('../models/Avatar');
 const CreditTransaction = require('../models/CreditTransaction');
 const Plan = require('../models/Plan');
-const { isDraftComplete } = require('../services/conformance');
+const { isDraftComplete, countWords: countArticleWords } = require('../services/conformance');
 const AgentUsageLog = require('../models/AgentUsageLog');
 const GenerationSnapshot = require('../models/GenerationSnapshot');
 const { blocksToMarkdown } = require('../services/blocksToMarkdown');
@@ -17,7 +17,7 @@ const imageStorage = require('../services/imageStorage');
 const creditService = require('../services/creditService');
 const { resolveCredits, INLINE_EDIT_PRICE_KEY, inlineEditCredits } = require('../config/creditRules');
 const { inlineReplyProblem, repeatsOnlySurroundings, REPEAT_ONLY_ERROR } = require('../services/inlineEditValidation');
-const { classifyAgentRun, isPlanArticleWrite, resolveAgentRun, commandDeliverable, commandWordsChanged, engineAgentParams, isDraftRun, engineSessionMode } = require('../config/agentBilling');
+const { classifyAgentRun, isPlanArticleWrite, resolveAgentRun, commandDeliverable, commandWordsChanged, engineAgentParams, isDraftRun, engineSessionMode, TYPED_ARTICLE_KINDS, typedRunNeedsKind, TYPED_STUB_WORDS, typedStubNeedsGate } = require('../config/agentBilling');
 // Brand Voice QA (Dec 2026): the voice every editor AI path is given (C1/C2)
 // and the brief-vs-voice conflict check (C7).
 const sessionVoice = require('../services/sessionVoice');
@@ -42,6 +42,7 @@ const UsageTracker = require('../models/UsageTracker');
 const UserUsageTracker = require('../models/UserUsageTracker');
 const costLedger = require('../services/costLedgerService');
 const tierService = require('../services/tierService');
+const freeBundle = require('../services/freeBundle');
 const threadService = require('../services/threadService');
 const { storedCommandReply, withoutEngineVocabulary, runSummaryLine, stoppedRunSummary, unsavedRunLine, TRUNCATED_STOPS, KEPT_EDITS_STOPS } = require('../services/commandRunReply');
 const clientPresenter = require('../services/clientPresenter');
@@ -65,9 +66,10 @@ async function resolvePreset(req) {
 
 // Default writing-engine models per SSE source, used only when the engine's
 // usage event does not tag the serving model. Chat uses the `writer` role,
-// agent uses the `agent` role — both default to gemini-2.5-flash in models.json.
+// agent uses the `agent` role — both default to gemini-3.5-flash-lite in
+// models.json since 2026-12 (gemini-2.5-flash was retired by OpenRouter).
 // Phase 4 (tier-aware presets) will make the engine always tag the real model.
-const WRITING_ENGINE_DEFAULT_MODEL = 'google/gemini-2.5-flash';
+const WRITING_ENGINE_DEFAULT_MODEL = 'google/gemini-3.5-flash-lite';
 // Only used when the engine's image_usage event reports images but no model
 // name (older engine build). The engine normally reports the model it resolved
 // from models.json, so the ledger prices what actually ran instead of drifting
@@ -287,6 +289,12 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
   let passingLongLine = false;
   let inputTokens = 0;
   let outputTokens = 0;
+  // SPEC M7: OpenRouter's own charge per turn (usage.cost on the engine's
+  // usage event). Booked only when EVERY turn of the run reported one, so a
+  // run is never half list-price, half real cost.
+  let usageEvents = 0;
+  let usageCostEvents = 0;
+  let usageCostUsd = 0;
   // QA B04: the LARGEST single-turn input, alongside the sum. Each loop turn
   // re-sends the prompt, tools and document, so the sum grows with the turn
   // count rather than with the message — pricing chat on it pushed almost
@@ -341,6 +349,11 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
   // undercount). Read only this event, so nothing can double-count.
   let images = 0;
   let imageModel = '';
+  // Pricing launch (T5): the engine's `research_usage` events (one per
+  // ResearchTool call: Sonar through OpenRouter, with OpenRouter's reported
+  // cost). Kept apart from `usage` so they never re-price the run's tokens;
+  // persistUsage books each as its own 'research' ledger row. Capped.
+  const research = [];
   // QA B81/B54 (billing precision): the engine's NET verdict for the run
   // (completion.documentChanged compares the final text with the run-start
   // text) and the last full document it streamed. docWrites counts edit
@@ -368,6 +381,10 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
   let runScopeEvent = null;
   // QA R9 4: the command run's outcome (completion.outcome), checked.
   let runOutcomeData = null;
+  // Pricing launch A5: what a typed run's message asked for, as the engine
+  // read it (completion.request: whole | rewrite | narrow | chat_only |
+  // continue | other), or null (an older engine, or not a typed run).
+  let runRequestKind = null;
   // QA R9 4 (review): the engine said how the run ended (a `complete` event).
   let completeSeen = false;
   const absorbed =(ev) => absorbErrors && ev && ev.type === 'error' && !TRUNCATED_STOPS.has(typeof ev.code === 'string' ? ev.code : '') && ev.code !== 'busy';
@@ -441,6 +458,9 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
           }
           if (ev && ev.type === 'complete' && ev.completion && ev.completion.outcome) {
             runOutcomeData = runEndService.sanitizeOutcome(ev.completion.outcome) || runOutcomeData;
+          }
+          if (ev && ev.type === 'complete' && ev.completion && typeof ev.completion.request === 'string') {
+            runRequestKind = ev.completion.request.slice(0, 20); // A5
           }
           if (ev && ev.type === 'complete') completeSeen = true;
           if (ev && ev.type === 'mode_transition' && articleMode && ev.mode !== articleMode) {
@@ -581,6 +601,12 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
               if (typeof usage.model === 'string') imageModel = usage.model;
             } catch { /* malformed payload — leave the count at 0 */ }
           }
+          if (ev && ev.type === 'research_usage' && typeof ev.fullText === 'string' && research.length < 50) {
+            try {
+              const r = JSON.parse(ev.fullText);
+              if (r && typeof r === 'object') research.push(r);
+            } catch { /* malformed payload: no row */ }
+          }
           if (ev && ev.type === 'usage' && ev.usage) {
             // Go emits snake_case (input_tokens/output_tokens) — see
             // writing-engine api.Usage json tags. Accept camelCase too for
@@ -590,6 +616,13 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
             inputTokens += turnIn;
             if (turnIn > maxTurnInputTokens) maxTurnInputTokens = turnIn;
             outputTokens += Number(ev.usage.output_tokens ?? ev.usage.outputTokens) || 0;
+            usageEvents++;
+            const turnCost = Number(ev.usage.cost);
+            // Clamped like the token counts: it is summed into a currency figure.
+            if (Number.isFinite(turnCost) && turnCost > 0 && turnCost < 100) {
+              usageCostEvents++;
+              usageCostUsd += turnCost;
+            }
             // The engine tags the serving model on the usage event; keep the last.
             if (ev.model) model = ev.model;
           } else if (ev && ev.type === 'document_diff') {
@@ -637,7 +670,7 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
       return shown === ev ? rest : Buffer.from(`data: ${JSON.stringify(shown)}`, 'utf8');
     },
     snapshot() {
-      return { inputTokens, outputTokens, maxTurnInputTokens, model, docWrites, stopReason, images, imageModel, documentChanged, refusedEdits, refusedReason, refusalRule, unlinked, editorStopsAtError, voiceReverted };
+      return { inputTokens, outputTokens, maxTurnInputTokens, model, usageCostUsd: usageEvents > 0 && usageCostEvents === usageEvents ? usageCostUsd : undefined, docWrites, stopReason, images, imageModel, research: research.slice(), documentChanged, refusedEdits, refusedReason, refusalRule, unlinked, editorStopsAtError, voiceReverted };
     },
     // QA B54: the last full document the engine streamed (null when it sent none).
     lastDocumentContent() {
@@ -650,6 +683,10 @@ function makeUsageTap({ articleMode, holdsEdits = false, absorbErrors = false } 
     // QA R9 4: the engine's outcome of a command run, or null (older engine).
     outcome() {
       return runOutcomeData;
+    },
+    // Pricing launch A5: the typed run's request kind, or null.
+    requestKind() {
+      return runRequestKind;
     },
     // QA R9 4 (review): did the engine send a `complete` event?
     sawComplete() {
@@ -947,7 +984,7 @@ async function persistUsage(req, content, tap, source, runMeta = {}) {
   // the COGS ledger — a $0 'chat'/'agent' row inflates cogsBy().calls and
   // drags per-call averages. Skipping when nothing measurable was spent
   // restores the exact pre-Wave-0 ledger behavior.
-  if (totals.inputTokens === 0 && totals.outputTokens === 0 && !totals.images) return;
+  if (totals.inputTokens === 0 && totals.outputTokens === 0 && !totals.images && !(totals.research || []).length) return;
 
   // AI cost ledger (Phase 1): our real COGS for this chat/agent turn.
   try {
@@ -956,11 +993,14 @@ async function persistUsage(req, content, tap, source, runMeta = {}) {
     if (orgId) {
       try { tier = (await tierService.getOrgTierConfig(orgId))?.tier || ''; } catch { /* best-effort */ }
     }
-    costLedger.record({
+    if (totals.inputTokens > 0 || totals.outputTokens > 0 || totals.images > 0) costLedger.record({
       action: source, // 'chat' | 'agent'
       model: totals.model || WRITING_ENGINE_DEFAULT_MODEL,
       tokensIn: totals.inputTokens,
       tokensOut: totals.outputTokens,
+      // SPEC M7: OpenRouter's billed cost when every turn reported it
+      // (undefined → registry list price, as before).
+      costUsdOverride: totals.usageCostUsd,
       organizationId: orgId,
       workspaceId: content.workspaceId,
       userId: req?.user?.userId || null,
@@ -1000,6 +1040,16 @@ async function persistUsage(req, content, tap, source, runMeta = {}) {
           runId: runMeta.runId || '',
         },
       });
+    }
+
+    // Pricing launch (T5): each research call of the run is its own row
+    // (action 'research'), never folded into the chat/agent row above.
+    for (const r of totals.research || []) {
+      require('../services/vendorCostLedger').recordResearchUsage(
+        { organizationId: orgId, workspaceId: content.workspaceId, userId: req?.user?.userId || null, tier },
+        r,
+        { metadata: { contentId: content._id?.toString(), source, runId: runMeta.runId || '' } },
+      );
     }
   } catch (e) {
     console.warn('[costLedger] chat/agent skipped:', e.message);
@@ -1105,6 +1155,36 @@ async function clearIncompleteGeneration(content, outcome) {
   }
 }
 
+/**
+ * Pricing launch A5: what a typed freeform message asks for, read by the
+ * writing engine's classifier (POST /api/request-kind). Returns null when the
+ * run is not a typed edit (a command, Auto-write, a plan draft, the kill
+ * switch), else { kind, stub, failed }: kind null when the engine did not
+ * answer in time. Never throws.
+ *
+ * Review (A5 medium): the classifier reads the article the run will start on,
+ * the markdown setupSession pushes from the SERVER's blocks. The client's
+ * `wordCount` (a field PUT may set) is never read. It also reads the session
+ * the run will reuse (setupSession's rule: a warm, not memory-stale entry), so
+ * a Continue is read as the run reads it; with none, the run starts a new
+ * session and so does the reading.
+ */
+async function typedRequestKind(body, runGate, content, draftRun) {
+  if (!typedRunNeedsKind(body, runGate, draftRun)) return null;
+  const article = blocksToMarkdown((content && content.blocks) || []);
+  // Fallback size when the engine does not say (a failed call).
+  const localWords = countArticleWords(article);
+  const warm = content && content._id ? contentSessionMap.get(content._id.toString()) : null;
+  const sessionId = warm && !warm.memoryStale ? warm.sessionId : '';
+  try {
+    const r = await writingEngine.requestKind({ goal: body.goal, article, articleWords: localWords, sessionId });
+    return { kind: r.kind, stub: typeof r.stub === 'boolean' ? r.stub : localWords < TYPED_STUB_WORDS, failed: false };
+  } catch (e) {
+    console.warn(`[agent] request-kind unavailable (run keeps its edit price; a stub is checked against the article limit): ${e && e.message}`);
+    return { kind: null, stub: localWords < TYPED_STUB_WORDS, failed: true };
+  }
+}
+
 async function checkArticleAllowance(req, content) {
   const isFirstGen = !content.articleGeneratedAt;
   const coveredRetry = isCoveredRetry(content);
@@ -1124,10 +1204,13 @@ async function checkArticleAllowance(req, content) {
     || null;
   if (!orgId) return { isFirstGen, slotPending, coveredRetry, blocked: false, quotaCtx: null };
 
-  const { tier, config } = await tierService.getOrgTierConfig(orgId);
+  const { tier, config: orgConfig } = await tierService.getOrgTierConfig(orgId);
+  // P17: a withheld Free bundle has a Free article allowance of 0.
+  const config = tier === 'free' ? await freeBundle.applyToFreeConfig(orgConfig, { req }) : orgConfig;
   const limit = config?.maxArticlesPerMonth;
   const limitType = config?.articleLimitType || 'monthly';
-  const period = tierService.getPeriod(limitType);
+  // Money review: a paid org's monthly article count follows its billing cycle.
+  const period = await tierService.getArticlePeriod(orgId, limitType);
   const isUserLevel = !!(limitType === 'lifetime' && req.user?.userId);
   const quotaCtx = { orgId, userId: req.user?.userId, counterKey: 'articlesCreated', period, isUserLevel };
 
@@ -1138,7 +1221,7 @@ async function checkArticleAllowance(req, content) {
 
   const used = isUserLevel
     ? await UserUsageTracker.getCount(req.user.userId, 'articlesCreated')
-    : await UsageTracker.getCount(orgId, 'articlesCreated', period);
+    : await tierService.getArticleCount(orgId, period);
 
   if (used >= limit) {
     const isFree = tier === 'free';
@@ -1154,18 +1237,31 @@ async function checkArticleAllowance(req, content) {
     if (!isFirstGen) {
       why = isPlanArticleWrite(content)
         ? ' Writing the article from its new outline would use another one.'
-        : ' Regenerating an article uses another one.';
+        // Pricing launch A5: a typed request for the whole article, or a
+        // typed message on an almost empty article (review: it may write one).
+        : req.typedArticleRequest === 'stub'
+          ? ' This article is almost empty, so this message could write the whole article. That uses another one.'
+          : req.typedArticleRequest
+            ? ' Writing or rewriting the whole article uses another one.'
+            : ' Regenerating an article uses another one.';
     }
+    // P17: a withheld Free bundle says why the allowance is 0.
+    const withheld = freeBundle.isWithheldLimit(config, 'maxArticlesPerMonth');
     return {
       isFirstGen,
       slotPending,
       blocked: true,
+      // A5 review: the post-run backstop counts a whole-article run that
+      // slipped past the pre-run check even past the limit.
+      quotaCtx,
       payload: {
-        error: isFree
-          ? `You've used all ${limit} articles included in the free plan.${why} Upgrade to keep writing. Paid plans start at 20 articles per month.`
-          : `You've reached your plan's monthly article limit (${used} of ${limit} used).${why} Your allowance resets next billing cycle, or upgrade for a higher limit.`,
+        error: withheld
+          ? freeBundle.WITHHELD_ERROR
+          : isFree
+            ? `You've used all ${limit} articles included in the free plan.${why} Upgrade to keep writing. ${require('../services/articleQuotaService').paidPlansStartAt()}`
+            : `You've reached your plan's monthly article limit (${used} of ${limit} used).${why} Your allowance resets next billing cycle, or upgrade for a higher limit.`,
         code: 'ARTICLE_LIMIT_REACHED',
-        quota: { used, limit, tier, limitKey: 'maxArticlesPerMonth', limitType },
+        quota: { used, limit, tier, limitKey: 'maxArticlesPerMonth', limitType, ...(withheld ? { freeBundleWithheld: true } : {}) },
         upgradeUrl: '/pricing',
       },
     };
@@ -2892,7 +2988,28 @@ const agent = async (req, res) => {
     // write path hard-blocks past the allowance regardless of credit balance;
     // the finite-pool pricing is only the spoof backstop (AT-2). The slot is
     // consumed at COMPLETION and only if the run actually wrote the document.
-    billingAction = classifyAgentRun(req.body, content);
+    // Pricing launch A5: a typed message that asks for the whole article
+    // ("write the full article", "rewrite the whole article") is an article
+    // run, count-gated like Auto-write. The writing engine's own classifier
+    // reads the message (1.5 s budget); on any failure the run keeps its
+    // ordinary price and the post-run backstop below may still count it.
+    // Only the server's answer is read, never a client field.
+    const typedReading = await typedRequestKind(req.body, runGate, content, draftRun);
+    const typedRun = !!typedReading; // a typed edit, kill switch on (A5 backstop)
+    const typedKind = typedReading ? typedReading.kind : null;
+    billingAction = classifyAgentRun(req.body, content, { requestKind: typedKind });
+    req.typedArticleRequest = TYPED_ARTICLE_KINDS.has(typedKind) && billingAction === 'articleGenerate';
+    if (TYPED_ARTICLE_KINDS.has(typedKind) && billingAction === 'articleGenerate') {
+      console.log(`[agent] typed whole-article request (${typedKind}) billed as an article content=${content.contentNumber}`);
+    }
+    // A5 review: on an almost empty article a typed message the classifier
+    // reads as nothing in particular, or could not read, may still write the
+    // whole article. It keeps its edit price but must pass the article limit
+    // first (fail closed); it counts only if the engine reports a
+    // whole-article run (backstop below).
+    const typedStubGated = billingAction === 'inlineAction' && typedStubNeedsGate(typedReading);
+    if (typedStubGated) req.typedArticleRequest = 'stub';
+    let typedGate = null;
     // SLOT enforcement (review BLOCKER-1): a spoofed mode/commandName can
     // lower the PRICE — an accepted, pool-bounded floor — but must NEVER
     // bypass the article allowance or the plan's one-generation stamp. QA R6
@@ -2903,9 +3020,9 @@ const agent = async (req, res) => {
     // by the article limit; they used to be the outline's article write.
     // Known accepted limits: (a) the allowance check→increment is TOCTOU like
     // the platform-wide requireQuota pattern — two concurrent re-gens can land
-    // used=limit+1 once, then block; (b) typed freeform rewrites bill
-    // inlineAction with no slot (intent is client-declared there) — bounded
-    // by the finite pools.
+    // used=limit+1 once, then block; (b) pricing launch A5: typed freeform
+    // runs that ask for (or write) the whole article are counted by the
+    // engine's reading (above and the backstop after the run).
     const slotGated = billingAction === 'articleGenerate';
     let articleGate = null;
 
@@ -3058,6 +3175,14 @@ const agent = async (req, res) => {
         return res.status(429).json(planWithdrawable ? { ...articleGate.payload, planWithdrawable: true } : articleGate.payload);
       }
     } else {
+      // A5 review: a typed message on a stub that may write the article.
+      if (typedStubGated) {
+        typedGate = await checkArticleAllowance(req, content);
+        if (typedGate.blocked) {
+          console.warn(`[agent] typed message on an almost empty article refused at the article limit content=${content.contentNumber}`);
+          return res.status(429).json(typedGate.payload);
+        }
+      }
       // QA B24 follow-up: a non-article run (freeform rewrite, slash command)
       // can still write a never-counted draft end to end; it must pass the
       // limit, and it counts the slot on completion if it wrote.
@@ -3636,7 +3761,28 @@ const agent = async (req, res) => {
     // lines never say "not charged" alone then (a Free draft costs 0 credits
     // and one of the writer's three articles).
     let articleUsed = null;
-    if (articleGate && wroteDocument && !notReceived) {
+    // Pricing launch A5 backstop: a typed run billed as an edit whose engine
+    // reports a whole-article run (what it did: a Continue that wrote a new
+    // article, a draft on a stub, or a request the pre-run reading missed),
+    // and that wrote, uses an article like Auto-write. Credits cannot be
+    // raised after the run (settlement only refunds), so this counts the
+    // article only. Review (A5 medium): the article was written, so it is
+    // counted even past the limit (the next run is then refused), with an
+    // alert line; a never-counted (pending) draft claims its slot here too.
+    const engineRequest = usageTap.requestKind();
+    if (!articleGate && typedRun && wroteDocument && !notReceived && billingAction === 'inlineAction'
+      && TYPED_ARTICLE_KINDS.has(engineRequest)) {
+      try {
+        const lateGate = typedGate || await checkArticleAllowance(req, content);
+        if (lateGate.blocked) {
+          console.warn(`[agent] ALERT typed whole-article run (${engineRequest}) past the article limit, counted over it content=${content.contentNumber} org=${req.creditContext?.orgId || ''}`);
+        }
+        articleUsed = await commitArticleGeneration(content, lateGate, genOutcome);
+        console.log(`[agent] typed whole-article run (${engineRequest}) counted after the run content=${content.contentNumber}`);
+      } catch (e) {
+        console.error('[article-gate] typed-run backstop failed (non-fatal):', e.message);
+      }
+    } else if (articleGate && wroteDocument && !notReceived) {
       articleUsed = await commitArticleGeneration(content, articleGate, genOutcome);
     } else if (!articleGate && wroteDocument && !notReceived && content.articleQuotaState !== 'pending') {
       // A draft run that is not slot-gated (Continue writing) and finishes
@@ -4304,7 +4450,7 @@ const generateImage = async (req, res) => {
           action: 'image',
           model: isPng
             ? (result.model || 'google/gemini-2.5-flash-image')
-            : (result.model || 'google/gemini-2.5-flash'),
+            : (result.model || WRITING_ENGINE_DEFAULT_MODEL),
           images: isPng ? 1 : undefined,
           tokensIn: isPng ? 0 : (result.usage?.input_tokens || 0),
           tokensOut: isPng ? 0 : (result.usage?.output_tokens || 0),
@@ -4569,6 +4715,12 @@ const inlineEdit = async (req, res) => {
 const AUTOCOMPLETE_TIMEOUT_MS = 5000;
 
 const autocomplete = async (req, res) => {
+  // Pricing launch S5: the backend kill switch (env GHOST_TEXT_ENABLED or
+  // SystemSettings.ghostTextEnabled). An editor that has not re-read
+  // tier-info yet gets "no suggestion", never an error, and no engine call.
+  // `disabled: true` tells the editor to stop asking for this session.
+  if (!systemSettings.isGhostTextEnabled()) return res.json({ completion: '', disabled: true });
+
   // resolveContent runs its OWN indexed Mongo read; on a transient DB error (or
   // a CastError) it REJECTS. This is the highest-QPS AI handler, so an unguarded
   // reject here would both violate the soft-fail contract AND (Express 4 doesn't
@@ -4587,6 +4739,19 @@ const autocomplete = async (req, res) => {
   const { textBefore, textAfter, maxTokens } = req.body || {};
   if (typeof textBefore !== 'string' || textBefore.trim() === '') {
     return res.status(400).json({ error: 'textBefore is required' });
+  }
+
+  // Security review: no free LLM endpoint. An account whose Free bundle was
+  // withheld (repeat device or email) gets no ghost text, and every user has
+  // a daily cap (autocompleteBudget, AUTOCOMPLETE_DAILY_CAP). Both answer
+  // "no suggestion", never an error.
+  try {
+    if (await freeBundle.isWithheld({ req })) return res.json({ completion: '', disabled: true });
+    if (!(await require('../services/autocompleteBudget').consume(req.user?.userId))) {
+      return res.json({ completion: '', limited: true });
+    }
+  } catch (err) {
+    console.warn('[autocomplete] budget check failed (allowed):', err.message);
   }
   // Bound the payload defensively (the engine trims to ~200 words anyway).
   const tb = textBefore.slice(-4000);

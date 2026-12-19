@@ -39,12 +39,12 @@ const ZERO_CREDIT_VARIANTS = Object.freeze([
 // Free has TWO separate meters:
 //  1. Fixed zero-credit bundles (count-gated by tier lifetime limits): article,
 //     audit, keyword lookup, tracker check — deduct 0, never touch the ledger.
-//  2. A one-time 200-credit sample pool (the user_free pool) that funds any
+//  2. A one-time 50-credit sample pool (the user_free pool) that funds any
 //     credit-metered à-la-carte action NOT in the fixed bundle. When exhausted,
 //     those actions 402 → upgrade prompt. Nothing renews.
-// The sample pool is SEEDED in Phase 7 (orgBootstrapService); this constant is
-// the documented default only.
-const FREE_SAMPLE_POOL_CREDITS = 200;
+// The sample pool is SEEDED in Phase 7 (orgBootstrapService) for NEW users.
+// Launch pricing (px/SPEC.md P15): 200 -> 50. Existing balances are untouched.
+const FREE_SAMPLE_POOL_CREDITS = 50;
 
 // ─── Three markup classes (top-up / pack pricing) ────────────
 // Cost-basis classes carried over from v3. Each active action is tagged with one
@@ -113,6 +113,10 @@ function resolveCredits(action, ctx = {}) {
 
   // Zero-credit variants never deduct (stock image search, in-allowance scan…).
   if (ctx.zeroCredit) return 0;
+
+  // Count-only actions (launch pricing P15: articleGenerate) cost 0 credits on
+  // every tier; a count gate meters them instead.
+  if (spec.countOnly) return 0;
 
   // Option B: Free's fixed-bundle core-loop actions deduct 0 (count-gated by the
   // tier's lifetime limits instead — see tierEnforcement + configTiers Phase 5).

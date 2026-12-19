@@ -16,6 +16,21 @@ function smtpConfigured() {
   return present('EMAIL_HOST') && present('EMAIL_USER') && present('EMAIL_PASSWORD');
 }
 
+function stripeCatalogFlags() {
+  try {
+    const catalog = require('../services/billing/priceCatalog');
+    const st = catalog.status();
+    const packs = ['credits-1k', 'credits-3k', 'credits-10k'];
+    return {
+      stripePricesReady: st.ready,
+      stripePricesResolved: st.allResolved,
+      creditPackPricesConfigured: packs.every((k) => Boolean(catalog.priceIdFor(k))),
+    };
+  } catch {
+    return { stripePricesReady: false, stripePricesResolved: false, creditPackPricesConfigured: false };
+  }
+}
+
 function configStatus() {
   const cfsBaseUrlConfigured = present('EXPRESS_INTERNAL_BASE_URL') || present('PUBLIC_BASE_URL');
   return {
@@ -48,7 +63,10 @@ function configStatus() {
     // Webhook signing secrets: without them every event is refused (400).
     stripeWebhookSecretConfigured: present('STRIPE_WEBHOOK_SECRET'),
     connectWebhookSecretConfigured: present('STRIPE_CONNECT_WEBHOOK_SECRET'),
-    creditPackPricesConfigured: present('STRIPE_CREDIT_PACK_SMALL_PRICE_ID') && present('STRIPE_CREDIT_PACK_MEDIUM_PRICE_ID') && present('STRIPE_CREDIT_PACK_LARGE_PRICE_ID'),
+    // v2 price catalog (px/SPEC.md P4): prices resolve at boot by lookup key.
+    // stripePricesResolved is true when every manifest price resolved;
+    // creditPackPricesConfigured when the three packs did.
+    ...stripeCatalogFlags(),
     // Links in emails (tenant hosts fall back to it).
     appUrlConfigured: present('APP_URL') || present('FRONTEND_URL'),
     // QA R9 item 2: mail delivery, and whether an ops alert email has a
@@ -66,6 +84,24 @@ function configStatus() {
     // AI Visits (aiv/SPEC.md D18): false while the kill switch
     // AI_VISITS_INGEST=off makes the public ingest answer 503.
     aiVisitsIngestEnabled: String(process.env.AI_VISITS_INGEST || '').trim().toLowerCase() !== 'off',
+    // AI Tracker Google surfaces (Google AI Overviews, Google AI Mode) read
+    // through DataForSEO: both credentials are needed, else the two engines are
+    // dropped from every scan (aiTrackerScanEngine.getAvailablePlatforms).
+    dataforseoConfigured: present('DATAFORSEO_LOGIN') && present('DATAFORSEO_PASSWORD'),
+    // The Google engines actually run: credentials set and the kill switch
+    // TRACKER_GOOGLE_ENGINES not off / false / 0.
+    trackerGoogleEnginesOn: present('DATAFORSEO_LOGIN') && present('DATAFORSEO_PASSWORD')
+      && !/^(off|false|0)$/i.test(String(process.env.TRACKER_GOOGLE_ENGINES || '').trim()),
+    // P17 (K8): the Turnstile bot check. Unset in production = signup runs
+    // without it and the three paid free tools answer 503 (paused).
+    turnstileConfigured: require('../middleware/turnstile').isTurnstileConfigured(),
+    // Security review: a Cloudflare TEST secret in production counts as not
+    // configured; this says why.
+    turnstileTestSecretInProduction: require('../middleware/turnstile').testSecretInProduction(),
+    // P17 review fix: true when, in the last hour, a signup page built
+    // without NEXT_PUBLIC_TURNSTILE_SITE_KEY sent a signup while the secret
+    // is set (every self-serve signup is refused then). Client-reported hint.
+    turnstileFrontendMismatch: require('../middleware/turnstile').turnstileFrontendMismatchSeen(),
   };
 }
 

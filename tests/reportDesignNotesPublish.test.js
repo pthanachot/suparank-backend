@@ -593,7 +593,7 @@ describe('isDefault and the monthly email plan (H4)', () => {
     const d = (await create({ name: 'Free report', doc: docOf([page('p1', [])]) }, { workspace: free })).body.design;
     const r = await patch(d.id, { version: 1, isDefault: true }, { workspace: free });
     assert.equal(r.statusCode, 403);
-    assert.deepStrictEqual(r.body, { code: 'plan_required', error: 'Monthly emails need a paid plan.', reason: 'no_paid_plan' });
+    assert.deepStrictEqual(r.body, { code: 'plan_required', error: 'Monthly emails need the Agency plan.', reason: 'no_paid_plan' });
     assert.equal((await ReportDesign.findById(d.id).lean()).isDefault, false);
 
     // A default left from a paid past can always be turned off.

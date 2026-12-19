@@ -189,13 +189,15 @@ test('inv5: Free fixed-bundle actions resolve to 0 credits (Option B)', () => {
   assert.deepStrictEqual([...FIXED_BUNDLE_ACTIONS].sort(), ['articleGenerate', 'contentAudit', 'keywordLookup']);
   for (const action of FIXED_BUNDLE_ACTIONS) {
     assert.strictEqual(resolveCredits(action, { tier: 'free' }), 0, `${action} must be 0 for Free`);
-    // …but the SAME action costs the full amount on a paid tier.
-    assert.ok(resolveCredits(action, { tier: 'standard' }) > 0, `${action} must be > 0 for paid`);
+    // …but the SAME action costs the full amount on a paid tier, except a
+    // count-only action (P15: articleGenerate is 0 everywhere, slot-gated).
+    if (action === 'articleGenerate') assert.strictEqual(resolveCredits(action, { tier: 'standard' }), 0, 'article is count-only');
+    else assert.ok(resolveCredits(action, { tier: 'standard' }) > 0, `${action} must be > 0 for paid`);
   }
 });
 
-test('inv5: the one-time Free sample pool is 200 credits, and Free has no monthly pool', () => {
-  assert.strictEqual(FREE_SAMPLE_POOL_CREDITS, 200);
+test('inv5: the one-time Free sample pool is 50 credits (P15), and Free has no monthly pool', () => {
+  assert.strictEqual(FREE_SAMPLE_POOL_CREDITS, 50);
   assert.strictEqual(tier('free').creditsPerMonth, 0, 'Free must have no recurring credit pool');
 });
 
@@ -260,10 +262,10 @@ test('inv8: roadmap credit policy gates map to NO active cost (inert)', () => {
 
 test('per-tier smoke: tier config + preset + representative cost line up', () => {
   const expected = {
-    free: { creditsPerMonth: 0, maxArticlesPerMonth: 3, supportTier: 'docs', preset: 'budget' },
-    standard: { creditsPerMonth: 3000, maxArticlesPerMonth: 20, supportTier: 'email24h', preset: '' },
-    professional: { creditsPerMonth: 10000, maxArticlesPerMonth: 50, supportTier: 'priority12h', preset: '' },
-    agency: { creditsPerMonth: 30000, maxArticlesPerMonth: 300, supportTier: 'slack', preset: '' },
+    free: { creditsPerMonth: 0, maxArticlesPerMonth: 2, supportTier: 'docs', preset: 'budget' },
+    standard: { creditsPerMonth: 2000, maxArticlesPerMonth: 10, supportTier: 'email24h', preset: '' },
+    professional: { creditsPerMonth: 6000, maxArticlesPerMonth: 40, supportTier: 'priority12h', preset: '' },
+    agency: { creditsPerMonth: 15000, maxArticlesPerMonth: 150, supportTier: 'slack', preset: '' },
   };
   for (const [name, exp] of Object.entries(expected)) {
     const cfg = tier(name);
@@ -272,7 +274,7 @@ test('per-tier smoke: tier config + preset + representative cost line up', () =>
     assert.strictEqual(cfg.maxArticlesPerMonth, exp.maxArticlesPerMonth, `${name} maxArticlesPerMonth`);
     assert.strictEqual(cfg.supportTier, exp.supportTier, `${name} supportTier`);
     assert.strictEqual(tierToPreset(name), exp.preset, `${name} preset`);
-    // an article costs 0 on Free (bundle) and 100 on paid.
-    assert.strictEqual(resolveCredits('articleGenerate', { tier: name }), name === 'free' ? 0 : 100, `${name} article cost`);
+    // P15: an article is a count only (0 credits) on every tier.
+    assert.strictEqual(resolveCredits('articleGenerate', { tier: name }), 0, `${name} article cost`);
   }
 });

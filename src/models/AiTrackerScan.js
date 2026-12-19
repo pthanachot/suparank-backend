@@ -19,6 +19,12 @@ const platformResultSchema = new mongoose.Schema({
   sentiment: { type: String, enum: ['positive', 'neutral', 'negative', null], default: null },
   sentimentScore: { type: Number, default: null },
   error: { type: Boolean, default: false },
+  // Google surfaces: the engine ran fine but Google showed no AI Overview / AI
+  // Mode answer for this prompt (a measurement, not a failure). error stays
+  // false (the prompt was delivered); every metric leaves the result out like
+  // an errored one (aiTrackerVisibility.isMeasured). Default false so older
+  // scans read as answered.
+  noAnswer: { type: Boolean, default: false },
   fanoutQueries: { type: [String], default: [] },
   // F11-02: when ChatGPT's Responses API fails and we fall back to Chat
   // Completions (which doesn't expose web_search calls), fanoutQueries is
@@ -62,6 +68,74 @@ const platformResultSchema = new mongoose.Schema({
     }],
     default: undefined,
   },
+  // ── Tracker 2.0 (T4, tracker2-engines lane): where the answer came from ──
+  // All optional and absent on older scans (readers treat a missing `source`
+  // as 'api': every older answer came from an API).
+  // 'app' = what a person sees (ChatGPT / Gemini apps through the DataForSEO
+  // LLM Scraper, Google AI Overviews / AI Mode); 'api' = the vendor API
+  // (Claude, Perplexity, and any ChatGPT / Gemini API fallback answer).
+  source: { type: String, enum: ['app', 'api', null], default: undefined },
+  // dataforseo_llm_scraper | dataforseo_serp | openai_responses | gemini_api | anthropic | perplexity
+  provider: { type: String, default: undefined },
+  // When the vendor produced the answer (the scraper's datetime, else the
+  // time the response came back).
+  answeredAt: { type: Date, default: undefined },
+  // 'scraper' when the app answer failed and the engine's API answered instead.
+  fallbackFrom: { type: String, enum: ['scraper', null], default: undefined },
+  // Compact evidence: the pages the answer cited (max 30, snippet max 300).
+  sources: {
+    type: [{
+      _id: false,
+      url: { type: String, required: true },
+      domain: { type: String, default: null },
+      title: { type: String, default: null },
+      snippet: { type: String, default: null },
+      sourceName: { type: String, default: null },
+      publicationDate: { type: Date, default: null },
+    }],
+    default: undefined,
+  },
+  // ChatGPT app: how many pages it read (search_results), cited or not.
+  searchResultsCount: { type: Number, default: undefined },
+  // ChatGPT app: the brands the app itself marked (title, category).
+  brandEntities: {
+    type: [{ _id: false, title: { type: String, required: true }, category: { type: String, default: null } }],
+    default: undefined,
+  },
+  checkUrl: { type: String, default: undefined },
+  // The scraper's own model name ("gpt-4o", "Fast"); modelVariant stays ours.
+  vendorModel: { type: String, default: undefined },
+  // The DataForSEO market the answer was read in (app and Google answers).
+  market: {
+    type: new mongoose.Schema({
+      locationCode: { type: Number },
+      languageCode: { type: String },
+      label: { type: String },
+    }, { _id: false }),
+    default: undefined,
+  },
+  // Tracker 2.0 (T4): this engine was not asked on this run (not due, e.g.
+  // Claude on a Daily prompt between its weekly asks). The entry is a copy of
+  // the engine's last delivered measurement (services/aiTrackerCarry), its
+  // answer text left in the source scan (`aiResponse` ''). carriedFrom = that
+  // scan and when the engine answered. Never billed, analysed or a change;
+  // dropped after TRACKER_CARRY_MAX_AGE_DAYS. Absent on fresh answers.
+  carried: { type: Boolean, default: undefined },
+  carriedFrom: {
+    type: new mongoose.Schema({
+      scanId: { type: mongoose.Schema.Types.ObjectId, default: null },
+      answeredAt: { type: Date, default: null },
+    }, { _id: false }),
+    default: undefined,
+  },
+  // Tracker 2.0 (T4, review fix): the failed ask will not change on a retry
+  // (a refusal, 401/402/403, a rejected task: err.noRetry). The engine then
+  // waits its full interval instead of a daily retry (aiTrackerCadence).
+  errorNoRetry: { type: Boolean, default: undefined },
+  // Tracker review: a failure from a platform-level condition that clears on
+  // its own (the daily API fallback cap, a DataForSEO account/funds problem).
+  // The pair stays due (aiTrackerCadence.engineStateWrites).
+  errorTransient: { type: Boolean, default: undefined },
 }, { _id: false });
 
 const promptResultSchema = new mongoose.Schema({
@@ -112,6 +186,16 @@ const recordedMetricsSchema = new mongoose.Schema({
   // with (services/aiTrackerVisibility SCORE_VERSION). Absent = version 1
   // (pooled), which readers recompute from the stored answers.
   scoreVersion: { type: Number, default: undefined },
+  // Google surfaces: why `visibility` is null ('subject' = "Not scored", the
+  // brand named only as the subject; 'no_answer' = Google showed no AI answer
+  // for any prompt, nothing to score), and the prompts whose delivered
+  // engines all showed no AI answer. Absent on scans recorded before.
+  notScoredReason: { type: String, enum: ['subject', 'no_answer', null], default: undefined },
+  noAnswerPromptCount: { type: Number, default: undefined },
+  // Tracker 2.0 (T4): the measured answers THIS scan asked for (carried
+  // answers left out), beside answersMeasured (the latest known answers,
+  // carried included): "measured today" vs "latest known".
+  answersFresh: { type: Number, default: undefined },
 }, { _id: false });
 
 const aiTrackerScanSchema = new mongoose.Schema({

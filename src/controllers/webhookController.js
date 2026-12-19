@@ -6,7 +6,7 @@ const Subscription = require('../models/Subscription');
 const UsageTracker = require('../models/UsageTracker');
 const CreditTransaction = require('../models/CreditTransaction');
 const ProcessedWebhookEvent = require('../models/ProcessedWebhookEvent');
-const { invalidateOrgEntitlement, getOrgTierConfig, getTierConfig, LIVE_STATUSES, TERMINAL_STATUSES } = require('../services/tierService');
+const { invalidateOrgEntitlement, getOrgTierConfig, getTierConfig, isUnconvertedTrial, LIVE_STATUSES, TERMINAL_STATUSES } = require('../services/tierService');
 const { applyLocksForOrg } = require('../services/downgradeService');
 const lifecycleService = require('../services/lifecycleService');
 const creditService = require('../services/creditService');
@@ -14,6 +14,14 @@ const trackerScheduleService = require('../services/trackerScheduleService');
 const { getPlanFromPriceId, EXTRA_SEAT_PRICE_SET } = require('../config/stripePrices');
 const { appUrl } = require('../config/appUrl');
 const { getPackById } = require('../config/creditPacks');
+const priceCatalog = require('../services/billing/priceCatalog');
+const trialService = require('../services/billing/trialService');
+const foundingService = require('../services/billing/foundingService');
+const billingPolicy = require('../config/billingPolicy');
+
+// px/SPEC.md P4: how long a webhook waits for the v2 price catalog before it
+// answers 503 (Stripe then retries; nothing is dropped as an unknown price).
+let WEBHOOK_READY_TIMEOUT_MS = 5000;
 const { applyCustomTemplate } = require('./emailPortalController');
 const { sendEmail } = require('../utils/emailService');
 const { getSettings } = require('../services/systemSettingsService');
@@ -168,6 +176,13 @@ const handleWebhook = async (req, res) => {
     return res.status(400).json({ error: 'Webhook signature verification failed' });
   }
 
+  // P4 ready gate: until the price catalog is resolved (or loaded from its
+  // last good map) no event is processed. 503 makes Stripe retry later.
+  if (!(await priceCatalog.waitReady(WEBHOOK_READY_TIMEOUT_MS))) {
+    console.error(`[webhook] price catalog not ready: answering 503 for ${event?.type} ${event?.id || ''}`);
+    return res.status(503).json({ error: 'Billing is starting up. Retry later.' });
+  }
+
   // D31 idempotency: an event already processed is acknowledged and skipped.
   // Recorded only AFTER its handler succeeds (mark-after-success, like the
   // Connect webhook): a handler throw answers 500 unrecorded so Stripe retries.
@@ -204,6 +219,34 @@ const handleWebhook = async (req, res) => {
 
       case 'invoice.payment_failed':
         await handlePaymentFailed(event.data.object, event);
+        break;
+
+      // P14: an async payment method settled after checkout completed.
+      case 'checkout.session.async_payment_succeeded':
+        await handleCheckoutCompleted(event.data.object, event);
+        break;
+
+      // P11: 3 days before a trial ends.
+      case 'customer.subscription.trial_will_end':
+        await handleTrialWillEnd(event.data.object, event);
+        break;
+
+      // P12 / P14: refunds, disputes and Radar early fraud warnings.
+      case 'charge.refunded':
+        await handleChargeRefunded(event.data.object, event);
+        break;
+
+      case 'charge.dispute.created':
+        await handleDisputeCreated(event.data.object, event);
+        break;
+
+      // Money review: a won dispute gives held pack credits back.
+      case 'charge.dispute.closed':
+        await handleDisputeClosed(event.data.object, event);
+        break;
+
+      case 'radar.early_fraud_warning.created':
+        await handleEarlyFraudWarning(event.data.object, event);
         break;
 
       default:
@@ -265,6 +308,62 @@ async function resolveOrgId(metadata) {
   return null;
 }
 
+/**
+ * P13: claim a founding slot for a paying Agency subscription and lock it on
+ * the row. Never throws (a failed claim raises an alert).
+ */
+async function claimFounding({ organizationId, subscriptionId, planPriceId, caseStudyAgreed }) {
+  try {
+    const claim = await foundingService.claimFoundingSlot({
+      organizationId,
+      stripeSubscriptionId: subscriptionId,
+      caseStudyAgreed,
+    });
+    await Subscription.updateOne({ organizationId }, {
+      $set: {
+        foundingLock: {
+          slot: claim.slot,
+          claimedAt: new Date(),
+          lockedUntil: claim.lockedUntil,
+          planPriceId,
+          extraClientPriceId: priceCatalog.priceIdFor('agency-extra-client-monthly'),
+          caseStudyAgreed: Boolean(caseStudyAgreed),
+        },
+      },
+    });
+    try {
+      await stripe.subscriptions.update(subscriptionId, {
+        metadata: { founding_slot: String(claim.slot), founding_lock_until: claim.lockedUntil.toISOString().slice(0, 10) },
+      });
+    } catch (err) {
+      console.error(`[founding] metadata update failed for sub=${subscriptionId}:`, err.message);
+    }
+    if (claim.overflow) billingAlert(organizationId, 'founding_overflow', { slot: claim.slot, subscriptionId });
+    return claim;
+  } catch (err) {
+    billingAlert(organizationId, 'founding_claim_failed', { subscriptionId, message: err.message });
+    return null;
+  }
+}
+
+/**
+ * P13 review fix: a founding slot held by a subscription that never paid
+ * (an unconverted trial) goes back to the pool when it ends. Never throws.
+ */
+async function releaseUnpaidFounding(sub) {
+  if (!sub?.foundingLock?.slot || !isUnconvertedTrial(sub)) return false;
+  try {
+    const FoundingSlot = require('../models/FoundingSlot');
+    await FoundingSlot.deleteOne({ organizationId: sub.organizationId, slot: sub.foundingLock.slot });
+    sub.foundingLock = null;
+    console.log(`[founding] released the slot of unpaid sub=${sub.stripeSubscriptionId} org=${sub.organizationId}`);
+    return true;
+  } catch (err) {
+    console.error(`[founding] release failed for org=${sub.organizationId}:`, err.message);
+    return false;
+  }
+}
+
 // ─── EVENT HANDLERS ───────────────────────────────────────────
 
 async function handleCheckoutCompleted(session, event = null) {
@@ -303,8 +402,15 @@ async function handleCheckoutCompleted(session, event = null) {
   const planId = getPlanFromPriceId(priceId);
 
   if (!planId) {
-    console.error('Unknown price ID from checkout:', priceId);
-    return;
+    // Catalog is ready here (gate in handleWebhook), and it never forgets an
+    // id it resolved once (retired map): a truly unknown price, made outside
+    // the app. Flag it for a human and answer 500 (unrecorded), so Stripe
+    // retries for 3 days and the paid subscription is stored once the price
+    // is mapped, instead of being acknowledged and lost.
+    billingAlert(organizationId, 'unknown_checkout_price', { priceId, subscriptionId });
+    const err = new Error(`unknown checkout price ${priceId} for sub=${subscriptionId}`);
+    err.code = 'UNKNOWN_PRICE';
+    throw err;
   }
 
   const paymentMethod = stripeSub.default_payment_method;
@@ -314,7 +420,7 @@ async function handleCheckoutCompleted(session, event = null) {
   // so reaching this means a race or a session made outside the app. The new,
   // paid subscription is tracked; the old one is flagged for a human, who
   // decides about cancelling or refunding it.
-  const existing = await Subscription.findOne({ organizationId }).select('stripeSubscriptionId status').lean();
+  const existing = await Subscription.findOne({ organizationId }).select('stripeSubscriptionId status foundingLock').lean();
   if (existing?.stripeSubscriptionId && existing.stripeSubscriptionId !== subscriptionId
       && LIVE_STATUSES.includes(existing.status)) {
     billingAlert(organizationId, 'duplicate_live_subscription', {
@@ -336,6 +442,21 @@ async function handleCheckoutCompleted(session, event = null) {
   const switching = Boolean(existing?.stripeSubscriptionId && existing.stripeSubscriptionId !== subscriptionId);
   const orderingUpdate = switching ? { lastStripeEventAt: null } : null;
 
+  // P6: extra-client item bought at checkout (Agency).
+  const clientItem = (stripeSub.items?.data || []).find((it) => priceCatalog.addOnKindForPriceId(it?.price?.id) === 'extra-client');
+  // P11: trial dates.
+  const trialing = checkoutStatus === 'trialing';
+  // A row taken over by a new subscription drops the old one's trial dates
+  // and founding lock (review fix): they belong to that subscription, and an
+  // old unconverted trial would read as "never paid" (tierService).
+  const trialFields = trialing
+    ? {
+      trialStartedAt: parseStripeDate(stripeSub.trial_start) || new Date(),
+      trialEndsAt: parseStripeDate(stripeSub.trial_end) || null,
+      trialConvertedAt: null,
+    }
+    : switching ? { trialStartedAt: null, trialEndsAt: null, trialConvertedAt: null } : {};
+
   await Subscription.findOneAndUpdate(
     { organizationId },
     {
@@ -346,11 +467,19 @@ async function handleCheckoutCompleted(session, event = null) {
         stripeSubscriptionId: subscriptionId,
         planId,
         status: checkoutStatus,
+        ...trialFields,
+        ...(clientItem ? {
+          purchasedExtraClients: clientItem.quantity || 0,
+          stripeExtraClientItemId: clientItem.id,
+          extraClientsUpdatedAt: new Date(),
+        } : {}),
         ...pastDueFields,
         ...(orderingUpdate || {}),
+        ...(switching ? { foundingLock: null } : {}),
         currentPeriodStart: parseStripeDate(subItem?.current_period_start || stripeSub.current_period_start),
         currentPeriodEnd: parseStripeDate(subItem?.current_period_end || stripeSub.current_period_end),
         cancelAtPeriodEnd: stripeSub.cancel_at_period_end,
+        ...(typeof stripeSub.livemode === 'boolean' ? { livemode: stripeSub.livemode } : {}),
         defaultPaymentMethod: paymentMethod?.card
           ? {
               brand: paymentMethod.card.brand,
@@ -363,6 +492,48 @@ async function handleCheckoutCompleted(session, event = null) {
     },
     { upsert: true, new: true }
   );
+
+  // P11: one trial per owner, per org and per card. A card that already had a
+  // trial ends this one at once (Stripe charges it now).
+  if (trialing) {
+    const marked = await trialService.markTrialUsed({ orgId: organizationId, userId: userId || null });
+    const guard = await trialService.guardTrialCard({ stripe, stripeSub, organizationId, userId: userId || null });
+    if (guard.fingerprint) {
+      await Subscription.updateOne({ organizationId }, { $set: { cardFingerprint: guard.fingerprint } });
+    }
+    if (guard.duplicate) {
+      billingAlert(organizationId, 'trial_card_reused', { subscriptionId });
+    }
+    // Security review: one trial per owner, claimed atomically here. Two trial
+    // checkouts for two orgs completed before either webhook both passed the
+    // checkout check; the second one to arrive ends its trial now (charged).
+    if (marked && marked.ownerDuplicate) {
+      if (!guard.ended) {
+        try {
+          await stripe.subscriptions.update(subscriptionId, { trial_end: 'now', proration_behavior: 'none' });
+        } catch (err) {
+          console.error(`[trial] could not end the second trial of an owner sub=${subscriptionId}:`, err.message);
+        }
+      }
+      billingAlert(organizationId, 'trial_owner_reused', { subscriptionId, ownerTrialOrgId: marked.ownerTrialOrgId });
+    }
+  }
+
+  // P13: founding slot claim (Agency, first paid subscription of the org).
+  // Review fix: a slot is claimed by a PAYING subscription only. A trial
+  // checkout defers the claim to the trial conversion (convertTrial reads the
+  // same subscription metadata), so unpaid trials never use up the 50 slots.
+  if (session.metadata?.founding === '1' && planId === 'agency-monthly' && !(existing?.foundingLock?.slot && !switching)) {
+    if (switching && existing?.stripeSubscriptionId) {
+      billingAlert(organizationId, 'founding_refused_previous_subscription', { subscriptionId });
+    } else if (trialing) {
+      console.log(`[founding] org=${organizationId} sub=${subscriptionId}: claim deferred to the trial conversion`);
+    } else {
+      await claimFounding({
+        organizationId, subscriptionId, planPriceId: priceId, caseStudyAgreed: session.metadata?.case_study === '1',
+      });
+    }
+  }
 
   // The tier may have changed: tier, host -> entitlement and brand caches go
   // together, so a tenant host follows the new plan at once (D5).
@@ -384,6 +555,7 @@ async function handleCheckoutCompleted(session, event = null) {
   // monthly grant (rollover 0 for a brand-new subscriber) so the expiry is the
   // monthly rollover window — not the Stripe period end (a year out on annual
   // plans) — and a redelivered checkout event can't re-grant the same month.
+  // P11: a trialing org reads the trial-capped amount (1,000) from the overlay.
   try {
     const { config } = await getOrgTierConfig(organizationId);
     if (config?.creditsPerMonth) {
@@ -428,6 +600,12 @@ async function handleCheckoutCompleted(session, event = null) {
  * STOPS retrying a poisoned event instead of hammering us forever.
  */
 async function fulfillCreditPackPurchase(session) {
+  // P14: grant only once the money is in. An async payment method completes
+  // checkout as 'unpaid' and later sends checkout.session.async_payment_succeeded.
+  if (session.payment_status !== 'paid') {
+    console.log(`[credits] Credit pack session=${session.id} payment_status=${session.payment_status}: not granted yet`);
+    return;
+  }
   const creditPackId = session.metadata?.creditPackId;
   const credits = parseInt(session.metadata?.credits, 10);
   const organizationId = await resolveOrgId(session.metadata);
@@ -454,7 +632,16 @@ async function fulfillCreditPackPurchase(session) {
     organizationId,
     credits,
     `Credit pack: ${label}`,
-    { idempotencyKey: session.id, userId: session.metadata?.userId || null, meta: { creditPackId, credits } }
+    {
+      idempotencyKey: session.id,
+      userId: session.metadata?.userId || null,
+      // paymentIntentId lets charge.refunded find this pack (P14 clawback).
+      meta: {
+        creditPackId,
+        credits,
+        ...(session.payment_intent ? { paymentIntentId: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent.id } : {}),
+      },
+    }
   );
 
   if (result.alreadyFulfilled) {
@@ -481,6 +668,12 @@ async function fulfillCreditPackPurchase(session) {
  */
 function cleanSurface(raw) {
   return typeof raw === 'string' && /^[a-z0-9][a-z0-9-]{0,39}$/.test(raw) ? raw : null;
+}
+
+// Tier order of a planId ('standard-monthly' -> 1), for the unsold-upgrade hold.
+const TIER_RANK = { free: 0, standard: 1, pro: 2, professional: 2, agency: 3 };
+function tierRank(planId) {
+  return TIER_RANK[String(planId || '').split('-')[0]] ?? 0;
 }
 
 async function handleSubscriptionUpdated(stripeSub, event = null) {
@@ -536,6 +729,11 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
       row.stripeSubscriptionId = stripeSub.id;
       row.lastStripeEventAt = null;
       row.canceledAt = undefined;
+      // The old subscription's trial dates and founding lock do not carry over.
+      row.trialStartedAt = null;
+      row.trialEndsAt = null;
+      row.trialConvertedAt = null;
+      row.foundingLock = null;
       if (customerId) row.stripeCustomerId = customerId;
       sub = row;
       repointed = true;
@@ -567,7 +765,14 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
   const prevStatus = sub.status;
   const prevCancelAtPeriodEnd = sub.cancelAtPeriodEnd;
 
-  if (planId) sub.planId = planId;
+  // Money/security review: a plan item moved to a price the app does not sell
+  // (a v4.1 or closed price picked in a Stripe portal or the Dashboard) that
+  // RAISES the tier keeps the previous plan's entitlements and gets no new
+  // credits until a human reviews it (billing alert below). The $99 legacy
+  // Pro or a closed Agency yearly price never buys the launch tiers.
+  const heldUnsoldUpgrade = Boolean(isPlanChange && priceId && !priceCatalog.isSellable(priceId)
+    && tierRank(planId) > tierRank(oldPlanId));
+  if (planId && !heldUnsoldUpgrade) sub.planId = planId;
 
   // Acquisition surface is write-once: fill it if we never captured one (a doc
   // created before this field existed, or by a path without metadata), but never
@@ -585,6 +790,7 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
   sub.currentPeriodStart = parseStripeDate(subItem?.current_period_start || stripeSub.current_period_start);
   sub.currentPeriodEnd = parseStripeDate(subItem?.current_period_end || stripeSub.current_period_end);
   sub.cancelAtPeriodEnd = stripeSub.cancel_at_period_end;
+  if (typeof stripeSub.livemode === 'boolean') sub.livemode = stripeSub.livemode;
 
   if (stripeSub.cancel_at_period_end && !sub.canceledAt) {
     sub.canceledAt = new Date();
@@ -616,6 +822,21 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
     }
   }
 
+  // Review fix (P4): an item whose price the app does not know at all (not
+  // v2, retired or legacy) may be the seat or client line. Never zero what
+  // the customer pays for on a guess: keep the stored numbers and alert.
+  const unknownItems = (stripeSub.items?.data || [])
+    .filter((item) => item?.price?.id && !priceCatalog.isKnownPriceId(item.price.id));
+  let unknownAlerted = false;
+  const alertUnknownItems = () => {
+    if (unknownAlerted) return;
+    unknownAlerted = true;
+    billingAlert(sub.organizationId, 'unknown_subscription_item', {
+      subscriptionId: stripeSub.id,
+      items: unknownItems.map((it) => ({ id: it.id, priceId: it.price.id, quantity: it.quantity || 0 })),
+    });
+  };
+
   // Sync extra seats from Stripe subscription items.
   // Skip if a direct update via updateExtraSeats happened within the last 30s
   // to prevent stale webhook events from overwriting the correct value.
@@ -630,12 +851,42 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
     if (seatItem) {
       sub.purchasedExtraSeats = seatItem.quantity || 0;
       sub.stripeExtraSeatItemId = seatItem.id;
+    } else if (sub.purchasedExtraSeats > 0 && unknownItems.length) {
+      alertUnknownItems();
     } else if (sub.purchasedExtraSeats > 0) {
       // Extra seat item was removed externally (e.g. from Stripe Dashboard)
       sub.purchasedExtraSeats = 0;
       sub.stripeExtraSeatItemId = null;
     }
   }
+
+  // P6: sync extra clients from the items, with its own 30-second guard
+  // against a stale event right after a direct update (updateExtraClients).
+  const recentClientUpdate =
+    sub.extraClientsUpdatedAt && Date.now() - new Date(sub.extraClientsUpdatedAt).getTime() < 30_000;
+  if (!recentClientUpdate) {
+    const clientItem = (stripeSub.items?.data || []).find((item) => priceCatalog.addOnKindForPriceId(item.price?.id) === 'extra-client');
+    if (clientItem) {
+      sub.purchasedExtraClients = clientItem.quantity || 0;
+      sub.stripeExtraClientItemId = clientItem.id;
+    } else if (((sub.purchasedExtraClients || 0) > 0 || sub.stripeExtraClientItemId) && unknownItems.length) {
+      alertUnknownItems();
+    } else if ((sub.purchasedExtraClients || 0) > 0 || sub.stripeExtraClientItemId) {
+      sub.purchasedExtraClients = 0;
+      sub.stripeExtraClientItemId = null;
+    }
+  }
+
+  // P11: trial dates, and the trial -> active conversion.
+  if (stripeSub.status === 'trialing') {
+    if (stripeSub.trial_start && !sub.trialStartedAt) sub.trialStartedAt = parseStripeDate(stripeSub.trial_start);
+    if (stripeSub.trial_end) sub.trialEndsAt = parseStripeDate(stripeSub.trial_end);
+  }
+  // A trial whose first charge failed (past_due, incomplete) converts when
+  // Stripe finally collects: the first payment is what converts it.
+  const converted = !repointed && stripeSub.status === 'active' && !sub.trialConvertedAt
+    && (prevStatus === 'trialing' || (prevStatus !== 'active' && isUnconvertedTrial(sub)));
+  if (converted) sub.trialConvertedAt = new Date();
 
   try {
     await sub.save();
@@ -644,6 +895,7 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
     throw err;
   }
   invalidateOrgEntitlement(sub.organizationId);
+  if (converted && sub.organizationId) await convertTrial(sub, stripeSub, subItem);
   // Re-evaluate resource locks for the new tier (locks on downgrade, unlocks on
   // upgrade). D4: active -> past_due resolves to the same paid tier, so this
   // changes nothing during dunning.
@@ -670,8 +922,28 @@ async function handleSubscriptionUpdated(stripeSub, event = null) {
     }
   }
 
-  // Handle credit pro-rating on plan change
-  if (isPlanChange && sub.organizationId) {
+  // P10 review fix: the app sells plan changes in-app only, on v2 prices. A
+  // plan item that moved to a price the app does not sell (a v4.1 price
+  // picked in a Stripe portal or the Dashboard) is flagged for a human.
+  if (isPlanChange && sub.organizationId && priceId && !priceCatalog.isSellable(priceId)) {
+    billingAlert(sub.organizationId, 'plan_change_to_unsold_price', {
+      subscriptionId: stripeSub.id, from: oldPlanId, to: planId, priceId,
+      held: heldUnsoldUpgrade,
+    });
+  }
+
+  // A plan change Stripe applied without collecting (allow_incomplete from
+  // outside the app: the subscription is past_due or incomplete) grants no
+  // credits for the new plan. In-app changes are applied only once paid.
+  const planChangePaid = ['active', 'trialing'].includes(stripeSub.status);
+  if (isPlanChange && sub.organizationId && !planChangePaid) {
+    billingAlert(sub.organizationId, 'plan_change_unpaid', {
+      subscriptionId: stripeSub.id, from: oldPlanId, to: planId, status: stripeSub.status,
+    });
+  }
+
+  // Handle credit pro-rating on plan change (never for a held unsold upgrade)
+  if (isPlanChange && sub.organizationId && planChangePaid && !heldUnsoldUpgrade) {
     try {
       await creditService.expireSubscriptionCredits(sub.organizationId);
 
@@ -740,6 +1012,10 @@ async function handleSubscriptionDeleted(stripeSub, event = null) {
   sub.canceledAt = sub.canceledAt || new Date();
   sub.purchasedExtraSeats = 0;
   sub.stripeExtraSeatItemId = null;
+  sub.purchasedExtraClients = 0;
+  sub.stripeExtraClientItemId = null;
+  // P13: a never-paid subscription gives its founding slot back.
+  await releaseUnpaidFounding(sub);
   await sub.save();
 
   invalidateOrgEntitlement(sub.organizationId);
@@ -841,6 +1117,9 @@ async function handlePaymentSucceeded(invoice) {
     invoiceUrl: invoice.hosted_invoice_url || null,
     pdfUrl: invoice.invoice_pdf || null,
     date: parseStripeDate(invoice.created),
+    // P12: what a refund and charge.refunded need.
+    paymentIntentId: (invoice.amount_paid || 0) > 0 ? await invoicePaymentIntentId(invoice) : null,
+    billingReason: invoice.billing_reason || null,
   });
   await sub.save();
 
@@ -954,6 +1233,420 @@ async function handlePaymentFailed(invoice, event = null) {
   console.log(`Payment failed: sub=${subscriptionId}`);
 }
 
+// ─── LAUNCH PRICING HANDLERS (px/SPEC.md P11-P14) ───────────
+
+/**
+ * The PaymentIntent of a paid invoice. Basil and later API versions moved it
+ * from invoice.payment_intent to invoice.payments[].payment.payment_intent;
+ * when neither is on the payload the invoice is read once with its payments.
+ */
+async function invoicePaymentIntentId(invoice) {
+  const pick = (inv) => {
+    const direct = inv?.payment_intent;
+    if (direct) return typeof direct === 'string' ? direct : direct.id || null;
+    for (const p of inv?.payments?.data || []) {
+      const pi = p?.payment?.payment_intent;
+      if (pi) return typeof pi === 'string' ? pi : pi.id || null;
+    }
+    return null;
+  };
+  const found = pick(invoice);
+  if (found || !invoice?.id) return found;
+  try {
+    if (!stripe.invoices?.retrieve) return null;
+    return pick(await stripe.invoices.retrieve(invoice.id, { expand: ['payments'] }));
+  } catch (err) {
+    console.error(`[webhook] could not read the payment of invoice=${invoice.id}:`, err.message);
+    return null;
+  }
+}
+
+/**
+ * P11 trial -> active: swap the capped trial credits for the full month on the
+ * new billing anchor, and reset this month's article counter so the trial's
+ * articles do not count against the first paid month (D22). Never throws.
+ */
+async function convertTrial(sub, stripeSub, subItem) {
+  const orgId = sub.organizationId;
+  try {
+    await creditService.expireSubscriptionCredits(orgId);
+    // The trial grant is REPLACED, not rolled over: clear the cycle guard so
+    // the full month lands even when the trial grant sits inside the new cycle
+    // (the cycle key it stamps blocks a second grant from then on).
+    await require('../models/Credit').updateOne({ organizationId: orgId }, { $set: { lastResetAt: null, creditPeriodKey: null } });
+    const { config } = await getOrgTierConfig(orgId);
+    if (config?.creditsPerMonth) {
+      const anchor = creditService.resolveBillingAnchor(
+        parseStripeDate(subItem?.current_period_start || stripeSub.current_period_start),
+        parseStripeDate(subItem?.current_period_end || stripeSub.current_period_end),
+      );
+      const r = await creditService.grantMonthlyCreditsIfDue(orgId, config.creditsPerMonth, { anchor });
+      console.log(`[credits] Trial conversion grant org=${orgId}: ${r.granted ? r.amount : r.reason}`);
+    }
+  } catch (err) {
+    console.error(`[credits] Trial conversion grant failed for org=${orgId}:`, err.message);
+  }
+  try {
+    // Money review: the paid article counter follows the billing cycle, so
+    // the first paid cycle (anchored on the conversion) starts on a fresh key
+    // and a late-month conversion no longer gets a second allowance on the
+    // 1st. Zero both that key and the calendar month (rows counted before
+    // the cycle keys, read during the release month; see tierService).
+    const now = new Date();
+    const calendar = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const cycle = await require('../services/tierService').getArticlePeriod(orgId, 'monthly', now);
+    for (const period of new Set([calendar, cycle])) {
+      await UsageTracker.updateOne({ organizationId: orgId, period }, { $set: { articlesCreated: 0 } });
+    }
+  } catch (err) {
+    console.error(`[usage] Trial conversion article reset failed for org=${orgId}:`, err.message);
+  }
+  // P13: a founding claim deferred at the trial checkout lands now, with the
+  // first payment (same subscription metadata as the checkout).
+  if (stripeSub.metadata?.founding === '1' && sub.planId === 'agency-monthly' && !sub.foundingLock?.slot) {
+    await claimFounding({
+      organizationId: orgId,
+      subscriptionId: stripeSub.id,
+      planPriceId: subItem?.price?.id || null,
+      caseStudyAgreed: stripeSub.metadata?.case_study === '1',
+    });
+  }
+  applyLocksForOrg(orgId).catch((err) =>
+    console.error(`[downgradeService] trial conversion lock error for org=${orgId}:`, err.message)
+  );
+  auditService.record({
+    organizationId: orgId,
+    userId: null,
+    actorEmail: 'stripe',
+    action: 'billing.trial_converted',
+    resourceId: stripeSub.id,
+    meta: { planId: sub.planId },
+  });
+}
+
+/** customer.subscription.trial_will_end: tell the owner the card is charged soon. */
+async function handleTrialWillEnd(stripeSub) {
+  const sub = await Subscription.findOne({ stripeSubscriptionId: stripeSub.id });
+  if (!sub?.organizationId) return;
+  const endsAt = parseStripeDate(stripeSub.trial_end) || sub.trialEndsAt;
+  if (!endsAt) return;
+  if (sub.trialEndingNotifiedFor && new Date(sub.trialEndingNotifiedFor).getTime() === endsAt.getTime()) return;
+  let cents = 0;
+  for (const it of stripeSub.items?.data || []) cents += (it?.price?.unit_amount || 0) * (it?.quantity || 1);
+  await notifyOrgOwner(sub.organizationId, 'trial_ending', {
+    planName: formatPlanName(sub.planId),
+    endDate: formatEmailDate(endsAt),
+    amount: `$${(cents / 100).toFixed(2)} ${(stripeSub.currency || 'usd').toUpperCase()}`,
+    billingUrl: `${appUrl()}/settings/billing`,
+  });
+  sub.trialEndingNotifiedFor = endsAt;
+  if (!sub.trialEndsAt) sub.trialEndsAt = endsAt;
+  await sub.save();
+}
+
+function idOf(x) {
+  if (!x) return null;
+  return typeof x === 'string' ? x : x.id || null;
+}
+
+/**
+ * P14: claw back the UNSPENT part of a refunded credit pack (never more than
+ * the general balance). Idempotent per (charge, refunded amount) through the
+ * unique metadata.stripeSessionId index. Returns true when the charge was a pack.
+ */
+async function clawBackPack(charge) {
+  const piId = idOf(charge.payment_intent);
+  if (!piId) return false;
+  const purchase = await CreditTransaction.findOne({ type: 'purchase', 'metadata.paymentIntentId': piId }).lean();
+  if (!purchase) return false;
+  const orgId = purchase.organizationId;
+  const packCredits = Number(purchase.metadata?.credits || purchase.amount) || 0;
+  const amount = Number(charge.amount) || 0;
+  const refunded = Number(charge.amount_refunded) || 0;
+  const fraction = amount > 0 ? Math.min(1, refunded / amount) : 1;
+  const already = await CreditTransaction.aggregate([
+    { $match: { organizationId: orgId, type: 'adjustment', 'metadata.packRefundOf': piId } },
+    { $group: { _id: null, total: { $sum: '$amount' } } },
+  ]);
+  const clawedSoFar = Math.abs(already[0]?.total || 0);
+  const target = Math.floor(packCredits * fraction);
+  const want = Math.max(0, target - clawedSoFar);
+
+  const Credit = require('../models/Credit');
+  const credit = await Credit.findOne({ organizationId: orgId }).select('generalCredits').lean();
+  const take = Math.min(want, Math.max(0, credit?.generalCredits || 0));
+  const key = `pack_refund:${charge.id}:${refunded}`;
+  if (take > 0) {
+    const mongoose = require('mongoose');
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        const updated = await Credit.findOneAndUpdate(
+          { organizationId: orgId, generalCredits: { $gte: take } },
+          { $inc: { generalCredits: -take } },
+          { new: true, session }
+        );
+        if (!updated) throw Object.assign(new Error('balance moved'), { code: 'BALANCE_MOVED' });
+        await CreditTransaction.create([{
+          organizationId: orgId,
+          type: 'adjustment',
+          amount: -take,
+          pool: 'general',
+          description: 'Credit pack refunded: unspent credits removed',
+          metadata: { stripeSessionId: key, packRefundOf: piId, chargeId: charge.id, refundedCents: refunded },
+          balanceAfter: updated.generalCredits,
+          status: 'confirmed',
+        }], { session });
+      });
+    } catch (err) {
+      if (!require('../utils/mongoErrors').isDuplicateKeyError(err)) throw err;
+    } finally {
+      session.endSession();
+    }
+  }
+  auditService.record({
+    organizationId: orgId,
+    userId: null,
+    actorEmail: 'stripe',
+    action: 'billing.credit_pack_refunded',
+    resourceId: charge.id,
+    meta: { paymentIntentId: piId, packCredits, clawedBack: take, wanted: want },
+  });
+  if (take < want) billingAlert(orgId, 'pack_refund_credits_spent', { paymentIntentId: piId, wanted: want, clawedBack: take });
+  return true;
+}
+
+/** charge.refunded: a pack clawback, or mark the subscription invoice refunded. */
+async function handleChargeRefunded(charge) {
+  if (await clawBackPack(charge)) return;
+  const customerId = idOf(charge.customer);
+  const piId = idOf(charge.payment_intent);
+  const sub = customerId ? await Subscription.findOne({ stripeCustomerId: customerId }) : null;
+  if (!sub) {
+    console.log(`[webhook] charge.refunded ${charge.id}: no platform subscription for customer ${customerId}`);
+    return;
+  }
+  const row = (sub.paymentHistory || []).find((p) => (piId && p.paymentIntentId === piId) || p.chargeId === charge.id);
+  const refundedUsd = (Number(charge.amount_refunded) || 0) / 100;
+  if (row) {
+    row.chargeId = charge.id;
+    row.amountRefunded = refundedUsd;
+    if (charge.refunded || refundedUsd >= (Number(row.amount) || 0)) row.status = 'refunded';
+  } else {
+    billingAlert(sub.organizationId, 'refund_unmatched', { chargeId: charge.id, paymentIntentId: piId, refundedUsd });
+  }
+  // Review fix: Charge.refunds is not on webhook payloads with this API
+  // version (includable, never expanded in events), so the refunds are listed
+  // by charge. Every refund not recorded yet is added (Dashboard, Radar, us).
+  for (const refund of await refundsOfCharge(charge)) {
+    if (!refund?.id || (sub.refunds || []).some((r) => r.refundId === refund.id)) continue;
+    if (refund.status && !['succeeded', 'pending'].includes(refund.status)) continue;
+    sub.refunds.push({
+      refundId: refund.id,
+      invoiceId: row?.invoiceId || null,
+      paymentIntentId: piId,
+      amount: (Number(refund.amount) || 0) / 100,
+      currency: (refund.currency || charge.currency || 'usd').toUpperCase(),
+      reason: refund.metadata?.suparank_reason || 'stripe',
+    });
+  }
+  await sub.save();
+}
+
+/** The refunds of a charge: listed from Stripe, else whatever the payload holds. */
+async function refundsOfCharge(charge) {
+  const inline = charge?.refunds?.data || [];
+  if (!charge?.id || !stripe.refunds?.list) return inline;
+  try {
+    const out = [];
+    const listed = stripe.refunds.list({ charge: charge.id, limit: 100 });
+    if (listed && typeof listed[Symbol.asyncIterator] === 'function') {
+      for await (const r of listed) out.push(r); // auto-pagination
+    } else {
+      out.push(...((await listed)?.data || []));
+    }
+    return out.length ? out : inline;
+  } catch (err) {
+    console.error(`[webhook] could not list the refunds of charge=${charge.id}:`, err.message);
+    return inline;
+  }
+}
+
+/**
+ * Money review: move unspent credits of a pack between the general balance and
+ * a dispute hold, in one transaction with its ledger row. `amount` < 0 holds,
+ * > 0 gives back. Idempotent through the unique metadata.stripeSessionId.
+ * Returns the credits moved (absolute).
+ */
+async function movePackDisputeCredits({ orgId, piId, disputeId, chargeId, amount, key, description }) {
+  if (!amount) return 0;
+  const Credit = require('../models/Credit');
+  const mongoose = require('mongoose');
+  const session = await mongoose.startSession();
+  try {
+    await session.withTransaction(async () => {
+      const filter = amount < 0
+        ? { organizationId: orgId, generalCredits: { $gte: -amount } }
+        : { organizationId: orgId };
+      const updated = await Credit.findOneAndUpdate(filter, { $inc: { generalCredits: amount } }, { new: true, session });
+      if (!updated) throw Object.assign(new Error('balance moved'), { code: 'BALANCE_MOVED' });
+      await CreditTransaction.create([{
+        organizationId: orgId,
+        type: 'adjustment',
+        amount,
+        pool: 'general',
+        description,
+        metadata: { stripeSessionId: key, packRefundOf: piId, packDisputeOf: disputeId, chargeId },
+        balanceAfter: updated.generalCredits,
+        status: 'confirmed',
+      }], { session });
+    });
+    return Math.abs(amount);
+  } catch (err) {
+    if (require('../utils/mongoErrors').isDuplicateKeyError(err)) return 0;
+    throw err;
+  } finally {
+    session.endSession();
+  }
+}
+
+/**
+ * Money review: a disputed credit-pack charge holds the pack's unspent
+ * credits (like a refund clawback, fraction 1) until the dispute closes; a
+ * won dispute gives them back (handleDisputeClosed). Returns true for a pack.
+ */
+async function holdDisputedPack(dispute, charge) {
+  const piId = idOf(charge?.payment_intent);
+  if (!piId) return false;
+  const purchase = await CreditTransaction.findOne({ type: 'purchase', 'metadata.paymentIntentId': piId }).lean();
+  if (!purchase) return false;
+  const orgId = purchase.organizationId;
+  const packCredits = Number(purchase.metadata?.credits || purchase.amount) || 0;
+  const already = await CreditTransaction.aggregate([
+    { $match: { organizationId: orgId, type: 'adjustment', 'metadata.packRefundOf': piId } },
+    { $group: { _id: null, total: { $sum: '$amount' } } },
+  ]);
+  const want = Math.max(0, packCredits - Math.abs(Math.min(0, already[0]?.total || 0)));
+  const Credit = require('../models/Credit');
+  const credit = await Credit.findOne({ organizationId: orgId }).select('generalCredits').lean();
+  const take = Math.min(want, Math.max(0, credit?.generalCredits || 0));
+  const held = await movePackDisputeCredits({
+    orgId, piId, disputeId: dispute.id, chargeId: charge.id, amount: -take,
+    key: `pack_dispute:${dispute.id}`, description: 'Credit pack disputed: unspent credits held',
+  });
+  auditService.record({
+    organizationId: orgId,
+    userId: null,
+    actorEmail: 'stripe',
+    action: 'billing.credit_pack_disputed',
+    resourceId: charge.id,
+    meta: { paymentIntentId: piId, disputeId: dispute.id, packCredits, held, wanted: want },
+  });
+  if (held < want) billingAlert(orgId, 'pack_dispute_credits_spent', { paymentIntentId: piId, disputeId: dispute.id, wanted: want, held });
+  return true;
+}
+
+/** charge.dispute.closed: a won dispute gives held pack credits back and lifts the flag. */
+async function handleDisputeClosed(dispute) {
+  const won = dispute.status === 'won' || dispute.status === 'warning_closed';
+  const holds = await CreditTransaction.find({ type: 'adjustment', 'metadata.packDisputeOf': dispute.id })
+    .select('organizationId amount metadata').lean();
+  if (won && holds.length) {
+    const orgId = holds[0].organizationId;
+    const net = holds.reduce((n, h) => n + (Number(h.amount) || 0), 0);
+    if (net < 0) {
+      await movePackDisputeCredits({
+        orgId, piId: holds[0].metadata?.packRefundOf || null, disputeId: dispute.id, chargeId: holds[0].metadata?.chargeId || null,
+        amount: -net, key: `pack_dispute_won:${dispute.id}`, description: 'Credit pack dispute won: credits returned',
+      });
+    }
+  }
+  let customerId = null;
+  try {
+    const chargeId = idOf(dispute.charge);
+    const charge = chargeId && stripe.charges?.retrieve ? await stripe.charges.retrieve(chargeId) : null;
+    customerId = idOf(charge?.customer);
+  } catch (err) {
+    console.error(`[webhook] dispute ${dispute.id}: charge read failed:`, err.message);
+  }
+  const sub = customerId ? await Subscription.findOne({ stripeCustomerId: customerId }) : null;
+  billingAlert(sub?.organizationId || holds[0]?.organizationId || null, 'dispute_closed', {
+    disputeId: dispute.id, status: dispute.status, customerId, packCreditsReturned: won && holds.length > 0,
+  });
+  if (sub && won && sub.riskFlag === 'dispute') {
+    sub.riskFlag = null;
+    sub.disputedAt = null;
+    await sub.save();
+    invalidateOrgEntitlement(sub.organizationId);
+  }
+}
+
+/** charge.dispute.created: flag the account, alert, hold new paid add-ons. */
+async function handleDisputeCreated(dispute) {
+  let customerId = null;
+  let charge = null;
+  try {
+    const chargeId = idOf(dispute.charge);
+    charge = chargeId && stripe.charges?.retrieve ? await stripe.charges.retrieve(chargeId) : null;
+    customerId = idOf(charge?.customer);
+  } catch (err) {
+    console.error(`[webhook] dispute ${dispute.id}: charge read failed:`, err.message);
+  }
+  // A disputed credit pack: its unspent credits are held until the dispute closes.
+  if (charge) {
+    try {
+      await holdDisputedPack(dispute, charge);
+    } catch (err) {
+      console.error(`[webhook] dispute ${dispute.id}: pack hold failed:`, err.message);
+      billingAlert(null, 'pack_dispute_hold_failed', { disputeId: dispute.id, message: err.message });
+    }
+  }
+  const sub = customerId ? await Subscription.findOne({ stripeCustomerId: customerId }) : null;
+  billingAlert(sub?.organizationId || null, 'dispute_created', {
+    disputeId: dispute.id, amount: dispute.amount, reason: dispute.reason, customerId,
+  });
+  if (!sub) return;
+  sub.disputedAt = sub.disputedAt || new Date();
+  sub.riskFlag = 'dispute';
+  await sub.save();
+  invalidateOrgEntitlement(sub.organizationId);
+}
+
+/**
+ * radar.early_fraud_warning.created: refund the charge in full and cancel the
+ * subscription at once (Stripe's recommendation: a refund avoids the dispute).
+ */
+async function handleEarlyFraudWarning(efw) {
+  const chargeId = idOf(efw.charge);
+  let charge = null;
+  try {
+    charge = chargeId && stripe.charges?.retrieve ? await stripe.charges.retrieve(chargeId) : null;
+  } catch (err) {
+    console.error(`[webhook] EFW ${efw.id}: charge read failed:`, err.message);
+  }
+  const customerId = idOf(charge?.customer);
+  const sub = customerId ? await Subscription.findOne({ stripeCustomerId: customerId }) : null;
+  billingAlert(sub?.organizationId || null, 'early_fraud_warning', { efwId: efw.id, chargeId, customerId });
+
+  if (chargeId && !(charge && charge.refunded)) {
+    await stripe.refunds.create(
+      { charge: chargeId, reason: 'fraudulent', metadata: { suparank_reason: 'early_fraud_warning' } },
+      { idempotencyKey: `efw-refund-${efw.id}` }
+    );
+  }
+  if (sub?.stripeSubscriptionId && LIVE_STATUSES.includes(sub.status)) {
+    try {
+      await stripe.subscriptions.cancel(sub.stripeSubscriptionId, { prorate: false });
+    } catch (err) {
+      if (!(err?.code === 'resource_missing' || err?.statusCode === 404)) throw err;
+    }
+  }
+  if (sub) {
+    sub.riskFlag = 'early_fraud_warning';
+    await sub.save();
+  }
+}
+
 module.exports = {
   handleWebhook,
   handleCheckoutCompleted,
@@ -961,8 +1654,15 @@ module.exports = {
   // exported for tests
   handleSubscriptionUpdated,
   handleSubscriptionDeleted,
+  handleDisputeClosed,
   handlePaymentFailed,
   handlePaymentSucceeded,
+  handleTrialWillEnd,
+  handleChargeRefunded,
+  handleDisputeCreated,
+  handleEarlyFraudWarning,
   invoiceSubscriptionId,
+  invoicePaymentIntentId,
   _stripe: stripe,
+  _setReadyWaitMs: (ms) => { WEBHOOK_READY_TIMEOUT_MS = ms; },
 };

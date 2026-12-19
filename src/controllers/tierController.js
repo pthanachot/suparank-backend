@@ -9,7 +9,9 @@ const Credit = require('../models/Credit');
 const UserCredit = require('../models/UserCredit');
 const UserUsageTracker = require('../models/UserUsageTracker');
 const tierService = require('../services/tierService');
+const freeBundle = require('../services/freeBundle');
 const seatService = require('../services/seatService');
+const trackerPromptCapacity = require('../services/trackerPromptCapacity');
 const systemSettings = require('../services/systemSettingsService');
 const Site = require('../models/Site');
 const Sitemap = require('../models/Sitemap');
@@ -22,7 +24,9 @@ const { pinnedOrgId, refuseOutsidePin } = require('../utils/orgPin');
 // marketing name and the white-label / SaaS switches say what the agency buys
 // from SupaRank and for how much. The remaining limits stay: the app gates
 // features on them for every role.
-const REDACTED_CONFIG_FIELDS = ['monthlyPrice', 'yearlyPrice', 'extraSeatPrice', 'displayName', 'custom', 'description', 'stripePriceIds'];
+// Launch pricing: the extra-client price and the effective overlay (add-ons,
+// trial) are the agency's SupaRank deal too (px/SPEC.md K2).
+const REDACTED_CONFIG_FIELDS = ['monthlyPrice', 'yearlyPrice', 'extraSeatPrice', 'extraClientPrice', 'displayName', 'custom', 'description', 'stripePriceIds', 'effective'];
 
 function redactConfig(config) {
   if (!config) return config;
@@ -191,8 +195,23 @@ const getTierInfo = async (req, res) => {
     // raw extraSeats count, which would mis-render as a finite cap.
     const seatsLimit = config.maxSeats != null ? config.maxSeats + extraSeats : null;
 
+    // Money review: a paid org's monthly article count follows its billing
+    // cycle, the same key the article gates read (tierService.getArticlePeriod).
+    const articlesEntry = usageEntry('articlesCreated', 'maxArticlesPerMonth', 'articleLimitType');
+    if (articlesEntry.limitType !== 'lifetime') {
+      try {
+        const articlePeriod = await tierService.getArticlePeriod(orgId, 'monthly', now);
+        if (tierService.isCyclePeriod(articlePeriod)) {
+          articlesEntry.used = await tierService.getArticleCount(orgId, articlePeriod);
+          articlesEntry.period = articlePeriod;
+        }
+      } catch (err) {
+        console.error('[tier-info] article cycle usage failed (calendar month shown):', err.message);
+      }
+    }
+
     const usage = {
-      articlesCreated: usageEntry('articlesCreated', 'maxArticlesPerMonth', 'articleLimitType'),
+      articlesCreated: articlesEntry,
       keywordSearches: usageEntry('keywordSearches', 'maxKeywordLookupsPerMonth', 'keywordLimitType'),
       auditsRun: usageEntry('auditsRun', 'maxAuditsPerMonth', 'auditLimitType'),
       aiTrackerPromptsCreated: usageEntry('aiTrackerPromptsCreated', 'maxAiTrackerPromptsPerMonth', 'aiTrackerPromptLimitType'),
@@ -210,6 +229,20 @@ const getTierInfo = async (req, res) => {
       sites: { used: siteCount, limit: config.maxSites },
       sitemaps: { used: sitemapCount, limit: config.maxSitemaps ?? 3 },
     };
+
+    // px/SPEC.md T1 / contract K4: the AI Tracker ACTIVE-prompt pool (paid
+    // plans). aiTrackerPromptsCreated above stays (now the churn guard), so
+    // an older frontend keeps rendering during the deploy window. Free has
+    // no pool and keeps its lifetime entry only. Best effort: no entry when
+    // the count fails.
+    if (tier !== 'free') {
+      try {
+        const cap = await trackerPromptCapacity.capacity(orgId, { tierInfo: { tier, config } });
+        if (cap.limitUnits != null) usage.trackedPrompts = trackerPromptCapacity.usageEntry(cap);
+      } catch (e) {
+        console.error('[tier-info] tracked prompts read failed:', e.message);
+      }
+    }
 
     // ── Credit balance (org + user free) ──
     const [creditDoc, userCreditDoc] = await Promise.all([
@@ -254,20 +287,25 @@ const getTierInfo = async (req, res) => {
     // Always include free-tier lifetime usage so paid users can see
     // remaining free slots for the quota source selector.
     // Reuse userLifetimeUsage (already fetched above) for user-level counters.
+    // px/SPEC.md T1 (promptcap D10): a paid organization cannot spend personal
+    // free slots on tracker prompts (the routes drop quotaSource 'free'), so
+    // the tracker slot is served only on Free.
     const freeTierConfig = await tierService.getTierConfig('free');
     const freeQuotaSlots = freeTierConfig ? {
       articlesCreated: {
         used: userLifetimeUsage?.articlesCreated ?? 0,
-        limit: freeTierConfig.maxArticlesPerMonth ?? 3,
+        limit: freeTierConfig.maxArticlesPerMonth ?? 2,
       },
       keywordSearches: {
         used: userLifetimeUsage?.keywordSearches ?? 0,
-        limit: freeTierConfig.maxKeywordLookupsPerMonth ?? 50,
+        limit: freeTierConfig.maxKeywordLookupsPerMonth ?? 20,
       },
-      aiTrackerPromptsCreated: {
-        used: userLifetimeUsage?.aiTrackerPromptsCreated ?? 0,
-        limit: freeTierConfig.maxAiTrackerPromptsPerMonth ?? 5,
-      },
+      ...(tier === 'free' ? {
+        aiTrackerPromptsCreated: {
+          used: userLifetimeUsage?.aiTrackerPromptsCreated ?? 0,
+          limit: freeTierConfig.maxAiTrackerPromptsPerMonth ?? 5,
+        },
+      } : {}),
       auditsRun: {
         used: userLifetimeUsage?.auditsRun ?? 0,
         limit: freeTierConfig.maxAuditsPerMonth ?? 5,
@@ -317,6 +355,9 @@ const getTierInfo = async (req, res) => {
     // build-time literal and an admin toggle needed a frontend rebuild to
     // become visible. Sync, no DB hit.
     const disabledCommands = systemSettings.getSettings().disabledAgentCommands;
+    // Pricing launch S5: ghost-text autocomplete runtime switch (env +
+    // SystemSettings). The editor stops calling it without a rebuild.
+    const ghostTextEnabled = systemSettings.isGhostTextEnabled();
 
     // QA retest 4 (R2): Free has no scheduled AI Tracker scans (the scheduler
     // refuses on the tier), but its stored config says 'weekly'. Served as
@@ -326,6 +367,11 @@ const getTierInfo = async (req, res) => {
     const servedConfig = tier === 'free' && config && config.aiTrackerRefreshInterval
       ? { ...config, aiTrackerRefreshInterval: 'manual' }
       : config;
+
+    // P17: this reader's account got no Free bundle (repeat device or
+    // email). Their Free allowances read 0 and the app shows a trial CTA.
+    const freeBundleWithheld = await freeBundle.isWithheld({ req });
+    if (freeBundleWithheld) freeBundle.zeroWithheldUsage(usage, freeQuotaSlots, tier);
 
     if (redacted) {
       // C12: { redacted: true, tier, features... } with no prices, plan name or
@@ -341,6 +387,8 @@ const getTierInfo = async (req, res) => {
         creditCosts,
         creditCostShapes,
         disabledCommands,
+        freeBundleWithheld,
+        ghostTextEnabled,
       });
     }
 
@@ -349,7 +397,8 @@ const getTierInfo = async (req, res) => {
       // D35: assigned admins/editors get the limits, not prices or plan name.
       config: planHidden ? redactConfig(servedConfig) : servedConfig,
       usage, creditBalance, freeQuotaSlots,
-      creditCosts, creditCostShapes, disabledCommands,
+      creditCosts, creditCostShapes, disabledCommands, ghostTextEnabled,
+      freeBundleWithheld,
     });
   } catch (err) {
     // KR-41: Organization.findById('not-an-id') throws a CastError.

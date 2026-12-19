@@ -76,6 +76,28 @@ const REVOKE_TIMEOUT_MS = 15 * 1000;
 // WordPress "Authorize Application" (SPEC section 4).
 const WP_APP_NAME = 'SupaRank';
 const WP_APP_ID = '4f6b3a52-9a0e-4d2b-8c1e-5b7f2d9e6a31';
+// Pricing launch S2 (white-label leak): the application password WordPress
+// stores is named after the product the person sees. A white-labelled org
+// gets its own product name; when the brand cannot be read we use a neutral
+// name, since the org may be a tenant.
+const WP_APP_NAME_NEUTRAL = 'Content publisher';
+const WP_APP_NAME_MAX = 60;
+
+/** The application-password name for this org (never throws). */
+async function wordpressAppName(orgId) {
+  try {
+    // Security review: strict mode throws on any lookup failure that could
+    // change the answer (the default mode answered "not white-labelled" with
+    // degraded: true, and 'SupaRank' landed in a tenant's WordPress).
+    const { brand, applied, degraded } = await require('../brandService').getBrandForOrg(orgId, { strict: true });
+    if (degraded) return WP_APP_NAME_NEUTRAL;
+    if (!applied) return WP_APP_NAME;
+    const name = String((brand && brand.productName) || '').replace(/\s+/g, ' ').trim().slice(0, WP_APP_NAME_MAX).trim();
+    return name || WP_APP_NAME_NEUTRAL;
+  } catch {
+    return WP_APP_NAME_NEUTRAL;
+  }
+}
 
 // Settings a manager may change (restRoot is discovered, never edited).
 const EDITABLE_SETTINGS = [
@@ -1186,7 +1208,8 @@ async function beginWordpressAuthorize({ workspace, actor, siteUrl }) {
   });
   const successUrl = `${appUrl()}/api/publish/wordpress/callback?state=${encodeURIComponent(state)}`;
   const rejectUrl = `${successUrl}&rejected=1`;
-  const out = await adapter.authorizeApp.begin({ siteUrl: input, appName: WP_APP_NAME, appId: WP_APP_ID, successUrl, rejectUrl }, bareCtx());
+  const appName = await wordpressAppName(orgId);
+  const out = await adapter.authorizeApp.begin({ siteUrl: input, appName, appId: WP_APP_ID, successUrl, rejectUrl }, bareCtx());
   if (!out || typeof out.authorizeUrl !== 'string' || !/^https?:\/\//i.test(out.authorizeUrl)) {
     throw new PublishError(CODES.UNEXPECTED_RESPONSE, undefined, { provider: 'wordpress', retryable: false });
   }
@@ -1255,7 +1278,9 @@ function __reset() {
 module.exports = {
   MAX_CONNECTIONS_PER_WORKSPACE,
   WP_APP_NAME,
+  WP_APP_NAME_NEUTRAL,
   WP_APP_ID,
+  wordpressAppName,
   listConnections,
   connectionView,
   getConnection,

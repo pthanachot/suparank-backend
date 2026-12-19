@@ -124,18 +124,25 @@ describe('admin MRR — canonical tier pricing', () => {
     assert.equal(mrr, 99 + 299 + 29);
   });
 
-  it('getSubscriptionStats counts MRR only from active/trialing subs', async () => {
+  it('getSubscriptionStats counts MRR only from active subs (P11: a trial is not revenue)', async () => {
     subsReturning([
       { planId: 'pro-monthly', status: 'active' },        // 99
-      { planId: 'agency-monthly', status: 'trialing' },   // 299
+      { planId: 'agency-monthly', status: 'trialing' },   // excluded (trial pays nothing yet)
       { planId: 'standard-monthly', status: 'canceled' }, // excluded
       { planId: 'pro-monthly', status: 'past_due' },      // excluded
     ]);
     const r = mockRes();
     await adminController.getSubscriptionStats({}, r);
-    assert.equal(r.body.monthlyRevenue, 99 + 299);
+    assert.equal(r.body.monthlyRevenue, 99);
     assert.equal(r.body.activeCount, 1);
     assert.equal(r.body.trialingCount, 1);
+  });
+
+  it('P6: extra clients add extraClientPrice each; a trialing sub prices at 0', async () => {
+    const agency = { ...TIER_PRICES.agency, extraClientPrice: 19 };
+    tierService.getTierConfig = async (tier) => (tier === 'agency' ? agency : TIER_PRICES[tier] || null);
+    assert.equal(await dashboardMrr([{ planId: 'agency-monthly', status: 'active', purchasedExtraClients: 3 }]), 299 + 57);
+    assert.equal(adminController.subMonthlyRevenue({ planId: 'agency-monthly', status: 'trialing' }, { agency }), 0);
   });
 });
 

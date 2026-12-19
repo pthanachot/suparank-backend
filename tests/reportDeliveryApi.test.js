@@ -344,6 +344,8 @@ describe('GET report-email', () => {
     const body = (await get()).body;
     assert.equal(body.eligible, false);
     assert.equal(body.ineligibleReason, 'no_paid_plan');
+    // px/SPEC.md P8: the same words as the frontend toast.
+    assert.equal(body.ineligibleMessage, 'Monthly emails need the Agency plan.');
   });
 
   it('LIFE-15: a suspended org that still pays stays eligible for its own workspaces', async () => {

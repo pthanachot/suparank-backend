@@ -39,10 +39,10 @@
  */
 
 const Content = require('../models/Content');
-const UsageTracker = require('../models/UsageTracker');
 const UserUsageTracker = require('../models/UserUsageTracker');
 const tierService = require('./tierService');
 const workspaceQuotaService = require('./workspaceQuotaService');
+const freeBundle = require('./freeBundle');
 
 const COUNTER_KEY = 'articlesCreated';
 
@@ -64,7 +64,27 @@ function quotaCtxFromReq(tierQuota, quotaSource) {
   };
 }
 
-/** Rebuild the incrementQuota argument with CURRENT periods. */
+/**
+ * Launch pricing (px/SPEC.md P1): the Free refusal names the smallest paid
+ * article allowance, read from the tier config so the copy never drifts
+ * ("Paid plans start at 10 articles per month.").
+ */
+function paidPlansStartAt() {
+  try {
+    const { TIERS } = require('../scripts/configTiers');
+    const n = Math.min(...TIERS
+      .filter((t) => t.tier !== 'free' && Number(t.maxArticlesPerMonth) > 0)
+      .map((t) => Number(t.maxArticlesPerMonth)));
+    if (Number.isFinite(n)) return `Paid plans start at ${n} articles per month.`;
+  } catch { /* fall through */ }
+  return 'Paid plans include more articles every month.';
+}
+
+/**
+ * Rebuild the incrementQuota argument with CURRENT periods. The org period here
+ * is the calendar month; claimArticleSlot swaps in the billing-cycle key
+ * (tierService.getArticlePeriod) before it counts.
+ */
 function tierQuotaFromCtx(ctx) {
   if (!ctx) return null;
   const q = {
@@ -90,21 +110,28 @@ async function _orgRoom(ctx) {
       config = await tierService.getTierConfig('free');
       tier = 'free';
     }
+    // P17: a withheld Free bundle has a Free article allowance of 0.
+    if (tier === 'free') config = await freeBundle.applyToFreeConfig(config, { userId: ctx.userId });
     const limit = config?.maxArticlesPerMonth;
     if (limit == null) return { ok: true };
     const limitType = config?.articleLimitType || 'monthly';
+    // Money review: a paid org's monthly count follows its billing cycle.
     const used = (limitType === 'lifetime' && ctx.userId)
       ? await UserUsageTracker.getCount(ctx.userId, COUNTER_KEY)
-      : await UsageTracker.getCount(ctx.orgId, COUNTER_KEY, tierService.getPeriod(limitType));
+      : await tierService.getArticleCount(ctx.orgId, await tierService.getArticlePeriod(ctx.orgId, limitType));
     if (used >= limit) {
+      // P17: a withheld Free bundle says why the allowance is 0.
+      const withheld = freeBundle.isWithheldLimit(config, 'maxArticlesPerMonth');
       return {
         ok: false,
         payload: {
-          error: tier === 'free'
-            ? `You've used all ${limit} articles included in the free plan. Upgrade to keep writing. Paid plans start at 20 articles per month.`
-            : `You've reached your plan's article limit (${used} of ${limit} used). Your allowance resets next billing cycle, or upgrade for a higher limit.`,
+          error: withheld
+            ? freeBundle.WITHHELD_ERROR
+            : tier === 'free'
+              ? `You've used all ${limit} articles included in the free plan. Upgrade to keep writing. ${paidPlansStartAt()}`
+              : `You've reached your plan's article limit (${used} of ${limit} used). Your allowance resets next billing cycle, or upgrade for a higher limit.`,
           code: 'ARTICLE_LIMIT_REACHED',
-          quota: { used, limit, tier, limitKey: 'maxArticlesPerMonth', limitType },
+          quota: { used, limit, tier, limitKey: 'maxArticlesPerMonth', limitType, ...(withheld ? { freeBundleWithheld: true } : {}) },
           upgradeUrl: '/pricing',
         },
       };
@@ -226,6 +253,9 @@ async function claimArticleSlot(content, { enforce = true } = {}) {
   }
   try {
     const q = tierQuotaFromCtx(ctx);
+    // Money review: the monthly org count lands on the billing-cycle key
+    // (the same key _orgRoom and checkArticleAllowance read).
+    if (q && q.period && q.period !== 'lifetime') q.period = await tierService.getArticlePeriod(ctx.orgId, 'monthly');
     if (q && reserved) {
       // The workspace side is already counted by the reservation.
       delete q.workspaceId;
@@ -254,6 +284,7 @@ async function checkPendingRoom(content) {
 }
 
 module.exports = {
+  paidPlansStartAt,
   claimArticleSlot,
   checkPendingRoom,
   quotaCtxFromReq,

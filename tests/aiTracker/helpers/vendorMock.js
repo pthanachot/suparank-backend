@@ -48,7 +48,14 @@ const HOST_TO_VENDOR = Object.fromEntries(Object.entries(HOSTS).map(([v, h]) => 
 // endpoint. It is scripted as its own vendor so `dataforseo` keeps meaning the
 // related_keywords request every existing count is about. A test that does
 // not script it sees the endpoint fail, which a search tolerates (fewer rows).
-const PATH_VENDORS = [{ vendor: 'dataforseoSuggestions', host: HOSTS.dataforseo, path: '/keyword_suggestions/' }];
+// Tracker 2.0 (T4): the AI Optimization LLM Scraper (ChatGPT / Gemini app
+// answers) is its own vendor too, so the keyword and Google-surface tests'
+// `dataforseo` counts do not change. Unscripted, a scraper call throws
+// (script exhausted), which the engine treats as a failed scraper answer.
+const PATH_VENDORS = [
+  { vendor: 'dataforseoSuggestions', host: HOSTS.dataforseo, path: '/keyword_suggestions/' },
+  { vendor: 'dataforseoLlmScraper', host: HOSTS.dataforseo, path: '/ai_optimization/' },
+];
 const PATH_VENDOR_NAMES = new Set(PATH_VENDORS.map((p) => p.vendor));
 
 function vendorOf(url) {

@@ -41,7 +41,7 @@ function stubFlag(live) {
 
 // ─── The economics the ceiling exists to bound ───────────────
 
-test('ECONOMIC REGRESSION: the same gesture costs 2 or 100 depending on the body', () => {
+test('ECONOMIC REGRESSION: the same gesture costs 2 credits or an article slot depending on the body', () => {
   // Every row is a "continue this run" click. Only the request body differs.
   const PLAN_UNWRITTEN = { mode: 'execute', activePlanId: 'P1', articleGeneratedPlanId: null };
   const PLAN_WRITTEN = { mode: 'execute', activePlanId: 'P1', articleGeneratedPlanId: 'P1' };
@@ -64,8 +64,11 @@ test('ECONOMIC REGRESSION: the same gesture costs 2 or 100 depending on the body
   const cheap = resolveCredits('inlineAction', {});
   const dear = resolveCredits('articleGenerate', {});
   assert.strictEqual(cheap, 2);
-  assert.strictEqual(dear, 100);
-  assert.strictEqual(dear / cheap, 50, 'the spread a Continue button silently picks between');
+  // Launch pricing (px/SPEC.md P15): the article path costs an ARTICLE SLOT
+  // (count only, 0 credits), so the spread is 2 credits vs one of the plan's
+  // articles: still the choice a Continue button silently makes.
+  assert.strictEqual(dear, 0);
+  assert.strictEqual(require('../src/config/creditCosts').CREDIT_COSTS.articleGenerate.countOnly, true);
 });
 
 test('the plan stamp is what flips the price — and it is one-way', () => {

@@ -19,6 +19,7 @@ const WorkspaceUsageTracker = require('../models/WorkspaceUsageTracker');
 const tierService = require('../services/tierService');
 // Module object (not destructured) so tests can stub resolveWorkspacePlanLimits.
 const workspaceQuotaService = require('../services/workspaceQuotaService');
+const freeBundle = require('../services/freeBundle');
 const { ORG_REQUIRED_BODY } = require('./permissions');
 
 // ─── Deny telemetry (Wave 1, §4b quota_denied) ────────────────────
@@ -94,6 +95,8 @@ function requireQuota(counterKey, tierLimitKey, tierLimitTypeKey) {
         activeConfig = freeConfig;
         activeTier = 'free';
       }
+      // P17: a withheld Free bundle has a Free allowance of 0.
+      if (activeTier === 'free') activeConfig = await freeBundle.applyToFreeConfig(activeConfig, { req });
 
       // ── Phase 17 (DARK): per-workspace ceiling from the client's AgencyPlan.
       // Independent of and ADDITIONAL to the org ceiling below. resolveWorkspacePlanLimits
@@ -137,17 +140,26 @@ function requireQuota(counterKey, tierLimitKey, tierLimitTypeKey) {
       // a resource does NOT free a creation slot. On tier change (downgrade),
       // downgradeService resets the lifetime counter to match unlocked counts.
       const isUserLevel = limitType === 'lifetime' && req.user?.userId;
-      const period = tierService.getPeriod(limitType);
+      // Money review: a paid org's monthly ARTICLE count follows its billing
+      // cycle (tierService.getArticlePeriod); other counters keep the month.
+      const articleCounter = counterKey === 'articlesCreated' && !isUserLevel;
+      const period = articleCounter
+        ? await tierService.getArticlePeriod(orgId, limitType)
+        : tierService.getPeriod(limitType);
       const used = isUserLevel
         ? await UserUsageTracker.getCount(req.user.userId, counterKey)
-        : await UsageTracker.getCount(orgId, counterKey, period);
+        : articleCounter
+          ? await tierService.getArticleCount(orgId, period)
+          : await UsageTracker.getCount(orgId, counterKey, period);
 
       if (used >= limit) {
         denyTelemetry(req, { action: counterKey, tier, quotaSource, limitKey: tierLimitKey, limitType, orgId });
         return res.status(429).json({
-          error: quotaSource === 'free'
-            ? 'No free lifetime slots remaining for this feature'
-            : `${activeConfig.displayName || activeTier} plan limit reached for this feature`,
+          error: activeConfig.freeBundleWithheld && limit === 0
+            ? freeBundle.WITHHELD_ERROR
+            : quotaSource === 'free'
+              ? 'No free lifetime slots remaining for this feature'
+              : `${activeConfig.displayName || activeTier} plan limit reached for this feature`,
           code: 'QUOTA_EXCEEDED',
           quota: {
             limit,
@@ -156,6 +168,7 @@ function requireQuota(counterKey, tierLimitKey, tierLimitTypeKey) {
             limitKey: tierLimitKey,
             limitType,
             upgradeHint: tierService._upgradeHint(tier, tierLimitKey),
+            ...(activeConfig.freeBundleWithheld && limit === 0 ? { freeBundleWithheld: true } : {}),
           },
         });
       }

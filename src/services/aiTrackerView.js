@@ -11,15 +11,32 @@ const {
   isNonCompetitorBrand, isPublisherName, isSourceSiteName, rankByAnswerText, ownMentionStats, preferDisplayName,
   answerMentionSpans,
 } = require('./aiTrackerScanEngine');
+// Google surfaces: the one "is this result scored" rule (not errored, not
+// noAnswer). aiTrackerVisibility has no requires, so there is no cycle.
+const { isMeasured } = require('./aiTrackerVisibility');
 
 /**
  * Did this prompt deliver? At least one engine answered (not errored). A
  * prompt dropped mid-scan (locked), skipped by its per-prompt engine filter,
  * or failed on every engine gave the user nothing: it is not billed and its
  * schedule does not advance, so it stays due.
+ *
+ * Google surfaces: a noAnswer result (Google showed no AI Overview / AI Mode
+ * answer) is NOT an error, so it counts as delivered here on purpose (Google
+ * was asked and answered "no AI answer", and DataForSEO billed it). Metrics
+ * leave it out via isMeasured. A prompt whose only delivered engines are
+ * noAnswer therefore becomes the prompt's current state (buildEffectiveScan,
+ * resultsAsOf): it shows "No AI answer", not an older measured answer.
+ *
+ * Tracker 2.0 (T4): a CARRIED entry (an engine not asked on this run, its last
+ * answer copied forward, services/aiTrackerCarry) is not a delivery. A run
+ * whose asked engines all failed is not billed and stays due, and readers
+ * keep the prompt's previous delivered result, which holds the same carried
+ * answers. When a result IS delivered, its carried entries count like fresh
+ * ones everywhere (the latest known answer per engine).
  */
 function promptDelivered(result) {
-  return Array.isArray(result?.platforms) && result.platforms.some((p) => !p.error);
+  return Array.isArray(result?.platforms) && result.platforms.some((p) => p && !p.error && !p.carried);
 }
 
 /**
@@ -218,7 +235,8 @@ function normalizeScansInPlace(scans, ownBrand) {
     seen.add(scan);
     for (const r of scan.results || []) {
       for (const p of r?.platforms || []) {
-        if (!p || p.error) continue;
+        // Google surfaces: a noAnswer result has no list or text to normalize.
+        if (!isMeasured(p)) continue;
         p.brandRanking = normalizePlatformBrands(p, ownBrand);
         const ranked = p.brandRanking.length > 0 && !p.analysisDegraded;
         if (p.rank == null) {
@@ -260,7 +278,8 @@ function normalizeScansInPlace(scans, ownBrand) {
  * Returns { mentioned, rank, rankTotal, brandRanking }.
  */
 function remeasurePlatform(plat, targetBrand) {
-  if (!plat || plat.error || plat.analysisDegraded) return null;
+  // Google surfaces: a noAnswer result has nothing to re-measure.
+  if (!isMeasured(plat) || plat.analysisDegraded) return null;
   if (typeof plat.aiResponse !== 'string' || !plat.aiResponse.trim()) return null;
   const list = normalizePlatformBrands(plat, targetBrand);
   const brandRanking = rankByAnswerText(list, plat.aiResponse, targetBrand);
@@ -282,7 +301,7 @@ function remeasurePlatform(plat, targetBrand) {
  */
 const spanMemo = new Map(); // answer text → Map(list signature → spans)
 function mentionSpansOf(plat, ownBrand, resolveName = null) {
-  if (!plat || plat.error) return [];
+  if (!isMeasured(plat)) return [];
   const text = typeof plat.aiResponse === 'string' ? plat.aiResponse : '';
   if (!text.trim()) return [];
   const list = Array.isArray(plat.brandRanking) ? plat.brandRanking : [];
@@ -343,7 +362,8 @@ function brandDisplayName(results, domain) {
   const counts = new Map();
   for (const r of results || []) {
     for (const p of r.platforms || []) {
-      if (p.error) continue;
+      // Google surfaces: a noAnswer result has no answer to read the name from.
+      if (!isMeasured(p)) continue;
       for (const b of p.brandRanking || []) {
         if (!b || !b.isTargetBrand || typeof b.brandName !== 'string') continue;
         const name = b.brandName.trim();
@@ -389,8 +409,14 @@ function isBrandedPrompt(promptText, domain) {
  * brand, to a prompt whose text names it (the only prompts where the brand
  * can be the subject). Their answer text lets normalizeScansInPlace derive
  * the flag, so old points leave those answers out of the score like new ones.
- * Needs `results.prompt` and the platforms' mentioned/error/ownSubjectOnly.
+ * Needs `results.prompt` and the platforms' mentioned/error/ownSubjectOnly
+ * (and noAnswer, when projected).
  * Shared by the dashboard (aiTrackerController) and the client report.
+ *
+ * Google surfaces (performance trap): a noAnswer result is never a legacy
+ * answer. runScan writes ownSubjectOnly false on it, and it is skipped here
+ * too, so a "no AI Overview" result on a branded prompt never triggers an
+ * answer-text re-read of its scan on every dashboard and report read.
  */
 function legacySubjectOnlyScanIds(scans, ownBrand) {
   const key = String(ownBrand || '').toLowerCase().replace(/[\s-]/g, '');
@@ -400,7 +426,7 @@ function legacySubjectOnlyScanIds(scans, ownBrand) {
     const hit = (scan?.results || []).some((r) => {
       const text = String(r?.prompt || '').toLowerCase().replace(/[\s-]/g, '');
       if (!text.includes(key)) return false;
-      return (r.platforms || []).some((p) => p && !p.error && !p.mentioned && p.ownSubjectOnly == null);
+      return (r.platforms || []).some((p) => isMeasured(p) && !p.mentioned && p.ownSubjectOnly == null);
     });
     if (hit && scan._id) ids.add(scan._id.toString());
   }

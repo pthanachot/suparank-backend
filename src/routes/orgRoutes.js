@@ -69,11 +69,14 @@ router.put('/organizations/:orgId/brand', rfWhiteLabel, brandController.updateOr
 const domainController = require('../controllers/domainController');
 const { requireFeature } = require('../middleware/permissions');
 const rfDomains = requireFeature('customDomains');
-router.get('/organizations/:orgId/domains', rfDomains, domainController.listDomains);
+// Pricing launch S1: list and delete keep working for an org that already has
+// domains if the platform setup (Cloudflare env) drops out after launch.
+const rfDomainsManage = requireFeature('customDomains', { readiness: 'manage' });
+router.get('/organizations/:orgId/domains', rfDomainsManage, domainController.listDomains);
 router.post('/organizations/:orgId/domains', rfDomains, domainController.addDomain);
 router.post('/organizations/:orgId/domains/:domainId/verify', rfDomains, domainController.verifyDomain);
 router.put('/organizations/:orgId/domains/:domainId/primary', rfDomains, domainController.setPrimaryDomain);
-router.delete('/organizations/:orgId/domains/:domainId', rfDomains, domainController.deleteDomain);
+router.delete('/organizations/:orgId/domains/:domainId', rfDomainsManage, domainController.deleteDomain);
 
 // Data export (Phase 18B) — full-org tar.gz for offboarding + GDPR portability.
 // Owner/org-admin only (enforced in the controller); gated dark behind dataExport.
@@ -114,22 +117,26 @@ router.get('/organizations/:orgId/usage/by-workspace', usageController.getWorksp
 const connectController = require('../controllers/connectController');
 const agencyPlanController = require('../controllers/agencyPlanController');
 const rfSaas = requireFeature('saasMode');
+// Pricing launch S1: reads and wind-down (status, disconnect, plan list and
+// delete, console, detach) keep working for an org that already has a Connect
+// account, plans or clients if the platform setup drops out after launch.
+const rfSaasManage = requireFeature('saasMode', { readiness: 'manage' });
 router.post('/organizations/:orgId/connect/onboard', rfSaas, connectController.startConnectOnboarding);
-router.get('/organizations/:orgId/connect/status', rfSaas, connectController.getConnectStatus);
-router.post('/organizations/:orgId/connect/disconnect', rfSaas, connectController.disconnect);
-router.get('/organizations/:orgId/agency-plans', rfSaas, agencyPlanController.listPlans);
+router.get('/organizations/:orgId/connect/status', rfSaasManage, connectController.getConnectStatus);
+router.post('/organizations/:orgId/connect/disconnect', rfSaasManage, connectController.disconnect);
+router.get('/organizations/:orgId/agency-plans', rfSaasManage, agencyPlanController.listPlans);
 router.post('/organizations/:orgId/agency-plans', rfSaas, agencyPlanController.createPlan);
 router.put('/organizations/:orgId/agency-plans/:planId', rfSaas, agencyPlanController.updatePlan);
-router.delete('/organizations/:orgId/agency-plans/:planId', rfSaas, agencyPlanController.deletePlan);
+router.delete('/organizations/:orgId/agency-plans/:planId', rfSaasManage, agencyPlanController.deletePlan);
 
 // Phase 19 — agency console (read-only client roster + overview).
 const agencyConsoleController = require('../controllers/agencyConsoleController');
-router.get('/organizations/:orgId/console/roster', rfSaas, agencyConsoleController.getRoster);
-router.get('/organizations/:orgId/console/overview', rfSaas, agencyConsoleController.getOverview);
+router.get('/organizations/:orgId/console/roster', rfSaasManage, agencyConsoleController.getRoster);
+router.get('/organizations/:orgId/console/overview', rfSaasManage, agencyConsoleController.getOverview);
 // ISO-5 / D27: owner-only "Stop client billing" (cancels the client's
 // subscription on the connected account and unlocks the workspace). Moves
 // money, so never while impersonating (the handler refuses it too).
-router.post('/organizations/:orgId/console/clients/:workspaceId/detach', rfSaas, denyImpersonation, agencyConsoleController.detachClient);
+router.post('/organizations/:orgId/console/clients/:workspaceId/detach', rfSaasManage, denyImpersonation, agencyConsoleController.detachClient);
 
 // Ownership transfer is an account-seizure op — forbidden while impersonating.
 router.post('/organizations/:orgId/transfer-ownership', denyImpersonation, orgMemberController.transferOwnership);

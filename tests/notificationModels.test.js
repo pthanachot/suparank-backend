@@ -47,6 +47,8 @@ describe('Notification model', () => {
     // (pub/SPEC.md D9, D15) added the three publish types.
     assert.deepEqual(Notification.NOTIFICATION_TYPES, [
       'analysis.ready', 'analysis.failed', 'content.locked', 'ops.alert', 'tracker.scan_ready', 'tracker.scan_failed',
+      // px/SPEC.md T1: reconcile paused prompts to fit the active-prompt cap.
+      'tracker.prompts_paused',
       'sitemap.changes', 'sitemap.crawl_failed', 'integration.reconnect',
       'publish.succeeded', 'publish.failed', 'publish.connection_broken',
     ]);

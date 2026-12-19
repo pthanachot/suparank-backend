@@ -1,12 +1,12 @@
 /**
  * Boot-time Stripe configuration validation (Phase 13 cutover safety).
  *
- * The billing subsystem is entirely env-var-driven, with TEST-MODE price ids
- * hardcoded as fallbacks in stripePrices.js. That means a half-configured
- * test→live switch (live key, but stale/missing price env vars) fails SILENTLY
- * at request time: `getPlanFromPriceId` returns null and the webhook drops the
- * subscription instead of granting it. This validator turns that silent,
- * revenue-losing failure into a loud boot-time signal.
+ * v2 (px/SPEC.md P4): price ids resolve at boot by lookup key with an env
+ * override (services/billing/priceCatalog.js); there are no hardcoded fallback
+ * ids any more. This validator still turns the config errors that would lose
+ * revenue silently (live key without a webhook secret, a live key pointed at a
+ * TEST price id) into a loud boot-time signal. A Stripe outage at boot is NOT
+ * an error here: the catalog retries and the webhook answers 503 until ready.
  *
  * Pure over an env object so it is unit-testable (tests/stripeCatalog.test.js).
  * Wiring: index.js calls this at boot; in production a live-mode misconfig is
@@ -52,7 +52,10 @@ function validateStripeConfig(env = process.env) {
   const manifest = buildPriceManifest();
 
   if (mode === 'live') {
-    // Live: everything the customer-facing flows touch must be wired to LIVE ids.
+    // v2 (px/SPEC.md P4): price ids resolve by lookup key at boot
+    // (services/billing/priceCatalog.js), so live mode no longer requires every
+    // env var. Still fatal: no webhook secret, or an env var that points at a
+    // TEST-MODE id (a live key would 404 it and drop the subscription).
     if (!env.STRIPE_WEBHOOK_SECRET) {
       errors.push(
         'Live key set but STRIPE_WEBHOOK_SECRET is missing — every webhook will 400, so '
@@ -61,20 +64,16 @@ function validateStripeConfig(env = process.env) {
     }
     for (const m of manifest) {
       const val = env[m.envVar];
-      if (!val) {
-        errors.push(
-          `Live key set but ${m.envVar} (${m.key}) is unset — checkout will fall back to the `
-          + 'hardcoded TEST price id and the webhook will drop the subscription.'
-        );
-      } else if (TEST_MODE_FALLBACK_PRICE_IDS.has(val)) {
+      if (val && TEST_MODE_FALLBACK_PRICE_IDS.has(val)) {
         errors.push(
           `${m.envVar} points at a TEST-MODE price id (${val}) while STRIPE_SECRET_KEY is LIVE — `
-          + 'checkout will fail / the subscription will be dropped. Set it to the live price id.'
+          + 'checkout will fail / the subscription will be dropped. Unset it (the lookup key '
+          + `${m.lookupKey} resolves it) or set it to the live price id.`
         );
       }
     }
-    // Optional (unwired) price vars: not required, but if set they must not be a
-    // stale test id (would 500 the add-on flow against a live subscription).
+    // Retired price vars: not read for selling any more, but a stale test id on
+    // them still signals a half-done cutover.
     for (const envVar of OPTIONAL_PRICE_ENV_VARS) {
       const val = env[envVar];
       if (val && TEST_MODE_FALLBACK_PRICE_IDS.has(val)) {
@@ -84,13 +83,21 @@ function validateStripeConfig(env = process.env) {
         );
       }
     }
-  } else {
-    // Test mode: purely informational.
-    const unset = manifest.filter((m) => !env[m.envVar]).map((m) => m.envVar);
-    if (unset.length > 0) {
+    const autoCreate = String(env.STRIPE_CATALOG_AUTOCREATE || '').trim().toLowerCase() === 'on';
+    if (!autoCreate) {
       warnings.push(
-        `Test mode: ${unset.length} price env var(s) unset — the code will use test-mode fallback `
-        + 'ids from stripePrices.js. Fine for dev; must be set with LIVE ids before going live.'
+        'Live mode: prices resolve by lookup key (suparank_v2_*). Run scripts/createStripePrices.js '
+        + 'once in live mode before the cutover; missing prices answer 503 at checkout.'
+      );
+    }
+  } else {
+    // Test mode: purely informational. Missing v2 prices are created at boot
+    // (priceCatalog auto-create) unless STRIPE_CATALOG_AUTOCREATE=off.
+    const set = manifest.filter((m) => env[m.envVar]).map((m) => m.envVar);
+    if (set.length > 0) {
+      warnings.push(
+        `Test mode: ${set.length} price env override(s) set. An override whose Stripe price does not `
+        + 'match the manifest is ignored and the v2 lookup key is used instead.'
       );
     }
   }
@@ -115,7 +122,7 @@ function assertStripeConfigAtBoot({ env = process.env, exit = process.exit, logg
   for (const e of errors) logger.error(`[stripe-config] ✗ ${e}`);
 
   if (ok) {
-    if (mode === 'live') logger.log('[stripe-config] LIVE mode — all wired price env vars present. ✓');
+    if (mode === 'live') logger.log('[stripe-config] LIVE mode — webhook secret set, no test price ids. ✓');
     return { ok, mode };
   }
 

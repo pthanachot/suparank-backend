@@ -2605,3 +2605,142 @@ describe('reportService AI Visits section', () => {
     assert.ok(!JSON.stringify(resolved).includes('10.0.0.5'));
   });
 });
+
+// ─── Google surfaces (AI Overviews / AI Mode): the noAnswer state ──
+//
+// A noAnswer result (Google showed no AI Overview / AI Mode answer) is a
+// measurement with nothing to score: every report metric leaves it out like
+// an errored one, and a view, trend point or baseline with no measured answer
+// is "no data", never a 0. Ported onto main's harness (gsport): the
+// projection-mock cases of the snapshot are dropped (main tests U14 itself).
+
+describe('reportService Google surfaces (noAnswer)', () => {
+  const PID_A = new ObjectId();
+  const PID_B = new ObjectId();
+  const noAnswer = (platformId) => ({
+    platformId, mentioned: false, cited: false, position: null, citedUrls: [], brandRanking: [], aiResponse: '', error: false, noAnswer: true,
+  });
+  const measured = (platformId, extra = {}) => ({
+    platformId, mentioned: false, cited: false, position: null, citedUrls: [], brandRanking: [], aiResponse: '', error: false, ...extra,
+  });
+
+  it('leaves noAnswer engines out of rates, engines, funnel and rows; Google engines sort last', async () => {
+    const t1 = new ObjectId();
+    state.trackers = [{ _id: t1, name: 'Main', domain: 'acme.com' }];
+    state.scansByTracker = { [String(t1)]: 1 };
+    state.latestScanByTracker = {
+      [String(t1)]: {
+        completedAt: new Date('2026-06-20T00:00:00Z'),
+        results: [
+          {
+            promptId: PID_A,
+            prompt: 'crm for startups',
+            platforms: [
+              measured('ai_mode', { brandRanking: [{ brandName: 'HubSpot', isTargetBrand: false }] }),
+              noAnswer('ai_overview'),
+              measured('chatgpt', { mentioned: true, position: 2, brandRanking: [{ brandName: 'Acme', isTargetBrand: true }] }),
+            ],
+          },
+          {
+            promptId: PID_B,
+            prompt: 'only an overview was asked',
+            platforms: [noAnswer('ai_overview')],
+          },
+        ],
+        competitorResults: [],
+      },
+    };
+
+    const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+    const tracker = data.tracker;
+
+    // 1 mention of 2 measured answers (ChatGPT yes, AI Mode no). Counting the
+    // two "no AI Overview" results as "not mentioned" would read 25.
+    assert.equal(tracker.latest.mentionRate, 50);
+    // The all-noAnswer prompt is not a "not mentioned" data point.
+    assert.deepEqual(tracker.funnel, { prompts: 1, mentioned: 1, cited: 0 });
+    assert.equal(tracker.promptsDetail.totalTracked, 1);
+    assert.ok(!JSON.stringify(tracker.promptsDetail).includes('only an overview was asked'));
+    // Engine roll-up: chat engines first, then the Google surfaces; an engine
+    // with no measured answer has no row.
+    assert.deepEqual(tracker.engines.map((e) => e.platformId), ['chatgpt', 'ai_mode']);
+    assert.deepEqual(tracker.promptsDetail.rows[0].engines.map((e) => e.platformId).sort(), ['ai_mode', 'chatgpt']);
+    // Client-facing sentences use the full Google name.
+    assert.ok(tracker.promptSuggestions[0].includes('not by Google AI Mode'), tracker.promptSuggestions[0]);
+    assert.ok(tracker.promptSuggestions[0].includes('Google AI Mode names HubSpot first'));
+  });
+
+  it('reports no latest numbers when every current answer is noAnswer', async () => {
+    const t1 = new ObjectId();
+    state.trackers = [{ _id: t1, name: 'Main', domain: 'acme.com' }];
+    state.scansByTracker = { [String(t1)]: 1 };
+    state.latestScanByTracker = {
+      [String(t1)]: {
+        completedAt: new Date('2026-06-20T00:00:00Z'),
+        results: [{ promptId: PID_A, prompt: 'crm for startups', platforms: [noAnswer('ai_overview'), noAnswer('ai_mode')] }],
+        competitorResults: [],
+      },
+    };
+
+    const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+
+    assert.equal(data.tracker.latest, null);
+    assert.equal(data.tracker.monitorsDetail[0].latest, null);
+    // gsport review fix (D16): no engine rows, but the engines with no AI
+    // answer are listed so the report's engine section can say so. The other
+    // enrichment keys stay absent.
+    assert.deepEqual(data.tracker.engines, []);
+    assert.deepEqual(data.tracker.noAnswerEngines, [
+      { platformId: 'ai_overview', noAnswer: 1 },
+      { platformId: 'ai_mode', noAnswer: 1 },
+    ]);
+    for (const k of ['funnel', 'competitors', 'citationsWon', 'highlights', 'promptsDetail']) {
+      assert.equal(data.tracker[k], undefined, k);
+    }
+  });
+
+  it('skips a trend point and a baseline that hold no measured answer; projects noAnswer', async () => {
+    const t1 = new ObjectId();
+    const scan = (iso, platforms) => ({
+      completedAt: new Date(iso),
+      trigger: 'cron',
+      results: [{ promptId: PID_A, prompt: 'crm for startups', platforms }],
+      competitorResults: [],
+    });
+    const measuredScan = scan('2026-06-15T00:00:00Z', [measured('chatgpt', { mentioned: true, position: 1 }), noAnswer('ai_overview')]);
+    state.trackers = [{ _id: t1, name: 'Main', domain: 'acme.com' }];
+    state.scansByTracker = { [String(t1)]: 2 };
+    state.latestScanByTracker = { [String(t1)]: measuredScan };
+    state.baselineScanByTracker = { [String(t1)]: scan('2026-05-20T00:00:00Z', [noAnswer('ai_overview')]) };
+    state.trendScansByTracker = {
+      [String(t1)]: [measuredScan, scan('2026-06-08T00:00:00Z', [noAnswer('ai_overview'), noAnswer('ai_mode')])],
+    };
+
+    const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+
+    assert.equal(data.tracker.trend.length, 1, 'only the scan with a measured answer is a point');
+    assert.equal(data.tracker.trend[0].date, '2026-06-15T00:00:00.000Z');
+    assert.equal(data.tracker.trend[0].mentionRate, 100);
+    assert.equal(data.tracker.baseline, undefined, 'a no-answer baseline is no baseline');
+    assert.equal(data.deltas.tracker, null);
+    assert.ok(state.scanTrendProjections.length > 0);
+    for (const proj of state.scanTrendProjections) {
+      assert.ok(proj.includes('results.platforms.noAnswer'), 'trend reads need noAnswer to skip it');
+      assert.ok(proj.includes('results.promptId'), 'trend/baseline filter on active promptId');
+    }
+  });
+
+  it('names a Google engine by its full name in an action', () => {
+    const out = reportService._aiVisibilityActions([
+      {
+        e: {
+          prompt: 'best crm for agencies',
+          platforms: [measured('ai_overview', { brandRanking: [{ brandName: 'HubSpot' }] })],
+          ownBrand: 'Pipedrive', domain: 'pipedrive.com', isHidden: null,
+        },
+        vis: 0,
+      },
+    ]);
+    assert.ok(out[0].startsWith('Pipedrive is not mentioned by Google AI Overviews for “best crm for agencies”; HubSpot is named first there.'), out[0]);
+  });
+});

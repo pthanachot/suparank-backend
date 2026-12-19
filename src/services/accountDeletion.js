@@ -26,6 +26,11 @@
  *  - CRT-3: every other org the user belonged to gets the connector departure
  *    notice (connectorDeparture) when the user had connected its Search
  *    Console, GA4 or Bing account.
+ *
+ * Privacy retention (P17): a deleted row keeps only the repeat-signup signals
+ * (emailCanonicalHash and signupDeviceId) and its deletion time (deletedAt).
+ * The Privacy page promises those signals go 12 months after deletion:
+ * purgeExpiredDeletedAccountSignals removes them, run daily from src/index.js.
  */
 const User = require('../models/User');
 const Session = require('../models/Session');
@@ -205,11 +210,31 @@ async function finalizeAccountDeletion(user, { personalOrg, notify = true, skipG
     userName = '';
   }
 
+  // P17 review fix: no readable address stays on the row. The plain canonical
+  // email and the signup IP hash go; an HMAC of the canonical address stays
+  // (with the random sr_did device id) so deleting and signing up again does
+  // not earn a second Free bundle (services/freeBundle.js decide()).
+  const { canonicalizeEmail } = require('../utils/emailCanonical');
+  const { hashCanonicalEmail } = require('./freeBundle');
+  // An already-scrubbed row (deleted+<id>@invalid) has no address left to keep.
+  const liveEmail = originalEmail && !/@invalid$/i.test(String(originalEmail)) ? originalEmail : '';
+  const emailCanonicalHash = hashCanonicalEmail(canonicalizeEmail(liveEmail) || (liveEmail ? user.emailCanonical : ''));
+
   await User.updateOne(
     { _id: user._id },
     {
-      $set: { status: 'deleted', email: `deleted+${user._id}@invalid`, verified: false },
+      $set: {
+        status: 'deleted',
+        email: `deleted+${user._id}@invalid`,
+        verified: false,
+        ...(emailCanonicalHash ? { emailCanonicalHash } : {}),
+      },
+      // Starts the 12-month clock of the kept signals. $min: a second pass
+      // over an already-deleted row keeps the first deletion time.
+      $min: { deletedAt: new Date() },
       $unset: {
+        emailCanonical: 1,
+        signupIpHash: 1,
         password: 1,
         socialAccounts: 1,
         verificationToken: 1,
@@ -303,8 +328,63 @@ async function _memberOrgIds(userId, exceptOrgId) {
   }
 }
 
+// ─── Privacy retention of the repeat-signup signals ──────────────────────────
+
+/** The Privacy page: "kept for 12 months after deletion". */
+const DELETED_SIGNAL_RETENTION_MONTHS = 12;
+
+/**
+ * Everything P17 may leave on a deleted row. Deletion already removes the
+ * plain canonical address and the IP hash; they are listed so a row deleted
+ * by older code (or a partial write) is cleaned the same way.
+ */
+const DELETED_SIGNAL_FIELDS = Object.freeze(['emailCanonicalHash', 'signupDeviceId', 'signupIpHash', 'emailCanonical']);
+
+/** Accounts deleted at or before this time are past retention. */
+function deletedSignalCutoff(now = new Date()) {
+  const cutoff = new Date(now.getTime());
+  cutoff.setUTCMonth(cutoff.getUTCMonth() - DELETED_SIGNAL_RETENTION_MONTHS);
+  return cutoff;
+}
+
+/**
+ * Removes the repeat-signup signals from accounts deleted more than 12 months
+ * ago. After it, signing up again with that email or device gets the Free
+ * bundle again (freeBundle.decide no longer finds the old row).
+ *
+ * Idempotent: a cleaned row no longer matches, so every replica may run it.
+ * A deleted row from before `deletedAt` existed falls back to `updatedAt`,
+ * which is the deletion write or later, so nothing is removed early.
+ * Throws on a database error (the cron logs it and tries again tomorrow).
+ *
+ * @param {{ now?: Date }} [opts]
+ * @returns {Promise<{ cutoff: Date, purged: number }>}
+ */
+async function purgeExpiredDeletedAccountSignals({ now = new Date() } = {}) {
+  const cutoff = deletedSignalCutoff(now);
+  const filter = {
+    status: 'deleted',
+    $and: [
+      {
+        $or: [
+          { deletedAt: { $lte: cutoff } },
+          { deletedAt: null, updatedAt: { $lte: cutoff } },
+        ],
+      },
+      { $or: DELETED_SIGNAL_FIELDS.map((field) => ({ [field]: { $exists: true } })) },
+    ],
+  };
+  const $unset = Object.fromEntries(DELETED_SIGNAL_FIELDS.map((field) => [field, 1]));
+  const result = await User.updateMany(filter, { $unset });
+  return { cutoff, purged: result.modifiedCount || 0 };
+}
+
 module.exports = {
   finalizeAccountDeletion,
   findAccountDeletionBlockers,
   OWNS_ORGANIZATIONS_MESSAGE,
+  DELETED_SIGNAL_RETENTION_MONTHS,
+  DELETED_SIGNAL_FIELDS,
+  deletedSignalCutoff,
+  purgeExpiredDeletedAccountSignals,
 };

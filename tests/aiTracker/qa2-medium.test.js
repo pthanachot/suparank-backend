@@ -16,7 +16,7 @@
  * answers (helpers/vendorMock), as the rest of this suite does.
  */
 
-const { describe, it, before, after, beforeEach } = require('node:test');
+const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const mongoose = require('mongoose');
 
@@ -40,6 +40,7 @@ const AiTrackerPrompt = require('../../src/models/AiTrackerPrompt');
 const AiTrackerScan = require('../../src/models/AiTrackerScan');
 const Notification = require('../../src/models/Notification');
 const TierConfig = require('../../src/models/TierConfig');
+const UsageTracker = require('../../src/models/UsageTracker');
 const tierService = require('../../src/services/tierService');
 const creditService = require('../../src/services/creditService');
 const aiTrackerController = require('../../src/controllers/aiTrackerController');
@@ -254,6 +255,33 @@ describe('M4: prompt engine lists', () => {
     assert.deepEqual((await AiTrackerPrompt.findById(everything._id).lean()).models, []);
   });
 
+  it('Google surfaces: ai_overview / ai_mode are valid engine ids, the tier engine cap still applies', { timeout: 30_000 }, async () => {
+    const { ws } = await seedWorkspace();
+    const tracker = await seedTracker(ws, { defaultModels: ['chatgpt'] });
+    const params = { monitorId: tracker._id.toString() };
+    const ok = await call(aiTrackerController.updateMonitor, {
+      workspace: ws, params, body: { defaultModels: ['chatgpt', 'ai_overview', 'ai_mode', 'bogus'] },
+    });
+    assert.equal(ok.statusCode, 200);
+    assert.deepEqual(ok.body.tracker.defaultModels, ['chatgpt', 'ai_overview', 'ai_mode']);
+    assert.equal(typeof ok.body.tracker.googleMarket?.label, 'string', 'the tracker state carries the Google market');
+
+    const added = await call(aiTrackerController.addMonitorPrompt, {
+      workspace: ws, params, body: { prompt: 'google only prompt', models: ['ai_mode', 'bogus'] },
+    });
+    assert.equal(added.statusCode, 201);
+    assert.deepEqual((await AiTrackerPrompt.findById(added.body.id).lean()).models, ['ai_mode']);
+
+    // Free allows 2 engines: three are refused.
+    await TierConfig.create({ tier: 'free', displayName: 'Free', maxAiTrackerPlatforms: 2 });
+    tierService.clearTierCache();
+    const capped = await call(aiTrackerController.updateMonitor, {
+      workspace: ws, params, body: { defaultModels: ['chatgpt', 'ai_overview', 'ai_mode'] },
+    });
+    assert.equal(capped.statusCode, 400);
+    assert.equal(capped.body.code, 'PLATFORM_LIMIT');
+  });
+
   it('setup stores the picked engines on its prompts, and the user gets an in-app notification when the first scan ends (M14)', { timeout: 90_000 }, async () => {
     const { orgId, ws } = await seedWorkspace();
     await creditService.grantGeneralCredits(orgId, 100, 'qa2 seed');
@@ -287,7 +315,7 @@ describe('H1: the backup analyzers (gate A test gap)', () => {
   const analysis = { brands: [{ name: 'Salesforce', mentions: 2 }, { name: 'Pipedrive', mentions: 3 }, { name: 'HubSpot', mentions: 1 }], citationUrls: ['https://www.pipedrive.com/en/pricing?utm_source=openai'], sentiment: { label: 'positive', score: 80 } };
   const openAiReply = (content) => ({ choices: [{ message: { content } }], usage: { prompt_tokens: 10, completion_tokens: 10 }, model: 'gpt-4o-mini' });
 
-  it('with no OpenRouter key, the OpenAI backup answers in JSON mode and the result is a real analysis', { timeout: 30_000 }, async () => {
+  it('with no OpenRouter key, the OpenAI backup answers with Structured Outputs and the result is a real analysis', { timeout: 30_000 }, async () => {
     const savedKey = process.env.OPENROUTER_API_KEY;
     delete process.env.OPENROUTER_API_KEY;
     try {
@@ -304,8 +332,15 @@ describe('H1: the backup analyzers (gate A test gap)', () => {
       const call = vendorMock.calls.find((c) => c.vendor === 'chatgpt');
       const body = JSON.parse(call.body);
       assert.match(call.url, /api\.openai\.com\/v1\/chat\/completions/);
-      assert.equal(body.model, 'gpt-4o-mini');
-      assert.deepEqual(body.response_format, { type: 'json_object' });
+      // Tracker 2.0 (T4, R11): gpt-6-luna, reasoning off, no temperature,
+      // max_completion_tokens, json_schema (strict).
+      assert.equal(body.model, 'gpt-6-luna');
+      assert.equal(body.reasoning_effort, 'none');
+      assert.equal('temperature' in body, false);
+      assert.equal('max_tokens' in body, false);
+      assert.equal(body.max_completion_tokens, 4096);
+      assert.equal(body.response_format.type, 'json_schema');
+      assert.equal(body.response_format.json_schema.strict, true);
       assert.match(body.messages[0].content, /List each brand ONCE/);
     } finally {
       process.env.OPENROUTER_API_KEY = savedKey;
@@ -366,5 +401,140 @@ describe('M15 / M13: citation URLs and the engines\' date line', () => {
   it('every engine prompt starts with today\'s date', () => {
     const line = engine.__test.currentDateLine(new Date('2026-12-05T15:00:00Z'));
     assert.equal(line, "Today's date is December 5, 2026. Search for information that is current as of today.");
+  });
+});
+
+// Google surfaces: engines this server cannot run (TRACKER_GOOGLE_ENGINES off,
+// DataForSEO credentials set). A monitor made of them scanned nothing and
+// showed no reason; an org-less workspace ignored the pick and saved all 6.
+describe('Google surfaces: engines this server cannot run, and the org-less engine pick', () => {
+  const GOOGLE_ENV = ['DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD', 'TRACKER_GOOGLE_ENGINES'];
+  let savedGoogleEnv;
+  beforeEach(() => {
+    savedGoogleEnv = Object.fromEntries(GOOGLE_ENV.map((k) => [k, process.env[k]]));
+    process.env.DATAFORSEO_LOGIN = 'dfs-login';
+    process.env.DATAFORSEO_PASSWORD = 'dfs-password';
+    process.env.TRACKER_GOOGLE_ENGINES = 'off';
+  });
+  afterEach(() => {
+    for (const k of GOOGLE_ENV) {
+      if (savedGoogleEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedGoogleEnv[k];
+    }
+  });
+
+  const freeMonthly = async () => {
+    await TierConfig.create({ tier: 'free', displayName: 'Free', maxAiTrackerPlatforms: 2, maxAiTrackerMonitors: 5, maxAiTrackerPromptsPerMonth: 10, aiTrackerPromptLimitType: 'monthly' });
+    tierService.clearTierCache();
+  };
+  const promptsUsed = (orgId) => UsageTracker.getCount(orgId, 'aiTrackerPromptsCreated', tierService.getPeriod('monthly'));
+  const happyChatgpt = () => vendorMock.script({
+    chatgpt: [{ ...vendorMock.jsonReply(chatgptFixture), repeat: true }],
+    kimi: [{ ...vendorMock.jsonReply(kimiFixture), repeat: true }],
+  });
+
+  for (const handler of ['setup', 'createMonitor']) {
+    it(`${handler} with only the Google engines is refused (PLATFORM_UNAVAILABLE) and spends no prompt allowance`, { timeout: 30_000 }, async () => {
+      const { orgId, ws } = await seedWorkspace();
+      await freeMonthly();
+      const res = await call(aiTrackerController[handler], {
+        workspace: ws, user: { userId: new mongoose.Types.ObjectId().toString() },
+        body: { domain: 'suparank.com', prompts: ['first prompt', 'second prompt'], platforms: ['ai_overview', 'ai_mode'] },
+      });
+      assert.equal(res.statusCode, 400);
+      assert.equal(res.body.code, 'PLATFORM_UNAVAILABLE');
+      assert.deepEqual(res.body.unavailable, ['ai_overview', 'ai_mode']);
+      assert.equal(res.body.error, 'AI Overviews and AI Mode are turned off right now. Pick another engine.');
+      assert.equal(await AiTracker.countDocuments({ workspaceId: ws._id }), 0, 'no monitor');
+      assert.equal(await promptsUsed(orgId), 0, 'the prompt allowance is untouched');
+    });
+
+    it(`${handler} keeps a mixed pick as chosen (the Google engines start once they are turned back on)`, { timeout: 90_000 }, async () => {
+      const { orgId, ws } = await seedWorkspace();
+      await freeMonthly();
+      happyChatgpt();
+      const res = await call(aiTrackerController[handler], {
+        workspace: ws, user: { userId: new mongoose.Types.ObjectId().toString() },
+        body: { domain: 'suparank.com', prompts: ['first prompt', 'second prompt'], platforms: ['chatgpt', 'ai_overview'] },
+      });
+      assert.equal(res.statusCode, 201);
+      const t = await waitForScanToSettle(res.body.trackerId || res.body.monitorId);
+      assert.deepEqual(t.defaultModels, ['chatgpt', 'ai_overview']);
+      assert.equal(await promptsUsed(orgId), 2);
+      assert.equal(vendorMock.calls.filter((c) => c.vendor === 'dataforseo').length, 0, 'the Google engines did not run');
+    });
+
+    it(`${handler} in an org-less workspace stores the picked engines, not all 6`, { timeout: 90_000 }, async () => {
+      const ws = await Workspace.create({
+        workspaceNumber: wsCounter++, userId: new mongoose.Types.ObjectId(), organizationId: null, name: `QA2 personal ${wsCounter}`,
+      });
+      happyChatgpt();
+      const res = await call(aiTrackerController[handler], {
+        workspace: ws, user: { userId: new mongoose.Types.ObjectId().toString() },
+        body: { domain: 'suparank.com', prompts: ['first prompt'], platforms: ['chatgpt'] },
+      });
+      assert.equal(res.statusCode, 201);
+      const id = res.body.trackerId || res.body.monitorId;
+      const t = await waitForScanToSettle(id);
+      assert.deepEqual(t.defaultModels, ['chatgpt']);
+      const prompts = await AiTrackerPrompt.find({ trackerId: id }).lean();
+      assert.deepEqual(prompts.map((p) => p.models), [['chatgpt']]);
+      // An org-less pick with no valid engine is refused like any other.
+      const bad = await call(aiTrackerController[handler], {
+        workspace: ws, user: {}, body: { domain: 'suparank.com', prompts: ['x'], platforms: ['bogus'] },
+      });
+      assert.equal(bad.statusCode, 400);
+    });
+  }
+
+  it('updateTracker / updateMonitor refuse a list of only engines that cannot run, keep a mixed one', { timeout: 30_000 }, async () => {
+    const { ws } = await seedWorkspace();
+    const tracker = await seedTracker(ws, { defaultModels: ['chatgpt'] });
+    for (const [handler, params] of [['updateTracker', {}], ['updateMonitor', { monitorId: tracker._id.toString() }]]) {
+      const off = await call(aiTrackerController[handler], { workspace: ws, params, body: { defaultModels: ['ai_overview', 'ai_mode'] } });
+      assert.equal(off.statusCode, 400, handler);
+      assert.equal(off.body.code, 'PLATFORM_UNAVAILABLE');
+      assert.deepEqual((await AiTracker.findById(tracker._id).lean()).defaultModels, ['chatgpt'], 'unchanged');
+    }
+    const mixed = await call(aiTrackerController.updateMonitor, {
+      workspace: ws, params: { monitorId: tracker._id.toString() }, body: { defaultModels: ['chatgpt', 'ai_overview'] },
+    });
+    assert.equal(mixed.statusCode, 200);
+    assert.deepEqual(mixed.body.tracker.defaultModels, ['chatgpt', 'ai_overview']);
+  });
+
+  it('the dashboard and the not-set-up 404 say which engines this server can run', { timeout: 30_000 }, async () => {
+    const { ws } = await seedWorkspace();
+    const none = await call(aiTrackerController.getTracker, { workspace: ws });
+    assert.equal(none.statusCode, 404);
+    assert.ok(Array.isArray(none.body.serverPlatformIds));
+    assert.ok(none.body.serverPlatformIds.includes('chatgpt'));
+    assert.ok(!none.body.serverPlatformIds.includes('ai_overview'));
+    assert.equal(typeof none.body.googleMarket?.label, 'string');
+    await seedTracker(ws, { defaultModels: ['chatgpt'] });
+    const dash = await call(aiTrackerController.getTracker, { workspace: ws });
+    assert.equal(dash.statusCode, 200);
+    assert.deepEqual(dash.body.serverPlatformIds, none.body.serverPlatformIds);
+  });
+
+  it('a scan of a monitor whose engines are all turned off tells the user why; F4-19 (engines on, prompts skip them) stays quiet', { timeout: 30_000 }, async () => {
+    const { ws } = await seedWorkspace();
+    const lastGood = new Date(Date.now() - 3 * HOUR);
+    const google = await seedTracker(ws, { scanStatus: 'pending', defaultModels: ['ai_overview', 'ai_mode'], lastScanAt: lastGood });
+    await AiTrackerPrompt.create({ trackerId: google._id, prompt: 'google prompt', models: ['ai_overview', 'ai_mode'] });
+    await aiTrackerController.executeScan(google._id, null, { force: true, bill: false, trigger: 'refresh_all' });
+    const t = await AiTracker.findById(google._id).lean();
+    assert.equal(t.scanStatus, 'ready');
+    assert.equal(t.scanError, 'The AI engines this monitor uses are not available right now. Nothing was charged.');
+    assert.equal(t.lastScanAt.getTime(), lastGood.getTime(), 'not a scan');
+    assert.equal(vendorMock.calls.filter((c) => c.vendor === 'dataforseo').length, 0);
+
+    // F4-19: the monitor's engine runs here, but its only prompt asks for another one.
+    const f419 = await seedTracker(ws, { scanStatus: 'pending', defaultModels: ['chatgpt'], lastScanAt: lastGood });
+    await AiTrackerPrompt.create({ trackerId: f419._id, prompt: 'perplexity only prompt', models: ['perplexity'] });
+    await aiTrackerController.executeScan(f419._id, null, { force: true, bill: false, trigger: 'refresh_all' });
+    const q = await AiTracker.findById(f419._id).lean();
+    assert.equal(q.scanStatus, 'ready');
+    assert.equal(q.scanError, null);
   });
 });

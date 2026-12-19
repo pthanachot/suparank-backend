@@ -22,6 +22,7 @@ const tierConfigSchema = new mongoose.Schema(
     },
     displayName: { type: String, required: true },
     monthlyPrice: { type: Number, default: 0 },
+    // null = no annual price sold for this tier (Agency at launch, px/SPEC.md P1).
     yearlyPrice: { type: Number, default: 0 },
 
     // ── Articles ──
@@ -46,6 +47,13 @@ const tierConfigSchema = new mongoose.Schema(
     // tracker that exceeded 500 active prompts. Enforced at addPrompt time.
     // null = unlimited.
     maxAiTrackerPromptsPerMonitor: { type: Number, default: 100 },
+    // ACTIVE tracked-prompt pool per organization, in daily-equivalent prompts
+    // (1 daily prompt = 5 weekly ones). null = not applicable (Free: no
+    // scheduled scans). Enforced by services/trackerPromptCapacity.js. The
+    // monthly counter above is only a churn guard (new prompts per month).
+    maxAiTrackerDailyPrompts: { type: Number, default: null },
+    // Daily-equivalent prompts each purchased extra client adds (Agency: 10).
+    aiTrackerExtraClientDailyPrompts: { type: Number, default: 0 },
     aiTrackerRefreshInterval: {
       type: String,
       enum: ['daily', 'weekly'],
@@ -76,6 +84,10 @@ const tierConfigSchema = new mongoose.Schema(
 
     // ── Workspaces ──
     maxWorkspaces: { type: Number, default: 1 },
+    // Extra client workspaces purchasable as a Stripe add-on ($19/mo each on
+    // Agency). Effective workspace cap = maxWorkspaces + purchased extras.
+    maxExtraClients: { type: Number, default: 0 },
+    extraClientPrice: { type: Number, default: 0 }, // USD per extra client per month
 
     // ── Sites / GSC ──
     maxSites: { type: Number, default: null }, // null = unlimited

@@ -71,6 +71,10 @@ function invalidateOrgEntitlement(orgId = null) {
 //     the failing renewal began) so a subscription Stripe leaves past_due
 //     forever does not keep the paid tier forever.
 //   - unpaid, canceled, incomplete, incomplete_expired and paused are not paid.
+//   - A trial that never converted (P11: trialStartedAt / trialEndsAt set,
+//     trialConvertedAt null) gets NO past_due grace. Its first charge failed
+//     at the trial end (or at an early end), so nothing was ever paid: the org
+//     drops to Free until Stripe collects, then the paid tier comes back.
 
 const PAID_STATUSES = ['active', 'trialing'];
 // A Stripe subscription that still exists (not terminal). A new checkout is
@@ -100,9 +104,22 @@ function paidStatusQuery(now = new Date()) {
           { pastDueSince: { $gte: cutoff } },
           { pastDueSince: null, currentPeriodStart: { $gte: cutoff } },
         ],
+        // P11: a never-converted trial gets no dunning grace.
+        $nor: [
+          { trialStartedAt: { $ne: null }, trialConvertedAt: null },
+          { trialEndsAt: { $ne: null }, trialConvertedAt: null },
+        ],
       },
     ],
   };
+}
+
+/**
+ * P11: true for a subscription that started as a trial and never converted
+ * (no first payment yet). Pure.
+ */
+function isUnconvertedTrial(sub) {
+  return Boolean(sub && (sub.trialStartedAt || sub.trialEndsAt) && !sub.trialConvertedAt);
 }
 
 /** The same rule for a loaded subscription document. */
@@ -110,10 +127,14 @@ function isPaidSubscription(sub, now = new Date()) {
   if (!sub) return false;
   if (PAID_STATUSES.includes(sub.status)) return true;
   if (sub.status !== 'past_due') return false;
+  if (isUnconvertedTrial(sub)) return false;
   const since = sub.pastDueSince || sub.currentPeriodStart;
   if (!since) return false;
   return new Date(since).getTime() >= now.getTime() - pastDueGraceMs();
 }
+
+// The subscription fields the overlay (K2) reads; they ride on the tier read.
+const SUBSNAP_FIELDS = 'planId status purchasedExtraClients trialStartedAt trialEndsAt trialConvertedAt currentPeriodStart currentPeriodEnd';
 
 // ─── Tier resolution ────────────────────────────────────────────
 
@@ -132,7 +153,8 @@ async function getOrgTier(orgId) {
     organizationId: orgId,
     ...paidStatusQuery(),
   })
-    .select('planId')
+    // The overlay fields ride on the same read (K2): no extra query.
+    .select(SUBSNAP_FIELDS)
     .lean();
 
   const tier = sub?.planId ? sub.planId.split('-')[0] : 'free';
@@ -140,6 +162,7 @@ async function getOrgTier(orgId) {
   const normalised = tier === 'pro' ? 'professional' : tier;
 
   _set(cacheKey, normalised);
+  _set(`subsnap:${orgId}`, sub || null);
   return normalised;
 }
 
@@ -156,13 +179,110 @@ async function getTierConfig(tier) {
   return config;
 }
 
+// ─── Effective entitlement overlay (px/SPEC.md K2) ──────────────
+
+const { TRIAL_CAPS, EXTRA_CLIENT_MONTHLY_PROMPTS } = require('../config/billingPolicy');
+
+const addIfFinite = (value, delta) => (value == null ? value : value + delta);
+const capAt = (value, cap) => (value == null ? cap : Math.min(value, cap));
+
 /**
- * Convenience: resolve org → tier → config in one call.
+ * Pure: the effective config of one org from its raw tier config.
+ *   1. extra clients (Subscription.purchasedExtraClients, clamped to
+ *      maxExtraClients): maxWorkspaces += n, maxAiTrackerDailyPrompts +=
+ *      n * aiTrackerExtraClientDailyPrompts, maxAiTrackerPromptsPerMonth +=
+ *      n * 100 (churn guard);
+ *   2. trial caps while `trialing` (min of the plan and TRIAL_CAPS); white-label
+ *      and the other custom flags stay those of the plan. A trial that never
+ *      converted keeps the caps in every status but `active` (a failed first
+ *      charge: past_due, incomplete, unpaid), should such a row ever resolve
+ *      to a paid tier (paidStatusQuery already leaves it out of the grace);
+ *   3. admin Organization.entitlementOverrides, applied last.
+ * Seats are NOT folded in (four call sites already add purchasedExtraSeats).
+ * Returns a frozen copy; the cached tier config is never mutated.
+ */
+function buildEffectiveConfig(base, { tier, sub = null, overrides = null } = {}) {
+  if (!base) return base;
+  const cfg = { ...base, custom: { ...(base.custom || {}) } };
+
+  const ov = overrides && typeof overrides === 'object' ? overrides : null;
+  const maxExtra = Math.max(
+    Number(base.maxExtraClients) || 0,
+    ov && Number.isFinite(Number(ov.maxExtraClients)) ? Number(ov.maxExtraClients) : 0,
+  );
+  const trialing = sub?.status === 'trialing';
+  const trialCapped = trialing || Boolean(sub && sub.status !== 'active' && isUnconvertedTrial(sub));
+  // No add-ons while trialing (P11).
+  const extras = trialCapped ? 0 : Math.max(0, Math.min(Math.floor(Number(sub?.purchasedExtraClients) || 0), maxExtra));
+  if (extras > 0) {
+    cfg.maxWorkspaces = addIfFinite(cfg.maxWorkspaces, extras);
+    cfg.maxAiTrackerDailyPrompts = addIfFinite(
+      cfg.maxAiTrackerDailyPrompts, extras * (Number(base.aiTrackerExtraClientDailyPrompts) || 0));
+    cfg.maxAiTrackerPromptsPerMonth = addIfFinite(cfg.maxAiTrackerPromptsPerMonth, extras * EXTRA_CLIENT_MONTHLY_PROMPTS);
+  }
+
+  if (trialCapped) {
+    for (const [field, cap] of Object.entries(TRIAL_CAPS)) cfg[field] = capAt(cfg[field], cap);
+  }
+
+  if (ov) {
+    for (const [field, value] of Object.entries(ov)) {
+      if (field === 'custom' && value && typeof value === 'object') {
+        for (const [flag, on] of Object.entries(value)) cfg.custom[flag] = on;
+      } else if (field in base && field !== 'tier' && field !== 'displayName' && field !== '_id'
+        && (value === null || Number.isFinite(Number(value)))) {
+        cfg[field] = value === null ? null : Number(value);
+      }
+    }
+  }
+
+  cfg.effective = Object.freeze({
+    baseTier: tier || base.tier || null,
+    extraClients: extras,
+    trial: trialing ? Object.freeze({ endsAt: sub.trialEndsAt || sub.currentPeriodEnd || null }) : null,
+    overrides: Boolean(ov),
+  });
+  Object.freeze(cfg.custom);
+  return Object.freeze(cfg);
+}
+
+async function _orgOverrides(orgId) {
+  // Only with a live connection: unit tests that fake the models (no DB)
+  // must not buffer on an extra read.
+  if (require('mongoose').connection.readyState !== 1) return null;
+  try {
+    const Organization = require('../models/Organization');
+    const org = await Organization.findById(orgId).select('entitlementOverrides').lean();
+    return org?.entitlementOverrides || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Convenience: resolve org → tier → EFFECTIVE config in one call (K2). The
+ * config carries `effective: { baseTier, extraClients, trial, overrides }`.
+ * getTierConfig(tier) stays raw.
  * @returns {{ tier: string, config: object|null }}
  */
 async function getOrgTierConfig(orgId) {
   const tier = await getOrgTier(orgId);
-  const config = await getTierConfig(tier);
+  const base = await getTierConfig(tier);
+  if (!base) return { tier, config: base };
+
+  const effKey = `eff:${orgId}:${tier}`;
+  const cached = _get(effKey);
+  if (cached !== undefined) return { tier, config: cached };
+
+  let sub = _get(`subsnap:${orgId}`);
+  if (sub === undefined) {
+    sub = tier === 'free' ? null : await Subscription.findOne({ organizationId: orgId, ...paidStatusQuery() })
+      .select(SUBSNAP_FIELDS)
+      .lean();
+  }
+  const overrides = await _orgOverrides(orgId);
+  const config = buildEffectiveConfig(base, { tier, sub: tier === 'free' ? null : sub, overrides });
+  _set(effKey, config);
   return { tier, config };
 }
 
@@ -173,10 +293,14 @@ const TIER_ORDER = ['free', 'standard', 'professional', 'agency'];
 /**
  * Build a short upgrade hint, e.g. "Upgrade to Professional for 50 articles/month".
  */
+// Plan names as the pricing page prints them (copy review: never a tier id).
+const TIER_LABEL = Object.freeze({ free: 'Free', standard: 'Standard', professional: 'Pro', agency: 'Agency' });
+
 function _upgradeHint(currentTier, limitKey) {
   const idx = TIER_ORDER.indexOf(currentTier);
   if (idx < 0 || idx >= TIER_ORDER.length - 1) return null;
-  return `Upgrade to ${TIER_ORDER[idx + 1]} for higher limits`;
+  const next = TIER_ORDER[idx + 1];
+  return `Upgrade to ${TIER_LABEL[next] || next} for higher limits.`;
 }
 
 /**
@@ -190,6 +314,69 @@ function getPeriod(limitType) {
   const y = now.getFullYear();
   const m = String(now.getMonth() + 1).padStart(2, '0');
   return `${y}-${m}`;
+}
+
+// ─── Article counter period (money review) ──────────────────────
+//
+// Articles cost 0 credits since P15, so the monthly article counter is the only
+// thing that meters them. It used the calendar month while the subscription
+// renews on its billing anchor, so a subscriber who started on the 25th got a
+// full allowance for the 25th to the 31st and another on the 1st (and an
+// upgrade near the renewal bought a full month of the higher plan's articles
+// for a few prorated dollars). A paid org's MONTHLY article counter is now
+// keyed to its billing cycle, the same monthly cycle credits use (BIL-12):
+// creditService.billingCycle(resolveBillingAnchor(start, end), now).key,
+// "cYYYY-MM-DD". Orgs without a subscription anchor keep the calendar key.
+//
+// Transition: rows counted before this change sit on the calendar key. The
+// read adds the current calendar month's count to the cycle count, so the
+// release month behaves exactly as before (old count + new count) and from
+// the next calendar month on only the cycle counts (subscribed orgs no longer
+// write the calendar key). Never stricter than the calendar rule.
+
+const ARTICLE_COUNTER = 'articlesCreated';
+
+/** True for a billing-cycle period key ("cYYYY-MM-DD"). */
+function isCyclePeriod(period) {
+  return typeof period === 'string' && /^c\d{4}-\d{2}-\d{2}$/.test(period);
+}
+
+/**
+ * The period key of an org's article counter for `limitType`.
+ * Lifetime stays 'lifetime'; monthly is the billing-cycle key when the org's
+ * paid subscription has an anchor, else the calendar month. Never throws.
+ */
+async function getArticlePeriod(orgId, limitType = 'monthly', now = new Date()) {
+  if (limitType === 'lifetime') return 'lifetime';
+  if (!orgId) return getPeriod('monthly');
+  try {
+    let sub = _get(`subsnap:${orgId}`);
+    if (sub === undefined) {
+      // Unit tests that fake the models (no DB) must not buffer on a read.
+      if (require('mongoose').connection.readyState !== 1) return getPeriod('monthly');
+      await getOrgTier(orgId); // fills the subsnap cache (one read, shared)
+      sub = _get(`subsnap:${orgId}`);
+    }
+    if (sub && sub.currentPeriodStart) {
+      const creditService = require('./creditService');
+      const anchor = creditService.resolveBillingAnchor(sub.currentPeriodStart, sub.currentPeriodEnd);
+      if (anchor) return creditService.billingCycle(anchor, now).key;
+    }
+  } catch (err) {
+    console.error('[tierService] article period lookup failed (calendar month used):', err.message);
+  }
+  return getPeriod('monthly');
+}
+
+/**
+ * The org's article count for a period from getArticlePeriod. A cycle key
+ * also counts the current calendar month (see the transition note above).
+ */
+async function getArticleCount(orgId, period) {
+  const used = await UsageTracker.getCount(orgId, ARTICLE_COUNTER, period);
+  if (!isCyclePeriod(period)) return used;
+  const legacy = await UsageTracker.getCount(orgId, ARTICLE_COUNTER, getPeriod('monthly'));
+  return (Number(used) || 0) + (Number(legacy) || 0);
 }
 
 /**
@@ -339,7 +526,11 @@ module.exports = {
   getOrgTier,
   getTierConfig,
   getOrgTierConfig,
+  buildEffectiveConfig,
   getPeriod,
+  getArticlePeriod,
+  getArticleCount,
+  isCyclePeriod,
   incrementQuota,
   decrementQuota,
   reserveQuota,
@@ -352,5 +543,6 @@ module.exports = {
   TERMINAL_STATUSES,
   paidStatusQuery,
   isPaidSubscription,
+  isUnconvertedTrial,
   pastDueGraceMs,
 };

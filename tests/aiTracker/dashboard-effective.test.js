@@ -436,3 +436,66 @@ describe('billing (problem 1 + charge without delivery)', () => {
     assert.equal(await refreshAllCooldownUntil(tracker._id), null);
   });
 });
+
+// Tracker 2.0 (T4, tracker2-cadence lane): a scheduled scan carries the
+// weekly engines (Claude, Perplexity) it did not ask. The dashboard must read
+// that day exactly like a day where the engine answered again the same way.
+describe('Tracker 2.0: carried answers on the dashboard', () => {
+  const carry = require('../../src/services/aiTrackerCarry');
+
+  function engineRow(platformId, { mentioned, answer, brands, urls = [] }) {
+    return { ...row({ mentioned, position: mentioned ? 2 : null, brands, answer, urls, cited: urls.length > 0 }), platformId };
+  }
+
+  async function twin(ws, variant) {
+    const now = Date.now();
+    const tracker = await seedTracker(ws, { defaultModels: ['chatgpt', 'perplexity'] });
+    const p = await AiTrackerPrompt.create({ trackerId: tracker._id, prompt: 'weekly engine prompt', models: ['chatgpt', 'perplexity'], frequency: 'Daily' });
+    const pplx = engineRow('perplexity', { mentioned: true, answer: 'Suparank and Ahrefs, says Perplexity.', brands: [['Suparank', 1, true], ['Ahrefs']], urls: ['https://suparank.com/a'] });
+    const day1 = await AiTrackerScan.create({
+      trackerId: tracker._id, status: 'ready', trigger: 'cron',
+      startedAt: new Date(now - 2 * DAY - MIN), completedAt: new Date(now - 2 * DAY),
+      results: [{ promptId: p._id, prompt: p.prompt, platforms: [engineRow('chatgpt', { mentioned: false, answer: 'Ahrefs and Moz.', brands: [['Ahrefs'], ['Moz']] }), pplx] }],
+      competitorResults: [],
+    });
+    const day1Lean = await AiTrackerScan.findById(day1._id).lean();
+    const pplx2 = variant === 'carried' ? carry.composeCarriedEntry(day1Lean.results[0].platforms[1], day1Lean) : pplx;
+    await AiTrackerScan.create({
+      trackerId: tracker._id, status: 'ready', trigger: 'cron',
+      startedAt: new Date(now - DAY - MIN), completedAt: new Date(now - DAY),
+      results: [{ promptId: p._id, prompt: p.prompt, platforms: [engineRow('chatgpt', { mentioned: true, answer: 'Suparank leads, then Ahrefs.', brands: [['Suparank', 1, true], ['Ahrefs']] }), pplx2] }],
+      competitorResults: [],
+    });
+    const res = await call(aiTrackerController.getMonitor, { workspace: ws, params: { monitorId: tracker._id.toString() } });
+    assert.equal(res.statusCode, 200);
+    // The answer view's history (one entry per scan, newest first).
+    const hist = await call(aiTrackerController.getPromptHistory, { workspace: ws, params: { monitorId: tracker._id.toString(), promptId: p._id.toString() }, query: {} });
+    assert.equal(hist.statusCode, 200);
+    return { ...res.body, history: hist.body };
+  }
+
+  const strip = (x) => JSON.parse(JSON.stringify(x, (k, v) => (['carried', 'carriedFrom', 'id', 'scanId', 'promptId', 'lastChecked', 'lastCheckedAt', 'createdAt'].includes(k) ? undefined : v)));
+
+  it('headline, competitors, engine stats and the prompt row are the same; the carried cell keeps its text and says so', { timeout: 60_000 }, async () => {
+    const { ws } = await seedWorkspace({ paid: true });
+    const fresh = await twin(ws, 'fresh');
+    const carried = await twin(ws, 'carried');
+    assert.deepEqual(strip(carried.metrics), strip(fresh.metrics));
+    assert.deepEqual(strip(carried.competitors), strip(fresh.competitors));
+    assert.deepEqual(strip(carried.platformStats), strip(fresh.platformStats));
+    assert.deepEqual(strip(carried.trackedPrompts[0].platforms), strip(fresh.trackedPrompts[0].platforms));
+    assert.deepEqual(carried.trackedPrompts[0].trendHistory, fresh.trackedPrompts[0].trendHistory);
+    const cell = carried.trackedPrompts[0].platforms.find((pl) => pl.platformId === 'perplexity');
+    assert.equal(cell.carried, true);
+    assert.ok(cell.carriedFrom.answeredAt, 'answered time served for "Checked Dec 14 (weekly)"');
+    assert.equal(cell.aiResponse, 'Suparank and Ahrefs, says Perplexity.', 'text read back from the source scan');
+    // No "Lost/Now mentioned on Perplexity" for the carried day.
+    const changes = (carried.changes || []).filter((c) => c.platformId === 'perplexity');
+    assert.deepEqual(changes, []);
+    // Prompt history: the carried day's Perplexity entry has the source text and says it is carried.
+    assert.deepEqual(strip(carried.history.entries.map((e) => e.platforms)), strip(fresh.history.entries.map((e) => e.platforms)));
+    const histCell = carried.history.entries[0].platforms.find((pl) => pl.platformId === 'perplexity');
+    assert.equal(histCell.carried, true);
+    assert.equal(histCell.aiResponse, 'Suparank and Ahrefs, says Perplexity.');
+  });
+});

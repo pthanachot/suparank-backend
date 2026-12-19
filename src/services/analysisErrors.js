@@ -226,6 +226,45 @@ const FREE_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000;
 // (the frontend twin is FREE_RETRIES_USED_UP in aiSearchState.ts).
 const FREE_RETRIES_USED_UP_MESSAGE = 'Free retries are used up for today. Try again tomorrow, or re-analyze (uses credits).';
 
+// Pricing launch A4 (D7): a lifetime cap of 6 free retries per article on
+// top of the 3 per 24 hours. A provider outage used to buy 3 full runs a day
+// per article with no end. Counted in analysisFreeRetryTotal ($inc at the
+// claim, in the same write as the 24 h log).
+const FREE_RETRY_LIFETIME_CAP = 6;
+const FREE_RETRIES_LIFETIME_USED_UP_MESSAGE = 'Free retries for this article are used up. Re-analyze uses credits.';
+
+// Pricing launch A4 (D8): at most 3 free first-analysis attempts on an
+// article that never reached ready (each was a full run, and a failing
+// article could be re-keyworded and rerun free without limit). After that
+// the paid re-analysis is the route; it is refunded if it does not complete.
+const FIRST_ATTEMPT_CAP = 3;
+const FIRST_ATTEMPTS_USED_UP_MESSAGE = 'The free analysis attempts for this article are used up. Re-analyze uses credits.';
+
+const countOf = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
+
+/** A4: lifetime free retries started on this article. */
+function freeRetryLifetimeUsed(content) {
+  return countOf(content?.analysisFreeRetryTotal);
+}
+
+function freeRetryLifetimeReached(content) {
+  return freeRetryLifetimeUsed(content) >= FREE_RETRY_LIFETIME_CAP;
+}
+
+/** A4 (D8): never reached ready and its free first attempts are used up. */
+function firstAttemptsUsedUp(content) {
+  if (!content || content.analyzedAt || content.analysisStatus === 'ready') return false;
+  return countOf(content.analysisFirstAttempts) >= FIRST_ATTEMPT_CAP;
+}
+
+/** A4 (D8): the claim-time form of the first-attempt cap (missing = 0). */
+function firstAttemptCapFilter() {
+  return { analysisFirstAttempts: { $not: { $gte: FIRST_ATTEMPT_CAP } } };
+}
+
 /** G7: free retries started within the last 24 hours. */
 function freeRetriesUsed(content, now = Date.now()) {
   const log = Array.isArray(content?.analysisFreeRetryLog) ? content.analysisFreeRetryLog : [];
@@ -237,7 +276,7 @@ function freeRetriesUsed(content, now = Date.now()) {
 }
 
 function freeRetryCapReached(content, now = Date.now()) {
-  return freeRetriesUsed(content, now) >= FREE_RETRY_CAP;
+  return freeRetriesUsed(content, now) >= FREE_RETRY_CAP || freeRetryLifetimeReached(content);
 }
 
 /**
@@ -254,7 +293,14 @@ function freeRetryCapFilter(now = Date.now()) {
         { 'analysisFreeRetryLog.0': { $lte: cutoff } },
       ],
     }],
+    // Pricing launch A4: and fewer than 6 free retries ever (missing = 0).
+    analysisFreeRetryTotal: { $not: { $gte: FREE_RETRY_LIFETIME_CAP } },
   };
+}
+
+/** A4: the $inc that counts one free retry start for the lifetime cap. */
+function freeRetryLifetimeInc() {
+  return { analysisFreeRetryTotal: 1 };
 }
 
 /** G7: the $push that records one free retry start (the last 3 are kept). */
@@ -310,13 +356,25 @@ function presentAnalysisError(content, { ignoreCap = false } = {}) {
       analysisRetryFree: false,
     };
   }
+  // Pricing launch A4 (D8): an article that never reached ready and used its
+  // 3 free attempts goes the paid route, whatever the failure.
+  if (spec.retryFree && firstAttemptsUsedUp(content)) {
+    return {
+      analysisError: FIRST_ATTEMPTS_USED_UP_MESSAGE,
+      analysisErrorCode: code,
+      analysisErrorMessage: FIRST_ATTEMPTS_USED_UP_MESSAGE,
+      analysisRetryFree: false,
+    };
+  }
   // QA R9 item 2 (G7): the free retries for today are used up. No 'transient: '
   // prefix either, so an older client does not offer the free route.
+  // Pricing launch A4 (D7): or the 6 for this article's lifetime are.
   if (spec.retryFree && !ignoreCap && freeRetryCapReached(content)) {
+    const msg = freeRetryLifetimeReached(content) ? FREE_RETRIES_LIFETIME_USED_UP_MESSAGE : FREE_RETRIES_USED_UP_MESSAGE;
     return {
-      analysisError: FREE_RETRIES_USED_UP_MESSAGE,
+      analysisError: msg,
       analysisErrorCode: code,
-      analysisErrorMessage: FREE_RETRIES_USED_UP_MESSAGE,
+      analysisErrorMessage: msg,
       analysisRetryFree: false,
     };
   }
@@ -336,6 +394,9 @@ function presentAnalysisError(content, { ignoreCap = false } = {}) {
  */
 function retryFreeDue(content) {
   if (!content || IN_PROGRESS.includes(content.analysisStatus)) return false;
+  // Pricing launch A4 (D8): no free retry once the free first attempts of a
+  // never-ready article are used up.
+  if (firstAttemptsUsedUp(content)) return false;
   if (content.analysisStatus === 'failed') return presentAnalysisError(content, { ignoreCap: true }).analysisRetryFree === true;
   const bound = content.analysisRetryFreeInputs;
   if (content.analysisDegraded && bound && sameAnalysisInputs(analysisInputsOf(content), bound)) return true;
@@ -364,6 +425,14 @@ module.exports = {
   FREE_RETRY_CAP,
   FREE_RETRY_WINDOW_MS,
   FREE_RETRIES_USED_UP_MESSAGE,
+  FREE_RETRY_LIFETIME_CAP,
+  FREE_RETRIES_LIFETIME_USED_UP_MESSAGE,
+  FIRST_ATTEMPT_CAP,
+  FIRST_ATTEMPTS_USED_UP_MESSAGE,
+  freeRetryLifetimeUsed,
+  freeRetryLifetimeInc,
+  firstAttemptsUsedUp,
+  firstAttemptCapFilter,
   classifyAnalysisFailure,
   failureFields,
   presentAnalysisError,

@@ -16,6 +16,7 @@
  */
 
 const stripeService = require('../services/stripeService');
+const featureReadiness = require('../services/featureReadiness');
 const brandService = require('../services/brandService');
 const auditService = require('../services/auditService');
 const orgMemberController = require('./orgMemberController');
@@ -52,9 +53,15 @@ async function _returnOrigin(req, orgId) {
  * allowWindDown (BIL-6): reading the status and disconnecting also work while
  * the org is winding_down (its platform plan ended, clients keep access for
  * the grace). Starting a new onboarding still needs the entitlement.
+ * requireReady (pricing launch S1, onboarding only): client billing must be
+ * set up on the platform (featureReadiness 'saasMode': a live Stripe key,
+ * both webhook secrets, custom domains open, dataExport live). The route's
+ * requireFeature already checks this; onboarding creates a Stripe account,
+ * so it checks again here (a test key must never mint connected accounts in
+ * production). Status and disconnect rely on the route gate alone.
  * Writes the error response itself and returns the org (lean) or null.
  */
-async function _gate(req, res, { ownerOnly = false, allowWindDown = false } = {}) {
+async function _gate(req, res, { ownerOnly = false, allowWindDown = false, requireReady = false } = {}) {
   if (ownerOnly && req.user?.impersonatedBy) {
     res.status(403).json({ error: 'This action is not available while impersonating.', code: 'IMPERSONATION_FORBIDDEN' });
     return null;
@@ -82,6 +89,10 @@ async function _gate(req, res, { ownerOnly = false, allowWindDown = false } = {}
     res.status(503).json({ error: 'Stripe is not configured on this platform yet' });
     return null;
   }
+  if (requireReady && !(await featureReadiness.readiness('saasMode')).ready) {
+    res.status(404).json({ ...featureReadiness.NOT_READY_BODY });
+    return null;
+  }
   return org;
 }
 
@@ -102,7 +113,7 @@ function _audit(req, org, action, meta) {
 
 const startConnectOnboarding = async (req, res) => {
   try {
-    const org = await _gate(req, res, { ownerOnly: true });
+    const org = await _gate(req, res, { ownerOnly: true, requireReady: true });
     if (!org) return;
 
     try {

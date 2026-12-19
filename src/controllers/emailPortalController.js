@@ -122,6 +122,16 @@ const SYSTEM_TRIGGERS = [
     triggerCount: 0,
   },
   {
+    // px/SPEC.md P11: customer.subscription.trial_will_end (3 days before).
+    id: 'trial_ending',
+    preheader: 'Your {{planName}} trial ends on {{endDate}}.',
+    name: 'Trial Ending',
+    description: 'Sent 3 days before a 14-day trial ends and the card is charged',
+    category: 'billing',
+    variables: ['userName', 'planName', 'endDate', 'amount', 'billingUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
+    triggerCount: 0,
+  },
+  {
     id: 'credits_low',
     preheader: '{{remainingCredits}} credits left on your {{planName}} plan.',
     name: 'Credits Running Low',
@@ -581,6 +591,19 @@ const ORIGINAL_DEFAULT_TEMPLATES = {
 `),
     variables: ['userName', 'planName', 'retryDate', 'updatePaymentUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
   },
+  trial_ending: {
+    subject: 'Your {{planName}} trial ends on {{endDate}}',
+    html: wrapTemplate(`
+  ${BRAND_HEADER}
+  <h1 style="color:#111827;font-size:24px;margin-bottom:16px;">Your trial ends soon</h1>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;">Hi {{userName}},</p>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;">Your <strong>{{planName}}</strong> trial ends on <strong>{{endDate}}</strong>.</p>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;">On that day we charge <strong>{{amount}}</strong> to the card you added. Your plan then continues with its full limits.</p>
+  ${ctaButton('{{billingUrl}}', 'Manage my plan')}
+  <p style="color:#9CA3AF;font-size:14px;">Do not want to continue? Cancel from your billing settings before {{endDate}}. You will not be charged.</p>
+`),
+    variables: ['userName', 'planName', 'endDate', 'amount', 'billingUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
+  },
   credits_low: {
     subject: 'Credits Running Low - {{brandName}}',
     html: wrapTemplate(`
@@ -862,6 +885,7 @@ const REQUIRED_PLACEHOLDERS = Object.freeze({
   member_invite: ['acceptUrl'],
   payment_failed: ['updatePaymentUrl'],
   subscription_cancel_scheduled: ['billingUrl'],
+  trial_ending: ['billingUrl'],
   topup_requested: ['billingUrl'],
   analysis_ready: ['editorUrl'],
   monthly_report: ['reportUrl', 'unsubscribeUrl'],
@@ -883,6 +907,7 @@ const PLATFORM_BILLING_TRIGGERS = new Set([
   'payment_failed',
   'credits_low',
   'topup_requested',
+  'trial_ending',
 ]);
 
 /**

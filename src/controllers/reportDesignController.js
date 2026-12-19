@@ -78,12 +78,13 @@ function _serializeReport(snapshot) {
  */
 async function _monthlyEmailRefusal(workspace) {
   // Lazy: the delivery controller pulls in the whole email stack.
-  const { emailEligibility } = require('./reportDeliveryController');
+  const { emailEligibility, MONTHLY_EMAIL_PLAN_TEXT } = require('./reportDeliveryController');
   const e = await emailEligibility(workspace);
   if (e.eligible) return null;
   return {
     code: 'plan_required',
-    error: e.ineligibleMessage || 'Monthly emails need a paid plan.',
+    // px/SPEC.md P8: monthly client emails are an Agency feature.
+    error: e.ineligibleMessage || MONTHLY_EMAIL_PLAN_TEXT,
     ...(e.ineligibleReason && { reason: e.ineligibleReason }),
   };
 }

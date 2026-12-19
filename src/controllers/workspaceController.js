@@ -17,6 +17,8 @@ const gscPurge = require('../services/gscPurge');
 // Module objects (not destructured) so tests can stub withLock and the
 // teardown / client-billing contracts (wl-fix C5, C6).
 const orgLock = require('../services/orgLock');
+// px/SPEC.md T1: a moved workspace's tracker prompts join the target org's pool.
+const trackerPromptCapacity = require('../services/trackerPromptCapacity');
 const orgTeardown = require('../services/orgTeardown');
 const clientBilling = require('../services/clientBilling');
 const workspaceRehome = require('../services/workspaceRehome');
@@ -315,7 +317,14 @@ const createWorkspace = async (req, res) => {
       if (maxWs != null) {
         const wsCount = await Workspace.countDocuments({ organizationId: auth.org._id, locked: { $ne: true } });
         if (wsCount >= maxWs) {
-          return { quota: { limit: maxWs, used: wsCount, tier, limitKey: 'maxWorkspaces' }, displayName: config.displayName || tier };
+          // px/SPEC.md P6: on Agency, offer an extra client workspace ($19/mo)
+          // while extras remain (not during a trial: no add-ons then).
+          const extras = config.effective?.extraClients || 0;
+          const maxExtra = Number(config.maxExtraClients) || 0;
+          const addOn = tier === 'agency' && maxExtra > 0 && !config.effective?.trial
+            ? { kind: 'extra-client', price: Number(config.extraClientPrice) || 0, remaining: Math.max(0, maxExtra - extras) }
+            : null;
+          return { quota: { limit: maxWs, used: wsCount, tier, limitKey: 'maxWorkspaces' }, displayName: config.displayName || tier, addOn };
         }
       }
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -338,10 +347,16 @@ const createWorkspace = async (req, res) => {
       return null;
     });
     if (result?.quota) {
+      const addOn = result.addOn || null;
+      const n = result.quota.limit;
+      let error = `Your ${result.displayName} plan allows ${n} workspace${n === 1 ? '' : 's'}. Upgrade for more.`;
+      if (addOn && addOn.remaining > 0) error = `Your ${result.displayName} plan has ${result.quota.limit} workspaces. Add a client workspace for $${addOn.price} a month.`;
+      else if (addOn) error = `Your ${result.displayName} plan has ${result.quota.limit} workspaces. Talk to sales for more clients.`;
       return res.status(429).json({
-        error: `Your ${result.displayName} plan allows ${result.quota.limit} workspace(s). Upgrade for more.`,
+        error,
         code: 'QUOTA_EXCEEDED',
         quota: result.quota,
+        ...(addOn ? { addOn } : {}),
       });
     }
     const workspace = result.workspace;
@@ -739,7 +754,7 @@ const moveWorkspace = async (req, res) => {
       // Sites move with the workspace (decision 19). Under the target org's
       // sites-create lock so a site added there meanwhile cannot collide: a GSC
       // property can be attached to only one workspace per org (decision 2).
-      return orgLock.withLock(`sites-create:${targetOrg._id}`, async () => {
+      const moveUnderSitesLock = () => orgLock.withLock(`sites-create:${targetOrg._id}`, async () => {
         const conflicts = await gscPurge.findMoveConflicts(workspace._id, targetOrg._id);
         if (conflicts.length) return { conflicts };
         // D27: stop the client's billing before the workspace leaves the org.
@@ -777,6 +792,40 @@ const moveWorkspace = async (req, res) => {
         }
         return { conflicts: [], wasDefault };
       });
+
+      // px/SPEC.md T1 (promptcap D6): the workspace's active tracker prompts
+      // join the target org's prompt pool. Refused (409 PROMPT_LIMIT_ON_MOVE)
+      // when they do not fit; nothing moves. Lock order: workspace-create,
+      // then tracker-prompts (inside withCapacity), then sites-create.
+      // On a weekly-only target its Daily prompts count (and become) Weekly,
+      // as reconcile would make them before any scan. A busy pool lock
+      // throws like the other two locks here (409 BUSY below).
+      const pooled = await trackerPromptCapacity.withCapacity(
+        targetOrg._id,
+        // Counted only when the target plan has a pool (cap null = none).
+        (cap) => (cap ? trackerPromptCapacity.workspaceUnits(workspace, { weeklyOnly: !cap.dailyAllowed }) : 0),
+        async (cap) => {
+          const out = await moveUnderSitesLock();
+          const movedOk = out && Array.isArray(out.conflicts) && out.conflicts.length === 0;
+          if (movedOk && cap && !cap.dailyAllowed) {
+            try {
+              await trackerPromptCapacity.clampWorkspaceToWeekly(workspace);
+            } catch (err) {
+              // The 03:00 reconcile converts them anyway.
+              console.error('[workspace.move] Daily to Weekly clamp failed (non-fatal):', err.message);
+            }
+          }
+          return out;
+        },
+        {
+          deny: (cap, units) => ({ status: 409, body: trackerPromptCapacity.moveDenyBody(cap, units) }),
+          req,
+          action: 'workspaceMove',
+          throwOnBusy: true,
+        },
+      );
+      if (!pooled.ok) return { promptLimit: { status: pooled.status, body: pooled.body } };
+      return pooled.value;
     });
     if (moved?.quota) {
       return res.status(429).json({
@@ -784,6 +833,9 @@ const moveWorkspace = async (req, res) => {
         code: 'QUOTA_EXCEEDED',
         quota: moved.quota,
       });
+    }
+    if (moved?.promptLimit) {
+      return res.status(moved.promptLimit.status).json(moved.promptLimit.body);
     }
     if (moved?.billingFailed) {
       // 503, never 502: the edge replaces a 502 body with its own page (QA B35).

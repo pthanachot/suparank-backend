@@ -25,8 +25,12 @@ const { promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt }
 //  - remeasurePlatform: an answer measured again with the current rule.
 //  - brandNameResolver: brand → the competitor table's display name.
 function normalizeScans(scans, ownBrand) {
-  require('../services/aiTrackerAnswerRepair').repairScansInPlace(scans); // Test report Dec 19 (C1, H2, H3, M1, M2, M3): stored answers read clean
+  require('../services/aiTrackerAnswerRepair').repairScansInPlace(scans, { ownBrand }); // Test report Dec 19 (C1, H2, H3, M1, M2, M3): stored answers read clean; v3 C2: a Google mention only a chip made goes
   if (ownBrand && Array.isArray(scans) && scans.length > 0) aiTrackerView.normalizeScansInPlace(scans, ownBrand);
+  // v3 lane G (UX #1 "This is my site", UX #2): with the monitor's brand
+  // profile in scope (the dashboard runs inside brandProfile.runWithTracker),
+  // stored answers that cite another own domain count as citing you.
+  brandProfile.creditOwnDomainsInPlace(scans, urlMatchesDomain);
 }
 function remeasurePlatform(plat, ownBrand) {
   return aiTrackerView.remeasurePlatform(plat, ownBrand);
@@ -47,6 +51,8 @@ const notificationService = require('../services/notificationService');
 const { applyCustomTemplate } = require('./emailPortalController');
 // UX pass (manage lane): prompt engine guard and subject-only suggestion rules.
 const promptRules = require('../services/aiTrackerPromptRules');
+// v3 lane G: the brand profile (aliases, own domains, look-alikes) + M7 domain input.
+const brandProfile = require('../services/aiTrackerBrandProfile');
 // px/SPEC.md T1: the org's active-prompt pool (count + write under orgLock).
 const promptCapacity = require('../services/trackerPromptCapacity');
 
@@ -298,6 +304,71 @@ function pooledMetrics(results, competitorResults, domain) {
   // for older clients and the CSV). The dashboard now shows unique own pages
   // and the answers citing you (services/aiTrackerCitations.js).
   return { mentionRate, citationRate, shareOfVoice, avgSentiment, averagePosition, totalCitationCount, ...ownCitationTotals(allPlatforms, domain) };
+}
+
+/**
+ * Test report v3 (UX #3, lane E): don't let the branded prompt make a weak
+ * brand look strong. AceQuiz showed "Average rank 1.0" and "Top 3" from "What
+ * is AceQuiz?" alone while the other 5 prompts never named it. Additive
+ * dashboard fields over the effective results (each active prompt's latest
+ * answer) and the branded prompt ids (isBrandedPrompt, the rule the score's
+ * Unbranded line already uses):
+ *  - rankedPromptCount / mentionedPromptCount: prompts where an engine ranks /
+ *    names the brand ("Ranked in 1 of 6 prompts");
+ *  - unbranded (when it exists) gains averagePosition, citationRate,
+ *    rankedPromptCount, mentionedPromptCount, bestEngine ({ platformId,
+ *    visibility } or null: no engine above 0);
+ *  - notRecommendedCount: unbranded prompts with a measured answer and no
+ *    engine naming the brand ("AI doesn't recommend you yet for 5 of 6
+ *    questions");
+ *  - brandedLead (THE THRESHOLD): true when there is a branded prompt and a
+ *    mention, and either no unbranded answer names the brand (unbranded
+ *    mention rate 0) or more than half of the answers that name it answer a
+ *    branded prompt. The frontend then shows the unbranded figure as the main
+ *    one. Subject-only answers never count as a mention (H1).
+ */
+function brandedPromptView(results, brandedIds, unbranded, domain) {
+  const list = Array.isArray(results) ? results : [];
+  const isBranded = (r) => brandedIds.has(r?.promptId?.toString());
+  let rankedPromptCount = 0;
+  let mentionedPromptCount = 0;
+  let brandedMentions = 0;
+  let allMentions = 0;
+  let notRecommendedCount = 0;
+  for (const r of list) {
+    const answered = (r.platforms || []).filter(isMeasured);
+    const mentions = answered.filter((p) => p.mentioned).length;
+    allMentions += mentions;
+    if (isBranded(r)) brandedMentions += mentions;
+    if (mentions > 0) mentionedPromptCount += 1;
+    if (answered.some((p) => realRankOf(p).rank != null)) rankedPromptCount += 1;
+    if (!isBranded(r) && answered.length > 0 && mentions === 0 && !r.subjectOnlyPrompt) notRecommendedCount += 1;
+  }
+  const out = { rankedPromptCount, mentionedPromptCount, notRecommendedCount, brandedLead: false };
+  if (unbranded && typeof unbranded === 'object') {
+    const ub = list.filter((r) => !isBranded(r));
+    const ubPlatforms = ub.flatMap((r) => r.platforms || []);
+    const pooled = pooledMetrics(ub, [], domain);
+    let bestEngine = null;
+    const engines = [...new Set(ubPlatforms.filter(isMeasured).map((p) => p.platformId))];
+    for (const id of engines) {
+      const avg = averageAnswerVisibility(ubPlatforms.filter((p) => p.platformId === id));
+      if (avg.score != null && avg.score > 0 && (!bestEngine || avg.score > bestEngine.visibility)) {
+        bestEngine = { platformId: id, visibility: avg.score };
+      }
+    }
+    Object.assign(unbranded, {
+      averagePosition: averageRealRank(ubPlatforms),
+      citationRate: pooled.citationRate,
+      rankedPromptCount: ub.filter((r) => (r.platforms || []).some((p) => realRankOf(p).rank != null)).length,
+      mentionedPromptCount: ub.filter((r) => (r.platforms || []).some((p) => isMeasured(p) && p.mentioned)).length,
+      bestEngine,
+    });
+    const unbrandedMentions = allMentions - brandedMentions;
+    out.brandedLead = brandedIds.size > 0 && allMentions > 0
+      && (unbrandedMentions === 0 || brandedMentions * 2 > allMentions);
+  }
+  return out;
 }
 
 function computeMetrics(latestScan, promptCount, carryScans, domain) {
@@ -811,6 +882,13 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
         // answer names the brand only as the subject of the question.
         ...realRankOf(pl),
         ownSubjectOnly: pl.ownSubjectOnly === true,
+        // Test report v3 (H1, UX #1, lane E): why the answer is "only as the
+        // subject" ('prompt': the question is an alternatives question about
+        // the brand; 'correction': the team said so), whether the engine did
+        // name the brand there, and the team's correction (Undo).
+        ...(pl.subjectRule ? { subjectRule: pl.subjectRule } : {}),
+        ...(pl.mentionedAsSubject ? { mentionedAsSubject: true } : {}),
+        ...(pl.correction ? { correction: pl.correction } : {}),
         aiResponse: pl.aiResponse || null,
         // UX audit (H8): the mention spans are served with one prompt's
         // answers only (GET …/prompts/:id/history, which the answer view
@@ -846,6 +924,9 @@ function formatTrackedPrompts(prompts, latestScan, previousScan, recentScans, do
       // Google surfaces (additive): why the row has no score, 'subject' ("Not
       // scored") or 'no_answer' ("No AI answer"); null when it has one.
       notScoredReason: scanResult ? promptNullReason(scanResult.platforms) : null,
+      // Test report v3 (H1): the question names the brand only as the
+      // subject (every engine "only as the subject", left out of the score).
+      ...(scanResult && scanResult.subjectOnlyPrompt ? { subjectOnlyPrompt: true } : {}),
       // F18-01 + QA S5: per-prompt last-check time = when the scan holding
       // this prompt's latest delivered answer completed. lastScannedAt is the
       // schedule anchor, which Scan Now deliberately leaves alone, so it kept
@@ -1532,13 +1613,18 @@ function computeChanges(latestScan, previousScan, carryScans, {
   // gains). Competitor totals still compare across the 7 Dec counting-rule
   // change (retest 3); the own total does not (measuredAlike below).
   // Dec 19 QA (C2): scan-wide totals only when the engine set and methods match.
-  if (totals && latestScan.competitorResults && previousScan && previousScan.competitorResults
-      && !(cmp && cmp.changed)
-      && sameScannedPrompts(totalsOf, previousScan)
-      && sameDeliveredAnswers(totalsOf, previousScan)
-      && measuredAlike(totalsOf, previousScan, { rule: false })) {
-    const prevCompList = mergedCompetitorTotals(previousScan, ownBrand);
-    const currCompList = mergedCompetitorTotals(latestScan, ownBrand);
+  // v3 (H3): when they do not, the totals are re-counted over the engines
+  // both scans share with the same method (sharedEngineTotalsPair), the same
+  // engines every item above uses. They were dropped here while the page
+  // compared all-engine rows ("AceQuiz mentions: 21 → 34" with Claude and AI
+  // Mode just added; 21 → 20 over the 4 shared engines).
+  const tp = totals && previousScan ? sharedEngineTotalsPair(totalsOf, latestScan, previousScan, cmp, ownBrand) : null;
+  if (tp && tp.now.competitorResults && tp.before.competitorResults
+      && sameScannedPrompts(tp.guard, tp.before)
+      && sameDeliveredAnswers(tp.guard, tp.before)
+      && measuredAlike(tp.guard, tp.before, { rule: false })) {
+    const prevCompList = mergedCompetitorTotals(tp.before, ownBrand);
+    const currCompList = mergedCompetitorTotals(tp.now, ownBrand);
     const ownTotal = (list) => {
       const own = list.filter((c) => c.isOwn);
       return own.length > 0 ? own.reduce((s, c) => s + c.mentions, 0) : null;
@@ -1548,7 +1634,7 @@ function computeChanges(latestScan, previousScan, carryScans, {
     // Across the counting-rule change (or a regex-read answer on one side)
     // the own total was not counted alike: the rule items above say why the
     // brand counts less, so no "fewer mentions" item (no false loss).
-    if (ownBefore != null && ownNow != null && ownNow !== ownBefore && measuredAlike(totalsOf, previousScan)) {
+    if (ownBefore != null && ownNow != null && ownNow !== ownBefore && measuredAlike(tp.guard, tp.before)) {
       const up = ownNow > ownBefore;
       ownItems.push({
         type: up ? 'gained' : 'lost', kind: up ? 'mentions_up' : 'mentions_down', own: true,
@@ -1597,6 +1683,32 @@ function computeChanges(latestScan, previousScan, carryScans, {
   }
 
   return [...ownItems, ...moveItems, ...totalItems].map((c, i) => ({ id: `ch_${i}`, ...c }));
+}
+
+/**
+ * v3 (H3): the two sides computeChanges compares its scan-wide totals on.
+ *  - Same engines and methods (no `cmp`, or nothing changed): the stored
+ *    totals as before (`now` = latestScan's, guards on `totalsOf`).
+ *  - Engines or a method changed, some shared: both sides re-counted
+ *    (aggregateCompetitors) from their answers on the shared engines only
+ *    (cmp.engines), so an added engine (Claude, AI Mode) never reads as
+ *    "13 more mentions" and a removed one never as a loss.
+ *  - None shared: null (a new baseline: no totals).
+ * Returns { now, guard, before } (guard: the side the like-for-like checks
+ * read for "now").
+ */
+function sharedEngineTotalsPair(totalsOf, latestScan, previousScan, cmp, ownBrand = null) {
+  if (!previousScan) return null;
+  if (!cmp || !cmp.changed) return { now: latestScan, guard: totalsOf, before: previousScan };
+  if (cmp.newBaseline || !Array.isArray(cmp.engines) || cmp.engines.length === 0) return null;
+  // Like the stored path: a scan stored without totals (legacy) has none.
+  if (!Array.isArray(latestScan.competitorResults) || !Array.isArray(previousScan.competitorResults)) return null;
+  const onShared = (scan) => {
+    const results = aiTrackerView.restrictToEngines(scan.results, cmp.engines);
+    return { ...scan, results, competitorResults: aggregateCompetitors(results, ownBrand).competitorResults };
+  };
+  const now = onShared(totalsOf);
+  return { now, guard: now, before: onShared(previousScan) };
 }
 
 /**
@@ -2100,13 +2212,23 @@ function isUnrankedScan(scan) {
   return answered > 0 && ranked === 0;
 }
 
-function computePlatformStats(latestScan, _domain) {
+// Review (M6): `failedOnly` (optional) = the latest full scan's results of
+// active prompts the view has no answer for at all (every engine failed, no
+// earlier answer: a first scan). Their failed checks join failedCount and
+// checkedCount only ("shown for 5 of 6 prompts (1 failed)", not "5 of 5");
+// nothing else reads them (no score, `scanned` unchanged).
+function computePlatformStats(latestScan, _domain, { failedOnly = null } = {}) {
   return PLATFORM_DISPLAY.map((p) => {
     const platformResults = [];
     let mentionCount = 0;
     let citationCount = 0;
     let totalCitationUrls = 0;
     let errorCount = 0;
+    let failedOutsideView = 0;
+    for (const r of failedOnly || []) {
+      const plat = (r && Array.isArray(r.platforms) ? r.platforms : []).find((pl) => pl && pl.platformId === p.platformId);
+      if (plat && plat.error && !plat.carried) failedOutsideView++;
+    }
     // Google surfaces: coverage. answeredCount = results that can be scored
     // (isMeasured), noAnswerCount = prompts where Google showed no AI answer,
     // so the UI can say "AI Overview shown for 7 of 12 prompts". The counts
@@ -2163,8 +2285,95 @@ function computePlatformStats(latestScan, _domain) {
       errorCount,
       answeredCount,
       noAnswerCount,
+      // v3 (M6): checks of this engine that failed (an error: not "no AI
+      // answer", and a prompt the engine skips has no result at all), and
+      // every check it was asked (answered + no answer + failed), so the
+      // coverage reads "AI Overview shown for 5 of 6 prompts (1 failed)".
+      failedCount: errorCount + failedOutsideView,
+      checkedCount: answeredCount + noAnswerCount + errorCount + failedOutsideView,
     };
   });
+}
+
+// ─── v3 (M6): failed checks of the latest full scan ─────────────────────────
+// At most this many free retries of one scan's failed checks.
+const FAILED_RETRY_MAX = 2;
+
+/**
+ * v3 (M6), pure: the failed (prompt, engine) checks of `scan` (the latest
+ * full scan) that still stand: active prompts (`activeIds`), engines the
+ * monitor can still run (`engines`), never a carried entry or "no AI
+ * answer", and no prompt a newer run (a one-prompt refresh in `newerScans`)
+ * has answered since (its answers are the prompt's current ones).
+ * Returns { items: [{ promptId, prompt, engine }], checksTotal } where
+ * checksTotal counts every check of the scan's active prompts.
+ * Review: `prompts` (optional, the prompt documents): an engine the prompt
+ * no longer runs on (its own engine list) is no failure to retry (the run
+ * skips it, so the retry was used up for nothing and the check stayed
+ * listed), and an item names the prompt as it reads now.
+ */
+function failedChecksOfScan(scan, newerScans, { activeIds = null, engines = null, prompts = null } = {}) {
+  const items = [];
+  let checksTotal = 0;
+  if (!scan) return { items, checksTotal };
+  const promptById = new Map();
+  for (const doc of prompts || []) if (doc && doc._id != null) promptById.set(String(doc._id), doc);
+  const at = scan.completedAt ? new Date(scan.completedAt).getTime() : NaN;
+  const answeredLater = new Set();
+  for (const s of newerScans || []) {
+    if (!s || String(s._id) === String(scan._id)) continue;
+    const sAt = s.completedAt ? new Date(s.completedAt).getTime() : NaN;
+    if (!Number.isFinite(sAt) || !Number.isFinite(at) || sAt <= at) continue;
+    for (const r of s.results || []) {
+      if (r && r.promptId != null && promptDelivered(r)) answeredLater.add(String(r.promptId));
+    }
+  }
+  const engineOn = Array.isArray(engines) ? new Set(engines) : null;
+  for (const r of scan.results || []) {
+    const pid = r && r.promptId != null ? String(r.promptId) : null;
+    if (!pid || (activeIds && !activeIds.has(pid))) continue;
+    const plats = Array.isArray(r.platforms) ? r.platforms.filter(Boolean) : [];
+    checksTotal += plats.length;
+    if (answeredLater.has(pid)) continue;
+    const doc = promptById.get(pid) || null;
+    for (const p of plats) {
+      if (!p.error || p.carried || p.noAnswer) continue;
+      if (engineOn && !engineOn.has(p.platformId)) continue;
+      if (doc && !promptRunsEngine(doc, p.platformId)) continue;
+      const text = doc && typeof doc.prompt === 'string' && doc.prompt.trim() ? doc.prompt : (r.prompt || '');
+      items.push({ promptId: pid, prompt: text, engine: p.platformId });
+    }
+  }
+  return { items, checksTotal };
+}
+
+/** Review (M6): true when a prompt runs on `engine` (an empty or missing
+ *  engine list runs every engine of the monitor, as runScan reads it). */
+function promptRunsEngine(doc, engine) {
+  const own = doc && Array.isArray(doc.models) ? doc.models : null;
+  return !own || own.length === 0 || own.includes(engine);
+}
+
+/**
+ * v3 (M6): the dashboard's `failedChecks`, or null when nothing failed:
+ * { scanId, count, checksTotal, retryable, retriesLeft, items }. Not
+ * retryable while a scan (or a retry) runs or once the retries are used.
+ */
+function failedChecksSummary(scan, newerScans, tracker, { activeIds = null, prompts = null } = {}) {
+  if (!scan || scan.trigger === 'single') return null;
+  const { items, checksTotal } = failedChecksOfScan(scan, newerScans, { activeIds, prompts, engines: tracker ? computeAvailablePlatformIds(tracker) : null });
+  if (items.length === 0) return null;
+  const used = Number.isFinite(scan.failedRetries) ? scan.failedRetries : 0;
+  const retriesLeft = Math.max(0, FAILED_RETRY_MAX - used);
+  const running = !!tracker && (tracker.scanStatus === 'pending' || tracker.scanStatus === 'scanning');
+  return {
+    scanId: String(scan._id),
+    count: items.length,
+    checksTotal,
+    retryable: retriesLeft > 0 && !running,
+    retriesLeft,
+    items,
+  };
 }
 
 // "A", "A and B", "A, B and C".
@@ -2480,7 +2689,14 @@ function freshAnswerCount(results, scan) {
 // Review round (REVIEW-BE #2): `summary: false` (a scheduled scan, which
 // sends no notification) records the score only: the scans are loaded and
 // normalized for the headline view alone, and no change list is built.
-async function recordFullScanMetrics(tracker, scanId, { summary = true } = {}) {
+// v3 review (lane G): read with the monitor's brand profile in scope, as the
+// dashboard is, so the recorded score (monitor card, Scan History, scan
+// email) counts aliases, own domains and look-alikes the same way. This runs
+// after runScan has returned, outside the scan's own profile scope.
+function recordFullScanMetrics(tracker, scanId, opts) {
+  return brandProfile.runWithTracker(tracker, () => recordFullScanMetricsInScope(tracker, scanId, opts));
+}
+async function recordFullScanMetricsInScope(tracker, scanId, { summary = true } = {}) {
   try {
     const prompts = await AiTrackerPrompt.find({ trackerId: tracker._id }).select('_id active locked lastScannedAt').lean();
     const activeIds = new Set(prompts.filter((p) => p.active !== false && !p.locked).map((p) => p._id.toString()));
@@ -3417,7 +3633,8 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
             // subject-only flag of older answers derived on read, and each
             // prompt's last DELIVERED answer (a run where every engine failed
             // is not its last answer).
-            normalizeScans(prevScans, tracker.domain ? extractBrand(tracker.domain) : null);
+            // v3 review (lane G): with the monitor's brand profile, as the dashboard.
+            brandProfile.runWithTracker(tracker, () => normalizeScans(prevScans, tracker.domain ? extractBrand(tracker.domain) : null));
             const notScannedIds = new Set(notScannedPrompts.map((p) => p._id.toString()));
             const carryMap = new Map();
             for (const prevScan of prevScans) {
@@ -4074,6 +4291,10 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
   // merged brand names; rank, rankTotal and ownSubjectOnly derived).
   const ownBrand = extractBrand(tracker.domain);
   const { recentScans, carryScans } = await loadDashboardScans(tracker._id, oldestNeeded, { ownBrand });
+  // Test report v3 (UX #1 contract 1, H1; lane E): the team's answer
+  // corrections, then the subject-only prompt rule with the brand aliases
+  // (normalizeScansInPlace already applied it with the domain label).
+  promptRules.applyReadRules([...new Set([...carryScans, ...recentScans])], { tracker, prompts });
   // F18-08 (documented residual): dashboard trend chart is bounded to
   // `recentScans.length` (≤12) while per-prompt charts in trackedPrompts
   // can extend to `carryScans.length` (≥12 when slow-frequency prompts
@@ -4120,6 +4341,8 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
         ...(unbrandedNullReason ? { visibilityScored: false, notScoredReason: unbrandedNullReason } : {}),
       }
       : null;
+    // Test report v3 (UX #3, lane E): additive branded-vs-unbranded figures.
+    Object.assign(metrics, brandedPromptView(effective?.results || [], brandedIds, metrics.unbranded, tracker.domain));
   }
   // The brand's display name ("Pipedrive", not the domain label "pipedrive").
   const displayName = brandDisplayName(effective?.results || [], tracker.domain);
@@ -4253,7 +4476,13 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
     }
   }
   const actionScopes = actionItemScopes(openAllActionItems, openByEngine, actionEngineIds, ACTION_ITEMS_MAX);
-  const platformStats = computePlatformStats(effective, tracker.domain);
+  // Review (M6): a prompt that failed on every engine of the latest full scan
+  // with no earlier answer is in no view; its failed checks still count.
+  const viewPromptIds = new Set((effective?.results || []).map((r) => String(r.promptId)));
+  const failedOnly = latestScan && latestScan.trigger !== 'single'
+    ? (latestScan.results || []).filter((r) => r && r.promptId != null && activeIds.has(String(r.promptId)) && !viewPromptIds.has(String(r.promptId)))
+    : [];
+  const platformStats = computePlatformStats(effective, tracker.domain, { failedOnly });
   const refreshAllAt = await refreshAllCooldownUntil(tracker._id);
 
   // Answers in the current view that only the regex fallback analysed (no
@@ -4324,6 +4553,10 @@ async function buildDashboardResponse(tracker, { workspace = null } = {}) {
     actionItemsOpenCounts: actionScopes.counts,
     actionItemsExtra: actionScopes.extra,
     platformStats,
+    // v3 (M6): the latest full scan's failed checks and their free retry
+    // ({ scanId, count, checksTotal, retryable, retriesLeft, items }), null
+    // when none failed.
+    failedChecks: failedChecksSummary(latestScan, carryScans, tracker, { activeIds, prompts }),
     // When Refresh all is allowed again (one per hour per monitor), or null.
     refreshAllAvailableAt: refreshAllAt ? refreshAllAt.toISOString() : null,
     analysis: { answers, unrankedAnswers },
@@ -4369,7 +4602,8 @@ const getTracker = async (req, res) => {
       });
     }
 
-    res.json(await buildDashboardResponse(tracker, { workspace }));
+    // v3 lane G: the monitor's brand profile in scope (own domains count as cited).
+    res.json(await brandProfile.runWithTracker(tracker, () => buildDashboardResponse(tracker, { workspace })));
   } catch (err) {
     console.error('getTracker error:', err.message);
     res.status(500).json({ error: 'Failed to fetch AI tracker data' });
@@ -4428,6 +4662,11 @@ const updateTracker = async (req, res) => {
         update.nextScanAt = new Date();
       }
     }
+    // v3 contract 5: the brand profile fields sent (as updateMonitor).
+    const brandBody = brandProfile.readBrandProfileBody(req.body, tracker.domain, tracker);
+    if (brandBody.error) return res.status(400).json({ error: brandBody.error, code: 'BRAND_PROFILE_INVALID' });
+    Object.assign(update, brandBody.update);
+    if (brandBody.update.ignoreNames) update.dismissedCompetitors = hiddenWithIgnoreNames(tracker, brandBody.update.ignoreNames);
 
     if (Object.keys(update).length === 0) {
       return res.status(400).json({ error: 'No fields to update' });
@@ -4484,7 +4723,8 @@ const suggestPrompts = async (req, res) => {
     entry.timestamps.push(now);
     _suggestRateMap.set(rateKey, entry);
 
-    const { domain } = req.body;
+    // v3 M7: the scheme and www in any letter case, host lower case.
+    const domain = brandProfile.normalizeDomainInput(req.body.domain);
     if (!domain || typeof domain !== 'string' || !domain.trim()) {
       return res.status(400).json({ error: 'Domain is required' });
     }
@@ -4503,8 +4743,13 @@ const suggestPrompts = async (req, res) => {
 
 The goal is to measure ORGANIC visibility — whether AI naturally recommends this brand when users ask about the category, NOT whether AI mentions the brand when users ask about the brand directly.
 
-Return a JSON object with a "suggestions" key containing an array of exactly 8 items:
-{"suggestions": [{"prompt": "the search prompt", "category": "brand", "reason": "why this prompt matters"}]}
+Return a JSON object with a "suggestions" key containing an array of exactly 8 items, and a "brand" key:
+{"suggestions": [{"prompt": "the search prompt", "category": "brand", "reason": "why this prompt matters"}], "brand": {"name": "the brand name as the site writes it", "spellings": ["other ways people write the name"], "competitors": ["direct competitor brand"], "lookalikes": ["other product, company or domain with a similar name"]}}
+
+BRAND RULES:
+- spellings: up to 3 other ways people write this brand's name (with or without a space, a short form). Empty if none.
+- competitors: 3 to 5 direct competitors, brand names only (no generic words, no review sites).
+- lookalikes: up to 3 OTHER products, companies, games or domains with a similar name that are NOT this brand (e.g. a different company on a .io domain). Only real ones you found; empty if none.
 
 Categories: brand, feature, comparison, industry.
 - brand: ONE baseline query that mentions the brand name (e.g. "what is [brand]") — to check if AI knows about it at all
@@ -4559,8 +4804,20 @@ Examples for suparank.com (SEO/AI visibility tool):
       schema: {
         type: 'object',
         additionalProperties: false,
-        required: ['suggestions'],
+        required: ['suggestions', 'brand'],
         properties: {
+          // v3 lane G (UX #2): prefills "Confirm your brand".
+          brand: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['name', 'spellings', 'competitors', 'lookalikes'],
+            properties: {
+              name: { type: 'string' },
+              spellings: { type: 'array', items: { type: 'string' } },
+              competitors: { type: 'array', items: { type: 'string' } },
+              lookalikes: { type: 'array', items: { type: 'string' } },
+            },
+          },
           suggestions: {
             type: 'array',
             items: {
@@ -4580,6 +4837,9 @@ Examples for suparank.com (SEO/AI visibility tool):
 
     // Primary: Responses API with web_search (can look up unknown domains)
     let valid = [];
+    // v3 lane G (UX #2): the brand's names, competitors and look-alikes found
+    // by the same analysis (prefills "Confirm your brand"); null when unknown.
+    let suggestedBrand = null;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 45000);
     try {
@@ -4617,7 +4877,9 @@ Examples for suparank.com (SEO/AI visibility tool):
         }
         if (content) {
           try {
-            valid = validateSuggestions(JSON.parse(content));
+            const parsedContent = JSON.parse(content);
+            valid = validateSuggestions(parsedContent);
+            if (valid.length > 0) suggestedBrand = brandProfile.readSuggestedBrand(parsedContent, domainTrimmed); // v3 lane G (UX #2)
           } catch { /* parse failed, will try fallback */ }
         }
       } else {
@@ -4664,7 +4926,9 @@ Examples for suparank.com (SEO/AI visibility tool):
           const content = data.choices?.[0]?.message?.content;
           if (content) {
             try {
-              valid = validateSuggestions(JSON.parse(content));
+              const parsedContent = JSON.parse(content);
+              valid = validateSuggestions(parsedContent);
+              if (valid.length > 0) suggestedBrand = brandProfile.readSuggestedBrand(parsedContent, domainTrimmed); // v3 lane G (UX #2)
             } catch { /* parse failed */ }
           }
         } else {
@@ -4685,7 +4949,10 @@ Examples for suparank.com (SEO/AI visibility tool):
     if (valid.length > 0) {
       await creditService.deductForRequest(req);
     }
-    res.json({ suggestions: valid.length > 0 ? valid : buildDefaultSuggestions(domainTrimmed) });
+    res.json({
+      suggestions: valid.length > 0 ? valid : buildDefaultSuggestions(domainTrimmed),
+      ...(valid.length > 0 && suggestedBrand ? { brand: suggestedBrand } : {}),
+    });
   } catch (err) {
     console.error('suggestPrompts error:', err.message);
     const fallbackDomain = req.body?.domain?.trim() || null;
@@ -4704,7 +4971,10 @@ const setup = async (req, res) => {
   try {
     const workspace = req.workspace;
 
-    const { domain, name, prompts, platforms, googleCountry } = req.body;
+    const { name, prompts, platforms, googleCountry } = req.body;
+    // v3 M7: "Https://acequiz.ai" and "HTTPS://WWW.AceQuiz.ai" are acequiz.ai
+    // (scheme and www in any case, path/port/trailing dot cut, host lower case).
+    const domain = brandProfile.normalizeDomainInput(req.body.domain);
 
     if (!domain || typeof domain !== 'string' || !domain.trim()) {
       return res.status(400).json({ error: 'Domain is required' });
@@ -4728,6 +4998,10 @@ const setup = async (req, res) => {
     if (name != null && typeof name === 'string' && name.trim().length > 100) {
       return res.status(400).json({ error: 'Monitor name must be 100 characters or fewer' });
     }
+    // v3 contract 5 (UX #2): the "Confirm your brand" step's profile, checked
+    // before any quota moves. Absent fields: an empty profile.
+    const brandBody = brandProfile.readBrandProfileBody(req.body, domain);
+    if (brandBody.error) return res.status(400).json({ error: brandBody.error, code: 'BRAND_PROFILE_INVALID' });
 
     // Validate platforms and monitor count against tier limits. Google
     // surfaces: the 6 engine ids; the tier cap below still limits the count.
@@ -4907,6 +5181,11 @@ const setup = async (req, res) => {
           domain: domain.trim(),
           defaultModels: selectedPlatforms,
           ...(market.country ? { googleCountry: market.country } : {}),
+          // v3 contract 5: the confirmed brand profile. Look-alike names are
+          // also hidden from the competitor list ("Not a competitor"), so a
+          // scan that still finds "The Ace Quiz" never lists it.
+          ...brandBody.update,
+          ...(brandBody.update.ignoreNames && brandBody.update.ignoreNames.length > 0 ? { dismissedCompetitors: brandBody.update.ignoreNames } : {}),
           scanStatus: 'pending',
           nextScanAt: new Date(),
         });
@@ -4969,6 +5248,11 @@ const setup = async (req, res) => {
     // Usage already incremented atomically above (no separate increment needed)
 
     // Competitors are now fully auto-detected by the scan engine from AI responses
+    // v3 (UX #2): the likely competitors confirmed in "Confirm your brand" are
+    // pinned like Add competitor does (AiTrackerCompetitor, isOwn false), so
+    // the first scan's table already shows them. Best effort: a failure here
+    // never fails the setup.
+    await seedConfirmedCompetitors(tracker, req.body, brandBody.update);
 
     // Fire-and-forget: the first scan. It is ZERO-CREDIT (bill:false): the
     // prompts it scans were just paid for out of the plan's prompt allowance,
@@ -5298,6 +5582,316 @@ const refreshPrompt = async (req, res) => {
     res.status(500).json({ error: 'Failed to scan this prompt' });
   }
 };
+
+// ─── POST /:workspaceNumber/ai-tracker[/monitors/:monitorId]/scan/retry-failed ───
+//
+// v3 (M6): a FREE retry of the failed (prompt, engine) checks of the latest
+// full scan (no credit middleware, nothing charged; the vendor costs are
+// recorded in the cost ledger as for any scan). At most FAILED_RETRY_MAX per
+// scan (counted on the scan). 409 while a scan runs, 400 when nothing failed
+// or the retries are used. 202 { ok, retrying }: it runs in the background
+// (executeRetryFailed) and the client follows it with the scan status poll.
+
+/** The newest ready full scan of a monitor (answers left out), or null. */
+async function latestFullScanOf(trackerId) {
+  return AiTrackerScan.findOne({ trackerId, status: 'ready', ...FULL_SCAN })
+    .sort({ completedAt: -1 }).select(SCAN_WITHOUT_ANSWERS).lean();
+}
+
+/** The failed checks of the latest full scan, as the dashboard lists them. */
+async function retryableFailedChecks(tracker) {
+  const scan = await latestFullScanOf(tracker._id);
+  if (!scan) return { scan: null, items: [] };
+  const newer = await AiTrackerScan.find({ trackerId: tracker._id, status: 'ready', completedAt: { $gt: scan.completedAt } })
+    .select('completedAt results.promptId results.platforms.platformId results.platforms.error results.platforms.noAnswer results.platforms.carried')
+    .lean();
+  // The run's prompts (active, unlocked), with their own engine lists and
+  // current text (review: an engine turned off for one prompt is no failure).
+  const prompts = await AiTrackerPrompt.find({ trackerId: tracker._id, active: { $ne: false }, locked: { $ne: true } })
+    .select('_id prompt models').lean();
+  const activeIds = new Set(prompts.map((p) => String(p._id)));
+  const { items } = failedChecksOfScan(scan, newer, { activeIds, prompts, engines: computeAvailablePlatformIds(tracker) });
+  return { scan, items };
+}
+
+/**
+ * Pure. The scan grid of a queued retry: every row of the scan (its active
+ * prompts, in result order) with each engine's stored checks, the retried
+ * ones queued. Returns { promptIds, platformStatuses }.
+ */
+function queuedRetryProgress(scan, items, engines, activeIds) {
+  const rows = (scan?.results || []).filter((r) => r && r.promptId != null && (!activeIds || activeIds.has(String(r.promptId))));
+  const promptIds = rows.map((r) => r.promptId);
+  const retry = new Set((items || []).map((x) => `${x.engine}|${x.promptId}`));
+  const platformStatuses = (engines || []).map((engine) => {
+    let cells = '';
+    let waiting = false;
+    for (const r of rows) {
+      const pid = String(r.promptId);
+      const p = (r.platforms || []).find((x) => x && x.platformId === engine);
+      if (retry.has(`${engine}|${pid}`)) { cells += 'q'; waiting = true; } else if (!p) cells += 's';
+      else cells += p.error ? 'f' : p.noAnswer ? 'n' : 'd';
+    }
+    return { platformId: engine, status: waiting ? 'queued' : 'completed', completed: 0, cells };
+  });
+  return { promptIds, platformStatuses };
+}
+
+const retryFailedChecks = async (req, res) => {
+  try {
+    const tracker = await resolveRouteTracker(req, res);
+    if (!tracker) return;
+
+    await recoverStuckScans(tracker.workspaceId);
+    if (tracker.scanStatus === 'pending' || tracker.scanStatus === 'scanning') {
+      return res.status(409).json({ error: 'A scan is already in progress' });
+    }
+
+    const { scan, items } = await retryableFailedChecks(tracker);
+    if (!scan || items.length === 0) {
+      return res.status(400).json({ error: 'No failed checks to retry.', code: 'NOTHING_TO_RETRY' });
+    }
+    if ((Number.isFinite(scan.failedRetries) ? scan.failedRetries : 0) >= FAILED_RETRY_MAX) {
+      return res.status(400).json({ error: 'The free retries for this scan are used. The next scan checks these again.', code: 'RETRIES_USED' });
+    }
+
+    // Claim the monitor (the same lock every scan takes), then one retry of
+    // this scan; a refused reservation gives the lock back as it was.
+    const engines = computeAvailablePlatformIds(tracker);
+    const activeIds = new Set((await runPromptIdsOf(tracker._id)).map(String));
+    const queued = queuedRetryProgress(scan, items, engines, activeIds);
+    const claimed = await AiTracker.findOneAndUpdate(
+      { _id: tracker._id, scanStatus: { $nin: ['pending', 'scanning'] } },
+      {
+        $set: {
+          scanStatus: 'pending', scanProgress: 0, scanError: null, scanScope: 'all', scanPromptId: null,
+          scanPromptsDone: 0, scanPromptsTotal: queued.promptIds.length, scanStartedAt: new Date(),
+          scanPromptIds: queued.promptIds, platformStatuses: queued.platformStatuses,
+        },
+        $unset: { scanEtaAt: 1 },
+      },
+      { new: true },
+    );
+    if (!claimed) return res.status(409).json({ error: 'A scan is already in progress' });
+    const reserved = await AiTrackerScan.findOneAndUpdate(
+      { _id: scan._id, $or: [{ failedRetries: { $exists: false } }, { failedRetries: null }, { failedRetries: { $lt: FAILED_RETRY_MAX } }] },
+      { $inc: { failedRetries: 1 } },
+      { new: true },
+    );
+    if (!reserved) {
+      await AiTracker.updateOne(
+        { _id: tracker._id, scanStatus: 'pending' },
+        { $set: { scanStatus: tracker.scanStatus || 'ready', scanError: tracker.scanError || null, scanProgress: tracker.scanProgress ?? 0, platformStatuses: [], scanPromptIds: [], scanPromptsTotal: null, scanPromptsDone: null, scanStartedAt: null } },
+      );
+      return res.status(400).json({ error: 'The free retries for this scan are used. The next scan checks these again.', code: 'RETRIES_USED' });
+    }
+
+    executeRetryFailed(tracker._id, req.user?.userId || null, { scanId: scan._id, pairs: items }).catch((err) => {
+      console.error('[ai-tracker-scan] failed-check retry kickoff failed:', err.message);
+    });
+
+    res.status(202).json({
+      ok: true,
+      retrying: items.length,
+      retriesLeft: Math.max(0, FAILED_RETRY_MAX - (reserved.failedRetries || 0)),
+      scanStatus: 'pending',
+    });
+  } catch (err) {
+    console.error('retryFailedChecks error:', err.message);
+    res.status(500).json({ error: 'Failed to retry the failed checks' });
+  }
+};
+
+/**
+ * v3 (M6): the background run of a free retry. Claims the monitor (pending
+ * to scanning, as executeScan does), asks the failed checks again
+ * (aiTrackerScanEngine.runRetryChecks: the scan's own search, analyzer and
+ * cost rows), merges the answers into the scan they belong to and
+ * recomputes what a scan's end does: the competitor picture, the engine set
+ * and the recorded headline numbers (recordFullScanMetrics). Charges
+ * nothing; no new history entry; "Last scan" does not move. A retry that
+ * never started asking (another run took the monitor, the scan is gone)
+ * gives its retry back; once checks were asked (vendor cost spent) it stays
+ * used, even when the run then throws (review: it was given back on any
+ * throw before the merge, so a run that failed late was free to repeat).
+ * Never throws.
+ */
+async function executeRetryFailed(trackerId, userId, { scanId, pairs }) {
+  let claimed = null;
+  let started = false;
+  try {
+    claimed = await AiTracker.findOneAndUpdate(
+      { _id: trackerId, scanStatus: 'pending' },
+      // currentScanId is the scan being completed, so Scan History and "What
+      // changed" never show a second, running scan (scanStillRunning).
+      { $set: { scanStatus: 'scanning', currentScanId: scanId } },
+      { new: true },
+    );
+    if (!claimed) {
+      // Another run took the monitor first (a scheduled scan in the moment
+      // between the click and this claim): this retry never ran, so it is
+      // given back.
+      await AiTrackerScan.updateOne({ _id: scanId, failedRetries: { $gt: 0 } }, { $inc: { failedRetries: -1 } }).catch(() => {});
+      return;
+    }
+    const tracker = claimed;
+    const scan = await AiTrackerScan.findById(scanId).lean();
+    if (!scan || scan.status !== 'ready') throw new Error('the scan to retry is gone');
+
+    // The grid rows (scan order), re-read: a prompt paused or locked since
+    // the click is not asked.
+    const rowIds = (tracker.scanPromptIds || []).map(String);
+    const docs = await AiTrackerPrompt.find({ _id: { $in: rowIds }, trackerId, active: { $ne: false }, locked: { $ne: true } }).lean();
+    const byId = new Map(docs.map((d) => [String(d._id), d]));
+    const prompts = rowIds.map((id) => byId.get(id)).filter(Boolean);
+    // Review: nor an engine turned off since the click, for the monitor or
+    // for that prompt (runScan would skip it and the retry was used up for
+    // nothing). Nothing left to ask: the retry never starts (given back).
+    const enginesOn = new Set(computeAvailablePlatformIds(tracker));
+    const asked = (pairs || []).filter((x) => x && byId.has(String(x.promptId)) && enginesOn.has(x.engine)
+      && promptRunsEngine(byId.get(String(x.promptId)), x.engine));
+    if (asked.length === 0) throw new Error('no failed check is left to ask');
+    const promptsTotal = prompts.length;
+    if (prompts.length !== rowIds.length) {
+      await AiTracker.findByIdAndUpdate(trackerId, { $set: { scanPromptIds: prompts.map((p) => p._id), scanPromptsTotal: promptsTotal } });
+    }
+
+    let orgId = null;
+    let tier = '';
+    let workspaceNumber = null;
+    let tierConfig = null;
+    try {
+      const ws = await Workspace.findById(tracker.workspaceId);
+      orgId = ws?.organizationId?.toString() || null;
+      workspaceNumber = ws?.workspaceNumber ?? null;
+      if (orgId) {
+        const t = await tierService.getOrgTierConfig(orgId);
+        tier = t?.tier || '';
+        tierConfig = t?.config || null;
+      }
+    } catch { /* best-effort: the cost rows go without the tier */ }
+    // Lead (v3 review): the per-tier engine cap applies to a retry as it does
+    // to a scan (executeScan step 2b): after a downgrade, engines over the cap
+    // are not asked. Nothing left to ask: the retry never starts (given back).
+    if (tierConfig && Array.isArray(tracker.defaultModels) && tracker.defaultModels.length > 0) {
+      const allowed = new Set(clampEnginesToTier(tracker.defaultModels, tierConfig.maxAiTrackerPlatforms));
+      for (let i = asked.length - 1; i >= 0; i--) if (!allowed.has(asked[i].engine)) asked.splice(i, 1);
+      if (asked.length === 0) throw new Error('no failed check is left to ask');
+    }
+    const costCtx = {
+      organizationId: orgId,
+      workspaceId: tracker.workspaceId,
+      userId,
+      tier,
+      trackerId: String(trackerId),
+      // The vendor cost of the retry belongs to the scan it completes.
+      runId: String(scanId),
+      trigger: 'retry_failed',
+      promptId: null,
+      promptCount: promptsTotal,
+      platformCount: tracker.defaultModels?.length || 0,
+    };
+
+    let lastEtaAt = null;
+    const { runRetryChecks } = require('../services/aiTrackerScanEngine');
+    // From here checks are asked (vendor cost): the retry stays used.
+    started = true;
+    const run = await runRetryChecks(tracker, prompts, asked, async (progress, platformStatuses, askedStatuses) => {
+      const etaAt = scanProgressSvc.nextEtaAt(askedStatuses || platformStatuses, promptsTotal, Date.now(), lastEtaAt);
+      lastEtaAt = etaAt;
+      await AiTracker.findByIdAndUpdate(trackerId, {
+        $set: {
+          scanProgress: progress,
+          platformStatuses,
+          scanPromptsDone: AiTracker.promptsDoneOfStatuses(platformStatuses, promptsTotal) ?? promptsDoneOf(progress, promptsTotal),
+        },
+        $min: { scanEtaAt: new Date(etaAt) },
+      });
+    }, costCtx, { priorResults: scan.results || [] });
+
+    // The monitor was deleted meanwhile: nothing to write to.
+    if (!(await AiTracker.exists({ _id: trackerId }))) return;
+
+    const now = new Date();
+    await AiTrackerScan.updateOne({ _id: scanId }, {
+      $set: {
+        results: run.results,
+        competitorResults: run.competitorResults,
+        detectedBrands: run.detectedBrands || [],
+        engines: aiTrackerView.deriveEngineSet(run.results),
+        lastRetryAt: now,
+        lastRetry: { asked: run.retried.length, recovered: run.recovered },
+      },
+    });
+    // Tracker 2.0 per-engine state of each recovered check: answered by this
+    // scan (the carry source), no failed-ask strike. The schedule anchor is
+    // left as the scan left it (due: none).
+    try {
+      const recovered = new Map();
+      for (const x of run.retried) {
+        if (!x.ok) continue;
+        if (!recovered.has(x.promptId)) recovered.set(x.promptId, []);
+        recovered.get(x.promptId).push(x.engine);
+      }
+      const resultOf = new Map(run.results.map((r) => [String(r.promptId), r]));
+      const ops = [];
+      for (const p of prompts) {
+        const engines = recovered.get(String(p._id));
+        if (!engines) continue;
+        const set = trackerCadence.engineStateWrites(p, resultOf.get(String(p._id)), { ask: engines, due: [], carry: [] }, {
+          scanId, scanStart: scan.startedAt ? new Date(scan.startedAt) : now, now,
+        });
+        if (Object.keys(set).length > 0) ops.push({ updateOne: { filter: { _id: p._id }, update: { $set: set } } });
+      }
+      if (ops.length > 0) await AiTrackerPrompt.bulkWrite(ops, { ordered: false });
+    } catch (err) {
+      console.error(`[ai-tracker-scan] retry engine state write failed for tracker ${trackerId}:`, err.message);
+    }
+    // The stored headline numbers (Scan History, charts, monitor card) of
+    // this scan, while it is still the newest full scan.
+    await recordFullScanMetrics(tracker, scanId, { summary: false });
+
+    await AiTracker.findByIdAndUpdate(trackerId, {
+      $set: {
+        scanStatus: 'ready', scanProgress: 100, scanError: null, currentScanId: null,
+        scanScope: 'all', scanPromptId: null,
+        platformStatuses: (run.availablePlatformIds || []).map((pid) => ({ platformId: pid, status: 'completed' })),
+      },
+    });
+    console.log(
+      `[ai-tracker-scan] RETRY COMPLETE tracker=${trackerId} scanId=${scanId} asked=${run.retried.length} ` +
+      `recovered=${run.recovered} errors=${run.telemetry?.errorCount ?? 0} credits=0`,
+    );
+    // Review: no "All 0 failed checks now have answers" when the engine could
+    // not be asked after all (its key gone from this server).
+    if (userId && run.retried.length > 0) {
+      const n = run.retried.length;
+      void notificationService.emit({
+        userId,
+        type: 'tracker.scan_ready',
+        title: 'Failed checks retried',
+        body: run.recovered === n
+          ? `${n === 1 ? 'The failed check now has an answer' : `All ${n} failed checks now have answers`}. Nothing was charged.`
+          : `${run.recovered} of ${n} failed check${n === 1 ? '' : 's'} now ${run.recovered === 1 ? 'has an answer' : 'have answers'}. Nothing was charged.`,
+        link: scanReadyLink({ workspaceNumber, trackerId, trigger: 'manual', nothingDelivered: false, singlePromptId: null }),
+      });
+    }
+  } catch (err) {
+    console.error(`[ai-tracker-scan] failed-check retry failed for tracker ${trackerId}:`, err.message);
+    // A retry that never asked a check is given back; one that did stays
+    // used (its vendor cost is spent). The monitor goes back to ready with
+    // its results as they were (no failure banner: the scan itself is fine).
+    if (!started && scanId) {
+      await AiTrackerScan.updateOne({ _id: scanId, failedRetries: { $gt: 0 } }, { $inc: { failedRetries: -1 } }).catch(() => {});
+    }
+    if (claimed) {
+      await AiTracker.updateOne(
+        { _id: trackerId, scanStatus: 'scanning', currentScanId: scanId },
+        { $set: { scanStatus: 'ready', scanProgress: 100, scanError: null, currentScanId: null, scanScope: 'all', scanPromptId: null, platformStatuses: [] } },
+      ).catch(() => {});
+    }
+  }
+}
 
 // ─── POST /:workspaceNumber/ai-tracker/prompts ───────────────────────────
 
@@ -5856,6 +6450,81 @@ async function loadActionStates(trackerId) {
 // collection, so AiTracker.updatedAt (the "scan ran elsewhere" stamp) does
 // not move. A prompt key must name a prompt of this monitor; a started
 // draft must be this workspace's.
+// ─── Test report v3 (UX #1, contract 1, lane E): answer corrections ───────
+// POST .../prompts/:promptId/corrections (workspace and monitor paths)
+// body { engine, kind: 'not_my_brand' | 'subject_only', scanId?, clear? }
+// -> 200 { ok: true, corrections: [{ engine, kind, scanId, createdAt }] }.
+// Without scanId the correction is for the answer the dashboard shows: the
+// newest ready scan holding a measured answer of this prompt on that engine.
+// Applied at read time (aiTrackerPromptRules.applyPromptCorrections) to the
+// prompt score, monitor score, engine breakdown and KPIs of that scan.
+async function correctionScanId(trackerId, promptId, engine) {
+  const scans = await AiTrackerScan.find({ trackerId, status: 'ready', 'results.promptId': promptId })
+    .sort({ completedAt: -1 }).limit(20)
+    .select('_id results.promptId results.platforms.platformId results.platforms.error results.platforms.noAnswer results.platforms.carried')
+    .lean();
+  for (const s of scans) {
+    const r = (s.results || []).find((x) => String(x.promptId) === String(promptId));
+    const p = r && (r.platforms || []).find((x) => x && x.platformId === engine);
+    if (p && isMeasured(p) && !p.carried) return String(s._id);
+  }
+  return null;
+}
+
+const setPromptCorrection = async (req, res) => {
+  try {
+    const tracker = await resolveRouteTracker(req, res);
+    if (!tracker) return;
+    const { promptId } = req.params;
+    if (!isValidObjectId(promptId)) return res.status(400).json({ error: 'Invalid prompt ID' });
+    const body = req.body || {};
+    const engine = typeof body.engine === 'string' ? body.engine.trim() : '';
+    if (!PLATFORM_IDS.includes(engine)) return res.status(400).json({ error: 'Invalid engine' });
+    const clear = body.clear === true;
+    const kind = typeof body.kind === 'string' ? body.kind : null;
+    if (!clear && !promptRules.CORRECTION_KINDS.includes(kind)) {
+      return res.status(400).json({ error: 'Invalid correction' });
+    }
+    if (body.scanId != null && body.scanId !== '' && !isValidObjectId(String(body.scanId))) {
+      return res.status(400).json({ error: 'Invalid scan ID' });
+    }
+    const prompt = await AiTrackerPrompt.findOne({ _id: promptId, trackerId: tracker._id }).select('_id corrections');
+    if (!prompt) return res.status(404).json({ error: 'Prompt not found' });
+    let scanId = body.scanId ? String(body.scanId) : null;
+    if (scanId) {
+      // Review fix (v3): the scan must be this monitor's AND hold this
+      // prompt's answer from that engine (a correction of nothing was
+      // stored). A carried copy is keyed on the scan that delivered it, the
+      // key the read rule and the default use.
+      const owned = await AiTrackerScan.findOne({ _id: scanId, trackerId: tracker._id })
+        .select('_id results.promptId results.platforms.platformId results.platforms.error results.platforms.noAnswer results.platforms.carried results.platforms.carriedFrom')
+        .lean();
+      if (!owned) return res.status(404).json({ error: 'Scan not found' });
+      const r = (owned.results || []).find((x) => String(x?.promptId) === String(prompt._id));
+      const p = r && (r.platforms || []).find((x) => x && x.platformId === engine);
+      if (p && isMeasured(p) && p.carried && p.carriedFrom?.scanId) scanId = String(p.carriedFrom.scanId);
+      else if (!clear && !(p && isMeasured(p))) {
+        return res.status(400).json({ error: 'There is no answer from this engine to correct in that scan.' });
+      }
+    } else {
+      scanId = await correctionScanId(tracker._id, prompt._id, engine);
+      if (!scanId && !clear) return res.status(400).json({ error: 'There is no answer from this engine to correct yet.' });
+    }
+    const next = promptRules.nextCorrections(prompt.corrections || [], { engine, kind, scanId, clear });
+    const stored = next.map((c) => ({
+      engine: c.engine, kind: c.kind, scanId: c.scanId, createdAt: c.createdAt,
+      by: c.by !== undefined ? c.by : (c.scanId === scanId && c.engine === engine && isValidObjectId(String(req.user?.userId || '')) ? req.user.userId : null),
+    }));
+    await AiTrackerPrompt.updateOne({ _id: prompt._id, trackerId: tracker._id }, { $set: { corrections: stored } });
+    // The monitor list card scores from the answers (memo): drop its copy.
+    try { cardMemo.clear(); } catch { /* the memo is declared later in this module */ }
+    return res.json({ ok: true, corrections: promptRules.serializeCorrections(stored) });
+  } catch (error) {
+    console.error('[ai-tracker] setPromptCorrection error:', error.message);
+    return res.status(500).json({ error: 'Could not save the correction' });
+  }
+};
+
 const setActionItemState = async (req, res) => {
   try {
     const tracker = await resolveRouteTracker(req, res);
@@ -6107,6 +6776,8 @@ function monitorCardKey(tracker, prompts, newestRun) {
     String(tracker._id), tracker.domain || '', hidden,
     newestRun ? `${newestRun._id}@${new Date(newestRun.completedAt).getTime()}` : '',
     promptSig, SCORE_VERSION, Math.floor(Date.now() / DAY_MS),
+    // v3 review (lane G): the brand profile moves the numbers too.
+    JSON.stringify(brandProfile.servedProfile(tracker)),
   ].join('#');
   return crypto.createHash('sha1').update(raw).digest('hex');
 }
@@ -6123,7 +6794,8 @@ function monitorCardKey(tracker, prompts, newestRun) {
  */
 async function monitorCardFromAnswers(tracker) {
   const [prompts, newestRun] = await Promise.all([
-    AiTrackerPrompt.find({ trackerId: tracker._id }).select('_id active locked lastScannedAt').lean(),
+    // Test report v3 (UX #1): corrections too (applied below, like the dashboard).
+    AiTrackerPrompt.find({ trackerId: tracker._id }).select('_id active locked lastScannedAt corrections').lean(),
     AiTrackerScan.findOne({ trackerId: tracker._id, status: 'ready' }).sort({ completedAt: -1 }).select({ _id: 1, completedAt: 1 }).lean(),
   ]);
   if (!newestRun) return null;
@@ -6134,7 +6806,8 @@ async function monitorCardFromAnswers(tracker) {
     cardMemo.set(key, hit);
     return hit;
   }
-  const pending = computeMonitorCardFromAnswers(tracker, prompts || []);
+  // v3 review (lane G): computed with this monitor's brand profile, as its dashboard.
+  const pending = brandProfile.runWithTracker(tracker, () => computeMonitorCardFromAnswers(tracker, prompts || []));
   cardMemo.set(key, pending);
   while (cardMemo.size > CARD_MEMO_LIMIT) cardMemo.delete(cardMemo.keys().next().value);
   try {
@@ -6151,6 +6824,8 @@ async function computeMonitorCardFromAnswers(tracker, prompts) {
   const ownBrand = tracker.domain ? extractBrand(tracker.domain) : null;
   const hidden = Array.isArray(tracker.dismissedCompetitors) ? tracker.dismissedCompetitors : [];
   const { recentScans, carryScans } = await loadDashboardScans(tracker._id, carryAnchorOf(prompts), { ownBrand, viewOnly: true, trendCarry: true });
+  // Test report v3 (UX #1, H1): the same read rules as the dashboard.
+  promptRules.applyReadRules([...new Set([...carryScans, ...recentScans])], { tracker, prompts });
   // The headline, as buildDashboardResponse computes it (avg.score ?? 0,
   // "not scored" only when prompts were left out as subject-only).
   const effective = buildEffectiveScan(carryScans, activeIds, ownBrand, hidden);
@@ -6315,6 +6990,8 @@ const listMonitors = async (req, res) => {
         // Google surfaces (D9, additive): the monitor's Google market.
         googleCountry: t.googleCountry || null,
         googleMarket: googleMarket(t),
+        // v3 contract 5 (additive): the brand profile, own domains main first.
+        ...brandProfile.servedProfile(t),
       };
     });
 
@@ -6336,7 +7013,10 @@ const createMonitor = async (req, res) => {
   try {
     const workspace = req.workspace;
 
-    const { domain, name, prompts, platforms, googleCountry } = req.body;
+    const { name, prompts, platforms, googleCountry } = req.body;
+    // v3 M7: "Https://acequiz.ai" and "HTTPS://WWW.AceQuiz.ai" are acequiz.ai
+    // (scheme and www in any case, path/port/trailing dot cut, host lower case).
+    const domain = brandProfile.normalizeDomainInput(req.body.domain);
 
     if (!domain || typeof domain !== 'string' || !domain.trim()) {
       return res.status(400).json({ error: 'Domain is required' });
@@ -6357,6 +7037,10 @@ const createMonitor = async (req, res) => {
     if (name != null && typeof name === 'string' && name.trim().length > 100) {
       return res.status(400).json({ error: 'Monitor name must be 100 characters or fewer' });
     }
+    // v3 contract 5 (UX #2): the "Confirm your brand" step's profile, checked
+    // before any quota moves. Absent fields: an empty profile.
+    const brandBody = brandProfile.readBrandProfileBody(req.body, domain);
+    if (brandBody.error) return res.status(400).json({ error: brandBody.error, code: 'BRAND_PROFILE_INVALID' });
 
     // Validate platforms, monitor count, and prompt quota against tier limits.
     // Google surfaces: the 6 engine ids; the tier cap below still limits the count.
@@ -6536,6 +7220,11 @@ const createMonitor = async (req, res) => {
           domain: domain.trim(),
           defaultModels: selectedPlatforms,
           ...(market.country ? { googleCountry: market.country } : {}),
+          // v3 contract 5: the confirmed brand profile. Look-alike names are
+          // also hidden from the competitor list ("Not a competitor"), so a
+          // scan that still finds "The Ace Quiz" never lists it.
+          ...brandBody.update,
+          ...(brandBody.update.ignoreNames && brandBody.update.ignoreNames.length > 0 ? { dismissedCompetitors: brandBody.update.ignoreNames } : {}),
           scanStatus: 'pending',
           nextScanAt: new Date(),
         });
@@ -6600,6 +7289,11 @@ const createMonitor = async (req, res) => {
     // Usage already incremented atomically above (no separate increment needed)
 
     // Competitors are now fully auto-detected by the scan engine from AI responses
+    // v3 (UX #2): the likely competitors confirmed in "Confirm your brand" are
+    // pinned like Add competitor does (AiTrackerCompetitor, isOwn false), so
+    // the first scan's table already shows them. Best effort: a failure here
+    // never fails the setup.
+    await seedConfirmedCompetitors(tracker, req.body, brandBody.update);
 
     // Fire-and-forget: the first scan, zero-credit like setup's (see there).
     // The .catch is a safety net for synchronous-throw paths only.
@@ -6655,7 +7349,8 @@ const getMonitor = async (req, res) => {
     const tracker = await resolveMonitor(req, workspace, res);
     if (!tracker) return;
 
-    res.json(await buildDashboardResponse(tracker, { workspace }));
+    // v3 lane G: the monitor's brand profile in scope (own domains count as cited).
+    res.json(await brandProfile.runWithTracker(tracker, () => buildDashboardResponse(tracker, { workspace })));
   } catch (err) {
     console.error('getMonitor error:', err.message);
     res.status(500).json({ error: 'Failed to fetch monitor data' });
@@ -6710,6 +7405,11 @@ const updateMonitor = async (req, res) => {
       }
       update.name = name.trim();
     }
+    // v3 contract 5: the brand profile fields sent (others stay as stored).
+    const brandBody = brandProfile.readBrandProfileBody(req.body, tracker.domain, tracker);
+    if (brandBody.error) return res.status(400).json({ error: brandBody.error, code: 'BRAND_PROFILE_INVALID' });
+    Object.assign(update, brandBody.update);
+    if (brandBody.update.ignoreNames) update.dismissedCompetitors = hiddenWithIgnoreNames(tracker, brandBody.update.ignoreNames);
 
     if (Object.keys(update).length === 0) {
       return res.status(400).json({ error: 'No fields to update' });
@@ -6732,6 +7432,89 @@ const updateMonitor = async (req, res) => {
   } catch (err) {
     console.error('updateMonitor error:', err.message);
     res.status(500).json({ error: 'Failed to update monitor' });
+  }
+};
+
+// ─── v3 lane G: brand profile helpers and the own-domains endpoint ───────
+
+/**
+ * UX #2: pin the competitors confirmed in "Confirm your brand" as Add
+ * competitor does. Skips the own brand (domain label, aliases) and the
+ * look-alikes; at most 10. Never throws.
+ */
+async function seedConfirmedCompetitors(tracker, body, profile) {
+  try {
+    const names = brandProfile.readSeedCompetitors(body, tracker.domain, (profile && profile.brandAliases) || [], (profile && profile.ignoreNames) || [])
+      .filter((n) => !isOwnBrandName(n, tracker.domain))
+      .map((n) => n.slice(0, COMPETITOR_NAME_MAX));
+    if (names.length === 0) return 0;
+    const docs = await AiTrackerCompetitor.insertMany(
+      names.map((name) => ({ trackerId: tracker._id, name, isOwn: false })),
+      { ordered: false },
+    );
+    return Array.isArray(docs) ? docs.length : 0;
+  } catch (err) {
+    if (err && err.code !== 11000) console.warn('[ai-tracker] seeding confirmed competitors failed:', err.message);
+    return 0;
+  }
+}
+
+/**
+ * The hidden-competitor list after the look-alike names change: names no
+ * longer ignored are shown again, new ones hidden (same cap as dismiss).
+ */
+function hiddenWithIgnoreNames(tracker, nextIgnore) {
+  const prev = Array.isArray(tracker.ignoreNames) ? tracker.ignoreNames : [];
+  const nextKeys = new Set((nextIgnore || []).map(brandProfile.nameKey));
+  const removedKeys = new Set(prev.map(brandProfile.nameKey).filter((k) => !nextKeys.has(k)));
+  const hidden = (Array.isArray(tracker.dismissedCompetitors) ? tracker.dismissedCompetitors : [])
+    .filter((h) => !removedKeys.has(brandProfile.nameKey(h)));
+  const hiddenKeys = new Set(hidden.map(brandProfile.nameKey));
+  for (const n of nextIgnore || []) {
+    if (!hiddenKeys.has(brandProfile.nameKey(n))) hidden.push(n);
+  }
+  return hidden.slice(-HIDDEN_COMPETITORS_MAX);
+}
+
+/**
+ * v3 contract 2 ("This is my site", UX #1 + #2):
+ * POST …/ai-tracker/own-domains and …/monitors/:monitorId/own-domains
+ * body { domain, remove? } → { ok: true, ownDomains } (main domain first).
+ * Adding a domain also takes it off the look-alike list. The main domain
+ * cannot be removed. Citation credit reads the list at read time
+ * (normalizeScans → brandProfile.creditOwnDomainsInPlace), so stored scans
+ * count it at once.
+ */
+const updateOwnDomains = async (req, res) => {
+  try {
+    const tracker = await resolveRouteTracker(req, res);
+    if (!tracker) return;
+    const raw = req.body ? req.body.domain : undefined;
+    const host = brandProfile.normalizeDomainInput(typeof raw === 'string' ? raw : '');
+    if (!brandProfile.isValidHost(host)) {
+      return res.status(400).json({ error: 'Enter a valid domain, for example yoursite.com.', code: 'INVALID_DOMAIN' });
+    }
+    const remove = req.body && req.body.remove === true;
+    const main = brandProfile.normalizeDomainInput(String(tracker.domain || ''));
+    const extras = (Array.isArray(tracker.ownDomains) ? tracker.ownDomains : []).filter((d) => d !== main);
+    let update = null;
+    if (host === main) {
+      if (remove) return res.status(400).json({ error: 'Your main domain is always yours. It cannot be removed.', code: 'MAIN_DOMAIN' });
+    } else if (remove) {
+      if (extras.includes(host)) update = { $pull: { ownDomains: host } };
+    } else if (!extras.includes(host)) {
+      if (extras.length >= brandProfile.LIMITS.ownDomains) {
+        return res.status(400).json({ error: `You can add up to ${brandProfile.LIMITS.ownDomains} other domains.`, code: 'OWN_DOMAINS_FULL' });
+      }
+      update = { $addToSet: { ownDomains: host }, $pull: { ignoreDomains: host } };
+    }
+    const doc = update
+      ? await AiTracker.findOneAndUpdate({ _id: tracker._id }, update, { new: true })
+      : tracker;
+    res.json({ ok: true, ownDomains: brandProfile.servedProfile(doc || tracker).ownDomains });
+  } catch (err) {
+    console.error('updateOwnDomains error:', err.message);
+    res.status(500).json({ error: 'Failed to update your domains' });
   }
 };
 
@@ -7434,7 +8217,8 @@ const getPromptHistory = async (req, res) => {
     if (!tracker) return;
     const { promptId } = req.params;
     if (!isValidObjectId(promptId)) return res.status(400).json({ error: 'Invalid prompt id' });
-    const prompt = await AiTrackerPrompt.findOne({ _id: promptId, trackerId: tracker._id }).select('prompt').lean();
+    // Test report v3 (UX #1): corrections too, applied below like the dashboard.
+    const prompt = await AiTrackerPrompt.findOne({ _id: promptId, trackerId: tracker._id }).select('prompt corrections').lean();
     if (!prompt) return res.status(404).json({ error: 'Prompt not found' });
 
     const requested = parseInt(req.query.limit, 10);
@@ -7454,6 +8238,9 @@ const getPromptHistory = async (req, res) => {
     // rank and the subject-only flag, as on the dashboard.
     const ownBrand = extractBrand(tracker.domain);
     normalizeScans(scans, ownBrand);
+    // Test report v3 (UX #1, H1, lane E): the answer view shows the team's
+    // corrections and the subject-only rule (with aliases) like the dashboard.
+    promptRules.applyReadRules(scans, { tracker, prompts: [prompt] });
     // Fix round (VERIFY-1 #7, T4): names spelled as the competitor table
     // spells them. The table is the latest full scan's competitor totals (one
     // small indexed read, cleaned like the scan-wide totals): the dashboard's
@@ -7494,6 +8281,10 @@ const getPromptHistory = async (req, res) => {
           })),
           ...realRankOf(pl),
           ownSubjectOnly: pl.ownSubjectOnly === true,
+          // Test report v3 (H1, UX #1): as on the dashboard rows.
+          ...(pl.subjectRule ? { subjectRule: pl.subjectRule } : {}),
+          ...(pl.mentionedAsSubject ? { mentionedAsSubject: true } : {}),
+          ...(pl.correction ? { correction: pl.correction } : {}),
           error: !!pl.error,
           // Google surfaces: no AI answer shown (neutral, not an error).
           noAnswer: !!pl.noAnswer,
@@ -7935,6 +8726,8 @@ module.exports = {
   dismissSuggestedCompetitor,
   restoreSuggestedCompetitor,
   setActionItemState,
+  // Test report v3 (UX #1, contract 1): answer corrections
+  setPromptCorrection,
   bulkUpdatePrompts,
   executeScan,
   // Multi-monitor
@@ -7943,6 +8736,7 @@ module.exports = {
   deleteMonitor,
   getMonitor,
   updateMonitor,
+  updateOwnDomains, // v3 lane G, contract 2
   getMonitorScanStatus,
   triggerMonitorScan,
   addMonitorPrompt,
@@ -8000,3 +8794,9 @@ module.exports.__test.formatCompetitors = formatCompetitors;
 // Tracker 2.0 (T4, tracker2-cadence lane): per-engine cadence and carry seams.
 Object.assign(module.exports.__test, { tracker2Cadence, carriedFields, freshAnswerCount, earlierDate, patchAnswers, withoutCarried, carriedSameAsBefore });
 Object.assign(module.exports.__test, { planLabel, promptChurnMessage });
+// Test report v3 (lane E): UX #3 branded view, UX #1 corrections scan pick.
+Object.assign(module.exports.__test, { brandedPromptView, correctionScanId });
+// Test report v3 (lane F, M6): the free retry of a full scan's failed checks
+// (both route families: resolveRouteTracker reads req.params.monitorId).
+Object.assign(module.exports, { retryFailedChecks, executeRetryFailed });
+Object.assign(module.exports.__test, { failedChecksOfScan, failedChecksSummary, queuedRetryProgress, latestFullScanOf, FAILED_RETRY_MAX });

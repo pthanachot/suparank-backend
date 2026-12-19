@@ -140,10 +140,12 @@ describe('T1: the change list after the first scan under the text-order rule', (
     const activeIds = new Set([P_CRM, P_ALT, P_WHAT]);
     const changes = computeChanges(after, before, [after, before], { activeIds, ownBrand: OWN, brandName: 'Pipedrive' });
     const lines = changes.map((c) => `${c.own ? 'own' : '---'} ${c.type}${c.kind ? `/${c.kind}` : ''}: ${c.detail}`);
+    // Test report v3 (H1): "best Pipedrive alternatives" names the brand only
+    // as the subject on EVERY engine, in stored scans too, so the 6 Dec
+    // answers no longer count it either: nothing is lost there (the two
+    // "only the subject ... no longer counts" items encoded the old read).
     assert.deepEqual(lines, [
       'own declined: Rank dropped on Perplexity: 1st → 2nd of 7, now behind HubSpot',
-      'own lost/rule: Pipedrive is only the subject of this question, so it no longer counts on ChatGPT. The counting rule changed on 7 Dec.',
-      'own lost/rule: Pipedrive is only the subject of this question, so it no longer counts on Perplexity. The counting rule changed on 7 Dec.',
       '--- competitor/entered: New in the ChatGPT answer: HubSpot and Salesforce',
       // Retest 4 (T1): a fall is listed like a gain. Across the rule change
       // the own total (10 → 8) is not: the rule items above say why.
@@ -184,8 +186,9 @@ describe('T1: the change list after the first scan under the text-order rule', (
     const currentView = { results: [after.results[0], refreshAlt.results[0], after.results[2]], completedAt: after.completedAt, competitorResults: after.competitorResults };
     const changes = computeChanges(currentView, before, carry, { refreshedIds: new Set([P_ALT]), ownBrand: OWN, brandName: 'Pipedrive' });
     const alt = changes.filter((c) => c.promptId === P_ALT);
+    // Test report v3 (H1): no "lost/rule" item: the 6 Dec answer to this
+    // alternatives prompt is read as "only the subject" too.
     assert.deepEqual(alt.map((c) => `${c.type}/${c.kind}/${!!c.fromRefresh}: ${c.detail}`), [
-      'lost/rule/true: Pipedrive is only the subject of this question, so it no longer counts on ChatGPT. The counting rule changed on 7 Dec.',
       'competitor/entered/true: New in the ChatGPT answer: Salesmate, Nutshell and Streak',
       'competitor/left/true: No longer in the ChatGPT answer: Zoho and Freshsales',
     ]);
@@ -247,8 +250,10 @@ describe('T13: trend points keep the score as recorded', () => {
   const p2 = 'ccccccccccccccccccccccc2';
   const row = (mentioned) => plat('chatgpt', { mentioned, brandRanking: mentioned ? brands('Pipedrive*') : [] });
   const legacy = { _id: 's1', completedAt: new Date('2026-12-05T10:00:00Z'), results: [{ promptId: p1, platforms: [row(true)] }, { promptId: p2, platforms: [row(false)] }], competitorResults: [] };
-  // UX audit (D1): a recorded score is trusted at the current score version.
-  const recorded = { _id: 's2', completedAt: new Date('2026-12-06T10:00:00Z'), recorded: { visibility: 61, scoreVersion: 2 }, results: [{ promptId: p1, platforms: [row(true)] }, { promptId: p2, platforms: [row(false)] }], competitorResults: [] };
+  // UX audit (D1): a recorded score is trusted at the current score version
+  // (test report v3: the version is read from the module; it was the literal
+  // 2, which SCORE_VERSION 3 (H1) made an older method).
+  const recorded = { _id: 's2', completedAt: new Date('2026-12-06T10:00:00Z'), recorded: { visibility: 61, scoreVersion: require('../../src/services/aiTrackerVisibility').SCORE_VERSION }, results: [{ promptId: p1, platforms: [row(true)] }, { promptId: p2, platforms: [row(false)] }], competitorResults: [] };
 
   it('pausing p2 changes the like-for-like value, never the recorded value', () => {
     const scans = [recorded, legacy];

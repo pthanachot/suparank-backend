@@ -1354,7 +1354,7 @@ async function _loadMonitorView(tracker, latestScan, hidden, { end, baselineAt =
     trackerId: tracker._id,
     locked: { $ne: true },
   })
-    .select('_id active lastScannedAt')
+    .select('_id active lastScannedAt corrections') // v3 review (lane E): the "Wrong?" corrections, applied below
     .limit(VIEW_PROMPTS_CAP)
     .lean();
   const prompts = (unlocked || []).filter((p) => p.active !== false);
@@ -1434,8 +1434,15 @@ async function _loadMonitorView(tracker, latestScan, hidden, { end, baselineAt =
   // review sites and integration partners dropped (the answers are loaded
   // for the view's results). A report built from older scans named brands
   // the way those scans stored them ("TechRadar", "Salesforce Sales Cloud").
-  require('./aiTrackerAnswerRepair').repairScansInPlace(carryScans); // Test report Dec 19: stored answers read clean (same as the dashboard)
+  require('./aiTrackerAnswerRepair').repairScansInPlace(carryScans, { ownBrand }); // Test report Dec 19: stored answers read clean (same as the dashboard); v3 C2
   if (ownBrand) normalizeScansInPlace(carryScans, ownBrand);
+  // v3 review (lane E, contract 1): the team's answer corrections and the
+  // subject-only rule with the brand aliases, as the dashboard reads them,
+  // so a client report agrees with the dashboard after "Not my brand".
+  require('./aiTrackerPromptRules').applyReadRules(carryScans, { tracker, prompts: unlocked || [] });
+  // v3 review (lane G): answers citing another own domain cite the client
+  // (the profile in scope: _aggregateTracker runs each monitor inside it).
+  require('./aiTrackerBrandProfile').creditOwnDomainsInPlace(carryScans, urlMatchesDomain);
   const view = buildEffectiveScan(carryScans, activeIds, ownBrand, hidden, {
     legacyCompetitors: latestScan.competitorResults || null,
   });
@@ -1465,7 +1472,8 @@ async function _aggregateTracker(workspaceId, { start, end }) {
   // Sorted by name so monitorsDetail ordering is deterministic across
   // regenerations (stable PDF/page ordering; find() natural order is not).
   const trackers = await AiTracker.find({ workspaceId })
-    .select('_id name domain dismissedCompetitors')
+    // v3 review (lane G): + the brand profile (aliases, own domains, look-alikes).
+    .select('_id name domain dismissedCompetitors brandAliases ownDomains ignoreNames ignoreDomains')
     .sort({ name: 1 })
     .lean();
   if (!trackers || trackers.length === 0) return null;
@@ -1476,7 +1484,9 @@ async function _aggregateTracker(workspaceId, { start, end }) {
   // completedAt < periodEnd on the latest scan keeps historical reports
   // stable: a June report must never absorb July scans.
   const perMonitor = await Promise.all(
-    trackers.map(async (t) => {
+    // v3 review (lane G): each monitor is read with its own brand profile in
+    // scope (AsyncLocalStorage, so monitors read in parallel never mix).
+    trackers.map((t) => require('./aiTrackerBrandProfile').runWithTracker(t, async () => {
       let [scansInPeriod, latestScan, baselineScan, trendScans] = await Promise.all([
         // QA retest 4 (U14): full scans only, the rule Scan History uses
         // (aiTrackerController FULL_SCAN). A single-prompt refresh re-asks
@@ -1570,15 +1580,16 @@ async function _aggregateTracker(workspaceId, { start, end }) {
       require('./aiTrackerAnswerRepair').repairScansInPlace(carryDesc); // Test report Dec 19 (C1)
       if (ownBrand) {
         await _patchAnswerText(carryDesc, legacySubjectOnlyScanIds(carryDesc, ownBrand));
-        require('./aiTrackerAnswerRepair').repairScansInPlace(carryDesc); // Test report Dec 19: the text just read, repaired as the dashboard does (patch, then repair)
+        require('./aiTrackerAnswerRepair').repairScansInPlace(carryDesc, { ownBrand }); // Test report Dec 19: the text just read, repaired as the dashboard does (patch, then repair); v3 C2
         normalizeScansInPlace(carryDesc, ownBrand);
       }
+      require('./aiTrackerBrandProfile').creditOwnDomainsInPlace(carryDesc, urlMatchesDomain); // v3 review (lane G)
       for (const s of metricScans) s.competitorResults = _cleanCompetitorRows(s, ownBrand);
       return {
         tracker: t, scansInPeriod, latestScan, baselineScan, trendScans, view, baseView, activeIds, recordedIds,
         carryDesc, hidden, isHidden, brandName, allRuns,
       };
-    })
+    }))
   );
 
   // Display-safe rows — no ObjectIds. Everything in `data` ships verbatim

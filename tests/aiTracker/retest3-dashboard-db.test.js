@@ -185,11 +185,15 @@ describe('GET monitor after the first text-order scan (the report\'s 21:51 state
     const body = res.body;
 
     const lines = body.changes.map((c) => `${c.own ? 'own' : '---'} ${c.type}${c.kind ? `/${c.kind}` : ''}: ${c.detail}`);
-    assert.deepEqual(lines.slice(0, 3), [
+    // Test report v3 (H1): "best Pipedrive alternatives" names the brand only
+    // as the subject on EVERY engine, and stored scans are read the same way,
+    // so its 6 Dec answers no longer count a mention either: nothing is lost
+    // there. The two "own lost/rule ... only the subject" items encoded the
+    // old read (a stored mention on that prompt still counted).
+    assert.deepEqual(lines.slice(0, 1), [
       'own declined: Rank dropped on Perplexity: 1st → 2nd of 7, now behind HubSpot',
-      'own lost/rule: Pipedrive is only the subject of this question, so it no longer counts on ChatGPT. The counting rule changed on 7 Dec.',
-      'own lost/rule: Pipedrive is only the subject of this question, so it no longer counts on Perplexity. The counting rule changed on 7 Dec.',
     ]);
+    assert.ok(!lines.some((l) => /lost\/rule/.test(l)), lines.join('\n'));
     assert.ok(!lines.some((l) => /HubSpot gained/.test(l)), lines.join('\n'));
     assert.equal(body.changes[0].promptId, pCrm._id.toString());
 
@@ -199,8 +203,9 @@ describe('GET monitor after the first text-order scan (the report\'s 21:51 state
     assert.deepEqual([ppx.rank, ppx.rankTotal, ppx.ownSubjectOnly], [2, 7, false]);
     const alt = body.trackedPrompts.find((p) => p.id === pAlt._id.toString());
     assert.ok(alt.platforms.every((p) => p.ownSubjectOnly === true && p.rank === null));
-    // 6 Dec: mentioned, not cited (0). 7 Dec: not mentioned (null, a gap).
-    assert.deepEqual(alt.citationHistory, [0, null]);
+    // Test report v3 (H1): 6 Dec is read with the subject-only rule too (it
+    // was "mentioned, not cited" = 0), so neither point has a mention: gaps.
+    assert.deepEqual(alt.citationHistory, [null, null]);
     // Average real rank of the newest point: ChatGPT 2nd, Perplexity 2nd.
     assert.equal(body.metrics.averagePosition, 2);
     assert.equal(crm.positionHistory[crm.positionHistory.length - 1], 2);
@@ -265,9 +270,12 @@ describe('POST competitors refuses the own brand and second spellings (R13/R14)'
 describe('GET monitors and scan status (UX4/UX5)', () => {
   it('monitor cards carry the score; scan status carries per-prompt progress while running', { timeout: 30_000 }, async () => {
     const { ws, tracker, old, latest } = await seedReportMonitor();
-    // UX audit (D1): a recorded score counts only at the current score version.
-    await AiTrackerScan.updateOne({ _id: latest._id }, { $set: { recorded: { visibility: 61, scoreVersion: 2 } } });
-    await AiTrackerScan.updateOne({ _id: old._id }, { $set: { recorded: { visibility: 65, scoreVersion: 2 } } });
+    // UX audit (D1): a recorded score counts only at the current score version
+    // (test report v3: read from the module; the literal 2 became an older
+    // method when H1 moved SCORE_VERSION to 3).
+    const currentVersion = require('../../src/services/aiTrackerVisibility').SCORE_VERSION;
+    await AiTrackerScan.updateOne({ _id: latest._id }, { $set: { recorded: { visibility: 61, scoreVersion: currentVersion } } });
+    await AiTrackerScan.updateOne({ _id: old._id }, { $set: { recorded: { visibility: 65, scoreVersion: currentVersion } } });
     const empty = await AiTracker.create({ workspaceId: ws._id, domain: 'example.com', name: 'No scans yet', defaultModels: ['chatgpt'] });
     const list = await call(controller.listMonitors, { workspace: ws });
     const byId = new Map(list.body.monitors.map((m) => [m.id, m]));
@@ -283,7 +291,7 @@ describe('GET monitors and scan status (UX4/UX5)', () => {
     assert.deepEqual([card.nextScanAt, card.scanError, card.scanPromptsDone, card.scanPromptsTotal], [null, null, null, null]);
     // At most 8 points, newest last.
     for (let i = 0; i < 9; i++) {
-      await AiTrackerScan.create({ trackerId: empty._id, status: 'ready', trigger: 'refresh_all', startedAt: new Date(Date.now() - (20 - i) * 3600_000), completedAt: new Date(Date.now() - (20 - i) * 3600_000), recorded: { visibility: 40 + i, scoreVersion: 2 }, results: [] });
+      await AiTrackerScan.create({ trackerId: empty._id, status: 'ready', trigger: 'refresh_all', startedAt: new Date(Date.now() - (20 - i) * 3600_000), completedAt: new Date(Date.now() - (20 - i) * 3600_000), recorded: { visibility: 40 + i, scoreVersion: currentVersion }, results: [] });
     }
     const capped = (await call(controller.listMonitors, { workspace: ws })).body.monitors.find((m) => m.id === empty._id.toString());
     assert.deepEqual(capped.scoreHistory, [41, 42, 43, 44, 45, 46, 47, 48]);

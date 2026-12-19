@@ -22,6 +22,18 @@
  *    again from the repaired text (rankByAnswerText), so a doubled name no
  *    longer counts twice. The order of names does not change (the two copies
  *    sat side by side).
+ * Bug report v3 (19 Dec 2026), same script, re-run it (dry run first):
+ *  - C1: Google's /goto links carry the destination as a protobuf token; it
+ *    is decoded offline. A redirect that cannot be read, and a Google search
+ *    link, are never a citation of google.com: they leave `citedUrls` (and
+ *    `sources`, unless the source's own domain is known), and `cited` /
+ *    `citationCount` are recomputed against the monitor's domain.
+ *  - C2: Google's source chips ("AceQuiz +3", "Scrap.io +2") leave the text.
+ *    An AI Overviews / AI Mode result whose own-brand mentions were only
+ *    chips (or doubled copies) becomes not mentioned with no rank
+ *    (`mentioned`, `position`, `rank`, `rankTotal`, `brandRanking`); fewer
+ *    mentions lower the own brand's count.
+ *  - H2: names written twice ("PipedrivePipedrive", "X[X](url)") once.
  * Not recomputed: a scan's stored totals (`recorded`, `competitorResults`);
  * the dashboard recomputes its view from the results.
  * Idempotent (the repair is): a second run writes nothing. Only `$set` of
@@ -39,7 +51,7 @@ const engine = require('../../src/services/aiTrackerScanEngine');
 const repair = require('../../src/services/aiTrackerAnswerRepair');
 
 const USAGE = 'usage: 2026-12-tracker-answer-repair.js [--dry-run | --apply] [--tracker <id>] [--json]';
-const FIELDS = ['aiResponse', 'citedUrls', 'citationCount', 'cited', 'sources', 'brandRanking'];
+const FIELDS = ['aiResponse', 'citedUrls', 'citationCount', 'cited', 'sources', 'brandRanking', 'mentioned', 'position', 'rank', 'rankTotal'];
 
 function parseArgs(argv) {
   const out = { apply: false, trackerId: null, json: false };
@@ -64,9 +76,10 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
  * The repaired copy of one stored platform result and the fields that
  * changed (pure). `domain`: the monitor's site; `ownBrand`: its brand label.
  */
-function repairResult(pl, { domain = null, ownBrand = null } = {}) {
+function repairResult(pl, { domain = null, ownBrand = null, brandAliases = [], ownDomains = [] } = {}) {
   const copy = JSON.parse(JSON.stringify(pl || {}));
-  repair.repairPlatformResult(copy, { domain });
+  // v3: ownBrand (+ aliases) so a Google mention only a chip made goes (C2).
+  repair.repairPlatformResult(copy, { domain, ownBrand, brandAliases, ownDomains });
   // H3: the own brand's count again from the repaired text.
   const textChanged = typeof pl?.aiResponse === 'string' && copy.aiResponse !== pl.aiResponse;
   if (textChanged && ownBrand && copy.rankMethod === 'text-order' && !copy.analysisDegraded
@@ -98,31 +111,47 @@ function scanSet(scan, opts) {
   return { set, counts };
 }
 
+// v3 review: writes go in batches (one bulkWrite per BATCH scans), each
+// guarded on the scan not having started running again since it was read.
+const BATCH = 100;
+
 /** Run the migration on the current mongoose connection. */
-async function migrate({ apply = false, trackerId = null, log = () => {} } = {}) {
+async function migrate({ apply = false, trackerId = null, log = () => {}, model = AiTrackerScan, trackerModel = AiTracker } = {}) {
   const summary = { trackers: 0, scans: 0, scansChanged: 0, fields: {}, writes: 0 };
   const trackerQuery = trackerId ? { _id: trackerId } : {};
-  const trackers = await AiTracker.find(trackerQuery).select('_id domain').lean();
+  const trackers = await trackerModel.find(trackerQuery).select('_id domain brandAliases ownDomains').lean();
+  let ops = [];
+  const flush = async () => {
+    if (ops.length === 0) return;
+    const batch = ops;
+    ops = [];
+    await model.bulkWrite(batch, { ordered: false });
+    summary.writes += batch.length;
+  };
   for (const t of trackers) {
     summary.trackers++;
     const domain = t.domain || null;
     const ownBrand = domain ? engine.extractBrand(domain) : null;
+    // v3 contract 5 (lane G): optional brand aliases and extra own domains.
+    const brandAliases = Array.isArray(t.brandAliases) ? t.brandAliases : [];
+    const ownDomains = Array.isArray(t.ownDomains) ? t.ownDomains : [];
     // A running scan is left alone (its results are still being written,
     // already clean by the new parse-time rules).
-    const cursor = AiTrackerScan.find({ trackerId: t._id, status: { $ne: 'running' } }).select('results').lean().cursor();
+    const cursor = model.find({ trackerId: t._id, status: { $ne: 'running' } }).select('results').lean().cursor();
     for await (const scan of cursor) {
       summary.scans++;
-      const { set, counts } = scanSet(scan, { domain, ownBrand });
+      const { set, counts } = scanSet(scan, { domain, ownBrand, brandAliases, ownDomains });
       if (Object.keys(set).length === 0) continue;
       summary.scansChanged++;
       for (const [f, n] of Object.entries(counts)) summary.fields[f] = (summary.fields[f] || 0) + n;
       log(`scan ${scan._id} (monitor ${t._id}): ${Object.entries(counts).map(([f, n]) => `${f} x${n}`).join(', ')}`);
       if (apply) {
-        await AiTrackerScan.updateOne({ _id: scan._id }, { $set: set });
-        summary.writes++;
+        ops.push({ updateOne: { filter: { _id: scan._id, status: { $ne: 'running' } }, update: { $set: set } } });
+        if (ops.length >= BATCH) await flush();
       }
     }
   }
+  if (apply) await flush();
   return summary;
 }
 

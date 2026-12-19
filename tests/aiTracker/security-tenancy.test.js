@@ -133,6 +133,51 @@ describe('monitor-scoped probes: tenant B context × tenant A monitorId', () => 
     assert.equal((await AiTracker.findById(A.tracker._id).lean()).scanStatus, 'ready', 'A tracker not flipped to pending');
   });
 
+  // v3 (contract 1, lane E): answer corrections. Tenant B can't reach A's
+  // monitor, A's prompt under its own monitor, or A's scan by id.
+  probe('setPromptCorrection: foreign monitorId, foreign promptId and foreign scanId', async () => {
+    const body = { engine: 'chatgpt', kind: 'not_my_brand' };
+    const viaForeignMonitor = await run('setPromptCorrection', { params: { promptId: A.prompt._id.toString() }, body });
+    assert.equal(viaForeignMonitor.statusCode, 404);
+    assertNoLeak(viaForeignMonitor, leakFingerprints);
+    const own = (extra) => {
+      const res = makeRes();
+      return aiTrackerController.setPromptCorrection({
+        workspace: B.ws,
+        user: {},
+        params: { workspaceNumber: String(B.ws.workspaceNumber), monitorId: B.tracker._id.toString(), ...extra.params },
+        query: {},
+        body: extra.body,
+      }, res).then(() => res);
+    };
+    const foreignPrompt = await own({ params: { promptId: A.prompt._id.toString() }, body });
+    assert.equal(foreignPrompt.statusCode, 404);
+    const aScan = await AiTrackerScan.create({
+      trackerId: A.tracker._id, status: 'ready', trigger: 'manual', completedAt: new Date(),
+      results: [{ promptId: A.prompt._id, prompt: 'tenant A secret prompt', platforms: [{ platformId: 'chatgpt', mentioned: true }] }],
+    });
+    const foreignScan = await own({ params: { promptId: B.prompt._id.toString() }, body: { ...body, scanId: aScan._id.toString() } });
+    assert.equal(foreignScan.statusCode, 404);
+    assertNoLeak(foreignScan, leakFingerprints);
+    assert.equal((await AiTrackerPrompt.findById(A.prompt._id).lean()).corrections, undefined, 'A prompt has no correction');
+    assert.equal((await AiTrackerPrompt.findById(B.prompt._id).lean()).corrections, undefined, 'nothing stored against A scan');
+  });
+
+  // v3 (M6): the free retry of failed checks never reaches another tenant's monitor.
+  probe('retryFailedChecks: foreign monitorId', async () => {
+    const res = await run('retryFailedChecks');
+    assert.equal(res.statusCode, 404);
+    assert.equal((await AiTracker.findById(A.tracker._id).lean()).scanStatus, 'ready', 'A tracker not flipped to pending');
+  });
+
+  // v3 (contract 2, "This is my site"): another tenant's monitor never gains a domain.
+  probe('updateOwnDomains: foreign monitorId', async () => {
+    const res = await run('updateOwnDomains', { body: { domain: 'evil.example' } });
+    assert.equal(res.statusCode, 404);
+    assertNoLeak(res, leakFingerprints);
+    assert.deepEqual((await AiTracker.findById(A.tracker._id).lean()).ownDomains || [], [], 'A monitor domains unchanged');
+  });
+
   probe('getScanDetails: foreign monitorId', async () => {
     const res = await run('getScanDetails', { query: { date: new Date().toISOString().slice(0, 10) } });
     assert.equal(res.statusCode, 404);
@@ -279,6 +324,15 @@ describe('legacy-route probes: tenant B workspace × foreign child ids', () => {
     const res = await runLegacy('removePrompt', { params: { promptId: A.prompt._id.toString() } });
     assert.equal(res.statusCode, 404);
     assert.equal(await AiTrackerPrompt.countDocuments({ _id: A.prompt._id }), 1);
+  });
+
+  // v3 (contract 1, lane E): an answer correction never lands on another
+  // tenant's prompt through the workspace-level route.
+  probe('setPromptCorrection legacy: foreign promptId', async () => {
+    const res = await runLegacy('setPromptCorrection', { params: { promptId: A.prompt._id.toString() }, body: { engine: 'chatgpt', kind: 'not_my_brand' } });
+    assert.equal(res.statusCode, 404);
+    assertNoLeak(res, leakFingerprints);
+    assert.equal((await AiTrackerPrompt.findById(A.prompt._id).lean()).corrections, undefined, 'A prompt has no correction');
   });
 
   probe('legacy bulk-delete: foreign promptIds survive', async () => {

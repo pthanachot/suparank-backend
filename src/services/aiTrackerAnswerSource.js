@@ -13,6 +13,8 @@
  * Older results have none of these and serve nothing extra (a reader treats a
  * missing `source` as 'api': every older answer came from an API). Pure.
  */
+const { unescapeMarkdown } = require('./aiTrackerAppAnswer');
+
 function answerSourceFields(pl, { evidence = false } = {}) {
   if (!pl || typeof pl !== 'object') return {};
   const out = {};
@@ -32,12 +34,14 @@ function answerSourceFields(pl, { evidence = false } = {}) {
   }
   if (!evidence) return out;
   if (Array.isArray(pl.sources) && pl.sources.length > 0) {
+    // Bug report v3 (M2): stored titles with markdown escapes ("https\://
+    // acequiz.ai") are served without them.
     out.sources = pl.sources.map((s) => ({
       url: s.url,
       domain: s.domain || null,
-      title: s.title || null,
-      snippet: s.snippet || null,
-      sourceName: s.sourceName || null,
+      title: unescapeMarkdown(s.title) || null,
+      snippet: unescapeMarkdown(s.snippet) || null,
+      sourceName: unescapeMarkdown(s.sourceName) || null,
       publicationDate: s.publicationDate ? new Date(s.publicationDate).toISOString() : null,
     }));
   }

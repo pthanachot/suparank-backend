@@ -15,6 +15,9 @@ const { requireQuota: rq } = require('../middleware/tierEnforcement');
 const { ignoreFreeQuotaSourceOnPaid: noFreeSlotsOnPaid } = require('../services/trackerPromptCapacity');
 const { requireCredits: rc } = require('../middleware/creditGate');
 const { resolveCredits } = require('../config/creditRules');
+// v3 lane G: read views run with the monitor's brand profile in scope (own
+// domains count as cited, as on the dashboard).
+const { scopeMiddleware: brandScope } = require('../services/aiTrackerBrandProfile');
 
 // F4-14: live estimator for the scan credit gate. Was a literal `5` —
 // allowed users with very low balances to pass the gate, then hit
@@ -86,14 +89,16 @@ router.post('/:workspaceNumber/ai-tracker/suggest-prompts', ...rwrAiTracker, req
 router.post('/:workspaceNumber/ai-tracker/setup', ...rwrAiTracker, requirePermission('tracker.manageMonitor'), aiTrackerController.setup);
 
 // Historical scan details (shared handler — resolves legacy vs multi-monitor via req.params.monitorId)
-router.get('/:workspaceNumber/ai-tracker/scan-details', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getScanDetails);
+router.get('/:workspaceNumber/ai-tracker/scan-details', ...rwrAiTracker, rp('aiTracker', 'read'), brandScope, aiTrackerController.getScanDetails);
 // UX audit H2: per-answer changes between two full scans (the range picker).
-router.get('/:workspaceNumber/ai-tracker/changes', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getRangeChanges);
+router.get('/:workspaceNumber/ai-tracker/changes', ...rwrAiTracker, rp('aiTracker', 'read'), brandScope, aiTrackerController.getRangeChanges);
 
 // Scan status & trigger
 router.get('/:workspaceNumber/ai-tracker/scan', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getScanStatus);
 // Refresh-all (5×n) → Admin+ (tracker.refreshAll)
 router.post('/:workspaceNumber/ai-tracker/scan', ...rwrAiTracker, requirePermission('tracker.refreshAll'), rc('aiTrackerScan', estimateScanCredits), aiTrackerController.triggerScan);
+// v3 (M6): FREE retry of the latest full scan's failed checks (no credit gate).
+router.post('/:workspaceNumber/ai-tracker/scan/retry-failed', ...rwrAiTracker, requirePermission('tracker.refreshAll'), aiTrackerController.retryFailedChecks);
 
 // Single on-demand refresh (5, one prompt) → Editor+ (tracker.refreshOne)
 router.post('/:workspaceNumber/ai-tracker/prompts/:promptId/refresh', ...rwrAiTracker, requirePermission('tracker.refreshOne'), rc('trackerRefreshSingle', estRefreshSingle), aiTrackerController.refreshPrompt);
@@ -116,6 +121,9 @@ router.post('/:workspaceNumber/ai-tracker/prompts/bulk-delete', ...rwrAiTracker,
 router.post('/:workspaceNumber/ai-tracker/prompts/bulk-update', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.bulkUpdatePrompts);
 router.put('/:workspaceNumber/ai-tracker/prompts/:promptId', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.updatePrompt);
 router.delete('/:workspaceNumber/ai-tracker/prompts/:promptId', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.removePrompt);
+// Test report v3 (UX #1, contract 1): answer corrections → Editor+ (tracker.managePrompts)
+router.post('/:workspaceNumber/ai-tracker/prompts/:promptId/corrections', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.setPromptCorrection);
+router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptId/corrections', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.setPromptCorrection);
 
 // Competitor CRUD → Editor+ (tracker.managePrompts covers prompts/competitors)
 router.post('/:workspaceNumber/ai-tracker/competitors/dismiss', ...rwrAiTracker, requirePermission('tracker.managePrompts'), aiTrackerController.dismissSuggestedCompetitor);
@@ -140,15 +148,22 @@ router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId', ...rwrAiTracker, 
 router.put('/:workspaceNumber/ai-tracker/monitors/:monitorId', ...rwrAiTracker, requirePermission('tracker.manageMonitor'), aiTrackerController.updateMonitor);
 router.delete('/:workspaceNumber/ai-tracker/monitors/:monitorId', ...rwrAiTracker, requirePermission('tracker.manageMonitor'), aiTrackerController.deleteMonitor);
 
+// Test report v3 (UX #1 "This is my site", UX #2, contract 2): add or remove
+// one of the brand's own domains → manageMonitor (Admin+), like the monitor's settings.
+router.post('/:workspaceNumber/ai-tracker/own-domains', ...rwrAiTracker, requirePermission('tracker.manageMonitor'), aiTrackerController.updateOwnDomains);
+router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/own-domains', ...rwrAiTracker, requirePermission('tracker.manageMonitor'), aiTrackerController.updateOwnDomains);
+
 // Monitor-scoped historical scan details
-router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/scan-details', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getScanDetails);
-router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/changes', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getRangeChanges);
+router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/scan-details', ...rwrAiTracker, rp('aiTracker', 'read'), brandScope, aiTrackerController.getScanDetails);
+router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/changes', ...rwrAiTracker, rp('aiTracker', 'read'), brandScope, aiTrackerController.getRangeChanges);
 // QA S6: a prompt's earlier answers, one entry per scan, newest first.
-router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptId/history', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getPromptHistory);
+router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptId/history', ...rwrAiTracker, rp('aiTracker', 'read'), brandScope, aiTrackerController.getPromptHistory);
 
 // Monitor-scoped scan → refresh-all (Admin+)
 router.get('/:workspaceNumber/ai-tracker/monitors/:monitorId/scan', ...rwrAiTracker, rp('aiTracker', 'read'), aiTrackerController.getMonitorScanStatus);
 router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/scan', ...rwrAiTracker, requirePermission('tracker.refreshAll'), rc('aiTrackerScan', estimateScanCredits), aiTrackerController.triggerMonitorScan);
+// v3 (M6): FREE retry of the monitor's latest full scan's failed checks (no credit gate).
+router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/scan/retry-failed', ...rwrAiTracker, requirePermission('tracker.refreshAll'), aiTrackerController.retryFailedChecks);
 
 // Monitor-scoped single on-demand refresh (Editor+)
 router.post('/:workspaceNumber/ai-tracker/monitors/:monitorId/prompts/:promptId/refresh', ...rwrAiTracker, requirePermission('tracker.refreshOne'), rc('trackerRefreshSingle', estRefreshSingle), aiTrackerController.refreshPrompt);

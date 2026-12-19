@@ -406,6 +406,9 @@ function urlHelpers() {
 }
 // Pure, no requires of its own (C1: Google redirect links).
 const { unwrapGoogleRedirect } = require('./aiTrackerAnswerRepair');
+// Bug report v3 (M1, M2): the app's UI text, product-card sources and
+// markdown escapes in source titles (pure, lazy requires only).
+const appAnswer = require('./aiTrackerAppAnswer');
 
 /** "2025-08-14 09:26:26 +00:00" (DataForSEO datetime) -> Date, or null. */
 function parseVendorDate(s) {
@@ -420,7 +423,10 @@ function parseVendorDate(s) {
 // Test report Dec 19 (M3): item types that are the app's own controls, not
 // its answer: follow-up suggestions, buttons, cards, chips ("Compare top CRMs
 // for a small outbound team", "Find my best CRM", "Explore HubSpot").
-const NON_ANSWER_ITEM = /_(?:suggestions?|follow_?ups?|buttons?|cards?|carousels?|chips?|related(?:_\w+)?|prompts?|actions?|quick_replies|cta)$/i;
+// Bug report v3 (M1): also the documented shopping and ad items
+// (chat_gpt_products, chat_gpt_ad: product cards and sponsored results, not
+// the model's answer) and any form or questionnaire item type.
+const NON_ANSWER_ITEM = /_(?:suggestions?|follow_?ups?|buttons?|cards?|carousels?|chips?|related(?:_\w+)?|prompts?|actions?|quick_replies|cta|products?|ads?|forms?|questionnaires?|surveys?|polls?)$/i;
 
 /** True for an item that is the app's control (NON_ANSWER_ITEM), not answer text. */
 function isNonAnswerItem(it) {
@@ -450,6 +456,10 @@ function withoutControlTexts(md, items) {
   const shortTexts = [];
   for (const it of items) {
     if (!isNonAnswerItem(it)) continue;
+    // v3: product and ad items are not written into the result markdown (docs
+    // sample); their titles can repeat answer text word for word, so nothing
+    // is cut from the text for them (only their sources are not citations).
+    if (/_(?:products?|ads?)$/i.test(str(it.type))) continue;
     const t = itemTexts(it);
     texts.push(...t);
     // Cards and carousels can repeat a heading of the answer ("HubSpot"):
@@ -511,7 +521,12 @@ function parseLlmScraperResult(engineId, data) {
   const task = tasks.find((t) => Number(t && t.status_code) === DFS_OK) || null;
   const result = task ? asList(task.result)[0] || null : null;
 
-  const markdown = result ? answerMarkdownOf(result) : '';
+  // Bug report v3 (M1): the app's questionnaire and trailing suggestion
+  // buttons are not the answer (they come inside the result markdown).
+  const markdown = result ? appAnswer.cleanAppAnswerText(answerMarkdownOf(result)) : '';
+  // v3 (M1): a product card ("Website and plans" · hubspot.com) is not a
+  // citation unless the answer text links that page.
+  const linkedInText = appAnswer.linkedUrls(markdown);
 
   // Sources: the answer's cited pages (top-level `sources`), then any page a
   // text block cites that the top list missed. Each URL once (tracking
@@ -526,17 +541,19 @@ function parseLlmScraperResult(engineId, data) {
     if (!raw || !isSafe(raw)) return;
     const url = normalize(raw);
     if (!url || seen.has(url)) return;
+    if (appAnswer.isProductCardSource({ url, title: s.title }, linkedInText)) return;
     seen.add(url);
     citations.push(url);
     if (sources.length < MAX_SOURCES) {
       let domain = raw === str(s.url).trim() ? str(s.domain).trim() : '';
       if (!domain) { try { domain = new URL(url).hostname; } catch { domain = ''; } }
+      // v3 (M2): "https\://acequiz.ai" titles read without markdown escapes.
       sources.push({
         url,
         domain: domain.replace(/^www\./, '').slice(0, 200),
-        title: str(s.title).slice(0, 300) || null,
-        snippet: str(s.snippet).slice(0, MAX_SNIPPET) || null,
-        sourceName: str(s.source_name).slice(0, 120) || null,
+        title: appAnswer.unescapeMarkdown(str(s.title)).slice(0, 300) || null,
+        snippet: appAnswer.unescapeMarkdown(str(s.snippet)).slice(0, MAX_SNIPPET) || null,
+        sourceName: appAnswer.unescapeMarkdown(str(s.source_name)).slice(0, 120) || null,
         publicationDate: parseVendorDate(s.publication_date),
       });
     }

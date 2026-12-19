@@ -72,6 +72,15 @@ const aiTrackerSchema = new mongoose.Schema({
   // a run starts (no default: $min sets a missing field, never a null one).
   scanEtaAt: { type: Date },
   dismissedCompetitors: { type: [String], default: [] },
+  // v3 (UX #2 "Confirm your brand", "This is my site"): the brand profile
+  // (services/aiTrackerBrandProfile). Other names of the brand, its other
+  // domains (the main `domain` is implicit), and look-alike names and domains
+  // that are never the brand, a competitor or "cited your page". Normalised
+  // and capped by readBrandProfileBody (10 each, names up to 60 characters).
+  brandAliases: { type: [String], default: [] },
+  ownDomains: { type: [String], default: [] },
+  ignoreNames: { type: [String], default: [] },
+  ignoreDomains: { type: [String], default: [] },
 }, { timestamps: true });
 
 /**
@@ -158,6 +167,8 @@ aiTrackerSchema.methods.toTrackerState = function ({ scheduled = true } = {}) {
     defaultModels: this.defaultModels,
     // Google surfaces (D9): null = the server default market.
     googleCountry: this.googleCountry || null,
+    // v3 contract 5: brandAliases, ownDomains (main domain first), ignoreNames, ignoreDomains.
+    ...require('../services/aiTrackerBrandProfile').servedProfile(this),
     ...scanProgressFields(this),
     // Retest 4 (S9): when the monitor last changed. Every scan writes the
     // monitor as it starts, runs and ends, so a tab compares this with the

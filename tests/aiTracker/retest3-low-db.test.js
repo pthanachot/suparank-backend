@@ -218,8 +218,10 @@ describe('L13: action items on the dashboard', () => {
 describe('Review round', () => {
   it('#5: the monitor card score is the latest FULL scan\'s recorded score (one point read per monitor)', async () => {
     const { ws, tracker, latest, old } = await seed();
-    // UX audit (D1): a recorded score counts only at the current score version.
-    await AiTrackerScan.updateOne({ _id: latest._id }, { $set: { 'recorded.visibility': 61, 'recorded.scoreVersion': 2 } });
+    // UX audit (D1): a recorded score counts only at the current score version
+    // (test report v3: read from the module; the literal 2 became an older
+    // method when H1 moved SCORE_VERSION to 3).
+    await AiTrackerScan.updateOne({ _id: latest._id }, { $set: { 'recorded.visibility': 61, 'recorded.scoreVersion': require('../../src/services/aiTrackerVisibility').SCORE_VERSION } });
     await AiTrackerScan.updateOne({ _id: old._id }, { $set: { 'recorded.visibility': 66 } });
     const res = await call(controller.listMonitors, { workspace: ws, params: {} });
     assert.equal(res.statusCode, 200);

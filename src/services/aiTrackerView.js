@@ -266,6 +266,11 @@ function normalizeScansInPlace(scans, ownBrand) {
       }
     }
   }
+  // Test report v3 (H1, lane E): the prompt-level subject-only rule, so every
+  // reader of normalized scans (dashboard, client report, scan emails) treats
+  // every engine of "best <brand> alternatives" alike. Required at call time
+  // (aiTrackerPromptRules requires this module).
+  require('./aiTrackerPromptRules').applySubjectOnlyPrompts(scans, ownBrand ? [ownBrand] : []);
   return scans;
 }
 
@@ -309,7 +314,9 @@ function mentionSpansOf(plat, ownBrand, resolveName = null) {
   const altNames = list.map((b) => (
     b && !b.isTargetBrand && typeof b.brandName === 'string' && typeof resolveName === 'function' ? resolveName(b.brandName) : null
   ));
-  let sig = `${ownBrand || ''}`;
+  // v3 review (lane G): the spans depend on the monitor's brand profile in
+  // scope (aliases, look-alikes), so it is part of the key.
+  let sig = `${ownBrand || ''}\u0005${require('./aiTrackerBrandProfile').profileKey()}`;
   list.forEach((b, i) => { sig += `\u0003${b && b.isTargetBrand ? 1 : 0}${b ? b.brandName : ''}\u0002${altNames[i] || ''}`; });
   let perText = spanMemo.get(text);
   if (perText === undefined) {

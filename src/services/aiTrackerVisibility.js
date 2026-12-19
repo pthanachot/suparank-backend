@@ -64,8 +64,13 @@ const W_POSITION = 0.3;
 const W_CITATION = 0.3;
 
 /** Bumped when the score's method changes (2: average of prompt scores,
- *  subject-only answers not scorable). */
-const SCORE_VERSION = 2;
+ *  subject-only answers not scorable; 3, test report v3 H1: a prompt that
+ *  names the brand only as the subject of an alternatives-style question is
+ *  "only as the subject" on EVERY engine, so it is left out of the monitor
+ *  average. Applied at read time by aiTrackerPromptRules.applySubjectOnlyPrompts
+ *  through aiTrackerView.normalizeScansInPlace; version-2 recorded scores
+ *  counted that prompt, so they are recomputed from the stored answers). */
+const SCORE_VERSION = 3;
 
 /**
  * Position score (0-100) of one mentioned answer, or null when its rank was

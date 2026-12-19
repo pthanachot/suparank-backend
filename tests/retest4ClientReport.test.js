@@ -214,8 +214,9 @@ function fullScan(iso, trigger, { winMentioned = true, recorded = null } = {}) {
     status: 'ready',
     trigger,
     completedAt: new Date(iso),
-    // UX audit (score lane): a recorded score is trusted at scoreVersion 2.
-    ...(recorded != null ? { recorded: { visibility: recorded, scoreVersion: 2 } } : {}),
+    // UX audit (score lane): a recorded score is trusted at the current
+    // scoreVersion (test report v3: read from the module, 3 since H1).
+    ...(recorded != null ? { recorded: { visibility: recorded, scoreVersion: require('../src/services/aiTrackerVisibility').SCORE_VERSION } } : {}),
     results: [
       result(P_WIN, 'what is pipedrive crm', { mentioned: winMentioned, cited: winMentioned, aiResponse: CHATGPT_WIN_ANSWER }),
       result(P_RIVAL, 'best crm for small sales teams', { mentioned: false, cited: false, aiResponse: RIVAL_ANSWER, rival: 'HubSpot CRM' }),
@@ -576,5 +577,22 @@ describe('U14: a snapshot stored before the fix, on read', () => {
     const { reloaded } = await refreshThenReload();
     assert.equal(reloaded.tracker.trend.length, 8);
     assert.equal(reloaded.tracker.scansInPeriod, 8);
+  });
+});
+
+// ─── v3 review (lane E): the report reads the "Wrong?" corrections ──
+
+describe('v3 review (lane E, contract 1): the client report applies answer corrections like the dashboard', () => {
+  it('"Not my brand" on the latest answer: the report no longer counts that mention', async () => {
+    const base = await refreshThenReload();
+    assert.equal(base.reloaded.tracker.funnel.mentioned, 1);
+    // The answer the dashboard shows for the win prompt: the newest full scan.
+    const latestFull = store.scans
+      .filter((s) => s.trigger !== 'single')
+      .sort((a, b) => b.completedAt - a.completedAt)[0];
+    store.prompts[0].corrections = [{ engine: 'chatgpt', kind: 'not_my_brand', scanId: latestFull._id, createdAt: new Date() }];
+    store.snapshot = null;
+    const fixed = await refreshThenReload();
+    assert.equal(fixed.reloaded.tracker.funnel.mentioned, 0);
   });
 });

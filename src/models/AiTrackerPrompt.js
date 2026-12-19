@@ -66,6 +66,23 @@ const aiTrackerPromptSchema = new mongoose.Schema({
   // The cadence reconcile replaced on a weekly-only plan ('Daily'), so an
   // upgrade can restore it. Cleared when the user sets a cadence.
   cadenceBeforeClamp: { type: String, enum: ['Daily', null], default: null },
+
+  // Test report v3 (UX #1, contract 1): the team's corrections of single
+  // answers ("Wrong?" menu). Applied at READ time to that prompt + engine
+  // result of that scan (services/aiTrackerPromptRules.applyPromptCorrections):
+  // not_my_brand = the brand counts as not mentioned there; subject_only =
+  // that answer names the brand only as the subject (not scored). One entry
+  // per engine + scan (a new one replaces it); at most 200 kept.
+  corrections: {
+    type: [new mongoose.Schema({
+      engine: { type: String, enum: [...PLATFORM_IDS], required: true },
+      kind: { type: String, enum: ['not_my_brand', 'subject_only'], required: true },
+      scanId: { type: mongoose.Schema.Types.ObjectId, ref: 'AiTrackerScan', required: true },
+      createdAt: { type: Date, default: Date.now },
+      by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    }, { _id: false })],
+    default: undefined,
+  },
 }, { timestamps: true });
 
 aiTrackerPromptSchema.index({ trackerId: 1 });

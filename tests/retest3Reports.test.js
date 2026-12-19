@@ -203,9 +203,10 @@ describe('trend points use the score the scan recorded (dashboard parity, T13)',
     competitorResults: [],
   });
   // UX audit (score lane, D1): only a score recorded with the current method
-  // (scoreVersion 2) is trusted; the fixture records one.
+  // is trusted; the fixture records one (test report v3: the version is read
+  // from the module; the literal 2 became an older method when H1 moved it to 3).
   it('prefers recorded.visibility; older scans keep the computed value', () => {
-    const withRec = reportService._scanTrendPoint(scan({ visibility: 66, scoreVersion: 2 }), { activeIds: new Set(['a']) });
+    const withRec = reportService._scanTrendPoint(scan({ visibility: 66, scoreVersion: require('../src/services/aiTrackerVisibility').SCORE_VERSION }), { activeIds: new Set(['a']) });
     assert.equal(withRec.visibility, 66);
     const without = reportService._scanTrendPoint(scan(null), { activeIds: new Set(['a']) });
     assert.notEqual(without.visibility, 66);

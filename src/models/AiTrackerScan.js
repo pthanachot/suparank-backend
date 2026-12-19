@@ -236,6 +236,18 @@ const aiTrackerScanSchema = new mongoose.Schema({
     }],
     default: undefined,
   },
+  // v3 (M6): free retries of this scan's failed checks started so far (at
+  // most 2: aiTrackerController FAILED_RETRY_MAX). Absent: none.
+  failedRetries: { type: Number, default: undefined },
+  // v3 (M6): when the last retry of failed checks finished, and what it got.
+  lastRetryAt: { type: Date, default: undefined },
+  lastRetry: {
+    type: new mongoose.Schema({
+      asked: { type: Number, default: 0 },
+      recovered: { type: Number, default: 0 },
+    }, { _id: false }),
+    default: undefined,
+  },
 }, { timestamps: true });
 
 aiTrackerScanSchema.index({ trackerId: 1, completedAt: -1 });

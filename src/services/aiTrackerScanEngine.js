@@ -669,6 +669,56 @@ function claudeThinkingFields(model) {
   return {};
 }
 
+// The sentence Claude announces its next search with, at the end of the text
+// it wrote before that search ("... per seat. Let me also check Pipedrive.").
+// Same openings and verbs as aiTrackerAnswerRepair's TOOL_PREAMBLE.
+const CLAUDE_SEARCH_ANNOUNCEMENT = /(^|[.!?:]|\n)\s*(?:I['’]ll|I will|Let me|I['’]m going to|I am going to)\s+(?:also\s+)?(?:search|look up|look for|check|find)\b[^\n]*$/;
+
+/**
+ * Review (issue 5): which text blocks of a Claude web-search response are the
+ * answer. The text blocks are grouped by the web_search_tool_result they
+ * follow (a cited span is its own block, so one group's blocks are joined as
+ * written; an errored search, max_uses_exceeded, is a result block too). The
+ * last group with text is the answer and is kept. An earlier group is kept
+ * only when it cites a search result (a citation, or a markdown link the
+ * system prompt asks for): text Claude writes between two searches ("HubSpot
+ * costs $20 [hubspot.com]. Let me also check Pipedrive.") is answer text,
+ * while a bare tool sentence ("I'll search for ...", "Let me search for more
+ * specific pricing.") cites nothing (Test report Dec 19, M1). A kept group
+ * that a search follows loses the sentence announcing that search (when text
+ * remains), and kept groups are joined as paragraphs.
+ * Returns a Map: each kept text block -> the blocks to store in its place.
+ */
+function claudeAnswerBlocks(content) {
+  const groups = [[]];
+  for (const b of Array.isArray(content) ? content : []) {
+    if (b && b.type === 'web_search_tool_result') groups.push([]);
+    else if (b && b.type === 'text' && typeof b.text === 'string' && b.text) groups[groups.length - 1].push(b);
+  }
+  const hasText = (g) => g.some((b) => b.text.trim());
+  const cited = (b) => Array.isArray(b.citations) && b.citations.length > 0;
+  const cites = (b) => cited(b) || /\]\(https?:\/\//.test(b.text);
+  let last = -1;
+  groups.forEach((g, i) => { if (hasText(g)) last = i; });
+  const kept = new Map();
+  let keptBefore = false;
+  groups.forEach((g, i) => {
+    if (i > last || !hasText(g)) return;
+    if (i < last && !g.some(cites)) return;
+    const pieces = g.map((b) => [b]);
+    const tail = g[g.length - 1];
+    if (i < groups.length - 1 && !cited(tail)) {
+      const text = tail.text.trimEnd().replace(CLAUDE_SEARCH_ANNOUNCEMENT, '$1').trimEnd();
+      const rest = g.slice(0, -1).map((b) => b.text).join('') + text;
+      if (text !== tail.text && /[\p{L}\p{N}]/u.test(rest)) pieces[pieces.length - 1] = text ? [{ ...tail, text }] : [];
+    }
+    if (keptBefore) pieces[0] = [{ type: 'text', text: '\n\n' }, ...pieces[0]];
+    g.forEach((b, k) => kept.set(b, pieces[k]));
+    keptBefore = true;
+  });
+  return kept;
+}
+
 async function searchClaude(query, ctx) {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) throw new Error('ANTHROPIC_API_KEY not configured');
@@ -772,18 +822,14 @@ async function searchClaude(query, ctx) {
     const citedSeen = new Set();
     const textBlocks = []; // Keep full blocks for citation position embedding
     // Test report Dec 19 (M1): text Claude wrote before its search ("I'll
-    // search for current information on X.") is not the answer. Only the text
-    // blocks after the last web search result are kept, when there are any.
-    // Those blocks are fragments of one answer (a cited span is its own
-    // block), so they are joined as written.
-    const contentList = Array.isArray(data.content) ? data.content : [];
-    let lastToolResult = -1;
-    contentList.forEach((b, idx) => { if (b && b.type === 'web_search_tool_result') lastToolResult = idx; });
-    const finalStart = lastToolResult >= 0 && contentList.slice(lastToolResult + 1).some((b) => b && b.type === 'text' && typeof b.text === 'string' && b.text.trim())
-      ? lastToolResult + 1 : 0;
+    // search for current information on X.") is not the answer. Review
+    // (issue 5): the answer is the text after the last search plus any text
+    // between searches that cites a result, without the sentence announcing
+    // the next search (claudeAnswerBlocks). Its citations go with it.
+    const answerBlocks = claudeAnswerBlocks(data.content);
     if (Array.isArray(data.content)) {
-      for (const [blockIdx, block] of data.content.entries()) {
-        if (block.type === 'text' && blockIdx < finalStart) continue;
+      for (const block of data.content) {
+        if (block.type === 'text' && !answerBlocks.has(block)) continue;
         // Extract the actual search queries Claude sent to its web search tool
         if (block.type === 'server_tool_use' && block.name === 'web_search' && typeof block.input?.query === 'string' && block.input.query.trim()) {
           fanoutSet.add(block.input.query);
@@ -798,8 +844,12 @@ async function searchClaude(query, ctx) {
           }
         }
         if (block.type === 'text' && block.text) {
-          textBlocks.push(block); // Keep full block including citations array
-          answer += block.text;
+          // Full blocks, citations array included (a paragraph break between
+          // kept groups; a copy when the announcing sentence was cut).
+          for (const piece of answerBlocks.get(block)) {
+            textBlocks.push(piece);
+            answer += piece.text;
+          }
           // Extract citation URLs from text block citations (web_search_result_location)
           if (Array.isArray(block.citations)) {
             for (const cite of block.citations) {

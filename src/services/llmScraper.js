@@ -447,34 +447,43 @@ function itemTexts(it, out = [], depth = 0) {
 const lineKey = (l) => l.replace(/^\s*(?:[-*+•]|\d+[.)])\s+/, '').replace(/[*_`]/g, '').trim().toLowerCase();
 
 /**
- * The answer markdown without the text of the app's control items: a long or
- * multi-line text is removed where it appears; a short one only as a whole
- * line (so "Explore HubSpot" in a sentence stays).
+ * The answer markdown without the text of the app's control items, removed
+ * line by line (list markers and emphasis aside) and only from the block the
+ * app renders after the answer. Review (issue 4): reading up from the end,
+ * blank lines and the app's suggestion lines (left for cleanAppAnswerText)
+ * are read past, a control line goes, and the first other line is the
+ * answer's own and ends the block. So an answer line that reads like a
+ * control ("1. **HubSpot**" beside a "HubSpot" button) or a sentence a card
+ * repeats stays, and "Explore HubSpot" in a sentence stays.
  */
 function withoutControlTexts(md, items) {
-  const texts = [];
-  const shortTexts = [];
+  const lineKeys = new Set();
   for (const it of items) {
     if (!isNonAnswerItem(it)) continue;
     // v3: product and ad items are not written into the result markdown (docs
     // sample); their titles can repeat answer text word for word, so nothing
     // is cut from the text for them (only their sources are not citations).
     if (/_(?:products?|ads?)$/i.test(str(it.type))) continue;
-    const t = itemTexts(it);
-    texts.push(...t);
     // Cards and carousels can repeat a heading of the answer ("HubSpot"):
-    // their short texts are not removed line by line.
-    if (!/_(?:cards?|carousels?)$/i.test(str(it.type))) shortTexts.push(...t);
+    // only their long or multi-line texts count.
+    const card = /_(?:cards?|carousels?)$/i.test(str(it.type));
+    for (const t of itemTexts(it)) {
+      if (card && t.length < 40 && !t.includes('\n')) continue;
+      for (const l of t.split('\n')) if (lineKey(l)) lineKeys.add(lineKey(l));
+    }
   }
-  if (texts.length === 0) return md;
-  let out = md;
-  const lineKeys = new Set();
-  for (const t of texts) {
-    if ((t.length >= 40 || t.includes('\n')) && out.includes(t)) out = out.split(t).join('');
+  if (lineKeys.size === 0) return md;
+  const lines = md.split('\n');
+  const drop = new Set();
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const l = lines[i];
+    if (!l.trim()) continue;
+    if (lineKeys.has(lineKey(l))) { drop.add(i); continue; }
+    if (appAnswer.isSuggestionLine(l)) continue;
+    break;
   }
-  for (const t of shortTexts) for (const l of t.split('\n')) if (lineKey(l)) lineKeys.add(lineKey(l));
-  out = out.split('\n').filter((l) => !lineKeys.has(lineKey(l)) || !lineKey(l)).join('\n');
-  out = out.replace(/\n{3,}/g, '\n\n').trim();
+  if (drop.size === 0) return md;
+  const out = lines.filter((_, k) => !drop.has(k)).join('\n').replace(/\n{3,}/g, '\n\n').trim();
   // Never the whole answer: a markdown made only of control text is kept.
   return /[\p{L}\p{N}]/u.test(out) ? out : md;
 }

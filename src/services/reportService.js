@@ -52,7 +52,7 @@ const siteResolver = require('./gscSiteResolver');
 const brandService = require('./brandService');
 // Brand/URL matching reused from the scan engine so report numbers dedup
 // and attribute exactly like the AI-tracker dashboard.
-const { isSameBrand, extractBrand, urlMatchesDomain, isPublisherName, canonicalBrandName } = require('./aiTrackerScanEngine');
+const { isSameBrand, extractBrand, urlMatchesDomain, isPublisherName, canonicalBrandName, aggregateCompetitors } = require('./aiTrackerScanEngine');
 // isMeasured (Google surfaces): an errored OR noAnswer engine result is left
 // out of every report metric (no AI Overview shown is not "not mentioned").
 const {
@@ -68,6 +68,8 @@ const { patchCarriedAnswers } = require('./aiTrackerCarry');
 const {
   promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt, normalizeScansInPlace,
   legacySubjectOnlyScanIds, resultsAsOf, TREND_CARRY_MS,
+  // Review pass (issue 11): the dashboard's engine comparison.
+  deriveEngineSet, compareEngineSets, restrictToEngines,
 } = require('./aiTrackerView');
 
 const PERIOD_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
@@ -228,7 +230,10 @@ const SCAN_METRICS_PROJECTION =
   'results.platforms.brandRanking results.platforms.excludedBrands results.platforms.sentimentScore ' +
   'results.platforms.ownSubjectOnly competitorResults recorded.visibility recorded.scoreVersion ' +
   // Tracker 2.0 (T4): a carried answer is not a delivery (promptDelivered).
-  'results.platforms.carried';
+  'results.platforms.carried ' +
+  // Review pass (issue 11): how each answer was read (app or API), for the
+  // engine comparison of the baseline view (_baselineEngineComparison).
+  'results.platforms.source';
 
 // The carry-forward behind each trend point reaches TREND_CARRY_MS (shared
 // with the dashboard, aiTrackerView) before the oldest point (a monthly
@@ -1016,6 +1021,72 @@ function _comparableBaselineEngines(views, baseViews) {
 }
 
 /**
+ * Review pass (issue 11): the AI Tracker's like-for-like rule for the
+ * change against the baseline scan, the one the dashboard's comparison, the
+ * monitor card and the scan-ready email use. Per monitor, the engines of its
+ * view now and of its view at the baseline scan, with how each answered (app
+ * or API): aiTrackerView.compareEngineSets over the two views' engine sets.
+ * The change compared every engine of both sides, so a monitor that went
+ * from 2 engines to 6 in the month read "Visibility -2" while the dashboard
+ * said "New baseline".
+ * Null when no monitor's engines changed (the plain change stands).
+ * Otherwise { changed: true, newBaseline, baselineReason, engines, excluded,
+ * now?, then? }: `now` / `then` are { visibility, mentionRate, shareOfVoice }
+ * over the engines each monitor shares on both sides (a monitor that shares
+ * none is left out of both); `newBaseline` when no monitor shares an engine
+ * (then no change at all). `withBaselines`: the monitors with a baseline,
+ * their baselineScan.results being the view at it.
+ */
+function _baselineEngineComparison(withBaselines) {
+  const rows = (withBaselines || [])
+    .filter((m) => m && m.view && Array.isArray(m.view.results) && _hasMeasured(m.view.results))
+    .map((m) => ({
+      m,
+      cmp: compareEngineSets(
+        { engines: deriveEngineSet(m.view.results) },
+        { engines: deriveEngineSet(m.baselineScan.results) },
+      ),
+    }));
+  if (!rows.some((x) => x.cmp && x.cmp.changed)) return null;
+  const nowScans = [];
+  const thenScans = [];
+  const engines = new Set();
+  const excluded = new Map();
+  for (const { m, cmp } of rows) {
+    for (const x of (cmp && cmp.excluded) || []) excluded.set(`${x.id}:${x.reason}`, x);
+    if (cmp && cmp.newBaseline) continue;
+    // A monitor whose engines did not change compares on all of them.
+    const ids = cmp ? cmp.engines : deriveEngineSet(m.view.results).map((e) => e.id);
+    const nowResults = restrictToEngines(m.view.results, ids);
+    const thenResults = restrictToEngines(m.baselineScan.results, ids);
+    if (!_hasMeasured(nowResults) || !_hasMeasured(thenResults)) continue;
+    const ownBrand = m.tracker && m.tracker.domain ? extractBrand(m.tracker.domain) : null;
+    // Share of voice from the same answers on both sides (hidden names out).
+    const scanOf = (results) => ({
+      results,
+      competitorResults: aggregateCompetitors(results, ownBrand, { isExcluded: m.isHidden || null }).competitorResults,
+    });
+    nowScans.push(scanOf(nowResults));
+    thenScans.push(scanOf(thenResults));
+    for (const id of ids) engines.add(id);
+  }
+  const excludedList = [...excluded.values()];
+  const out = {
+    changed: true,
+    newBaseline: nowScans.length === 0,
+    baselineReason: excludedList.some((x) => x.reason === 'method_changed') ? 'method_changed' : 'engines_changed',
+    engines: [...engines].sort(_compareEngineIds),
+    excluded: excludedList,
+  };
+  if (nowScans.length > 0) {
+    const pick = (mx) => ({ visibility: mx.visibility, mentionRate: mx.mentionRate, shareOfVoice: mx.shareOfVoice });
+    out.now = pick(_computeScanMetrics(_mergeLatestScans(nowScans)));
+    out.then = pick(_computeScanMetrics(_mergeLatestScans(thenScans)));
+  }
+  return out;
+}
+
+/**
  * Build the enriched tracker sections from each monitor's current view
  * (each active prompt's latest delivered answer, hidden competitors left
  * out). Returns null when no monitor has an answer (keys stay absent,
@@ -1703,7 +1774,13 @@ async function _aggregateTracker(workspaceId, { start, end }) {
     // Absent when no engine compares; older snapshots lack it too, and the
     // builder then skips that rule.
     const engines = _comparableBaselineEngines(perMonitor.map((m) => m.view), perMonitor.map((m) => m.baseView));
-    baseline = { ..._computeScanMetrics(merged), scannedAt, ...(engines ? { engines } : {}) };
+    // Review pass (issue 11): what the change against this baseline may
+    // compare when an engine or its method changed (null when none did).
+    const comparison = _baselineEngineComparison(withBaselines);
+    baseline = {
+      ..._computeScanMetrics(merged), scannedAt, ...(engines ? { engines } : {}),
+      ...(comparison ? { comparison } : {}),
+    };
   }
 
   return {
@@ -2234,14 +2311,25 @@ async function _computeDeltas(data, workspaceId, period, { sites } = {}) {
   const d = (current, previous) => ({ current, previous, delta: current - previous });
 
   let tracker = null;
+  let trackerComparison = null;
   const latest = data.tracker && data.tracker.latest;
   const baseline = data.tracker && data.tracker.baseline;
   if (latest && baseline) {
-    tracker = {
-      visibility: d(latest.visibility, baseline.visibility),
-      mentionRate: d(latest.mentionRate, baseline.mentionRate),
-      shareOfVoice: d(latest.shareOfVoice, baseline.shareOfVoice),
-    };
+    const cmp = baseline.comparison;
+    if (cmp && cmp.changed) {
+      // Review pass (issue 11): an engine was added, removed or switched
+      // between app and API since the baseline scan. The all-engine pairs
+      // are not served (every renderer shows `tracker` as is); the change
+      // over the engines both scans share goes in trackerComparison, or none
+      // on a new baseline (no engine shared), the dashboard's rule.
+      trackerComparison = _trackerComparisonOf(cmp, d);
+    } else {
+      tracker = {
+        visibility: d(latest.visibility, baseline.visibility),
+        mentionRate: d(latest.mentionRate, baseline.mentionRate),
+        shareOfVoice: d(latest.shareOfVoice, baseline.shareOfVoice),
+      };
+    }
   }
 
   let gsc = null;
@@ -2301,8 +2389,45 @@ async function _computeDeltas(data, workspaceId, period, { sites } = {}) {
     }
   }
 
-  if (!tracker && !gsc && !content && !gscComparison && !aiVisits) return null;
-  return { tracker, gsc, content, ...(gscComparison ? { gscComparison } : {}), ...(aiVisits ? { aiVisits } : {}) };
+  if (!tracker && !trackerComparison && !gsc && !content && !gscComparison && !aiVisits) return null;
+  return {
+    tracker, gsc, content, ...(gscComparison ? { gscComparison } : {}), ...(aiVisits ? { aiVisits } : {}),
+    ...(trackerComparison ? { trackerComparison } : {}),
+  };
+}
+
+/**
+ * Review pass (issue 11): deltas.trackerComparison from the baseline's
+ * engine comparison (_baselineEngineComparison). `d` makes a
+ * { current, previous, delta } pair.
+ *  - mode 'shared_engines': visibility / mentionRate / shareOfVoice pairs
+ *    over the engines both scans share (`engines`), with the note;
+ *  - mode 'new_baseline': no engine shared, no pairs, the note says why.
+ * `reason` is 'engines_changed' or 'method_changed'; `excluded` lists
+ * { id, reason: 'added' | 'removed' | 'method_changed', from?, to? }.
+ */
+function _trackerComparisonOf(cmp, d) {
+  const engines = Array.isArray(cmp.engines) ? cmp.engines : [];
+  const excluded = Array.isArray(cmp.excluded) ? cmp.excluded : [];
+  const reason = cmp.baselineReason === 'method_changed' ? 'method_changed' : 'engines_changed';
+  const base = { reason, engines, excluded };
+  if (cmp.newBaseline || !cmp.now || !cmp.then || engines.length === 0) {
+    return {
+      mode: 'new_baseline',
+      ...base,
+      note: reason === 'method_changed'
+        ? 'No AI visibility change vs the prior scan is shown, because the way the AI engines are asked changed (app or API).'
+        : 'No AI visibility change vs the prior scan is shown, because the AI engines checked changed.',
+    };
+  }
+  return {
+    mode: 'shared_engines',
+    ...base,
+    note: `Change vs the prior scan counts only the AI engines checked the same way both times: ${_joinEngines(engines, 'and')}.`,
+    visibility: d(cmp.now.visibility, cmp.then.visibility),
+    mentionRate: d(cmp.now.mentionRate, cmp.then.mentionRate),
+    shareOfVoice: d(cmp.now.shareOfVoice, cmp.then.shareOfVoice),
+  };
 }
 
 // ─── Google Analytics 4 and Bing (crq M13) ──────────────────────

@@ -371,8 +371,22 @@ function convertHighlights(text) {
     const wrapped = s.slice(Math.max(0, offset - 2), offset) === '**' && s.slice(offset + m.length, offset + m.length + 2) === '**';
     return wrapped || core.includes('**') ? core : `**${core}**`;
   });
-  // A marker without its pair: removed, one space kept between words.
-  return out.replace(/([ \t]?)\[\s*highlight\s+(?:start|end)\s*\]([ \t]?)/gi, (m, a, b) => (a && b ? ' ' : ''));
+  // A marker without its pair (a highlight across a line break leaves two):
+  // removed, one space kept between words. Review (issue 2): a space on one
+  // side only ("is [Highlight start]best", "teams[Highlight end] and") is
+  // kept too; "isbest" / "teamsand" glued brand names out of mention matching.
+  // None at a line edge, before closing or after opening punctuation, or
+  // between the marker and the bold it sits inside ("**[Highlight start] X").
+  return out.replace(/([ \t]?)\[\s*highlight\s+(start|end)\s*\]([ \t]?)/gi, (m, a, kind, b, offset, s) => {
+    if (a && b) return ' ';
+    if (!a && !b) return '';
+    const before = s[offset - 1] || '';
+    const after = s[offset + m.length] || '';
+    if (!before || !after || /\s/.test(before) || /\s/.test(after)) return '';
+    if (/[.,;:!?)\]}”’…]/.test(after) || /[(\[{“‘]/.test(before)) return '';
+    if (kind.toLowerCase() === 'start' ? /[*_]/.test(before) : /[*_]/.test(after)) return '';
+    return ' ';
+  });
 }
 
 // ─── Test report v3 (C2): Google's source chips ─────────────────────────────
@@ -421,6 +435,19 @@ function inHostName(mask, at) {
   return /^\(?(?:https?:|www$|www\.)/i.test(tok) || /[/@\uE001]/.test(tok);
 }
 
+// Review (issue 10): nor is the "." inside a number ("4.5 [1]", "$49.99/user
+// [](url)" lost its decimals: a digit before it, the chip read from a digit
+// after it), nor, for a name without a count, the "." between a host's
+// labels: a lower-case host name right after a host label continues that
+// host ("app.hubspot.com" with the source domain "hubspot.com"). A counted
+// one ("teams.monday.com +2") is still a chip.
+function inDottedToken(mask, at, name, strict) {
+  if (at < 2 || mask[at - 1] !== '.') return false;
+  const before = mask[at - 2];
+  if (/\p{Nd}/u.test(before) && /^\p{Nd}/u.test(name)) return true;
+  return strict && /[\p{Ll}\p{Nd}-]/u.test(before) && /^\p{Ll}[\p{Ll}\p{Nd}-]*\.[\p{Ll}\p{Nd}]/u.test(name);
+}
+
 /**
  * Is the character before a chip a place a chip can be glued to? Sentence or
  * bold / link end, an invisible format character, a letter of another script
@@ -430,7 +457,7 @@ function chipGlue(mask, at, name, { strict = false } = {}) {
   if (at <= 0) return false;
   const prev = mask[at - 1];
   if (/\s/.test(prev)) return false;
-  if (inHostName(mask, at)) return false;
+  if (inHostName(mask, at) || inDottedToken(mask, at, name, strict)) return false;
   // No count: only after a sentence end, maybe closed by bold / italic
   // ("operations.**Scrap.io"), never after "**Best for teams:**".
   if (strict) return SENTENCE_END.test(prev) || /[.!?…。][*_]{1,3}$/.test(mask.slice(Math.max(0, at - 4), at));
@@ -728,7 +755,13 @@ function unlinkGoogleSearch(text) {
 // "I'll search for current information on X." / "Let me search ..." /
 // "I will look up ..." at the very start, up to its sentence end.
 // Review: an abbreviation's period ("HubSpot vs. Pipedrive") does not end it.
-const TOOL_PREAMBLE = /^\s*(?:I['’]ll|I will|Let me|I'm going to|I am going to)\s+(?:also\s+)?(?:search|look up|look for|check|find)\b[^\n]{0,300}?(?<!\b(?:vs|e\.g|i\.e|etc|approx|Inc|Ltd|Corp|Co|Mr|Ms|Dr|St))[.:!](?=\s|[A-Z]|$)\s*/;
+// Review (issue 9): nor does "No. 1", nor an initialism's ("the U.S. market",
+// "U.K."): it cut "I'll check the U.S. market first. HubSpot leads." to
+// "S. market first. ...". The sentence ends at the text's end, before
+// whitespace (after an initialism, only before a word that is not lower
+// case), or before a capital glued to it (blocks joined as written: "X.Based
+// on") that is not an initialism's next letter ("U.S").
+const TOOL_PREAMBLE = /^\s*(?:I['’]ll|I will|Let me|I'm going to|I am going to)\s+(?:also\s+)?(?:search|look up|look for|check|find)\b[^\n]{0,300}?(?<!\b(?:vs|e\.g|i\.e|etc|approx|Inc|Ltd|Corp|Co|Mr|Ms|Dr|St|No))[.:!](?=\s*$|(?<!\.[A-Z]\.)\s|\s+[^\sa-z]|[A-Z](?!\.))\s*/;
 
 /**
  * M1: Claude's leading tool-use sentences (one per search: "I'll search for

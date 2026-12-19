@@ -2956,6 +2956,71 @@ function scanReadyBody(name, answered, total, summary) {
   return parts.join(' ');
 }
 
+// What viewEngineSetOf reads of earlier runs: which prompt, which engine,
+// how it answered, and whether it delivered (promptDelivered).
+const ENGINE_SET_PROJECTION = 'completedAt results.promptId results.platforms.platformId results.platforms.source '
+  + 'results.platforms.error results.platforms.carried';
+// The dashboard's carry window (buildDashboardResponse's 90-day clamp).
+const ENGINE_SET_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
+
+/**
+ * Review pass (issue 6): the engine set a run stores (AiTrackerScan.engines),
+ * taken from the run's VIEW: each active prompt's latest delivered result as
+ * of the run (this run's own answer, else the prompt's earlier one), which is
+ * what the scan's score, trend point and changes are computed from. It was
+ * the run's own results only, so a scheduled run that asked only its due
+ * prompts lost the engines of the prompts it did not ask (Daily prompts
+ * without AI Mode, Weekly ones with it): AI Mode read as "removed" on the
+ * Daily days and "added" on the Weekly day, a false "New baseline: engines
+ * changed" every week that dropped AI Mode's changes, the card's change and
+ * the trend's delta. Engines carried for an asked prompt (Tracker 2.0) are in
+ * its result already, so they are never "removed" either. An engine turned
+ * off (or unavailable) leaves the set once no prompt's latest answer holds it.
+ * `activePrompts`: the active, unlocked prompts (with lastScannedAt, which
+ * bounds the read); `scanId`: the run itself (never read back); `asOf`
+ * (optional, a retry of a finished scan): the view as of that moment.
+ * Returns the run's own set when the view holds nothing or the read fails.
+ */
+async function viewEngineSetOf(trackerId, { results, activePrompts, scanId = null, asOf = null } = {}) {
+  const runSet = aiTrackerView.deriveEngineSet(results);
+  try {
+    const active = new Map((activePrompts || []).map((p) => [String(p._id), p]));
+    const view = new Map();
+    const take = (list) => {
+      for (const r of list || []) {
+        const pid = r && r.promptId != null ? String(r.promptId) : null;
+        if (pid && active.has(pid) && !view.has(pid) && promptDelivered(r)) view.set(pid, r);
+      }
+    };
+    take(results);
+    const until = asOf ? new Date(asOf) : new Date();
+    const clamp = new Date(until.getTime() - ENGINE_SET_WINDOW_MS);
+    // The oldest schedule anchor of a prompt this run holds no answer for:
+    // its latest delivered answer is at or after it (a prompt never answered
+    // has no anchor and nothing to find). An anchor past `asOf` (a later
+    // refresh) says nothing about the answer then: the whole window.
+    let floor = null;
+    for (const [pid, p] of active) {
+      if (view.has(pid) || !p.lastScannedAt) continue;
+      let at = new Date(p.lastScannedAt);
+      if (Number.isNaN(at.getTime()) || at > until) at = clamp;
+      if (!floor || at < floor) floor = at;
+    }
+    if (floor) {
+      if (floor < clamp) floor = clamp;
+      const query = { trackerId, status: 'ready', completedAt: { $gte: floor, $lte: until } };
+      if (scanId) query._id = { $ne: scanId };
+      const earlier = await AiTrackerScan.find(query).sort({ completedAt: -1 }).select(ENGINE_SET_PROJECTION).lean();
+      for (const s of earlier || []) take(s.results);
+    }
+    const set = aiTrackerView.deriveEngineSet([...view.values()]);
+    return set.length > 0 ? set : runSet;
+  } catch (err) {
+    console.error(`[ai-tracker-scan] engine set read failed for tracker ${trackerId}:`, err.message);
+    return runSet;
+  }
+}
+
 async function executeScan(trackerId, userId = null, { force = false, promptIds = null, costAction = 'trackerRefreshAll', bill = true, trigger = null } = {}) {
   // promptIds  → restrict this run to specific prompts (Phase 8 single on-demand
   //              refresh). Implies force semantics for those prompts.
@@ -2990,6 +3055,12 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
           // a scheduled run starts from nothing. Engine counts always reset.
           scanStartedAt: new Date(), scanPromptsDone: 0, platformStatuses: [],
           ...(!force && !singlePrompt ? { scanPromptsTotal: null, scanPromptIds: [] } : {}),
+          // Review pass (issue 7): no run of this monitor is saved yet. A
+          // restart or timeout recovery (index.js, recoverStuckScans) leaves
+          // currentScanId on the scan it interrupted, which a failed-check
+          // retry points at the latest finished scan; scanStillRunning then
+          // read "nothing running" until step 5 set the new scan's id.
+          currentScanId: null,
         },
         // QA 19 Dec (M5): a new run has no expected end yet (the progress
         // callback below sets it with $min, which needs a missing field).
@@ -3397,6 +3468,13 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
     const enginesUnavailable = !engineRan
       && Array.isArray(availablePlatformIds) && availablePlatformIds.length === 0
       && (tracker.defaultModels || []).length > 0;
+    // Review pass (issue 6): the engine set of this run's VIEW (each active
+    // prompt's latest delivered answer, the prompts this run did not ask
+    // included), not of its own results only (viewEngineSetOf). A run kept
+    // out of history needs no read.
+    const scanEngines = nothingDelivered || !engineRan
+      ? aiTrackerView.deriveEngineSet(results)
+      : await viewEngineSetOf(trackerId, { results, activePrompts: allActivePrompts, scanId: scan._id });
     await AiTrackerScan.findByIdAndUpdate(scan._id, {
       $set: {
         // Gate B M8: a run where no engine ran is kept out of history (it
@@ -3405,7 +3483,7 @@ async function executeScan(trackerId, userId = null, { force = false, promptIds 
         status: nothingDelivered || !engineRan ? 'failed' : 'ready',
         completedAt: now, results, competitorResults, detectedBrands: detectedBrands || [],
         // Dec 19 QA (C2): the engine set and method per engine, for fair comparisons.
-        engines: aiTrackerView.deriveEngineSet(results),
+        engines: scanEngines,
       },
     });
     // From here on the user HAS their results. Steps 8b-10 (timer advance,
@@ -5812,13 +5890,22 @@ async function executeRetryFailed(trackerId, userId, { scanId, pairs }) {
     // The monitor was deleted meanwhile: nothing to write to.
     if (!(await AiTracker.exists({ _id: trackerId }))) return;
 
+    // Review pass (issue 6): the engine set of the scan's view as of the scan
+    // (executeScan step 8), with the recovered answers. The scan's own
+    // results alone would undo it for a scheduled scan that asked only its
+    // due prompts.
+    const viewPrompts = await AiTrackerPrompt.find({ trackerId, active: { $ne: false }, locked: { $ne: true } })
+      .select('_id lastScannedAt').lean();
+    const scanEngines = await viewEngineSetOf(trackerId, {
+      results: run.results, activePrompts: viewPrompts, scanId, asOf: scan.completedAt || null,
+    });
     const now = new Date();
     await AiTrackerScan.updateOne({ _id: scanId }, {
       $set: {
         results: run.results,
         competitorResults: run.competitorResults,
         detectedBrands: run.detectedBrands || [],
-        engines: aiTrackerView.deriveEngineSet(run.results),
+        engines: scanEngines,
         lastRetryAt: now,
         lastRetry: { asked: run.retried.length, recovered: run.recovered },
       },
@@ -6721,7 +6808,10 @@ async function monitorCards(trackers) {
       points: historyOk ? scoreHistoryPoints(scans, version) : [],
     };
     out.set(String(t._id), card);
-    if (!newestOk || !historyOk) fromAnswers.push({ tracker: t, card, newestOk, historyOk, scans });
+    // Review pass (issue 8): the change over the shared engines is read from
+    // the answers (the trend's comparableDelta); the recorded points stay.
+    const sharedDelta = historyOk && cardNeedsSharedDelta(card.points);
+    if (!newestOk || !historyOk || sharedDelta) fromAnswers.push({ tracker: t, card, newestOk, historyOk, sharedDelta, scans });
   });
   // A few monitors at a time; each one heals as its new scans are recorded.
   const queue = [...fromAnswers];
@@ -6737,6 +6827,7 @@ async function monitorCards(trackers) {
           job.card.noAnswer = computed.noAnswer;
         }
         if (!job.historyOk) job.card.points = computed.points;
+        else if (job.sharedDelta) attachSharedDelta(job.card.points, computed.points);
       } catch (err) {
         console.error('monitorCards: card from answers failed:', err.message);
         // The recorded numbers that can be read (older method included):
@@ -6843,6 +6934,9 @@ async function computeMonitorCardFromAnswers(tracker, prompts) {
     recorded: { visibility: p.notScored ? null : p.recordedValue, scoreVersion: version },
     // Dec 19 review (C2): the point's engine set, for the card's change.
     ...(Array.isArray(p.engines) ? { engines: p.engines } : {}),
+    // Review pass (issue 8): its change over the engines shared with the
+    // point before (the overview's number when the engines changed).
+    ...(p.comparableDelta !== undefined ? { comparableDelta: p.comparableDelta } : {}),
   }));
   return {
     score: notScored || noAnswer ? null : (avg.score ?? 0),
@@ -6884,14 +6978,50 @@ function scoreHistoryPoints(scansNewestFirst, version = currentScoreVersion()) {
     const score = s?.recorded?.visibility;
     if (!Number.isFinite(score)) {
       if (points.length === 0) break;
+      // Review pass (issue 8): the newer point's comparableDelta was taken
+      // against this unscored scan, not against the next point.
+      points[points.length - 1].afterGap = true;
       continue;
     }
     // Dec 19 review (C2): the scan's engines and methods, when known, so the
     // card's change is not measured across an engine or method change.
     const engineSet = aiTrackerView.scanEngineSet(s);
-    points.push({ at: s.completedAt ? new Date(s.completedAt).toISOString() : null, score, version, ...(engineSet.length > 0 ? { engineSet } : {}) });
+    points.push({
+      at: s.completedAt ? new Date(s.completedAt).toISOString() : null, score, version,
+      ...(engineSet.length > 0 ? { engineSet } : {}),
+      // Review pass (issue 8): the trend point's change over the engines it
+      // shares with the scan before (trendPointBaseline), when known.
+      ...(s.comparableDelta !== undefined ? { comparableDelta: s.comparableDelta } : {}),
+    });
   }
   return points.reverse();
+}
+
+/**
+ * Review pass (issue 8): the card's last two points compare over some shared
+ * engines only (an engine added, removed or switched between app and API,
+ * at least one shared), and their shared-engine change is not known yet
+ * (recorded points carry none): the card reads it from the answers
+ * (computeMonitorCardFromAnswers, the trend's comparableDelta).
+ */
+function cardNeedsSharedDelta(points) {
+  const valid = (Array.isArray(points) ? points : []).filter((p) => Number.isFinite(p?.score));
+  if (valid.length < 2) return false;
+  const lastPt = valid[valid.length - 1];
+  const prevPt = valid[valid.length - 2];
+  if (!lastPt.engineSet || !prevPt.engineSet || lastPt.comparableDelta !== undefined) return false;
+  const cmp = aiTrackerView.compareEngineSets({ engines: lastPt.engineSet }, { engines: prevPt.engineSet });
+  return !!cmp && cmp.changed && !cmp.newBaseline;
+}
+
+/** Review pass (issue 8): the newest recorded point takes the shared-engine
+ *  change of the same scan's point read from the answers (same `at`). */
+function attachSharedDelta(points, fromAnswers) {
+  const valid = (Array.isArray(points) ? points : []).filter((p) => Number.isFinite(p?.score));
+  const lastPt = valid[valid.length - 1];
+  if (!lastPt) return;
+  const src = (Array.isArray(fromAnswers) ? fromAnswers : []).find((p) => p && p.at === lastPt.at);
+  if (src && src.comparableDelta !== undefined) lastPt.comparableDelta = src.comparableDelta;
 }
 
 /** UX audit M17: the most recent full scans a monitor card's trend shows. */
@@ -6917,19 +7047,29 @@ function monitorScoreTrend(points, latest) {
   const lastPt = valid[valid.length - 1];
   const prevPt = valid[valid.length - 2];
   const sameMethod = (lastPt.version ?? 1) === (prevPt.version ?? 1);
-  // Dec 19 review (C2): an engine added or switched between app and API
-  // since the point before starts a new baseline: no change on the card (the
-  // QA scan's "down 2 pts" compared 6 engines with 2). A removed engine
-  // alone is none (as on the overview's trend).
+  // Dec 19 review (C2): the change is never measured across an engine or
+  // method change (the QA scan's "down 2 pts" compared 6 engines with 2).
+  // Review pass (issue 8): the overview's rule (comparison.visibilityDelta,
+  // the trend point's comparableDelta) and the scan-ready email's
+  // (scoreDelta): with an engine added, removed or switched between app and
+  // API, the change over the engines both scans share; no change only when
+  // none is shared (a new baseline). The card showed the all-engine change
+  // when an engine was only removed, and none when one was added.
   const cmp = lastPt.engineSet && prevPt.engineSet
     ? aiTrackerView.compareEngineSets({ engines: lastPt.engineSet }, { engines: prevPt.engineSet })
     : null;
-  const baseline = !!cmp && (cmp.newBaseline || cmp.excluded.some((x) => x.reason !== 'removed'));
-  return {
-    scoreHistory,
-    visibilityDelta: sameMethod && !baseline ? Math.round(lastPt.score) - Math.round(prevPt.score) : null,
-    ...(baseline ? { newBaseline: true, baselineReason: cmp.baselineReason || 'engines_changed' } : {}),
+  if (!cmp || !cmp.changed) {
+    return { scoreHistory, visibilityDelta: sameMethod ? Math.round(lastPt.score) - Math.round(prevPt.score) : null };
+  }
+  const comparison = {
+    engines: cmp.engines, excluded: cmp.excluded, newBaseline: cmp.newBaseline, changed: true,
+    baselineReason: cmp.baselineReason || 'engines_changed',
   };
+  if (cmp.newBaseline) {
+    return { scoreHistory, visibilityDelta: null, newBaseline: true, baselineReason: comparison.baselineReason, comparison };
+  }
+  const shared = !lastPt.afterGap && Number.isFinite(lastPt.comparableDelta) ? lastPt.comparableDelta : null;
+  return { scoreHistory, visibilityDelta: sameMethod ? shared : null, comparison };
 }
 
 const listMonitors = async (req, res) => {

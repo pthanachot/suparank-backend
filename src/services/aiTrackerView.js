@@ -459,7 +459,114 @@ function resultsAsOf(scansDesc, include, cutoff = null) {
   return [...byPrompt.values()];
 }
 
+// ── Dec 19 QA (C2): the engine set of a scan and fair comparisons ──────────
+// A scan's engines and how each answered ('app' = the ChatGPT / Gemini app or
+// a Google surface, 'api' = the vendor API; a missing source is 'api': every
+// older answer came from an API, except a Google surface's, which is 'app').
+// Scans store it (AiTrackerScan.engines);
+// older ones derive it from their results. Scores and changes compare only
+// the engines both scans have with the same source.
+
+// Review fix: the Google surfaces (DataForSEO SERP) only ever answer as the
+// app, so a result of theirs without `source` is 'app', never 'api'.
+const APP_ONLY_ENGINES = new Set(require('../config/aiTrackerEngines').GOOGLE_PLATFORM_IDS);
+/** The stated source, else the engine's only one (Google surfaces), else null. */
+const statedSourceOf = (p) => {
+  if (!p) return null;
+  if (p.source === 'app' || p.source === 'api') return p.source;
+  return APP_ONLY_ENGINES.has(p.platformId) ? 'app' : null;
+};
+const sourceOf = (p) => statedSourceOf(p) || 'api';
+
+/** [{ id, source }] from a scan's results: every engine with an entry
+ *  (carried copies too: they are this run's view of that engine). Per engine,
+ *  the source of its delivered answers ('app' when any is from the app).
+ *  Review fix: an engine whose every entry failed has no known method (a
+ *  failed answer stores no source): its source is that of a failed entry that
+ *  states one, else null ("unknown"), which compares with either method. It
+ *  was 'api', so a day the ChatGPT app (or a Google surface) failed for every
+ *  prompt read as "method changed" twice: that day and the next. Sorted by id. */
+function deriveEngineSet(results) {
+  const byId = new Map();
+  for (const r of results || []) {
+    for (const p of (r && r.platforms) || []) {
+      if (!p || typeof p.platformId !== 'string' || !p.platformId) continue;
+      const e = byId.get(p.platformId) || { delivered: null, failed: null };
+      if (!p.error) {
+        if (e.delivered !== 'app') e.delivered = sourceOf(p);
+      } else {
+        const stated = statedSourceOf(p);
+        if (stated && e.failed !== 'app') e.failed = stated;
+      }
+      byId.set(p.platformId, e);
+    }
+  }
+  return [...byId.entries()]
+    .map(([id, e]) => ({ id, source: e.delivered || e.failed || null }))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+/** The scan's stored engine set, else derived from its results. [] when
+ *  unknown. A source is 'app', 'api' or null (no answer: method unknown). */
+function scanEngineSet(scan) {
+  if (!scan || typeof scan !== 'object') return [];
+  if (Array.isArray(scan.engines) && scan.engines.length > 0) {
+    return scan.engines
+      .filter((e) => e && typeof e.id === 'string' && e.id)
+      .map((e) => ({ id: e.id, source: e.source === null ? null : e.source === 'app' ? 'app' : 'api' }));
+  }
+  return deriveEngineSet(scan.results);
+}
+
+/**
+ * The comparison between a scan (`current`) and an earlier one (`previous`):
+ * `engines` = ids both have with the same source; `excluded` = the others,
+ * each with why ('added', 'removed', 'method_changed'); `newBaseline` = no
+ * engine is comparable (deltas null, no changes); `changed` = the engine set
+ * or a method differs; `baselineReason` = 'method_changed' when some engine
+ * changed method, else 'engines_changed' (null when nothing changed).
+ * Null when either side's engines are unknown (nothing to filter by).
+ */
+function compareEngineSets(current, previous) {
+  const cur = scanEngineSet(current);
+  const prev = scanEngineSet(previous);
+  if (cur.length === 0 || prev.length === 0) return null;
+  const prevById = new Map(prev.map((e) => [e.id, e.source]));
+  const curIds = new Set(cur.map((e) => e.id));
+  const engines = [];
+  const excluded = [];
+  for (const e of cur) {
+    const before = prevById.get(e.id);
+    if (!prevById.has(e.id)) excluded.push({ id: e.id, reason: 'added' });
+    // An unknown method (null: every answer failed) is no method change.
+    else if (before != null && e.source != null && before !== e.source) excluded.push({ id: e.id, reason: 'method_changed', from: before, to: e.source });
+    else engines.push(e.id);
+  }
+  for (const e of prev) if (!curIds.has(e.id)) excluded.push({ id: e.id, reason: 'removed' });
+  const changed = excluded.length > 0;
+  return {
+    engines,
+    excluded,
+    newBaseline: engines.length === 0,
+    changed,
+    baselineReason: !changed ? null : excluded.some((x) => x.reason === 'method_changed') ? 'method_changed' : 'engines_changed',
+  };
+}
+
+/** Results with only the engines in `engineIds` (an array or Set). */
+function restrictToEngines(results, engineIds) {
+  const ids = engineIds instanceof Set ? engineIds : new Set(engineIds || []);
+  return (results || []).map((r) => ({ ...r, platforms: ((r && r.platforms) || []).filter((p) => p && ids.has(p.platformId)) }));
+}
+
+/** True when two answers of one engine came the same way (app vs API). */
+function sameAnswerSource(a, b) {
+  return sourceOf(a) === sourceOf(b);
+}
+
 module.exports = {
+  // Dec 19 QA (C2): engine sets and fair comparisons.
+  deriveEngineSet, scanEngineSet, compareEngineSets, restrictToEngines, sameAnswerSource,
   promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt,
   // UX audit (score lane, D1/D2): shared by the dashboard and the report.
   legacySubjectOnlyScanIds, resultsAsOf, TREND_CARRY_MS,

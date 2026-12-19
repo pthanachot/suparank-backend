@@ -1434,6 +1434,7 @@ async function _loadMonitorView(tracker, latestScan, hidden, { end, baselineAt =
   // review sites and integration partners dropped (the answers are loaded
   // for the view's results). A report built from older scans named brands
   // the way those scans stored them ("TechRadar", "Salesforce Sales Cloud").
+  require('./aiTrackerAnswerRepair').repairScansInPlace(carryScans); // Test report Dec 19: stored answers read clean (same as the dashboard)
   if (ownBrand) normalizeScansInPlace(carryScans, ownBrand);
   const view = buildEffectiveScan(carryScans, activeIds, ownBrand, hidden, {
     legacyCompetitors: latestScan.competitorResults || null,
@@ -1566,8 +1567,10 @@ async function _aggregateTracker(workspaceId, { start, end }) {
       // from, and the answer text of the pre-Dec-8 scans whose subject-only
       // answers need it (normalizeScansInPlace derives the flag from it).
       const carryDesc = await _loadTrendCarry(t, metricScans, { end });
+      require('./aiTrackerAnswerRepair').repairScansInPlace(carryDesc); // Test report Dec 19 (C1)
       if (ownBrand) {
         await _patchAnswerText(carryDesc, legacySubjectOnlyScanIds(carryDesc, ownBrand));
+        require('./aiTrackerAnswerRepair').repairScansInPlace(carryDesc); // Test report Dec 19: the text just read, repaired as the dashboard does (patch, then repair)
         normalizeScansInPlace(carryDesc, ownBrand);
       }
       for (const s of metricScans) s.competitorResults = _cleanCompetitorRows(s, ownBrand);

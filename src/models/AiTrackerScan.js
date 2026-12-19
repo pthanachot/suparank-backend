@@ -221,6 +221,21 @@ const aiTrackerScanSchema = new mongoose.Schema({
   detectedBrands: { type: [detectedBrandSchema], default: [] },
   // QA retest 3 (T13): see recordedMetricsSchema. Optional: absent on older scans.
   recorded: { type: recordedMetricsSchema, default: undefined },
+  // Dec 19 QA (C2): the engines this scan has answers from and how each
+  // answered ('app' or 'api'), written with the results. Scores and changes
+  // compare only the engines two scans share with the same source; a change
+  // starts a new baseline. Absent on older scans: readers derive it from the
+  // results (services/aiTrackerView scanEngineSet; a missing source is 'api').
+  engines: {
+    type: [{
+      _id: false,
+      id: { type: String, required: true },
+      // null: every answer of the engine failed, so its method is unknown
+      // (compares with either; review fix).
+      source: { type: String, enum: ['app', 'api', null], default: 'api' },
+    }],
+    default: undefined,
+  },
 }, { timestamps: true });
 
 aiTrackerScanSchema.index({ trackerId: 1, completedAt: -1 });

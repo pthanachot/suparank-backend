@@ -68,6 +68,10 @@ const scoreTermsLimiter = perUserLimiter(120);
 // Report Builder v2: a bulk "apply agency template" writes to up to 100
 // workspaces, so its own per-user bucket of 10 a minute.
 const applyTemplateLimiter = perUserLimiter(10);
+// Dec 19 (N1): a report preview runs the whole month's aggregation (GA4 is
+// read from Google) on every month the New report wizard shows, so its own
+// per-user bucket of 30 a minute.
+const reportPreviewLimiter = perUserLimiter(30);
 
 // Phase 6 credit-cost estimators (pull the amount from creditCosts/creditRules
 // so Option B (Free fixed-bundle → 0) and mode-aware costs apply consistently).
@@ -260,6 +264,10 @@ router.post('/:workspaceNumber/content/:contentNumber/regenerate-outline', rwr, 
 // gated. Share create/revoke stay owner/admin via members.manage.
 router.get('/:workspaceNumber/reports', rwr, rp('analysis', 'read'), reportController.listReports);
 router.post('/:workspaceNumber/reports/generate', rwr, rf('analysis'), rp('analysis', 'use'), reportController.generateReport);
+// Dec 19 (N1): what generate would store for the month, written nowhere.
+// Same gates as generate, plus its own per-user limiter. Declared before
+// GET /reports/:period (one segment, so it never captures .../preview).
+router.get('/:workspaceNumber/reports/:period/preview', reportPreviewLimiter, rwr, rf('analysis'), rp('analysis', 'use'), reportController.previewReport);
 router.get('/:workspaceNumber/reports/:period', rwr, rp('analysis', 'read'), reportController.getReport);
 router.post('/:workspaceNumber/reports/:period/share', rwr, rp('members', 'manage'), reportController.createShareLink);
 router.delete('/:workspaceNumber/reports/:period/share', rwr, rp('members', 'manage'), reportController.revokeShareLink);

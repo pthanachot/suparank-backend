@@ -2676,18 +2676,27 @@ async function saveManualValues(workspaceId, period, body, { now = new Date() } 
 }
 
 // ─── Snapshot generation ────────────────────────────────────────
+//
+// Dec 19 (N1): generateSnapshot and previewSnapshotData share every step
+// before the write: _reportWorkspace (period check, workspace),
+// _aggregateSnapshotData (the sources, deltas, GA4 / Bing, manualPrevious)
+// and _mergeCarriedValues (the month's own stored commentary, manual values
+// and kept GA4 / Bing numbers). Only generate writes, so a preview is the
+// data a generate would store at that moment.
 
-/**
- * Build (or rebuild) the report for a workspace + period. Idempotent —
- * upserts the unique {workspaceId, period} row. Never throws for a failing
- * data source; only for invalid period / missing workspace.
- */
-async function generateSnapshot(workspaceId, period, { commentary } = {}) {
+/** Throws 400 invalid_period unless `period` is a YYYY-MM month. */
+function _assertReportPeriod(period) {
   if (!isValidPeriod(period)) {
     const err = new Error('Invalid period: expected YYYY-MM');
     err.status = 400;
+    err.code = 'invalid_period';
     throw err;
   }
+}
+
+/** The workspace a report is built for. Throws 400 invalid_period or 404. */
+async function _reportWorkspace(workspaceId, period) {
+  _assertReportPeriod(period);
 
   const workspace = await Workspace.findById(workspaceId).select('name organizationId').lean();
   if (!workspace) {
@@ -2695,9 +2704,17 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
     err.status = 404;
     throw err;
   }
+  return workspace;
+}
 
-  if (commentary !== undefined) _validateCommentary(commentary);
-
+/**
+ * Everything a generate computes before it writes, reads only: each source,
+ * the deltas, GA4 and Bing, and the month before's manual values
+ * (manualPrevious). The month's own stored values are merged after this
+ * (_mergeCarriedValues), because generate reads them just before its write.
+ * Returns { data, freshAnalytics } (the GA4 / Bing blocks as read now).
+ */
+async function _aggregateSnapshotData(workspaceId, period, workspace) {
   const bounds = periodBounds(period);
   const data = {
     workspaceName: workspace.name || 'Workspace',
@@ -2837,43 +2854,73 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
   }
 
   if (sourceErrors.length > 0) data.sourceErrors = sourceErrors;
-  const freshAnalytics = { ga4: data.ga4, bing: data.bing };
+  return { data, freshAnalytics: { ga4: data.ga4, bing: data.bing } };
+}
 
-  // Phase 5: a provided commentary wins; otherwise carry the existing
-  // snapshot's text forward — a full regenerate must never wipe the human
-  // narrative. Empty string explicitly clears. Read JUST BEFORE the upsert
-  // so a commentary edit landing during the (multi-second) aggregation
-  // above isn't stomped by a stale pre-read; the residual race window is
-  // one event-loop tick. Carried-forward legacy text is deliberately NOT
-  // re-validated — regeneration must never brick on old data.
-  // crq M13 (review fix): the stored manual values are carried the same
-  // way, but the upsert only lands while they are still what was read
-  // (compare-and-set on data.manual); a save in between makes the upsert
-  // miss (duplicate key on the unique month) and the read is redone.
+/** The month's stored values a generate carries forward (null: no snapshot yet). */
+function _readCarriedValues(workspaceId, period) {
+  return ReportSnapshot.findOne({ workspaceId, period })
+    .select('data.commentary data.manual data.ga4 data.bing')
+    .lean();
+}
+
+/**
+ * Merge the month's stored values (`existing`, from _readCarriedValues)
+ * into freshly aggregated data, in place. Returns the stored data.manual
+ * as read (generate's compare-and-set value).
+ *
+ * Phase 5: a provided commentary wins; otherwise the existing snapshot's
+ * text carries forward, so a full regenerate never wipes the human
+ * narrative. Empty string explicitly clears. Carried-forward legacy text is
+ * deliberately NOT re-validated: regeneration must never brick on old data.
+ * crq M13: the stored manual values carry the same way.
+ * crq review fix: a failed GA4 / Bing read (5xx, timeout, quota, revoked
+ * grant, a month outside Bing's window) never replaces real numbers stored
+ * by an earlier generate of the same month.
+ */
+function _mergeCarriedValues(data, freshAnalytics, existing, commentary) {
+  const commentaryValue = commentary !== undefined ? commentary : existing?.data?.commentary;
+  if (typeof commentaryValue === 'string' && commentaryValue.trim() !== '') {
+    data.commentary = commentaryValue;
+  } else {
+    delete data.commentary;
+  }
+  const storedManual = existing?.data?.manual;
+  if (storedManual && typeof storedManual === 'object') data.manual = storedManual;
+  else delete data.manual;
+  for (const kind of ['ga4', 'bing']) {
+    const fresh = freshAnalytics[kind];
+    const old = existing?.data?.[kind];
+    data[kind] = fresh && typeof fresh === 'object' && !_analyticsHasNumbers(fresh) && _analyticsHasNumbers(old)
+      ? old
+      : fresh;
+    if (data[kind] === undefined) delete data[kind];
+  }
+  return storedManual;
+}
+
+/**
+ * Build (or rebuild) the report for a workspace + period. Idempotent —
+ * upserts the unique {workspaceId, period} row. Never throws for a failing
+ * data source; only for invalid period / missing workspace.
+ */
+async function generateSnapshot(workspaceId, period, { commentary } = {}) {
+  const workspace = await _reportWorkspace(workspaceId, period);
+
+  if (commentary !== undefined) _validateCommentary(commentary);
+
+  const { data, freshAnalytics } = await _aggregateSnapshotData(workspaceId, period, workspace);
+
+  // The month's stored values are read JUST BEFORE the upsert, so a
+  // commentary edit landing during the (multi-second) aggregation above
+  // isn't stomped by a stale pre-read; the residual race window is one
+  // event-loop tick. crq M13 (review fix): the upsert only lands while the
+  // stored manual values are still what was read (compare-and-set on
+  // data.manual); a save in between makes the upsert miss (duplicate key
+  // on the unique month) and the read is redone.
   for (let attempt = 0; ; attempt += 1) {
-    const existing = await ReportSnapshot.findOne({ workspaceId, period })
-      .select('data.commentary data.manual data.ga4 data.bing')
-      .lean();
-    const commentaryValue = commentary !== undefined ? commentary : existing?.data?.commentary;
-    if (typeof commentaryValue === 'string' && commentaryValue.trim() !== '') {
-      data.commentary = commentaryValue;
-    } else {
-      delete data.commentary;
-    }
-    const storedManual = existing?.data?.manual;
-    if (storedManual && typeof storedManual === 'object') data.manual = storedManual;
-    else delete data.manual;
-    // crq review fix: a failed read (5xx, timeout, quota, revoked grant, a
-    // month outside Bing's window) never replaces real numbers stored by an
-    // earlier generate of the same month.
-    for (const kind of ['ga4', 'bing']) {
-      const fresh = freshAnalytics[kind];
-      const old = existing?.data?.[kind];
-      data[kind] = fresh && typeof fresh === 'object' && !_analyticsHasNumbers(fresh) && _analyticsHasNumbers(old)
-        ? old
-        : fresh;
-      if (data[kind] === undefined) delete data[kind];
-    }
+    const existing = await _readCarriedValues(workspaceId, period);
+    const storedManual = _mergeCarriedValues(data, freshAnalytics, existing, commentary);
 
     const filter = { workspaceId, period };
     if (existing) filter['data.manual'] = storedManual === undefined ? { $exists: false } : storedManual;
@@ -2895,6 +2942,97 @@ async function generateSnapshot(workspaceId, period, { commentary } = {}) {
       throw err;
     }
   }
+}
+
+/**
+ * Dec 19 (N1): the month's report data exactly as generateSnapshot would
+ * store it now (same aggregation and manualPrevious, the month's stored
+ * commentary and manual values, the GA4 / Bing keep-old rule), written
+ * nowhere: no snapshot is created or changed. The New report wizard shows
+ * it for the chosen month before anything is generated. Throws 400
+ * invalid_period or 404 like generate, and 429 preview_busy when the
+ * workspace already has too many previews waiting (_previewGated).
+ */
+async function previewSnapshotData(workspaceId, period) {
+  _assertReportPeriod(period);
+  return _previewGated(String(workspaceId), period, async () => {
+    const workspace = await _reportWorkspace(workspaceId, period);
+    const { data, freshAnalytics } = await _aggregateSnapshotData(workspaceId, period, workspace);
+    const existing = await _readCarriedValues(workspaceId, period);
+    _mergeCarriedValues(data, freshAnalytics, existing, undefined);
+    return data;
+  });
+}
+
+// Dec 19 (N1 review P1): every preview reads GA4 live (two runReport calls
+// at once), and stepping through the wizard's month list fires one preview
+// per month. GA4 allows 10 requests at once per property, and going past
+// that blocks the property for the whole organisation (ga4Service
+// blockForQuota). The per-user rate limit counts requests per minute, not
+// requests in flight, so this gate bounds them per workspace, in process:
+// - at most PREVIEW_MAX_RUNNING previews run at once;
+// - a month already running or waiting is shared, never built twice;
+// - at most PREVIEW_MAX_WAITING wait. Past that the OLDEST waiting one is
+//   turned away with 429 preview_busy, because the newest is the month the
+//   user is looking at now.
+const PREVIEW_MAX_RUNNING = 2;
+const PREVIEW_MAX_WAITING = 2;
+const PREVIEW_BUSY_RETRY_AFTER_S = 5;
+/** workspace key -> { running, waiting: entry[], byPeriod: Map<period, entry> } */
+const _previewGates = new Map();
+
+function _previewBusyError() {
+  const err = new Error('Too many previews at once. Try again in a moment.');
+  err.status = 429;
+  err.code = 'preview_busy';
+  err.retryAfter = PREVIEW_BUSY_RETRY_AFTER_S;
+  return err;
+}
+
+/** Run `build` for (key, period) under the preview gate. Resolves or rejects with its result. */
+function _previewGated(key, period, build) {
+  let gate = _previewGates.get(key);
+  if (!gate) {
+    gate = { running: 0, waiting: [], byPeriod: new Map() };
+    _previewGates.set(key, gate);
+  }
+  const same = gate.byPeriod.get(period);
+  if (same) return same.promise;
+
+  const entry = { period, build };
+  entry.promise = new Promise((resolve, reject) => {
+    entry.resolve = resolve;
+    entry.reject = reject;
+  });
+  gate.byPeriod.set(period, entry);
+  if (gate.running < PREVIEW_MAX_RUNNING) {
+    _startPreview(key, gate, entry);
+  } else {
+    gate.waiting.push(entry);
+    if (gate.waiting.length > PREVIEW_MAX_WAITING) {
+      const dropped = gate.waiting.shift();
+      gate.byPeriod.delete(dropped.period);
+      dropped.reject(_previewBusyError());
+    }
+  }
+  return entry.promise;
+}
+
+function _startPreview(key, gate, entry) {
+  gate.running += 1;
+  let run;
+  try {
+    run = Promise.resolve(entry.build());
+  } catch (err) {
+    run = Promise.reject(err);
+  }
+  run.then(entry.resolve, entry.reject).finally(() => {
+    gate.running -= 1;
+    if (gate.byPeriod.get(entry.period) === entry) gate.byPeriod.delete(entry.period);
+    const next = gate.waiting.shift();
+    if (next) _startPreview(key, gate, next);
+    else if (gate.running === 0 && _previewGates.get(key) === gate) _previewGates.delete(key);
+  });
 }
 
 /** An "ok" GA4 / Bing block with at least one real number (previous left out). */
@@ -4341,6 +4479,14 @@ module.exports = {
   previousPeriod,
   formatPeriodLabel,
   generateSnapshot,
+  // Dec 19 (N1): what generate would store, written nowhere.
+  previewSnapshotData,
+  // Dec 19 (N1 review P1): the preview gate (test seams).
+  PREVIEW_MAX_RUNNING,
+  PREVIEW_MAX_WAITING,
+  PREVIEW_BUSY_RETRY_AFTER_S,
+  _previewGated,
+  _previewGates,
   updateCommentary,
   COMMENTARY_MAX_LENGTH,
   // crq M13: manual values, GA4 / Bing (analyticsDeps is a test seam)

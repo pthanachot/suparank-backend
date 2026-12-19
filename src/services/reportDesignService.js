@@ -375,7 +375,8 @@ function _dropLoneGroupIds(blocks) {
  *  9. page.backgroundImage via sanitizePageBackgroundImage
  *  10. doc.params via sanitizeParams
  *  11. doc.recipe via sanitizeRecipe
- * Doc key order: schemaVersion, format, theme, pages, params?, recipe?
+ *  12. doc.showComparisons only when === false (the key is omitted otherwise)
+ * Doc key order: schemaVersion, format, theme, pages, showComparisons?, params?, recipe?
  */
 function sanitizeDoc(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return emptyDoc();
@@ -429,6 +430,8 @@ function sanitizeDoc(input) {
 
   if (pages.length === 0) pages.push(emptyPage('p1'));
   const doc = { schemaVersion: 1, format, theme, pages };
+  // Dec 19: kept only when off (=== false), so a doc at the default sanitizes unchanged.
+  if (src.showComparisons === false) doc.showComparisons = false;
   const params = sanitizeParams(src.params);
   if (params) doc.params = params;
   const recipe = sanitizeRecipe(src.recipe);
@@ -672,6 +675,8 @@ function _sentByCanvasEditor(raw) {
  */
 function usesV3Features(doc) {
   if (doc.params !== undefined || doc.recipe !== undefined) return true;
+  // Dec 19: an older editor drops the report-level "Show comparisons" switch too.
+  if (doc.showComparisons !== undefined) return true;
   if (doc.theme && V3_FONTS.includes(doc.theme.font)) return true;
   for (const p of doc.pages) {
     if (p.backgroundImage !== undefined) return true;
@@ -1563,8 +1568,10 @@ function mergeKeepLocal(templateDoc, designDoc, baseBlockIds = null, baseSigs = 
  * sanitized.
  */
 function _mergedDoc(templateDoc, designDoc, pages) {
-  const { params: templateParams, recipe: _templateRecipe, ...shell } = templateDoc;
+  const { params: templateParams, recipe: _templateRecipe, showComparisons: _templateComparisons, ...shell } = templateDoc;
   const doc = { ...shell, pages };
+  // Dec 19: "Show comparisons" belongs to each report (a client's first month), never the template's.
+  if (designDoc.showComparisons === false) doc.showComparisons = false;
   const own = designDoc.params || null;
   const ownFields = own ? own.fields : [];
   const have = new Set(ownFields.map((f) => f.key));

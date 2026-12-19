@@ -4230,6 +4230,8 @@ function _docMetricKeys(doc) {
       if (!b || b.hidden === true) continue;
       const props = METRIC_PROPS_BY_TYPE[b.type];
       if (!props || !b.props || typeof b.props !== 'object') continue;
+      // Editor schema 4: a typed KPI ("Big number") shows the agency's own number, not its metric prop.
+      if (b.type === 'kpi' && b.props.source === 'typed') continue;
       for (const prop of props) {
         const value = b.props[prop];
         for (const key of Array.isArray(value) ? value : [value]) {

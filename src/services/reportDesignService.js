@@ -37,7 +37,9 @@ const WIDGET_SPECS = SPEC.widgets;
 /**
  * The doc features the current editor keeps, as a level (the frontend's
  * EDITOR_SCHEMA, from the same spec file). 2 = the canvas upgrade, 3 =
- * Client Reports v3 (params, recipe, page art, report images, 5 fonts).
+ * Client Reports v3 (params, recipe, page art, report images, 5 fonts),
+ * 4 = the Dec 19 design elements (shape text, icon, link and fit; typed and
+ * ring KPIs; see V4_PROPS).
  */
 const EDITOR_SCHEMA = SPEC.editorSchema;
 
@@ -502,6 +504,8 @@ function _shownMetricKeys(pages) {
   const keys = new Set();
   for (const p of pages) {
     for (const b of p.blocks) {
+      // Editor schema 4: a typed KPI ("Big number") shows the agency's own number: its metric prop is only a default.
+      if (b.type === 'kpi' && b.props.source === 'typed') continue;
       for (const prop of METRIC_PROPS_BY_TYPE[b.type] || []) {
         const v = b.props[prop];
         for (const k of Array.isArray(v) ? v : [v]) if (typeof k === 'string') keys.add(k);
@@ -600,7 +604,10 @@ function publicSignature(doc, opts = {}) {
   const pub = publicDoc(sanitizeDoc(doc), opts);
   // publicDoc made fresh block objects: deleting here touches nothing else.
   for (const p of pub.pages) for (const b of p.blocks) delete b.locked;
-  return docSignature(pub);
+  // Editor schema 4: hashed without the element props that hold their
+  // defaults (preElementsDoc), so a monthly email approved before the
+  // elements deployed still matches the same report after it.
+  return docSignature(preElementsDoc(pub));
 }
 
 // ─── Canvas upgrade: outdated editors and pre-upgrade signatures ──
@@ -689,6 +696,73 @@ function usesV3Features(doc) {
 }
 
 /**
+ * Props the Dec 19 design elements (editor schema 4) appended to the shape
+ * (Badge, Callout, Button) and kpi (Big number, Progress ring) widgets. An
+ * editor from before schema 4 has none of them in its spec, so its
+ * normalizer drops them and every write it sends carries their defaults.
+ */
+const V4_PROPS = {
+  shape: ['text', 'textSize', 'textWeight', 'textColor', 'textAlign', 'textValign', 'padding', 'icon', 'iconColor', 'link', 'fit'],
+  kpi: ['source', 'typedValue', 'typedChange', 'typedTrend', 'typedNote', 'display', 'progress'],
+};
+
+/**
+ * True when a SANITIZED doc uses anything an editor from before the Dec 19
+ * design elements (editor schema 4) drops on its next save: a shape with
+ * text, an icon, a link, "hug" fit or any other V4_PROPS away from its
+ * default, or a kpi with a typed value (source "typed"), the ring display,
+ * or any typed or progress prop away from its default. A missing prop (a
+ * doc that was never sanitized) counts as its default.
+ */
+function usesV4Features(doc) {
+  for (const p of doc.pages) {
+    for (const b of p.blocks) {
+      const keys = V4_PROPS[b.type];
+      if (!keys) continue;
+      const specProps = WIDGET_SPECS[b.type].props;
+      for (const key of keys) {
+        const v = b.props[key];
+        if (v !== undefined && v !== specProps[key].default) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * A block as the sanitizer wrote it before the Dec 19 design elements
+ * (editor schema 4): the V4_PROPS removed where they hold their defaults (a
+ * new object when anything goes; `b` is not mutated). Signatures stored
+ * before the elements deployed (a monthly email's approval binding, a
+ * template link's sync and block signatures) were taken over docs without
+ * those props, so the same layout must hash the same after the deploy. A
+ * block that uses an element keeps its props, so it never matches an old
+ * signature, and should not.
+ */
+function preElementsBlock(b) {
+  const keys = _isPlainObject(b) ? V4_PROPS[b.type] : null;
+  if (!keys || !_isPlainObject(b.props)) return b;
+  const specProps = WIDGET_SPECS[b.type].props;
+  let props = null;
+  for (const key of keys) {
+    if (_hasOwn(b.props, key) && b.props[key] === specProps[key].default) {
+      if (!props) props = { ...b.props };
+      delete props[key];
+    }
+  }
+  return props ? { ...b, props } : b;
+}
+
+/** preElementsBlock on every block of a doc (a new object; `doc` is not mutated). */
+function preElementsDoc(doc) {
+  if (!_isPlainObject(doc) || !Array.isArray(doc.pages)) return doc;
+  return {
+    ...doc,
+    pages: doc.pages.map((p) => (_isPlainObject(p) && Array.isArray(p.blocks) ? { ...p, blocks: p.blocks.map(preElementsBlock) } : p)),
+  };
+}
+
+/**
  * The editor schema level behind a doc write: the body's `editorSchema`
  * when it is an integer (the frontend sends SPEC.editorSchema), else 2 when
  * the raw doc shows a canvas editor (_sentByCanvasEditor), else 1.
@@ -719,9 +793,14 @@ function writerKeepsCanvas(rawDoc, editorSchema) {
  *    produce none);
  *  - level < 3: refused when the clean write uses no v3 feature while the
  *    stored doc uses one (usesV3Features; an editor before v3 can produce
- *    none).
+ *    none);
+ *  - level < 4: refused when the clean write uses no Dec 19 element prop
+ *    while the stored doc uses one (usesV4Features: shape text, icons,
+ *    links and hug fit, typed and ring KPIs; an editor before schema 4 can
+ *    produce none).
  * A writer at EDITOR_SCHEMA or above is never refused. A design or template
- * without those features stays writable by older editors.
+ * without those features stays writable by older editors (a schema 3 tab
+ * keeps saving a report that has no Dec 19 element).
  * `storedDoc` as read from the DB, `rawDoc` the body's doc, `cleanDoc` its
  * sanitizeDoc output.
  */
@@ -731,6 +810,7 @@ function isOutdatedEditorWrite(storedDoc, rawDoc, cleanDoc, editorSchema) {
   const stored = sanitizeDoc(storedDoc);
   if (level < 2 && !usesCanvasFeatures(cleanDoc) && usesCanvasFeatures(stored)) return true;
   if (level < 3 && !usesV3Features(cleanDoc) && usesV3Features(stored)) return true;
+  if (level < 4 && !usesV4Features(cleanDoc) && usesV4Features(stored)) return true;
   return false;
 }
 
@@ -907,7 +987,11 @@ function hasLocalEdits(d) {
   if (!d || typeof d.orgTemplateDocSig !== 'string') return true;
   const sig = d.orgTemplateDocSig;
   if (layoutSignature(d.doc) === sig || docSignature(d.doc) === sig) return false;
-  return layoutSignature(preCanvasDoc(sanitizeDoc(d.doc))) !== sig;
+  // Pre-upgrade forms: before the canvas upgrade (preCanvasDoc) and before
+  // the Dec 19 design elements (preElementsDoc, editor schema 4).
+  const clean = sanitizeDoc(d.doc);
+  const pre = preElementsDoc(clean);
+  return ![pre, preCanvasDoc(clean), preCanvasDoc(pre)].some((x) => layoutSignature(x) === sig);
 }
 
 /** The API `orgTemplate` link: { id, docVersion, localEdits? } or null. */
@@ -1502,13 +1586,16 @@ function mergeKeepLocal(templateDoc, designDoc, baseBlockIds = null, baseSigs = 
       if (designSig !== templateSig) unknownEditIds.push(tb.id);
       return tb;
     }
-    if (designSig === baseSig) return tb;
+    // A signature recorded before the Dec 19 design elements deployed was
+    // taken without their default props (preElementsBlock): unchanged since.
+    const sameAsBase = (block, sig) => sig === baseSig || docSignature(preElementsBlock(block)) === baseSig;
+    if (sameAsBase(db, designSig)) return tb;
     if (!keepLocal) {
       replacedEditIds.push(tb.id);
       return tb;
     }
     keptEditIds.push(tb.id);
-    if (templateSig !== baseSig) conflictIds.push(tb.id);
+    if (!sameAsBase(tb, templateSig)) conflictIds.push(tb.id);
     return db;
   };
   // Wave 3 (CR3-3): with keepLocal, a page keeps the report's own page art
@@ -1906,9 +1993,9 @@ async function updateDesign(workspaceId, designId, input = {}, userId = null) {
   $set.templateUndo = null;
 
   if ($set.doc !== undefined && writerLevel(body.doc, body.editorSchema) < EDITOR_SCHEMA) {
-    // Maybe an editor from before the canvas upgrade or v3: refuse a save
-    // that would strip what the stored doc uses (a race with another write
-    // is still caught by the version filter below).
+    // Maybe an editor from before the canvas upgrade, v3 or schema 4 (Dec 19
+    // elements): refuse a save that would strip what the stored doc uses (a
+    // race with another write is still caught by the version filter below).
     const stored = await ReportDesign.findOne({ _id: designId, workspaceId }).select('version doc').lean();
     if (!stored) throw _notFound();
     if (isOutdatedEditorWrite(stored.doc, body.doc, $set.doc, body.editorSchema)) {
@@ -2342,6 +2429,11 @@ module.exports = {
   usesCanvasFeatures,
   // Client Reports v3: rules 4b, 9, 10, 11 and the level-aware guard.
   usesV3Features,
+  // Dec 19 design elements (editor schema 4): the guard's v4 rule.
+  V4_PROPS,
+  usesV4Features,
+  preElementsBlock,
+  preElementsDoc,
   writerLevel,
   sanitizePageBackgroundImage,
   sanitizeParams,

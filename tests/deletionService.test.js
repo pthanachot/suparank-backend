@@ -36,6 +36,8 @@ const DELETE_MODELS = {
   ReportShare: require('../src/models/ReportShare'),
   ReportSnapshot: require('../src/models/ReportSnapshot'),
   ReportDesign: require('../src/models/ReportDesign'),
+  // Client Reports v3: report images (uploads, Figma frames)
+  ReportAsset: require('../src/models/ReportAsset'),
   // Report Builder v2 monthly email
   ReportSchedule: require('../src/models/ReportSchedule'),
   ReportDelivery: require('../src/models/ReportDelivery'),
@@ -83,6 +85,7 @@ const DELETE_MODELS = {
 // wl-fix D20/D21: erasure runs the shared teardown first (contract C6). It is
 // tested in tests/orgTeardown.test.js; here it is stubbed and recorded.
 const orgTeardown = require('../src/services/orgTeardown');
+const reportAssetService = require('../src/services/reportAssetService');
 
 function leanQuery(val) {
   return { select() { return this; }, sort() { return this; }, lean: async () => val };
@@ -163,6 +166,12 @@ beforeEach(() => {
   orgTeardown.teardownWorkspace = async (id) => { calls.teardowns.push(['workspace', id]); return { ok: true, steps: [] }; };
   orgTeardown.teardownOrganization = async (id) => { calls.teardowns.push(['org', id]); return { ok: true, steps: [] }; };
   orgTeardown.orgScopedFilter = async (orgId) => ({ organizationId: orgId });
+
+  // Client Reports v3 wave 3: the report-image reference check (tested with a
+  // real DB in reportV3Wave3.test.js); recorded here.
+  origs.keepReferencedAssets = reportAssetService.keepReferencedAssets;
+  calls.keepAssets = [];
+  reportAssetService.keepReferencedAssets = async (id) => { calls.keepAssets.push(id); deletes.push({ name: 'keepReferencedAssets', filter: id }); return { kept: 0 }; };
 });
 
 afterEach(() => {
@@ -182,6 +191,7 @@ afterEach(() => {
   orgTeardown.teardownWorkspace = origs.teardownWorkspace;
   orgTeardown.teardownOrganization = origs.teardownOrganization;
   orgTeardown.orgScopedFilter = origs.orgScopedFilter;
+  reportAssetService.keepReferencedAssets = origs.keepReferencedAssets;
 });
 
 const deletedNames = () => deletes.map((d) => d.name);
@@ -210,6 +220,11 @@ describe('deleteWorkspaceData', () => {
     assert.deepEqual(filterFor('BrandVoice'), { workspace: 'ws1' });
     assert.deepEqual(filterFor('Content'), { workspaceId: 'ws1' });
     assert.deepEqual(filterFor('ReportDesign'), { workspaceId: 'ws1' });
+    // Client Reports v3: the workspace's report images go too.
+    assert.deepEqual(filterFor('ReportAsset'), { workspaceId: 'ws1' });
+    // Wave 3 (CR3-4 / INT-3): images other reports use move to the org FIRST.
+    assert.deepEqual(calls.keepAssets, ['ws1']);
+    assert.ok(n.indexOf('keepReferencedAssets') < n.indexOf('ReportAsset'), 'kept before the delete');
     // Report Builder v2 monthly email: contacts, sends and unsubscribes go too
     for (const name of ['ReportSchedule', 'ReportDelivery', 'ReportEmailSuppression']) {
       assert.deepEqual(filterFor(name), { workspaceId: 'ws1' }, `${name} erased with the workspace`);
@@ -219,6 +234,22 @@ describe('deleteWorkspaceData', () => {
     assert.equal(counts.workspace, 1);
     // agency templates belong to the org, not to one client workspace
     assert.ok(!n.includes('OrgReportTemplate'), 'a workspace erasure keeps the org templates');
+  });
+
+  it('wave 3: a failed report-image reference check deletes no image and keeps the workspace row', async () => {
+    reportAssetService.keepReferencedAssets = async () => { throw new Error('db down'); };
+    const counts = await deletion.deleteWorkspaceData('ws1');
+    assert.ok(!deletedNames().includes('ReportAsset'), 'no image deleted');
+    assert.ok(counts.errors && counts.errors.reportAssets, 'recorded as an error');
+    assert.ok(!deletedNames().includes('Workspace'), 'the workspace row stays for a retry');
+    assert.equal(counts.workspacesKept, 1);
+  });
+
+  it('wave 3: images moved to the org are counted', async () => {
+    reportAssetService.keepReferencedAssets = async () => ({ kept: 3 });
+    const counts = await deletion.deleteWorkspaceData('ws1');
+    assert.equal(counts.reportAssetsKept, 3);
+    assert.deepEqual(filterFor('ReportAsset'), { workspaceId: 'ws1' });
   });
 
   it('deletes AI-tracker children (by trackerId) BEFORE the trackers', async () => {

@@ -8,7 +8,8 @@ const rateLimit = require('express-rate-limit');
 const router = express.Router();
 const reportController = require('../controllers/reportController');
 const reportDeliveryController = require('../controllers/reportDeliveryController');
-const { makeHandler } = require('../middleware/apiRateLimit');
+const reportAssetController = require('../controllers/reportAssetController');
+const { makeHandler, buildReportAssetLimiter } = require('../middleware/apiRateLimit');
 
 // Shared monthly report (Phase 14) — token minted via the share endpoint
 router.get('/reports/:token', reportController.publicReport);
@@ -28,6 +29,12 @@ const publicPdfLimiter = rateLimit({
   handler: makeHandler(PUBLIC_PDF_WINDOW_MS, 'report-public-pdf'),
 });
 router.get('/reports/:token/pdf', publicPdfLimiter, reportController.publicReportPdf);
+
+// Client Reports v3: a report image (page art, image blocks) by its public
+// id (192 random bits). Loaded by <img> with no session on client links,
+// PDFs and the editor, several per page, so it skips the global limiter and
+// has its own large per-IP flood guard (like /api/b2-image). Cached a year.
+router.get('/report-assets/:assetId', buildReportAssetLimiter(), reportAssetController.publicAsset);
 
 // Monthly report email unsubscribe (Report Builder v2). The token is a
 // signed { workspace, email } pair (reportEmailService). GET shows the page,

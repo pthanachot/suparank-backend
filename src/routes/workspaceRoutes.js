@@ -16,6 +16,7 @@ const reportController = require('../controllers/reportController');
 const reportDeliveryController = require('../controllers/reportDeliveryController');
 const reportDesignController = require('../controllers/reportDesignController');
 const reportShareController = require('../controllers/reportShareController');
+const reportAssetController = require('../controllers/reportAssetController');
 const orgReportTemplateController = require('../controllers/orgReportTemplateController');
 const exportController = require('../controllers/exportController');
 const erasureController = require('../controllers/erasureController');
@@ -263,6 +264,9 @@ router.get('/:workspaceNumber/reports/:period', rwr, rp('analysis', 'read'), rep
 router.post('/:workspaceNumber/reports/:period/share', rwr, rp('members', 'manage'), reportController.createShareLink);
 router.delete('/:workspaceNumber/reports/:period/share', rwr, rp('members', 'manage'), reportController.revokeShareLink);
 router.get('/:workspaceNumber/reports/:period/pdf', rwr, rp('analysis', 'read'), reportController.downloadPdf);
+// Client Reports v3: one page of a design as a PNG (the PDF renderer's
+// pipeline, ?designId= required, ?page= 1-based).
+router.get('/:workspaceNumber/reports/:period/png', rwr, rp('analysis', 'read'), reportController.downloadPng);
 // crq M13: manual values for the month (leads, revenue), shared by every report in the workspace.
 router.put('/:workspaceNumber/reports/:period/manual-values', rwr, rp('analysis', 'use'), reportController.saveManualValues);
 
@@ -292,6 +296,17 @@ router.post('/:workspaceNumber/report-designs/:designId/share', rwr, rp('members
 router.patch('/:workspaceNumber/report-designs/:designId/share', rwr, rp('members', 'manage'), reportShareController.updateDesignShare);
 router.delete('/:workspaceNumber/report-designs/:designId/share', rwr, rp('members', 'manage'), reportShareController.revokeDesignShare);
 router.post('/:workspaceNumber/report-designs/:designId/share/restore', rwr, rp('members', 'manage'), reportShareController.restoreDesignShare);
+
+// Client Reports v3: report images (uploads and Figma frames) for page art
+// and image blocks. Free (no rc or rf gate), like designs. Everyone who
+// reads reports sees the list; editors+ add images. The upload is a raw
+// image body: express.raw runs on that route only, after the gates (a
+// refused request never reads the 5 MB). Public bytes: publicRoutes.
+router.get('/:workspaceNumber/report-assets', rwr, rp('analysis', 'read'), reportAssetController.listAssets);
+router.post('/:workspaceNumber/report-assets', rwr, rp('analysis', 'use'), reportAssetController.uploadBody, reportAssetController.uploadAsset);
+router.post('/:workspaceNumber/report-assets/figma', rwr, rp('analysis', 'use'), reportAssetController.importFigma);
+// Wave 2: "Remove from library" hides the image (reports that use it keep it).
+router.delete('/:workspaceNumber/report-assets/:assetId', rwr, rp('analysis', 'use'), reportAssetController.removeAsset);
 
 // Agency templates (Report Builder v2): org-wide layouts reached through any
 // workspace of the org (the org is the live req.workspace.organizationId).

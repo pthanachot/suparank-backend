@@ -29,6 +29,7 @@ const REHOME_MODELS = [
   'ReportSnapshot',
   'ReportShare',
   'ReportDesign',
+  'ReportAsset',
   'ReportSchedule',
   'ReportDelivery',
   'ReportEmailSuppression',

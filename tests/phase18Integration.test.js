@@ -47,6 +47,7 @@ const DELETE_MODELS = [
   // silently on the string ids of this harness).
   'ReportDesign', 'ReportSchedule', 'ReportDelivery', 'ReportEmailSuppression',
   'GscPeriodStat', 'Opportunity', 'ContentOutcome', 'GenerationSnapshot',
+  'ReportAsset', // Client Reports v3: report images
 ].map((n) => [n, require(`../src/models/${n}`)]);
 // wl-fix D21: erasure runs the shared workspace teardown first (tested in
 // tests/orgTeardown.test.js); stubbed here.
@@ -199,6 +200,10 @@ beforeEach(() => {
   cloudflareService.isConfigured = () => false;
   origs.teardownWorkspace = orgTeardown.teardownWorkspace;
   orgTeardown.teardownWorkspace = async () => ({ ok: true, steps: [] });
+  // Client Reports v3 wave 3: the report-image reference check (tested in
+  // reportV3Wave3.test.js with a real DB); no image is used elsewhere here.
+  origs.keepAssets = require('../src/services/reportAssetService').keepReferencedAssets;
+  require('../src/services/reportAssetService').keepReferencedAssets = async () => ({ kept: 0 });
   // suspend() re-runs the capacity lock pass (LIFE-1); not under test here.
   origs.applyLocks = require('../src/services/downgradeService').applyLocksForOrg;
   require('../src/services/downgradeService').applyLocksForOrg = async () => {};
@@ -206,6 +211,7 @@ beforeEach(() => {
 
 afterEach(() => {
   orgTeardown.teardownWorkspace = origs.teardownWorkspace;
+  require('../src/services/reportAssetService').keepReferencedAssets = origs.keepAssets;
   require('../src/services/downgradeService').applyLocksForOrg = origs.applyLocks;
   Organization.findById = origs.orgFindById; Organization.find = origs.orgFind;
   Organization.findOneAndUpdate = origs.orgFOU; Organization.updateMany = origs.orgUpdateMany;

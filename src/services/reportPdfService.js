@@ -33,6 +33,12 @@
  * render for the 60 s navigation timeout. The classic page keeps
  * networkidle0 (the 5 s image fetch cap bounds it now). A puppeteer timeout
  * answers 504 with a clear message.
+ *
+ * Client Reports v3: generatePng renders ONE page of a design the same way
+ * (same internal token, interception, ready marker and concurrency slot),
+ * at deviceScaleFactor 2 with print media, and screenshots that page's
+ * `.rb-print-page` box. Report images (/api/public/report-assets/...) are
+ * same-origin through the frontend proxy, so they load like any page asset.
  */
 
 const fs = require('fs');
@@ -228,6 +234,13 @@ function _imageError(message) {
   return err;
 }
 
+/** The body is over the byte cap (v3: the Figma import retries at scale 1). */
+function _tooLargeImageError() {
+  const err = _imageError('too large');
+  err.tooLarge = true;
+  return err;
+}
+
 /** A header's value as one lower-case string ('' when absent). */
 function _headerOf(res, name) {
   const v = res && res.headers ? res.headers[name] : undefined;
@@ -310,7 +323,7 @@ function _requestImage(url, addresses, { httpsRequest, signal }) {
 async function _readImageBody(res, maxBytes) {
   const encoding = _headerOf(res, 'content-encoding');
   const identity = !encoding || encoding === 'identity';
-  if (identity && Number(_headerOf(res, 'content-length') || 0) > maxBytes) throw _imageError('too large');
+  if (identity && Number(_headerOf(res, 'content-length') || 0) > maxBytes) throw _tooLargeImageError();
   let stream = res;
   if (!identity) {
     let decoder = null;
@@ -327,7 +340,7 @@ async function _readImageBody(res, maxBytes) {
     for await (const chunk of stream) {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.length;
-      if (total > maxBytes) throw _imageError('too large');
+      if (total > maxBytes) throw _tooLargeImageError();
       chunks.push(buf);
     }
   } finally {
@@ -504,6 +517,39 @@ async function generatePdf(reportId, { designId = null, frozen = null } = {}) {
   );
 }
 
+/**
+ * Client Reports v3: one page of a design as a PNG (2x). `designId` is
+ * required (already validated against the report's workspace by the
+ * caller). `pageNumber` (1-based) is the page's position among the PRINTED
+ * pages, the nth `.rb-print-page` (the print leaves out pages with no data
+ * this month, and the editor's Export menu counts the same way with
+ * emptiness.visiblePageIndexes on the same month). Past the last printed
+ * page: 404 page_not_found. Same errors, cap and cleanup as generatePdf
+ * otherwise.
+ */
+async function generatePng(reportId, { designId, pageNumber = 1 } = {}) {
+  if (!designId) {
+    const err = new Error('Choose a report design to export a page.');
+    err.status = 400;
+    throw err;
+  }
+  return _withPdfSlot(() =>
+    _generatePdf({
+      mint: () => reportService.createShare(reportId, { ttlDays: INTERNAL_TOKEN_TTL_DAYS, internal: true, designId }),
+      format: (share) => reportDesignService.getDesignFormat(designId, share.workspaceId),
+      png: { pageNumber: Number.isInteger(pageNumber) && pageNumber >= 1 ? pageNumber : 1 },
+    })
+  );
+}
+
+/** 404 for a page number past the last printed page. */
+function pageNotFoundError() {
+  const err = new Error('This page is not in the report.');
+  err.status = 404;
+  err.code = 'page_not_found';
+  return err;
+}
+
 /** A doc's page format (a known one, else the default). */
 function _docFormat(doc) {
   const f = doc && typeof doc.format === 'string' ? doc.format : undefined;
@@ -561,9 +607,10 @@ async function _withPdfSlot(render) {
 /**
  * One render. `mint()` makes the internal token ({ share, rawToken });
  * `format(share)` (optional) answers the design's page format, or null for
- * the classic A4 page.
+ * the classic A4 page. `png` (v3, { pageNumber }): screenshot that printed
+ * design page at 2x instead of printing a PDF.
  */
-async function _generatePdf({ mint, format = null }) {
+async function _generatePdf({ mint, format = null, png = null }) {
   if (!(await isAvailable())) throw _unavailableError(_loadError);
   const puppeteer = _loadPuppeteer();
 
@@ -605,6 +652,12 @@ async function _generatePdf({ mint, format = null }) {
       const f = await format(share);
       if (f) designPage = reportDesignService.pageSize(f);
     }
+    if (png && !designPage) {
+      // The design was deleted meanwhile: nothing to screenshot.
+      const err = new Error('Design not found');
+      err.status = 404;
+      throw err;
+    }
 
     try {
       browser = await puppeteer.launch({
@@ -626,8 +679,14 @@ async function _generatePdf({ mint, format = null }) {
     });
     await page.setRequestInterception(true);
     if (designPage) {
-      // One design page per viewport, so the layout renders at 1:1.
-      await page.setViewport({ width: designPage.width, height: designPage.height });
+      // One design page per viewport, so the layout renders at 1:1 (a PNG
+      // at 2x device pixels, with print media like the PDF).
+      await page.setViewport(
+        png
+          ? { width: designPage.width, height: designPage.height, deviceScaleFactor: 2 }
+          : { width: designPage.width, height: designPage.height }
+      );
+      if (png) await page.emulateMediaType('print');
     }
     await page.goto(`${baseUrl}/r/${rawToken}?pdf=1`, {
       // A design marks itself ready only once its images and fonts settle
@@ -654,6 +713,14 @@ async function _generatePdf({ mint, format = null }) {
       );
       err.status = 503;
       throw err;
+    }
+
+    if (png) {
+      const boxes = await page.$$('.rb-print-page');
+      const box = boxes[png.pageNumber - 1];
+      if (!box) throw pageNotFoundError();
+      const shot = await box.screenshot({ type: 'png', omitBackground: false });
+      return Buffer.from(shot);
     }
 
     // A design sizes its own pages through @page CSS (Chrome's A4 is
@@ -687,6 +754,8 @@ module.exports = {
   isAvailable,
   generatePdf,
   generateDesignLinkPdf,
+  generatePng,
+  pageNotFoundError,
   // Request interception and the guarded image fetch, for unit tests.
   classifyPdfRequest,
   createExternalImages,

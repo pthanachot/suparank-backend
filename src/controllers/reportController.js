@@ -10,6 +10,9 @@
  *   DELETE /:workspaceNumber/reports/:period/share      members:manage
  *   GET    /:workspaceNumber/reports/:period/pdf        analysis:read
  *          optional ?designId= (Report Builder layout)
+ *   GET    /:workspaceNumber/reports/:period/png        analysis:read
+ *          ?designId= (required) &page= (1-based, default 1): one design
+ *          page as a 2x PNG (Client Reports v3)
  *
  * Public (no auth, mounted under /api/public):
  *   GET /reports/:token        (header x-report-password for password links)
@@ -304,13 +307,82 @@ const downloadPdf = async (req, res) => {
       orgId: req.workspace.organizationId || null,
     }, req.user?.userId, req.user?.impersonatedBy);
 
-    const filename = `report-${req.workspace.workspaceNumber}-${snapshot.period}.pdf`;
+    // Client Reports v3: a design with its own client name (params.client)
+    // names the file after it, like the public PDF.
+    const info = designId ? await reportDesignService.getDesignExportInfo(designId, req.workspace._id) : null;
+    const filename = info && info.client
+      ? publicPdfFilename(info.client, snapshot.period)
+      : `report-${req.workspace.workspaceNumber}-${snapshot.period}.pdf`;
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.send(buffer);
   } catch (error) {
     console.error('Report PDF error:', error);
     res.status(500).json({ error: 'Failed to render report PDF' });
+  }
+};
+
+// ─── PNG (Client Reports v3) ─────────────────────────────────────
+
+const PNG_DESIGN_REQUIRED = 'Choose a report design to export a page.';
+
+/**
+ * GET /:workspaceNumber/reports/:period/png?designId=&page=  analysis:read
+ * One page of a design (its saved draft, like the signed-in PDF) as a PNG
+ * at 2x, through the PDF renderer (same internal token, ready marker and
+ * concurrency slot). `page` (1-based, default 1) is the page's position
+ * among the PRINTED pages (the print leaves out pages with no data this
+ * month; the editor's Export menu counts the same way). 400 { code:
+ * 'design_required' | 'invalid_page' }, 404 for another workspace's design
+ * or a page past the last printed one ({ code: 'page_not_found' }), 429
+ * { code: 'busy' }, 501 unavailable, 503 / 504 render errors.
+ */
+const downloadPng = async (req, res) => {
+  try {
+    const snapshot = await _findSnapshotForPeriod(req, res);
+    if (!snapshot) return;
+    const raw = req.query?.designId;
+    if (raw === undefined || raw === null || raw === '') {
+      return res.status(400).json({ error: PNG_DESIGN_REQUIRED, code: 'design_required' });
+    }
+    const designId = await _designIdFor(req, res, raw);
+    if (designId === undefined) return;
+    const info = await reportDesignService.getDesignExportInfo(designId, req.workspace._id);
+    if (!info) return res.status(404).json({ error: 'Design not found' });
+
+    const rawPage = req.query?.page;
+    const pageNumber = rawPage === undefined || rawPage === '' ? 1 : Number(rawPage);
+    if (typeof rawPage === 'object' || !/^\d*$/.test(String(rawPage ?? '')) || !Number.isInteger(pageNumber) || pageNumber < 1) {
+      return res.status(400).json({ error: 'Pick a page number of 1 or more.', code: 'invalid_page' });
+    }
+    // More pages than the design has can never be printed.
+    if (pageNumber > info.pageIds.length) {
+      const err = reportPdfService.pageNotFoundError();
+      return res.status(404).json({ error: err.message, code: err.code });
+    }
+
+    let buffer;
+    try {
+      buffer = await reportPdfService.generatePng(snapshot._id, { designId, pageNumber });
+    } catch (err) {
+      if (err.status === 429) {
+        // The renderer's slot message says PDF: this is an image export.
+        res.setHeader('Retry-After', String(PUBLIC_REPORT_RETRY_AFTER_S));
+        return res.status(429).json({ error: 'Exports are busy. Try again in a minute.', code: 'busy' });
+      }
+      if (err.status) return res.status(err.status).json({ error: err.message, ...(err.code && { code: err.code }) });
+      throw err;
+    }
+
+    const data = reportService.presentReportData(snapshot.data || {}) || {};
+    const client = info.client || String(data.reportTitle || '').trim() || String(data.workspaceName || '').trim();
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Disposition', `attachment; filename="${pngFilename(client, snapshot.period, pageNumber)}"`);
+    res.send(buffer);
+  } catch (error) {
+    console.error('Report PNG error:', error);
+    res.status(500).json({ error: 'Could not make the image.' });
   }
 };
 
@@ -390,17 +462,27 @@ const publicReportMeta = async (req, res) => {
   }
 };
 
-/** "<client>-<YYYY-MM>.pdf" with only safe characters. */
-function publicPdfFilename(clientName, period) {
-  const client = String(clientName || '')
+/** A client name as a file name part: only safe characters, at most 80. */
+function _fileSafe(clientName) {
+  return String(clientName || '')
     .normalize('NFKD')
     .replace(/[^A-Za-z0-9._-]+/g, '-')
     .replace(/-+/g, '-')
     .replace(/^[-.]+|[-.]+$/g, '')
     .slice(0, 80)
     .replace(/[-.]+$/g, '');
+}
+
+/** "<client>-<YYYY-MM>.pdf" with only safe characters. */
+function publicPdfFilename(clientName, period) {
   const month = reportService.isValidPeriod(period) ? period : 'report';
-  return `${client || 'report'}-${month}.pdf`;
+  return `${_fileSafe(clientName) || 'report'}-${month}.pdf`;
+}
+
+/** v3: "<client>-<YYYY-MM>-page-<n>.png" with only safe characters. */
+function pngFilename(clientName, period, pageNumber) {
+  const month = reportService.isValidPeriod(period) ? period : 'report';
+  return `${_fileSafe(clientName) || 'report'}-${month}-page-${pageNumber}.png`;
 }
 
 // crq wave 2: the public PDF never shows a renderer's own message (Chrome
@@ -487,10 +569,12 @@ module.exports = {
   createShareLink,
   revokeShareLink,
   downloadPdf,
+  downloadPng,
   publicReport,
   publicReportMeta,
   publicReportPdf,
   publicPdfFilename,
+  pngFilename,
   PUBLIC_REPORT_RETRY_AFTER_S,
   PUBLIC_PDF_ERRORS,
 };

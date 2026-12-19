@@ -36,13 +36,24 @@ const DEFAULT_FONT = SPEC.defaultFont;
 const WIDGET_SPECS = SPEC.widgets;
 /**
  * The doc features the current editor keeps, as a level (the frontend's
- * EDITOR_SCHEMA, from the same spec file). 2 = the canvas upgrade.
+ * EDITOR_SCHEMA, from the same spec file). 2 = the canvas upgrade, 3 =
+ * Client Reports v3 (params, recipe, page art, report images, 5 fonts).
  */
 const EDITOR_SCHEMA = SPEC.editorSchema;
 
 const COLOR_RE = new RegExp(SPEC.colorPattern);
 const ID_RE = new RegExp(SPEC.limits.idPattern);
 const HEX_RE = /^#[0-9A-Fa-f]{6}$/;
+// Client Reports v3: report images (ReportAsset ids, served at
+// assetPathPrefix + id) and user field keys ({{key}}).
+const ASSET_ID_RE = new RegExp(SPEC.limits.assetIdPattern);
+const ASSET_PATH_PREFIX = SPEC.limits.assetPathPrefix;
+const FIELD_KEY_RE = new RegExp(SPEC.limits.fieldKeyPattern);
+/** v3 fonts an editor before v3 does not know (it falls back to the default font). */
+const V3_FONTS = ['grotesk', 'elegant'];
+// Wave 2: the heading level the v3 covers use (80px display client names).
+const V3_HEADING_LEVEL = 'hero';
+const RECIPE_DETAILS = ['summary', 'standard', 'detailed'];
 
 /** Starters a design can be cloned from (frontend TemplateKey). */
 const TEMPLATE_KEYS = ['seo-monthly', 'ai-visibility', 'executive-summary', 'blank'];
@@ -68,6 +79,21 @@ function isColorValue(v) {
 
 function isValidId(v) {
   return typeof v === 'string' && ID_RE.test(v);
+}
+
+/** A ReportAsset id (limits.assetIdPattern). */
+function isAssetId(v) {
+  return typeof v === 'string' && ASSET_ID_RE.test(v);
+}
+
+/** Exactly assetPathPrefix + a valid asset id (no query, no suffix). */
+function isAssetPath(v) {
+  return typeof v === 'string' && v.startsWith(ASSET_PATH_PREFIX) && isAssetId(v.slice(ASSET_PATH_PREFIX.length));
+}
+
+/** The served path of an asset id. */
+function assetPath(id) {
+  return `${ASSET_PATH_PREFIX}${id}`;
 }
 
 function _enumValues(spec) {
@@ -99,11 +125,14 @@ function sanitizeProp(spec, value) {
     case 'color':
       return isColorValue(value) ? value : spec.default;
     case 'url': {
+      // Rule 4b (v3): a url prop with allowAsset (image.url) also takes the
+      // exact served path of a report image ("/api/public/report-assets/<id>").
       if (typeof value !== 'string') return spec.default;
       const v = value.trim();
       if (v === '') return '';
       if (v.length > spec.max) return spec.default;
-      return v.startsWith('https://') ? v : spec.default;
+      if (v.startsWith('https://')) return v;
+      return spec.allowAsset === true && isAssetPath(v) ? v : spec.default;
     }
     case 'enumArray': {
       if (!Array.isArray(value)) return [...spec.default];
@@ -220,6 +249,90 @@ function sanitizeGuides(input, format) {
 }
 
 /**
+ * Rule 9 (v3, frontend normalizePageBackgroundImage): page art. Kept only
+ * when a plain object whose assetId matches assetIdPattern, else null (the
+ * key is omitted). fit "cover" | "contain" else "cover"; opacity via the int
+ * rule (finite number rounded and clamped to 0..100, else 100); tone
+ * "light" | "dark" else "light". Key order: assetId, fit, opacity, tone.
+ */
+function sanitizePageBackgroundImage(v) {
+  if (!_isPlainObject(v) || !isAssetId(v.assetId)) return null;
+  const fit = v.fit === 'cover' || v.fit === 'contain' ? v.fit : 'cover';
+  const opacity = typeof v.opacity === 'number' && Number.isFinite(v.opacity) ? _clampInt(Math.round(v.opacity), 0, 100) : 100;
+  const tone = v.tone === 'light' || v.tone === 'dark' ? v.tone : 'light';
+  return { assetId: v.assetId, fit, opacity, tone };
+}
+
+/**
+ * Rule 10 (v3, frontend normalizeParams): the report's parameters, or null
+ * (the key is omitted) when `v` is not a plain object or every part is
+ * empty. client / preparedFor: strings sliced to their max (never trimmed,
+ * so idempotent), else "". goals: entries in order, invalid ones skipped
+ * (a plain object, metric in the metrics list, target a finite number with
+ * 0 < target <= goalMax), the first VALID entry per metric wins, stop at
+ * maxGoals; target stored as given. fields: same loop (a plain object whose
+ * key matches fieldKeyPattern; first valid entry per key; stop at
+ * maxFields); label / value strings sliced, else "". Key orders: client,
+ * preparedFor, goals, fields / metric, target / key, label, value.
+ */
+function sanitizeParams(v) {
+  if (!_isPlainObject(v)) return null;
+  const client = typeof v.client === 'string' ? v.client.slice(0, LIMITS.paramClientMax) : '';
+  const preparedFor = typeof v.preparedFor === 'string' ? v.preparedFor.slice(0, LIMITS.paramPreparedForMax) : '';
+
+  const goals = [];
+  const metrics = new Set();
+  for (const g of Array.isArray(v.goals) ? v.goals : []) {
+    if (goals.length >= LIMITS.maxGoals) break;
+    if (!_isPlainObject(g)) continue;
+    if (typeof g.metric !== 'string' || !SPEC.metrics.includes(g.metric)) continue;
+    const t = g.target;
+    if (typeof t !== 'number' || !Number.isFinite(t) || !(t > 0) || t > LIMITS.goalMax) continue;
+    if (metrics.has(g.metric)) continue;
+    metrics.add(g.metric);
+    goals.push({ metric: g.metric, target: t });
+  }
+
+  const fields = [];
+  const keys = new Set();
+  for (const f of Array.isArray(v.fields) ? v.fields : []) {
+    if (fields.length >= LIMITS.maxFields) break;
+    if (!_isPlainObject(f)) continue;
+    if (typeof f.key !== 'string' || !FIELD_KEY_RE.test(f.key)) continue;
+    if (keys.has(f.key)) continue;
+    keys.add(f.key);
+    fields.push({
+      key: f.key,
+      label: typeof f.label === 'string' ? f.label.slice(0, LIMITS.fieldLabelMax) : '',
+      value: typeof f.value === 'string' ? f.value.slice(0, LIMITS.fieldValueMax) : '',
+    });
+  }
+
+  if (client === '' && preparedFor === '' && goals.length === 0 && fields.length === 0) return null;
+  return { client, preparedFor, goals, fields };
+}
+
+/**
+ * Rule 11 (v3, frontend normalizeRecipe): how the report was composed, or
+ * null (the key is omitted) unless a plain object whose scenario matches
+ * idPattern. style: an id else "clean"; detail: summary | standard |
+ * detailed else "standard"; sections: valid ids, duplicates dropped (first
+ * wins), the first recipeSectionsMax kept, [] when not an array. Key order:
+ * scenario, style, detail, sections.
+ */
+function sanitizeRecipe(v) {
+  if (!_isPlainObject(v) || !isValidId(v.scenario)) return null;
+  const style = isValidId(v.style) ? v.style : 'clean';
+  const detail = typeof v.detail === 'string' && RECIPE_DETAILS.includes(v.detail) ? v.detail : 'standard';
+  const sections = [];
+  for (const s of Array.isArray(v.sections) ? v.sections : []) {
+    if (sections.length >= LIMITS.recipeSectionsMax) break;
+    if (isValidId(s) && !sections.includes(s)) sections.push(s);
+  }
+  return { scenario: v.scenario, style, detail, sections };
+}
+
+/**
  * Rule 6 (frontend dropLoneGroupIds): remove, in place, the groupId of every
  * block whose group has fewer than 2 members among `blocks` (one page).
  */
@@ -254,8 +367,15 @@ function _dropLoneGroupIds(blocks) {
  *  6. groups are page-scoped: once every block of the page is kept, a
  *     groupId held by fewer than 2 kept blocks of that page is removed
  *  7. page guides via sanitizeGuides, the key omitted when empty. Page key
- *     order: id, name, background, blocks, guides?
+ *     order: id, name, background, blocks, guides?, backgroundImage?
  *  8. zero pages -> one empty page "p1"
+ * Client Reports v3 (keys omitted at their default, so a v2 doc normalizes
+ * unchanged):
+ *  4b. the image url prop also takes an asset path (sanitizeProp 'url')
+ *  9. page.backgroundImage via sanitizePageBackgroundImage
+ *  10. doc.params via sanitizeParams
+ *  11. doc.recipe via sanitizeRecipe
+ * Doc key order: schemaVersion, format, theme, pages, params?, recipe?
  */
 function sanitizeDoc(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return emptyDoc();
@@ -302,11 +422,18 @@ function sanitizeDoc(input) {
     const page = { id, name, background, blocks };
     const guides = sanitizeGuides(p.guides, format);
     if (guides.length > 0) page.guides = guides;
+    const backgroundImage = sanitizePageBackgroundImage(p.backgroundImage);
+    if (backgroundImage) page.backgroundImage = backgroundImage;
     pages.push(page);
   }
 
   if (pages.length === 0) pages.push(emptyPage('p1'));
-  return { schemaVersion: 1, format, theme, pages };
+  const doc = { schemaVersion: 1, format, theme, pages };
+  const params = sanitizeParams(src.params);
+  if (params) doc.params = params;
+  const recipe = sanitizeRecipe(src.recipe);
+  if (recipe) doc.recipe = recipe;
+  return doc;
 }
 
 /**
@@ -314,18 +441,92 @@ function sanitizeDoc(input) {
  * blocks are dropped, and every editor-only label is removed: block `name`
  * and `groupId`, page `guides`, and page names (blanked to '', the default,
  * so rendering does not change). Pages are an allowlist (id, name,
- * background, blocks). Returns a new doc; `doc` is not mutated.
+ * background, blocks, backgroundImage?). Returns a new doc; `doc` is not
+ * mutated.
+ * Client Reports v3: page art (backgroundImage) and the report's params
+ * stay (clients see the client name, the prepared-for line, goal lines and
+ * field values), except each field's label, an editor-only caption, which
+ * is blanked to '' (a valid value, so rendering does not change). The
+ * recipe (how the report was composed) is editor-only and dropped.
+ * Wave 3 (INT-5): only what the client's pages use leaves the server. A goal
+ * stays when a VISIBLE KPI or scorecard shows its metric (the props the spec
+ * marks valuesFrom "metrics", like reportService._docMetricKeys), a field
+ * when a {{key}} token in a visible block's text props or in `opts.note`
+ * (the note shown with this doc) names it. A draft or an unused target
+ * never reaches a client link. The params key is omitted when nothing is
+ * left (rule 10 would omit it too).
  */
-function publicDoc(doc) {
-  return {
-    ...doc,
-    pages: doc.pages.map((p) => ({
-      id: p.id,
-      name: '',
-      background: p.background,
-      blocks: p.blocks.filter((b) => b.hidden !== true).map(_publicBlock),
-    })),
+function publicDoc(doc, opts = {}) {
+  const { recipe: _recipe, params, ...rest } = doc;
+  const out = {
+    ...rest,
+    pages: doc.pages.map((p) => {
+      const page = {
+        id: p.id,
+        name: '',
+        background: p.background,
+        blocks: p.blocks.filter((b) => b.hidden !== true).map(_publicBlock),
+      };
+      if (p.backgroundImage) page.backgroundImage = { ...p.backgroundImage };
+      return page;
+    }),
   };
+  if (params) {
+    const metrics = _shownMetricKeys(out.pages);
+    const tokens = _tokenKeys(out.pages, opts && typeof opts.note === 'string' ? opts.note : '');
+    const goals = params.goals.filter((g) => metrics.has(g.metric)).map((g) => ({ ...g }));
+    const fields = params.fields.filter((f) => tokens.has(f.key)).map((f) => ({ key: f.key, label: '', value: f.value }));
+    if (params.client !== '' || params.preparedFor !== '' || goals.length > 0 || fields.length > 0) {
+      out.params = { client: params.client, preparedFor: params.preparedFor, goals, fields };
+    }
+  }
+  return out;
+}
+
+// The props of each widget type that hold metric keys (spec valuesFrom "metrics").
+const METRIC_PROPS_BY_TYPE = (() => {
+  const out = {};
+  for (const [type, widget] of Object.entries(WIDGET_SPECS || {})) {
+    for (const [prop, def] of Object.entries((widget && widget.props) || {})) {
+      if (def && def.valuesFrom === 'metrics') (out[type] = out[type] || []).push(prop);
+    }
+  }
+  return out;
+})();
+
+/** The metric keys the (visible) blocks of `pages` show. */
+function _shownMetricKeys(pages) {
+  const keys = new Set();
+  for (const p of pages) {
+    for (const b of p.blocks) {
+      for (const prop of METRIC_PROPS_BY_TYPE[b.type] || []) {
+        const v = b.props[prop];
+        for (const k of Array.isArray(v) ? v : [v]) if (typeof k === 'string') keys.add(k);
+      }
+    }
+  }
+  return keys;
+}
+
+// The frontend's TOKEN_PATTERN (variables.ts); a key is the inside trimmed and lowercased.
+const TOKEN_RE = /\{\{([^{}\n]{0,40})\}\}/g;
+
+/** Every {{key}} named by the string props (any depth) of the blocks of `pages` and by `note`. */
+function _tokenKeys(pages, note) {
+  const keys = new Set();
+  const scan = (v) => {
+    if (typeof v === 'string') {
+      if (v.indexOf('{{') === -1) return;
+      for (const m of v.matchAll(TOKEN_RE)) keys.add(m[1].trim().toLowerCase());
+    } else if (Array.isArray(v)) {
+      for (const x of v) scan(x);
+    } else if (v && typeof v === 'object') {
+      for (const x of Object.values(v)) scan(x);
+    }
+  };
+  for (const p of pages) for (const b of p.blocks) scan(b.props);
+  scan(note);
+  return keys;
 }
 
 function _publicBlock(b) {
@@ -333,6 +534,20 @@ function _publicBlock(b) {
   delete out.name;
   delete out.groupId;
   return out;
+}
+
+/**
+ * Client Reports v3: a design's sanitized doc made into an agency template
+ * ("Save as template"). The per-client params (client name, prepared for,
+ * goals) are cleared, so one client's name and targets never reach every
+ * report made from the template; the user fields stay (they are meant to
+ * reach linked reports). The params key is omitted when no field is left.
+ * Returns a new doc.
+ */
+function docForTemplate(doc) {
+  const clean = sanitizeDoc(doc);
+  if (!clean.params) return clean;
+  return sanitizeDoc({ ...clean, params: { client: '', preparedFor: '', goals: [], fields: clean.params.fields } });
 }
 
 /** JSON size check on a sanitized doc (the frontend runs the same check). */
@@ -353,6 +568,20 @@ function docSignature(doc) {
 }
 
 /**
+ * Client Reports v3 wave 2: the signature a design's template link keeps
+ * (orgTemplateDocSig): docSignature of the doc WITHOUT params and recipe.
+ * Per-report values (client name, prepared for, goals, field values) and
+ * how the report was composed are never layout edits, so changing them
+ * never makes a linked report read as edited. `doc` as stored or sanitized
+ * (key order is kept); not mutated.
+ */
+function layoutSignature(doc) {
+  if (!_isPlainObject(doc)) return docSignature(doc);
+  const { params: _params, recipe: _recipe, ...layout } = doc;
+  return docSignature(layout);
+}
+
+/**
  * sha1 of what a client is shown: publicDoc of the sanitized doc (no hidden
  * blocks, no layer names, group ids, guides or page names), without `locked`
  * either (an editor-only flag). Edits no client can see (a ruler guide, a
@@ -361,9 +590,11 @@ function docSignature(doc) {
  * doc stored before a spec change and the same layout saved after it. The
  * monthly email's approval binds to it, so editor-only edits do not send an
  * approved email back to review.
+ * `opts.note` (wave 3): the note shown with the doc, so a field only the
+ * note uses still counts (publicDoc).
  */
-function publicSignature(doc) {
-  const pub = publicDoc(sanitizeDoc(doc));
+function publicSignature(doc, opts = {}) {
+  const pub = publicDoc(sanitizeDoc(doc), opts);
   // publicDoc made fresh block objects: deleting here touches nothing else.
   for (const p of pub.pages) for (const b of p.blocks) delete b.locked;
   return docSignature(pub);
@@ -432,30 +663,70 @@ function _sentByCanvasEditor(raw) {
 }
 
 /**
- * True when the editor behind a doc write keeps the canvas features: the
- * body says `editorSchema` >= EDITOR_SCHEMA (the frontend sends it), or the
- * doc itself shows it (_sentByCanvasEditor). Such a write is never refused.
+ * True when a SANITIZED doc uses anything an editor from before Client
+ * Reports v3 (editor schema 3) drops on its next save: report params, a
+ * recipe, a v3 font (grotesk, elegant), page art (a page backgroundImage),
+ * an image block showing a report image (url = an asset path), or (wave 2)
+ * a heading in the "hero" level (an older editor's spec has no such level,
+ * so its normalizer turns it back into h2).
  */
-function writerKeepsCanvas(rawDoc, editorSchema) {
-  return (Number.isInteger(editorSchema) && editorSchema >= EDITOR_SCHEMA) || _sentByCanvasEditor(rawDoc);
+function usesV3Features(doc) {
+  if (doc.params !== undefined || doc.recipe !== undefined) return true;
+  if (doc.theme && V3_FONTS.includes(doc.theme.font)) return true;
+  for (const p of doc.pages) {
+    if (p.backgroundImage !== undefined) return true;
+    for (const b of p.blocks) {
+      if (b.type === 'image' && typeof b.props.url === 'string' && b.props.url.startsWith(ASSET_PATH_PREFIX)) return true;
+      if (b.type === 'heading' && b.props.level === V3_HEADING_LEVEL) return true;
+    }
+  }
+  return false;
 }
 
 /**
- * The guard against outdated editors (a tab opened before the canvas
- * upgrade deployed, or a rolled back frontend): true when the write must be
- * refused because it would drop canvas features the stored doc uses. Hidden
+ * The editor schema level behind a doc write: the body's `editorSchema`
+ * when it is an integer (the frontend sends SPEC.editorSchema), else 2 when
+ * the raw doc shows a canvas editor (_sentByCanvasEditor), else 1.
+ */
+function writerLevel(rawDoc, editorSchema) {
+  if (Number.isInteger(editorSchema)) return editorSchema;
+  return _sentByCanvasEditor(rawDoc) ? 2 : 1;
+}
+
+/**
+ * True when the editor behind a doc write keeps the canvas features
+ * (writerLevel >= 2): the body says `editorSchema` 2 or more, or the doc
+ * itself shows it (_sentByCanvasEditor).
+ */
+function writerKeepsCanvas(rawDoc, editorSchema) {
+  return writerLevel(rawDoc, editorSchema) >= 2;
+}
+
+/**
+ * The guard against outdated editors (a tab opened before an upgrade
+ * deployed, or a rolled back frontend): true when the write must be
+ * refused because it would drop features the stored doc uses. Hidden
  * drafts would then reach the client's link and PDF, and icons, groups,
- * layer names, guides and new styles would be deleted, with no error.
- * Refused: a writer not known to keep them (writerKeepsCanvas) whose
- * sanitized doc uses no canvas feature while the stored doc uses one (an
- * older editor can produce none). A design or template without canvas
- * features stays writable by older editors.
+ * layer names, guides, new styles, report params, page art and report
+ * images would be deleted, with no error. Level-aware (writerLevel):
+ *  - level < 2: refused when the clean write uses no canvas feature while
+ *    the stored doc uses one (an editor before the canvas upgrade can
+ *    produce none);
+ *  - level < 3: refused when the clean write uses no v3 feature while the
+ *    stored doc uses one (usesV3Features; an editor before v3 can produce
+ *    none).
+ * A writer at EDITOR_SCHEMA or above is never refused. A design or template
+ * without those features stays writable by older editors.
  * `storedDoc` as read from the DB, `rawDoc` the body's doc, `cleanDoc` its
  * sanitizeDoc output.
  */
 function isOutdatedEditorWrite(storedDoc, rawDoc, cleanDoc, editorSchema) {
-  if (writerKeepsCanvas(rawDoc, editorSchema)) return false;
-  return !usesCanvasFeatures(cleanDoc) && usesCanvasFeatures(sanitizeDoc(storedDoc));
+  const level = writerLevel(rawDoc, editorSchema);
+  if (level >= EDITOR_SCHEMA) return false;
+  const stored = sanitizeDoc(storedDoc);
+  if (level < 2 && !usesCanvasFeatures(cleanDoc) && usesCanvasFeatures(stored)) return true;
+  if (level < 3 && !usesV3Features(cleanDoc) && usesV3Features(stored)) return true;
+  return false;
 }
 
 /**
@@ -582,7 +853,8 @@ function _serializePublished(published, doc) {
   };
   if (doc) {
     out.note = typeof published.note === 'string' ? published.note : '';
-    out.layoutChanged = publicSignature(doc) !== publicSignature(published.doc);
+    // Wave 3: both sides keep the fields the published note uses.
+    out.layoutChanged = publicSignature(doc, { note: out.note }) !== publicSignature(published.doc, { note: out.note });
   }
   return out;
 }
@@ -619,11 +891,18 @@ function docShape(rawDoc) {
  * the same layout, its doc now holds those props at their defaults, so it is
  * also compared in its pre-upgrade form (preCanvasDoc): only a real edit
  * counts. A later spec change that appends props needs the same treatment.
+ *
+ * v3 wave 2: params and recipe are left out (layoutSignature), so a report's
+ * own client name, goals or field values never count as an edit. Links
+ * synced since then keep a layout signature; a link synced before keeps a
+ * whole-doc signature, which still matches the doc as it was (a pre-v3 doc
+ * has no params, so its layout signature is the same as its doc's).
  */
 function hasLocalEdits(d) {
   if (!d || typeof d.orgTemplateDocSig !== 'string') return true;
-  if (docSignature(d.doc) === d.orgTemplateDocSig) return false;
-  return docSignature(preCanvasDoc(sanitizeDoc(d.doc))) !== d.orgTemplateDocSig;
+  const sig = d.orgTemplateDocSig;
+  if (layoutSignature(d.doc) === sig || docSignature(d.doc) === sig) return false;
+  return layoutSignature(preCanvasDoc(sanitizeDoc(d.doc))) !== sig;
 }
 
 /** The API `orgTemplate` link: { id, docVersion, localEdits? } or null. */
@@ -793,15 +1072,36 @@ function _baseSig(sigs, id) {
  * keepLocal update can tell a block the agency added in the report from one
  * the template has since removed, and so are its block signatures
  * (orgTemplateBlockSigs), so it can tell who changed a template widget since.
+ * The sync signature leaves params and recipe out (layoutSignature, v3
+ * wave 2).
  */
 function _linkFields(template, doc, templateDoc = doc) {
   return {
     orgTemplateId: template._id,
     orgTemplateDocVersion: Number.isInteger(template.docVersion) ? template.docVersion : 1,
-    orgTemplateDocSig: docSignature(doc),
+    orgTemplateDocSig: layoutSignature(doc),
     orgTemplateBlockIds: _blockIds(templateDoc),
-    orgTemplateBlockSigs: blockSignatures(templateDoc),
+    orgTemplateBlockSigs: { ...blockSignatures(templateDoc), ...pageArtSignatures(templateDoc) },
   };
+}
+
+/** The orgTemplateBlockSigs key of a page's art ("art:<pageId>": ":" is never in an id). */
+function _artKey(pageId) {
+  return `art:${pageId}`;
+}
+
+/**
+ * Wave 3 (CR3-3): { "art:<pageId>": sha1 } of the page art (backgroundImage)
+ * of each page of a sanitized doc that HAS art, stored with the block
+ * signatures at a sync. A page with no entry had no art at that sync (or
+ * the link predates this), so art the report has there now is its own.
+ */
+function pageArtSignatures(doc) {
+  const entries = [];
+  for (const p of doc && Array.isArray(doc.pages) ? doc.pages : []) {
+    if (p && p.backgroundImage) entries.push([_artKey(p.id), docSignature(p.backgroundImage)]);
+  }
+  return Object.fromEntries(entries);
 }
 
 const UNLINKED = {
@@ -933,6 +1233,12 @@ async function designExists(workspaceId, designId) {
  * baseTemplateKey, and links the design; any client doc and templateKey are
  * ignored. A template that is missing or in another org answers 404
  * template_gone.
+ *
+ * v3 wave 2: with `orgTemplateId`, `params` (optional, a plain object
+ * { client?, preparedFor?, goals?, fields? }: the create form's values)
+ * fills the new report's params from the template's (paramsFromTemplate).
+ * Absent or null: the template's params as they are. Anything else: 400.
+ * Without `orgTemplateId` it is ignored (the doc carries its own params).
  */
 async function createDesign({
   workspaceId,
@@ -942,14 +1248,16 @@ async function createDesign({
   templateKey = null,
   doc,
   orgTemplateId = null,
+  params = null,
 } = {}) {
   if (!_isId(workspaceId)) throw _error(400, 'Invalid workspace');
   const cleanName = _cleanName(name);
   if (!cleanName) throw _nameError();
   if (orgTemplateId !== null) {
     if (typeof orgTemplateId !== 'string' || !_isId(orgTemplateId)) throw _error(400, 'Unknown template');
+    if (params !== null && !_isPlainObject(params)) throw _error(400, 'params must be an object', 'invalid_params');
     const template = await loadOrgTemplate(organizationId, orgTemplateId);
-    return createDesignFromOrgTemplate({ workspaceId, organizationId, userId, name: cleanName, template });
+    return createDesignFromOrgTemplate({ workspaceId, organizationId, userId, name: cleanName, template, params });
   }
   const key = templateKey; // absent -> null (destructuring default)
   if (key !== null && !TEMPLATE_KEYS.includes(key)) throw _error(400, 'Unknown template');
@@ -980,6 +1288,9 @@ async function createDesign({
  * a bulk apply: the { workspaceId, applyId } partial unique index turns a
  * second insert for the same apply into a duplicate-key error (code 11000),
  * which the bulk apply maps back to the design that already landed.
+ * `params` (v3 wave 2, a plain object or null): the create form's values,
+ * merged into the template's params by paramsFromTemplate. The link's sync
+ * signature leaves params out, so the new report reads as not edited.
  */
 async function createDesignFromOrgTemplate({
   workspaceId,
@@ -988,12 +1299,19 @@ async function createDesignFromOrgTemplate({
   name,
   template,
   applyId = null,
+  params = null,
 }) {
   if (!_isId(workspaceId)) throw _error(400, 'Invalid workspace');
   const cleanName = _cleanName(name);
   if (!cleanName) throw _nameError();
   if (!template || !template._id) throw _templateGone();
-  const clean = sanitizeDoc(template.doc);
+  // Wave 3 (CR3-1, INT-2): a client name, prepared-for line or goals stored
+  // on a template (written before every template write cleared them) never
+  // reach a new report, with or without the create form's params.
+  const templateDoc = docForTemplate(template.doc);
+  const clean = _isPlainObject(params)
+    ? sanitizeDoc({ ...templateDoc, params: paramsFromTemplate(templateDoc.params || null, params) })
+    : templateDoc;
   if (docTooLarge(clean)) throw _tooLargeError();
   await _assertBelowCap(workspaceId);
 
@@ -1005,7 +1323,7 @@ async function createDesignFromOrgTemplate({
     doc: clean,
     isDefault: false,
     version: 1,
-    ..._linkFields(template, clean),
+    ..._linkFields(template, clean, templateDoc),
     // crq C4: own note per month (the bulk apply creates through here too).
     noteSync: false,
     notes: {},
@@ -1127,7 +1445,8 @@ function _templateChanged() {
 
 /**
  * "Update from template" (crq C5, wave 2). The result is the template doc
- * (its theme, format and pages win).
+ * (its theme, format and pages win), except the report's own params and
+ * recipe, which stay the design's (v3, see _mergedDoc).
  *
  * A block of BOTH docs (a template widget) is compared with its signature
  * at the design's last sync (`baseSigs`, orgTemplateBlockSigs; see
@@ -1154,8 +1473,9 @@ function _templateChanged() {
  *
  * Both docs are sanitized; the caller sanitizes the result again (caps, ids).
  * Returns { doc, localBlockIds, localPageIds, keptEditIds, replacedEditIds,
- * conflictIds, unknownEditIds } (block ids; the preview counts those that
- * survive in the written doc).
+ * conflictIds, unknownEditIds, artKeptPageIds } (block ids, and page ids
+ * whose own page art was kept; the preview counts those that survive in the
+ * written doc).
  */
 function mergeKeepLocal(templateDoc, designDoc, baseBlockIds = null, baseSigs = null, { keepLocal = true } = {}) {
   const templateIds = new Set(_blockIds(templateDoc));
@@ -1186,9 +1506,32 @@ function mergeKeepLocal(templateDoc, designDoc, baseBlockIds = null, baseSigs = 
     if (templateSig !== baseSig) conflictIds.push(tb.id);
     return db;
   };
-  const pages = templateDoc.pages.map((p) => ({ ...p, blocks: p.blocks.map(resolve) }));
-  const edits = { keptEditIds, replacedEditIds, conflictIds, unknownEditIds };
-  if (!keepLocal) return { doc: { ...templateDoc, pages }, localBlockIds: [], localPageIds: [], ...edits };
+  // Wave 3 (CR3-3): with keepLocal, a page keeps the report's own page art
+  // (a client's letterhead) when the report changed it since the last sync:
+  // it differs from the art recorded then (pageArtSignatures), or, with no
+  // record (the template page had none, or an older link), it has art.
+  // Otherwise the template's art wins, so a new letterhead in the template
+  // still reaches the reports that kept the old one.
+  const designPages = new Map(designDoc.pages.map((p) => [p.id, p]));
+  const artKeptPageIds = [];
+  const pageOf = (tp) => {
+    const page = { ...tp, blocks: tp.blocks.map(resolve) };
+    const dp = keepLocal ? designPages.get(tp.id) : null;
+    if (!dp) return page;
+    const designArt = dp.backgroundImage || null;
+    const designSig = docSignature(designArt);
+    if (designSig === docSignature(tp.backgroundImage || null)) return page;
+    const baseSig = _baseSig(baseSigs, _artKey(tp.id));
+    const edited = baseSig === null ? designArt !== null : designSig !== baseSig;
+    if (!edited) return page;
+    if (designArt) page.backgroundImage = { ...designArt };
+    else delete page.backgroundImage;
+    artKeptPageIds.push(tp.id);
+    return page;
+  };
+  const pages = templateDoc.pages.map(pageOf);
+  const edits = { keptEditIds, replacedEditIds, conflictIds, unknownEditIds, artKeptPageIds };
+  if (!keepLocal) return { doc: _mergedDoc(templateDoc, designDoc, pages), localBlockIds: [], localPageIds: [], ...edits };
 
   const pageById = new Map(pages.map((p) => [p.id, p]));
   const localBlockIds = [];
@@ -1207,7 +1550,75 @@ function mergeKeepLocal(templateDoc, designDoc, baseBlockIds = null, baseSigs = 
     }
     for (const b of local) localBlockIds.push(b.id);
   }
-  return { doc: { ...templateDoc, pages }, localBlockIds, localPageIds, ...edits };
+  return { doc: _mergedDoc(templateDoc, designDoc, pages), localBlockIds, localPageIds, ...edits };
+}
+
+/**
+ * Client Reports v3: the template's format, theme and `pages`, with the
+ * DESIGN's own params (per-report values: client name, prepared for, goals,
+ * field values) and recipe, in both keepLocal modes. A template field whose
+ * key the design does not have yet is appended with the template's label
+ * and value, so a field added to the template reaches its linked reports
+ * (the caller's sanitizeDoc caps the list at maxFields). Both docs are
+ * sanitized.
+ */
+function _mergedDoc(templateDoc, designDoc, pages) {
+  const { params: templateParams, recipe: _templateRecipe, ...shell } = templateDoc;
+  const doc = { ...shell, pages };
+  const own = designDoc.params || null;
+  const ownFields = own ? own.fields : [];
+  const have = new Set(ownFields.map((f) => f.key));
+  const added = (templateParams ? templateParams.fields : []).filter((f) => !have.has(f.key));
+  if (own || added.length > 0) {
+    doc.params = {
+      client: own ? own.client : '',
+      preparedFor: own ? own.preparedFor : '',
+      goals: own ? own.goals.map((g) => ({ ...g })) : [],
+      fields: [...ownFields, ...added].map((f) => ({ ...f })),
+    };
+  }
+  if (designDoc.recipe) doc.recipe = { ...designDoc.recipe, sections: [...designDoc.recipe.sections] };
+  return doc;
+}
+
+/**
+ * Client Reports v3 wave 2: the params of a report created from an agency
+ * template with the create form's values (POST report-designs { name,
+ * orgTemplateId, params }). `templateParams`: the template's sanitized
+ * params or null; `input`: a plain object { client?, preparedFor?, goals?,
+ * fields? }.
+ *  - client, preparedFor: the input's (strings, else "");
+ *  - goals: the input's when at least one is valid, else the template's;
+ *  - fields: the template's, in order, each value replaced by the input's
+ *    value for the same key (a string; else the template's stays), then the
+ *    input's other keys appended (label and value as sent). The input's
+ *    entries count when a plain object whose key matches fieldKeyPattern,
+ *    the first per key.
+ * Returns raw params for sanitizeDoc (rule 10 slices, caps and omits).
+ */
+function paramsFromTemplate(templateParams, input) {
+  const tp = templateParams && Array.isArray(templateParams.fields) ? templateParams : null;
+  const own = new Map();
+  for (const f of Array.isArray(input.fields) ? input.fields : []) {
+    if (!_isPlainObject(f) || typeof f.key !== 'string' || !FIELD_KEY_RE.test(f.key) || own.has(f.key)) continue;
+    own.set(f.key, f);
+  }
+  const fields = (tp ? tp.fields : []).map((t) => {
+    const mine = own.get(t.key);
+    return { key: t.key, label: t.label, value: mine && typeof mine.value === 'string' ? mine.value : t.value };
+  });
+  const inTemplate = new Set(fields.map((f) => f.key));
+  for (const [key, f] of own) {
+    if (!inTemplate.has(key)) fields.push({ key, label: f.label, value: f.value });
+  }
+  const inputGoals = sanitizeParams({ goals: input.goals });
+  const goals = inputGoals && inputGoals.goals.length > 0 ? inputGoals.goals : tp ? tp.goals : [];
+  return {
+    client: typeof input.client === 'string' ? input.client : '',
+    preparedFor: typeof input.preparedFor === 'string' ? input.preparedFor : '',
+    goals: goals.map((g) => ({ ...g })),
+    fields,
+  };
 }
 
 /**
@@ -1245,6 +1656,12 @@ function templateUpdatePreview(currentDoc, nextDoc, merged = {}) {
   let blocksRemoved = 0;
   for (const id of cur.keys()) if (!next.has(id)) blocksRemoved += 1;
   const written = (ids) => (Array.isArray(ids) ? ids : []).filter((id) => next.has(id)).length;
+  // Wave 3 (CR3-3): page art that changes on a page both docs have, and
+  // field keys the update appends (a template field new to this report).
+  const curArt = new Map(currentDoc.pages.map((p) => [p.id, JSON.stringify(p.backgroundImage || null)]));
+  const pageArtChanged = nextDoc.pages.filter((p) => curArt.has(p.id) && curArt.get(p.id) !== JSON.stringify(p.backgroundImage || null)).length;
+  const curKeys = new Set(currentDoc.params ? currentDoc.params.fields.map((f) => f.key) : []);
+  const fieldsAdded = nextDoc.params ? nextDoc.params.fields.filter((f) => !curKeys.has(f.key)).length : 0;
   return {
     pagesAdded: [...nextPages].filter((id) => !curPages.has(id)).length,
     pagesRemoved: [...curPages].filter((id) => !nextPages.has(id)).length,
@@ -1259,6 +1676,9 @@ function templateUpdatePreview(currentDoc, nextDoc, merged = {}) {
     localEditsReplaced: written(merged.replacedEditIds),
     conflicts: written(merged.conflictIds),
     unknownEdits: written(merged.unknownEditIds),
+    pageArtChanged,
+    pageArtKept: (merged.artKeptPageIds || []).filter((id) => nextPages.has(id)).length,
+    fieldsAdded,
   };
 }
 
@@ -1478,10 +1898,10 @@ async function updateDesign(workspaceId, designId, input = {}, userId = null) {
   // version the update wrote, so it is no longer possible anyway).
   $set.templateUndo = null;
 
-  if ($set.doc !== undefined && !writerKeepsCanvas(body.doc, body.editorSchema)) {
-    // Maybe an editor from before the canvas upgrade: refuse a save that
-    // would strip what the stored doc uses (a race with another write is
-    // still caught by the version filter below).
+  if ($set.doc !== undefined && writerLevel(body.doc, body.editorSchema) < EDITOR_SCHEMA) {
+    // Maybe an editor from before the canvas upgrade or v3: refuse a save
+    // that would strip what the stored doc uses (a race with another write
+    // is still caught by the version filter below).
     const stored = await ReportDesign.findOne({ _id: designId, workspaceId }).select('version doc').lean();
     if (!stored) throw _notFound();
     if (isOutdatedEditorWrite(stored.doc, body.doc, $set.doc, body.editorSchema)) {
@@ -1770,11 +2190,12 @@ async function getPublishedForShare(designId, workspaceId) {
   if (!d) return null;
   const p = d.published;
   if (!p || typeof p !== 'object' || !isValidPeriod(p.period)) return { published: null };
+  const note = typeof p.note === 'string' ? p.note : '';
   return {
     published: {
-      doc: publicDoc(sanitizeDoc(p.doc)),
+      doc: publicDoc(sanitizeDoc(p.doc), { note }),
       period: p.period,
-      note: typeof p.note === 'string' ? p.note : '',
+      note,
       at: _iso(p.at),
     },
   };
@@ -1839,13 +2260,14 @@ async function getDefaultDesignId(workspaceId) {
  * never leave the server (they render nothing anyway), and block names,
  * group ids and page guides are editor labels too, so they are deleted.
  * Tenant check: the design must live in the share's workspace. null when
- * missing.
+ * missing. `opts.note` (wave 3): the note the link shows with it, so the
+ * fields it uses stay (publicDoc).
  */
-async function getDesignForShare(designId, workspaceId) {
+async function getDesignForShare(designId, workspaceId, opts = {}) {
   if (!_isId(designId) || !_isId(workspaceId)) return null;
   const d = await ReportDesign.findOne({ _id: designId, workspaceId }).select('doc').lean();
   if (!d) return null;
-  return { doc: publicDoc(sanitizeDoc(d.doc)) };
+  return { doc: publicDoc(sanitizeDoc(d.doc), opts) };
 }
 
 /**
@@ -1859,6 +2281,24 @@ async function getDesignFormat(designId, workspaceId) {
   if (!d) return null;
   const f = d.doc && typeof d.doc === 'object' && !Array.isArray(d.doc) ? d.doc.format : undefined;
   return typeof f === 'string' && _hasOwn(FORMATS, f) ? f : DEFAULT_FORMAT;
+}
+
+/**
+ * Client Reports v3: what an export of a design needs (PDF file name, PNG
+ * page lookup): its page ids in order and its own client name
+ * (params.client trimmed, '' when none), from the sanitized live doc. null
+ * when the design is gone or in another workspace.
+ */
+async function getDesignExportInfo(designId, workspaceId) {
+  if (!_isId(designId) || !_isId(workspaceId)) return null;
+  const d = await ReportDesign.findOne({ _id: designId, workspaceId }).select('doc').lean();
+  if (!d) return null;
+  const doc = sanitizeDoc(d.doc);
+  return {
+    format: doc.format,
+    pageIds: doc.pages.map((p) => p.id),
+    client: doc.params ? doc.params.client.trim() : '',
+  };
 }
 
 module.exports = {
@@ -1880,8 +2320,11 @@ module.exports = {
   sanitizeGuides,
   sanitizeDoc,
   publicDoc,
+  docForTemplate,
   docTooLarge,
   docSignature,
+  // v3 wave 2: the template link's sync signature (no params, no recipe).
+  layoutSignature,
   publicSignature,
   docShape,
   hasLocalEdits,
@@ -1890,6 +2333,16 @@ module.exports = {
   EDITOR_SCHEMA,
   CANVAS_PROPS,
   usesCanvasFeatures,
+  // Client Reports v3: rules 4b, 9, 10, 11 and the level-aware guard.
+  usesV3Features,
+  writerLevel,
+  sanitizePageBackgroundImage,
+  sanitizeParams,
+  sanitizeRecipe,
+  isAssetId,
+  isAssetPath,
+  assetPath,
+  ASSET_PATH_PREFIX,
   writerKeepsCanvas,
   isOutdatedEditorWrite,
   editorOutdatedError,
@@ -1910,6 +2363,7 @@ module.exports = {
   getDefaultDesignId,
   getDesignForShare,
   getDesignFormat,
+  getDesignExportInfo,
   // crq: per-report notes, publishing, template update merge and undo.
   NOTE_MAX,
   isValidPeriod,
@@ -1921,9 +2375,11 @@ module.exports = {
   saveNote,
   publishDesign,
   mergeKeepLocal,
+  paramsFromTemplate,
   templateUpdatePreview,
   undoTemplateUpdate,
   blockSignatures,
+  pageArtSignatures,
   // Shared with orgReportTemplateService (same name rule as designs).
   cleanName: _cleanName,
   // Exposed for unit tests.

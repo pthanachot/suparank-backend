@@ -60,6 +60,7 @@ const KeywordResearchHistory = require('../models/KeywordResearchHistory');
 const ReportShare = require('../models/ReportShare');
 const ReportSnapshot = require('../models/ReportSnapshot');
 const ReportDesign = require('../models/ReportDesign');
+const ReportAsset = require('../models/ReportAsset');
 // Report Builder v2 monthly email: schedule (holds contact emails), the
 // per-month deliveries (recipient emails), and unsubscribe suppressions.
 const ReportSchedule = require('../models/ReportSchedule');
@@ -108,6 +109,8 @@ const auditService = require('./auditService');
 const stripeService = require('./stripeService');
 const gscPurge = require('./gscPurge');
 const integrationsPurge = require('./integrationsPurge');
+// Module object (not destructured) so tests can stub keepReferencedAssets.
+const reportAssetService = require('./reportAssetService');
 // Module object (not destructured) so tests can stub the teardown.
 const orgTeardown = require('./orgTeardown');
 
@@ -339,6 +342,19 @@ async function deleteWorkspaceData(workspaceId, counts = {}, opts = {}) {
   await _del(counts, 'reportShares', ReportShare, { workspaceId });
   await _del(counts, 'reportSnapshots', ReportSnapshot, { workspaceId });
   await _del(counts, 'reportDesigns', ReportDesign, { workspaceId });
+  // Client Reports v3 wave 3 (CR3-4 / INT-3): images that another
+  // workspace's reports or an agency template still use move to the org
+  // first (deleteOrgData removes them); the rest go now. When the check
+  // fails nothing is deleted (other reports could lose images): the error
+  // keeps the workspace row, so a retry finishes it.
+  try {
+    const { kept } = await reportAssetService.keepReferencedAssets(workspaceId);
+    if (kept) counts.reportAssetsKept = (counts.reportAssetsKept || 0) + kept;
+    await _del(counts, 'reportAssets', ReportAsset, { workspaceId });
+  } catch (err) {
+    console.error('[deletion] report image reference check failed:', err.message);
+    _err(counts, 'reportAssets', err.message);
+  }
   await _del(counts, 'reportSchedules', ReportSchedule, { workspaceId });
   await _del(counts, 'reportDeliveries', ReportDelivery, { workspaceId });
   await _del(counts, 'reportEmailSuppressions', ReportEmailSuppression, { workspaceId });
@@ -451,6 +467,7 @@ async function deleteOrgData(orgId, counts = {}, opts = {}) {
     ['reportSnapshots', ReportSnapshot],
     ['reportShares', ReportShare],
     ['reportDesigns', ReportDesign],
+    ['reportAssets', ReportAsset],
     ['reportSchedules', ReportSchedule],
     ['reportDeliveries', ReportDelivery],
     ['reportEmailSuppressions', ReportEmailSuppression],

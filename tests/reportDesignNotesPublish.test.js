@@ -492,6 +492,7 @@ describe('update from template (keepLocal, dryRun, undo)', () => {
         pagesAdded: 0, pagesRemoved: 0, blocksUpdated: 1, blocksAdded: 1, blocksRemoved: 1,
         localBlocksKept: 2, localPagesKept: 1, themeChanged: false, formatChanged: false,
         localEditsKept: 0, localEditsReplaced: 0, conflicts: 0, unknownEdits: 0,
+        pageArtChanged: 0, pageArtKept: 0, fieldsAdded: 0, // v3 wave 3 (CR3-3)
         resultSig: keep.body.preview.resultSig,
       },
     });
@@ -500,6 +501,7 @@ describe('update from template (keepLocal, dryRun, undo)', () => {
       pagesAdded: 0, pagesRemoved: 1, blocksUpdated: 1, blocksAdded: 1, blocksRemoved: 3,
       localBlocksKept: 0, localPagesKept: 0, themeChanged: false, formatChanged: false,
       localEditsKept: 0, localEditsReplaced: 0, conflicts: 0, unknownEdits: 0,
+      pageArtChanged: 0, pageArtKept: 0, fieldsAdded: 0,
       resultSig: drop.body.preview.resultSig,
     });
     assert.notEqual(drop.body.preview.resultSig, keep.body.preview.resultSig);

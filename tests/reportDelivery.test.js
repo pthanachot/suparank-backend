@@ -578,6 +578,46 @@ describe('approval on', () => {
     }
   });
 
+  it('v3: a report params change after approval (client name, a goal) sends it back to review; a recipe or field label change keeps it', async () => {
+    const { wsA, wsB, org } = await setup();
+    // B starts with a field so its label can change later.
+    const designA = await approvedWithDesign(wsA, org);
+    const withField = reportDesignService.sanitizeDoc({ ...TWO_TEXTS, params: { fields: [{ key: 'contact', label: 'Contact', value: 'Dana' }] } });
+    const designB = await ReportDesign.create({ workspaceId: wsB._id, organizationId: org._id, name: 'Look', doc: withField, version: 1 });
+    await reportDesignService.setDefault(wsB._id, designB._id);
+    await tick(REVIEW);
+    await approveSeen(wsA, designA);
+    await approveSeen(wsB, designB);
+    await editDesign(wsA, designA, (doc) => {
+      doc.params = { client: 'Acme Corp', preparedFor: '', goals: [{ metric: 'gsc.clicks', target: 20000 }], fields: [] };
+    });
+    await editDesign(wsB, designB, (doc) => {
+      doc.recipe = { scenario: 'monthly', style: 'clean', detail: 'standard', sections: ['summary'] };
+      doc.params.fields[0].label = 'Client contact';
+    });
+    state.sent = [];
+    await tick(SEND);
+    const a = await delivery(wsA);
+    assert.equal(a.status, 'ready_for_review', 'the client would see another name and a goal line');
+    assert.equal(a.changedAfterApproval, true);
+    assert.equal((await delivery(wsB)).status, 'sent', 'a recipe and a field label are editor-only');
+    assert.deepEqual(to(clientEmails()), ['ceo@bolt.co']);
+  });
+
+  it('v3: the email names the report with the design\'s own client name (params.client)', async () => {
+    const { wsA, org } = await setup();
+    const doc = reportDesignService.sanitizeDoc({ ...TWO_TEXTS, params: { client: '  Acme Corporation  ' } });
+    const design = await ReportDesign.create({ workspaceId: wsA._id, organizationId: org._id, name: 'Look', doc, version: 1 });
+    await reportDesignService.setDefault(wsA._id, design._id);
+    await tick(REVIEW);
+    await approveSeen(wsA, design);
+    state.sent = [];
+    await tick(SEND);
+    const mail = clientEmails().find((o) => (Array.isArray(o.to) ? o.to : [o.to]).some((t) => String(t).includes('ceo@acme.co')));
+    assert.ok(mail, 'the client email went out');
+    assert.ok(mail.html.includes('Acme Corporation'), 'the report name is the design\'s client name, trimmed');
+  });
+
   it('an approval stamped before designSig existed still compares design versions', async () => {
     const { wsA, wsB, org } = await setup();
     const designA = await approvedWithDesign(wsA, org);

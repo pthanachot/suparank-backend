@@ -647,6 +647,25 @@ function _truncate(s, n) {
 }
 
 /**
+ * Wave 4: a highlight quote as the client sees it. Client copy never carries
+ * an em dash or a semicolon, so each becomes a comma; every word stays the
+ * answer's own. No comma is added at the start, after an opening mark,
+ * before other punctuation or at the end, and none next to a comma already
+ * there. Text without either is returned as is (same string).
+ */
+const QUOTE_MARK = '\uE000'; // private use: where a dash or semicolon was
+function _quotePunctuation(text) {
+  if (typeof text !== 'string' || !/[—;]/.test(text)) return text;
+  return text
+    .replace(/(?:\s*[—;])+\s*/g, QUOTE_MARK)
+    .replace(new RegExp(`(^|[(“…])${QUOTE_MARK}`, 'g'), '$1')
+    .replace(new RegExp(`${QUOTE_MARK}(?=[,.!?:…)”]|$)`, 'g'), '')
+    .replace(new RegExp(`,\\s*${QUOTE_MARK}`, 'g'), ', ')
+    .replace(new RegExp(QUOTE_MARK, 'g'), ', ')
+    .trim();
+}
+
+/**
  * ±EXCERPT_RADIUS chars around the first case-insensitive occurrence of
  * `needle` in the cleaned answer text; null when the needle is absent.
  */
@@ -734,7 +753,8 @@ function _aiVisibilityActions(scored) {
         const rival = withRival.r.brandName.trim();
         cands.push({
           tier: 0, vis, prompt: e.prompt,
-          text: `${brand} is not mentioned by ${engines} for ${q}; ${rival} is named first there. ` +
+          // Wave 4: separate sentences (no semicolon in client copy).
+          text: `${brand} is not mentioned by ${engines} for ${q}. ${rival} is named first there. ` +
             `Next step: publish a page that answers this question directly and compares ${brand} with ${rival}.`,
         });
       } else {
@@ -749,13 +769,14 @@ function _aiVisibilityActions(scored) {
 
     if (missing.length > 0) {
       const withRival = missing.map((p) => ({ p, r: _firstRival(p, e) })).find((x) => x.r);
+      // Wave 4: the rival is its own sentence (no semicolon in client copy).
       const rivalPart = withRival
-        ? `; ${_platformLabel(withRival.p.platformId)} names ${withRival.r.brandName.trim()} first`
+        ? ` ${_platformLabel(withRival.p.platformId)} names ${withRival.r.brandName.trim()} first.`
         : '';
       cands.push({
         tier: 2, vis, prompt: e.prompt,
         text: `${brand} is named by ${_joinEngines(named.map((p) => p.platformId), 'and')} but not by ` +
-          `${_joinEngines(missing.map((p) => p.platformId))} for ${q}${rivalPart}. ` +
+          `${_joinEngines(missing.map((p) => p.platformId))} for ${q}.${rivalPart} ` +
           `Next step: make the page that answers this question easy to quote, with a direct answer and current facts about ${brand}.`,
       });
       continue;
@@ -1104,7 +1125,7 @@ function _trackerEnrichment(perMonitor) {
     const p = e.platforms.find((pl) => pl.mentioned && pl.cited && pl.aiResponse);
     const excerpt = e.ownBrand ? _excerptAround(p.aiResponse, e.ownBrand) : null;
     if (excerpt) {
-      highlights.push({ kind: 'win', prompt: _truncate(e.prompt, 160), platformId: p.platformId, excerpt });
+      highlights.push({ kind: 'win', prompt: _truncate(e.prompt, 160), platformId: p.platformId, excerpt: _quotePunctuation(excerpt) });
       break;
     }
   }
@@ -1133,7 +1154,7 @@ function _trackerEnrichment(perMonitor) {
       prompt: _truncate(c.e.prompt, 160),
       platformId: c.p.platformId,
       competitor: c.top.brandName,
-      excerpt: c.excerpt,
+      excerpt: _quotePunctuation(c.excerpt),
     });
   }
 
@@ -1155,7 +1176,7 @@ function _trackerEnrichment(perMonitor) {
       kind: 'absence',
       prompt: _truncate(c.e.prompt, 160),
       platformId: c.p.platformId,
-      excerpt: _truncate(c.clean, EXCERPT_RADIUS * 2),
+      excerpt: _quotePunctuation(_truncate(c.clean, EXCERPT_RADIUS * 2)),
     });
   }
 
@@ -2876,14 +2897,17 @@ const OLD_ACTION_COPY = [
   [/Next step: a page that answers this question directly, so AI answers have a source that names (.+)\.$/, 'Next step: publish a page that answers this question directly. AI answers then have a source that names $1.'],
   [/Next step: a page on (.+?) that answers this question, so AI answers can cite it\.$/, 'Next step: publish a page on $1 that answers this question. AI answers can then cite it.'],
   [/Next step: open the page that answers this question with /, 'Next step: start the page that answers this question with '],
+  // Wave 4: the rival sentence stored before 18 Dec followed a semicolon.
+  [/”; (.+?) is named first there\. /, '”. $1 is named first there. '],
+  [/”; (.+?) names (.+?) first\. Next step:/, '”. $1 names $2 first. Next step:'],
 ];
 
 function _currentActionCopy(text) {
   if (typeof text !== 'string') return text;
-  for (const [re, to] of OLD_ACTION_COPY) {
-    if (re.test(text)) return text.replace(re, to);
-  }
-  return text;
+  // Wave 4: every pattern applies (a stored sentence can need two of them).
+  let out = text;
+  for (const [re, to] of OLD_ACTION_COPY) out = out.replace(re, to);
+  return out;
 }
 
 /**
@@ -2960,7 +2984,7 @@ function presentReportData(data) {
     let changed = false;
     const cleaned = highlights.map((h) => {
       if (!h || typeof h.excerpt !== 'string') return h;
-      const excerpt = _cleanAnswerText(h.excerpt);
+      const excerpt = _quotePunctuation(_cleanAnswerText(h.excerpt));
       if (excerpt === h.excerpt) return h;
       changed = true;
       return { ...h, excerpt };
@@ -3748,10 +3772,10 @@ async function _authorizePublicShare(rawToken, { password } = {}) {
       if (!exists) throw _publicRefusal(410, 'report_deleted', brand);
     }
     // Re-sanitized on the way out, like getPublishedForShare.
-    if (frozen.doc && typeof frozen.doc === 'object' && !Array.isArray(frozen.doc)) {
-      design = { doc: reportDesignService.publicDoc(reportDesignService.sanitizeDoc(frozen.doc)) };
-    }
     note = typeof frozen.note === 'string' ? frozen.note : '';
+    if (frozen.doc && typeof frozen.doc === 'object' && !Array.isArray(frozen.doc)) {
+      design = { doc: reportDesignService.publicDoc(reportDesignService.sanitizeDoc(frozen.doc), { note }) };
+    }
   } else if (share.designId) {
     // Report Builder: a link minted for a design renders that layout with
     // the design's own note for the month. Tenant check: the design must
@@ -3762,7 +3786,7 @@ async function _authorizePublicShare(rawToken, { password } = {}) {
     let found;
     try {
       note = await reportDesignService.noteForShare(share.designId, share.workspaceId, snapshot.period, snapshot);
-      found = note === null ? null : await reportDesignService.getDesignForShare(share.designId, share.workspaceId);
+      found = note === null ? null : await reportDesignService.getDesignForShare(share.designId, share.workspaceId, { note });
     } catch (err) {
       console.error('[reports] design lookup failed for public report:', err.message);
       throw _designUnavailable(err);
@@ -3774,12 +3798,40 @@ async function _authorizePublicShare(rawToken, { password } = {}) {
   return { share, kind, orgId, brand, snapshot, design, note };
 }
 
-/** The client name a snapshot shows (report title, else the workspace name). */
-function _clientName(snapshot) {
+/**
+ * The client name a report shows: `own` (Client Reports v3: the design's
+ * params.client, see _docClient) when set, else the snapshot's report
+ * title, else the workspace name. PDF file names and the link title use it.
+ */
+function _clientName(snapshot, own = '') {
+  const override = typeof own === 'string' ? own.trim() : '';
+  if (override) return override;
   const data = presentReportData((snapshot && snapshot.data) || {}) || {};
   const baked = typeof data.reportTitle === 'string' ? data.reportTitle.trim() : '';
   const wsName = typeof data.workspaceName === 'string' ? data.workspaceName.trim() : '';
   return baked || wsName || 'Workspace';
+}
+
+/** v3: a doc's own client name (params.client, trimmed), '' when none. */
+function _docClient(doc) {
+  const c = doc && typeof doc === 'object' && doc.params && typeof doc.params === 'object' ? doc.params.client : null;
+  return typeof c === 'string' ? c.trim() : '';
+}
+
+/**
+ * v3: the params.client of the doc a link shows (link previews and the tab
+ * title): a design link's PUBLISHED doc, a monthly email link's frozen doc,
+ * else the live doc of the design a period link carries. '' when none.
+ */
+async function _shareDocClient(share, kind) {
+  const frozen = kind === 'design' ? null : _frozenOf(share);
+  if (frozen) return _docClient(frozen.doc);
+  if (!share.designId || !_isObjectId(share.workspaceId) || !_isObjectId(share.designId)) return '';
+  const ReportDesign = require('../models/ReportDesign');
+  const path = kind === 'design' ? 'published.doc.params.client' : 'doc.params.client';
+  const d = await ReportDesign.findOne({ _id: share.designId, workspaceId: share.workspaceId }).select(path).lean();
+  if (!d) return '';
+  return _docClient(kind === 'design' ? d.published && d.published.doc : d.doc);
 }
 
 // crq wave 2 (UX "agency contact" button): the agency's own address is
@@ -4089,7 +4141,7 @@ async function resolvePublicReportMeta(rawToken) {
   if (share.passwordHash) {
     title = `${productName} report`;
   } else {
-    const name = _clientName(snapshot);
+    const name = _clientName(snapshot, await _shareDocClient(share, kind));
     title = period ? `${name} · ${period} report` : `${name} report`;
   }
   const description = period ? `${period} report prepared by ${productName}.` : `Report prepared by ${productName}.`;
@@ -4121,8 +4173,10 @@ async function resolvePublicReportMeta(rawToken) {
 async function resolvePublicPdf(rawToken, { password } = {}) {
   const authorized = await _authorizePublicShare(rawToken, { password });
   if (!authorized) return null;
-  const { share, kind, orgId, snapshot } = authorized;
-  const base = { kind, period: snapshot.period, clientName: _clientName(snapshot), orgId: orgId || null };
+  const { share, kind, orgId, snapshot, design } = authorized;
+  // v3: the report's own client name (params.client of the doc the link shows) wins.
+  const clientName = _clientName(snapshot, _docClient(design && design.doc));
+  const base = { kind, period: snapshot.period, clientName, orgId: orgId || null };
   if (kind === 'design') {
     return {
       ...base,
@@ -4240,6 +4294,8 @@ module.exports = {
   _aiVisibilityActions,
   _scanTrendPoint,
   _cleanAnswerText,
+  _quotePunctuation,
+  _trackerEnrichment,
   SCAN_METRICS_PROJECTION,
   // Report builder data (gsc.history, tracker.sources), for unit tests.
   _reduceGscRows,

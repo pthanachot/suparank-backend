@@ -19,11 +19,15 @@ const mongoose = require('mongoose');
  *     schemaVersion: 1,
  *     format: 'a4-portrait' | 'a4-landscape' | 'letter-portrait' | 'slide-16x9',
  *     theme: { accent: '#RRGGBB' | null,     // null = the agency brand color
- *              font: 'geist' | 'system' | 'serif' },
+ *              font: 'geist' | 'system' | 'serif' | 'grotesk' | 'elegant' },
  *     pages: [{ id, name, background,        // color token or '#RRGGBB'
  *               blocks: [{ id, type, x, y, w, h,   // integer page px
  *                          locked?: true,          // key present only when true
- *                          props: { ...per widget type, see the spec } }] }]
+ *                          props: { ...per widget type, see the spec } }],
+ *               backgroundImage?: { assetId, fit, opacity, tone } }],  // v3 page art (ReportAsset)
+ *     params?: { client, preparedFor, goals: [{ metric, target }],     // v3, omitted when empty
+ *                fields: [{ key, label, value }] },
+ *     recipe?: { scenario, style, detail, sections: [] }              // v3, editor-only
  *   }
  *   Caps (spec limits): 30 pages, 80 blocks per page, 600 blocks in all,
  *   400,000 JSON characters per doc, 50 designs per workspace.

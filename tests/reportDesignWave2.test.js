@@ -338,6 +338,7 @@ describe('3. update from template keeps the agency edits to template widgets', (
       blocksUpdated: 1, // u1 only: h1 and s1 keep the report's version
       blocksAdded: 0, blocksRemoved: 0, localBlocksKept: 1, localPagesKept: 0, themeChanged: false, formatChanged: false,
       localEditsKept: 2, localEditsReplaced: 0, conflicts: 1, unknownEdits: 0,
+      pageArtChanged: 0, pageArtKept: 0, fieldsAdded: 0, // v3 wave 3 (CR3-3)
     });
 
     const drop = await updFromT(d.id, { version: 2, keepLocal: false, dryRun: true });
@@ -347,6 +348,7 @@ describe('3. update from template keeps the agency edits to template widgets', (
       pagesAdded: 0, pagesRemoved: 0, blocksUpdated: 3, blocksAdded: 0, blocksRemoved: 1,
       localBlocksKept: 0, localPagesKept: 0, themeChanged: false, formatChanged: false,
       localEditsKept: 0, localEditsReplaced: 2, conflicts: 0, unknownEdits: 0,
+      pageArtChanged: 0, pageArtKept: 0, fieldsAdded: 0,
     });
     assert.equal((await stored(d.id)).version, 2, 'a dry run writes nothing');
   });

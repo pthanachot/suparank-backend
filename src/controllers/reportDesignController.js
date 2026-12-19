@@ -44,6 +44,13 @@
  *     localEditsReplaced, conflicts, unknownEdits and resultSig; the update
  *     takes { resultSig? } (409 { code: 'template_changed' } when the doc to
  *     write is not the previewed one).
+ *
+ * Client Reports v3 wave 2: POST { name, orgTemplateId, params? } where
+ *   params = { client?, preparedFor?, goals?: [{ metric, target }],
+ *   fields?: [{ key, value, label? }] } fills the new report's params from
+ *   the template's (reportDesignService.paramsFromTemplate); 400
+ *   { code: 'invalid_params' } when params is not an object. Template links
+ *   ignore params and recipe for localEdits.
  */
 
 const reportDesignService = require('../services/reportDesignService');
@@ -125,6 +132,9 @@ const createDesign = _handle('Create report design', 'Failed to create design', 
     templateKey: body.templateKey,
     doc: body.doc,
     orgTemplateId: body.orgTemplateId === undefined ? null : body.orgTemplateId,
+    // v3 wave 2: { name, orgTemplateId, params } fills the new report's
+    // client, prepared for, goals and field values from the create form.
+    params: body.params === undefined ? null : body.params,
   });
 
   auditService.fromReq(req, {

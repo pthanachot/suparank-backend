@@ -283,11 +283,16 @@ async function createTemplate({ organizationId, workspaceId, userId = null, body
       .lean();
     if (!design) throw _error(404, 'Design not found');
     doc = input.doc !== undefined ? _cleanDocObject(input.doc) : sanitizeDoc(design.doc);
+    // Client Reports v3: this client's name, prepared-for line and goals
+    // never become every report's (the design keeps its own params).
+    doc = reportDesignService.docForTemplate(doc);
     if (docTooLarge(doc)) throw _tooLargeError();
     baseTemplateKey = TEMPLATE_KEYS.includes(design.templateKey) ? design.templateKey : null;
   } else {
     if (input.doc === undefined) throw _error(400, 'Choose a report or send a layout');
-    doc = _cleanDocObject(input.doc);
+    // Wave 3 (CR3-1, INT-2): the same clearing on the doc path ("Save as
+    // template" with the {{client}} swap sends only the doc).
+    doc = reportDesignService.docForTemplate(_cleanDocObject(input.doc));
     baseTemplateKey = _cleanBaseKey(input.baseTemplateKey);
   }
 
@@ -322,9 +327,14 @@ async function createTemplate({ organizationId, workspaceId, userId = null, body
         $set: {
           orgTemplateId: created._id,
           orgTemplateDocVersion: created.docVersion,
-          orgTemplateDocSig: docSignature(design.doc),
+          // v3 wave 2: the layout only (no params, no recipe), like every sync.
+          orgTemplateDocSig: reportDesignService.layoutSignature(design.doc),
           orgTemplateBlockIds: templateBlockIds,
-          orgTemplateBlockSigs: reportDesignService.blockSignatures(sanitizeDoc(design.doc), templateBlockIds),
+          // Wave 3 (CR3-3): with the page art synced (the design's own).
+          orgTemplateBlockSigs: {
+            ...reportDesignService.blockSignatures(sanitizeDoc(design.doc), templateBlockIds),
+            ...reportDesignService.pageArtSignatures(sanitizeDoc(design.doc)),
+          },
         },
       },
       { timestamps: false }
@@ -340,13 +350,36 @@ async function createTemplate({ organizationId, workspaceId, userId = null, body
 // ─── Update ─────────────────────────────────────────────────────
 
 /**
+ * Wave 3 (INT-6) + wave 4: whether "Update from template" would carry
+ * anything new to a linked report: a layout change (layoutSignature: no
+ * params, no recipe) or a field key ADDED (it is appended to linked
+ * reports). A removed key, a value, a label, the order, client, prepared
+ * for and goals change nothing there (each report keeps its own params,
+ * see _mergedDoc).
+ */
+function _fieldKeys(doc) {
+  const fields = doc && doc.params && Array.isArray(doc.params.fields) ? doc.params.fields : [];
+  return fields.map((f) => f && f.key).filter((k) => typeof k === 'string');
+}
+
+function _changesLinkedReports(next, prev) {
+  if (reportDesignService.layoutSignature(next) !== reportDesignService.layoutSignature(prev)) return true;
+  const before = new Set(_fieldKeys(prev));
+  return _fieldKeys(next).some((k) => !before.has(k));
+}
+
+/**
  * PATCH report-templates/:templateId (managers only). Optimistic: `version`
  * must be the version the client loaded; a stale one answers 409
  * version_conflict with the current version. Every write bumps `version`;
  * `docVersion` (what linked designs compare against for "Update available")
  * bumps ONLY when the sanitized doc really changes, so an autosave of the
- * same layout or a rename never flags every client report.
- * Returns { template, docChanged }.
+ * same layout or a rename never flags every client report. Wave 3: a
+ * changed doc is stored, but docVersion bumps only when the layout changes
+ * or (wave 4) a field key is added (_changesLinkedReports); a field value
+ * edit or a removed field reaches new reports only. The doc never keeps a client name, prepared-for
+ * line or goals (docForTemplate).
+ * Returns { template, docChanged } (docChanged: docVersion was bumped).
  */
 async function updateTemplate(organizationId, templateId, input = {}, userId = null) {
   const body = input && typeof input === 'object' ? input : {};
@@ -375,12 +408,16 @@ async function updateTemplate(organizationId, templateId, input = {}, userId = n
     .select(clean !== null ? 'version docSig doc' : 'version docSig')
     .lean();
   if (!current) throw _notFound();
-  // An editor from before the canvas upgrade (or a rolled back frontend)
-  // would strip the hidden blocks, groups, guides and styles the stored doc
-  // uses: refuse it with 409 editor_outdated, like a design write.
+  // An editor from before the canvas upgrade or v3 (or a rolled back
+  // frontend) would strip the hidden blocks, groups, guides, styles, params,
+  // page art and report images the stored doc uses: refuse it with 409
+  // editor_outdated, like a design write (level-aware, isOutdatedEditorWrite).
   if (clean !== null && reportDesignService.isOutdatedEditorWrite(current.doc, body.doc, clean, body.editorSchema)) {
     throw reportDesignService.editorOutdatedError(current.version, 'template');
   }
+  // Wave 3 (INT-2): a template never stores a client name, prepared-for
+  // line or goals (each report sets its own).
+  if (clean !== null) clean = reportDesignService.docForTemplate(clean);
 
   let docChanged = false;
   if (clean !== null) {
@@ -389,10 +426,15 @@ async function updateTemplate(organizationId, templateId, input = {}, userId = n
     // sanitizer's output. The same layout saved back (getTemplate re-sanitizes)
     // signs differently but is no layout revision: compare with the stored
     // doc re-sanitized too, so linked designs are not all flagged.
-    docChanged = sig !== current.docSig && sig !== docSignature(sanitizeDoc(current.doc));
-    if (docChanged) {
+    const storedDoc = sanitizeDoc(current.doc);
+    if (sig !== current.docSig && sig !== docSignature(storedDoc)) {
       $set.doc = clean;
       $set.docSig = sig;
+      // Wave 3 (INT-6): docVersion ("Update available" on linked reports)
+      // bumps only when what an update carries changes: the layout, or
+      // (wave 4) a field key added. A field value or label is each
+      // report's own, and a removed key stays in linked reports.
+      docChanged = _changesLinkedReports(clean, storedDoc);
     }
   }
   $set.updatedBy = userId || null;

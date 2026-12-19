@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "editorSchema": 2,
+  "editorSchema": 3,
   "formats": {
     "a4-portrait": {
       "width": 794,
@@ -34,13 +34,26 @@
     "pageNameMax": 60,
     "idPattern": "^[A-Za-z0-9_-]{1,40}$",
     "blockNameMax": 60,
-    "maxGuidesPerPage": 20
+    "maxGuidesPerPage": 20,
+    "paramClientMax": 80,
+    "paramPreparedForMax": 80,
+    "maxGoals": 6,
+    "goalMax": 1000000000000,
+    "maxFields": 12,
+    "fieldKeyPattern": "^[a-z][a-z0-9_]{0,23}$",
+    "fieldLabelMax": 40,
+    "fieldValueMax": 300,
+    "recipeSectionsMax": 24,
+    "assetIdPattern": "^[A-Za-z0-9_-]{24,64}$",
+    "assetPathPrefix": "/api/public/report-assets/"
   },
   "colorPattern": "^(accent|accent-soft|ink|muted|line|subtle|white|transparent|#[0-9A-Fa-f]{6})$",
   "fonts": [
     "geist",
     "system",
-    "serif"
+    "serif",
+    "grotesk",
+    "elegant"
   ],
   "defaultFont": "geist",
   "metrics": [
@@ -88,7 +101,8 @@
             "h1",
             "h2",
             "h3",
-            "eyebrow"
+            "eyebrow",
+            "hero"
           ],
           "default": "h2"
         },
@@ -196,7 +210,8 @@
         "url": {
           "kind": "url",
           "max": 2048,
-          "default": ""
+          "default": "",
+          "allowAsset": true
         },
         "fit": {
           "kind": "enum",

@@ -250,6 +250,27 @@ function buildImageLimiter() {
   });
 }
 
+const REPORT_ASSET_ROUTE_PREFIX = '/api/public/report-assets/';
+
+/**
+ * Limiter for the public report image route (Client Reports v3). Report
+ * pages load their page art and images with no token (client links, the PDF
+ * renderer, the monthly email's link), several per page, often through one
+ * proxy address, so like the image route it skips the global limiter and
+ * gets this per-IP flood guard sized far above normal use. Responses are
+ * cached for a year (immutable), which keeps real traffic far below it.
+ */
+function buildReportAssetLimiter() {
+  return rateLimit({
+    windowMs: IMAGE_WINDOW_MS,
+    max: IMAGE_MAX,
+    keyGenerator: (req) => `rasset:${req.ip || req.socket?.remoteAddress || 'unknown'}`,
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: makeHandler(IMAGE_WINDOW_MS, 'report-asset'),
+  });
+}
+
 const NEWSLETTER_TRACKING_MAX = 300;
 const NEWSLETTER_TRACKING_WINDOW_MS = 60 * 1000;
 
@@ -319,6 +340,8 @@ function skip(req) {
     // Images are loaded by <img> with no token, several per page, and by the
     // readers of exported articles. Own, much larger per-IP limiter below.
     url.startsWith(IMAGE_ROUTE_PREFIX) ||
+    // Report images (v3): same reasoning, own per-IP limiter (publicRoutes).
+    url.startsWith(REPORT_ASSET_ROUTE_PREFIX) ||
     // The notification bell polls every ~90s per tab and has its own per-user
     // limiter (notificationRoutes).
     url.startsWith('/api/notifications') ||
@@ -397,6 +420,8 @@ function buildApiLimiter(getSettings) {
 module.exports = {
   buildApiLimiter,
   buildImageLimiter,
+  buildReportAssetLimiter,
+  REPORT_ASSET_ROUTE_PREFIX,
   buildNewsletterTrackingLimiter,
   buildTenantLookupLimiter,
   TENANT_LOOKUP_MAX,

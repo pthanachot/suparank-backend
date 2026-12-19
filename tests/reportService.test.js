@@ -1584,7 +1584,7 @@ describe('reportService trend + deltas + recommendations (Phase 4)', () => {
     assert.equal(suggestions.length, 1);
     assert.equal(
       suggestions[0],
-      'Acme is not mentioned by ChatGPT or Gemini for “best crm for sales teams”; HubSpot is named first there. ' +
+      'Acme is not mentioned by ChatGPT or Gemini for “best crm for sales teams”. HubSpot is named first there. ' +
         'Next step: publish a page that answers this question directly and compares Acme with HubSpot.'
     );
     assert.ok(suggestions.every((s) => !s.includes('—')), 'no em dashes in client copy');
@@ -2426,8 +2426,8 @@ describe('reportService AI-visibility actions', () => {
       entry('pipedrive alternatives', [p('chatgpt', { brandRanking: [{ brandName: 'HubSpot' }] })]),
     ]);
     assert.equal(out.length, 3);
-    assert.ok(out[0].startsWith('Pipedrive is not mentioned by ChatGPT for “best crm for sales teams”; HubSpot is named first there.'));
-    assert.ok(out[1].startsWith('Pipedrive is named by ChatGPT but not by Gemini for “best crm for startups”; Gemini names HubSpot first.'));
+    assert.ok(out[0].startsWith('Pipedrive is not mentioned by ChatGPT for “best crm for sales teams”. HubSpot is named first there.'));
+    assert.ok(out[1].startsWith('Pipedrive is named by ChatGPT but not by Gemini for “best crm for startups”. Gemini names HubSpot first.'));
     assert.ok(out[2].startsWith('Pipedrive is named after Zoho by ChatGPT for “simple crm”.'));
     assert.ok(!out.join(' ').includes('pipedrive alternatives'), 'branded prompts are left out');
     assert.ok(out.every((s) => !s.includes('—')));

@@ -396,19 +396,30 @@ async function currentBinding(workspaceId, snapshot, period) {
  */
 async function _bindingState(workspaceId, snapshot, period) {
   const design = await _defaultDesign(workspaceId, 'version doc noteSync notes');
+  const note = reportDesignService.effectiveNote(design, period || snapshot.period, snapshot);
   return {
     design,
     binding: {
       snapshotGeneratedAt: snapshot.generatedAt,
-      commentaryHash: reportEmailService.commentaryHash(
-        reportDesignService.effectiveNote(design, period || snapshot.period, snapshot)
-      ),
+      commentaryHash: reportEmailService.commentaryHash(note),
       designId: design ? design._id : null,
       designVersion: design ? (typeof design.version === 'number' ? design.version : 1) : null,
-      designSig: design ? reportDesignService.publicSignature(design.doc) : null,
+      // Wave 3: the fields the note uses count too (publicDoc keeps them).
+      designSig: design ? reportDesignService.publicSignature(design.doc, { note }) : null,
       manualHash: manualHash(snapshot && snapshot.data),
     },
   };
+}
+
+/**
+ * Client Reports v3: a design's own client name (its sanitized
+ * params.client, trimmed), '' when none or no design. The email names the
+ * report with it, like the report's cover and PDF.
+ */
+function _designClientName(design) {
+  if (!design || !design.doc) return '';
+  const doc = reportDesignService.sanitizeDoc(design.doc);
+  return doc.params ? doc.params.client.trim() : '';
 }
 
 /**
@@ -418,9 +429,10 @@ async function _bindingState(workspaceId, snapshot, period) {
  * noteSync and notes, or null.
  */
 function _frozenState(design, period, snapshot, now) {
+  const note = reportDesignService.effectiveNote(design, period, snapshot);
   return {
-    doc: design ? reportDesignService.publicDoc(reportDesignService.sanitizeDoc(design.doc)) : null,
-    note: reportDesignService.effectiveNote(design, period, snapshot),
+    doc: design ? reportDesignService.publicDoc(reportDesignService.sanitizeDoc(design.doc), { note }) : null,
+    note,
     at: now,
   };
 }
@@ -1254,10 +1266,11 @@ async function sendDelivery(d, { now = new Date(), result = {}, prevStatus = 'ap
     return 'skipped';
   }
   const baseUrl = await domainService.resolveBaseUrl(org._id); // Invariant I1
-  let reportName = '';
+  // v3: the sent design's own client name (params.client) wins, like its cover.
+  let reportName = _designClientName(sentDesign);
   try {
     const presented = reportService.presentReportData(snapshot.data || {});
-    reportName = typeof presented?.reportTitle === 'string' ? presented.reportTitle.trim() : '';
+    if (!reportName) reportName = typeof presented?.reportTitle === 'string' ? presented.reportTitle.trim() : '';
   } catch {
     /* fall back to the workspace name */
   }
@@ -1637,10 +1650,11 @@ async function resendRecipient({ workspaceId, period, email, now = new Date() })
     throw _error(409, "This report's link was turned off or replaced, so it cannot be sent again.", 'link_revoked');
   }
   const baseUrl = await domainService.resolveBaseUrl(org._id);
-  let reportName = '';
+  // v3: the sent design's own client name (params.client) wins, like its cover.
+  let reportName = _designClientName(sentDesign);
   try {
     const presented = reportService.presentReportData(snapshot.data || {});
-    reportName = typeof presented?.reportTitle === 'string' ? presented.reportTitle.trim() : '';
+    if (!reportName) reportName = typeof presented?.reportTitle === 'string' ? presented.reportTitle.trim() : '';
   } catch {
     /* fall back to the workspace name */
   }

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "editorSchema": 4,
+  "editorSchema": 5,
   "formats": {
     "a4-portrait": {
       "width": 794,
@@ -203,7 +203,8 @@
           "kind": "enum",
           "values": [
             "brandLogo",
-            "url"
+            "url",
+            "clientLogo"
           ],
           "default": "brandLogo"
         },
@@ -863,6 +864,19 @@
             "filled"
           ],
           "default": "none"
+        },
+        "source": {
+          "kind": "enum",
+          "values": [
+            "dataset",
+            "typed"
+          ],
+          "default": "dataset"
+        },
+        "typedRows": {
+          "kind": "text",
+          "max": 6000,
+          "default": ""
         }
       }
     },

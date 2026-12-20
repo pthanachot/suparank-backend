@@ -755,15 +755,20 @@ function edited(doc, fn) {
 }
 
 describe('editor schema and canvas props (outdated editor guard)', () => {
-  it('EDITOR_SCHEMA is 4 (Dec 19 elements), from the shared spec; CANVAS_PROPS are the props the upgrade appended, last in spec order before the V4_PROPS', () => {
-    assert.equal(svc.EDITOR_SCHEMA, 4);
-    assert.equal(SPEC.editorSchema, 4);
+  it('EDITOR_SCHEMA is 5 (report assets), from the shared spec; CANVAS_PROPS are the props the upgrade appended, last in spec order before the V4_PROPS and V5_PROPS', () => {
+    assert.equal(svc.EDITOR_SCHEMA, 5);
+    assert.equal(SPEC.editorSchema, 5);
     for (const [type, keys] of Object.entries(svc.CANVAS_PROPS)) {
-      const v4 = svc.V4_PROPS[type] || [];
-      const beforeV4 = Object.keys(SPEC.widgets[type].props).filter((k) => !v4.includes(k));
+      const later = [...(svc.V4_PROPS[type] || []), ...(svc.V5_PROPS[type] || [])];
+      const beforeV4 = Object.keys(SPEC.widgets[type].props).filter((k) => !later.includes(k));
       assert.deepStrictEqual(beforeV4.slice(-keys.length), keys, type);
     }
     for (const [type, keys] of Object.entries(svc.V4_PROPS)) {
+      const v5 = svc.V5_PROPS[type] || [];
+      const beforeV5 = Object.keys(SPEC.widgets[type].props).filter((k) => !v5.includes(k));
+      assert.deepStrictEqual(beforeV5.slice(-keys.length), keys, type);
+    }
+    for (const [type, keys] of Object.entries(svc.V5_PROPS)) {
       assert.deepStrictEqual(Object.keys(SPEC.widgets[type].props).slice(-keys.length), keys, type);
     }
   });

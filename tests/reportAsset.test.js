@@ -376,6 +376,7 @@ describe('Figma import', () => {
       height: 3,
       kind: 'figma',
       createdAt: asset.createdAt,
+      folderId: null,
     });
     const row = await ReportAsset.findOne({ assetId: asset.id }).lean();
     assert.deepStrictEqual(row.figma, { fileKey: 'aBcDeFgHiJkLmNoPqRsTuV', nodeId: '12:34' });
@@ -569,15 +570,16 @@ describe('upload, list and the public read', () => {
     const list = await svc.listAssets(WS);
     assert.deepStrictEqual(list.map((x) => x.id), [c.id, b.id, a.id]);
     for (const x of list) {
-      assert.deepStrictEqual(Object.keys(x), ['id', 'url', 'name', 'mime', 'size', 'width', 'height', 'kind', 'createdAt']);
+      assert.deepStrictEqual(Object.keys(x), ['id', 'url', 'name', 'mime', 'size', 'width', 'height', 'kind', 'createdAt', 'folderId']);
       assert.equal(x.url, `/api/public/report-assets/${x.id}`);
     }
     assert.deepStrictEqual(await svc.listAssets(OTHER_WS), []);
     assert.deepStrictEqual(await svc.listAssets('nope'), []);
   });
 
-  it('list caps at 100', async () => {
-    await ReportAsset.insertMany(Array.from({ length: 105 }, (_, i) => ({
+  it('list caps at 200 (Dec 20, M5: the list and the 200 cap agree)', async () => {
+    assert.equal(svc.LIST_MAX, 200);
+    await ReportAsset.insertMany(Array.from({ length: 205 }, (_, i) => ({
       assetId: svc.newAssetId(), workspaceId: WS, kind: 'upload', mime: 'image/png', bytes: Buffer.from([1]), size: 1, width: 1, height: 1, name: `n${i}`,
     })));
     assert.equal((await svc.listAssets(WS)).length, svc.LIST_MAX);
@@ -684,8 +686,19 @@ describe('upload, list and the public read', () => {
       assert.equal(status, 304);
     });
 
-    it('a type that is not what the bytes are, another type, or no body: 400 bad_image', async () => {
-      for (const [body, type] of [[jpeg(10, 10), 'image/png'], [png(), 'image/webp'], [Buffer.from('GIF89a'), 'image/gif'], [Buffer.from('{"a":1}'), 'application/json'], [Buffer.from('hello'), 'text/plain'], [Buffer.alloc(0), 'image/png']]) {
+    it('Dec 20 (BE-3): the bytes decide the type: a PNG named .jpg is stored as PNG, a JPEG named .png as JPEG', async () => {
+      for (const [body, type, stored] of [[png(5, 4), 'image/jpeg', 'image/png'], [jpeg(10, 10), 'image/png', 'image/jpeg'], [webpLossy(6, 6), 'image/png', 'image/webp'], [png(), 'image/webp', 'image/png']]) {
+        const res = await upload(body, type, 'photo.jpg');
+        assert.equal(res.status, 201, `${stored} sent as ${type}`);
+        const { asset } = await res.json();
+        assert.equal(asset.mime, stored);
+        const pub = await fetch(`${base}${asset.url.replace('/api', '')}`);
+        assert.equal(pub.headers.get('content-type'), stored, 'served as what it is');
+      }
+    });
+
+    it('another type, bytes that are no image, or no body: 400 bad_image', async () => {
+      for (const [body, type] of [[Buffer.from('hello'), 'image/png'], [Buffer.from('GIF89a'), 'image/gif'], [Buffer.from('{"a":1}'), 'application/json'], [Buffer.from('hello'), 'text/plain'], [Buffer.alloc(0), 'image/png']]) {
         const res = await upload(body, type);
         assert.equal(res.status, 400, type);
         assert.deepStrictEqual(await res.json(), { error: 'This file is not a PNG, JPG or WebP image.', code: 'bad_image' });
@@ -968,5 +981,265 @@ describe('wiring', () => {
     assert.ok(idx.some(([f]) => f === '{"workspaceId":1,"createdAt":-1}'));
     assert.ok(ReportAsset.schema.path('assetId').options.unique);
     assert.ok(!Object.keys(ReportAsset.schema.paths).some((p) => /token/i.test(p)));
+  });
+});
+
+// ─── Dec 20 (SPEC-ASSETS, lane ASSETS-BE) ────────────────────────
+
+describe('Dec 20: kinds, rename, CgBI, references', () => {
+  const row = (extra = {}) => ({
+    assetId: svc.newAssetId(), workspaceId: WS, organizationId: ORG, kind: 'upload', mime: 'image/png', bytes: Buffer.from([1]), size: 1, width: 1, height: 1, ...extra,
+  });
+  /** An Apple CgBI PNG: the signature, then a CgBI chunk before IHDR. */
+  const cgbi = () => Buffer.concat([png().subarray(0, 8), pngChunk('CgBI', Buffer.from([0x50, 0x00, 0x20, 0x02])), png().subarray(8)]);
+
+  it('the model knows the page and brand kinds; library kinds are upload and figma', () => {
+    assert.deepStrictEqual(ReportAsset.schema.path('kind').enumValues, ['upload', 'figma', 'page', 'brand']);
+    assert.deepStrictEqual(svc.LISTED_KINDS, ['upload', 'figma']);
+  });
+
+  it('BE-3 at the service: the declared type must be one of the three, the bytes decide', async () => {
+    const a = await svc.uploadAsset({ workspaceId: WS, bytes: png(3, 2), mime: 'image/jpeg', name: 'logo.jpg' });
+    assert.deepStrictEqual([a.mime, a.width, a.height], ['image/png', 3, 2]);
+    await rejectsCode(svc.uploadAsset({ workspaceId: WS, bytes: png(), mime: 'image/gif' }), 400, 'bad_image');
+    await rejectsCode(svc.uploadAsset({ workspaceId: WS, bytes: png(), mime: undefined }), 400, 'bad_image');
+    // checkImage with a type stays strict (other callers rely on it).
+    assert.throws(() => svc.checkImage(png(), 'image/jpeg'), (e) => e.code === 'bad_image');
+  });
+
+  it('BE-8: an Apple CgBI PNG gets its own plain message', async () => {
+    assert.equal(svc.isCgbiPng(cgbi()), true);
+    assert.equal(svc.isCgbiPng(png()), false);
+    await assert.rejects(svc.uploadAsset({ workspaceId: WS, bytes: cgbi(), mime: 'image/png' }), (e) => {
+      assert.equal(e.status, 400);
+      assert.equal(e.code, 'bad_image');
+      assert.equal(e.message, 'This PNG uses an Apple format that browsers cannot show. Open it in an image app, save it as PNG or JPG, and try again.');
+      assert.doesNotMatch(e.message, /[—;]/);
+      return true;
+    });
+  });
+
+  it('page and brand images are never listed, never in the 200 listed cap; pages count in the stored cap', async () => {
+    const up = await svc.uploadAsset({ workspaceId: WS, bytes: png(), mime: 'image/png' });
+    await ReportAsset.insertMany([row({ kind: 'page', hiddenAt: new Date() }), row({ kind: 'page', hiddenAt: null }), row({ kind: 'brand', workspaceId: null })]);
+    assert.deepStrictEqual((await svc.listAssets(WS)).map((x) => x.id), [up.id]);
+    // 199 more uploads fill the listed cap; pages do not count.
+    await ReportAsset.deleteMany({ assetId: up.id });
+    await ReportAsset.insertMany(Array.from({ length: svc.ASSETS_PER_WORKSPACE - 1 }, () => row()));
+    const last = await svc.uploadAsset({ workspaceId: WS, bytes: png(), mime: 'image/png' });
+    assert.ok(last.id, 'pages left room for the 200th upload');
+    await rejectsCode(svc.uploadAsset({ workspaceId: WS, bytes: png(), mime: 'image/png' }), 409, 'asset_cap');
+    // Stored: pages count.
+    await ReportAsset.deleteMany({});
+    await ReportAsset.insertMany(Array.from({ length: svc.ASSETS_STORED_MAX - 1 }, () => row({ kind: 'page', hiddenAt: new Date() })));
+    await svc.uploadAsset({ workspaceId: WS, bytes: png(), mime: 'image/png' });
+    await rejectsCode(svc.uploadAsset({ workspaceId: WS, bytes: png(), mime: 'image/png' }), 409, 'asset_cap');
+  });
+
+  it('storeAsset: upload, figma or page (stored hidden); never brand; the bytes decide the type', async () => {
+    const p = await svc.storeAsset({ workspaceId: WS, organizationId: ORG, bytes: png(4, 4), name: 'deck page 1', kind: 'page' });
+    const stored = await ReportAsset.findOne({ assetId: p.id }).lean();
+    assert.deepStrictEqual([stored.kind, stored.mime, Boolean(stored.hiddenAt), stored.name], ['page', 'image/png', true, 'deck page 1']);
+    await rejectsCode(svc.storeAsset({ workspaceId: WS, bytes: png(), kind: 'brand' }), 400, 'bad_request');
+    await rejectsCode(svc.storeAsset({ workspaceId: WS, bytes: Buffer.from('x'), kind: 'page' }), 400, 'bad_image');
+    assert.equal((await svc.storeAsset({ workspaceId: WS, bytes: jpeg(8, 8) })).mime, 'image/jpeg');
+  });
+
+  it('rename: a library image only, cleaned; empty is 400 bad_name; others 404', async () => {
+    const a = await svc.uploadAsset({ workspaceId: WS, bytes: png(), mime: 'image/png', name: 'Old' });
+    const renamed = await svc.renameAsset(WS, a.id, '  New\nname  ');
+    assert.deepStrictEqual([renamed.id, renamed.name], [a.id, 'New name']);
+    assert.deepStrictEqual(Object.keys(renamed), ['id', 'url', 'name', 'mime', 'size', 'width', 'height', 'kind', 'createdAt', 'folderId']);
+    assert.equal((await svc.listAssets(WS))[0].name, 'New name');
+    assert.equal((await svc.renameAsset(WS, a.id, 'x'.repeat(300))).name.length, 120);
+    for (const bad of ['', '   ', '\u0007', null, 42]) {
+      await assert.rejects(svc.renameAsset(WS, a.id, bad), (e) => e.status === 400 && e.code === 'bad_name' && e.message === 'Give the image a name.');
+    }
+    await rejectsCode(svc.renameAsset(OTHER_WS, a.id, 'Hi'), 404, 'not_found');
+    await rejectsCode(svc.renameAsset(WS, 'A'.repeat(32), 'Hi'), 404, 'not_found');
+    await rejectsCode(svc.renameAsset(WS, 'bad', 'Hi'), 404, 'not_found');
+    const page = row({ kind: 'page', hiddenAt: new Date() });
+    await ReportAsset.collection.insertOne(page);
+    await rejectsCode(svc.renameAsset(WS, page.assetId, 'Hi'), 404, 'not_found');
+    await svc.removeAsset(WS, a.id);
+    await rejectsCode(svc.renameAsset(WS, a.id, 'Hi'), 404, 'not_found');
+  });
+
+  it('a page image cannot be removed from the library (it is not in it): 404', async () => {
+    const page = row({ kind: 'page', hiddenAt: new Date() });
+    await ReportAsset.collection.insertOne(page);
+    await rejectsCode(svc.removeAsset(WS, page.assetId), 404, 'not_found');
+  });
+
+  it('PATCH through the controller: 200 { asset }; 400 and 404 JSON', async () => {
+    const a = await svc.uploadAsset({ workspaceId: WS, bytes: png(), mime: 'image/png', name: 'Old' });
+    const ok = mkRes();
+    await controller.renameAsset(req({ params: { assetId: a.id }, body: { name: 'Cover' } }), ok);
+    assert.equal(ok.statusCode, 200);
+    assert.equal(ok.body.asset.name, 'Cover');
+    const empty = mkRes();
+    await controller.renameAsset(req({ params: { assetId: a.id }, body: { name: '' } }), empty);
+    assert.deepStrictEqual([empty.statusCode, empty.body], [400, { error: 'Give the image a name.', code: 'bad_name' }]);
+    const noBody = mkRes();
+    await controller.renameAsset(req({ params: { assetId: a.id }, body: undefined }), noBody);
+    assert.equal(noBody.statusCode, 400);
+    const missing = mkRes();
+    await controller.renameAsset(req({ params: { assetId: 'A'.repeat(32) }, body: { name: 'x' } }), missing);
+    assert.deepStrictEqual([missing.statusCode, missing.body.code], [404, 'not_found']);
+  });
+
+  it('assetIdOfUrl: the relative path, or an absolute link to it on any host', () => {
+    const id = svc.newAssetId();
+    assert.equal(svc.assetIdOfUrl(`/api/public/report-assets/${id}`), id);
+    assert.equal(svc.assetIdOfUrl(`https://app.suparank.ai/api/public/report-assets/${id}`), id);
+    assert.equal(svc.assetIdOfUrl(`https://reports.agency.com/api/public/report-assets/${id}`), id);
+    assert.equal(svc.assetIdOfUrl(`http://localhost:3651/api/public/report-assets/${id}`), id);
+    for (const bad of [`https://x.com/api/public/report-assets/${id}?a=1`, `https://x.com/other/${id}`, '/api/public/report-assets/short', null, 42, '']) {
+      assert.equal(svc.assetIdOfUrl(bad), null, String(bad));
+    }
+  });
+
+  it('BE-6: the purge keeps images used through an absolute link, params.clientLogo or the org brand logo', async () => {
+    const BrandConfig = require('../src/models/BrandConfig');
+    const Workspace = require('../src/models/Workspace');
+    await Workspace.collection.insertOne({ _id: WS, name: 'WS', organizationId: ORG, workspaceNumber: 9401 });
+    const ids = {};
+    for (const k of ['absolute', 'clientLogo', 'publishedClientLogo', 'brandLogo', 'brandIcon', 'unused']) {
+      ids[k] = svc.newAssetId();
+      await ReportAsset.collection.insertOne(row({ assetId: ids[k], hiddenAt: new Date(Date.now() - svc.PURGE_AFTER_MS - 1000) }));
+    }
+    await ReportDesign.collection.insertOne({
+      workspaceId: WS,
+      name: 'Absolute and client logo',
+      doc: {
+        schemaVersion: 1,
+        format: 'a4-portrait',
+        params: { clientLogo: ids.clientLogo },
+        pages: [{ id: 'p1', blocks: [{ id: 'b', type: 'image', x: 0, y: 0, w: 10, h: 10, props: { url: `https://app.example.com/api/public/report-assets/${ids.absolute}` } }] }],
+      },
+      published: { doc: { schemaVersion: 1, pages: [], params: { clientLogo: ids.publishedClientLogo } } },
+    });
+    await BrandConfig.collection.insertOne({
+      scopeKey: String(ORG),
+      organizationId: ORG,
+      logoUrl: `/api/public/report-assets/${ids.brandLogo}`,
+      logoIconUrl: `https://app.example.com/api/public/report-assets/${ids.brandIcon}`,
+    });
+    const used = await svc.referencedAssetIds(Object.values(ids), { workspaceIds: [WS], organizationId: ORG });
+    assert.deepStrictEqual([...used].sort(), [ids.absolute, ids.clientLogo, ids.publishedClientLogo, ids.brandLogo, ids.brandIcon].sort());
+    assert.deepStrictEqual(await svc.purgeHiddenAssets(WS), { purged: 1 });
+    assert.equal(await svc.getPublicAsset(ids.unused), null);
+    for (const k of ['absolute', 'clientLogo', 'publishedClientLogo', 'brandLogo', 'brandIcon']) assert.ok(await svc.getPublicAsset(ids[k]), k);
+  });
+
+  it('BE-6: deleting a workspace keeps an image another workspace uses as its client logo', async () => {
+    const Workspace = require('../src/models/Workspace');
+    await Workspace.collection.insertMany([
+      { _id: WS, name: 'A', organizationId: ORG, workspaceNumber: 9402 },
+      { _id: OTHER_WS, name: 'B', organizationId: ORG, workspaceNumber: 9403 },
+    ]);
+    const logo = row();
+    await ReportAsset.collection.insertOne(logo);
+    await ReportDesign.collection.insertOne({ workspaceId: OTHER_WS, name: 'B report', doc: { schemaVersion: 1, pages: [], params: { clientLogo: logo.assetId } } });
+    assert.deepStrictEqual(await svc.keepReferencedAssets(WS), { kept: 1 });
+    const moved = await ReportAsset.findOne({ assetId: logo.assetId }).lean();
+    assert.equal(moved.workspaceId, null);
+  });
+
+  it('BE-11: after a workspace moves to another org, the old org still protects the images it uses', async () => {
+    const Workspace = require('../src/models/Workspace');
+    const OrgReportTemplate = require('../src/models/OrgReportTemplate');
+    const { rehomeRows } = require('../src/services/workspaceRehome');
+    const NEW_ORG = new mongoose.Types.ObjectId();
+    // WS moved from ORG to NEW_ORG (the move saves the workspace first). OTHER_WS stays in ORG.
+    await Workspace.collection.insertMany([
+      { _id: WS, name: 'Moved', organizationId: NEW_ORG, workspaceNumber: 9404 },
+      { _id: OTHER_WS, name: 'Stays', organizationId: ORG, workspaceNumber: 9405 },
+    ]);
+    const old = new Date(Date.now() - svc.PURGE_AFTER_MS - 1000);
+    const inTemplate = row({ hiddenAt: old });
+    const inOldOrgReport = row({ hiddenAt: old });
+    const unused = row({ hiddenAt: old });
+    const listed = row();
+    await ReportAsset.collection.insertMany([inTemplate, inOldOrgReport, unused, listed]);
+    await OrgReportTemplate.collection.insertOne({
+      organizationId: ORG,
+      name: 'Agency template',
+      doc: { schemaVersion: 1, pages: [{ id: 'p1', blocks: [], backgroundImage: { assetId: inTemplate.assetId } }] },
+    });
+    await ReportDesign.collection.insertOne({ workspaceId: OTHER_WS, name: 'Old org report', doc: { schemaVersion: 1, pages: [], params: { clientLogo: inOldOrgReport.assetId } } });
+
+    await rehomeRows(WS, NEW_ORG);
+    const orgOf = async (r) => String((await ReportAsset.findOne({ assetId: r.assetId }).lean()).organizationId);
+    assert.equal(await orgOf(inTemplate), String(ORG), 'used by the old org: keeps its id');
+    assert.equal(await orgOf(inOldOrgReport), String(ORG));
+    assert.equal(await orgOf(unused), String(NEW_ORG));
+    assert.equal(await orgOf(listed), String(NEW_ORG));
+    // Every image stays in the moved workspace's library and caps.
+    assert.equal(await ReportAsset.countDocuments({ workspaceId: WS }), 4);
+
+    // The purge (it reads the live org, NEW_ORG) keeps what the old org uses.
+    assert.deepStrictEqual(await svc.purgeHiddenAssets(WS), { purged: 1 });
+    assert.equal(await svc.getPublicAsset(unused.assetId), null);
+    assert.ok(await svc.getPublicAsset(inTemplate.assetId));
+    assert.ok(await svc.getPublicAsset(inOldOrgReport.assetId));
+
+    // Deleting the moved workspace hands the old org's images to the old org.
+    assert.deepStrictEqual(await svc.keepReferencedAssets(WS), { kept: 2 });
+    for (const r of [inTemplate, inOldOrgReport]) {
+      const kept = await ReportAsset.findOne({ assetId: r.assetId }).lean();
+      assert.deepStrictEqual([kept.workspaceId, String(kept.organizationId)], [null, String(ORG)]);
+    }
+    const listedRow = await ReportAsset.findOne({ assetId: listed.assetId }).lean();
+    assert.equal(String(listedRow.workspaceId), String(WS), 'nothing uses it: left for the deletion');
+
+    // Once the old org stops using an image, a later move re-homes it.
+    await OrgReportTemplate.deleteMany({});
+    await ReportDesign.deleteMany({});
+    await ReportAsset.updateMany({ assetId: inTemplate.assetId }, { $set: { workspaceId: WS } });
+    await rehomeRows(WS, NEW_ORG);
+    assert.equal(await orgOf(inTemplate), String(NEW_ORG));
+  });
+
+  it('BE-11: a failed check re-homes no image (the old org keeps protecting them), other rows still move', async () => {
+    const { rehomeRows } = require('../src/services/workspaceRehome');
+    const NEW_ORG = new mongoose.Types.ObjectId();
+    const a = row();
+    await ReportAsset.collection.insertOne(a);
+    await ReportDesign.collection.insertOne({ workspaceId: WS, name: 'Moved report', doc: { schemaVersion: 1, pages: [] } });
+    const realUsed = svc.usedByFormerOrgs;
+    const errors = [];
+    svc.usedByFormerOrgs = async () => {
+      throw new Error('scan failed');
+    };
+    try {
+      await rehomeRows(WS, NEW_ORG, { onError: (name, err) => errors.push([name, err.message]) });
+    } finally {
+      svc.usedByFormerOrgs = realUsed;
+    }
+    assert.deepStrictEqual(errors, [['ReportAsset', 'scan failed']]);
+    assert.equal(String((await ReportAsset.findOne({ assetId: a.assetId }).lean()).organizationId), String(ORG));
+    const design = await ReportDesign.findOne({ workspaceId: WS }).lean();
+    assert.equal(String(design.organizationId), String(NEW_ORG));
+  });
+
+  it('a brand logo (no workspace) is never purged or moved by a workspace job', async () => {
+    const brand = row({ kind: 'brand', workspaceId: null, hiddenAt: new Date(0) });
+    await ReportAsset.collection.insertOne(brand);
+    assert.deepStrictEqual(await svc.purgeHiddenAssets(WS), { purged: 0 });
+    assert.deepStrictEqual(await svc.keepReferencedAssets(WS), { kept: 0 });
+    assert.ok(await svc.getPublicAsset(brand.assetId));
+  });
+
+  it('assertRoomFor and discardAssets (the PDF import helpers)', async () => {
+    await svc.assertRoomFor(WS, { count: 30 });
+    await ReportAsset.insertMany(Array.from({ length: svc.ASSETS_STORED_MAX - 10 }, () => row({ kind: 'page', hiddenAt: new Date() })));
+    await svc.assertRoomFor(WS, { count: 10 });
+    await rejectsCode(svc.assertRoomFor(WS, { count: 11 }), 409, 'asset_cap');
+    const a = await svc.storeAsset({ workspaceId: WS, bytes: png(), kind: 'page' });
+    const b = await svc.storeAsset({ workspaceId: OTHER_WS, bytes: png(), kind: 'page' });
+    assert.equal(await svc.discardAssets(WS, [a.id, b.id, 'bad']), 1, 'this workspace only');
+    assert.ok(await svc.getPublicAsset(b.id));
+    assert.equal(await svc.discardAssets(WS, []), 0);
   });
 });

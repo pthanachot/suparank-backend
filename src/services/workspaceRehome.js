@@ -78,12 +78,43 @@ async function rehomeGrants(workspaceId, targetOrgId, { apply = true } = {}) {
   return { rehomed: keepIds.length, removed: dropIds.length };
 }
 
-/** Set organizationId = targetOrgId on every REHOME_MODELS row of the workspace. */
+/**
+ * BE-11: the asset ids of the workspace's images that a former org (the org
+ * stored on the image, not the target) still uses: its other workspaces'
+ * reports and sent emails, its agency templates, its brand. Those images keep
+ * that org's id, so the purge and a workspace deletion still count that org's
+ * uses. An org teardown leaves them alone (orgTeardown.orgScopedFilter skips
+ * rows of workspaces that moved away).
+ */
+async function assetIdsKeptByFormerOrgs(workspaceId, targetOrgId) {
+  const ReportAsset = modelFor('ReportAsset');
+  if (!ReportAsset) return [];
+  const rows = await ReportAsset.find({ workspaceId, organizationId: { $nin: [targetOrgId, null] } })
+    .select('assetId organizationId')
+    .lean();
+  if (!rows || !rows.length) return [];
+  // Lazy: reportAssetService pulls in the design service and its models.
+  const { usedByFormerOrgs } = require('./reportAssetService');
+  return [...(await usedByFormerOrgs(rows, targetOrgId)).keys()];
+}
+
+/**
+ * Set organizationId = targetOrgId on every REHOME_MODELS row of the
+ * workspace. BE-11: report images the former org still uses keep its id. When
+ * that check fails no image is re-homed (the safe side: the purge keeps
+ * counting the former org) and onError gets the error.
+ */
 async function rehomeRows(workspaceId, targetOrgId, { onError = null } = {}) {
   for (const name of REHOME_MODELS) {
     try {
       const Model = modelFor(name);
-      if (Model) await Model.updateMany({ workspaceId }, { $set: { organizationId: targetOrgId } });
+      if (!Model) continue;
+      let filter = { workspaceId };
+      if (name === 'ReportAsset') {
+        const kept = await assetIdsKeptByFormerOrgs(workspaceId, targetOrgId);
+        if (kept.length) filter = { workspaceId, assetId: { $nin: kept } };
+      }
+      await Model.updateMany(filter, { $set: { organizationId: targetOrgId } });
     } catch (err) {
       if (onError) onError(name, err);
       else throw err;
@@ -91,4 +122,4 @@ async function rehomeRows(workspaceId, targetOrgId, { onError = null } = {}) {
   }
 }
 
-module.exports = { REHOME_MODELS, rehomeGrants, rehomeRows, modelFor };
+module.exports = { REHOME_MODELS, rehomeGrants, rehomeRows, assetIdsKeptByFormerOrgs, modelFor };

@@ -61,6 +61,8 @@ const ReportShare = require('../models/ReportShare');
 const ReportSnapshot = require('../models/ReportSnapshot');
 const ReportDesign = require('../models/ReportDesign');
 const ReportAsset = require('../models/ReportAsset');
+// Dec 20: report image library folders (workspace-scoped, no organizationId).
+const ReportAssetFolder = require('../models/ReportAssetFolder');
 // Report Builder v2 monthly email: schedule (holds contact emails), the
 // per-month deliveries (recipient emails), and unsubscribe suppressions.
 const ReportSchedule = require('../models/ReportSchedule');
@@ -356,6 +358,8 @@ async function deleteWorkspaceData(workspaceId, counts = {}, opts = {}) {
     console.error('[deletion] report image reference check failed:', err.message);
     _err(counts, 'reportAssets', err.message);
   }
+  // Dec 20: the library's folders (images kept for the org left them above).
+  await _del(counts, 'reportAssetFolders', ReportAssetFolder, { workspaceId });
   await _del(counts, 'reportSchedules', ReportSchedule, { workspaceId });
   await _del(counts, 'reportDeliveries', ReportDelivery, { workspaceId });
   await _del(counts, 'reportEmailSuppressions', ReportEmailSuppression, { workspaceId });

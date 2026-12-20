@@ -1092,10 +1092,14 @@ const resolveEmailBrandVars = async (triggerId, organizationId, { strict = false
       if (brand.productName) vars.brandName = brand.productName;
       vars.supportEmail = brand.supportEmail || '';
       hideSupport = !vars.supportEmail;
+      // SEC-5: an uploaded logo is served from the org's own live custom
+      // domain, so a white-label email never loads the platform host.
       const logo =
-        typeof brandService.emailLogoUrl === 'function'
-          ? brandService.emailLogoUrl(brand)
-          : brand.logoIconUrl || brand.logoUrl || '';
+        typeof brandService.emailLogoUrlForOrg === 'function'
+          ? await brandService.emailLogoUrlForOrg(brand, organizationId)
+          : typeof brandService.emailLogoUrl === 'function'
+            ? brandService.emailLogoUrl(brand)
+            : brand.logoIconUrl || brand.logoUrl || '';
       vars.logoUrl = logo || '';
       hideLogo = !logo;
     } else {
@@ -1580,4 +1584,6 @@ module.exports = {
   // D2 staleness signal, shared with tenantEmailTemplateController.
   isOverrideStale,
   DEFAULTS_REVISED_AT,
+  // Exported for tests: SEC-5, the email logo host.
+  resolveEmailBrandVars,
 };

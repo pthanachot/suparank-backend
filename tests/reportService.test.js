@@ -2339,6 +2339,63 @@ describe('resolvePublicReportMeta (link previews)', () => {
     assert.equal(meta.title, 'Pipedrive · June 2026 report');
   });
 
+  it('sends an uploaded icon absolute on the org host (SPEC-ASSETS, link previews read it off-site)', async () => {
+    const domainService = require('../src/services/domainService');
+    const realBaseUrl = domainService.resolveBaseUrl;
+    const iconPath = '/api/public/report-assets/abcdefghijklmnopqrstuvwx';
+    seed({ workspaceName: 'Acme SEO', content: null, tracker: null, gsc: null });
+    brandService.getBrandForOrg = async () => ({
+      brand: {
+        productName: 'Acme Insights',
+        logoUrl: iconPath,
+        logoIconUrl: iconPath,
+        faviconUrl: '',
+        primaryColor: '#123456',
+        isCustom: true,
+      },
+    });
+    const calls = [];
+    try {
+      domainService.resolveBaseUrl = async (orgId) => {
+        calls.push(String(orgId));
+        return 'https://reports.acme.com';
+      };
+      const { rawToken } = await reportService.createShare(reportId, { ttlDays: 90 });
+      calls.length = 0;
+      const meta = await reportService.resolvePublicReportMeta(rawToken);
+      assert.equal(meta.brand.logoIconUrl, `https://reports.acme.com${iconPath}`);
+      assert.deepEqual(calls, [String(state.workspace.organizationId)]);
+
+      // A failed host lookup falls back to the platform URL, never a 500.
+      domainService.resolveBaseUrl = async () => {
+        throw new Error('domain lookup failed');
+      };
+      const realError = console.error;
+      console.error = () => {};
+      try {
+        const fallback = await reportService.resolvePublicReportMeta(rawToken);
+        assert.match(fallback.brand.logoIconUrl, /^https?:\/\/[^/]+\/api\/public\/report-assets\/abcdefghijklmnopqrstuvwx$/);
+      } finally {
+        console.error = realError;
+      }
+
+      // An https icon is sent as is, with no host lookup.
+      brandService.getBrandForOrg = async () => ({
+        brand: { productName: 'Acme Insights', logoIconUrl: 'https://cdn.acme.com/icon.png', isCustom: true },
+      });
+      calls.length = 0;
+      domainService.resolveBaseUrl = async (orgId) => {
+        calls.push(String(orgId));
+        return 'https://reports.acme.com';
+      };
+      const plain = await reportService.resolvePublicReportMeta(rawToken);
+      assert.equal(plain.brand.logoIconUrl, 'https://cdn.acme.com/icon.png');
+      assert.deepEqual(calls, []);
+    } finally {
+      domainService.resolveBaseUrl = realBaseUrl;
+    }
+  });
+
   it('null for unknown, revoked or expired tokens', async () => {
     seed({ workspaceName: 'Acme SEO' });
     assert.equal(await reportService.resolvePublicReportMeta('nope'), null);

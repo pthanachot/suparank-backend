@@ -752,6 +752,8 @@ async function _generatePdf({ mint, format = null, png = null }) {
 
 module.exports = {
   isAvailable,
+  // The lazy puppeteer require, shared with reportImportService (PDF import).
+  _loadPuppeteer,
   generatePdf,
   generateDesignLinkPdf,
   generatePng,

@@ -1,0 +1,530 @@
+{
+  "about": "Signatures computed by the sanitizer BEFORE editor schema 5 (backend 70dfa79). tests/reportAssetsV5.test.js asserts the schema 5 code computes the same values for the same layout.",
+  "editorSchema": 4,
+  "doc": {
+    "schemaVersion": 1,
+    "format": "a4-portrait",
+    "theme": {
+      "accent": "#0EA5E9",
+      "font": "grotesk"
+    },
+    "pages": [
+      {
+        "id": "p1",
+        "name": "Cover",
+        "background": "white",
+        "blocks": [
+          {
+            "id": "band",
+            "type": "shape",
+            "x": 0,
+            "y": 0,
+            "w": 794,
+            "h": 120,
+            "props": {
+              "fill": "accent",
+              "radius": 0
+            },
+            "locked": true
+          },
+          {
+            "id": "logo",
+            "type": "image",
+            "x": 40,
+            "y": 30,
+            "w": 180,
+            "h": 60,
+            "props": {
+              "source": "brandLogo",
+              "fit": "contain",
+              "align": "left"
+            }
+          },
+          {
+            "id": "photo",
+            "type": "image",
+            "x": 560,
+            "y": 30,
+            "w": 190,
+            "h": 60,
+            "props": {
+              "source": "url",
+              "url": "/api/public/report-assets/Kq3Lm8Np2Rs7Tv1Wx5Yz9Ab4",
+              "fit": "contain",
+              "align": "right"
+            },
+            "name": "Client photo"
+          },
+          {
+            "id": "title",
+            "type": "heading",
+            "x": 40,
+            "y": 160,
+            "w": 700,
+            "h": 80,
+            "props": {
+              "text": "{{client}} monthly report",
+              "level": "hero"
+            }
+          },
+          {
+            "id": "intro",
+            "type": "text",
+            "x": 40,
+            "y": 260,
+            "w": 700,
+            "h": 60,
+            "props": {
+              "text": "Prepared for {{contact}}."
+            }
+          },
+          {
+            "id": "k1",
+            "type": "kpi",
+            "x": 40,
+            "y": 340,
+            "w": 216,
+            "h": 128,
+            "props": {
+              "metric": "gsc.clicks"
+            }
+          },
+          {
+            "id": "k2",
+            "type": "kpi",
+            "x": 280,
+            "y": 340,
+            "w": 216,
+            "h": 128,
+            "props": {
+              "source": "typed",
+              "typedValue": "38",
+              "typedNote": "From the CRM"
+            }
+          },
+          {
+            "id": "q",
+            "type": "table",
+            "x": 40,
+            "y": 500,
+            "w": 714,
+            "h": 416,
+            "props": {
+              "dataset": "gsc.topQueries",
+              "columns": [
+                "query",
+                "clicks",
+                "ctr"
+              ],
+              "limit": 12,
+              "title": "Top queries",
+              "showRank": true
+            }
+          }
+        ],
+        "backgroundImage": {
+          "assetId": "Ce6Df0Gh3Jk7Mn1Pq5Rt9Vw2",
+          "fit": "cover",
+          "opacity": 100,
+          "tone": "light"
+        }
+      },
+      {
+        "id": "p2",
+        "name": "AI search",
+        "background": "white",
+        "blocks": [
+          {
+            "id": "m",
+            "type": "table",
+            "x": 40,
+            "y": 40,
+            "w": 714,
+            "h": 400,
+            "props": {
+              "dataset": "ai.prompts",
+              "limit": 10,
+              "density": "compact",
+              "frame": "outline"
+            },
+            "groupId": "g1"
+          },
+          {
+            "id": "cap",
+            "type": "text",
+            "x": 40,
+            "y": 450,
+            "w": 714,
+            "h": 40,
+            "props": {
+              "text": "Questions we track."
+            },
+            "groupId": "g1"
+          },
+          {
+            "id": "c",
+            "type": "table",
+            "x": 40,
+            "y": 520,
+            "w": 714,
+            "h": 300,
+            "props": {
+              "dataset": "content.top"
+            },
+            "hidden": true
+          },
+          {
+            "id": "s",
+            "type": "scorecard",
+            "x": 40,
+            "y": 840,
+            "w": 714,
+            "h": 160,
+            "props": {
+              "metrics": [
+                "gsc.clicks",
+                "ai.visibility"
+              ]
+            }
+          }
+        ]
+      }
+    ],
+    "params": {
+      "client": "Acme Outdoor",
+      "preparedFor": "Dana Lee",
+      "goals": [
+        {
+          "metric": "gsc.clicks",
+          "target": 2500
+        }
+      ],
+      "fields": [
+        {
+          "key": "contact",
+          "label": "Contact",
+          "value": "Dana"
+        }
+      ]
+    },
+    "recipe": {
+      "scenario": "monthly",
+      "style": "clean",
+      "detail": "standard",
+      "sections": [
+        "cover",
+        "search"
+      ]
+    }
+  },
+  "stored": {
+    "schemaVersion": 1,
+    "format": "a4-portrait",
+    "theme": {
+      "accent": "#0EA5E9",
+      "font": "grotesk"
+    },
+    "pages": [
+      {
+        "id": "p1",
+        "name": "Cover",
+        "background": "white",
+        "blocks": [
+          {
+            "id": "band",
+            "type": "shape",
+            "x": 0,
+            "y": 0,
+            "w": 794,
+            "h": 120,
+            "props": {
+              "fill": "accent",
+              "radius": 0,
+              "opacity": 100,
+              "kind": "rect",
+              "stroke": "line",
+              "strokeWidth": 0,
+              "shadow": "none",
+              "text": "",
+              "textSize": "md",
+              "textWeight": "medium",
+              "textColor": "ink",
+              "textAlign": "center",
+              "textValign": "middle",
+              "padding": 12,
+              "icon": "none",
+              "iconColor": "accent",
+              "link": "",
+              "fit": "fixed"
+            },
+            "locked": true
+          },
+          {
+            "id": "logo",
+            "type": "image",
+            "x": 40,
+            "y": 30,
+            "w": 180,
+            "h": 60,
+            "props": {
+              "source": "brandLogo",
+              "url": "",
+              "fit": "contain",
+              "align": "left",
+              "radius": 0,
+              "opacity": 100
+            }
+          },
+          {
+            "id": "photo",
+            "type": "image",
+            "x": 560,
+            "y": 30,
+            "w": 190,
+            "h": 60,
+            "props": {
+              "source": "url",
+              "url": "/api/public/report-assets/Kq3Lm8Np2Rs7Tv1Wx5Yz9Ab4",
+              "fit": "contain",
+              "align": "right",
+              "radius": 0,
+              "opacity": 100
+            },
+            "name": "Client photo"
+          },
+          {
+            "id": "title",
+            "type": "heading",
+            "x": 40,
+            "y": 160,
+            "w": 700,
+            "h": 80,
+            "props": {
+              "text": "{{client}} monthly report",
+              "level": "hero",
+              "align": "left",
+              "color": "ink"
+            }
+          },
+          {
+            "id": "intro",
+            "type": "text",
+            "x": 40,
+            "y": 260,
+            "w": 700,
+            "h": 60,
+            "props": {
+              "text": "Prepared for {{contact}}.",
+              "size": "md",
+              "align": "left",
+              "color": "ink",
+              "weight": "regular"
+            }
+          },
+          {
+            "id": "k1",
+            "type": "kpi",
+            "x": 40,
+            "y": 340,
+            "w": 216,
+            "h": 128,
+            "props": {
+              "metric": "gsc.clicks",
+              "label": "",
+              "showDelta": true,
+              "showComparison": true,
+              "showSparkline": true,
+              "variant": "card",
+              "align": "left",
+              "source": "metric",
+              "typedValue": "",
+              "typedChange": "",
+              "typedTrend": "none",
+              "typedNote": "From your team",
+              "display": "number",
+              "progress": 0
+            }
+          },
+          {
+            "id": "k2",
+            "type": "kpi",
+            "x": 280,
+            "y": 340,
+            "w": 216,
+            "h": 128,
+            "props": {
+              "metric": "gsc.clicks",
+              "label": "",
+              "showDelta": true,
+              "showComparison": true,
+              "showSparkline": true,
+              "variant": "card",
+              "align": "left",
+              "source": "typed",
+              "typedValue": "38",
+              "typedChange": "",
+              "typedTrend": "none",
+              "typedNote": "From the CRM",
+              "display": "number",
+              "progress": 0
+            }
+          },
+          {
+            "id": "q",
+            "type": "table",
+            "x": 40,
+            "y": 500,
+            "w": 714,
+            "h": 416,
+            "props": {
+              "dataset": "gsc.topQueries",
+              "columns": [
+                "query",
+                "clicks",
+                "ctr"
+              ],
+              "limit": 12,
+              "title": "Top queries",
+              "showTitle": true,
+              "density": "comfortable",
+              "showRank": true,
+              "frame": "none"
+            }
+          }
+        ],
+        "backgroundImage": {
+          "assetId": "Ce6Df0Gh3Jk7Mn1Pq5Rt9Vw2",
+          "fit": "cover",
+          "opacity": 100,
+          "tone": "light"
+        }
+      },
+      {
+        "id": "p2",
+        "name": "AI search",
+        "background": "white",
+        "blocks": [
+          {
+            "id": "m",
+            "type": "table",
+            "x": 40,
+            "y": 40,
+            "w": 714,
+            "h": 400,
+            "props": {
+              "dataset": "ai.prompts",
+              "columns": [],
+              "limit": 10,
+              "title": "",
+              "showTitle": true,
+              "density": "compact",
+              "showRank": false,
+              "frame": "outline"
+            },
+            "groupId": "g1"
+          },
+          {
+            "id": "cap",
+            "type": "text",
+            "x": 40,
+            "y": 450,
+            "w": 714,
+            "h": 40,
+            "props": {
+              "text": "Questions we track.",
+              "size": "md",
+              "align": "left",
+              "color": "ink",
+              "weight": "regular"
+            },
+            "groupId": "g1"
+          },
+          {
+            "id": "c",
+            "type": "table",
+            "x": 40,
+            "y": 520,
+            "w": 714,
+            "h": 300,
+            "props": {
+              "dataset": "content.top",
+              "columns": [],
+              "limit": 10,
+              "title": "",
+              "showTitle": true,
+              "density": "comfortable",
+              "showRank": false,
+              "frame": "none"
+            },
+            "hidden": true
+          },
+          {
+            "id": "s",
+            "type": "scorecard",
+            "x": 40,
+            "y": 840,
+            "w": 714,
+            "h": 160,
+            "props": {
+              "metrics": [
+                "gsc.clicks",
+                "ai.visibility"
+              ],
+              "showDelta": true,
+              "showComparison": false,
+              "variant": "divided"
+            }
+          }
+        ]
+      }
+    ],
+    "params": {
+      "client": "Acme Outdoor",
+      "preparedFor": "Dana Lee",
+      "goals": [
+        {
+          "metric": "gsc.clicks",
+          "target": 2500
+        }
+      ],
+      "fields": [
+        {
+          "key": "contact",
+          "label": "Contact",
+          "value": "Dana"
+        }
+      ]
+    },
+    "recipe": {
+      "scenario": "monthly",
+      "style": "clean",
+      "detail": "standard",
+      "sections": [
+        "cover",
+        "search"
+      ]
+    }
+  },
+  "note": "Hi {{contact}}, here is the month.",
+  "publicSignature": "e8974e8a907e7868f24db7f51dcf5991fb7938db",
+  "publicSignatureWithNote": "e8974e8a907e7868f24db7f51dcf5991fb7938db",
+  "layoutSignature": "a2e8a93ece4d3752a3eae0c32c658170662d8e97",
+  "docSignature": "2a1149f42312af26f402786abf1eb4d7639a38c6",
+  "blockSignatures": {
+    "band": "ca1a89c76ef296a40e257c69c62ff0d0dadeceaa",
+    "logo": "d2cd62ada03fc124b43cdeed70d30126c655c3bf",
+    "photo": "8caa1fe02cd84809ef0264f24ddf874c27b6f459",
+    "title": "d4e400369c88fa09556de831f647d58eee53325c",
+    "intro": "04321707b4930a79e7a596d032d59a9dad6e9f76",
+    "k1": "cd7486d93b20162eba193acfd26707deece76aab",
+    "k2": "d3529762d08beb438393dec7044d50d867da9ad6",
+    "q": "e5ba64b6830c2d76448ac16c764eefb49576922f",
+    "m": "5606a9ddd6324f77c7eaba5fa38061e18ebb3364",
+    "cap": "28c69d981df510fb9e9c64d682668e3d23eb3f90",
+    "c": "15bcdeea5da914a59487618c2ede4cbd31449e35",
+    "s": "b1bb8819004ef908caf694b7f0d850aed98093c8"
+  },
+  "pageArtSignatures": {
+    "art:p1": "4d2157a1f403d9c422b6e1a759107a5e8d21a09a"
+  }
+}

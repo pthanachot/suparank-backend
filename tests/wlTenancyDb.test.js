@@ -327,6 +327,43 @@ describe('scripts/migrateMovedWorkspaceRows.js (LIFE-4)', () => {
   });
 });
 
+describe('scripts/migrateMovedWorkspaceRows.js keeps BE-11 images (I-BE flag)', () => {
+  const assetSvc = require('../src/services/reportAssetService');
+  const ReportAssetModel = require('../src/models/ReportAsset');
+  const realUsed = assetSvc.usedByFormerOrgs;
+  const setup = async () => {
+    const o = await user('owner-be11');
+    const a = await org(o._id, 'old-be11');
+    const b = await org(o._id, 'new-be11');
+    const moved = await ws(b._id, o._id, 'Moved BE-11');
+    await ReportAssetModel.collection.insertOne({ workspaceId: moved._id, organizationId: a._id, assetId: 'keep-me', kind: 'upload' });
+    await ReportAssetModel.collection.insertOne({ workspaceId: moved._id, organizationId: a._id, assetId: 'move-me', kind: 'upload' });
+    return { a, b };
+  };
+  const orgOf = async (assetId) => String((await ReportAssetModel.collection.findOne({ assetId })).organizationId);
+
+  test('--apply leaves the images the former org still uses on that org, moves the rest', async (t) => {
+    const { a, b } = await setup();
+    assetSvc.usedByFormerOrgs = async (rows) => new Map(rows.filter((r) => r.assetId === 'keep-me').map((r) => [r.assetId, String(r.organizationId)]));
+    t.after(() => { assetSvc.usedByFormerOrgs = realUsed; });
+    const out = await migrateMovedWorkspaceRows({ apply: true, log: () => {} });
+    assert.equal(await orgOf('keep-me'), String(a._id), 'BE-11 protection kept');
+    assert.equal(await orgOf('move-me'), String(b._id));
+    assert.equal(out.counts.assetsKept, 1);
+  });
+
+  test('a failed former-org check moves none of that workspace\'s images', async (t) => {
+    const { a } = await setup();
+    assetSvc.usedByFormerOrgs = async () => {
+      throw new Error('db down');
+    };
+    t.after(() => { assetSvc.usedByFormerOrgs = realUsed; });
+    await migrateMovedWorkspaceRows({ apply: true, log: () => {} });
+    assert.equal(await orgOf('keep-me'), String(a._id));
+    assert.equal(await orgOf('move-me'), String(a._id));
+  });
+});
+
 describe('scripts/migrateOrglessWorkspaces.js (D3)', () => {
   test('adopts into the creator\'s own org, leaves it org-less and unlocked when the creator owns none (R1-7)', async () => {
     const o = await user('owner');

@@ -410,8 +410,11 @@ async function updateTemplate(organizationId, templateId, input = {}, userId = n
   if (!current) throw _notFound();
   // An editor from before the canvas upgrade or v3 (or a rolled back
   // frontend) would strip the hidden blocks, groups, guides, styles, params,
-  // page art and report images the stored doc uses: refuse it with 409
-  // editor_outdated, like a design write (level-aware, isOutdatedEditorWrite).
+  // page art and report images the stored doc uses, one from before schema 4
+  // the Dec 19 elements, one from before schema 5 the typed tables and the
+  // client logo image blocks (a template never stores the client logo
+  // itself): refuse it with 409 editor_outdated, like a design write
+  // (level-aware, isOutdatedEditorWrite).
   if (clean !== null && reportDesignService.isOutdatedEditorWrite(current.doc, body.doc, clean, body.editorSchema)) {
     throw reportDesignService.editorOutdatedError(current.version, 'template');
   }

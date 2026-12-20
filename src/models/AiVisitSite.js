@@ -79,6 +79,9 @@ const aiVisitSiteSchema = new mongoose.Schema(
       source: { type: String, default: null, maxlength: 16 },
       fetchStatus: { type: Number, default: null },
       fetchError: { type: String, default: null, maxlength: 300 },
+      // What the check found in the home page HTML (check.js tagOnPage):
+      // found | other | missing, null when the page could not be read.
+      tagOnPage: { type: String, default: null, maxlength: 16 },
     },
     plugin: {
       version: { type: String, default: null, maxlength: 32 },

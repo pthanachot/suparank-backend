@@ -4344,7 +4344,9 @@ const METRIC_PROPS_BY_TYPE = (() => {
  * The metric keys ('ga4.revenue', 'gsc.clicks', ...) a design doc shows
  * through its KPI and scorecard widgets (hidden blocks left out). Empty for
  * no doc. The frontend has no text token for GA4, Bing or manual values
- * (dataTokens.ts), so text props are not read.
+ * (dataTokens.ts), so text props are not read. Tables hold no metric key
+ * (a dataset is a whole source), and a typed table (editor schema 5,
+ * source "typed") shows the agency's own rows: neither adds a key.
  */
 function _docMetricKeys(doc) {
   const keys = new Set();
@@ -4513,6 +4515,21 @@ async function resolvePublicReportMeta(rawToken) {
   }
   const description = period ? `${period} report prepared by ${productName}.` : `Report prepared by ${productName}.`;
 
+  // SPEC-ASSETS: an uploaded icon is the same-origin path
+  // /api/public/report-assets/<id>. Link previews are read off-site, so it
+  // goes out absolute on the host the org's links use (its live custom
+  // domain, else the platform). A failed lookup falls back to the platform.
+  let logoIconUrl = brand ? brand.logoIconUrl : '';
+  if (brand && brandService.isBrandAssetPath(logoIconUrl)) {
+    let origin = null;
+    try {
+      origin = await _baseUrl(orgId);
+    } catch (err) {
+      console.error('[reports] base URL lookup failed for link preview:', err.message);
+    }
+    logoIconUrl = brandService.absoluteBrandUrl(logoIconUrl, origin);
+  }
+
   return {
     title,
     description,
@@ -4520,7 +4537,7 @@ async function resolvePublicReportMeta(rawToken) {
       ? {
           productName: brand.productName,
           faviconUrl: brand.faviconUrl,
-          logoIconUrl: brand.logoIconUrl,
+          logoIconUrl,
           primaryColor: brand.primaryColor,
           isCustom: brand.isCustom,
         }

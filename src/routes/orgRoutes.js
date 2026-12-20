@@ -63,6 +63,9 @@ const { requireFeature: rfFlag } = require('../middleware/permissions');
 const rfWhiteLabel = rfFlag('whiteLabel');
 router.get('/organizations/:orgId/brand', rfWhiteLabel, brandController.getOrgBrand);
 router.put('/organizations/:orgId/brand', rfWhiteLabel, brandController.updateOrgBrand);
+// SPEC-ASSETS: upload the agency logo or icon (raw image body, parsed in the
+// controller after the access checks).
+router.post('/organizations/:orgId/brand/logo', rfWhiteLabel, brandController.uploadOrgBrandLogo);
 
 // Tenant custom domains — behind the 'customDomains' feature flag
 // (enabled+implemented in configFeatureFlags.js; ships dark until launch).

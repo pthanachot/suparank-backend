@@ -79,6 +79,44 @@ const URL_LABELS = {
   privacyUrl: 'Privacy Policy URL',
 };
 
+// SPEC-ASSETS (Dec 20): an uploaded logo is stored as a brand ReportAsset
+// and the field holds its same-origin path, relative so it works on every
+// tenant host and in dev over http. Only this exact form, only for these
+// two fields: other /api/ paths stay refused (BRD-8). brandController checks
+// the asset belongs to the org (brandLogoService.brandPathError).
+const REPORT_WIDGET_SPEC = require('../config/reportWidgetSpec.json');
+const BRAND_ASSET_PREFIX = REPORT_WIDGET_SPEC.limits.assetPathPrefix; // '/api/public/report-assets/'
+const BRAND_ASSET_ID_RE = new RegExp(REPORT_WIDGET_SPEC.limits.assetIdPattern);
+const BRAND_ASSET_FIELDS = new Set(['logoUrl', 'logoIconUrl']);
+
+/** Exactly `/api/public/report-assets/<assetId>` (no host, query, fragment or suffix). */
+function isBrandAssetPath(value) {
+  if (typeof value !== 'string') return false;
+  const v = value.trim();
+  return v.startsWith(BRAND_ASSET_PREFIX) && BRAND_ASSET_ID_RE.test(v.slice(BRAND_ASSET_PREFIX.length));
+}
+
+/**
+ * The absolute URL of a brand asset path on `origin` (default appUrl()),
+ * for places that send the logo off-site (emails, pre-auth tenant pages that
+ * only keep https). Any other value is returned unchanged.
+ */
+function absoluteBrandUrl(value, origin = null) {
+  if (!isBrandAssetPath(value)) return value;
+  const base = String(origin || appUrl()).trim().replace(/\/+$/, '');
+  return `${base}${value.trim()}`;
+}
+
+/** A copy of a brand (or report brand) with logoUrl and logoIconUrl made absolute. */
+function withAbsoluteLogos(brand, origin = null) {
+  if (!brand || typeof brand !== 'object') return brand;
+  const out = { ...brand };
+  for (const f of ['logoUrl', 'logoIconUrl']) {
+    if (typeof out[f] === 'string' && out[f]) out[f] = absoluteBrandUrl(out[f], origin);
+  }
+  return out;
+}
+
 // Used only when an entitled custom brand has no product name AND the org
 // name cannot be read. Never the platform name (D6).
 const NEUTRAL_PRODUCT_NAME = 'Client portal';
@@ -351,6 +389,8 @@ function _isAppApiPath(pathname) {
 function _orgUrlError(field, value, extraHosts = null) {
   const label = URL_LABELS[field] || field;
   if (value.length > URL_MAX) return `${label} must be at most ${URL_MAX} characters.`;
+  // SPEC-ASSETS: an uploaded logo (the exact brand asset path).
+  if (BRAND_ASSET_FIELDS.has(field) && isBrandAssetPath(value)) return null;
   const u = _parseHttps(value);
   if (!u) return `${label} must be a full link that starts with https://.`;
   const host = u.hostname.toLowerCase();
@@ -589,6 +629,16 @@ async function getBrandForOrg(organizationId, { strict = false } = {}) {
 }
 
 /**
+ * The https origin of a tenant host for absolute brand URLs: the host itself
+ * when it is not a platform host, else appUrl().
+ */
+function originForHost(host) {
+  const hostname = _hostOf(String(host || '').trim());
+  if (!hostname || platformHostnames().has(hostname)) return appUrl();
+  return `https://${hostname}`;
+}
+
+/**
  * Resolve a brand from a request Host header (Phase 8): active custom
  * domain → that org's brand; anything else → the platform brand.
  */
@@ -611,15 +661,39 @@ async function resolveBrandByHost(host) {
  * the email shows a text header. Platform brands keep their own fallback in
  * the email code.
  */
-function emailLogoUrl(brand) {
-  for (const v of [brand?.logoIconUrl, brand?.logoUrl]) {
-    if (typeof v !== 'string' || !v.trim()) continue;
+function emailLogoUrl(brand, { origin = null } = {}) {
+  for (const raw of [brand?.logoIconUrl, brand?.logoUrl]) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    // SPEC-ASSETS: an uploaded logo is a same-origin path. Emails need the
+    // absolute URL (appUrl(), or the origin the caller passes).
+    const v = absoluteBrandUrl(raw.trim(), origin);
     const u = _parseHttps(v.trim());
     if (!u) continue;
     if (/\.svgz?$/i.test(u.pathname)) continue;
     return v.trim();
   }
   return '';
+}
+
+/**
+ * SEC-5: emailLogoUrl for an org's email. An uploaded logo (a same-origin
+ * path) is served from the org's own live custom domain while it is
+ * entitled (domainService.resolveBaseUrl: cached, the host its email links
+ * already use), so a white-label email never loads the platform host. An
+ * https logo needs no lookup. A failed lookup keeps appUrl() (never throws).
+ */
+async function emailLogoUrlForOrg(brand, organizationId) {
+  const uploaded = [brand?.logoIconUrl, brand?.logoUrl].some((v) => typeof v === 'string' && isBrandAssetPath(v.trim()));
+  let origin = null;
+  if (uploaded && organizationId) {
+    try {
+      // Lazy, as in resolveBrandByHost (no require cycle).
+      origin = await require('./domainService').resolveBaseUrl(organizationId);
+    } catch {
+      origin = null;
+    }
+  }
+  return emailLogoUrl(brand, { origin });
 }
 
 /**
@@ -818,4 +892,10 @@ module.exports = {
   checkUrlsAgainstHosts,
   checkDomainActivation,
   emailLogoUrl,
+  emailLogoUrlForOrg,
+  BRAND_ASSET_PREFIX,
+  isBrandAssetPath,
+  absoluteBrandUrl,
+  withAbsoluteLogos,
+  originForHost,
 };

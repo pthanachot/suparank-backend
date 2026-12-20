@@ -3,7 +3,8 @@
  * uploaded or Figma-imported PNG, JPEG and WebP files that reports use as
  * page art (page.backgroundImage) or in image blocks (url = the asset path).
  *
- *  - list: newest first, at most 100, never the bytes;
+ *  - list: newest first, at most 200 (Dec 20, M5: the 200 cap and the list
+ *    agree), never the bytes, never a PDF page or an org brand logo;
  *  - upload: the raw body, its Content-Type checked against the file's magic
  *    bytes, width and height read from the header bytes (PNG IHDR, JPEG SOFn,
  *    WebP VP8 / VP8L / VP8X; no image package), each side 1..8000 px, at most
@@ -29,6 +30,28 @@
  *    move to the org (workspaceId null) instead of being deleted
  *    (keepReferencedAssets); deleteOrgData removes them with the org.
  *
+ * Dec 20 (SPEC-ASSETS section 2):
+ *  - kinds: 'upload' | 'figma' (listed), 'page' (a PDF page an import stored,
+ *    reportImportService: never listed, not in the 200 listed cap, still in
+ *    the 1000 stored and 300 MB caps; stored hidden from the start, so the
+ *    purge removes the pages no report uses an hour after the import) and
+ *    'brand' (an org's brand logo: workspaceId null, never listed, never
+ *    purged; stored by brandLogoService);
+ *  - trust the bytes (BE-3): an upload whose declared type is one of the
+ *    three but whose bytes are another of the three (a PNG named .jpg) is
+ *    stored as what its bytes are;
+ *  - references (BE-6): the purge and the workspace-deletion scan also count
+ *    absolute asset URLs (https://<any host>/api/public/report-assets/<id>
+ *    in an image block), params.clientLogo, and the org's BrandConfig logos;
+ *  - rename (PATCH): a listed image's display name;
+ *  - an Apple CgBI PNG (an iOS app bundle export) gets its own message (BE-8).
+ *
+ * Dec 20, folders (reportAssetFolderService): a library image may be filed
+ * in one folder of its workspace (folderId, null = the top of the library).
+ * PATCH takes { name?, folderId? } (updateAsset); an upload may name a
+ * folder (?folderId=), and an unknown one is ignored so an upload never
+ * fails because the folder was deleted in another tab.
+ *
  * Everything here is free: no AI model, no credits, no paid API.
  * Errors carry err.status + err.code (+ a plain message the UI shows), like
  * reportDesignService; the controller maps them to JSON.
@@ -41,7 +64,10 @@ const ReportDesign = require('../models/ReportDesign');
 const ReportShare = require('../models/ReportShare');
 const OrgReportTemplate = require('../models/OrgReportTemplate');
 const Workspace = require('../models/Workspace');
+const BrandConfig = require('../models/BrandConfig');
 const reportDesignService = require('./reportDesignService');
+// Module object (not destructured): tests may stub findFolder.
+const folderService = require('./reportAssetFolderService');
 
 const ASSET_MAX_BYTES = 5 * 1024 * 1024;
 const ASSETS_PER_WORKSPACE = 200;
@@ -53,9 +79,15 @@ const STORAGE_MAX_BYTES = 300 * 1024 * 1024;
 // (an editor tab that placed it and has not saved yet gets an hour).
 const PURGE_AFTER_MS = 60 * 60 * 1000;
 const MAX_SIDE = 8000;
-const LIST_MAX = 100;
+const LIST_MAX = 200;
 const NAME_MAX = 120;
 const MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
+// Dec 20: what each kind is (models/ReportAsset.js). Only LISTED_KINDS show
+// in the library, count in its 200 cap and can be renamed or removed there.
+const KINDS = ['upload', 'figma', 'page', 'brand'];
+const LISTED_KINDS = ['upload', 'figma'];
+// Kinds a workspace stores through storeAsset (brand logos are org-scoped).
+const WORKSPACE_KINDS = ['upload', 'figma', 'page'];
 
 const FIGMA_API = 'https://api.figma.com/v1/images';
 const FIGMA_TIMEOUT_MS = 15 * 1000;
@@ -74,12 +106,15 @@ const FIGMA_TOKEN_RE = /^[\x21-\x7e]{1,256}$/;
 
 const MESSAGES = {
   bad_image: 'This file is not a PNG, JPG or WebP image.',
+  cgbi_png: 'This PNG uses an Apple format that browsers cannot show. Open it in an image app, save it as PNG or JPG, and try again.',
+  bad_name: 'Give the image a name.',
   too_large: 'Images can be up to 5 MB.',
   too_many_pixels: `This image is too large. Keep each side under ${MAX_SIDE} px.`,
   asset_cap: `This workspace has reached ${ASSETS_PER_WORKSPACE} report images. Remove one to add another.`,
   asset_stored_cap: 'This workspace has reached its limit for report images.',
   asset_storage: 'This workspace has used its 300 MB of report images. Remove images you no longer use.',
   not_found: 'This image is not in the library.',
+  nothing_to_change: 'Nothing to change.',
   figma_link: 'Paste a link to a frame. In Figma, right-click the frame and pick Copy link to selection.',
   figma_token_missing: 'Paste your Figma access token.',
   figma_token: 'Figma did not accept that token.',
@@ -102,6 +137,7 @@ const assetCap = () => _error(409, 'asset_cap');
 const assetStoredCap = () => _error(409, 'asset_cap', MESSAGES.asset_stored_cap);
 const assetStorage = () => _error(409, 'asset_storage');
 const assetNotFound = () => _error(404, 'not_found');
+const folderNotFound = () => _error(404, 'folder_not_found', folderService.MESSAGES.folder_not_found);
 const figmaLink = () => _error(400, 'figma_link');
 const figmaToken = () => _error(401, 'figma_token');
 const figmaNotFound = () => _error(404, 'figma_not_found');
@@ -194,6 +230,15 @@ function imageInfo(bytes) {
 }
 
 /**
+ * True for an Apple CgBI PNG (BE-8): the PNG signature, then a CgBI chunk
+ * before IHDR. Xcode writes these into iOS app bundles. Browsers cannot
+ * decode them, so they are refused with their own message.
+ */
+function isCgbiPng(bytes) {
+  return Buffer.isBuffer(bytes) && _at(bytes, 0, '\x89PNG\r\n\x1a\n') && _at(bytes, 12, 'CgBI');
+}
+
+/**
  * Check an image body against its declared type (`mime`, null = any of the
  * three): 400 bad_image when it is empty, not one of the three types, not
  * what it says it is, or has an unreadable header; 413 too_large over 5 MB
@@ -204,6 +249,7 @@ function checkImage(bytes, mime = null) {
   if (bytes.length > ASSET_MAX_BYTES) throw tooLarge();
   if (mime !== null && !MIME_TYPES.includes(mime)) throw badImage();
   const info = imageInfo(bytes);
+  if (!info && isCgbiPng(bytes)) throw _error(400, 'bad_image', MESSAGES.cgbi_png);
   if (!info || (mime !== null && info.mime !== mime)) throw badImage();
   if (!(info.width >= 1 && info.height >= 1)) throw badImage();
   if (info.width > MAX_SIDE || info.height > MAX_SIDE) throw tooManyPixels();
@@ -223,7 +269,7 @@ function newAssetId() {
   return crypto.randomBytes(24).toString('base64url');
 }
 
-/** API shape (never the bytes, never the workspace or the author). */
+/** API shape (never the bytes, never the workspace or the author). Dec 20: folderId (a folder id string, or null). */
 function serializeAsset(a) {
   return {
     id: a.assetId,
@@ -235,16 +281,26 @@ function serializeAsset(a) {
     height: a.height,
     kind: a.kind,
     createdAt: a.createdAt ? new Date(a.createdAt).toISOString() : null,
+    folderId: a.folderId ? String(a.folderId) : null,
   };
 }
 
 // ─── Reads ──────────────────────────────────────────────────────
 
-/** The workspace's images, newest first, at most 100 (no bytes, never the removed ones). */
+/**
+ * The filter for a workspace's LISTED images: not removed, and an upload or
+ * a Figma frame (Dec 20: never a PDF page or a brand logo). hiddenAt: null
+ * also matches rows stored before the field existed; kind is required by
+ * the model, so every row has one.
+ */
+function _listedFilter(workspaceId) {
+  return { workspaceId, hiddenAt: null, kind: { $in: LISTED_KINDS } };
+}
+
+/** The workspace's images, newest first, at most 200 (no bytes, never the removed ones, PDF pages or brand logos). */
 async function listAssets(workspaceId) {
   if (!_isId(workspaceId)) return [];
-  // hiddenAt: null also matches rows stored before the field existed.
-  const rows = await ReportAsset.find({ workspaceId, hiddenAt: null })
+  const rows = await ReportAsset.find(_listedFilter(workspaceId))
     .select('-bytes')
     .sort({ createdAt: -1, _id: -1 })
     .limit(LIST_MAX)
@@ -280,13 +336,14 @@ async function storedBytes(workspaceId) {
  * landed (the row counts itself, its bytes too); before it, `incoming` is
  * the new image's size (at least 1: any image needs a byte).
  */
-async function _capError(workspaceId, extra = 0, incoming = 1) {
+async function _capError(workspaceId, extra = 0, incoming = 1, { listed: checkListed = true } = {}) {
   const [listed, stored, bytes] = await Promise.all([
-    ReportAsset.countDocuments({ workspaceId, hiddenAt: null }),
+    checkListed ? ReportAsset.countDocuments(_listedFilter(workspaceId)) : 0,
     ReportAsset.countDocuments({ workspaceId }),
     storedBytes(workspaceId),
   ]);
-  if (listed > ASSETS_PER_WORKSPACE - 1 + extra) return assetCap();
+  // Dec 20: a PDF page is not listed, so the 200 listed cap never refuses it.
+  if (checkListed && listed > ASSETS_PER_WORKSPACE - 1 + extra) return assetCap();
   if (stored > ASSETS_STORED_MAX - 1 + extra) return assetStoredCap();
   if (bytes + (extra ? 0 : Math.max(1, incoming)) > STORAGE_MAX_BYTES) return assetStorage();
   return null;
@@ -296,15 +353,15 @@ async function _capError(workspaceId, extra = 0, incoming = 1) {
  * Wave 4: the caps as an error, or null, purging old hidden images first
  * when a cap is hit (so a workspace full of removed images is never stuck).
  */
-async function _capErrorAfterPurge(workspaceId, extra = 0, incoming = 1) {
-  const err = await _capError(workspaceId, extra, incoming);
+async function _capErrorAfterPurge(workspaceId, extra = 0, incoming = 1, opts = {}) {
+  const err = await _capError(workspaceId, extra, incoming, opts);
   if (!err) return null;
   const purged = await _purgeQuietly(workspaceId);
-  return purged > 0 ? _capError(workspaceId, extra, incoming) : err;
+  return purged > 0 ? _capError(workspaceId, extra, incoming, opts) : err;
 }
 
-async function _assertBelowCap(workspaceId, incoming = 1) {
-  const err = await _capErrorAfterPurge(workspaceId, 0, incoming);
+async function _assertBelowCap(workspaceId, incoming = 1, opts = {}) {
+  const err = await _capErrorAfterPurge(workspaceId, 0, incoming, opts);
   if (err) throw err;
 }
 
@@ -312,10 +369,14 @@ async function _assertBelowCap(workspaceId, incoming = 1) {
  * Store a checked image. The early count and the insert are not atomic, so
  * the workspace is counted again once it landed: over the cap, the new row
  * is deleted and the request gets the same 409 (same pattern as the design
- * cap). Returns the API shape.
+ * cap). Dec 20: `folderId` (a folder of this workspace the caller checked,
+ * else null) files it; when that folder was deleted while the image was
+ * stored, the image lands at the top of the library instead (no error).
+ * Returns the API shape.
  */
-async function _store({ workspaceId, organizationId, userId, bytes, info, name, kind, figma = null }) {
-  await _assertBelowCap(workspaceId, bytes.length);
+async function _store({ workspaceId, organizationId, userId, bytes, info, name, kind, figma = null, folderId = null, now = new Date() }) {
+  const capOpts = { listed: kind !== 'page' };
+  await _assertBelowCap(workspaceId, bytes.length, capOpts);
   const created = await ReportAsset.create({
     assetId: newAssetId(),
     workspaceId,
@@ -329,36 +390,83 @@ async function _store({ workspaceId, organizationId, userId, bytes, info, name, 
     name,
     figma,
     createdBy: userId && _isId(userId) ? userId : null,
+    // A PDF page is never listed: it is stored hidden, so the purge can
+    // remove it once no report uses it (an import the user undid).
+    hiddenAt: kind === 'page' ? now : null,
+    folderId: folderId || null,
   });
-  const over = await _capErrorAfterPurge(workspaceId, 1);
+  const over = await _capErrorAfterPurge(workspaceId, 1, 1, capOpts);
   if (over) {
     await ReportAsset.deleteOne({ _id: created._id });
     throw over;
   }
-  return serializeAsset(created.toObject());
+  const out = created.toObject();
+  if (folderId && !(await folderService.findFolder(workspaceId, folderId))) {
+    await ReportAsset.updateOne({ _id: created._id, folderId }, { $set: { folderId: null } });
+    out.folderId = null;
+  }
+  return serializeAsset(out);
 }
 
 // ─── References (wave 3) ────────────────────────────────────────
 
 const DOC_PATHS = ['doc', 'published.doc', 'templateUndo.doc'];
+// BrandConfig image fields that may hold a brand asset path (Dec 20).
+const BRAND_LOGO_FIELDS = ['logoUrl', 'logoIconUrl', 'faviconUrl'];
 
-/** The asset ids a sanitized-shape doc uses: page art and image blocks showing an asset path. */
-function _collectAssetIds(doc, into) {
-  const pages = doc && typeof doc === 'object' && Array.isArray(doc.pages) ? doc.pages : [];
+// Dec 20 (BE-6): an image block may point at an asset through an ABSOLUTE
+// link too (the sanitizer accepts any https link, so a pasted
+// https://app.example.com/api/public/report-assets/<id> is kept as is).
+// Any host counts: keeping an image a doc might use is the safe side.
+const ABSOLUTE_ASSET_URL_RE = /^https?:\/\/[^/?#\s]+\/api\/public\/report-assets\/([A-Za-z0-9_-]+)$/;
+// The Mongo side of the same test (a prefilter: _collectAssetIds decides).
+const ABSOLUTE_ASSET_URL_QUERY = /^https?:\/\/[^/?#\s]+\/api\/public\/report-assets\//;
+
+/**
+ * The asset id a url points at (the relative asset path, or an absolute
+ * link to that path on any host), else null.
+ */
+function assetIdOfUrl(url) {
+  if (typeof url !== 'string') return null;
+  const u = url.trim();
   const prefix = reportDesignService.assetPath('');
+  let id = null;
+  if (u.startsWith(prefix)) id = u.slice(prefix.length);
+  else {
+    const m = ABSOLUTE_ASSET_URL_RE.exec(u);
+    if (m) id = m[1];
+  }
+  return id && reportDesignService.isAssetId(id) ? id : null;
+}
+
+/**
+ * The asset ids a sanitized-shape doc uses: page art, image blocks showing
+ * an asset path (relative or absolute) and, Dec 20, the client logo
+ * (params.clientLogo).
+ */
+function _collectAssetIds(doc, into) {
+  if (!doc || typeof doc !== 'object') return;
+  const pages = Array.isArray(doc.pages) ? doc.pages : [];
   for (const p of pages) {
     if (!p || typeof p !== 'object') continue;
     const art = p.backgroundImage;
     if (art && typeof art.assetId === 'string') into.add(art.assetId);
     for (const b of Array.isArray(p.blocks) ? p.blocks : []) {
-      const url = b && b.props && b.props.url;
-      if (typeof url === 'string' && url.startsWith(prefix)) into.add(url.slice(prefix.length));
+      const id = assetIdOfUrl(b && b.props && b.props.url);
+      if (id) into.add(id);
     }
   }
+  const clientLogo = doc.params && typeof doc.params === 'object' ? doc.params.clientLogo : null;
+  if (typeof clientLogo === 'string' && clientLogo) into.add(clientLogo);
 }
 
 function _docFilter(path, ids, urls) {
-  return [{ [`${path}.pages.backgroundImage.assetId`]: { $in: ids } }, { [`${path}.pages.blocks.props.url`]: { $in: urls } }];
+  return [
+    { [`${path}.pages.backgroundImage.assetId`]: { $in: ids } },
+    { [`${path}.pages.blocks.props.url`]: { $in: urls } },
+    { [`${path}.pages.blocks.props.url`]: ABSOLUTE_ASSET_URL_QUERY },
+    { [`${path}.params.clientLogo`]: { $in: ids } },
+  ];
 }
 
 function _docProjection(paths) {
@@ -366,8 +474,21 @@ function _docProjection(paths) {
   for (const path of paths) {
     out[`${path}.pages.backgroundImage.assetId`] = 1;
     out[`${path}.pages.blocks.props.url`] = 1;
+    out[`${path}.params.clientLogo`] = 1;
   }
   return out;
+}
+
+/** The asset ids the org's brand (BrandConfig logo, icon, favicon) points at. */
+async function _brandAssetIds(organizationId, into) {
+  const row = await BrandConfig.findOne({ scopeKey: String(organizationId) })
+    .select(BRAND_LOGO_FIELDS.join(' '))
+    .lean();
+  if (!row) return;
+  for (const f of BRAND_LOGO_FIELDS) {
+    const id = assetIdOfUrl(row[f]);
+    if (id) into.add(id);
+  }
 }
 
 const _get = (obj, path) => path.split('.').reduce((v, k) => (v && typeof v === 'object' ? v[k] : undefined), obj);
@@ -376,7 +497,8 @@ const _get = (obj, path) => path.split('.').reduce((v, k) => (v && typeof v === 
  * Which of `assetIds` are still used (a Set of ids): by a report of
  * `workspaceIds` (its doc, its published doc, or the doc an "Undo update"
  * would restore), by an email sent from one of them (a period link's frozen
- * doc), or by an agency template of `organizationId`.
+ * doc), by an agency template of `organizationId`, or (Dec 20) by that
+ * org's brand logo, icon or favicon.
  */
 async function referencedAssetIds(assetIds, { workspaceIds = [], organizationId = null } = {}) {
   const ids = [...new Set((assetIds || []).filter((id) => reportDesignService.isAssetId(id)))];
@@ -402,6 +524,7 @@ async function referencedAssetIds(assetIds, { workspaceIds = [], organizationId 
       .select(_docProjection(['doc']))
       .lean();
     for (const t of templates) _collectAssetIds(t.doc, found);
+    await _brandAssetIds(organizationId, found);
   }
   for (const id of ids) if (found.has(id)) used.add(id);
   return used;
@@ -416,16 +539,42 @@ async function _orgOf(workspaceId, rows = []) {
 }
 
 /**
+ * BE-11: a moved workspace's images that its FORMER org still uses keep that
+ * org's id (workspaceRehome leaves them). For `rows` ({ assetId,
+ * organizationId }) whose stored org is not `liveOrgId`, which ones does that
+ * org still use (its workspaces' reports and sent emails, its agency
+ * templates, its brand)? Returns a Map assetId -> that org id.
+ */
+async function usedByFormerOrgs(rows, liveOrgId) {
+  const byOrg = new Map();
+  for (const r of rows || []) {
+    if (!r || !r.organizationId || String(r.organizationId) === String(liveOrgId || '')) continue;
+    const key = String(r.organizationId);
+    if (!byOrg.has(key)) byOrg.set(key, { orgId: r.organizationId, ids: [] });
+    byOrg.get(key).ids.push(r.assetId);
+  }
+  const out = new Map();
+  for (const { orgId, ids } of byOrg.values()) {
+    const workspaceIds = (await Workspace.find({ organizationId: orgId }).select('_id').lean()).map((w) => w._id);
+    const used = await referencedAssetIds(ids, { workspaceIds, organizationId: orgId });
+    for (const id of used) out.set(id, orgId);
+  }
+  return out;
+}
+
+/**
  * Wave 4: delete the workspace's images that were hidden at least
  * PURGE_AFTER_MS before `now` and that no report of any workspace of the org
  * (doc, published doc, undo doc), sent email or agency template of the org
  * uses (their public URL then 404s). Images hidden less than an hour ago,
- * listed images and used ones stay. Returns { purged } (rows deleted).
+ * listed images and used ones stay. BE-11: an image a former org of a moved
+ * workspace still uses stays too. Returns { purged } (rows deleted).
  */
 async function purgeHiddenAssets(workspaceId, { now = new Date() } = {}) {
   if (!_isId(workspaceId)) return { purged: 0 };
   const cutoff = new Date(now.getTime() - PURGE_AFTER_MS);
-  const old = { workspaceId, hiddenAt: { $ne: null, $lte: cutoff } };
+  // A brand logo is never purged (it has no workspace, so this is a guard).
+  const old = { workspaceId, hiddenAt: { $ne: null, $lte: cutoff }, kind: { $ne: 'brand' } };
   const rows = await ReportAsset.find(old).select('assetId organizationId').lean();
   if (rows.length === 0) return { purged: 0 };
   const organizationId = await _orgOf(workspaceId, rows);
@@ -434,7 +583,8 @@ async function purgeHiddenAssets(workspaceId, { now = new Date() } = {}) {
     : [];
   if (!workspaceIds.some((id) => String(id) === String(workspaceId))) workspaceIds.push(workspaceId);
   const used = await referencedAssetIds(rows.map((r) => r.assetId), { workspaceIds, organizationId });
-  const unused = rows.map((r) => r.assetId).filter((id) => !used.has(id));
+  const former = await usedByFormerOrgs(rows.filter((r) => !used.has(r.assetId)), organizationId);
+  const unused = rows.map((r) => r.assetId).filter((id) => !used.has(id) && !former.has(id));
   if (unused.length === 0) return { purged: 0 };
   const res = await ReportAsset.deleteMany({ ...old, assetId: { $in: unused } });
   return { purged: (res && res.deletedCount) || 0 };
@@ -463,7 +613,8 @@ async function _purgeQuietly(workspaceId, now = new Date()) {
  */
 async function removeAsset(workspaceId, assetId, { now = new Date() } = {}) {
   if (!_isId(workspaceId) || !reportDesignService.isAssetId(assetId)) throw assetNotFound();
-  const row = await ReportAsset.findOne({ workspaceId, assetId }).select('_id').lean();
+  // Dec 20: only library images (a PDF page or a brand logo is not in it).
+  const row = await ReportAsset.findOne({ workspaceId, assetId, kind: { $in: LISTED_KINDS } }).select('_id').lean();
   if (!row) throw assetNotFound();
   const res = await ReportAsset.updateOne({ workspaceId, assetId, hiddenAt: null }, { $set: { hiddenAt: now } });
   const purged = await _purgeQuietly(workspaceId, now);
@@ -476,31 +627,157 @@ async function removeAsset(workspaceId, assetId, { now = new Date() } = {}) {
  * sent emails) or one of the org's agency templates still uses move to the
  * org (workspaceId null, organizationId = the org), so those reports never
  * lose an image. The caller then deletes what is left by workspaceId.
- * Without an org nothing else can use them. Returns { kept } (moved count).
+ * BE-11: an image the workspace's former org still uses (it moved) goes to
+ * that org the same way. Without an org nothing else can use them. Dec 20:
+ * a moved image leaves its folder (folderId null): the folders go with the
+ * workspace. Returns { kept } (moved count).
  */
 async function keepReferencedAssets(workspaceId) {
   const rows = await ReportAsset.find({ workspaceId }).select('assetId organizationId').lean();
   if (!rows || rows.length === 0) return { kept: 0 };
   const organizationId = await _orgOf(workspaceId, rows);
-  if (!organizationId) return { kept: 0 };
-  const others = (await Workspace.find({ organizationId, _id: { $ne: workspaceId } }).select('_id').lean()).map((w) => w._id);
-  const used = await referencedAssetIds(rows.map((r) => r.assetId), { workspaceIds: others, organizationId });
-  if (used.size === 0) return { kept: 0 };
-  const res = await ReportAsset.updateMany(
-    { workspaceId, assetId: { $in: [...used] } },
-    { $set: { workspaceId: null, organizationId } }
-  );
-  return { kept: (res && res.modifiedCount) || 0 };
+  const owners = new Map(); // org id string -> { orgId, ids }
+  const keepFor = (orgId, id) => {
+    const key = String(orgId);
+    if (!owners.has(key)) owners.set(key, { orgId, ids: [] });
+    owners.get(key).ids.push(id);
+  };
+  let used = new Set();
+  if (organizationId) {
+    const others = (await Workspace.find({ organizationId, _id: { $ne: workspaceId } }).select('_id').lean()).map((w) => w._id);
+    used = await referencedAssetIds(rows.map((r) => r.assetId), { workspaceIds: others, organizationId });
+    for (const id of used) keepFor(organizationId, id);
+  }
+  const former = await usedByFormerOrgs(rows.filter((r) => !used.has(r.assetId)), organizationId);
+  for (const [id, orgId] of former) keepFor(orgId, id);
+  let kept = 0;
+  for (const { orgId, ids } of owners.values()) {
+    const res = await ReportAsset.updateMany(
+      { workspaceId, assetId: { $in: ids } },
+      { $set: { workspaceId: null, organizationId: orgId, folderId: null } }
+    );
+    kept += (res && res.modifiedCount) || 0;
+  }
+  return { kept };
 }
 
 /**
  * POST report-assets: `bytes` the raw body (a Buffer, or anything else when
  * the body parser did not take it: 400), `mime` the request's Content-Type.
+ * Dec 20: `folderId` (?folderId=) files the upload in that folder of this
+ * workspace. A malformed, unknown or other workspace's folder id is
+ * ignored (stored at the top of the library), never an error.
  */
-async function uploadAsset({ workspaceId, organizationId = null, userId = null, bytes, mime, name } = {}) {
+async function uploadAsset({ workspaceId, organizationId = null, userId = null, bytes, mime, name, folderId = null } = {}) {
   if (!_isId(workspaceId)) throw _error(400, 'bad_request', 'Invalid workspace');
-  const info = checkImage(Buffer.isBuffer(bytes) ? bytes : null, typeof mime === 'string' ? mime : '');
-  return _store({ workspaceId, organizationId, userId, bytes, info, name: cleanName(name), kind: 'upload' });
+  const declared = typeof mime === 'string' ? mime : '';
+  // The declared type must be one of the three (the body parser only reads
+  // those). Dec 20 (BE-3): the bytes then decide which one is stored, so a
+  // PNG named .jpg (sent as image/jpeg) is stored as the PNG it is.
+  if (!MIME_TYPES.includes(declared)) throw badImage();
+  const info = checkImage(Buffer.isBuffer(bytes) ? bytes : null, null);
+  const folder = folderId ? await folderService.findFolder(workspaceId, folderId) : null;
+  return _store({ workspaceId, organizationId, userId, bytes, info, name: cleanName(name), kind: 'upload', folderId: folder ? folder._id : null });
+}
+
+/**
+ * Dec 20: store one checked image of a workspace as `kind` ('upload',
+ * 'figma' or 'page'), through the same checks (bytes decide the type, 5 MB,
+ * 8000 px) and caps as an upload. reportImportService stores PDF pages
+ * with it. Returns the API shape.
+ */
+async function storeAsset({ workspaceId, organizationId = null, userId = null, bytes, name, kind = 'upload', fallbackName = 'Report image' } = {}) {
+  if (!_isId(workspaceId)) throw _error(400, 'bad_request', 'Invalid workspace');
+  if (!WORKSPACE_KINDS.includes(kind)) throw _error(400, 'bad_request', 'Invalid image kind');
+  const info = checkImage(Buffer.isBuffer(bytes) ? bytes : null, null);
+  return _store({ workspaceId, organizationId, userId, bytes, info, name: cleanName(name, fallbackName), kind });
+}
+
+/**
+ * Dec 20: the caps as a 409, checked before a multi-image job (a PDF
+ * import) starts: `count` more images, `incoming` bytes at least. Purges
+ * old hidden images first when a cap is hit, like an upload. `listed:
+ * false` for images that are never listed (PDF pages): the 200 listed cap
+ * does not apply to them.
+ */
+async function assertRoomFor(workspaceId, { count = 1, incoming = 1, listed = true } = {}) {
+  if (!_isId(workspaceId)) throw _error(400, 'bad_request', 'Invalid workspace');
+  await _assertBelowCap(workspaceId, incoming, { listed });
+  const n = Math.max(1, Math.floor(Number(count) || 1));
+  let stored = await ReportAsset.countDocuments({ workspaceId });
+  if (stored + n > ASSETS_STORED_MAX) {
+    await _purgeQuietly(workspaceId);
+    stored = await ReportAsset.countDocuments({ workspaceId });
+  }
+  if (stored + n > ASSETS_STORED_MAX) throw assetStoredCap();
+}
+
+/** Dec 20: delete images a failed multi-image job stored (by asset id, this workspace only). */
+async function discardAssets(workspaceId, assetIds) {
+  const ids = (assetIds || []).filter((id) => reportDesignService.isAssetId(id));
+  if (!_isId(workspaceId) || ids.length === 0) return 0;
+  const res = await ReportAsset.deleteMany({ workspaceId, assetId: { $in: ids } });
+  return (res && res.deletedCount) || 0;
+}
+
+const _has = (obj, key) => Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key);
+
+/**
+ * PATCH report-assets/:assetId (Dec 20): change a library image (an upload
+ * or a Figma frame that is not removed). `changes` holds the keys the
+ * request sent:
+ *  - name: cleaned like an upload's (control characters out, trimmed, at
+ *    most 120 characters); empty answers 400 bad_name;
+ *  - folderId: null or '' takes it out of its folder; any other value must
+ *    be a folder of this workspace, else 404 folder_not_found.
+ * Both may come together; neither answers 400 bad_request. An id not in
+ * this library answers 404 not_found. When the folder is deleted while the
+ * image moves into it, the image goes back to the top of the library and
+ * the request gets 404 folder_not_found. Returns the API shape.
+ */
+async function updateAsset(workspaceId, assetId, changes = {}) {
+  const hasName = _has(changes, 'name');
+  const hasFolder = _has(changes, 'folderId');
+  if (!hasName && !hasFolder) throw _error(400, 'bad_request', MESSAGES.nothing_to_change);
+  if (!_isId(workspaceId) || !reportDesignService.isAssetId(assetId)) throw assetNotFound();
+  const $set = {};
+  if (hasName) {
+    const clean = cleanName(changes.name, '');
+    if (!clean) throw _error(400, 'bad_name');
+    $set.name = clean;
+  }
+  let folder = null;
+  if (hasFolder) {
+    const raw = changes.folderId;
+    if (raw === null || raw === '') {
+      $set.folderId = null;
+    } else {
+      folder = await folderService.findFolder(workspaceId, raw);
+      if (!folder) throw folderNotFound();
+      $set.folderId = folder._id;
+    }
+  }
+  const row = await ReportAsset.findOneAndUpdate(
+    { ..._listedFilter(workspaceId), assetId },
+    { $set },
+    { new: true, projection: { bytes: 0 } }
+  ).lean();
+  if (!row) throw assetNotFound();
+  // The folder check and the write are not atomic: a folder deleted in
+  // between is caught here (its delete unfiles first, then this undoes it).
+  if (folder && !(await folderService.findFolder(workspaceId, folder._id))) {
+    await ReportAsset.updateOne({ _id: row._id, folderId: folder._id }, { $set: { folderId: null } });
+    throw folderNotFound();
+  }
+  return serializeAsset(row);
+}
+
+/**
+ * Rename a library image (Dec 20): updateAsset with { name }. An empty name
+ * answers 400 bad_name, an id not in this library 404 not_found.
+ */
+async function renameAsset(workspaceId, assetId, name) {
+  return updateAsset(workspaceId, assetId, { name });
 }
 
 // ─── Figma ──────────────────────────────────────────────────────
@@ -668,22 +945,32 @@ module.exports = {
   LIST_MAX,
   NAME_MAX,
   MIME_TYPES,
+  KINDS,
+  LISTED_KINDS,
   MESSAGES,
   FIGMA_RATE_MAX,
   FIGMA_RATE_WINDOW_MS,
   FIGMA_TIMEOUT_MS,
   imageInfo,
   checkImage,
+  isCgbiPng,
+  assetIdOfUrl,
   cleanName,
   newAssetId,
   serializeAsset,
   listAssets,
   getPublicAsset,
   uploadAsset,
+  storeAsset,
+  assertRoomFor,
+  discardAssets,
+  updateAsset,
+  renameAsset,
   removeAsset,
   purgeHiddenAssets,
   storedBytes,
   referencedAssetIds,
+  usedByFormerOrgs,
   keepReferencedAssets,
   parseFigmaUrl,
   importFigma,

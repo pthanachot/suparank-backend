@@ -9,7 +9,9 @@
  * whose organizationId differs from its workspace's current org and:
  *
  *  - report and sitemap rows (services/workspaceRehome REHOME_MODELS): set to
- *    the workspace's current org;
+ *    the workspace's current org. Report images the former org still uses
+ *    (BE-11, workspaceRehome.assetIdsKeptByFormerOrgs) keep its id, as
+ *    moveWorkspace leaves them;
  *  - WorkspaceMember grants: re-homed when the user is an active member of the
  *    workspace's current org, else deleted (moveWorkspace does the same);
  *  - ClientSubscription rows are only REPORTED: they bill on the old org's
@@ -25,7 +27,7 @@
 
 const Workspace = require('../models/Workspace');
 const WorkspaceMember = require('../models/WorkspaceMember');
-const { REHOME_MODELS, rehomeGrants, modelFor } = require('../services/workspaceRehome');
+const { REHOME_MODELS, rehomeGrants, modelFor, assetIdsKeptByFormerOrgs } = require('../services/workspaceRehome');
 
 /** Rows of `Model` whose organizationId differs from their workspace's current org. */
 async function staleRows(Model, extraMatch = {}) {
@@ -50,12 +52,12 @@ async function staleRows(Model, extraMatch = {}) {
         },
       },
     },
-    { $project: { _id: 1, workspaceId: 1, organizationId: 1, target: '$ws.organizationId' } },
+    { $project: { _id: 1, workspaceId: 1, organizationId: 1, assetId: 1, target: '$ws.organizationId' } },
   ]);
 }
 
 async function migrateMovedWorkspaceRows({ apply = false, log = console.log } = {}) {
-  const counts = { rehomed: 0, grantsRehomed: 0, grantsRemoved: 0, clientSubs: 0 };
+  const counts = { rehomed: 0, grantsRehomed: 0, grantsRemoved: 0, clientSubs: 0, assetsKept: 0 };
   const byModel = {};
   const rows = [];
 
@@ -71,9 +73,32 @@ async function migrateMovedWorkspaceRows({ apply = false, log = console.log } = 
       const key = `${r.workspaceId}:${r.target}`;
       if (!groups.has(key)) groups.set(key, { workspaceId: r.workspaceId, target: r.target, ids: [] });
       groups.get(key).ids.push(r._id);
+      if (name === 'ReportAsset') groups.get(key).assetIds = [...(groups.get(key).assetIds || []), r.assetId];
     }
     for (const g of groups.values()) {
-      rows.push({ model: name, workspaceId: String(g.workspaceId), target: String(g.target), count: g.ids.length });
+      if (name === 'ReportAsset') {
+        // BE-11: images the former org still uses keep its id, exactly as
+        // moveWorkspace does (workspaceRehome.rehomeRows). If that check
+        // fails, none of this workspace's images move (the safe side).
+        let kept;
+        try {
+          kept = new Set((await assetIdsKeptByFormerOrgs(g.workspaceId, g.target)).map(String));
+        } catch (err) {
+          rows.push({ model: name, workspaceId: String(g.workspaceId), target: String(g.target), skipped: g.ids.length, reason: 'former-org check failed' });
+          counts.assetsKept = (counts.assetsKept || 0) + g.ids.length;
+          continue;
+        }
+        const ids = g.ids.filter((_, i) => !kept.has(String(g.assetIds[i])));
+        const keptCount = g.ids.length - ids.length;
+        if (keptCount) counts.assetsKept = (counts.assetsKept || 0) + keptCount;
+        g.ids = ids;
+        if (!ids.length) {
+          rows.push({ model: name, workspaceId: String(g.workspaceId), target: String(g.target), count: 0, keptForFormerOrg: keptCount });
+          continue;
+        }
+        if (keptCount) g.keptForFormerOrg = keptCount;
+      }
+      rows.push({ model: name, workspaceId: String(g.workspaceId), target: String(g.target), count: g.ids.length, ...(g.keptForFormerOrg ? { keptForFormerOrg: g.keptForFormerOrg } : {}) });
       counts.rehomed += g.ids.length;
       if (apply) {
         await Model.updateMany({ _id: { $in: g.ids } }, { $set: { organizationId: g.target } });

@@ -2,7 +2,16 @@
  * White-label brand endpoints (Phase 5).
  *
  *   GET  /api/org/organizations/:orgId/brand        any org member (display)
+ *        { brand, entitled, canEdit, reportsEntitled, reportBrand } (+ hasConfig,
+ *        config for editors). SPEC-ASSETS: reportBrand (the Pro report brand)
+ *        lets the editor show the brand the client sees.
  *   PUT  /api/org/organizations/:orgId/brand        owner/admin + entitlement
+ *   POST /api/org/organizations/:orgId/brand/logo?field=logoUrl|logoIconUrl&name=
+ *        raw PNG/JPEG/WebP body <= 5 MB, same checks as PUT. Stores a brand
+ *        ReportAsset and saves its path in the field.
+ *        -> 200 { brand, reportBrand, url, config, entitled }
+ *        errors { error, code }: bad_image, too_large, bad_field, forbidden,
+ *        plan_required, brand_asset_cap
  *   GET  /api/tenant/brand?host=                    public (pre-auth branding)
  *   GET  /api/admin/brand-configs                   platform admin
  *   PUT  /api/admin/brand-configs/platform          platform default brand
@@ -10,9 +19,12 @@
  *        (response { config, applied }: applied = entitled && flag live)
  */
 
+const express = require('express');
 const BrandConfig = require('../models/BrandConfig');
 const Organization = require('../models/Organization');
 const brandService = require('../services/brandService');
+const brandLogoService = require('../services/brandLogoService');
+const reportAssetService = require('../services/reportAssetService');
 const auditService = require('../services/auditService');
 const adminAudit = require('../services/adminAuditService');
 const AUDIT = require('../services/adminAuditActions');
@@ -73,6 +85,11 @@ const getOrgBrand = async (req, res) => {
     // brand carries isCustom, so read-only viewers can tell a custom brand
     // from the platform one without the raw overrides.
     const payload = { brand, entitled, canEdit };
+    // SPEC-ASSETS (FE-UP-2 / BE-1): the editor shows the brand the client
+    // sees. A Pro org's report brand (name, logo, colour) is display data,
+    // so every member gets it, like the public report page does.
+    payload.reportsEntitled = await brandService.isBrandedReportsEntitled(org._id).catch(() => false);
+    payload.reportBrand = await brandService.getReportBrandForOrg(org._id).catch(() => null);
     // Raw override values (for the settings form) are management data
     if (canEdit) {
       payload.hasConfig = hasConfig;
@@ -128,6 +145,10 @@ const updateOrgBrand = async (req, res) => {
     const urlError = await _customDomainUrlError(validated.patch, org._id);
     if (urlError) return res.status(urlError.status).json({ error: urlError.error });
 
+    // SPEC-ASSETS: an uploaded-logo path must be a brand upload of THIS org.
+    const pathError = await brandLogoService.brandPathError(validated.patch, org._id);
+    if (pathError) return res.status(pathError.status).json({ error: pathError.error });
+
     // Phase 10 legal invariant + D6, enforced at the WRITE site: while any
     // domain is live (active/pending_ssl), the org cannot clear its product
     // name or legal URLs. A tenant login page must always name the agency
@@ -171,6 +192,111 @@ const updateOrgBrand = async (req, res) => {
   }
 };
 
+// ─── UPLOAD ORG LOGO (SPEC-ASSETS) ───────────────────────────────
+
+const _rawLogo = express.raw({ type: reportAssetService.MIME_TYPES, limit: reportAssetService.ASSET_MAX_BYTES });
+
+/** The first string value of a query parameter, else undefined. */
+function _queryString(v) {
+  if (typeof v === 'string') return v;
+  if (Array.isArray(v) && typeof v[0] === 'string') return v[0];
+  return undefined;
+}
+
+/**
+ * Body parser for the logo upload: the raw bytes of a PNG, JPEG or WebP, at
+ * most 5 MB. Over the limit answers 413 too_large (JSON); a body of another
+ * type or a broken body answers 400 bad_image. Runs AFTER the access checks
+ * (uploadOrgBrandLogo calls it), so a caller who may not upload is refused
+ * before any byte is read.
+ */
+function _readLogoBody(req, res) {
+  return new Promise((resolve) => {
+    _rawLogo(req, res, (err) => {
+      if (!err) return resolve(true);
+      if (err.type === 'entity.too.large' || err.status === 413) {
+        res.status(413).json({ error: reportAssetService.MESSAGES.too_large, code: 'too_large' });
+      } else {
+        res.status(400).json({ error: reportAssetService.MESSAGES.bad_image, code: 'bad_image' });
+      }
+      return resolve(false);
+    });
+  });
+}
+
+const uploadOrgBrandLogo = async (req, res) => {
+  try {
+    const field = _queryString(req.query?.field) || 'logoUrl';
+    if (!brandLogoService.LOGO_FIELDS.includes(field)) {
+      return res.status(400).json({ error: brandLogoService.MESSAGES.bad_field, code: 'bad_field' });
+    }
+
+    // Any member resolves (so the refusal carries the upload's own copy and
+    // code); _canEditBrand is the same rule PUT applies: the owner, or an
+    // admin whose access is not limited to assigned workspaces.
+    const result = await resolveOrgWithAccess(req, res);
+    if (!result) return;
+    const { org, callerRole, accessScope } = result;
+    if (!_canEditBrand(callerRole, accessScope)) {
+      return res.status(403).json({ error: 'Ask an owner or admin to change your logo.', code: 'forbidden' });
+    }
+    // Same plan rule as PUT: Pro (branded reports) or Agency (white-label).
+    // logoUrl and logoIconUrl are report brand fields, so Pro may set both.
+    const whiteLabel = await brandService.isWhiteLabelEntitled(org._id);
+    if (!whiteLabel && !(await brandService.isBrandedReportsEntitled(org._id))) {
+      return res.status(403).json({ error: 'Your own logo starts on the Pro plan.', code: 'plan_required' });
+    }
+
+    // Already parsed (a test, or another raw parser): use it as is.
+    if (!Buffer.isBuffer(req.body) && !(await _readLogoBody(req, res))) return;
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: reportAssetService.MESSAGES.bad_image, code: 'bad_image' });
+    }
+
+    const asset = await brandLogoService.storeBrandLogo({
+      organizationId: org._id,
+      userId: req.user?.userId || null,
+      bytes: req.body,
+      name: _queryString(req.query?.name),
+    });
+
+    let doc;
+    try {
+      doc = await brandService.updateBrand(org._id, { [field]: asset.url });
+    } catch (err) {
+      await brandLogoService.discardBrandLogo(org._id, asset.id);
+      throw err;
+    }
+    const { brand } = await brandService.getBrandForOrg(org._id);
+
+    auditService.record({
+      organizationId: org._id,
+      userId: req.user.userId,
+      actorEmail: req.user.email,
+      impersonatedBy: req.user?.impersonatedBy || null,
+      action: 'brand.update',
+      resourceId: org._id,
+      meta: { changed: [field], upload: { assetId: asset.id, mime: asset.mime, size: asset.size, width: asset.width, height: asset.height } },
+      ip: req.ip,
+    });
+
+    res.json({
+      brand,
+      reportBrand: await brandService.getReportBrandForOrg(org._id).catch(() => null),
+      url: asset.url,
+      asset,
+      config: doc,
+      entitled: whiteLabel,
+    });
+  } catch (error) {
+    if (error && error.status && error.code) {
+      return res.status(error.status).json({ error: error.message, code: error.code });
+    }
+    console.error('Upload org logo error:', error && error.message);
+    res.status(500).json({ error: 'Could not save the logo. Try again.' });
+  }
+};
+
 // ─── PUBLIC TENANT BRAND (pre-auth) ──────────────────────────────
 // The login page must render the tenant's brand before anyone is
 // authenticated. Display fields only. Hosts resolve through the Phase 8
@@ -179,7 +305,10 @@ const updateOrgBrand = async (req, res) => {
 const getTenantBrand = async (req, res) => {
   try {
     const host = String(req.query.host || req.headers.host || '');
-    const brand = await brandService.resolveBrandByHost(host);
+    let brand = await brandService.resolveBrandByHost(host);
+    // SPEC-ASSETS: an uploaded logo is a same-origin path. Pre-auth pages
+    // keep https links only, so send it absolute on the tenant's own host.
+    if (brand && brand.isCustom) brand = brandService.withAbsoluteLogos(brand, brandService.originForHost(host));
     res.set('Cache-Control', 'public, max-age=300');
     res.json({ brand });
   } catch (error) {
@@ -205,7 +334,7 @@ const resolveTenant = async (req, res) => {
     // unresolved and the frontend shows its neutral "not available" page.
     if (orgId && !(await brandService.isWhiteLabelEntitled(orgId, { strict: true }))) orgId = null;
     const brand = orgId
-      ? (await brandService.getBrandForOrg(orgId)).brand
+      ? brandService.withAbsoluteLogos((await brandService.getBrandForOrg(orgId)).brand, brandService.originForHost(host))
       : await brandService.getPlatformBrand();
     res.set('Cache-Control', 'public, max-age=300');
     res.json({ orgId: orgId ? String(orgId) : null, brand });
@@ -267,6 +396,8 @@ const adminUpdateBrandConfig = async (req, res) => {
     if (organizationId) {
       const urlError = await _customDomainUrlError(validated.patch, organizationId);
       if (urlError) return res.status(urlError.status).json({ error: urlError.error });
+      const pathError = await brandLogoService.brandPathError(validated.patch, organizationId);
+      if (pathError) return res.status(pathError.status).json({ error: pathError.error });
     }
 
     const doc = await brandService.updateBrand(organizationId, validated.patch);
@@ -311,6 +442,7 @@ const adminUpdateBrandConfig = async (req, res) => {
 module.exports = {
   getOrgBrand,
   updateOrgBrand,
+  uploadOrgBrandLogo,
   getTenantBrand,
   resolveTenant,
   adminListBrandConfigs,

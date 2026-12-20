@@ -114,8 +114,10 @@ const lookupInvite = async (req, res) => {
       return res.status(404).json({ error: 'This invite is invalid or has expired' });
     }
     const userExists = !!(await User.exists({ email: invite.email }));
-    const brand = await inviteBrand(org._id);
     const appUrl = await inviteAppUrl(org._id);
+    // SPEC-ASSETS: an uploaded logo is a same-origin path; the invite page
+    // keeps https links only, so it gets the absolute URL on the org's host.
+    const brand = require('../services/brandService').withAbsoluteLogos(await inviteBrand(org._id), appUrl || null);
 
     res.json({
       email: invite.email,

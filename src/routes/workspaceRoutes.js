@@ -54,7 +54,7 @@ const autocompleteLimiter = rateLimit({
 // excluded from the global per-user bucket (apiRateLimit skip), which the
 // writer's own autosaves share, and metered here per user instead. 120 a
 // minute is six visible tabs; a JSON 429 with Retry-After past that.
-const { makeHandler: rateLimitedHandler } = require('../middleware/apiRateLimit');
+const { makeHandler: rateLimitedHandler, buildReportImportLimiter } = require('../middleware/apiRateLimit');
 const perUserLimiter = (max) => rateLimit({
   windowMs: 60 * 1000,
   max,
@@ -313,8 +313,22 @@ router.post('/:workspaceNumber/report-designs/:designId/share/restore', rwr, rp(
 router.get('/:workspaceNumber/report-assets', rwr, rp('analysis', 'read'), reportAssetController.listAssets);
 router.post('/:workspaceNumber/report-assets', rwr, rp('analysis', 'use'), reportAssetController.uploadBody, reportAssetController.uploadAsset);
 router.post('/:workspaceNumber/report-assets/figma', rwr, rp('analysis', 'use'), reportAssetController.importFigma);
+// Dec 20: library folders (an image moves with PATCH :assetId { folderId }).
+// Registered before the :assetId routes so "folders" is never read as an id.
+router.get('/:workspaceNumber/report-assets/folders', rwr, rp('analysis', 'read'), reportAssetController.listFolders);
+router.post('/:workspaceNumber/report-assets/folders', rwr, rp('analysis', 'use'), reportAssetController.createFolder);
+router.patch('/:workspaceNumber/report-assets/folders/:folderId', rwr, rp('analysis', 'use'), reportAssetController.renameFolder);
+router.delete('/:workspaceNumber/report-assets/folders/:folderId', rwr, rp('analysis', 'use'), reportAssetController.deleteFolder);
 // Wave 2: "Remove from library" hides the image (reports that use it keep it).
 router.delete('/:workspaceNumber/report-assets/:assetId', rwr, rp('analysis', 'use'), reportAssetController.removeAsset);
+// Dec 20 (SPEC-ASSETS): rename a library image; import a PDF (each page a
+// stored image) or a Word file (blocks + images, stores nothing). The
+// imports have their own per-user limiter and raw parsers on their routes
+// only, after the gates.
+router.patch('/:workspaceNumber/report-assets/:assetId', rwr, rp('analysis', 'use'), reportAssetController.renameAsset);
+const reportImportLimiter = buildReportImportLimiter();
+router.post('/:workspaceNumber/report-assets/import/pdf', reportImportLimiter, rwr, rp('analysis', 'use'), reportAssetController.pdfBody, reportAssetController.importPdf);
+router.post('/:workspaceNumber/report-assets/import/docx', reportImportLimiter, rwr, rp('analysis', 'use'), reportAssetController.docxBody, reportAssetController.importDocx);
 
 // Agency templates (Report Builder v2): org-wide layouts reached through any
 // workspace of the org (the org is the live req.workspace.organizationId).

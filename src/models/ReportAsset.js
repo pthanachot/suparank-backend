@@ -16,7 +16,15 @@ const mongoose = require('mongoose');
  *                  reports or an agency template still used it: it then
  *                  belongs to the org and goes with deleteOrgData
  *   organizationId the workspace's org at upload, or null (personal)
- *   kind           'upload' | 'figma'
+ *   kind           'upload' | 'figma' (library images), and Dec 20:
+ *                  'page'  a PDF page stored by an import (never listed,
+ *                          not in the 200 listed cap, still in the 1000
+ *                          stored and 300 MB caps; stored with hiddenAt
+ *                          set, so the purge removes it an hour after the
+ *                          import when no report uses it)
+ *                  'brand' an org brand logo (workspaceId null,
+ *                          organizationId set, never listed, never purged,
+ *                          at most 20 per org: brandLogoService)
  *   mime           'image/png' | 'image/jpeg' | 'image/webp' (checked
  *                  against the file's magic bytes)
  *   bytes          the file (at most 5 MB)
@@ -31,6 +39,11 @@ const mongoose = require('mongoose');
  *                  reports, PDFs and client links that use it keep showing
  *                  it through the public route. Wave 3: an image nothing
  *                  uses is deleted instead of hidden.
+ *   folderId       Dec 20: the library folder (ReportAssetFolder of the same
+ *                  workspace) the image is filed in, else null (the top of
+ *                  the library). Deleting the folder sets it back to null;
+ *                  so does moving the image to the org when its workspace
+ *                  is deleted (keepReferencedAssets).
  *
  * Caps (reportAssetService): 5 MB per asset, 200 listed per workspace,
  * 1000 stored and 300 MB stored per workspace (hidden ones included).
@@ -49,7 +62,7 @@ const reportAssetSchema = new mongoose.Schema(
       default: null,
       index: true,
     },
-    kind: { type: String, enum: ['upload', 'figma'], required: true },
+    kind: { type: String, enum: ['upload', 'figma', 'page', 'brand'], required: true },
     mime: { type: String, enum: ['image/png', 'image/jpeg', 'image/webp'], required: true },
     bytes: { type: Buffer, required: true },
     size: { type: Number, required: true },
@@ -66,6 +79,11 @@ const reportAssetSchema = new mongoose.Schema(
       default: null,
     },
     hiddenAt: { type: Date, default: null },
+    folderId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ReportAssetFolder',
+      default: null,
+    },
   },
   { timestamps: { createdAt: true, updatedAt: false } }
 );

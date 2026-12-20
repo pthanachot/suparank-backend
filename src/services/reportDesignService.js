@@ -39,7 +39,8 @@ const WIDGET_SPECS = SPEC.widgets;
  * EDITOR_SCHEMA, from the same spec file). 2 = the canvas upgrade, 3 =
  * Client Reports v3 (params, recipe, page art, report images, 5 fonts),
  * 4 = the Dec 19 design elements (shape text, icon, link and fit; typed and
- * ring KPIs; see V4_PROPS).
+ * ring KPIs; see V4_PROPS), 5 = report assets (the client logo in params and
+ * on images, typed tables; see V5_PROPS and usesV5Features).
  */
 const EDITOR_SCHEMA = SPEC.editorSchema;
 
@@ -275,7 +276,10 @@ function sanitizePageBackgroundImage(v) {
  * maxGoals; target stored as given. fields: same loop (a plain object whose
  * key matches fieldKeyPattern; first valid entry per key; stop at
  * maxFields); label / value strings sliced, else "". Key orders: client,
- * preparedFor, goals, fields / metric, target / key, label, value.
+ * preparedFor, goals, fields, clientLogo? / metric, target / key, label, value.
+ * Editor schema 5: clientLogo (the report's client logo, a ReportAsset id)
+ * is kept only when it matches assetIdPattern exactly (not trimmed), placed
+ * LAST and omitted otherwise; a client logo alone keeps the params.
  */
 function sanitizeParams(v) {
   if (!_isPlainObject(v)) return null;
@@ -310,8 +314,11 @@ function sanitizeParams(v) {
     });
   }
 
-  if (client === '' && preparedFor === '' && goals.length === 0 && fields.length === 0) return null;
-  return { client, preparedFor, goals, fields };
+  const clientLogo = isAssetId(v.clientLogo) ? v.clientLogo : null;
+  if (client === '' && preparedFor === '' && goals.length === 0 && fields.length === 0 && clientLogo === null) return null;
+  const out = { client, preparedFor, goals, fields };
+  if (clientLogo !== null) out.clientLogo = clientLogo;
+  return out;
 }
 
 /**
@@ -378,6 +385,9 @@ function _dropLoneGroupIds(blocks) {
  *  10. doc.params via sanitizeParams
  *  11. doc.recipe via sanitizeRecipe
  *  12. doc.showComparisons only when === false (the key is omitted otherwise)
+ * Editor schema 5 (no new rule, the spec drives it): image.source takes
+ * "clientLogo"; table gains source (dataset | typed) and typedRows (text);
+ * params.clientLogo via sanitizeParams (rule 10).
  * Doc key order: schemaVersion, format, theme, pages, showComparisons?, params?, recipe?
  */
 function sanitizeDoc(input) {
@@ -460,6 +470,11 @@ function sanitizeDoc(input) {
  * (the note shown with this doc) names it. A draft or an unused target
  * never reaches a client link. The params key is omitted when nothing is
  * left (rule 10 would omit it too).
+ * Editor schema 5: the client logo (params.clientLogo) stays only when a
+ * VISIBLE image block shows it (source "clientLogo"). A table's typedRows
+ * crosses only on a typed table (source "typed"): rows an agency typed and
+ * then switched away from are not on the client's pages, so the prop is
+ * blanked to "" (its default, so rendering does not change).
  */
 function publicDoc(doc, opts = {}) {
   const { recipe: _recipe, params, ...rest } = doc;
@@ -481,11 +496,23 @@ function publicDoc(doc, opts = {}) {
     const tokens = _tokenKeys(out.pages, opts && typeof opts.note === 'string' ? opts.note : '');
     const goals = params.goals.filter((g) => metrics.has(g.metric)).map((g) => ({ ...g }));
     const fields = params.fields.filter((f) => tokens.has(f.key)).map((f) => ({ key: f.key, label: '', value: f.value }));
-    if (params.client !== '' || params.preparedFor !== '' || goals.length > 0 || fields.length > 0) {
+    const clientLogo = isAssetId(params.clientLogo) && _showsClientLogo(out.pages) ? params.clientLogo : null;
+    if (params.client !== '' || params.preparedFor !== '' || goals.length > 0 || fields.length > 0 || clientLogo !== null) {
       out.params = { client: params.client, preparedFor: params.preparedFor, goals, fields };
+      if (clientLogo !== null) out.params.clientLogo = clientLogo;
     }
   }
   return out;
+}
+
+/** Editor schema 5: a block of `pages` (visible ones, publicDoc) is an image showing the client logo. */
+function _showsClientLogo(pages) {
+  return pages.some((p) => p.blocks.some((b) => b.type === 'image' && b.props && b.props.source === 'clientLogo'));
+}
+
+/** Editor schema 5: a table showing the rows the agency typed (not the workspace's data). */
+function isTypedTable(b) {
+  return _isPlainObject(b) && b.type === 'table' && _isPlainObject(b.props) && b.props.source === 'typed';
 }
 
 // The props of each widget type that hold metric keys (spec valuesFrom "metrics").
@@ -540,6 +567,10 @@ function _publicBlock(b) {
   const out = { ...b };
   delete out.name;
   delete out.groupId;
+  // Editor schema 5: typed rows reach a client only on a typed table.
+  if (b.type === 'table' && _isPlainObject(b.props) && !isTypedTable(b) && typeof b.props.typedRows === 'string' && b.props.typedRows !== '') {
+    out.props = { ...b.props, typedRows: '' };
+  }
   return out;
 }
 
@@ -549,6 +580,9 @@ function _publicBlock(b) {
  * goals) are cleared, so one client's name and targets never reach every
  * report made from the template; the user fields stay (they are meant to
  * reach linked reports). The params key is omitted when no field is left.
+ * Editor schema 5: the client logo (params.clientLogo) is per client too,
+ * so it is cleared as well (the rebuilt params leave it out). Image blocks
+ * that show the client logo stay: each report fills them with its own.
  * Returns a new doc.
  */
 function docForTemplate(doc) {
@@ -606,8 +640,9 @@ function publicSignature(doc, opts = {}) {
   for (const p of pub.pages) for (const b of p.blocks) delete b.locked;
   // Editor schema 4: hashed without the element props that hold their
   // defaults (preElementsDoc), so a monthly email approved before the
-  // elements deployed still matches the same report after it.
-  return docSignature(preElementsDoc(pub));
+  // elements deployed still matches the same report after it. Editor
+  // schema 5: the same for the typed-table props (preV5Doc).
+  return docSignature(preElementsDoc(preV5Doc(pub)));
 }
 
 // ─── Canvas upgrade: outdated editors and pre-upgrade signatures ──
@@ -755,11 +790,86 @@ function preElementsBlock(b) {
 
 /** preElementsBlock on every block of a doc (a new object; `doc` is not mutated). */
 function preElementsDoc(doc) {
+  return _mapBlocks(doc, preElementsBlock);
+}
+
+/** `fn` on every block of a doc (a new object; `doc` is not mutated). Anything that is not a doc is returned as is. */
+function _mapBlocks(doc, fn) {
   if (!_isPlainObject(doc) || !Array.isArray(doc.pages)) return doc;
   return {
     ...doc,
-    pages: doc.pages.map((p) => (_isPlainObject(p) && Array.isArray(p.blocks) ? { ...p, blocks: p.blocks.map(preElementsBlock) } : p)),
+    pages: doc.pages.map((p) => (_isPlainObject(p) && Array.isArray(p.blocks) ? { ...p, blocks: p.blocks.map(fn) } : p)),
   };
+}
+
+// ─── Editor schema 5: client logo and typed tables ──────────────
+
+/**
+ * Props editor schema 5 appended to existing widgets: the table's source
+ * ("dataset" | "typed") and typedRows (the rows the agency typed or
+ * imported, TSV). An editor from before schema 5 drops them, so every
+ * write it sends carries their defaults. The image widget only gained a
+ * value ("clientLogo" in its source enum), no prop.
+ */
+const V5_PROPS = {
+  table: ['source', 'typedRows'],
+};
+
+/**
+ * True when a SANITIZED doc uses anything an editor from before schema 5
+ * drops on its next save: an image showing the client logo (source
+ * "clientLogo"; an older spec resets it to the brand logo), a table off
+ * its V5 defaults (a typed table, or typed rows kept on a table switched
+ * back to the workspace's data), or a client logo in the report's params
+ * (doc.params.clientLogo). Hidden blocks count. A missing prop counts as
+ * its default.
+ */
+function usesV5Features(doc) {
+  if (!_isPlainObject(doc)) return false;
+  if (_isPlainObject(doc.params) && isAssetId(doc.params.clientLogo)) return true;
+  for (const p of Array.isArray(doc.pages) ? doc.pages : []) {
+    for (const b of _isPlainObject(p) && Array.isArray(p.blocks) ? p.blocks : []) {
+      if (!_isPlainObject(b) || !_isPlainObject(b.props)) continue;
+      if (b.type === 'image' && b.props.source === 'clientLogo') return true;
+      const keys = V5_PROPS[b.type];
+      if (!keys) continue;
+      const specProps = WIDGET_SPECS[b.type].props;
+      for (const key of keys) {
+        const v = b.props[key];
+        if (v !== undefined && v !== specProps[key].default) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * A block as the sanitizer wrote it before editor schema 5: the V5_PROPS
+ * removed where they hold their defaults (a new object when anything goes;
+ * `b` is not mutated). Signatures stored before schema 5 deployed (a monthly
+ * email's approval binding, a template link's sync and block signatures)
+ * were taken over tables without those props, so the same layout must hash
+ * the same after the deploy. A typed table keeps its props, so it never
+ * matches an old signature, and should not. Applied BEFORE preElementsBlock
+ * (schema 4 signatures carry the element props, schema 3 ones neither).
+ */
+function preV5Block(b) {
+  const keys = _isPlainObject(b) ? V5_PROPS[b.type] : null;
+  if (!keys || !_isPlainObject(b.props)) return b;
+  const specProps = WIDGET_SPECS[b.type].props;
+  let props = null;
+  for (const key of keys) {
+    if (_hasOwn(b.props, key) && b.props[key] === specProps[key].default) {
+      if (!props) props = { ...b.props };
+      delete props[key];
+    }
+  }
+  return props ? { ...b, props } : b;
+}
+
+/** preV5Block on every block of a doc (a new object; `doc` is not mutated). */
+function preV5Doc(doc) {
+  return _mapBlocks(doc, preV5Block);
 }
 
 /**
@@ -797,7 +907,10 @@ function writerKeepsCanvas(rawDoc, editorSchema) {
  *  - level < 4: refused when the clean write uses no Dec 19 element prop
  *    while the stored doc uses one (usesV4Features: shape text, icons,
  *    links and hug fit, typed and ring KPIs; an editor before schema 4 can
- *    produce none).
+ *    produce none);
+ *  - level < 5: refused when the clean write uses no schema 5 feature while
+ *    the stored doc uses one (usesV5Features: a client logo in params or on
+ *    an image, a typed table; an editor before schema 5 can produce none).
  * A writer at EDITOR_SCHEMA or above is never refused. A design or template
  * without those features stays writable by older editors (a schema 3 tab
  * keeps saving a report that has no Dec 19 element).
@@ -811,6 +924,7 @@ function isOutdatedEditorWrite(storedDoc, rawDoc, cleanDoc, editorSchema) {
   if (level < 2 && !usesCanvasFeatures(cleanDoc) && usesCanvasFeatures(stored)) return true;
   if (level < 3 && !usesV3Features(cleanDoc) && usesV3Features(stored)) return true;
   if (level < 4 && !usesV4Features(cleanDoc) && usesV4Features(stored)) return true;
+  if (level < 5 && !usesV5Features(cleanDoc) && usesV5Features(stored)) return true;
   return false;
 }
 
@@ -987,11 +1101,14 @@ function hasLocalEdits(d) {
   if (!d || typeof d.orgTemplateDocSig !== 'string') return true;
   const sig = d.orgTemplateDocSig;
   if (layoutSignature(d.doc) === sig || docSignature(d.doc) === sig) return false;
-  // Pre-upgrade forms: before the canvas upgrade (preCanvasDoc) and before
-  // the Dec 19 design elements (preElementsDoc, editor schema 4).
+  // Pre-upgrade forms, newest first: before editor schema 5 (preV5Doc: the
+  // typed-table props at their defaults), before the Dec 19 design elements
+  // (preElementsDoc, editor schema 4) and before the canvas upgrade
+  // (preCanvasDoc). Each older form strips the newer props too.
   const clean = sanitizeDoc(d.doc);
-  const pre = preElementsDoc(clean);
-  return ![pre, preCanvasDoc(clean), preCanvasDoc(pre)].some((x) => layoutSignature(x) === sig);
+  const v4 = preV5Doc(clean);
+  const pre = preElementsDoc(v4);
+  return ![clean, v4, pre, preCanvasDoc(v4), preCanvasDoc(pre)].some((x) => layoutSignature(x) === sig);
 }
 
 /** The API `orgTemplate` link: { id, docVersion, localEdits? } or null. */
@@ -1587,8 +1704,15 @@ function mergeKeepLocal(templateDoc, designDoc, baseBlockIds = null, baseSigs = 
       return tb;
     }
     // A signature recorded before the Dec 19 design elements deployed was
-    // taken without their default props (preElementsBlock): unchanged since.
-    const sameAsBase = (block, sig) => sig === baseSig || docSignature(preElementsBlock(block)) === baseSig;
+    // taken without their default props (preElementsBlock), and one recorded
+    // before editor schema 5 without the typed-table props (preV5Block):
+    // unchanged since. A block type gains props in one schema only, so the
+    // two forms never need combining beyond this.
+    const sameAsBase = (block, sig) => {
+      if (sig === baseSig) return true;
+      const v4 = preV5Block(block);
+      return (v4 !== block && docSignature(v4) === baseSig) || docSignature(preElementsBlock(v4)) === baseSig;
+    };
     if (sameAsBase(db, designSig)) return tb;
     if (!keepLocal) {
       replacedEditIds.push(tb.id);
@@ -1648,7 +1772,8 @@ function mergeKeepLocal(templateDoc, designDoc, baseBlockIds = null, baseSigs = 
 /**
  * Client Reports v3: the template's format, theme and `pages`, with the
  * DESIGN's own params (per-report values: client name, prepared for, goals,
- * field values) and recipe, in both keepLocal modes. A template field whose
+ * field values and, schema 5, the client logo) and recipe, in both keepLocal
+ * modes. A template field whose
  * key the design does not have yet is appended with the template's label
  * and value, so a field added to the template reaches its linked reports
  * (the caller's sanitizeDoc caps the list at maxFields). Both docs are
@@ -1670,6 +1795,8 @@ function _mergedDoc(templateDoc, designDoc, pages) {
       goals: own ? own.goals.map((g) => ({ ...g })) : [],
       fields: [...ownFields, ...added].map((f) => ({ ...f })),
     };
+    // Editor schema 5: the client logo is the report's own (a template never stores one).
+    if (own && isAssetId(own.clientLogo)) doc.params.clientLogo = own.clientLogo;
   }
   if (designDoc.recipe) doc.recipe = { ...designDoc.recipe, sections: [...designDoc.recipe.sections] };
   return doc;
@@ -1687,7 +1814,10 @@ function _mergedDoc(templateDoc, designDoc, pages) {
  *    value for the same key (a string; else the template's stays), then the
  *    input's other keys appended (label and value as sent). The input's
  *    entries count when a plain object whose key matches fieldKeyPattern,
- *    the first per key.
+ *    the first per key;
+ *  - clientLogo (editor schema 5): the input's, when it is a string (rule
+ *    10 keeps it only when it is an asset id). Never the template's: a
+ *    template never stores a client logo.
  * Returns raw params for sanitizeDoc (rule 10 slices, caps and omits).
  */
 function paramsFromTemplate(templateParams, input) {
@@ -1707,12 +1837,14 @@ function paramsFromTemplate(templateParams, input) {
   }
   const inputGoals = sanitizeParams({ goals: input.goals });
   const goals = inputGoals && inputGoals.goals.length > 0 ? inputGoals.goals : tp ? tp.goals : [];
-  return {
+  const out = {
     client: typeof input.client === 'string' ? input.client : '',
     preparedFor: typeof input.preparedFor === 'string' ? input.preparedFor : '',
     goals: goals.map((g) => ({ ...g })),
     fields,
   };
+  if (typeof input.clientLogo === 'string') out.clientLogo = input.clientLogo;
+  return out;
 }
 
 /**
@@ -2434,6 +2566,12 @@ module.exports = {
   usesV4Features,
   preElementsBlock,
   preElementsDoc,
+  // Editor schema 5 (report assets): client logo, typed tables, the guard's v5 rule.
+  V5_PROPS,
+  usesV5Features,
+  preV5Block,
+  preV5Doc,
+  isTypedTable,
   writerLevel,
   sanitizePageBackgroundImage,
   sanitizeParams,

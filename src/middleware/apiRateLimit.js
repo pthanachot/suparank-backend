@@ -271,6 +271,32 @@ function buildReportAssetLimiter() {
   });
 }
 
+const REPORT_IMPORT_MAX = PROD ? 20 : 500;
+const REPORT_IMPORT_WINDOW_MS = 10 * 60 * 1000;
+
+/**
+ * Own per-user limiter for the report import routes (Dec 20, SPEC-ASSETS:
+ * POST report-assets/import/pdf and /docx). A PDF import runs a Chrome for
+ * up to 100 s and a Word import unpacks up to 15 MB, so each user gets 20
+ * imports per 10 minutes on top of the general bucket (which still counts
+ * them). Keyed by the signed-in user (authenticateToken runs at the router
+ * mount), else the client IP. A JSON 429 with Retry-After past it.
+ */
+function buildReportImportLimiter({ max = REPORT_IMPORT_MAX, windowMs = REPORT_IMPORT_WINDOW_MS } = {}) {
+  return rateLimit({
+    windowMs,
+    max,
+    keyGenerator: (req) => {
+      const key = req.user?.userId ? `rimport:u:${req.user.userId}` : `rimport:ip:${req.ip || req.socket?.remoteAddress || 'unknown'}`;
+      req._rateLimitKey = key;
+      return key;
+    },
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: makeHandler(windowMs, 'report-import'),
+  });
+}
+
 const NEWSLETTER_TRACKING_MAX = 300;
 const NEWSLETTER_TRACKING_WINDOW_MS = 60 * 1000;
 
@@ -422,6 +448,9 @@ module.exports = {
   buildImageLimiter,
   buildReportAssetLimiter,
   REPORT_ASSET_ROUTE_PREFIX,
+  buildReportImportLimiter,
+  REPORT_IMPORT_MAX,
+  REPORT_IMPORT_WINDOW_MS,
   buildNewsletterTrackingLimiter,
   buildTenantLookupLimiter,
   TENANT_LOOKUP_MAX,

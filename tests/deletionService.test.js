@@ -40,6 +40,8 @@ const DELETE_MODELS = {
   ReportDesign: require('../src/models/ReportDesign'),
   // Client Reports v3: report images (uploads, Figma frames)
   ReportAsset: require('../src/models/ReportAsset'),
+  // Dec 20: the report image library's folders
+  ReportAssetFolder: require('../src/models/ReportAssetFolder'),
   // Report Builder v2 monthly email
   ReportSchedule: require('../src/models/ReportSchedule'),
   ReportDelivery: require('../src/models/ReportDelivery'),
@@ -229,6 +231,9 @@ describe('deleteWorkspaceData', () => {
     // Wave 3 (CR3-4 / INT-3): images other reports use move to the org FIRST.
     assert.deepEqual(calls.keepAssets, ['ws1']);
     assert.ok(n.indexOf('keepReferencedAssets') < n.indexOf('ReportAsset'), 'kept before the delete');
+    // Dec 20: the library's folders go with the workspace, after the images were kept.
+    assert.deepEqual(filterFor('ReportAssetFolder'), { workspaceId: 'ws1' });
+    assert.ok(n.indexOf('keepReferencedAssets') < n.indexOf('ReportAssetFolder'));
     // Report Builder v2 monthly email: contacts, sends and unsubscribes go too
     for (const name of ['ReportSchedule', 'ReportDelivery', 'ReportEmailSuppression']) {
       assert.deepEqual(filterFor(name), { workspaceId: 'ws1' }, `${name} erased with the workspace`);

@@ -291,12 +291,13 @@ function sessionVoicePayload(brandVoice, avatar) {
   if (useWords.length) rules.useWords = useWords;
   if (avoidWords.length) rules.avoidWords = avoidWords;
   const overrides = writer && writer.toneOverrides && typeof writer.toneOverrides === 'object' ? writer.toneOverrides : {};
-  for (const k of ['formality', 'warmth', 'humor']) {
+  // UX pass (issue 24): technicality is an avatar override too, like the
+  // other three sliders. The writer's value wins over the voice's.
+  for (const k of ['formality', 'warmth', 'humor', 'technicality']) {
     const o = sliderValue(overrides[k]);
     const v = o !== null ? o : (settings ? settings[k] : null);
-    if (v !== null) rules[k] = v;
+    if (v !== null && v !== undefined) rules[k] = v;
   }
-  if (settings) rules.technicality = settings.technicality;
   const voiceName = voice ? cleanName(voice.name) : '';
   const avatarName = writer ? cleanName(writer.name) : '';
   if (voiceName) rules.voiceName = voiceName;

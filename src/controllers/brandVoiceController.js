@@ -47,7 +47,7 @@ function enforcedVoice(found) {
 const {
   checkVoiceOutput, buildRepairPrompt, pronounBan, ownWordsKeptLine, tidyVocabulary,
 } = require('../services/voiceOutputCheck');
-const { workspaceTopic, genericTextFor, sampleRequestFor } = require('../services/workspaceTopic');
+const { workspaceTopic, chosenAvatarTopic, genericTextFor, sampleRequestFor, MAX_TOPIC_CHARS } = require('../services/workspaceTopic');
 // Round 4 (M5, M8): the client's facts a test rewrite must keep.
 const { missingFacts, factsOf, factsRepairLine } = require('../services/voiceFactsCheck');
 // Round 3 (7.3a): draft a voice from a URL (SSRF guarded) or pasted text.
@@ -331,6 +331,10 @@ function normalizeVoiceSettings(input, base) {
 const AVATAR_PLAIN_FIELDS = ['emoji', 'avatarIconId', 'role', 'experience', 'tagline', 'traits',
   'writingQuirks', 'openingStyle', 'sample', 'background'];
 
+// The avatar's tone overrides: the brand voice's four sliders, same 0 to 100
+// scale (UX pass, issue 24: technicality joined the other three).
+const TONE_OVERRIDE_KEYS = ['formality', 'warmth', 'humor', 'technicality'];
+
 /**
  * The avatar fields in `body`, checked and tidied: name and vocabulary by D7,
  * tone overrides rounded to whole numbers. `perspective` is the active
@@ -365,7 +369,7 @@ function normalizeAvatarFields(body, { perspective, voiceName, current } = {}) {
   if (body.toneOverrides !== undefined) {
     const saved = current?.toneOverrides || {};
     const tone = {};
-    for (const key of ['formality', 'warmth', 'humor']) {
+    for (const key of TONE_OVERRIDE_KEYS) {
       const v = body.toneOverrides[key] !== undefined ? body.toneOverrides[key] : saved[key];
       tone[key] = typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : null;
     }
@@ -429,7 +433,7 @@ function validateAvatarInput(body) {
     if (typeof t !== 'object' || t === null || Array.isArray(t)) {
       return 'toneOverrides must be an object';
     }
-    for (const k of ['formality', 'warmth', 'humor']) {
+    for (const k of TONE_OVERRIDE_KEYS) {
       const n = t[k];
       if (n !== undefined && n !== null) {
         if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > 100) {
@@ -1253,6 +1257,26 @@ async function findPageVoice(workspaceId) {
   return voice && isDormantDefault(voice) ? { ...voice, active: false } : voice;
 }
 
+/**
+ * UX pass (integration): concurrent first visits (two tabs, the page's two
+ * reads, or React's dev double effect) each saw no voice and each created a
+ * "Default", so the list showed two. One create per workspace at a time; a
+ * caller that waited gets the voice the first one made.
+ */
+const defaultVoiceInFlight = new Map();
+function ensureDefaultVoice(workspaceId, create) {
+  const key = String(workspaceId);
+  if (defaultVoiceInFlight.has(key)) return defaultVoiceInFlight.get(key);
+  const p = (async () => {
+    const existing = await BrandVoice.findOne({ workspace: workspaceId }).lean();
+    if (existing) return { voice: existing, created: false };
+    const made = await create();
+    return { voice: made.toObject(), created: true };
+  })().finally(() => defaultVoiceInFlight.delete(key));
+  defaultVoiceInFlight.set(key, p);
+  return p;
+}
+
 const getBrandVoice = async (req, res) => {
   try {
     const workspace = req.workspace;
@@ -1267,7 +1291,7 @@ const getBrandVoice = async (req, res) => {
       const content = generateBrandVoiceMarkdown(settings);
       const b2Key = `brand-voice/${workspace._id}/brand_voice.md`;
 
-      brandVoice = await BrandVoice.create({
+      const ensured = await ensureDefaultVoice(workspace._id, () => BrandVoice.create({
         workspace: workspace._id,
         createdBy: req.user.userId,
         name: 'Default',
@@ -1276,11 +1300,11 @@ const getBrandVoice = async (req, res) => {
         content,
         b2Key,
         filename: 'brand_voice.md',
-      });
-      brandVoice = brandVoice.toObject();
+      }));
+      brandVoice = ensured.voice;
 
       // Fire-and-forget B2 upload
-      uploadBuffer(Buffer.from(content, 'utf-8'), 'text/markdown', b2Key).catch(() => {});
+      if (ensured.created) uploadBuffer(Buffer.from(content, 'utf-8'), 'text/markdown', b2Key).catch(() => {});
     }
 
     res.json({ brandVoice });
@@ -1399,23 +1423,19 @@ const saveBrandVoice = async (req, res) => {
       console.error(`[saveBrandVoice] B2 upload failed (saving anyway): ${uploadErr.message}`);
     }
 
-    // A save is a choice: from now on this voice may steer the editor's AI.
-    // It goes into use when no voice in the workspace is (a dormant Default
-    // does not count, and the lookup switches it off), so the first save of a
-    // new workspace's Default turns it on. A voice that is on stays on.
-    // Round 3 (M7): a voice someone switched OFF stays off when saved. Only
-    // its switch turns it back on.
+    // A save is a choice (chosenAt): the voice may now stand in when the voice
+    // in use is deleted, and a writer avatar may fall back to it. UX pass
+    // (2026-12-20, issue 4): a save NEVER changes the on/off state. The "Use in
+    // editor" switch (toggleBrandVoice) is the only on/off control, so a voice
+    // that is off stays off when saved, and one that is on stays on.
     updateFields.chosenAt = new Date();
-    if (!brandVoice.active && !brandVoice.switchedOffAt && !(await findActiveVoice(workspace._id))) {
-      updateFields.active = true;
-    }
 
     // Written only if the stored copy is still the one checked above: a save
     // from another tab that landed in between gets the same 409. Every save
     // moves the revision on.
     const loadedRevision = brandVoice.revision || 0;
     updateFields.revision = loadedRevision + 1;
-    let saved = await BrandVoice.findOneAndUpdate(
+    const saved = await BrandVoice.findOneAndUpdate(
       { _id: brandVoice._id, workspace: workspace._id, ...revisionFilter(loadedRevision) },
       { $set: updateFields },
       { new: true, runValidators: true },
@@ -1425,24 +1445,6 @@ const saveBrandVoice = async (req, res) => {
       if (!current) return res.status(404).json({ error: 'Brand voice not found' });
       return sendVoiceChanged(res, current);
     }
-    // Round 3 trace (D13): a first save turns its voice on only when no voice
-    // is on, but a switch can turn another voice on between that check and
-    // this write. A voice a save turned on gives way to any other voice that
-    // is on now (the toggle sweeps the other way), so two are never on.
-    if (updateFields.active) {
-      const others = await BrandVoice.find({ workspace: workspace._id, active: true, _id: { $ne: saved._id } })
-        .select('_id name active chosenAt settings imageStyle')
-        .lean();
-      if ((others || []).some((v) => !isDormantDefault(v))) {
-        const off = await BrandVoice.findOneAndUpdate(
-          { _id: saved._id, workspace: workspace._id },
-          { $set: { active: false } },
-          { new: true },
-        );
-        if (off) saved = off;
-      }
-    }
-
     console.log(`[saveBrandVoice] DB save took ${Date.now() - t0}ms`);
     // The full saved voice (name, settings as stored after D7 tidying,
     // imageStyle, active, guide content, updatedAt): the form loads THIS after
@@ -1904,10 +1906,16 @@ const createAvatar = async (req, res) => {
     // Plan tier at creation time (no org counts as free).
     const createdOnPlan = (allowance.tier || 'free') === 'free' ? 'free' : 'paid';
 
+    // UX pass (issue 23): a new avatar starts with "Use in editor" OFF. The
+    // page asks "Use <name> in the editor now?" after the first save; only a
+    // create that says active: true (that answer) starts it on.
+    const startOn = req.body.active === true;
     const avatarData = {
       workspace: workspace._id,
       createdBy: req.user.userId,
       ...fields.values,
+      active: startOn,
+      ...(startOn ? { activatedAt: new Date() } : {}),
       createdOnPlan,
     };
 
@@ -2005,7 +2013,7 @@ function hasPersonaContent(avatar) {
     || text(avatar.writingQuirks) || text(avatar.openingStyle) || text(avatar.sample)
     || text(avatar.background) || list(avatar.traits)
     || list(vocab.uses) || list(vocab.avoids)
-    || tone.formality != null || tone.warmth != null || tone.humor != null
+    || TONE_OVERRIDE_KEYS.some((k) => tone[k] != null)
     || (avatar.uploads || []).some(u => u && u.status === 'learned' && text(u.summary));
 }
 /**
@@ -2026,9 +2034,13 @@ function planAvatarPreviews(avatar, brandVoice, { force = false } = {}) {
   const hasPreviews = !!(avatar.generatedSample || avatar.generatedComparison);
 
   // Round 3: samples from before the topic rule (no previewTopic) are about
-  // project management, so the next save writes them again.
+  // project management, so the next save writes them again. UX pass (issue
+  // 26): so are samples about another topic than the writer's own (the user's
+  // topic, else its role or background), such as an old workspace article.
+  const ownTopic = chosenAvatarTopic(avatar);
+  const onTopic = !ownTopic || avatar.previewTopic === ownTopic.topic;
   if (!force && hasPreviews && !avatar.previewsStale && !avatar.previewsGenerating
-    && avatar.previewSourceHash === contextHash && avatar.previewTopic) {
+    && avatar.previewSourceHash === contextHash && avatar.previewTopic && onTopic) {
     return { status: 'unchanged' };
   }
 
@@ -2116,6 +2128,13 @@ const updateAvatar = async (req, res) => {
     // Decide about the samples before saving, so the answer can say it.
     // N1: { rewriteSamples: true } (the page's "Rewrite samples") writes them
     // again even when nothing that shapes them changed.
+    // UX pass (issue 26): the page's "Write samples" sends the chosen topic
+    // with rewriteSamples. Only then is previewTopic the user's pick (a plain
+    // save may echo the automatic topic back, which must not pin it).
+    if (req.body.rewriteSamples === true && typeof req.body.previewTopic === 'string') {
+      const picked = req.body.previewTopic.replace(/\s+/g, ' ').trim();
+      if ([...picked].length <= MAX_TOPIC_CHARS) avatar.previewTopicCustom = picked;
+    }
     const plan = planAvatarPreviews(avatar, brandVoice, { force: req.body.rewriteSamples === true });
     if (plan.status === 'generating') {
       avatar.previewsGenerating = true;
@@ -2142,6 +2161,11 @@ const updateAvatar = async (req, res) => {
       previewsStale: !!avatar.previewsStale,
     };
     if (uploadedKey) update.b2Key = uploadedKey;
+    // Issue 26 (D2): the picked topic must be stored, or the background write
+    // (which reads the saved doc) falls back to the role topic.
+    if (req.body.rewriteSamples === true && typeof avatar.previewTopicCustom === 'string') {
+      update.previewTopicCustom = avatar.previewTopicCustom;
+    }
     const saved = await Avatar.findOneAndUpdate(
       { _id: avatar._id, workspace: workspace._id, ...revisionFilter(loadedRevision) },
       { $set: update },
@@ -2169,6 +2193,79 @@ const updateAvatar = async (req, res) => {
     if (!res.headersSent && handleMongooseError(res, err)) return;
     console.error('updateAvatar error:', err.message);
     if (!res.headersSent) res.status(500).json({ error: 'Failed to update avatar' });
+  }
+};
+
+/* ── 6b. PATCH Avatar sample topic (UX pass, issue 26) ─────────────────── */
+
+/**
+ * PATCH …/avatars/:avatarId/preview-topic (or …/avatars/:avatarId) with
+ * { previewTopic } ('' or null = automatic: the writer's role or background,
+ * then the workspace's topic). The user's topic wins for the samples. A new
+ * topic writes the samples again by the usual rules: free, 10 an hour per
+ * avatar ('rate_limited' marks them out of date), none for an empty persona.
+ * It is not a persona edit, so the revision (two-tabs check) does not move.
+ * Answers { avatar, previewStatus, previewCost: 0 }.
+ */
+const setAvatarPreviewTopic = async (req, res) => {
+  try {
+    const workspace = req.workspace;
+
+    const { avatarId } = req.params;
+    if (!ensureValidObjectId(res, avatarId, 'avatar id')) return;
+
+    const body = req.body || {};
+    const raw = body.previewTopic !== undefined ? body.previewTopic : body.topic;
+    if (raw === undefined) {
+      return res.status(400).json({ error: 'previewTopic is required.' });
+    }
+    if (raw !== null && typeof raw !== 'string') {
+      return res.status(400).json({ error: 'previewTopic must be a string.' });
+    }
+    const topic = typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim() : '';
+    if ([...topic].length > MAX_TOPIC_CHARS) {
+      return res.status(400).json({ error: `Keep the topic to ${MAX_TOPIC_CHARS} characters or fewer.` });
+    }
+
+    const [avatar, found] = await Promise.all([
+      Avatar.findOne({ _id: avatarId, workspace: workspace._id }),
+      avatarVoiceOf(workspace._id),
+    ]);
+    if (!avatar) {
+      return res.status(404).json({ error: 'Avatar not found' });
+    }
+
+    const changed = (avatar.previewTopicCustom || '') !== topic;
+    avatar.previewTopicCustom = topic;
+    // Only a new topic (or an explicit rewrite) asks for samples.
+    const plan = changed || body.rewriteSamples === true
+      ? planAvatarPreviews(avatar, found ? found.voice : null, { force: true })
+      : { status: 'unchanged' };
+
+    const update = { previewTopicCustom: topic };
+    if (plan.status === 'generating') update.previewsGenerating = true;
+    else if (changed && plan.status === 'rate_limited') update.previewsStale = true;
+    const saved = await Avatar.findOneAndUpdate(
+      { _id: avatar._id, workspace: workspace._id },
+      { $set: update },
+      { new: true, runValidators: true },
+    );
+    if (!saved) {
+      return res.status(404).json({ error: 'Avatar not found' });
+    }
+
+    res.json({ avatar: saved, previewStatus: plan.status, previewCost: 0 });
+
+    if (plan.status !== 'generating') return;
+    await writeSamplesInBackground(saved, plan, workspace._id);
+  } catch (err) {
+    if (res.headersSent) {
+      console.error('setAvatarPreviewTopic error after the answer:', err.message);
+      return;
+    }
+    if (handleMongooseError(res, err)) return;
+    console.error('setAvatarPreviewTopic error:', err.message);
+    res.status(500).json({ error: 'Could not change the sample topic. Please try again.' });
   }
 };
 
@@ -2327,8 +2424,8 @@ const uploadAvatarFile = async (req, res) => {
 
     // Parse file content
     const { text, wordCount } = await parseFile(req.file.buffer, req.file.mimetype);
-    if (wordCount < 50) {
-      return res.status(400).json({ error: 'File must contain at least 50 words' });
+    if (wordCount < AVATAR_SAMPLE_MIN_WORDS) {
+      return res.status(400).json({ error: tooFewWordsMessage('file', wordCount) });
     }
 
     // Upload original file to B2
@@ -2579,11 +2676,133 @@ const deleteAvatarImage = async (req, res) => {
   }
 };
 
-/* ── 14. POST Import Google Doc URL ────────────────────────────────── */
+/* ── 14. POST Add an avatar writing sample: web page, Google Doc or text ─ */
 
 const GOOGLE_DOC_REGEX = /docs\.google\.com\/document\/d\/([a-zA-Z0-9_-]+)/;
 
-const importGoogleDoc = async (req, res) => {
+// UX pass (issue 25): avatar samples go in as Brand Voice drafts do (a web
+// page or pasted text) plus a Google Doc or a file, with ONE minimum for
+// every kind: the Brand Voice draft's 60 words.
+const AVATAR_SAMPLE_MIN_WORDS = draftSource.MIN_SOURCE_WORDS;
+const AVATAR_SAMPLE_MAX_CHARS = 20_000;
+const AVATAR_SAMPLE_NAME_MAX = 120;
+
+function sampleWordCount(text) {
+  return String(text || '').trim().split(/\s+/).filter(Boolean).length;
+}
+
+/** "This file has 42 words. Add at least 60 words." */
+function tooFewWordsMessage(what, words) {
+  return `This ${what} has ${words} ${words === 1 ? 'word' : 'words'}. Add at least ${AVATAR_SAMPLE_MIN_WORDS} words.`;
+}
+
+const SAMPLE_STYLE_PROMPT = `You are a writing style analyst. Analyze the writing sample provided by the user and extract the author's writing style. Focus on:
+1. Sentence structure patterns (short/long, simple/complex)
+2. Vocabulary preferences and register
+3. Tone and voice characteristics
+4. Opening/closing patterns
+5. Use of examples, analogies, or data
+6. Paragraph length tendencies
+7. Distinctive quirks or habits
+
+Describe the style only. Do not repeat facts, names, products, numbers or claims from the sample: the summary is used to write about other topics.
+
+Provide a concise style summary (max 200 words) that can be used to replicate this writing style. Only output the summary, nothing else.`;
+
+/**
+ * Learns a sample's style in the background (free, as before): one small
+ * /api/rewrite call, then the avatar's guide is written again. A failure
+ * marks the sample failed so the page never shows "Learning" forever.
+ */
+async function learnAvatarSample({ avatarId, workspaceId, userId, uploadId, text, source }) {
+  const t0 = Date.now();
+  try {
+    const response = await fetch(`${writingEngine.WRITING_ENGINE_URL}/api/rewrite`, {
+      method: 'POST',
+      headers: {
+        ...writingEngine.engineHeaders(),
+        ...(process.env.REWRITE_SECRET && { 'X-Rewrite-Secret': process.env.REWRITE_SECRET }),
+      },
+      body: JSON.stringify({ systemPrompt: SAMPLE_STYLE_PROMPT, userMessage: text, maxTokens: 1000 }),
+    });
+    if (!response.ok) throw new Error(`Rewrite API error (${response.status})`);
+    const fullText = await collectStreamText(response, {
+      action: 'voice_extraction',
+      workspaceId,
+      userId,
+      metadata: { avatarId, source },
+    });
+    await Avatar.findOneAndUpdate(
+      { _id: avatarId, 'uploads._id': uploadId },
+      { $set: { 'uploads.$.summary': fullText.trim(), 'uploads.$.status': 'learned' } },
+    );
+    const updatedAvatar = await Avatar.findById(avatarId);
+    if (updatedAvatar) {
+      updatedAvatar.content = generateAvatarMarkdown(updatedAvatar.toObject());
+      const mdKey = `brand-voice/${workspaceId}/avatars/${avatarId}/avatar.md`;
+      try {
+        await uploadBuffer(Buffer.from(updatedAvatar.content, 'utf-8'), 'text/markdown', mdKey);
+        updatedAvatar.b2Key = mdKey;
+      } catch (uploadErr) {
+        console.warn(`[brand-voice] avatar.md upload failed (sample still learned): ${uploadErr.message}`);
+      }
+      await updatedAvatar.save();
+    }
+    console.log(`[brand-voice] ${source} sample learned for upload ${uploadId} (${Date.now() - t0}ms)`);
+  } catch (err) {
+    console.error(`[brand-voice] ${source} sample learning failed for upload ${uploadId}:`, err.message);
+    await Avatar.findOneAndUpdate(
+      { _id: avatarId, 'uploads._id': uploadId },
+      { $set: { 'uploads.$.status': 'failed' } },
+    ).catch(() => {});
+  }
+}
+
+/** A public Google Doc's text, or { error } (a message the page shows). */
+async function readGoogleDocText(url) {
+  const match = url.match(GOOGLE_DOC_REGEX);
+  if (!match) return { error: 'Invalid Google Docs URL. Use a link like https://docs.google.com/document/d/...' };
+  const docId = match[1];
+  // A fixed Google host built from the id: no user-chosen address is fetched.
+  const exportUrl = `https://docs.google.com/document/d/${docId}/export?format=txt`;
+  const noAccess = 'Cannot access this Google Doc. Make sure sharing is set to "Anyone with the link".';
+  try {
+    const fetchRes = await fetch(exportUrl, { signal: AbortSignal.timeout(20_000) });
+    if (!fetchRes.ok) {
+      if (fetchRes.status === 404) return { error: 'Google Doc not found. Make sure the document exists.' };
+      if (fetchRes.status === 401 || fetchRes.status === 403) return { error: noAccess };
+      return { error: `Failed to fetch Google Doc (HTTP ${fetchRes.status})` };
+    }
+    // A private doc answers with a redirect to Google's sign-in page, which
+    // fetch follows to a 200 HTML page. That is not the document's text (a
+    // text export is never HTML).
+    let finalHost = '';
+    try {
+      finalHost = new URL(fetchRes.url || exportUrl).hostname;
+    } catch { /* unknown host: rely on the content type */ }
+    const contentType = fetchRes.headers.get('content-type') || '';
+    if (finalHost === 'accounts.google.com' || contentType.includes('text/html')) return { error: noAccess };
+    const text = (await fetchRes.text()).replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    return { text, name: `Google Doc (${docId.slice(0, 8)}…)` };
+  } catch {
+    return { error: 'Failed to fetch Google Doc. Check your URL and try again.' };
+  }
+}
+
+const AVATAR_PAGE_LIMIT_MESSAGE = `You can add ${DRAFT_FETCH_LIMIT} web pages an hour in this workspace. Try again later, or paste the text instead.`;
+
+/**
+ * POST …/avatars/:avatarId/import-url (and …/samples), body one of:
+ *  - { url } a Google Docs link: its text export, as before;
+ *  - { url } any other web page: read by the Brand Voice draft's reader
+ *    (voiceDraftSource.fetchReadableText: the same SSRF guard, redirects
+ *    re-checked, size and time caps) and held to the same page limit per
+ *    workspace per hour (429 DRAFT_FETCH_LIMIT);
+ *  - { text } pasted text.
+ * Every kind needs AVATAR_SAMPLE_MIN_WORDS words. Answers 201 { avatar };
+ * the style is learned in the background, free, as for a file.
+ */
+const importAvatarSample = async (req, res) => {
   try {
     const workspace = req.workspace;
 
@@ -2600,151 +2819,96 @@ const importGoogleDoc = async (req, res) => {
     }
 
     // Every error below is in `error`, the field the page reads.
-    const { url } = req.body;
-    if (!url || typeof url !== 'string' || !url.trim()) {
-      return res.status(400).json({ error: 'Paste a Google Docs link.' });
+    const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const pasted = typeof req.body?.text === 'string' ? req.body.text : '';
+    if (!url && !pasted.trim()) {
+      return res.status(400).json({ error: 'Paste a web page link, a Google Docs link or some text.' });
     }
 
-    const match = url.match(GOOGLE_DOC_REGEX);
-    if (!match) {
-      return res.status(400).json({ error: 'Invalid Google Docs URL. Use a link like https://docs.google.com/document/d/...' });
-    }
-
-    const docId = match[1];
-    const exportUrl = `https://docs.google.com/document/d/${docId}/export?format=txt`;
-    const noAccess = 'Cannot access this Google Doc. Make sure sharing is set to "Anyone with the link".';
-
-    let text;
-    try {
-      const fetchRes = await fetch(exportUrl, { signal: AbortSignal.timeout(20_000) });
-      if (!fetchRes.ok) {
-        if (fetchRes.status === 404) {
-          return res.status(400).json({ error: 'Google Doc not found. Make sure the document exists.' });
-        }
-        if (fetchRes.status === 401 || fetchRes.status === 403) {
-          return res.status(400).json({ error: noAccess });
-        }
-        return res.status(400).json({ error: `Failed to fetch Google Doc (HTTP ${fetchRes.status})` });
+    let sample;
+    if (!url) {
+      const text = pasted.slice(0, AVATAR_SAMPLE_MAX_CHARS).replace(/\r\n/g, '\n').trim();
+      const words = sampleWordCount(text);
+      if (words < AVATAR_SAMPLE_MIN_WORDS) {
+        return res.status(400).json({ error: tooFewWordsMessage('text', words) });
       }
-      // A private doc answers with a redirect to Google's sign-in page, which
-      // fetch follows to a 200 HTML page. That is not the document's text (a
-      // text export is never HTML).
-      let finalHost = '';
+      sample = { text, name: 'Pasted text', kind: 'text', sourceUrl: '', source: 'pasted_text' };
+    } else if (GOOGLE_DOC_REGEX.test(url)) {
+      const doc = await readGoogleDocText(url);
+      if (doc.error) return res.status(400).json({ error: doc.error });
+      const words = sampleWordCount(doc.text);
+      if (words < AVATAR_SAMPLE_MIN_WORDS) {
+        return res.status(400).json({ error: tooFewWordsMessage('document', words) });
+      }
+      sample = { text: doc.text, name: doc.name, kind: 'google_doc', sourceUrl: url, source: 'google_doc' };
+    } else {
+      // A web page: the address is checked before any network use.
       try {
-        finalHost = new URL(fetchRes.url || exportUrl).hostname;
-      } catch { /* unknown host: rely on the content type */ }
-      const contentType = fetchRes.headers.get('content-type') || '';
-      if (finalHost === 'accounts.google.com' || contentType.includes('text/html')) {
-        return res.status(400).json({ error: noAccess });
+        draftSource.checkUrl(url);
+      } catch (err) {
+        if (err instanceof draftSource.DraftSourceError) return res.status(400).json({ error: err.message });
+        throw err;
       }
-      text = await fetchRes.text();
-    } catch (err) {
-      return res.status(400).json({ error: 'Failed to fetch Google Doc. Check your URL and try again.' });
+      const workspaceKey = String(workspace._id || '');
+      if (draftFetchesLeft(workspaceKey) === 0) {
+        res.set('Retry-After', String(draftFetchRetryAfter(workspaceKey)));
+        return res.status(429).json({ error: AVATAR_PAGE_LIMIT_MESSAGE, code: 'DRAFT_FETCH_LIMIT' });
+      }
+      noteDraftFetch(workspaceKey);
+      const gone = new AbortController();
+      onClientGone(req, res, () => gone.abort());
+      let page;
+      try {
+        page = await draftSource.fetchReadableText(url, { signal: gone.signal });
+      } catch (err) {
+        if (!(err instanceof draftSource.DraftSourceError)) throw err;
+        if (gone.signal.aborted) return;
+        return res.status(400).json({ error: err.message });
+      }
+      const name = [...String(page.title || page.host || 'Web page')].slice(0, AVATAR_SAMPLE_NAME_MAX).join('');
+      sample = { text: page.text, name, kind: 'web_page', sourceUrl: url, source: 'web_page' };
     }
 
-    // Clean up whitespace
-    text = text.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-    const wordCount = text.split(/\s+/).filter(Boolean).length;
-
-    if (wordCount < 50) {
-      return res.status(400).json({ error: `Document only has ${wordCount} words. Minimum 50 words required.` });
-    }
-
-    // Upload text to B2
-    const buffer = Buffer.from(text, 'utf-8');
+    // Archive the text in B2, best effort: the learned summary is what the
+    // writer uses, so a failed or unconfigured B2 must not lose the sample.
+    const buffer = Buffer.from(sample.text, 'utf-8');
     const hash = crypto.createHash('md5').update(buffer).digest('hex').slice(0, 8);
-    const b2Key = `brand-voice/${workspace._id}/avatars/${avatarId}/documents/${Date.now()}-${hash}.txt`;
-    await uploadBuffer(buffer, 'text/plain', b2Key);
+    let b2Key = `brand-voice/${workspace._id}/avatars/${avatarId}/documents/${Date.now()}-${hash}.txt`;
+    try {
+      await uploadBuffer(buffer, 'text/plain', b2Key);
+    } catch (uploadErr) {
+      console.warn(`[brand-voice] sample archive upload failed (sample still added): ${uploadErr.message}`);
+      b2Key = '';
+    }
 
-    // Add upload record
-    const uploadDoc = {
-      originalName: `Google Doc (${docId.slice(0, 8)}…)`,
+    avatar.uploads.push({
+      originalName: sample.name,
       b2Key,
       size: buffer.length,
-      words: wordCount,
+      words: sampleWordCount(sample.text),
       status: 'learning',
-    };
-    avatar.uploads.push(uploadDoc);
+      kind: sample.kind,
+      sourceUrl: sample.sourceUrl,
+    });
     await avatar.save();
-
     const savedUpload = avatar.uploads[avatar.uploads.length - 1];
 
-    // Fire-and-forget: summarize writing style via lightweight /api/rewrite
-    (async () => {
-      const t0 = Date.now();
-      try {
-        const systemPrompt = `You are a writing style analyst. Analyze the writing sample provided by the user and extract the author's writing style. Focus on:
-1. Sentence structure patterns (short/long, simple/complex)
-2. Vocabulary preferences and register
-3. Tone and voice characteristics
-4. Opening/closing patterns
-5. Use of examples, analogies, or data
-6. Paragraph length tendencies
-7. Distinctive quirks or habits
-
-Describe the style only. Do not repeat facts, names, products, numbers or claims from the sample: the summary is used to write about other topics.
-
-Provide a concise style summary (max 200 words) that can be used to replicate this writing style. Only output the summary, nothing else.`;
-
-        const response = await fetch(`${writingEngine.WRITING_ENGINE_URL}/api/rewrite`, {
-          method: 'POST',
-          headers: {
-            ...writingEngine.engineHeaders(),
-            ...(process.env.REWRITE_SECRET && { 'X-Rewrite-Secret': process.env.REWRITE_SECRET }),
-          },
-          body: JSON.stringify({
-            systemPrompt,
-            userMessage: text,
-            maxTokens: 1000,
-          }),
-        });
-
-        if (!response.ok) {
-          throw new Error(`Rewrite API error (${response.status})`);
-        }
-
-        const fullText = await collectStreamText(response, {
-          action: 'voice_extraction',
-          workspaceId: workspace._id,
-          userId: req.user?.userId,
-          metadata: { avatarId, source: 'google_doc' },
-        });
-        console.log(`[brand-voice] Google Doc summarization via /api/rewrite: ${Date.now() - t0}ms (${fullText.length} chars)`);
-
-        await Avatar.findOneAndUpdate(
-          { _id: avatarId, 'uploads._id': savedUpload._id },
-          {
-            $set: {
-              'uploads.$.summary': fullText.trim(),
-              'uploads.$.status': 'learned',
-            },
-          }
-        );
-
-        const updatedAvatar = await Avatar.findById(avatarId);
-        if (updatedAvatar) {
-          updatedAvatar.content = generateAvatarMarkdown(updatedAvatar.toObject());
-          const mdKey = `brand-voice/${workspace._id}/avatars/${avatarId}/avatar.md`;
-          await uploadBuffer(Buffer.from(updatedAvatar.content, 'utf-8'), 'text/markdown', mdKey);
-          updatedAvatar.b2Key = mdKey;
-          await updatedAvatar.save();
-        }
-
-        console.log(`[brand-voice] Google Doc summarization complete for upload ${savedUpload._id} (${Date.now() - t0}ms total)`);
-      } catch (err) {
-        console.error(`[brand-voice] Google Doc summarization failed for upload ${savedUpload._id}:`, err.message);
-        await Avatar.findOneAndUpdate(
-          { _id: avatarId, 'uploads._id': savedUpload._id },
-          { $set: { 'uploads.$.status': 'failed' } }
-        ).catch(() => {});
-      }
-    })();
+    // Fire-and-forget: learn the style in the background.
+    learnAvatarSample({
+      avatarId,
+      workspaceId: workspace._id,
+      userId: req.user?.userId,
+      uploadId: savedUpload._id,
+      text: sample.text,
+      source: sample.source,
+    });
 
     res.status(201).json({ avatar });
   } catch (err) {
+    if (res.headersSent) return;
     if (handleMongooseError(res, err)) return;
-    console.error('importGoogleDoc error:', err.message);
-    res.status(500).json({ error: 'Failed to import Google Doc' });
+    console.error('importAvatarSample error:', err.message);
+    res.status(500).json({ error: 'Could not add this sample. Please try again.' });
   }
 };
 
@@ -2774,7 +2938,7 @@ const listBrandVoices = async (req, res) => {
       const settings = DEFAULT_SETTINGS;
       const content = generateBrandVoiceMarkdown(settings);
       const b2Key = `brand-voice/${workspace._id}/brand_voice.md`;
-      const created = await BrandVoice.create({
+      const ensured = await ensureDefaultVoice(workspace._id, () => BrandVoice.create({
         workspace: workspace._id,
         createdBy: req.user.userId,
         name: 'Default',
@@ -2784,10 +2948,10 @@ const listBrandVoices = async (req, res) => {
         b2Key,
         filename: 'brand_voice.md',
         createdOnPlan: autoCreatedOnPlan,
-      });
-      uploadBuffer(Buffer.from(content, 'utf-8'), 'text/markdown', b2Key).catch(() => {});
+      }));
+      if (ensured.created) uploadBuffer(Buffer.from(content, 'utf-8'), 'text/markdown', b2Key).catch(() => {});
       const allowance = await workspaceAllowance(workspace, BrandVoice, 'maxBrandVoices');
-      return res.json({ voices: [created.toObject()], limit: allowance.limit, used: allowance.used });
+      return res.json({ voices: [ensured.voice], limit: allowance.limit, used: allowance.used });
     }
 
     // An untouched "Default" that the page once created ON is not in use. It
@@ -3131,6 +3295,7 @@ module.exports = {
   getAvatar,
   createAvatar,
   updateAvatar,
+  setAvatarPreviewTopic,
   deleteAvatar,
   toggleAvatar,
   testAvatar,
@@ -3139,7 +3304,9 @@ module.exports = {
   uploadAvatarImage,
   deleteAvatarImage,
   getTestRateLimit,
-  importGoogleDoc,
+  importAvatarSample,
+  // The old name (round 1 to 4 routes and tests): one handler now.
+  importGoogleDoc: importAvatarSample,
   // Exported for test coverage (cost-ledger usage tap). Not part of the runtime API surface.
   collectStreamText,
   // Round 3: pure helpers, exported for tests only.

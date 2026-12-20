@@ -114,7 +114,8 @@ async function findChosenAvatar(content, avatarId) {
  * Maya Chen on ("Active avatar"), yet every new article opened with
  * "Writer: None": a new article had no voiceChoice, so no writer resolved and
  * the editor sent none. The default is the writer switched on most recently
- * (activatedAt, else when it was made, as a new writer starts switched on).
+ * (activatedAt, else when it was made: older writers started switched on;
+ * since the UX pass, issue 23, a new writer starts off and its switch sets activatedAt).
  * Locked writers (a downgraded plan) are skipped. Null when none is on.
  */
 function pickDefaultAvatar(avatars) {

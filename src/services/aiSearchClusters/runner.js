@@ -15,7 +15,9 @@
  *   3. runs gather -> group -> enrich -> check (kc/SPEC-v3.md), writing
  *      { stage, done, total } progress (fenced). gather, enrich and check are
  *      fail-soft: a stage that throws leaves its data empty and the run still
- *      ends done (and billed). group failing fails the run (refunded).
+ *      ends done (and billed). group failing fails the run (refunded). A
+ *      "new" or "drill" run whose gather found no Google keywords and no
+ *      questions fails as NO_SEARCH_DATA before group (refunded, kc/SPEC-ux.md 1).
  *      Evidence comes from the AI Tracker first ($0); the live check (LLM
  *      Scraper only) runs only when run.aiCheck, only for clusters without a
  *      tracked answer.
@@ -100,6 +102,10 @@ const ERROR_COPY = Object.freeze({
   AI_UNAVAILABLE: 'AI research is not available right now. Try again later.',
   DISCOVERY_FAILED: 'We could not research this topic just now. Try again in a few minutes.',
   DISCOVERY_EMPTY: 'We could not find enough AI questions for this topic. Try a broader topic.',
+  // kc/SPEC-ux.md decision 1: no Google keywords and no questions after gather.
+  NO_SEARCH_DATA: 'We found no Google search data for this topic, so we did not build a plan. You were not charged. Try a broader or more common topic.',
+  // D8: the same stop when the keyword source failed, without blaming the topic.
+  SEARCH_DATA_UNAVAILABLE: 'Google search data is not available right now, so we did not build a plan. You were not charged. Try again later.',
   INTERRUPTED: 'The run stopped before it finished. Try again.',
   INTERNAL: 'Something went wrong during the run. Try again.',
 });
@@ -517,6 +523,7 @@ async function gatherFor(run, ctx) {
   } catch (e) {
     if (isLostError(e)) throw e;
     console.warn(`${LOG} gather failed for run ${run._id} (run continues):`, e && e.message);
+    return { ...EMPTY_GATHER, keywordsUnavailable: true };
   }
   return EMPTY_GATHER;
 }
@@ -609,6 +616,14 @@ async function pipeline(run, io) {
       keywords = [...extra, ...keywords];
       questions = [...pageQuestions, ...questions];
     }
+  }
+
+  // kc/SPEC-ux.md decision 1 (UX audit issue 1): a "new" or "drill" run with
+  // no Google keywords and no questions has no search data, so no plan is
+  // built: it fails before the paid group call and the hold is refunded in
+  // full. A drill's parent page keywords (merged above) count as data.
+  if (mode !== 'more' && keywords.length === 0 && questions.length === 0) {
+    throw codedError(gathered && gathered.keywordsUnavailable ? 'SEARCH_DATA_UNAVAILABLE' : 'NO_SEARCH_DATA');
   }
 
   const inputs = storedInputs(gathered.inputs ? (mode === 'new' ? gathered.inputs : { ...gathered.inputs, googleKeywords: keywords.length, questions: questions.length, trackedPrompts: tracked.length }) : {

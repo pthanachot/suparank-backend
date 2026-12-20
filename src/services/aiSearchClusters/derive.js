@@ -110,6 +110,39 @@ function domainOfUrl(url) {
   }
 }
 
+// Common second-level public suffixes ("co.uk", "com.au", "co.th"): a site
+// registers its name one level below these (the controller's brand check).
+const SECOND_LEVEL_SUFFIX_RE = /^(?:co|com|net|org|gov|ac|edu|or|ne|go|in|mil|ltd|plc|sch|nic)\.[a-z]{2}$/;
+// Hosting platforms: every subdomain is a different owner's site
+// (sitemapCrawlerService TWO_LEVEL_SUFFIXES).
+const HOSTING_SUFFIXES = new Set([
+  'github.io', 'gitlab.io', 'wordpress.com', 'blogspot.com', 'netlify.app', 'vercel.app',
+  'pages.dev', 'web.app', 'firebaseapp.com', 'herokuapp.com', 'wixsite.com', 'squarespace.com',
+]);
+// Brand top-level domains that are the same site as the brand's .com
+// ("gemini.google" is Google, like "gemini.google.com").
+const BRAND_TLDS = Object.freeze({
+  google: 'google.com', youtube: 'youtube.com', microsoft: 'microsoft.com', apple: 'apple.com', amazon: 'amazon.com',
+});
+
+/**
+ * The site a cited host belongs to (UX audit issue 10): its registrable
+ * domain, so "www.x.com", "m.x.com" and "blog.x.com" are one row "x.com".
+ * A brand TLD host maps to the brand's .com ("gemini.google" → "google.com").
+ * An IP address or a one-label host stays as it is.
+ */
+function siteOf(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!h || !h.includes('.') || h.includes(':') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) return h;
+  const labels = h.split('.').filter(Boolean);
+  const tld = labels[labels.length - 1];
+  if (Object.prototype.hasOwnProperty.call(BRAND_TLDS, tld)) return BRAND_TLDS[tld];
+  if (labels.length <= 2) return labels.join('.');
+  const lastTwo = labels.slice(-2).join('.');
+  if (SECOND_LEVEL_SUFFIX_RE.test(lastTwo) || HOSTING_SUFFIXES.has(lastTwo)) return labels.slice(-3).join('.');
+  return lastTwo;
+}
+
 // ─── Clusters ───────────────────────────────────────────────────────────────
 
 /** Stored evidence → the Evidence contract (http(s) citations only), or null. */
@@ -341,7 +374,14 @@ function byText(a, b) {
  * its cited pages (CitedPage[]: url, first title given, citations, clusters
  * {id,name}, engines in CHECK_ENGINES order, up to 3 prompts), most cited
  * first, max 10. Domains sorted by clusters, then citations (high to low),
- * then domain (A to Z). At most 12.
+ * then domain (A to Z). At most 12, plus the brand row.
+ *
+ * UX audit issue 10: host variants of one site are one row (siteOf: the
+ * registrable domain, so "gemini.google" and "gemini.google.com" or
+ * "www."/"m." hosts merge). Every host the brand matches is the brand's row.
+ * With a brand, its row is always in the list (clusters and citations 0 when
+ * no answer cites it, or added after the 12 when it ranks lower), so the UI
+ * can pin it.
  */
 function topDomainsOf(clusters, brand) {
   const byDomain = new Map();
@@ -351,14 +391,16 @@ function topDomainsOf(clusters, brand) {
       if (!isReadable(ev)) continue;
       for (const cit of Array.isArray(ev.citations) ? ev.citations : []) {
         if (!cit || !cit.domain || !cit.url) continue;
-        let entry = byDomain.get(cit.domain);
+        const key = hostMatchesBrand(cit.domain, brand) ? brand : siteOf(cit.domain);
+        if (!key) continue;
+        let entry = byDomain.get(key);
         if (!entry) {
-          entry = { domain: cit.domain, clusters: 0, citations: 0, isBrand: hostMatchesBrand(cit.domain, brand), pageMap: new Map() };
-          byDomain.set(cit.domain, entry);
+          entry = { domain: key, clusters: 0, citations: 0, isBrand: !!brand && key === brand, pageMap: new Map() };
+          byDomain.set(key, entry);
         }
         entry.citations++;
-        if (!inThisCluster.has(cit.domain)) {
-          inThisCluster.add(cit.domain);
+        if (!inThisCluster.has(key)) {
+          inThisCluster.add(key);
           entry.clusters++;
         }
         let page = entry.pageMap.get(cit.url);
@@ -375,9 +417,13 @@ function topDomainsOf(clusters, brand) {
       }
     }
   }
-  return [...byDomain.values()]
-    .sort((a, b) => (b.clusters - a.clusters) || (b.citations - a.citations) || byText(a.domain, b.domain))
-    .slice(0, MAX_TOP_DOMAINS)
+  const sorted = [...byDomain.values()]
+    .sort((a, b) => (b.clusters - a.clusters) || (b.citations - a.citations) || byText(a.domain, b.domain));
+  const top = sorted.slice(0, MAX_TOP_DOMAINS);
+  if (brand && !top.some((d) => d.isBrand)) {
+    top.push(byDomain.get(brand) || { domain: brand, clusters: 0, citations: 0, isBrand: true, pageMap: new Map() });
+  }
+  return top
     .map(({ pageMap, ...d }) => ({
       ...d,
       pages: [...pageMap.values()]
@@ -402,8 +448,13 @@ function queryKey(q) {
  * The run's KPI counts. `demand` counts each canonical query (keyword or
  * fan-out search) once across the run, so a search two clusters share is not
  * counted twice; with no repeats it equals the sum of the clusters' demand.
+ *
+ * UX audit issue 11: answersChecked counts the readable AI answers (one per
+ * prompt and engine), answersCited those that cite the brand (0 without
+ * one), and promptsUnchecked the prompts (new and tracked, as the "AI
+ * prompts" KPI counts them) that have no readable answer.
  */
-function summaryOf(clusters) {
+function summaryOf(clusters, brand = '') {
   const searches = new Set();
   const measured = new Map();
   const placed = new Set();
@@ -411,6 +462,9 @@ function summaryOf(clusters) {
   let tracked = 0;
   let checked = 0;
   let brandCited = 0;
+  let answersChecked = 0;
+  let answersCited = 0;
+  let promptsUnchecked = 0;
   for (const c of clusters) {
     prompts += c.prompts.length;
     tracked += c.tracked.length;
@@ -423,6 +477,12 @@ function summaryOf(clusters) {
     const readable = answersOf(c).filter(isReadable);
     if (readable.length > 0) checked++;
     if (c.opportunity === 'covered') brandCited++;
+    answersChecked += readable.length;
+    if (brand) answersCited += readable.filter((ev) => citesBrand(ev, brand)).length;
+    const answered = new Set(readable.map((ev) => promptKey(ev.prompt)).filter(Boolean));
+    for (const p of [...c.prompts, ...c.tracked.map((t) => t.prompt)]) {
+      if (!answered.has(promptKey(p))) promptsUnchecked++;
+    }
     for (const f of c.fanout) {
       const key = queryKey(f.query);
       if (key) searches.add(key);
@@ -446,7 +506,37 @@ function summaryOf(clusters) {
     const known = clusters.map((c) => c.demand).filter((d) => d != null);
     if (known.length > 0) demand = known.reduce((s, d) => s + d, 0);
   }
-  return { clusters: clusters.length, keywords: placed.size, prompts, tracked, aiSearches: searches.size, checked, brandCited, demand };
+  return {
+    clusters: clusters.length,
+    keywords: placed.size,
+    prompts,
+    tracked,
+    aiSearches: searches.size,
+    checked,
+    brandCited,
+    demand,
+    answersChecked,
+    answersCited,
+    promptsUnchecked,
+  };
+}
+
+/** A prompt's match key (an answer's prompt against the cluster's): trimmed, one space, lower case. */
+function promptKey(p) {
+  return typeof p === 'string' ? p.replace(/\s+/g, ' ').trim().toLowerCase() : '';
+}
+
+/** Canonical keys of the Google keywords and questions placed in `clusters` (the "Keywords" KPI). */
+function placedKeys(clusters) {
+  const keys = new Set();
+  for (const c of clusters) {
+    for (const k of c.keywords) {
+      if (k.source === 'ai') continue;
+      const key = queryKey(k.keyword);
+      if (key) keys.add(key);
+    }
+  }
+  return keys;
 }
 
 /** extras.children lean docs → RunDetail.children, newest first (bad rows dropped). */
@@ -531,15 +621,36 @@ function summaryFields(run, clusters) {
   };
 }
 
-/** run.inputs → RunInputs (zeros and 'none' for a v2 run). */
-function viewInputs(i) {
+/**
+ * run.inputs → RunInputs (zeros and 'none' for a v2 run).
+ *
+ * UX audit issue 11: keywordsPlaced is the Google keywords and questions in
+ * the run's pages (equals summary.keywords); keywordsDropped is what was
+ * fetched (googleKeywords + questions) minus what the pages took from it:
+ * off-topic rows and duplicates. A "more" run's fetched rows are the pool
+ * left after the kept pages, so only its new pages' own keywords count
+ * against it. 0 while a run has no pages (queued, running, failed).
+ */
+function viewInputs(i, clusters = [], mode = 'new') {
   const src = i && typeof i === 'object' ? i : {};
+  const googleKeywords = count(src.googleKeywords);
+  const questions = count(src.questions);
+  const list = Array.isArray(clusters) ? clusters : [];
+  const placed = placedKeys(list);
+  let fromFetched = placed.size;
+  if (mode === 'more') {
+    const keptKeys = placedKeys(list.filter((c) => c.kept === true));
+    fromFetched = [...placedKeys(list.filter((c) => c.kept !== true))].filter((k) => !keptKeys.has(k)).length;
+  }
+  const fetched = googleKeywords + questions;
   return {
     keywordSource: oneOf(src.keywordSource, INPUT_SOURCES, 'none'),
     keywordsFetchedAt: toIso(src.keywordsFetchedAt),
-    googleKeywords: count(src.googleKeywords),
-    questions: count(src.questions),
+    googleKeywords,
+    questions,
     trackedPrompts: count(src.trackedPrompts),
+    keywordsPlaced: placed.size,
+    keywordsDropped: list.length > 0 ? Math.max(0, fetched - fromFetched) : 0,
   };
 }
 
@@ -583,7 +694,7 @@ function deriveRunView(run, extras = { parent: null, children: [] }) {
     // The first live-check engine; a v2 run (no live check, evidence engine) keeps its stored one.
     engine: checkEngines[0] || oneOf(run && run.engine, ENGINE_IDS, null),
     checkEngines,
-    inputs: viewInputs(run && run.inputs),
+    inputs: viewInputs(run && run.inputs, clusters, base.mode),
     progress: {
       stage: stageOf(progress.stage, base.stage),
       done: count(progress.done),
@@ -593,7 +704,7 @@ function deriveRunView(run, extras = { parent: null, children: [] }) {
     credits: { charged: count(credits.charged), refunded: count(credits.refunded) },
     clusters: orderClusters(clusters),
     topDomains: topDomainsOf(clusters, brand),
-    summary: summaryOf(clusters),
+    summary: summaryOf(clusters, brand),
     parent: viewParent(ex.parent),
     children,
     moreCount,
@@ -606,7 +717,7 @@ module.exports = {
   deriveRunView,
   summarizeRun,
   __test: {
-    topDomainsOf, summaryOf, normalizeBrand, viewCluster, viewEvidence, viewInputs, toIso, objectIdIso,
+    topDomainsOf, summaryOf, normalizeBrand, viewCluster, viewEvidence, viewInputs, toIso, objectIdIso, siteOf,
     viewAnswers, viewChildren, viewParent, checkEnginesOf, isReadable,
   },
 };

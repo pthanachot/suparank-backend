@@ -861,7 +861,8 @@ test('D13: a switch sweeps again, so a save that landed during it is turned off'
 test('N1: "Rewrite samples" writes new samples even when nothing that shapes them changed', () => {
   const avatar = {
     role: 'CMO', generatedSample: 'x', generatedComparison: 'y', previewsStale: false, previewsGenerating: false,
-    previewTopic: 'crm', previewRegenCount: 0, previewRegenWindowStart: null, previewSourceHash: '',
+    // UX 26: samples on the writer's own topic (its role); others are rewritten.
+    previewTopic: 'advice from a CMO', previewRegenCount: 0, previewRegenWindowStart: null, previewSourceHash: '',
   };
   avatar.toObject = () => ({ ...avatar });
   const first = planAvatarPreviews(avatar, null);
@@ -974,4 +975,295 @@ test('retrace: a new avatar\'s samples are stored the same way', async () => {
 test('retrace: a "we" voice that never uses "yourselves" writes the reader in the third person', () => {
   const md = generateBrandVoiceMarkdown({ perspective: 'we', avoidWords: ['yourselves'] });
   assert.match(md, /This voice never uses "you" or "your"\. Name the reader in the third person/);
+});
+
+/* ── UX pass 2026-12-20: issues 4, 23, 24, 25, 26 ────────────────────── */
+
+const { generateAvatarMarkdown } = require('../src/services/brandVoiceMarkdown');
+const { sessionVoicePayload } = require('../src/services/sessionVoice');
+const { workspaceTopic: topicFor, chosenAvatarTopic } = require('../src/services/workspaceTopic');
+
+const words = (n, w = 'study') => Array.from({ length: n }, (_, i) => `${w}${i}`).join(' ');
+
+test('UX 23: a new avatar starts with Use in editor off', async () => {
+  global.fetch = async () => { throw new Error('no engine in tests'); };
+  const r = res();
+  await controller.createAvatar(req({}, { name: 'Nina' }), r);
+  assert.strictEqual(r.statusCode, 201, JSON.stringify(r.body));
+  const stored = avatars.store.find((x) => x.name === 'Nina');
+  assert.strictEqual(stored.active, false);
+  assert.strictEqual(stored.activatedAt, undefined);
+});
+
+test('UX 23: a create that says active: true starts on, with activatedAt', async () => {
+  global.fetch = async () => { throw new Error('no engine in tests'); };
+  const r = res();
+  await controller.createAvatar(req({}, { name: 'Omar', active: true }), r);
+  assert.strictEqual(r.statusCode, 201);
+  const stored = avatars.store.find((x) => x.name === 'Omar');
+  assert.strictEqual(stored.active, true);
+  assert.ok(stored.activatedAt instanceof Date);
+  // Anything but true keeps it off.
+  const r2 = res();
+  await controller.createAvatar(req({}, { name: 'Pia', active: 'yes' }), r2);
+  assert.strictEqual(avatars.store.find((x) => x.name === 'Pia').active, false);
+});
+
+test('UX 4: saving an avatar never changes its Use in editor state', async () => {
+  global.fetch = async () => { throw new Error('no engine in tests'); };
+  const off = seedAvatar({ name: 'Off', active: false });
+  const on = seedAvatar({ name: 'On', active: true });
+  const r1 = res();
+  await controller.updateAvatar(req({ avatarId: off._id }, { name: 'Off', active: true }), r1);
+  assert.strictEqual(r1.statusCode, 200, JSON.stringify(r1.body));
+  assert.strictEqual(avatars.store.find((x) => x._id === off._id).active, false);
+  const r2 = res();
+  await controller.updateAvatar(req({ avatarId: on._id }, { name: 'On', active: false }), r2);
+  assert.strictEqual(avatars.store.find((x) => x._id === on._id).active, true);
+});
+
+test('UX 24: tone overrides take technicality on the 0 to 100 scale, and refuse other values', async () => {
+  global.fetch = async () => { throw new Error('no engine in tests'); };
+  const a = seedAvatar({ name: 'Tech' });
+  const r = res();
+  await controller.updateAvatar(req({ avatarId: a._id }, { toneOverrides: { technicality: 82.4 } }), r);
+  assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+  const stored = avatars.store.find((x) => x._id === a._id);
+  assert.strictEqual(stored.toneOverrides.technicality, 82);
+  assert.strictEqual(stored.toneOverrides.formality, null);
+  // A partial update keeps the saved technicality.
+  const r2 = res();
+  await controller.updateAvatar(req({ avatarId: a._id }, { toneOverrides: { warmth: 10 } }), r2);
+  assert.strictEqual(avatars.store.find((x) => x._id === a._id).toneOverrides.technicality, 82);
+  const bad = res();
+  await controller.updateAvatar(req({ avatarId: a._id }, { toneOverrides: { technicality: 140 } }), bad);
+  assert.strictEqual(bad.statusCode, 400);
+  assert.match(bad.body.error, /toneOverrides\.technicality must be a number from 0 to 100/);
+});
+
+test('UX 24: a technicality override reaches the writer guide and the session rules', () => {
+  const md = generateAvatarMarkdown({ name: 'Tech', toneOverrides: { technicality: 90 } });
+  assert.match(md, /## Tone Overrides/);
+  assert.match(md, /Technicality/);
+  const voice = { _id: 'v1', name: 'Brand', settings: { ...SETTINGS, technicality: 20 }, content: '' };
+  const withOverride = sessionVoicePayload(voice, { name: 'Tech', toneOverrides: { technicality: 90 } });
+  assert.strictEqual(withOverride.rules.technicality, 90);
+  const inherited = sessionVoicePayload(voice, { name: 'Plain', toneOverrides: { technicality: null } });
+  assert.strictEqual(inherited.rules.technicality, 20);
+  // Technicality alone is persona content: the samples follow it.
+  const a = { name: 'T', toneOverrides: { technicality: 70 }, previewRegenCount: 0 };
+  a.toObject = () => ({ ...a });
+  assert.strictEqual(planAvatarPreviews(a, null).status, 'generating');
+});
+
+test('UX 25: pasted text needs 60 words, and is added as a text sample', async () => {
+  global.fetch = async () => { throw new Error('no engine in tests'); };
+  const a = seedAvatar({ name: 'Paste' });
+  const short = res();
+  await controller.importAvatarSample(req({ avatarId: a._id }, { text: words(59) }), short);
+  assert.strictEqual(short.statusCode, 400);
+  assert.strictEqual(short.body.error, 'This text has 59 words. Add at least 60 words.');
+  const ok = res();
+  await controller.importAvatarSample(req({ avatarId: a._id }, { text: words(60) }), ok);
+  assert.strictEqual(ok.statusCode, 201, JSON.stringify(ok.body));
+  const upload = avatars.store.find((x) => x._id === a._id).uploads[0];
+  assert.strictEqual(upload.kind, 'text');
+  assert.strictEqual(upload.words, 60);
+  assert.strictEqual(upload.status, 'learning');
+  assert.strictEqual(upload.originalName, 'Pasted text');
+});
+
+test('UX 25: a web page link is read by the Brand Voice draft reader and added as a web page sample', async () => {
+  global.fetch = async () => { throw new Error('no engine in tests'); };
+  const realFetchPage = draftSource.fetchReadableText;
+  controller._test.draftFetches.clear();
+  const seen = [];
+  draftSource.fetchReadableText = async (url) => { seen.push(url); return { host: 'coach.example', title: 'How I teach', text: words(80) }; };
+  try {
+    const a = seedAvatar({ name: 'Web' });
+    const r = res();
+    await controller.importAvatarSample(req({ avatarId: a._id }, { url: 'https://coach.example/blog/how-i-teach' }), r);
+    assert.strictEqual(r.statusCode, 201, JSON.stringify(r.body));
+    assert.deepStrictEqual(seen, ['https://coach.example/blog/how-i-teach']);
+    const upload = avatars.store.find((x) => x._id === a._id).uploads[0];
+    assert.strictEqual(upload.kind, 'web_page');
+    assert.strictEqual(upload.sourceUrl, 'https://coach.example/blog/how-i-teach');
+    assert.strictEqual(upload.originalName, 'How I teach');
+  } finally {
+    draftSource.fetchReadableText = realFetchPage;
+    controller._test.draftFetches.clear();
+  }
+});
+
+test('UX 25: private and internal addresses are refused by the same SSRF guard, with nothing added', async () => {
+  const realFetch2 = global.fetch;
+  let engineCalls = 0;
+  global.fetch = async () => { engineCalls += 1; throw new Error('no network in tests'); };
+  controller._test.draftFetches.clear();
+  try {
+    const a = seedAvatar({ name: 'Guard' });
+    for (const url of ['http://127.0.0.1/admin', 'http://169.254.169.254/latest/meta-data', 'http://10.0.0.5/', 'http://localhost:8080/']) {
+      const r = res();
+      await controller.importAvatarSample(req({ avatarId: a._id }, { url }), r);
+      assert.strictEqual(r.statusCode, 400, `${url}: ${JSON.stringify(r.body)}`);
+      assert.match(r.body.error, /can’t be read|web address|load/i);
+    }
+    const bad = res();
+    await controller.importAvatarSample(req({ avatarId: a._id }, { url: 'ftp://example.com/file' }), bad);
+    assert.strictEqual(bad.statusCode, 400);
+    assert.strictEqual(avatars.store.find((x) => x._id === a._id).uploads.length, 0);
+    assert.strictEqual(engineCalls, 0);
+  } finally {
+    global.fetch = realFetch2;
+    controller._test.draftFetches.clear();
+  }
+});
+
+test('UX 25: web page samples share the per-workspace page limit (429 DRAFT_FETCH_LIMIT)', async () => {
+  const realFetchPage = draftSource.fetchReadableText;
+  controller._test.draftFetches.clear();
+  let fetched = 0;
+  draftSource.fetchReadableText = async () => { fetched += 1; return { host: 'x.example', title: '', text: words(70) }; };
+  try {
+    for (let i = 0; i < 20; i += 1) controller._test.draftFetches.set('ws1', [...(controller._test.draftFetches.get('ws1') || []), Date.now()]);
+    const a = seedAvatar({ name: 'Limit' });
+    const r = res();
+    await controller.importAvatarSample(req({ avatarId: a._id }, { url: 'https://x.example/post' }), r);
+    assert.strictEqual(r.statusCode, 429);
+    assert.strictEqual(r.body.code, 'DRAFT_FETCH_LIMIT');
+    assert.strictEqual(fetched, 0);
+  } finally {
+    draftSource.fetchReadableText = realFetchPage;
+    controller._test.draftFetches.clear();
+  }
+});
+
+test('UX 25: a Google Doc still works, with the same 60 word minimum', async () => {
+  const a = seedAvatar({ name: 'Doc' });
+  global.fetch = async (url) => {
+    if (String(url).startsWith('https://docs.google.com/')) {
+      return new Response(words(45), { status: 200, headers: { 'content-type': 'text/plain' } });
+    }
+    throw new Error('no engine in tests');
+  };
+  const r = res();
+  await controller.importAvatarSample(req({ avatarId: a._id }, { url: 'https://docs.google.com/document/d/abcdefghij123/edit' }), r);
+  assert.strictEqual(r.statusCode, 400);
+  assert.strictEqual(r.body.error, 'This document has 45 words. Add at least 60 words.');
+  global.fetch = async (url) => {
+    if (String(url).startsWith('https://docs.google.com/')) {
+      return new Response(words(65), { status: 200, headers: { 'content-type': 'text/plain' } });
+    }
+    throw new Error('no engine in tests');
+  };
+  const ok = res();
+  await controller.importAvatarSample(req({ avatarId: a._id }, { url: 'https://docs.google.com/document/d/abcdefghij123/edit' }), ok);
+  assert.strictEqual(ok.statusCode, 201, JSON.stringify(ok.body));
+  assert.strictEqual(avatars.store.find((x) => x._id === a._id).uploads[0].kind, 'google_doc');
+});
+
+test('UX 25: an empty body asks for a link or text', async () => {
+  const a = seedAvatar({ name: 'Empty' });
+  const r = res();
+  await controller.importAvatarSample(req({ avatarId: a._id }, {}), r);
+  assert.strictEqual(r.statusCode, 400);
+  assert.strictEqual(r.body.error, 'Paste a web page link, a Google Docs link or some text.');
+  // The old export name is the same handler.
+  assert.strictEqual(controller.importGoogleDoc, controller.importAvatarSample);
+});
+
+test('UX 26: the sample topic comes from the role, then background, before the workspace topic', async () => {
+  assert.deepStrictEqual(chosenAvatarTopic({ role: 'Exam Prep Coach' }), { topic: 'advice from an exam prep coach', source: 'avatar' });
+  assert.deepStrictEqual(chosenAvatarTopic({ background: 'Helps students revise for finals. Likes tea.' }), { topic: 'Helps students revise for finals', source: 'avatar' });
+  assert.strictEqual(chosenAvatarTopic({}), null);
+  // Even with workspace articles (here about NFTs), the writer's role wins.
+  const Content = require('../src/models/Content');
+  const realFind = Content.find;
+  Content.find = () => ({ sort: () => ({ limit: () => ({ select: () => ({ lean: async () => [{ title: 'NFT drops', targetKeywords: ['nft marketplace'] }] }) }) }) });
+  try {
+    assert.deepStrictEqual(await topicFor('ws1', { avatar: { role: 'Exam Prep Coach' } }), { topic: 'advice from an exam prep coach', source: 'avatar', keywords: [] });
+    // No role or background: the workspace topic, as before.
+    assert.strictEqual((await topicFor('ws1', { avatar: {} })).source, 'keywords');
+    // The user's topic wins over everything.
+    assert.deepStrictEqual(await topicFor('ws1', { avatar: { role: 'Exam Prep Coach', previewTopicCustom: 'spaced repetition' } }), { topic: 'spaced repetition', source: 'user', keywords: [] });
+  } finally {
+    Content.find = realFind;
+  }
+});
+
+test('UX 26: samples about another topic than the writer\'s own are written again on save', () => {
+  const a = {
+    role: 'Exam Prep Coach', generatedSample: 'x', generatedComparison: 'y', previewsStale: false, previewsGenerating: false,
+    previewTopic: 'nft marketplace', previewRegenCount: 0, previewRegenWindowStart: null, previewSourceHash: '',
+  };
+  a.toObject = () => ({ ...a });
+  a.previewSourceHash = planAvatarPreviews(a, null).contextHash;
+  assert.strictEqual(planAvatarPreviews(a, null).status, 'generating', 'off-topic samples are rewritten');
+  a.previewTopic = 'advice from an exam prep coach';
+  assert.strictEqual(planAvatarPreviews(a, null).status, 'unchanged');
+});
+
+test('UX 26: PATCH preview topic stores the user topic, writes samples free, and keeps the revision', async () => {
+  const calls = [];
+  global.fetch = async (url, opts) => { calls.push(JSON.parse(opts.body)); return sse(['A study opener.']); };
+  const a = seedAvatar({ name: 'Coach', role: 'Exam Prep Coach', revision: 3 });
+  const r = res();
+  await controller.setAvatarPreviewTopic(req({ avatarId: a._id }, { previewTopic: '  spaced   repetition ' }), r);
+  assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+  assert.strictEqual(r.body.previewStatus, 'generating');
+  assert.strictEqual(r.body.previewCost, 0);
+  const stored = avatars.store.find((x) => x._id === a._id);
+  assert.strictEqual(stored.previewTopicCustom, 'spaced repetition');
+  assert.strictEqual(stored.revision, 3, 'not a persona edit: the two-tabs revision does not move');
+  assert.strictEqual(stored.previewTopic, 'spaced repetition');
+  assert.strictEqual(stored.previewTopicSource, 'user');
+  assert.ok(calls.some((b) => JSON.stringify(b).includes('spaced repetition')));
+  assert.strictEqual(charges, 0);
+  // The same topic again: nothing to write.
+  const same = res();
+  await controller.setAvatarPreviewTopic(req({ avatarId: a._id }, { previewTopic: 'spaced repetition' }), same);
+  assert.strictEqual(same.body.previewStatus, 'unchanged');
+  // '' goes back to the automatic topic.
+  global.fetch = async () => sse(['Another opener.']);
+  const clear = res();
+  await controller.setAvatarPreviewTopic(req({ avatarId: a._id }, { previewTopic: '' }), clear);
+  assert.strictEqual(avatars.store.find((x) => x._id === a._id).previewTopicCustom, '');
+  assert.strictEqual(avatars.store.find((x) => x._id === a._id).previewTopic, 'advice from an exam prep coach');
+});
+
+test('UX 26: PATCH preview topic keeps the hourly sample limit and checks its input', async () => {
+  global.fetch = async () => { throw new Error('no engine in tests'); };
+  const a = seedAvatar({ name: 'Busy', role: 'Coach', previewRegenCount: 10, previewRegenWindowStart: new Date(), generatedSample: 'old' });
+  const r = res();
+  await controller.setAvatarPreviewTopic(req({ avatarId: a._id }, { previewTopic: 'flashcards' }), r);
+  assert.strictEqual(r.body.previewStatus, 'rate_limited');
+  const stored = avatars.store.find((x) => x._id === a._id);
+  assert.strictEqual(stored.previewTopicCustom, 'flashcards');
+  assert.strictEqual(stored.previewsStale, true);
+  const long = res();
+  await controller.setAvatarPreviewTopic(req({ avatarId: a._id }, { previewTopic: 'x'.repeat(81) }), long);
+  assert.strictEqual(long.statusCode, 400);
+  const wrong = res();
+  await controller.setAvatarPreviewTopic(req({ avatarId: a._id }, { previewTopic: 5 }), wrong);
+  assert.strictEqual(wrong.statusCode, 400);
+  const missing = res();
+  await controller.setAvatarPreviewTopic(req({ avatarId: a._id }, {}), missing);
+  assert.strictEqual(missing.statusCode, 400);
+});
+
+test('UX 26 (D2): PUT with rewriteSamples stores the picked topic and writes the samples about it', async () => {
+  const calls = [];
+  global.fetch = async (url, opts) => { calls.push(JSON.parse(opts.body)); return sse(['A study opener.']); };
+  const a = seedAvatar({ name: 'Coach', role: 'Exam Prep Coach', revision: 0 });
+  const r = res();
+  await controller.updateAvatar(req({ avatarId: a._id }, { name: 'Coach', baseRevision: 0, rewriteSamples: true, previewTopic: '  spaced   repetition ' }), r);
+  assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+  const stored = avatars.store.find((x) => x._id === a._id);
+  assert.strictEqual(stored.previewTopicCustom, 'spaced repetition');
+  assert.strictEqual(stored.previewTopic, 'spaced repetition');
+  assert.ok(calls.some((b) => JSON.stringify(b).includes('spaced repetition')));
+  // A plain save that echoes a topic back does not pin it.
+  const plain = res();
+  await controller.updateAvatar(req({ avatarId: a._id }, { name: 'Coach', previewTopic: 'something else' }), plain);
+  assert.strictEqual(avatars.store.find((x) => x._id === a._id).previewTopicCustom, 'spaced repetition');
 });

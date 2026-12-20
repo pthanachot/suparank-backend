@@ -1287,7 +1287,10 @@ describe('deriveRunView', () => {
     assert.deepEqual(view.checkEngines, ['chatgpt'], 'a v3 run with aiCheck reads as checkEngines [chatgpt]');
     assert.deepEqual([view.mode, view.parentRunId, view.parentClusterId, view.parent, view.children, view.moreCount], ['new', null, null, null, [], null]);
     assert.equal(view.aiCheck, true);
-    assert.deepEqual(view.inputs, { keywordSource: 'kr_history', keywordsFetchedAt: '2026-12-15T08:00:00.000Z', googleKeywords: 120, questions: 6, trackedPrompts: 3 });
+    // UX issue 11: 2 placed (crm, what is a crm), 120 + 6 - 2 left out.
+    assert.deepEqual(view.inputs, {
+      keywordSource: 'kr_history', keywordsFetchedAt: '2026-12-15T08:00:00.000Z', googleKeywords: 120, questions: 6, trackedPrompts: 3, keywordsPlaced: 2, keywordsDropped: 124,
+    });
     const c1 = view.clusters[0];
     assert.deepEqual(Object.keys(c1).sort(), ['answers', 'demand', 'difficulty', 'drills', 'evidence', 'fanout', 'id', 'intent', 'intentMix', 'isPillar', 'keyword', 'keywordVolume',
       'keywords', 'kept', 'name', 'opportunity', 'page', 'prompts', 'stage', 'summary', 'tracked'].sort());
@@ -1353,7 +1356,12 @@ describe('deriveRunView', () => {
 
   it('caps top domains at 12', () => {
     const many = { ...run, clusters: [storedCluster('c1', { isPillar: true, evidence: okEvidence(Array.from({ length: 10 }, (_, i) => `https://d${i}.com/`)) }), storedCluster('c2', { evidence: okEvidence(Array.from({ length: 10 }, (_, i) => `https://e${i}.com/`)) })] };
-    assert.equal(deriveRunView(many).topDomains.length, 12);
+    const top = deriveRunView(many).topDomains;
+    // UX issue 10: 12 cited sites, plus the run's own site (not cited) so the UI can pin it.
+    assert.equal(top.length, 13);
+    assert.equal(top.filter((d) => !d.isBrand).length, 12);
+    assert.deepEqual(top[12], { domain: 'acme.com', clusters: 0, citations: 0, isBrand: true, pages: [] });
+    assert.equal(deriveRunView({ ...many, brandDomain: null }).topDomains.length, 12, 'no brand: 12');
   });
 
   it('without a brand domain every cluster is unchecked', () => {
@@ -1382,9 +1390,11 @@ describe('deriveRunView', () => {
     assert.deepEqual(view.credits, { charged: 0, refunded: 0 });
     assert.equal(view.engine, null);
     assert.equal(view.brandDomain, null);
-    assert.deepEqual(view.summary, { clusters: 0, keywords: 0, prompts: 0, tracked: 0, aiSearches: 0, checked: 0, brandCited: 0, demand: null });
+    assert.deepEqual(view.summary, {
+      clusters: 0, keywords: 0, prompts: 0, tracked: 0, aiSearches: 0, checked: 0, brandCited: 0, demand: null, answersChecked: 0, answersCited: 0, promptsUnchecked: 0,
+    });
     assert.equal(view.aiCheck, false);
-    assert.deepEqual(view.inputs, { keywordSource: 'none', keywordsFetchedAt: null, googleKeywords: 0, questions: 0, trackedPrompts: 0 });
+    assert.deepEqual(view.inputs, { keywordSource: 'none', keywordsFetchedAt: null, googleKeywords: 0, questions: 0, trackedPrompts: 0, keywordsPlaced: 0, keywordsDropped: 0 });
   });
 
   it('reads v2 stage values as the v3 stage doing the same work', () => {

@@ -200,7 +200,12 @@ async function fetchFresh(seed, countryName, ctx) {
   return rankKeywords(rows);
 }
 
-function noKeywords() { return { keywords: [], source: 'none', fetchedAt: null }; }
+// D8: unavailable = the keyword source failed or is not set up (not an empty answer).
+function noKeywords(unavailable = false) {
+  const out = { keywords: [], source: 'none', fetchedAt: null };
+  if (unavailable) out.unavailable = true;
+  return out;
+}
 
 /**
  * Google keywords for the topic: kr_history → cache → fresh → none.
@@ -244,12 +249,14 @@ async function gatherKeywords({ workspaceId, topic, countryCode, countryName, ct
   }
 
   // 3. fresh: Labs, booked under the run's ctx. No KR cache, history or quota writes.
-  if (!hasDataForSeo() || !marketMatches(countryName, code)) return noKeywords();
+  if (!marketMatches(countryName, code)) return noKeywords();
+  if (!hasDataForSeo()) return noKeywords(true);
   try {
     const keywords = await fetchFresh(seed, countryName, ctx);
     if (keywords.length > 0) return { keywords, source: 'fresh', fetchedAt: null };
   } catch (err) {
     warn('fresh', `failed (${errName(err)})`);
+    return noKeywords(true);
   }
   return noKeywords();
 }
@@ -471,7 +478,7 @@ async function settle(promise, fallback, step) {
  */
 async function gatherInputs({ workspaceId, topic, countryCode, countryName, brandDomain = null, ctx = null } = {}) {
   const [kw, questions, tracked] = await Promise.all([
-    settle(gatherKeywords({ workspaceId, topic, countryCode, countryName, ctx }), noKeywords(), 'keywords'),
+    settle(gatherKeywords({ workspaceId, topic, countryCode, countryName, ctx }), noKeywords(true), 'keywords'),
     settle(gatherQuestions({ topic, countryCode }), [], 'questions'),
     settle(gatherTracked({ workspaceId, brandDomain }), [], 'tracker'),
   ]);
@@ -479,6 +486,8 @@ async function gatherInputs({ workspaceId, topic, countryCode, countryName, bran
     keywords: kw.keywords,
     questions,
     tracked,
+    // D8: the keyword source errored, so "no data" is not the topic's fault.
+    keywordsUnavailable: !!kw.unavailable,
     inputs: {
       keywordSource: kw.source,
       keywordsFetchedAt: kw.fetchedAt,

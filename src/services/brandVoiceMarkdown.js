@@ -377,7 +377,7 @@ function generateAvatarMarkdown(avatar) {
 
   // Tone Overrides (same labels as the voice's tone lines)
   const overrides = a.toneOverrides || {};
-  const overrideKeys = ['formality', 'warmth', 'humor'].filter((key) => isSliderValue(overrides[key]));
+  const overrideKeys = ['formality', 'warmth', 'humor', 'technicality'].filter((key) => isSliderValue(overrides[key]));
   if (overrideKeys.length > 0) {
     lines.push('## Tone Overrides');
     lines.push("These replace the brand voice's tone settings for this writer:");

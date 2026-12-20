@@ -6,8 +6,8 @@
  * Decision: a voice steers the editor's AI only once someone has chosen it. A
  * user chooses a voice by saving it or by turning it on (BrandVoice.chosenAt).
  * Opening the Brand Voice page creates a "Default" voice so the page has one
- * to show. It is created off, and its first save turns it on when no voice is
- * in use (brandVoiceController).
+ * to show. It is created off. UX pass (2026-12-20): a save never turns a voice
+ * on or off; only the "Use in editor" switch does (brandVoiceController).
  *
  * Before this decision that Default was created ON, so many workspaces hold an
  * active Default nobody ever touched. Such a voice is dormant (isDormantDefault)

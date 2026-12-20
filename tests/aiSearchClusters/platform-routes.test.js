@@ -160,7 +160,8 @@ function fixtureClusters(n = 4) {
 
 const stubs = {
   gather: {
-    gatherInputs: async () => ({ keywords: [], questions: [], tracked: [], inputs: { keywordSource: 'none', keywordsFetchedAt: null, googleKeywords: 0, questions: 0, trackedPrompts: 0 } }),
+    // One question: a run with no search data at all fails NO_SEARCH_DATA (kc/SPEC-ux.md 1).
+    gatherInputs: async () => ({ keywords: [], questions: ['what is project management software?'], tracked: [], inputs: { keywordSource: 'none', keywordsFetchedAt: null, googleKeywords: 0, questions: 1, trackedPrompts: 0 } }),
   },
   group: { groupClusters: async () => ({ clusters: fixtureClusters(), model: 'm', api: 'chat' }) },
   evidence: {
@@ -235,7 +236,10 @@ describe('real HTTP: role gates, tenancy, limiter', () => {
       assert.equal(got.body.run.clusterCount, 4);
       assert.deepEqual(got.body.run.credits, { charged: 15, refunded: 0 });
       assert.equal(got.body.run.aiCheck, false);
-      assert.deepEqual(got.body.run.inputs, { keywordSource: 'none', keywordsFetchedAt: null, googleKeywords: 0, questions: 0, trackedPrompts: 0 });
+      // The fixture pages carry no keywords: the 1 fetched question was left out.
+      assert.deepEqual(got.body.run.inputs, {
+        keywordSource: 'none', keywordsFetchedAt: null, googleKeywords: 0, questions: 1, trackedPrompts: 0, keywordsPlaced: 0, keywordsDropped: 1,
+      });
     });
   }
 

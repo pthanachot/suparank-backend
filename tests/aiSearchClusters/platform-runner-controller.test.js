@@ -426,7 +426,9 @@ describe('create -> run -> done (held, settled, conserved)', () => {
     assert.ok(settled.length > 0 && settled.every((t) => t.status === 'settled'));
   });
 
-  // The four input scenarios: same flat price, the run always ends done.
+  // The input scenarios with search data: same flat price, the run ends done.
+  // Without Google keywords or questions the run fails NO_SEARCH_DATA
+  // (kc/SPEC-ux.md 1, tested below).
   const SCENARIOS = [
     {
       name: 'KR data + tracker data',
@@ -441,18 +443,41 @@ describe('create -> run -> done (held, settled, conserved)', () => {
       trackerEvidence: [],
     },
     {
-      name: 'tracker data only',
-      gather: () => ({ keywords: [], questions: [], tracked: [trackedItem(1), trackedItem(2, { measured: false })], inputs: inputsOf('fresh', 0, 0, 2) }),
+      name: 'questions + tracker data, no Google keywords',
+      gather: () => ({ keywords: [], questions: ['q1?'], tracked: [trackedItem(1), trackedItem(2, { measured: false })], inputs: inputsOf('none', 0, 1, 2) }),
       group: () => fixtureClusters(5, { withKeywords: false, tracked: { 1: [trackedItem(2, { measured: false }), trackedItem(1)] } }),
       trackerEvidence: [1],
     },
-    {
-      name: 'neither (gather finds nothing)',
-      gather: () => ({ keywords: [], questions: [], tracked: [], inputs: inputsOf('none', 0, 0, 0) }),
-      group: () => fixtureClusters(5, { withKeywords: false }),
-      trackerEvidence: [],
-    },
   ];
+
+  // UX audit issue 1 (kc/SPEC-ux.md 1): no Google keywords and no questions
+  // means no search data. The run fails before the paid group call, the hold
+  // is refunded in full, and tracker prompts alone never build a plan.
+  // A gather that throws is an outage, not a topic without data (review D8):
+  // it fails SEARCH_DATA_UNAVAILABLE, with the same full refund.
+  const NO_DATA = [
+    { name: 'tracker data only', code: 'NO_SEARCH_DATA', gather: async () => ({ keywords: [], questions: [], tracked: [trackedItem(1), trackedItem(2, { measured: false })], inputs: inputsOf('fresh', 0, 0, 2) }) },
+    { name: 'neither (gather finds nothing)', code: 'NO_SEARCH_DATA', gather: async () => ({ keywords: [], questions: [], tracked: [], inputs: inputsOf('none', 0, 0, 0) }) },
+    { name: 'gather throws', code: 'SEARCH_DATA_UNAVAILABLE', gather: async () => { throw new Error('mongo blip'); } },
+  ];
+  for (const sc of NO_DATA) {
+    it(`no search data, "${sc.name}": failed ${sc.code} before group, refunded in full`, { timeout: 60_000 }, async () => {
+      const world = await seedWorld({ credits: 200 });
+      const before = await ledger.snapshot(world.orgId);
+      gatherImpl = sc.gather;
+      const res = await create(world, validBody({ brandDomain: 'acme-test.com' }));
+      assert.equal(res.statusCode, 202);
+      await runner.__test.whenIdle();
+      const run = await AiSearchClusterRun.findById(res.body.run.id).lean();
+      assert.equal(run.status, 'failed');
+      assert.deepEqual(run.error, { code: sc.code, message: runner.ERROR_COPY[sc.code] });
+      assert.equal(calls.group.length, 0, 'no plan is built');
+      assert.equal(calls.check.length, 0, 'no engine answers bought');
+      assert.deepEqual(run.credits, { charged: 0, refunded: PRICE });
+      await ledger.assertConservation(before, world.orgId, { settled: 0, label: sc.name });
+      await ledger.assertNoPendingTx({ organizationId: world.orgId }, sc.name);
+    });
+  }
   for (const sc of SCENARIOS) {
     it(`scenario "${sc.name}": done, inputs stored, tracker evidence where measured, settled at 15`, { timeout: 60_000 }, async () => {
       const world = await seedWorld({ credits: 200 });
@@ -600,10 +625,10 @@ describe('create -> run -> done (held, settled, conserved)', () => {
     assert.equal(calls.group[2].languageName, 'Thai');
   });
 
-  it('gather and enrich throwing still end done and billed; inputs read none', { timeout: 60_000 }, async () => {
+  it('enrich throwing still ends done and billed (gather throwing is NO_SEARCH_DATA, above)', { timeout: 60_000 }, async () => {
     const world = await seedWorld({ credits: 200 });
     const before = await ledger.snapshot(world.orgId);
-    gatherImpl = async () => { throw new Error('mongo blip'); };
+    gatherImpl = async () => ({ keywords: [], questions: ['what is crm part 1?'], tracked: [], inputs: null });
     enrichImpl = async () => { throw new Error('labs down'); };
     const res = await create(world, validBody());
     assert.equal(res.statusCode, 202);
@@ -612,6 +637,7 @@ describe('create -> run -> done (held, settled, conserved)', () => {
     assert.equal(run.status, 'done');
     assert.equal(run.inputs.keywordSource, 'none');
     assert.deepEqual(calls.group[0].keywords, []);
+    assert.deepEqual(calls.group[0].questions, ['what is crm part 1?'], 'questions alone are search data');
     assert.ok(run.clusters.every((c) => c.keywordVolume === null && c.demand === null));
     assert.equal(run.credits.charged, PRICE);
     await ledger.assertConservation(before, world.orgId, { settled: PRICE, label: 'soft stages' });

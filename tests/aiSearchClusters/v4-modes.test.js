@@ -75,7 +75,8 @@ function stubStages({ group: groupFn, gatherInputs, checkClusters } = {}) {
       gatherTracked: async () => [],
       gatherInputs: async (args) => {
         seen.gatherCalls++;
-        return gatherInputs ? gatherInputs(args) : { keywords: [], questions: [], tracked: [], inputs: null };
+        // One Google keyword: a "new" run with no search data fails NO_SEARCH_DATA (kc/SPEC-ux.md 1).
+        return gatherInputs ? gatherInputs(args) : { keywords: [{ keyword: 'crm software', volume: 100, source: 'google' }], questions: [], tracked: [], inputs: null };
       },
     },
     group: {

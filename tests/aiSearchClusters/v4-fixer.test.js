@@ -55,7 +55,8 @@ function stubStages({ group, gatherInputs, checkClusters } = {}) {
   T.setDeps({
     gather: {
       gatherTracked: async () => [],
-      gatherInputs: gatherInputs || (async () => ({ keywords: [], questions: [], tracked: [], inputs: null })),
+      // One Google keyword: a "new" run with no search data fails NO_SEARCH_DATA (kc/SPEC-ux.md 1).
+      gatherInputs: gatherInputs || (async () => ({ keywords: [{ keyword: 'crm software', volume: 100, source: 'google' }], questions: [], tracked: [], inputs: null })),
     },
     group: {
       groupClusters: async (args) => {

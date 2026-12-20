@@ -167,11 +167,33 @@ test('saving a voice someone switched off keeps it off, even with no voice in us
   assert.strictEqual(r.body.brandVoice.revision, 1);
 });
 
-test('saving a voice nobody switched off still turns it on when none is in use (first save)', async () => {
+test('UX issue 4: a first save of a voice that is off keeps it off, even with no voice in use', async () => {
   const v = seed({ name: 'Fresh' });
   const r = res();
   await controller.saveBrandVoice(req({ brandVoiceId: v._id }, { name: 'Fresh', settings: SETTINGS, imageStyle: '' }), r);
+  assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+  assert.strictEqual(r.body.brandVoice.active, false);
+  assert.strictEqual(store[0].active, false);
+  assert.ok(store[0].chosenAt instanceof Date, 'a save still records the choice');
+});
+
+test('UX issue 4: saving a voice that is on keeps it on, and never touches the other voices', async () => {
+  const on = seed({ name: 'On', active: true, chosenAt: new Date() });
+  const off = seed({ name: 'Off', chosenAt: new Date() });
+  const r = res();
+  await controller.saveBrandVoice(req({ brandVoiceId: on._id }, { name: 'On', settings: SETTINGS, imageStyle: '' }), r);
   assert.strictEqual(r.body.brandVoice.active, true);
+  const r2 = res();
+  await controller.saveBrandVoice(req({ brandVoiceId: off._id }, { name: 'Off', settings: SETTINGS, imageStyle: '' }), r2);
+  assert.strictEqual(r2.body.brandVoice.active, false);
+  assert.deepStrictEqual(store.filter((d) => d.active).map((d) => d.name), ['On']);
+});
+
+test('UX issue 4: a save ignores an active value in the body', async () => {
+  const v = seed({ name: 'Quiet' });
+  const r = res();
+  await controller.saveBrandVoice(req({ brandVoiceId: v._id }, { name: 'Quiet', settings: SETTINGS, imageStyle: '', active: true }), r);
+  assert.strictEqual(r.body.brandVoice.active, false);
 });
 
 test('a stale tab gets 409 VOICE_CHANGED with the stored copy, and nothing is written', async () => {
@@ -240,4 +262,31 @@ test('duplicate past the plan limit answers 403 QUOTA_EXCEEDED with the limit', 
   } finally {
     tierService.getOrgTierConfig = realConfig;
   }
+});
+
+/* ── UX pass (integration): one Default per workspace ───────────────── */
+
+test('two first visits at once create one Default voice, not two', async () => {
+  const r1 = res();
+  const r2 = res();
+  await Promise.all([
+    controller.getBrandVoice(req({}), r1),
+    controller.getBrandVoice(req({}), r2),
+  ]);
+  assert.strictEqual(r1.statusCode, 200);
+  assert.strictEqual(r2.statusCode, 200);
+  assert.strictEqual(store.filter((d) => d.workspace === 'ws1').length, 1);
+  assert.strictEqual(String(r1.body.brandVoice._id), String(r2.body.brandVoice._id));
+  assert.strictEqual(store[0].active, false);
+});
+
+test('the list and the page voice read at once still make one Default', async () => {
+  const r1 = res();
+  const r2 = res();
+  await Promise.all([
+    controller.listBrandVoices(req({}), r1),
+    controller.getBrandVoice(req({}), r2),
+  ]);
+  assert.strictEqual(store.filter((d) => d.workspace === 'ws1').length, 1);
+  assert.strictEqual(r1.body.voices.length, 1);
 });

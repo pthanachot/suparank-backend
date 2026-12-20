@@ -3,11 +3,15 @@ const mongoose = require('mongoose');
 const uploadSchema = new mongoose.Schema(
   {
     originalName: { type: String, required: true },
-    b2Key: { type: String, required: true },
+    // The archived copy in B2 (best effort since the UX pass: '' when B2 failed).
+    b2Key: { type: String, default: '' },
     size: { type: Number, required: true },
     words: { type: Number, default: 0 },
     summary: { type: String, default: '' },
     status: { type: String, enum: ['learning', 'learned', 'failed'], default: 'learning' },
+    // UX pass (issue 25): how the sample came in. Older records are files.
+    kind: { type: String, enum: ['file', 'google_doc', 'web_page', 'text'], default: 'file' },
+    sourceUrl: { type: String, default: '' },
   },
   { _id: true }
 );
@@ -56,6 +60,8 @@ const avatarSchema = new mongoose.Schema(
       formality: { type: Number, default: null, min: 0, max: 100 },
       warmth: { type: Number, default: null, min: 0, max: 100 },
       humor: { type: Number, default: null, min: 0, max: 100 },
+      // UX pass (issue 24): the brand voice's fourth slider, same 0 to 100 scale.
+      technicality: { type: Number, default: null, min: 0, max: 100 },
     },
     vocabulary: {
       uses: { type: [String], default: [] },
@@ -85,6 +91,11 @@ const avatarSchema = new mongoose.Schema(
     // 'titles', 'site', or 'none' for the general fallback topic), so the page
     // only says "from this workspace" when it is (round 3 trace, N2).
     previewTopicSource: { type: String, default: '' },
+    // UX pass (issue 26): the topic the user chose for the samples in Preview
+    // & Test (PATCH …/avatars/:id/preview-topic). '' = automatic: the
+    // writer's role or background, then the workspace's topic. When set, the
+    // samples are about it (previewTopicSource 'user').
+    previewTopicCustom: { type: String, trim: true, maxlength: 80, default: '' },
     previewGenericText: { type: String, default: '' },
     // Never-use words (voice and avatar) the samples still hold after their
     // one repair pass (M8). Empty = the samples follow the word lists.
@@ -98,8 +109,9 @@ const avatarSchema = new mongoose.Schema(
     previewVoiceName: { type: String },
     active: { type: Boolean, default: true },
     // CE10 Major 8: when the writer was last switched on. New articles start
-    // with the writer switched on most recently (contentVoice.findDefaultAvatar);
-    // a writer never toggled counts from createdAt (it starts switched on).
+    // with the writer switched on most recently (contentVoice.findDefaultAvatar).
+    // A writer never toggled counts from createdAt. UX pass (issue 23): new
+    // writers start off (createAvatar sets active false unless asked).
     activatedAt: { type: Date },
     // Counts saves of the editor's persona fields (round 3, two-tabs check):
     // a save names the revision it was edited from and gets 409

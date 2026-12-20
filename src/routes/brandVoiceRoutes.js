@@ -83,10 +83,17 @@ router.post('/:workspaceNumber/brand-voice/avatars', rwr, requirePermission('bra
 router.put('/:workspaceNumber/brand-voice/avatars/:avatarId', rwr, requirePermission('brandVoice.manage'), rejectIfLocked(Avatar, 'avatarId'), brandVoiceController.updateAvatar);
 router.delete('/:workspaceNumber/brand-voice/avatars/:avatarId', rwr, requirePermission('brandVoice.manage'), brandVoiceController.deleteAvatar);
 router.patch('/:workspaceNumber/brand-voice/avatars/:avatarId/toggle', rwr, requirePermission('brandVoice.manage'), rejectIfLocked(Avatar, 'avatarId'), brandVoiceController.toggleAvatar);
+// UX pass (issue 26): the topic of the avatar's samples, chosen in Preview & Test.
+router.patch('/:workspaceNumber/brand-voice/avatars/:avatarId/preview-topic', rwr, requirePermission('brandVoice.manage'), rejectIfLocked(Avatar, 'avatarId'), brandVoiceController.setAvatarPreviewTopic);
+router.patch('/:workspaceNumber/brand-voice/avatars/:avatarId', rwr, requirePermission('brandVoice.manage'), rejectIfLocked(Avatar, 'avatarId'), brandVoiceController.setAvatarPreviewTopic);
 router.post('/:workspaceNumber/brand-voice/avatars/:avatarId/test', rwr, requirePermission('brandVoice.manage'), rc('avatarTest', estAvatarTest), brandVoiceController.testAvatar);
 
-// Google Doc URL import
-router.post('/:workspaceNumber/brand-voice/avatars/:avatarId/import-url', rwr, requirePermission('brandVoice.manage'), brandVoiceController.importGoogleDoc);
+// Avatar writing samples (UX pass, issue 25): { url } a web page or a Google
+// Doc, or { text } pasted text. /samples is the new name; /import-url stays.
+router.post('/:workspaceNumber/brand-voice/avatars/:avatarId/import-url', rwr, requirePermission('brandVoice.manage'), brandVoiceController.importAvatarSample);
+router.post('/:workspaceNumber/brand-voice/avatars/:avatarId/samples', rwr, requirePermission('brandVoice.manage'), brandVoiceController.importAvatarSample);
+// The page's useAvatars.addExample posts here (same handler).
+router.post('/:workspaceNumber/brand-voice/avatars/:avatarId/examples', rwr, requirePermission('brandVoice.manage'), brandVoiceController.importAvatarSample);
 
 // Avatar file uploads (with multer error handling)
 router.post(

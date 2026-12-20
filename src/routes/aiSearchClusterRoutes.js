@@ -22,7 +22,15 @@ const rwrKw = [rwr, rf('keywords')];
 // A run is a flat 15 credits on every tier (not a fixed bundle, so Free pays
 // from its sample pool), 20 with the live ChatGPT check (aiCheck: true). The
 // controller holds exactly this price.
-const estClusteringRun = (req, { tier }) => resolveCredits('clusteringRun', { tier, aiCheck: req.body?.aiCheck === true });
+// v4: base by mode (15 new/drill, 10 more) plus the ticked engines; the
+// controller holds the same amount (aiCheck:true alone = ['chatgpt']).
+const estClusteringRun = (req, { tier }) => {
+  const b = req.body || {};
+  const mode = b.mode === 'more' || b.mode === 'drill' ? b.mode : 'new';
+  let checkEngines = Array.isArray(b.checkEngines) ? [...new Set(b.checkEngines.filter((e) => typeof e === 'string'))] : null;
+  if (!checkEngines) checkEngines = b.aiCheck === true ? ['chatgpt'] : [];
+  return resolveCredits('clusteringRun', { tier, mode, checkEngines, aiCheck: checkEngines.includes('chatgpt') });
+};
 
 // 10 started runs per user per hour (copy of workspaceRoutes perUserLimiter).
 // Refused requests (400, 402, 409, 503) do not count, so fixing a typo never

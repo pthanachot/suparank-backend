@@ -706,10 +706,10 @@ describe('buildEvidence', () => {
     assert.equal(ev.engine, 'chatgpt');
     assert.equal(ev.prompt, 'Which CRM is best?');
     assert.equal(ev.citations.length, 10);
-    assert.deepEqual(ev.citations[0], { url: 'https://www.example.com/a', domain: 'example.com' });
-    assert.deepEqual(ev.citations[1], { url: 'https://example.com/a', domain: 'example.com' });
-    assert.deepEqual(ev.citations[2], { url: 'https://real-site.com/page', domain: 'real-site.com' });
-    assert.deepEqual(ev.citations[3], { url: 'http://plain-http.org/x', domain: 'plain-http.org' });
+    assert.deepEqual(ev.citations[0], { url: 'https://www.example.com/a', domain: 'example.com', title: null });
+    assert.deepEqual(ev.citations[1], { url: 'https://example.com/a', domain: 'example.com', title: null });
+    assert.deepEqual(ev.citations[2], { url: 'https://real-site.com/page', domain: 'real-site.com', title: null });
+    assert.deepEqual(ev.citations[3], { url: 'http://plain-http.org/x', domain: 'plain-http.org', title: null });
     for (const c of ev.citations) assert.match(c.url, /^https?:\/\//);
     assert.ok(!ev.citations.some((c) => /localhost|192\.168|google\.com|javascript|ftp/.test(c.url)));
     assert.equal(typeof ev.checkedAt, 'string');
@@ -750,7 +750,7 @@ describe('buildEvidence', () => {
     const ev = buildEvidence({ answer: '', citations: urls }, { ...base, brandDomain: 'acme.com' });
     assert.equal(ev.brandCited, true);
     assert.equal(ev.citations.length, 10, 'still at most 10 stored');
-    assert.deepEqual(ev.citations[9], { url: 'https://acme.com/pricing', domain: 'acme.com' }, 'the brand citation takes the 10th slot');
+    assert.deepEqual(ev.citations[9], { url: 'https://acme.com/pricing', domain: 'acme.com', title: null }, 'the brand citation takes the 10th slot');
     assert.deepEqual(ev.citations.slice(0, 9).map((c) => c.domain), ['g2.com', 'g2.com', 'g2.com', 'g2.com', 'site0.com', 'site1.com', 'site2.com', 'site3.com', 'site4.com']);
     // The stored evidence and the derived opportunity agree.
     assert.equal(opportunityOf({ evidence: ev }, 'acme.com'), 'covered');
@@ -795,9 +795,9 @@ describe('buildEvidence', () => {
     assert.deepEqual(ev.citations.map((c) => c.domain), ['cited.com']);
   });
 
-  it('marks a Google surface with no AI answer as skipped', () => {
+  it('marks a Google surface with no AI answer as an ok measurement with reason no_answer (v4)', () => {
     const ev = buildEvidence({ noAnswer: true, answer: '', citations: [] }, { ...base, engine: 'ai_mode', brandDomain: 'acme.com' });
-    assert.equal(ev.status, 'skipped');
+    assert.equal(ev.status, 'ok');
     assert.equal(ev.reason, 'no_answer');
     assert.deepEqual(ev.citations, []);
     assert.equal(ev.brandCited, false);
@@ -1078,46 +1078,62 @@ describe('checkClusters (LLM Scraper only) and aiCheckAvailable', () => {
   const realScraper = scanEngine.searchChatGPTScraper;
   afterEach(() => { scanEngine.searchChatGPTScraper = realScraper; });
 
-  it('asks each first prompt ONCE through the scraper, all at once, max 10; never searchPlatform', async () => {
+  const onEnv = () => {
+    const saved = { l: process.env.DATAFORSEO_LOGIN, p: process.env.DATAFORSEO_PASSWORD, s: process.env.TRACKER_SCRAPER_ENGINES };
+    process.env.DATAFORSEO_LOGIN = 'l';
+    process.env.DATAFORSEO_PASSWORD = 'p';
+    delete process.env.TRACKER_SCRAPER_ENGINES;
+    return () => {
+      for (const [k, v] of [['DATAFORSEO_LOGIN', saved.l], ['DATAFORSEO_PASSWORD', saved.p], ['TRACKER_SCRAPER_ENGINES', saved.s]]) {
+        if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      }
+    };
+  };
+
+  it('asks each first prompt ONCE through the scraper, max 10 pages; never searchPlatform (v4 shape)', async () => {
+    const restore = onEnv();
     const asked = [];
-    let inFlight = 0;
-    let peak = 0;
     scanEngine.searchPlatform = async () => { throw new Error('the API chain must never be used'); };
     scanEngine.searchChatGPTScraper = async (prompt, ctx, opts) => {
       asked.push({ prompt, ctx, opts });
-      inFlight++;
-      peak = Math.max(peak, inFlight);
       await new Promise((r) => setTimeout(r, 5));
-      inFlight--;
       if (prompt.includes('boom')) throw new Error('vendor said secret');
       return { answer: 'Acme is good.', citations: ['https://acme.com/x', 'https://g2.com/y'], fanoutQueries: ['crm acme'] };
     };
     const clusters = Array.from({ length: 12 }, (_, i) => ({ prompts: [i === 3 ? 'boom prompt' : `prompt ${i}`] }));
     clusters[5] = { prompts: [] };
-    const out = await checkClusters({ clusters, brandDomain: 'acme.com', market: { locationCode: 2840, languageCode: 'en' }, ctx: { runId: 'r' }, available: true, timeoutMs: 1000 });
-    assert.equal(out.length, 10, 'max 10 checks');
-    assert.equal(asked.length, 9, 'one call per prompt, the empty one skipped');
-    assert.equal(peak, 9, 'all at once');
-    assert.ok(out.every((e) => e.source === 'check'));
-    assert.equal(out[0].status, 'ok');
-    assert.equal(out[0].engine, 'chatgpt');
-    assert.equal(out[0].brandCited, true);
-    assert.deepEqual(out[0].aiSearches, ['crm acme']);
-    assert.deepEqual([out[3].status, out[3].reason], ['failed', 'error']);
-    assert.ok(!JSON.stringify(out).includes('secret'));
-    assert.deepEqual([out[5].status, out[5].reason], ['skipped', 'no_prompt']);
-    assert.deepEqual(asked[0].opts, { market: { locationCode: 2840, languageCode: 'en' } });
+    try {
+      const { answers, answeredEngines } = await checkClusters({ clusters, engines: ['chatgpt'], brandDomain: 'acme.com', market: { locationCode: 2840, languageCode: 'en' }, ctx: { runId: 'r' }, deadlineMs: 1000 });
+      assert.equal(answers.length, 10, 'max 10 pages');
+      assert.equal(asked.length, 9, 'one call per prompt, the empty one skipped');
+      assert.deepEqual(answeredEngines, ['chatgpt']);
+      const out = answers.map((a) => a[0]);
+      assert.ok(answers.every((a, i) => (i === 5 ? a.length === 0 : a.length === 1)));
+      assert.ok(out.filter(Boolean).every((e) => e.source === 'check'));
+      assert.equal(out[0].status, 'ok');
+      assert.equal(out[0].engine, 'chatgpt');
+      assert.equal(out[0].brandCited, true);
+      assert.deepEqual(out[0].aiSearches, ['crm acme']);
+      assert.deepEqual([out[3].status, out[3].reason], ['failed', 'error']);
+      assert.ok(!JSON.stringify(answers).includes('secret'));
+      assert.deepEqual(asked[0].opts, { market: { locationCode: 2840, languageCode: 'en' } });
+    } finally { restore(); }
   });
 
-  it('times out per call and skips everything when unavailable', async () => {
-    scanEngine.searchChatGPTScraper = () => new Promise(() => {});
-    const slow = await checkClusters({ clusters: [{ prompts: ['p'] }], available: true, timeoutMs: 20 });
-    assert.deepEqual([slow[0].status, slow[0].reason, slow[0].source], ['failed', 'timeout', 'check']);
+  it('times out per call and asks nothing when the engine is unavailable', async () => {
+    const restore = onEnv();
+    try {
+      scanEngine.searchChatGPTScraper = () => new Promise(() => {});
+      const slow = await checkClusters({ clusters: [{ prompts: ['p'] }], engines: ['chatgpt'], deadlineMs: 20 });
+      assert.deepEqual([slow.answers[0][0].status, slow.answers[0][0].reason, slow.answers[0][0].source], ['failed', 'timeout', 'check']);
+      assert.deepEqual(slow.answeredEngines, []);
+    } finally { restore(); }
+    delete process.env.DATAFORSEO_LOGIN;
     let called = 0;
     scanEngine.searchChatGPTScraper = async () => { called++; return {}; };
-    const off = await checkClusters({ clusters: [{ prompts: ['p'] }, { prompts: ['q'] }], available: false });
+    const off = await checkClusters({ clusters: [{ prompts: ['p'] }, { prompts: ['q'] }], engines: ['chatgpt'] });
     assert.equal(called, 0);
-    assert.ok(off.every((e) => e.status === 'skipped' && e.reason === 'no_engine' && e.source === 'check'));
+    assert.deepEqual(off, { answers: [[], []], answeredEngines: [] });
   });
 
   it('aiCheckAvailable needs DataForSEO credentials and the scraper on for ChatGPT', () => {
@@ -1264,15 +1280,20 @@ describe('deriveRunView', () => {
   it('builds the RunDetail contract', () => {
     const view = deriveRunView(run);
     assert.deepEqual(Object.keys(view).sort(), [
-      'aiCheck', 'brandCitedClusters', 'brandDomain', 'checkedClusters', 'clusterCount', 'clusters', 'countryCode', 'countryName',
-      'createdAt', 'credits', 'engine', 'error', 'finishedAt', 'id', 'inputs', 'keywordCount', 'progress', 'promptCount', 'stage', 'status',
-      'summary', 'topDomains', 'topic', 'userPrompts',
+      'aiCheck', 'brandCitedClusters', 'brandDomain', 'checkEngines', 'checkedClusters', 'children', 'clusterCount', 'clusters', 'countryCode', 'countryName',
+      'createdAt', 'credits', 'engine', 'error', 'finishedAt', 'id', 'inputs', 'keywordCount', 'mode', 'moreCount', 'parent', 'parentClusterId', 'parentRunId',
+      'progress', 'promptCount', 'stage', 'status', 'summary', 'topDomains', 'topic', 'userPrompts',
     ]);
+    assert.deepEqual(view.checkEngines, ['chatgpt'], 'a v3 run with aiCheck reads as checkEngines [chatgpt]');
+    assert.deepEqual([view.mode, view.parentRunId, view.parentClusterId, view.parent, view.children, view.moreCount], ['new', null, null, null, [], null]);
     assert.equal(view.aiCheck, true);
     assert.deepEqual(view.inputs, { keywordSource: 'kr_history', keywordsFetchedAt: '2026-12-15T08:00:00.000Z', googleKeywords: 120, questions: 6, trackedPrompts: 3 });
     const c1 = view.clusters[0];
-    assert.deepEqual(Object.keys(c1).sort(), ['demand', 'difficulty', 'evidence', 'fanout', 'id', 'intent', 'intentMix', 'isPillar', 'keyword', 'keywordVolume',
-      'keywords', 'name', 'opportunity', 'page', 'prompts', 'stage', 'summary', 'tracked'].sort());
+    assert.deepEqual(Object.keys(c1).sort(), ['answers', 'demand', 'difficulty', 'drills', 'evidence', 'fanout', 'id', 'intent', 'intentMix', 'isPillar', 'keyword', 'keywordVolume',
+      'keywords', 'kept', 'name', 'opportunity', 'page', 'prompts', 'stage', 'summary', 'tracked'].sort());
+    assert.deepEqual(c1.answers, [c1.evidence], 'a legacy run: answers = [evidence]');
+    assert.equal(c1.kept, false);
+    assert.deepEqual(c1.drills, []);
     assert.equal(c1.difficulty, 62);
     assert.deepEqual(c1.intentMix, { informational: 0.7, commercial: 0.3, transactional: 0, navigational: 0 });
     assert.deepEqual(c1.keywords, [
@@ -1322,7 +1343,7 @@ describe('deriveRunView', () => {
     assert.equal(view.summary.demand, 11255);
 
     // Top domains: g2 in 2 clusters (3 citations), then the 1 cluster ones by citations then name.
-    assert.deepEqual(view.topDomains, [
+    assert.deepEqual(view.topDomains.map(({ pages, ...d }) => d), [
       { domain: 'g2.com', clusters: 2, citations: 3, isBrand: false },
       { domain: 'acme.com', clusters: 1, citations: 1, isBrand: true },
       { domain: 'capterra.com', clusters: 1, citations: 1, isBrand: false },
@@ -1395,7 +1416,7 @@ describe('summarizeRun', () => {
     assert.deepEqual(s, {
       id: '6765a1b2c3d4e5f6a7b8c9d0', topic: 't', countryCode: 'TH', countryName: 'Thailand', status: 'done', stage: 'done',
       createdAt: '2026-12-01T00:00:00.000Z', finishedAt: null,
-      clusterCount: 3, promptCount: 6, keywordCount: 0, brandCitedClusters: 1, checkedClusters: 2,
+      clusterCount: 3, promptCount: 6, keywordCount: 0, brandCitedClusters: 1, checkedClusters: 2, mode: 'new', parentRunId: null, parentClusterId: null,
     });
   });
 });

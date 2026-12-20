@@ -10,6 +10,7 @@
  */
 
 const { canonicalKeyword } = require('../keywordService');
+const { CLUSTER_CHECK_ENGINES } = require('../../config/creditCosts');
 
 const RUN_STATUSES = Object.freeze(['queued', 'running', 'done', 'failed']);
 const RUN_STAGES = Object.freeze(['queued', 'gather', 'group', 'enrich', 'check', 'done', 'failed']);
@@ -26,6 +27,11 @@ const PAGE_FORMATS = Object.freeze(['guide', 'comparison', 'listicle', 'how-to',
 /** Sort rank of an opportunity: gap before covered before unchecked. */
 const OPPORTUNITY_RANK = Object.freeze({ gap: 0, covered: 1, unchecked: 2 });
 const MAX_TOP_DOMAINS = 12;
+const RUN_MODES = Object.freeze(['new', 'more', 'drill']);
+/** Live-check engines in CHECK_ENGINES order (evidence.js), the answer order after the tracker's. */
+const CHECK_ENGINES = CLUSTER_CHECK_ENGINES;
+const MAX_DOMAIN_PAGES = 10;
+const MAX_PAGE_PROMPTS = 3;
 
 // ─── Small coercions ────────────────────────────────────────────────────────
 
@@ -115,7 +121,8 @@ function viewEvidence(ev) {
     if (!/^https?:\/\//i.test(url)) continue;
     const domain = (c && typeof c.domain === 'string' && c.domain) || domainOfUrl(url);
     if (!domain) continue;
-    citations.push({ url, domain: domain.toLowerCase().replace(/^www\./, '') });
+    const title = c && typeof c.title === 'string' && c.title.trim() ? c.title.trim() : null;
+    citations.push({ url, domain: domain.toLowerCase().replace(/^www\./, ''), title });
   }
   return {
     status: oneOf(ev.status, EVIDENCE_STATUSES, 'failed'),
@@ -187,10 +194,41 @@ function viewIntentMix(m) {
   return any ? out : null;
 }
 
-/** A stored cluster → the Cluster contract minus `opportunity`. */
+/** A readable AI answer: status ok and an answer to be cited in (not a Google "no AI answer"). */
+function isReadable(ev) {
+  return !!ev && ev.status === 'ok' && ev.reason !== 'no_answer';
+}
+
+/** Answer order: the tracker first, then live checks in CHECK_ENGINES order (stable). */
+function answerRank(ev) {
+  const src = ev && ev.source === 'tracker' ? 0 : 1;
+  const e = CHECK_ENGINES.indexOf(ev && ev.engine);
+  return src * 100 + (e >= 0 ? e : 99);
+}
+
+/**
+ * The cluster's answers: the stored v4 list, or, for an older run, its one
+ * evidence when something was asked (a skipped "not requested" is no answer).
+ */
+function viewAnswers(src) {
+  const stored = Array.isArray(src.answers) ? src.answers.map(viewEvidence).filter(Boolean) : [];
+  if (stored.length > 0) {
+    return stored.map((ev, i) => ({ ev, i }))
+      .sort((a, b) => (answerRank(a.ev) - answerRank(b.ev)) || (a.i - b.i))
+      .map((x) => x.ev);
+  }
+  const legacy = viewEvidence(src.evidence);
+  return legacy && legacy.status !== 'skipped' ? [legacy] : [];
+}
+
+/** A stored cluster → the Cluster contract minus `opportunity` and `drills`. */
 function viewCluster(c, i) {
   const src = c && typeof c === 'object' ? c : {};
   const page = src.page && typeof src.page === 'object' ? src.page : {};
+  const answers = viewAnswers(src);
+  // evidence = the first readable answer (tracker first, then engine order),
+  // else the first answer (a failure to show), else what was stored.
+  const evidence = answers.find(isReadable) || answers[0] || viewEvidence(src.evidence);
   return {
     id: typeof src.id === 'string' && src.id ? src.id : `c${i + 1}`,
     name: str(src.name),
@@ -211,30 +249,43 @@ function viewCluster(c, i) {
       title: str(page.title),
       mustCover: strings(page.mustCover),
     },
-    evidence: viewEvidence(src.evidence),
+    evidence,
+    answers,
+    kept: src.kept === true,
     demand: numOrNull(src.demand),
   };
 }
 
+/** The answers derive reads for a cluster: `answers` when given, else its evidence. */
+function answersOf(cluster) {
+  if (cluster && Array.isArray(cluster.answers) && cluster.answers.length > 0) return cluster.answers;
+  return cluster && cluster.evidence ? [cluster.evidence] : [];
+}
+
+function citesBrand(ev, brand) {
+  return ev.brandCited === true
+    || (Array.isArray(ev.citations) && ev.citations.some((c) => hostMatchesBrand(
+      (c && typeof c.domain === 'string' && c.domain.toLowerCase().replace(/^www\./, '')) || domainOfUrl(c && c.url), brand,
+    )));
+}
+
 /**
- * A cluster's opportunity (D4):
- *  - 'covered': the AI answer was read and cites the brand's site;
- *  - 'gap': the AI answer was read and does not cite it;
- *  - 'unchecked': no brand domain, or no readable answer (failed, skipped, none).
+ * A cluster's opportunity (D4, v4 over ALL answers):
+ *  - 'covered': ANY readable answer cites the brand's site;
+ *  - 'gap': at least one readable answer and none cites it;
+ *  - 'unchecked': no brand domain, or no readable answer (failed, skipped,
+ *    a Google "no AI answer", none).
  *
- * @param {{ evidence?: object|null }} cluster
+ * @param {{ answers?: object[], evidence?: object|null }} cluster
  * @param {string|null} brandDomain
  * @returns {'covered'|'gap'|'unchecked'}
  */
 function opportunityOf(cluster, brandDomain) {
   const brand = normalizeBrand(brandDomain || '');
-  const ev = cluster && cluster.evidence;
-  if (!brand || !ev || ev.status !== 'ok') return 'unchecked';
-  const cited = ev.brandCited === true
-    || (Array.isArray(ev.citations) && ev.citations.some((c) => hostMatchesBrand(
-      (c && typeof c.domain === 'string' && c.domain.toLowerCase().replace(/^www\./, '')) || domainOfUrl(c && c.url), brand,
-    )));
-  return cited ? 'covered' : 'gap';
+  if (!brand) return 'unchecked';
+  const readable = answersOf(cluster).filter(isReadable);
+  if (readable.length === 0) return 'unchecked';
+  return readable.some((ev) => citesBrand(ev, brand)) ? 'covered' : 'gap';
 }
 
 function idNumber(id) {
@@ -280,25 +331,67 @@ function orderClusters(clusters) {
  * whose answer cites it and the total citations. Sorted by clusters, then
  * citations (high to low), then domain (A to Z). At most 12.
  */
+function byText(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Sites the AI answers cite, over ALL readable answers of all clusters:
+ * per domain, the clusters whose answers cite it, the total citations, and
+ * its cited pages (CitedPage[]: url, first title given, citations, clusters
+ * {id,name}, engines in CHECK_ENGINES order, up to 3 prompts), most cited
+ * first, max 10. Domains sorted by clusters, then citations (high to low),
+ * then domain (A to Z). At most 12.
+ */
 function topDomainsOf(clusters, brand) {
   const byDomain = new Map();
   for (const c of clusters) {
-    const ev = c.evidence;
-    if (!ev || ev.status !== 'ok') continue;
     const inThisCluster = new Set();
-    for (const cit of ev.citations) {
-      const entry = byDomain.get(cit.domain) || { domain: cit.domain, clusters: 0, citations: 0, isBrand: hostMatchesBrand(cit.domain, brand) };
-      entry.citations++;
-      if (!inThisCluster.has(cit.domain)) {
-        inThisCluster.add(cit.domain);
-        entry.clusters++;
+    for (const ev of answersOf(c)) {
+      if (!isReadable(ev)) continue;
+      for (const cit of Array.isArray(ev.citations) ? ev.citations : []) {
+        if (!cit || !cit.domain || !cit.url) continue;
+        let entry = byDomain.get(cit.domain);
+        if (!entry) {
+          entry = { domain: cit.domain, clusters: 0, citations: 0, isBrand: hostMatchesBrand(cit.domain, brand), pageMap: new Map() };
+          byDomain.set(cit.domain, entry);
+        }
+        entry.citations++;
+        if (!inThisCluster.has(cit.domain)) {
+          inThisCluster.add(cit.domain);
+          entry.clusters++;
+        }
+        let page = entry.pageMap.get(cit.url);
+        if (!page) {
+          page = { url: cit.url, title: null, citations: 0, clusterMap: new Map(), engineSet: new Set(), prompts: [], order: entry.pageMap.size };
+          entry.pageMap.set(cit.url, page);
+        }
+        page.citations++;
+        if (!page.title && typeof cit.title === 'string' && cit.title) page.title = cit.title;
+        if (!page.clusterMap.has(c.id)) page.clusterMap.set(c.id, { id: c.id, name: c.name });
+        if (ev.engine) page.engineSet.add(ev.engine);
+        const p = typeof ev.prompt === 'string' ? ev.prompt.trim() : '';
+        if (p && page.prompts.length < MAX_PAGE_PROMPTS && !page.prompts.includes(p)) page.prompts.push(p);
       }
-      byDomain.set(cit.domain, entry);
     }
   }
   return [...byDomain.values()]
-    .sort((a, b) => (b.clusters - a.clusters) || (b.citations - a.citations) || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0))
-    .slice(0, MAX_TOP_DOMAINS);
+    .sort((a, b) => (b.clusters - a.clusters) || (b.citations - a.citations) || byText(a.domain, b.domain))
+    .slice(0, MAX_TOP_DOMAINS)
+    .map(({ pageMap, ...d }) => ({
+      ...d,
+      pages: [...pageMap.values()]
+        .sort((a, b) => (b.citations - a.citations) || (b.clusterMap.size - a.clusterMap.size) || (a.order - b.order))
+        .slice(0, MAX_DOMAIN_PAGES)
+        .map((p) => ({
+          url: p.url,
+          title: p.title,
+          citations: p.citations,
+          clusters: [...p.clusterMap.values()],
+          engines: CHECK_ENGINES.filter((e) => p.engineSet.has(e)),
+          prompts: p.prompts,
+        })),
+    }));
 }
 
 function queryKey(q) {
@@ -327,15 +420,16 @@ function summaryOf(clusters) {
       if (k.source !== 'ai') placed.add(key);
       if (k.volume != null && !measured.has(key)) measured.set(key, k.volume);
     }
-    if (c.evidence && c.evidence.status === 'ok') checked++;
+    const readable = answersOf(c).filter(isReadable);
+    if (readable.length > 0) checked++;
     if (c.opportunity === 'covered') brandCited++;
     for (const f of c.fanout) {
       const key = queryKey(f.query);
       if (key) searches.add(key);
       if (key && f.volume != null && !measured.has(key)) measured.set(key, f.volume);
     }
-    if (c.evidence && c.evidence.status === 'ok') {
-      for (const q of c.evidence.aiSearches) {
+    for (const ev of readable) {
+      for (const q of Array.isArray(ev.aiSearches) ? ev.aiSearches : []) {
         const key = queryKey(q);
         if (key) searches.add(key);
       }
@@ -355,13 +449,60 @@ function summaryOf(clusters) {
   return { clusters: clusters.length, keywords: placed.size, prompts, tracked, aiSearches: searches.size, checked, brandCited, demand };
 }
 
-/** The clusters of a stored run, shaped and with their opportunity. */
-function viewClusters(run, brand) {
+/** extras.children lean docs → RunDetail.children, newest first (bad rows dropped). */
+function viewChildren(list) {
+  const out = [];
+  for (const ch of Array.isArray(list) ? list : []) {
+    if (!ch || typeof ch !== 'object') continue;
+    const runId = idString(ch._id != null ? ch._id : ch.runId);
+    if (!runId) continue;
+    out.push({
+      runId,
+      mode: oneOf(ch.mode, RUN_MODES, 'new'),
+      status: oneOf(ch.status, RUN_STATUSES, 'failed'),
+      topic: str(ch.topic),
+      parentClusterId: typeof ch.parentClusterId === 'string' && ch.parentClusterId ? ch.parentClusterId : null,
+      createdAt: toIso(ch.createdAt) || objectIdIso(ch._id) || new Date(0).toISOString(),
+    });
+  }
+  return out.sort((a, b) => byText(b.createdAt, a.createdAt) || byText(b.runId, a.runId));
+}
+
+/** extras.parent → RunParent, or null. */
+function viewParent(p) {
+  if (!p || typeof p !== 'object') return null;
+  const runId = idString(p.runId);
+  if (!runId) return null;
+  return {
+    runId,
+    topic: str(p.topic),
+    clusterId: typeof p.clusterId === 'string' && p.clusterId ? p.clusterId : null,
+    clusterName: typeof p.clusterName === 'string' && p.clusterName ? p.clusterName : null,
+  };
+}
+
+/** The clusters of a stored run, shaped, with their opportunity and drills. */
+function viewClusters(run, brand, children = []) {
   return (Array.isArray(run && run.clusters) ? run.clusters : []).map((c, i) => {
     const view = viewCluster(c, i);
     view.opportunity = opportunityOf(view, brand);
+    view.drills = children
+      .filter((ch) => ch.mode === 'drill' && ch.parentClusterId === view.id)
+      .map((ch) => ({ runId: ch.runId, status: ch.status, createdAt: ch.createdAt }));
     return view;
   });
+}
+
+/**
+ * The engines a run asked live, in CHECK_ENGINES order: run.checkEngines
+ * (v4), else ['chatgpt'] for a v3 run with aiCheck, else [].
+ */
+function checkEnginesOf(run) {
+  if (run && Array.isArray(run.checkEngines)) {
+    const want = new Set(run.checkEngines);
+    return CHECK_ENGINES.filter((e) => want.has(e));
+  }
+  return run && run.aiCheck === true ? ['chatgpt'] : [];
 }
 
 function summaryFields(run, clusters) {
@@ -384,6 +525,9 @@ function summaryFields(run, clusters) {
     // without a brand domain, so the runs list never reads "0 of 7 cited"
     // for a run that checked no site. With a brand it equals the ok answers.
     checkedClusters: clusters.filter((c) => c.opportunity !== 'unchecked').length,
+    mode: oneOf(run && run.mode, RUN_MODES, 'new'),
+    parentRunId: run && run.parentRunId != null && idString(run.parentRunId) ? idString(run.parentRunId) : null,
+    parentClusterId: run && typeof run.parentClusterId === 'string' && run.parentClusterId ? run.parentClusterId : null,
   };
 }
 
@@ -418,10 +562,14 @@ function summarizeRun(run) {
  *   { _id, topic, countryCode, countryName, status, stage, createdAt, finishedAt,
  *     brandDomain, userPrompts, engine, progress, error, credits, clusters }
  */
-function deriveRunView(run) {
+function deriveRunView(run, extras = { parent: null, children: [] }) {
+  const ex = extras && typeof extras === 'object' ? extras : {};
   const brand = normalizeBrand(run && run.brandDomain);
-  const clusters = viewClusters(run, brand);
+  const children = viewChildren(ex.children);
+  const clusters = viewClusters(run, brand, children);
   const base = summaryFields(run, clusters);
+  const checkEngines = checkEnginesOf(run);
+  const moreCount = Number.isInteger(run && run.moreCount) && run.moreCount > 0 ? run.moreCount : null;
   const progress = run && run.progress && typeof run.progress === 'object' ? run.progress : {};
   const error = run && run.error && typeof run.error === 'object' && typeof run.error.code === 'string' && run.error.code
     ? { code: run.error.code, message: str(run.error.message) }
@@ -431,8 +579,10 @@ function deriveRunView(run) {
     ...base,
     brandDomain: brand || null,
     userPrompts: strings(run && run.userPrompts),
-    aiCheck: !!(run && run.aiCheck === true),
-    engine: oneOf(run && run.engine, ENGINE_IDS, null),
+    aiCheck: checkEngines.length > 0,
+    // The first live-check engine; a v2 run (no live check, evidence engine) keeps its stored one.
+    engine: checkEngines[0] || oneOf(run && run.engine, ENGINE_IDS, null),
+    checkEngines,
     inputs: viewInputs(run && run.inputs),
     progress: {
       stage: stageOf(progress.stage, base.stage),
@@ -444,6 +594,9 @@ function deriveRunView(run) {
     clusters: orderClusters(clusters),
     topDomains: topDomainsOf(clusters, brand),
     summary: summaryOf(clusters),
+    parent: viewParent(ex.parent),
+    children,
+    moreCount,
   };
 }
 
@@ -452,5 +605,8 @@ module.exports = {
   orderClusters,
   deriveRunView,
   summarizeRun,
-  __test: { topDomainsOf, summaryOf, normalizeBrand, viewCluster, viewEvidence, viewInputs, toIso, objectIdIso },
+  __test: {
+    topDomainsOf, summaryOf, normalizeBrand, viewCluster, viewEvidence, viewInputs, toIso, objectIdIso,
+    viewAnswers, viewChildren, viewParent, checkEnginesOf, isReadable,
+  },
 };

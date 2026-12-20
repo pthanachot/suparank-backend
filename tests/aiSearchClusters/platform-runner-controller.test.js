@@ -957,6 +957,12 @@ describe('getMeta', () => {
     assert.equal(res.statusCode, 200);
     assert.deepEqual(res.body, {
       creditCost: PRICE, aiCheckCost: CHECK_PRICE, aiCheckAvailable: true, maxPrompts: 10, brandDomain: null, activeRunId: null, trackedPrompts: 0, recentSearches: [],
+      // v4: the stub evidence has no engineOptions, so ChatGPT alone.
+      engines: [{ id: 'chatgpt', label: 'ChatGPT', credits: 5, available: true }],
+      moreCost: 10,
+      drillCost: PRICE,
+      moreCount: { min: 1, max: 8, default: 3 },
+      maxPages: 18,
     });
 
     // Tracked prompts: active and unlocked only. Recent searches: unlocked, newest first, max 8, KR codes.
@@ -1046,7 +1052,7 @@ describe('validation (400 VALIDATION with the field)', () => {
   it('accepts: no brand domain, empty prompts, 10 prompts with duplicates, a display-name market', { timeout: 60_000 }, async () => {
     const { readCreateBody } = controller.__test;
     const ok = readCreateBody({ topic: '  CRM   for  teams ', countryCode: 'United Kingdom', brandDomain: '', prompts: [] });
-    assert.deepEqual(ok.value, { topic: 'CRM for teams', countryCode: 'UK', countryName: 'United Kingdom', languageName: 'English', brandDomain: null, prompts: [], aiCheck: false });
+    assert.deepEqual(ok.value, { topic: 'CRM for teams', countryCode: 'UK', countryName: 'United Kingdom', languageName: 'English', brandDomain: null, prompts: [], aiCheck: false, checkEngines: [] });
     const many = readCreateBody({ topic: 'crm', countryCode: 'de', prompts: [...Array.from({ length: 10 }, (_, i) => `prompt ${i}`), 'PROMPT 0', ''] });
     assert.equal(many.value.prompts.length, 10);
     assert.equal(many.value.languageName, 'German');
@@ -1488,8 +1494,13 @@ describe('end to end with the real enrich + derive modules (fetch stubbed)', () 
     const res = await create(world, validBody({ brandDomain: 'acme-test.com' }));
     assert.equal(res.statusCode, 202);
     const detailKeys = ['id', 'topic', 'countryCode', 'countryName', 'status', 'stage', 'createdAt', 'finishedAt', 'clusterCount', 'promptCount', 'keywordCount',
-      'brandCitedClusters', 'checkedClusters', 'brandDomain', 'userPrompts', 'aiCheck', 'engine', 'inputs', 'progress', 'error', 'credits', 'clusters', 'topDomains', 'summary'];
+      'brandCitedClusters', 'checkedClusters', 'brandDomain', 'userPrompts', 'aiCheck', 'engine', 'inputs', 'progress', 'error', 'credits', 'clusters', 'topDomains', 'summary',
+      // v4
+      'mode', 'parentRunId', 'parentClusterId', 'checkEngines', 'parent', 'children', 'moreCount'];
     assert.deepEqual(Object.keys(res.body.run).sort(), [...detailKeys].sort());
+    assert.equal(res.body.run.mode, 'new');
+    assert.equal(res.body.run.parent, null);
+    assert.deepEqual(res.body.run.children, []);
     await runner.__test.whenIdle();
 
     const get = makeRes();
@@ -1504,7 +1515,9 @@ describe('end to end with the real enrich + derive modules (fetch stubbed)', () 
     assert.equal(run.clusters[0].isPillar, true, 'pillar first');
     const c = run.clusters[0];
     assert.deepEqual(Object.keys(c).sort(), ['id', 'name', 'summary', 'keyword', 'keywordVolume', 'difficulty', 'intent', 'intentMix', 'stage', 'isPillar',
-      'keywords', 'prompts', 'tracked', 'fanout', 'page', 'evidence', 'demand', 'opportunity'].sort());
+      'keywords', 'prompts', 'tracked', 'fanout', 'page', 'evidence', 'demand', 'opportunity', 'answers', 'kept', 'drills'].sort());
+    assert.equal(c.kept, false);
+    assert.deepEqual(c.answers.map((a) => a.source), ['tracker'], 'the tracker answer is in answers');
     assert.equal(c.keywords[0].keyword, 'crm part 1', 'main keyword first');
     assert.equal(c.keywordVolume, 1000, 'KR volume kept as is');
     assert.equal(c.difficulty, 30, 'KR difficulty kept as is');

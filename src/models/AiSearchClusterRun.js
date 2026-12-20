@@ -29,12 +29,15 @@ const { Schema } = mongoose;
 const STATUSES = ['queued', 'running', 'done', 'failed'];
 // v3 stages (kc/SPEC-v3.md): gather -> group -> enrich -> check. The v2
 // values (discover, evidence, demand) stay so older runs still load.
+const MODES = ['new', 'more', 'drill'];
 const STAGES = ['queued', 'gather', 'group', 'enrich', 'check', 'discover', 'evidence', 'demand', 'done', 'failed'];
 
 const citationSchema = new Schema(
   {
     url: { type: String, default: '' },
     domain: { type: String, default: '' },
+    // v4: the page title when the engine gave one.
+    title: { type: String, default: null },
   },
   { _id: false, id: false }
 );
@@ -125,6 +128,11 @@ const clusterSchema = new Schema(
     fanout: { type: [fanoutSchema], default: [] },
     page: { type: pageSchema, default: () => ({}) },
     evidence: { type: evidenceSchema, default: null },
+    // v4: every answer of this page (tracker first, then the live checks in
+    // CHECK_ENGINES order). `evidence` stays the first ok one.
+    answers: { type: [evidenceSchema], default: [] },
+    // v4 mode "more": true when the page was copied from the parent run.
+    kept: { type: Boolean, default: false },
     demand: { type: Number, default: null },
   },
   { _id: false, id: false }
@@ -150,7 +158,24 @@ const aiSearchClusterRunSchema = new Schema(
     brandDomain: { type: String, default: null },
     userPrompts: { type: [{ type: String, maxlength: 1000 }], default: [] },
     // The optional live ChatGPT check (+aiCheckCredits), asked for at create.
+    // Compat: v4 runs set it when checkEngines is non-empty.
     aiCheck: { type: Boolean, default: false },
+    // v4 (kc/SPEC-v4.md): how the run was started. new: a topic; more: keep
+    // some pages of a parent run and find more; drill: clusters inside one
+    // page of a parent run.
+    mode: { type: String, enum: MODES, default: 'new' },
+    parentRunId: { type: Schema.Types.ObjectId, ref: 'AiSearchClusterRun', default: null },
+    parentClusterId: { type: String, default: null },
+    keepClusterIds: { type: [String], default: [] },
+    moreCount: { type: Number, default: null },
+    // The engines asked live (CHECK_ENGINES ids, in that order).
+    checkEngines: { type: [String], default: [] },
+    // The gathered pool (Google keyword rows max 150, questions max 10), so a
+    // "more" run can group again without a vendor gather.
+    pool: {
+      keywords: { type: [keywordSchema], default: [] },
+      questions: { type: [String], default: [] },
+    },
     // What the gather stage found (types.ts RunInputs).
     inputs: {
       keywordSource: { type: String, default: 'none' }, // kr_history | cache | fresh | none
@@ -199,6 +224,8 @@ const aiSearchClusterRunSchema = new Schema(
 
 // The runs list (newest first) and every workspace-scoped read.
 aiSearchClusterRunSchema.index({ workspaceId: 1, createdAt: -1 });
+// v4: a run's children (more / drill runs started from it).
+aiSearchClusterRunSchema.index({ workspaceId: 1, parentRunId: 1, createdAt: -1 });
 // One active run per workspace (kc/SPEC.md D3).
 aiSearchClusterRunSchema.index(
   { workspaceId: 1 },
@@ -212,6 +239,7 @@ aiSearchClusterRunSchema.index(
 
 aiSearchClusterRunSchema.statics.STATUSES = STATUSES;
 aiSearchClusterRunSchema.statics.STAGES = STAGES;
+aiSearchClusterRunSchema.statics.MODES = MODES;
 
 module.exports = mongoose.models.AiSearchClusterRun
   || mongoose.model('AiSearchClusterRun', aiSearchClusterRunSchema);

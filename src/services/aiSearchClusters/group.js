@@ -278,6 +278,7 @@ Return only the JSON object that matches the schema.`;
  */
 function buildGroupPrompt({
   topic, countryName, languageName, userPrompts = [], keywords = [], questions = [], tracked = [], today,
+  exclude = [], count = null, rejected = [],
 } = {}) {
   const market = cleanText(countryName) || 'United States';
   const language = cleanText(languageName) || marketLanguageName(market) || `the main language of ${market}`;
@@ -321,8 +322,68 @@ function buildGroupPrompt({
   } else {
     out.push('User prompts: none.');
   }
-  return { instructions: INSTRUCTIONS, input: out.join('\n') };
+  const more = moreMode({ exclude, count, rejected });
+  if (!more) return { instructions: INSTRUCTIONS, input: out.join('\n') };
+
+  // v4 mode "more": the user keeps these pages and wants `count` NEW ones.
+  out.push('');
+  out.push('Pages the user already has (never repeat or overlap them):');
+  more.exclude.forEach((e, i) => out.push(`${i + 1}. ${lineText(e.name)} | ${lineText(e.keyword)}`));
+  if (more.rejected.length > 0) {
+    out.push('');
+    out.push('Pages the user rejected (do not recreate them):');
+    more.rejected.forEach((e, i) => out.push(`${i + 1}. ${lineText(e.name)} | ${lineText(e.keyword)}`));
+  }
+  const pillarLine = more.allowPillar
+    ? 'At most one new cluster has "isPillar": true, and only when none of the pages the user has is the overview page.'
+    : 'Every new cluster has "isPillar": false: the user already has the overview page.';
+  const instructions = INSTRUCTIONS
+    .replace('Group the input into 5 to 10 clusters.', `Group the input into exactly ${more.count} NEW cluster${more.count === 1 ? '' : 's'}. Each new cluster is a page the user does not have yet: it must not cover the same search intent as any page the user already has.`)
+    .replace(/- Exactly one cluster has "isPillar": true:[^\n]*/, `- ${pillarLine}`);
+  return { instructions, input: out.join('\n') };
 }
+
+/**
+ * v4 mode "more" options, cleaned, or null for a normal grouping.
+ * exclude: the kept pages [{ name, keyword, isPillar? }]; count: 1..8.
+ */
+function moreMode({ exclude = [], count = null, rejected = [] } = {}) {
+  const n = Number(count);
+  if (!Number.isInteger(n) || n < 1) return null;
+  const clean = (arr) => (Array.isArray(arr) ? arr : [])
+    .filter((e) => e && typeof e === 'object' && typeof e.name === 'string' && e.name.trim())
+    .map((e) => ({ name: cleanText(e.name), keyword: cleanText(typeof e.keyword === 'string' ? e.keyword : ''), isPillar: e.isPillar === true }));
+  const list = clean(exclude);
+  // v4 owner decision: the pages the user unticked are not rebuilt.
+  const no = clean(rejected).slice(0, 30);
+  return { exclude: list, rejected: no, count: Math.min(n, LIMITS.maxClusters), allowPillar: !list.some((e) => e.isPillar) };
+}
+
+const sameText = (a, b) => !!a && !!b && String(a).trim().toLowerCase().replace(/\s+/g, ' ') === String(b).trim().toLowerCase().replace(/\s+/g, ' ');
+
+/** True when a new cluster repeats a rejected page (same name or same main keyword). */
+function repeatsRejected(c, rejected) {
+  return rejected.some((r) => sameText(c.name, r.name) || (r.keyword && sameText(c.keyword, r.keyword)));
+}
+
+// Synthetic page that holds a place in selectCandidates (it needs 3 kept
+// clusters and dedupes names and keywords): a new cluster that repeats a
+// kept page's name or keyword is merged into it and so dropped.
+const KEPT_MARK = '__keptPage';
+const keptRaw = (e, i) => ({
+  name: e.name || `Kept page ${i + 1}`,
+  summary: '',
+  keyword: e.keyword || '',
+  keywordRefs: [],
+  trackedRefs: [],
+  intent: 'informational',
+  stage: 'learn',
+  isPillar: e.isPillar === true,
+  prompts: [`Placeholder question number ${i + 1} for a page the user already has`],
+  fanout: [],
+  page: { format: 'guide', title: '', mustCover: [] },
+  [KEPT_MARK]: true,
+});
 
 // ─── normalizeGrouping (pure) ───────────────────────────────────────────────
 
@@ -384,7 +445,35 @@ function byVolume(a, b) {
  * @returns {Array<object>} normalizeDiscovery's cluster shape plus keywords[] and tracked[]
  */
 function normalizeGrouping(parsed, {
-  keywords = [], questions = [], tracked = [], userPrompts = [],
+  keywords = [], questions = [], tracked = [], userPrompts = [], exclude = [], count = null, rejected = [],
+} = {}) {
+  const more = moreMode({ exclude, count, rejected });
+  if (more) {
+    // The kept pages go first as placeholders (2 pads keep selectCandidates'
+    // minimum of 3); they are dropped from the result.
+    const raws = Array.isArray(parsed && parsed.clusters) ? parsed.clusters.filter((c) => c && typeof c === 'object') : [];
+    const holders = more.exclude.map(keptRaw);
+    while (holders.length < 2) holders.push(keptRaw({ name: `Reserved slot ${holders.length + 1}`, keyword: '' }, holders.length + more.exclude.length));
+    // No excluded pillar: a placeholder must not take the pillar from a new one.
+    // Sized from count (review F1): never fewer candidates than the pages asked for.
+    const fresh = raws
+      .filter((c) => !repeatsRejected(c, more.rejected))
+      .slice(0, Math.max(more.count, Math.min(more.count + 4, 20 - holders.length)))
+      .map((c) => (more.allowPillar ? c : { ...c, isPillar: false }));
+    const list = normalizeAll({ clusters: [...holders, ...fresh] }, {
+      keywords, questions, tracked, userPrompts: [], maxClusters: holders.length + more.count,
+    });
+    const out = list.filter((c) => !c[KEPT_MARK] && !repeatsRejected(c, more.rejected)).slice(0, more.count);
+    return out.map((c, i) => {
+      const { [KEPT_MARK]: _drop, ...rest } = c;
+      return { ...rest, id: `c${i + 1}`, isPillar: more.allowPillar ? rest.isPillar === true : false };
+    });
+  }
+  return normalizeAll(parsed, { keywords, questions, tracked, userPrompts, maxClusters: LIMITS.maxClusters });
+}
+
+function normalizeAll(parsed, {
+  keywords = [], questions = [], tracked = [], userPrompts = [], maxClusters = LIMITS.maxClusters,
 } = {}) {
   const { byId, keywordIdByCanon, trackedIdByKey } = refTable({ keywords, questions, tracked });
   const trackedKeys = new Set(trackedIdByKey.keys());
@@ -401,10 +490,13 @@ function normalizeGrouping(parsed, {
 
   const picked = selectCandidates(parsed, {
     userPrompts,
-    maxClusters: LIMITS.maxClusters,
+    maxClusters,
     promptsPerCluster: LIMITS.promptsPerCluster,
     reservedPromptKeys: trackedKeys,
-    onCandidate(c, raw) { c.refs = refList(raw && raw.keywordRefs, raw && raw.trackedRefs).concat(copiedTracked(raw)); },
+    onCandidate(c, raw) {
+      c.refs = raw && raw[KEPT_MARK] ? [] : refList(raw && raw.keywordRefs, raw && raw.trackedRefs).concat(copiedTracked(raw));
+      if (raw && raw[KEPT_MARK]) c[KEPT_MARK] = true;
+    },
     onMerge(into, dup) { into.refs = into.refs.concat(dup.refs); },
     hasContent(c) { return c.refs.some((id) => byId.has(id) && byId.get(id).kind === 'tracked'); },
   });
@@ -469,6 +561,7 @@ function normalizeGrouping(parsed, {
       demand: null,
       keywords: ordered.map(keywordOut),
       tracked: c.trackedPlaced.map((e) => e.item),
+      ...(c[KEPT_MARK] ? { [KEPT_MARK]: true } : {}),
     };
   });
 }
@@ -511,7 +604,11 @@ function bookCost(ctx, model, data) {
  */
 async function groupClusters({
   topic, countryName, languageName, userPrompts = [], keywords = [], questions = [], tracked = [], ctx = null,
+  exclude = [], count = null, rejected = [],
 } = {}) {
+  const more = moreMode({ exclude, count, rejected });
+  // v4 mode "more": 1..count new pages are enough.
+  const minClusters = more ? 1 : LIMITS.minClusters;
   const apiKey = process.env.CHATGPT_API_KEY;
   if (!apiKey) throw codedError('AI_UNAVAILABLE', 'AI grouping is not configured.');
 
@@ -519,6 +616,7 @@ async function groupClusters({
   const effort = scanEngine.isOpenAiReasoningModel(model) ? scanEngine.openAiReasoningEffort(model, 'low') : null;
   const { instructions, input } = buildGroupPrompt({
     topic, countryName, languageName, userPrompts, keywords, questions, tracked, today: todayIso(),
+    exclude, count, rejected,
   });
   const body = {
     model,
@@ -551,8 +649,8 @@ async function groupClusters({
     }
     if (!parsed) continue;
     parsedSomething = true;
-    const clusters = normalizeGrouping(parsed, { keywords, questions, tracked, userPrompts });
-    if (clusters.length >= LIMITS.minClusters) return { clusters, model, api: 'chat' };
+    const clusters = normalizeGrouping(parsed, { keywords, questions, tracked, userPrompts, exclude, count, rejected });
+    if (clusters.length >= minClusters) return { clusters, model, api: 'chat' };
     warn(step, 'too few valid clusters');
   }
 
@@ -567,6 +665,7 @@ module.exports = {
   GROUP_SCHEMA,
   LIMITS,
   __test: {
+    moreMode,
     refTable,
     refId,
     INSTRUCTIONS,

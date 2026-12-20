@@ -128,15 +128,20 @@ const KEYWORDS = {
     credits: 10, active: false, markupClass: 'licensed_data',
     note: 'PARTIAL — top-10 fetched but not analyzed as a keyword action. Not billed until built.',
   },
-  // Search Clusters (kc/SPEC-v3.md "Pricing"): one async run, a flat 15 in
-  // every scenario (KR / tracker data reused or not), +5 when the live ChatGPT
-  // check is asked for. Held at the gate price; settled at 15 (+5 only when at
-  // least one live check came back) when the run is done, refunded when it fails.
+  // Search Clusters (kc/SPEC-v3.md "Pricing", v4 engines): one async run, a
+  // flat base in every scenario (KR / tracker data reused or not), plus each
+  // ticked live-check engine. Held at the gate price; settled at the base plus
+  // every engine that returned at least one answer (clusteringSettleCredits)
+  // when the run is done, refunded when it fails.
   clusteringRun: {
-    credits: 15, aiCheckCredits: 5, active: true, markupClass: 'platform_ai',
-    variable: (ctx = {}) => 15 + (ctx && ctx.aiCheck === true ? 5 : 0),
-    note: 'Search clusters run: Labs keyword ideas, 1 grouping LLM call (+1 retry), 1 Labs keyword_overview call. '
-      + '+5 for the optional live ChatGPT check (LLM Scraper only, max 10 calls).',
+    credits: 15, moreCredits: 10, aiCheckCredits: 5, active: true, markupClass: 'platform_ai',
+    // kc/SPEC-v4.md 2: a flat price per ticked live-check engine, covering its
+    // worst case (one call per page, max 10 pages, no retry, no fallback chain).
+    engineCredits: Object.freeze({ chatgpt: 5, gemini: 5, perplexity: 10, ai_mode: 10, ai_overview: 10, claude: 20 }),
+    variable: (ctx = {}) => clusteringRunCredits(ctx),
+    note: 'Search clusters run: 15 (new or drill down) or 10 (find more pages: no keyword gather), '
+      + 'plus each ticked live-check engine (ChatGPT 5, Gemini 5, Perplexity 10, Google AI Mode 10, '
+      + 'Google AI Overviews 10, Claude 20; one call per page, max 10). aiCheck:true alone = ChatGPT.',
   },
 };
 
@@ -213,6 +218,50 @@ const BRAND = {
   },
 };
 
+// ─── Search Clusters pricing helpers (kc/SPEC-v4.md 2) ──────
+/** Live-check engine ids in CHECK_ENGINES order (evidence.js keeps the same list). */
+const CLUSTER_CHECK_ENGINES = Object.freeze(['chatgpt', 'gemini', 'perplexity', 'ai_mode', 'ai_overview', 'claude']);
+
+/**
+ * The engines a clusteringRun ctx pays for: ctx.checkEngines (unique, known,
+ * in CLUSTER_CHECK_ENGINES order) when it is an array; else ['chatgpt'] when
+ * ctx.aiCheck === true (v3 compat); else [].
+ */
+function clusteringRunEngines(ctx = {}) {
+  const c = ctx && typeof ctx === 'object' ? ctx : {};
+  if (Array.isArray(c.checkEngines)) {
+    const want = new Set(c.checkEngines.filter((e) => typeof e === 'string'));
+    return CLUSTER_CHECK_ENGINES.filter((id) => want.has(id));
+  }
+  return c.aiCheck === true ? ['chatgpt'] : [];
+}
+
+/** Base price: 10 for "find more pages", 15 for a new run or a drill down. */
+function clusteringRunBase(ctx = {}) {
+  return ctx && ctx.mode === 'more' ? KEYWORDS.clusteringRun.moreCredits : KEYWORDS.clusteringRun.credits;
+}
+
+function sumEngineCredits(engines) {
+  const table = KEYWORDS.clusteringRun.engineCredits;
+  return engines.reduce((n, id) => n + (table[id] || 0), 0);
+}
+
+/** The held (gate) price: base + every ticked engine. */
+function clusteringRunCredits(ctx = {}) {
+  return clusteringRunBase(ctx) + sumEngineCredits(clusteringRunEngines(ctx));
+}
+
+/**
+ * The settled price of a done run: base + the engines that were ticked AND
+ * returned at least one answer (answeredEngines from evidence.checkClusters).
+ * Never above the held price.
+ */
+function clusteringSettleCredits({ mode, checkEngines, aiCheck, answeredEngines } = {}) {
+  const ticked = clusteringRunEngines({ checkEngines, aiCheck });
+  const answered = new Set(Array.isArray(answeredEngines) ? answeredEngines : []);
+  return clusteringRunBase({ mode }) + sumEngineCredits(ticked.filter((id) => answered.has(id)));
+}
+
 const CREDIT_COSTS = {
   ...CONTENT,
   ...KEYWORDS,
@@ -235,4 +284,5 @@ const CHAT_RESERVE_TOKENS = 8001;
 
 module.exports = {
   CREDIT_COSTS, ACTIVE_ACTIONS, FIXED_BUNDLE_ACTIONS, IMAGE_MAX_BILLED_IMAGES, CHAT_RESERVE_TOKENS,
+  CLUSTER_CHECK_ENGINES, clusteringRunEngines, clusteringRunCredits, clusteringSettleCredits,
 };

@@ -48,8 +48,10 @@ const LIMITS = Object.freeze({
 
 // Fields a client never sees (fencing token, ledger ids, billing internals).
 const PRIVATE_FIELDS = '-runToken -creditTxId -creditAmount -tier -__v';
-// The runs list needs counts, not page plans or summaries.
-const LIST_FIELDS = `${PRIVATE_FIELDS} -clusters.page -clusters.summary`;
+// The runs list needs counts, not page plans, summaries, answers or the pool.
+const LIST_FIELDS = `${PRIVATE_FIELDS} -clusters.page -clusters.summary -clusters.answers -pool`;
+// A run view never carries the pool (it is the runner's input only).
+const VIEW_FIELDS = `${PRIVATE_FIELDS} -pool`;
 
 const derive = () => runner.dep('derive');
 
@@ -201,11 +203,154 @@ function readCreateBody(body) {
     if (typeof b.aiCheck !== 'boolean') return { field: 'aiCheck', error: 'Send aiCheck as true or false.' };
     aiCheck = b.aiCheck;
   }
-  if (aiCheck && !checkAvailable()) {
+  const engines = readCheckEngines(b, aiCheck);
+  if (engines.error) return engines;
+  if (aiCheck && (b.checkEngines === undefined || b.checkEngines === null) && engines.value.length === 0) {
     return { field: 'aiCheck', error: 'The live ChatGPT check is not available right now. Run without it.' };
   }
 
-  return { value: { topic, ...market, brandDomain, prompts, aiCheck } };
+  return { value: { topic, ...market, brandDomain, prompts, aiCheck: engines.value.length > 0, checkEngines: engines.value } };
+}
+
+/** evidence.engineOptions(), [] on error. */
+function engineOptions() {
+  try {
+    const ev = runner.dep('evidence');
+    if (typeof ev.engineOptions === 'function') {
+      const list = ev.engineOptions();
+      if (Array.isArray(list)) return list;
+    }
+    // Before v4 evidence: ChatGPT only.
+    return [{ id: 'chatgpt', label: 'ChatGPT', credits: 5, available: checkAvailable() }];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * body.checkEngines (v4) or the v3 aiCheck flag → { value: EngineId[] } in
+ * CHECK_ENGINES order, or { field: 'checkEngines', error }. An unknown or
+ * unavailable engine is refused, never dropped.
+ */
+function readCheckEngines(b, aiCheck) {
+  const options = engineOptions();
+  if (b.checkEngines === undefined || b.checkEngines === null) {
+    if (!aiCheck) return { value: [] };
+    const gpt = options.find((o) => o.id === 'chatgpt');
+    return { value: gpt && gpt.available === true ? ['chatgpt'] : [] };
+  }
+  if (!Array.isArray(b.checkEngines) || b.checkEngines.length > 12) {
+    return { field: 'checkEngines', error: 'Send the AI engines as a list.' };
+  }
+  const want = new Set();
+  for (const id of b.checkEngines) {
+    const o = typeof id === 'string' ? options.find((x) => x.id === id) : null;
+    if (!o) return { field: 'checkEngines', error: 'Choose AI engines from the list.' };
+    if (o.available !== true) return { field: 'checkEngines', error: `${o.label} is not available right now. Untick it and try again.` };
+    want.add(o.id);
+  }
+  return { value: options.map((o) => o.id).filter((id) => want.has(id)) };
+}
+
+const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
+const MORE_COUNT = Object.freeze({ min: 1, max: 8, default: 3 });
+/** Kept plus new pages in one "more" run (runner MAX_MORE_CLUSTERS). */
+const MAX_MORE_PAGES = 18;
+
+/**
+ * A more / drill body, checked against its parent run. Returns { value } (the
+ * run fields to create), or { status, body } to answer with.
+ */
+async function readChildBody(body, ws, mode) {
+  const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const bad = (field, error) => ({ status: 400, body: { error, code: 'VALIDATION', field } });
+  if (typeof b.parentRunId !== 'string' || !OBJECT_ID_RE.test(b.parentRunId)) {
+    return { status: 404, body: { error: 'Run not found', code: 'NOT_FOUND' } };
+  }
+  const parent = await AiSearchClusterRun.findOne({ _id: b.parentRunId, workspaceId: ws._id })
+    .select('topic countryCode countryName languageName brandDomain userPrompts status clusters.id clusters.keyword')
+    .lean();
+  if (!parent) return { status: 404, body: { error: 'Run not found', code: 'NOT_FOUND' } };
+  if (parent.status !== 'done') {
+    return { status: 409, body: { error: 'This run has not finished yet. Try again when it is done.', code: 'PARENT_NOT_DONE' } };
+  }
+  const ids = new Set((parent.clusters || []).map((c) => c.id));
+
+  let aiCheck = false;
+  if (b.aiCheck !== undefined && b.aiCheck !== null) {
+    if (typeof b.aiCheck !== 'boolean') return bad('aiCheck', 'Send aiCheck as true or false.');
+    aiCheck = b.aiCheck;
+  }
+  const engines = readCheckEngines(b, aiCheck);
+  if (engines.error) return bad(engines.field, engines.error);
+  // Asking for the check while no engine can run it is refused, never dropped.
+  if (aiCheck && (b.checkEngines === undefined || b.checkEngines === null) && engines.value.length === 0) {
+    return bad('aiCheck', 'The live ChatGPT check is not available right now. Run without it.');
+  }
+  const common = {
+    countryCode: parent.countryCode,
+    countryName: parent.countryName,
+    languageName: parent.languageName || 'English',
+    brandDomain: parent.brandDomain || null,
+    aiCheck: engines.value.length > 0,
+    checkEngines: engines.value,
+    mode,
+    parentRunId: parent._id,
+  };
+
+  if (mode === 'more') {
+    if (!Array.isArray(b.keepClusterIds) || b.keepClusterIds.length === 0) {
+      return bad('keepClusterIds', 'Choose at least one page to keep.');
+    }
+    const keep = [];
+    for (const id of b.keepClusterIds) {
+      if (typeof id !== 'string' || !ids.has(id)) return bad('keepClusterIds', 'Choose pages from this run.');
+      if (!keep.includes(id)) keep.push(id);
+    }
+    const count = b.count === undefined || b.count === null ? MORE_COUNT.default : b.count;
+    if (!Number.isInteger(count) || count < MORE_COUNT.min || count > MORE_COUNT.max) {
+      return bad('count', `Find between ${MORE_COUNT.min} and ${MORE_COUNT.max} new pages.`);
+    }
+    // Kept plus new pages must fit in one plan, so no paid new page is cut.
+    // Owner decision: one message, field count.
+    if (keep.length + count > MAX_MORE_PAGES) {
+      return bad('count', `A plan can hold up to ${MAX_MORE_PAGES} pages. Keep fewer pages or find fewer new ones.`);
+    }
+    return {
+      value: {
+        ...common,
+        topic: parent.topic,
+        prompts: Array.isArray(parent.userPrompts) ? parent.userPrompts : [],
+        keepClusterIds: keep,
+        moreCount: count,
+      },
+    };
+  }
+
+  // drill
+  if (typeof b.parentClusterId !== 'string' || !ids.has(b.parentClusterId)) {
+    return bad('parentClusterId', 'Choose a page from this run.');
+  }
+  const page = parent.clusters.find((c) => c.id === b.parentClusterId);
+  let topic;
+  if (b.topic !== undefined && b.topic !== null && b.topic !== '') {
+    topic = cleanText(b.topic);
+    if (!topic || charCount(topic) < LIMITS.topicMin || charCount(topic) > LIMITS.topicMax || !/[\p{L}\p{N}]/u.test(topic)) {
+      return bad('topic', `Enter a topic between ${LIMITS.topicMin} and ${LIMITS.topicMax} characters.`);
+    }
+  } else {
+    topic = cleanText(page.keyword || '') || '';
+    if (charCount(topic) < LIMITS.topicMin) return bad('topic', `Enter a topic between ${LIMITS.topicMin} and ${LIMITS.topicMax} characters.`);
+    topic = Array.from(topic).slice(0, LIMITS.topicMax).join('');
+  }
+  return { value: { ...common, topic, prompts: [], parentClusterId: b.parentClusterId } };
+}
+
+/** The create body's mode, or null when it is not one. */
+function modeOf(body) {
+  const m = body && typeof body === 'object' ? body.mode : undefined;
+  if (m === undefined || m === null || m === '') return 'new';
+  return m === 'new' || m === 'more' || m === 'drill' ? m : null;
 }
 
 /** True when the live check can run (evidence.aiCheckAvailable). Never throws. */
@@ -324,7 +469,7 @@ async function getMeta(req, res) {
     let creditCost = 0;
     let aiCheckCost = 0;
     try {
-      creditCost = resolveCredits('clusteringRun', { tier });
+      creditCost = resolveCredits('clusteringRun', { tier, mode: 'new', checkEngines: [] });
       aiCheckCost = Math.max(0, resolveCredits('clusteringRun', { tier, aiCheck: true }) - creditCost);
     } catch (e) {
       console.error(`${LOG} price lookup failed:`, e && e.message);
@@ -337,10 +482,21 @@ async function getMeta(req, res) {
       activeRunId(ws._id),
     ]);
 
+    const engines = engineOptions().map((o) => ({ id: o.id, label: o.label, credits: o.credits, available: o.available === true }));
+    const gpt = engines.find((o) => o.id === 'chatgpt');
+    let moreCost = 10;
+    try {
+      moreCost = resolveCredits('clusteringRun', { tier, mode: 'more', checkEngines: [] });
+    } catch { /* list price */ }
     return res.json({
       creditCost,
-      aiCheckCost,
-      aiCheckAvailable: checkAvailable(),
+      aiCheckCost: gpt ? gpt.credits : aiCheckCost,
+      aiCheckAvailable: gpt ? gpt.available : checkAvailable(),
+      engines,
+      moreCost,
+      drillCost: creditCost,
+      moreCount: { ...MORE_COUNT },
+      maxPages: MAX_MORE_PAGES,
       maxPrompts: LIMITS.maxPrompts,
       brandDomain: brandDomain || null,
       activeRunId: active,
@@ -383,7 +539,12 @@ async function holdCredits(req, run) {
   let amount = 0;
   try {
     // The same amount the route gate estimated (estClusteringRun).
-    amount = resolveCredits('clusteringRun', { tier: cc.tier, aiCheck: run.aiCheck === true });
+    amount = resolveCredits('clusteringRun', {
+      tier: cc.tier,
+      mode: run.mode || 'new',
+      checkEngines: Array.isArray(run.checkEngines) ? [...run.checkEngines] : [],
+      aiCheck: run.aiCheck === true,
+    });
   } catch (e) {
     console.error(`${LOG} price lookup failed (not charged):`, e && e.message);
     return { txId: null, amount: 0 };
@@ -424,9 +585,24 @@ async function holdCredits(req, run) {
 
 async function createRun(req, res) {
   const ws = req.workspace;
-  const parsed = readCreateBody(req.body);
-  if (parsed.error) return invalid(res, parsed.field, parsed.error);
-  const input = parsed.value;
+  const mode = modeOf(req.body);
+  if (!mode) return invalid(res, 'mode', 'Choose how to start the run.');
+  let input;
+  if (mode === 'new') {
+    const parsed = readCreateBody(req.body);
+    if (parsed.error) return invalid(res, parsed.field, parsed.error);
+    input = { ...parsed.value, mode: 'new' };
+  } else {
+    let child;
+    try {
+      child = await readChildBody(req.body, ws, mode);
+    } catch (e) {
+      console.error(`${LOG} createRun parent read failed:`, e && e.message);
+      return res.status(500).json({ error: 'We could not start the run. Try again.', code: 'INTERNAL' });
+    }
+    if (child.status) return res.status(child.status).json(child.body);
+    input = child.value;
+  }
 
   let run = null;
   // Outside the try, so the catch can refund a hold the link step never
@@ -445,6 +621,12 @@ async function createRun(req, res) {
       brandDomain: input.brandDomain,
       userPrompts: input.prompts,
       aiCheck: input.aiCheck === true,
+      checkEngines: input.checkEngines || [],
+      mode: input.mode || 'new',
+      parentRunId: input.parentRunId || null,
+      parentClusterId: input.parentClusterId || null,
+      keepClusterIds: input.keepClusterIds || [],
+      moreCount: input.moreCount || null,
       tier: (req.creditContext && req.creditContext.tier) || '',
       status: 'queued',
       stage: 'queued',
@@ -503,11 +685,13 @@ async function createRun(req, res) {
       prompts: input.prompts.length,
       brandDomain: !!input.brandDomain,
       aiCheck: input.aiCheck === true,
+      mode: input.mode || 'new',
+      engines: (input.checkEngines || []).length,
     }, req.user?.userId, req.user?.impersonatedBy);
 
     const view = run.toObject({ depopulate: true });
-    for (const f of ['runToken', 'creditTxId', 'creditAmount', 'tier', '__v']) delete view[f];
-    res.status(202).json({ run: derive().deriveRunView(view) });
+    for (const f of ['runToken', 'creditTxId', 'creditAmount', 'tier', '__v', 'pool']) delete view[f];
+    res.status(202).json({ run: derive().deriveRunView(view, { parent: null, children: [] }) });
     runner.startRun(String(run._id));
     return undefined;
   } catch (err) {
@@ -529,13 +713,57 @@ async function createRun(req, res) {
 
 // ─── GET /:runId ───────────────────────────────────────────────────────────
 
+/** The breadcrumb parent of a more / drill run (types.ts RunParent), null when gone. Never throws. */
+async function parentView(run) {
+  if (!run.parentRunId) return null;
+  try {
+    const p = await AiSearchClusterRun.findOne({ _id: run.parentRunId, workspaceId: run.workspaceId })
+      .select('topic clusters.id clusters.name')
+      .lean();
+    if (!p) return null;
+    const page = run.parentClusterId ? (p.clusters || []).find((c) => c.id === run.parentClusterId) : null;
+    return {
+      runId: String(p._id),
+      topic: p.topic,
+      clusterId: page ? page.id : null,
+      clusterName: page ? page.name : null,
+    };
+  } catch (e) {
+    console.warn(`${LOG} parent lookup failed:`, e && e.message);
+    return null;
+  }
+}
+
+/** Runs started from this one, newest first, max 20. [] on error. */
+async function childrenOf(run) {
+  try {
+    const rows = await AiSearchClusterRun.find({ workspaceId: run.workspaceId, parentRunId: run._id })
+      .sort({ createdAt: -1 })
+      .limit(20)
+      .select('mode status topic parentClusterId createdAt')
+      .lean();
+    return rows.map((r) => ({
+      runId: String(r._id),
+      mode: r.mode || 'new',
+      status: r.status,
+      topic: r.topic,
+      parentClusterId: r.parentClusterId || null,
+      createdAt: r.createdAt ? new Date(r.createdAt).toISOString() : null,
+    }));
+  } catch (e) {
+    console.warn(`${LOG} children lookup failed:`, e && e.message);
+    return [];
+  }
+}
+
 async function getRun(req, res) {
   try {
     const run = await AiSearchClusterRun.findOne({ _id: req.params.runId, workspaceId: req.workspace._id })
-      .select(PRIVATE_FIELDS)
+      .select(VIEW_FIELDS)
       .lean();
     if (!run) return res.status(404).json({ error: 'Run not found', code: 'NOT_FOUND' });
-    return res.json({ run: derive().deriveRunView(run) });
+    const [parent, children] = await Promise.all([parentView(run), childrenOf(run)]);
+    return res.json({ run: derive().deriveRunView(run, { parent, children }) });
   } catch (err) {
     console.error(`${LOG} getRun error:`, err && err.message);
     return res.status(500).json({ error: 'We could not load this run. Try again.', code: 'INTERNAL' });
@@ -569,5 +797,7 @@ module.exports = {
   getRun,
   deleteRun,
   LIMITS,
-  __test: { readCreateBody, resolveMarket },
+  MORE_COUNT,
+  MAX_MORE_PAGES,
+  __test: { readCreateBody, readCheckEngines, readChildBody, resolveMarket },
 };

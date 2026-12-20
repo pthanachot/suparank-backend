@@ -337,7 +337,13 @@ function trackerEvidence(platform, { prompt, brandDomain, trackerDomain, answere
   const answer = typeof platform.aiResponse === 'string' ? platform.aiResponse : '';
   const brand = evidence.normalizeHost(brandDomain || '');
   const built = evidence.buildEvidence(
-    { citedUrls: urls, answer, fanoutQueries: platform.fanoutQueries },
+    {
+      citedUrls: urls,
+      answer,
+      fanoutQueries: platform.fanoutQueries,
+      // Titles of the tracker's cited pages (kc/SPEC-v4.md 1), matched by URL.
+      sources: Array.isArray(platform.sources) ? platform.sources : [],
+    },
     { engine, prompt, brandDomain: brand || null },
   );
   let brandCited = !!built.brandCited;
@@ -485,6 +491,8 @@ async function gatherInputs({ workspaceId, topic, countryCode, countryName, bran
 
 module.exports = {
   gatherInputs,
+  // v4 mode "more": a fresh tracker read (free) beside the parent's pool.
+  gatherTracked: (args) => settle(gatherTracked(args || {}), [], 'tracker'),
   LIMITS,
   TRACKED_ENGINE_PREFERENCE,
   __test: {

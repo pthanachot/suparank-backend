@@ -71,6 +71,11 @@ const MAX_KEYWORDS = 50;
 const MAX_TRACKED = 30;
 const CHECK_TIMEOUT_MS = 100 * 1000;
 const MIN_CLUSTERS = 3;
+// v4: the stored pool (kc/SPEC-v4.md 3a) and the "more" run's cap.
+const POOL_KEYWORDS = 150;
+const POOL_QUESTIONS = 10;
+const MAX_MORE_CLUSTERS = 18;
+const CHECK_CONCURRENCY = 12;
 const SWEEP_LIMIT = 500;
 
 // ─── Dependencies (lazy, injectable) ──────────────────────────────────────
@@ -227,7 +232,7 @@ function storedEvidence(ev) {
   const citations = Array.isArray(ev.citations)
     ? ev.citations
       .filter((c) => c && typeof c === 'object' && typeof c.url === 'string' && /^https?:\/\//i.test(c.url))
-      .map((c) => ({ url: c.url.slice(0, 2048), domain: str(c.domain, 253) }))
+      .map((c) => ({ url: c.url.slice(0, 2048), domain: str(c.domain, 253), title: str(c.title, 300) || null }))
     : [];
   return {
     status,
@@ -246,7 +251,7 @@ function storedEvidence(ev) {
 const KEYWORD_SOURCES = new Set(['google', 'question', 'ai']);
 const INTENTS = ['informational', 'commercial', 'transactional', 'navigational'];
 
-function storedKeywords(list) {
+function storedKeywords(list, max = MAX_KEYWORDS) {
   if (!Array.isArray(list)) return [];
   const out = [];
   for (const k of list) {
@@ -261,10 +266,20 @@ function storedKeywords(list) {
       cpc: numOrNull(k.cpc),
       source: KEYWORD_SOURCES.has(k.source) ? k.source : 'google',
     });
-    if (out.length >= MAX_KEYWORDS) break;
+    if (out.length >= max) break;
   }
   return out;
 }
+
+/** The gathered pool as the model stores it (v4: max 150 keywords, 10 questions). */
+function storedPool(keywords, questions) {
+  return {
+    keywords: storedKeywords(keywords, POOL_KEYWORDS),
+    questions: strList(questions, 300).slice(0, POOL_QUESTIONS),
+  };
+}
+
+const answersOf = (list) => (Array.isArray(list) ? list.map(storedEvidence).filter(Boolean).slice(0, 12) : []);
 
 const boolOrNull = (v) => (typeof v === 'boolean' ? v : null);
 
@@ -317,12 +332,12 @@ function storedInputs(i) {
 }
 
 /** Clusters as the model stores them, ids c1..cN kept unique. */
-function storedClusters(list) {
+function storedClusters(list, max = MAX_CLUSTERS) {
   if (!Array.isArray(list)) return [];
   const seen = new Set();
   return list
     .filter((c) => c && typeof c === 'object')
-    .slice(0, MAX_CLUSTERS)
+    .slice(0, max)
     .map((c, i) => {
       let id = str(c.id, 20);
       if (!id || seen.has(id)) id = `c${i + 1}`;
@@ -350,18 +365,32 @@ function storedClusters(list) {
           mustCover: strList(page.mustCover, 300),
         },
         evidence: storedEvidence(c.evidence),
+        answers: answersOf(c.answers),
+        kept: c.kept === true,
         demand: numOrNull(c.demand),
       };
     });
 }
 
+/**
+ * The one evidence a cluster stores beside its answers (the runs list reads
+ * only this): the first readable answer that cites the brand, else the first
+ * readable one (status ok, not Google's no_answer), else null.
+ */
+function summaryEvidence(answers) {
+  const readable = (Array.isArray(answers) ? answers : []).filter((a) => a && a.status === 'ok' && a.reason !== 'no_answer');
+  return readable.find((a) => a.brandCited === true) || readable[0] || null;
+}
+
 /** Evidence for a cluster the check stage gave nothing for. */
-function missingCheck(cluster) {
+function missingCheck(cluster, engine = 'chatgpt') {
+  // No prompt means no call was made: say so, never "failed".
+  const noPrompt = !(cluster.prompts && cluster.prompts[0]);
   return {
-    status: 'failed',
-    reason: 'error',
+    status: noPrompt ? 'skipped' : 'failed',
+    reason: noPrompt ? 'no_prompt' : 'error',
     source: 'check',
-    engine: 'chatgpt',
+    engine: engine || 'chatgpt',
     prompt: (cluster.prompts && cluster.prompts[0]) || '',
     citations: [],
     brandCited: false,
@@ -399,10 +428,104 @@ async function tierOf(run) {
 
 const EMPTY_GATHER = Object.freeze({ keywords: [], questions: [], tracked: [], inputs: null });
 
+const kwKey = (k) => String(k || '').trim().toLowerCase().replace(/\s+/g, ' ');
+const clusterNum = (id) => {
+  const m = /^c(\d+)/.exec(String(id || ''));
+  return m ? Number(m[1]) : 0;
+};
+
 /**
- * gather -> group -> enrich -> check for a claimed run (kc/SPEC-v3.md).
- * Returns { clusters, engine, checksOk }. Throws a coded error when the run
- * fails, RUN_LOST when the run was taken from this runner.
+ * A pool built from a run's stored clusters (review F6): their keyword rows
+ * with metrics, and their question keywords as questions. No vendor cost.
+ */
+function poolFromClusters(clusters) {
+  const keywords = [];
+  const questions = [];
+  const seen = new Set();
+  for (const c of Array.isArray(clusters) ? clusters : []) {
+    for (const k of (c && Array.isArray(c.keywords) ? c.keywords : [])) {
+      const key = kwKey(k && k.keyword);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      if (k.source === 'question') {
+        questions.push(k.keyword);
+        continue;
+      }
+      keywords.push({ keyword: k.keyword, volume: k.volume ?? null, difficulty: k.difficulty ?? null, intent: k.intent ?? null, cpc: k.cpc ?? null, source: k.source === 'ai' ? 'ai' : 'google' });
+    }
+  }
+  return storedPool(keywords, questions);
+}
+
+// Time kept back from the run deadline for the done write and the settle.
+const CHECK_RESERVE_MS = 30 * 1000;
+
+/**
+ * The check stage's budget (review F5): what is left of maxRunMs since the
+ * claim, minus the reserve. 0 means no call starts.
+ */
+function checkBudgetMs(run, now = Date.now()) {
+  const started = run && run.startedAt ? new Date(run.startedAt).getTime() : now;
+  const t0 = Number.isFinite(started) ? started : now;
+  return Math.max(0, timings.maxRunMs - (now - t0) - CHECK_RESERVE_MS);
+}
+
+/** The engines a run asks live: run.checkEngines, else ['chatgpt'] for a v3 aiCheck run. */
+function checkEnginesOf(run) {
+  const list = Array.isArray(run.checkEngines) ? run.checkEngines.filter((e) => typeof e === 'string' && e) : [];
+  if (list.length > 0) return [...new Set(list)];
+  return run.aiCheck === true ? ['chatgpt'] : [];
+}
+
+/** The parent run of a more / drill run (same workspace), lean, or null. */
+async function parentOf(run) {
+  if (!run.parentRunId) return null;
+  try {
+    return await AiSearchClusterRun.findOne({ _id: run.parentRunId, workspaceId: run.workspaceId })
+      .select('topic clusters pool status')
+      .lean();
+  } catch (e) {
+    console.warn(`${LOG} parent read failed for run ${run._id}:`, e && e.message);
+    return null;
+  }
+}
+
+/** A fresh tracker read (free). [] on any failure. */
+async function trackedFor(run) {
+  try {
+    const g = dep('gather');
+    if (typeof g.gatherTracked !== 'function') return [];
+    const t = await g.gatherTracked({ workspaceId: run.workspaceId, brandDomain: run.brandDomain || null });
+    return Array.isArray(t) ? t : [];
+  } catch (e) {
+    if (isLostError(e)) throw e;
+    return [];
+  }
+}
+
+async function gatherFor(run, ctx) {
+  try {
+    const g = await dep('gather').gatherInputs({
+      workspaceId: run.workspaceId,
+      topic: run.topic,
+      countryCode: run.countryCode,
+      countryName: run.countryName,
+      brandDomain: run.brandDomain || null,
+      ctx,
+    });
+    if (g && typeof g === 'object') return g;
+  } catch (e) {
+    if (isLostError(e)) throw e;
+    console.warn(`${LOG} gather failed for run ${run._id} (run continues):`, e && e.message);
+  }
+  return EMPTY_GATHER;
+}
+
+/**
+ * gather -> group -> enrich -> check for a claimed run (kc/SPEC-v3.md, v4
+ * modes kc/SPEC-v4.md). Returns { clusters, engine, answeredEngines }.
+ * Throws a coded error when the run fails, RUN_LOST when the run was taken
+ * from this runner.
  */
 async function pipeline(run, io) {
   const ctx = {
@@ -413,48 +536,118 @@ async function pipeline(run, io) {
     ledgerAction: 'ai_search_clusters',
     runId: String(run._id),
   };
+  const mode = run.mode === 'more' || run.mode === 'drill' ? run.mode : 'new';
+  const parent = mode === 'new' ? null : await parentOf(run);
 
-  // 1. gather (KR history / cache / fresh keywords, PAA questions, tracked
-  // prompts). Fail-soft: never throws by contract; a throw counts as empty.
+  // 1. gather. "more": the parent's pool (no vendor call) plus a fresh
+  // tracker read; an old parent without a pool falls back to a gather.
+  // Fail-soft: never throws by contract; a throw counts as empty.
   let gathered = EMPTY_GATHER;
-  try {
-    const g = await dep('gather').gatherInputs({
-      workspaceId: run.workspaceId,
-      topic: run.topic,
-      countryCode: run.countryCode,
-      countryName: run.countryName,
-      brandDomain: run.brandDomain || null,
-      ctx,
-    });
-    if (g && typeof g === 'object') gathered = g;
-  } catch (e) {
-    if (isLostError(e)) throw e;
-    console.warn(`${LOG} gather failed for run ${run._id} (run continues):`, e && e.message);
+  let keptClusters = [];
+  let rejectedClusters = [];
+  if (mode === 'more') {
+    const keepIds = new Set(Array.isArray(run.keepClusterIds) ? run.keepClusterIds : []);
+    const parentClusters = parent && Array.isArray(parent.clusters) ? parent.clusters : [];
+    keptClusters = parentClusters.filter((c) => keepIds.has(c.id));
+    // Owner decision (review F4): the pages the user unticked.
+    rejectedClusters = parentClusters.filter((c) => c && !keepIds.has(c.id));
+    if (keptClusters.length === 0) throw codedError('DISCOVERY_FAILED');
+    // Owner decision (review F6): never a paid gather in mode "more". A
+    // parent without a stored pool (pre-v4) gives one from its clusters.
+    const stored = parent && parent.pool && Array.isArray(parent.pool.keywords) && parent.pool.keywords.length > 0 ? parent.pool : null;
+    const pool = stored || poolFromClusters(parentClusters);
+    const tracked = await trackedFor(run);
+    gathered = {
+      keywords: pool.keywords,
+      questions: Array.isArray(pool.questions) ? pool.questions : [],
+      tracked,
+      inputs: { keywordSource: 'cache', keywordsFetchedAt: null, googleKeywords: pool.keywords.length, questions: (pool.questions || []).length, trackedPrompts: tracked.length },
+    };
+  } else {
+    gathered = await gatherFor(run, ctx);
   }
-  const keywords = Array.isArray(gathered.keywords) ? gathered.keywords : [];
-  const questions = Array.isArray(gathered.questions) ? gathered.questions : [];
-  const tracked = Array.isArray(gathered.tracked) ? gathered.tracked : [];
-  const inputs = storedInputs(gathered.inputs || {
+  let keywords = Array.isArray(gathered.keywords) ? gathered.keywords : [];
+  let questions = Array.isArray(gathered.questions) ? gathered.questions : [];
+  let tracked = Array.isArray(gathered.tracked) ? gathered.tracked : [];
+
+  if (mode === 'more') {
+    // Keywords the kept pages already use leave the pool, and so do the
+    // tracked prompts they already answer.
+    const used = new Set();
+    const usedPrompts = new Set();
+    for (const c of keptClusters) {
+      used.add(kwKey(c.keyword));
+      for (const k of c.keywords || []) used.add(kwKey(k.keyword));
+      for (const t of c.tracked || []) usedPrompts.add(kwKey(t.prompt));
+    }
+    // A rejected page's main keyword leaves the pool too (owner decision).
+    for (const c of rejectedClusters) used.add(kwKey(c.keyword));
+    used.delete('');
+    keywords = keywords.filter((k) => k && !used.has(kwKey(k.keyword)));
+    questions = questions.filter((q) => !used.has(kwKey(q)));
+    tracked = tracked.filter((t) => t && !usedPrompts.has(kwKey(t.prompt)));
+  } else if (mode === 'drill') {
+    // The parent page's keywords join the pool (free), deduped.
+    const page = parent && Array.isArray(parent.clusters) ? parent.clusters.find((c) => c.id === run.parentClusterId) : null;
+    if (page) {
+      const seen = new Set(keywords.map((k) => kwKey(k && k.keyword)));
+      const seenQ = new Set(questions.map(kwKey));
+      const extra = [];
+      const pageQuestions = [];
+      for (const k of page.keywords || []) {
+        const key = kwKey(k && k.keyword);
+        if (!key) continue;
+        if (k.source === 'question') {
+          if (!seenQ.has(key) && !seen.has(key)) { seenQ.add(key); pageQuestions.push(k.keyword); }
+          continue;
+        }
+        if (seen.has(key)) continue;
+        seen.add(key);
+        extra.push({ keyword: k.keyword, volume: k.volume ?? null, difficulty: k.difficulty ?? null, intent: k.intent ?? null, cpc: k.cpc ?? null, source: k.source === 'ai' ? 'ai' : 'google' });
+      }
+      // First, so the 150-row caps (group refTable, storedPool) keep them.
+      keywords = [...extra, ...keywords];
+      questions = [...pageQuestions, ...questions];
+    }
+  }
+
+  const inputs = storedInputs(gathered.inputs ? (mode === 'new' ? gathered.inputs : { ...gathered.inputs, googleKeywords: keywords.length, questions: questions.length, trackedPrompts: tracked.length }) : {
     keywordSource: keywords.length ? 'fresh' : 'none',
     googleKeywords: keywords.length,
     questions: questions.length,
     trackedPrompts: tracked.length,
   });
+  // "more" keeps the parent's pool as it was (the kept pages' keywords stay
+  // in it, so a later "more" from this run can still exclude them).
+  const pool = mode === 'more'
+    ? storedPool(gathered.keywords, gathered.questions)
+    : storedPool(keywords, questions);
   io.assertAlive();
 
   // 2. group (one LLM call, one retry). Its failure fails the run.
-  await io.write({ stage: 'group', inputs, progress: { stage: 'group', done: 0, total: 1 } });
+  await io.write({ stage: 'group', inputs, pool, progress: { stage: 'group', done: 0, total: 1 } });
+  // "more": kept plus new pages fit in MAX_MORE_CLUSTERS, so no new page is
+  // grouped, enriched or checked live only to be cut afterwards.
+  const moreCount = mode === 'more'
+    ? Math.min(Math.max(1, Math.min(8, Number(run.moreCount) || 3)), MAX_MORE_CLUSTERS - keptClusters.length)
+    : null;
+  if (mode === 'more' && moreCount < 1) throw codedError('DISCOVERY_EMPTY');
   let found;
   try {
     found = await dep('group').groupClusters({
       topic: run.topic,
       countryName: run.countryName,
       languageName: run.languageName || 'English',
-      userPrompts: Array.isArray(run.userPrompts) ? run.userPrompts : [],
+      userPrompts: mode === 'more' ? [] : (Array.isArray(run.userPrompts) ? run.userPrompts : []),
       keywords,
       questions,
       tracked,
       ctx,
+      ...(mode === 'more' ? {
+        exclude: keptClusters.map((c) => ({ name: c.name, keyword: c.keyword, isPillar: c.isPillar === true })),
+        rejected: rejectedClusters.map((c) => ({ name: c.name, keyword: c.keyword })),
+        count: moreCount,
+      } : {}),
     });
   } catch (e) {
     if (isLostError(e)) throw e;
@@ -462,15 +655,21 @@ async function pipeline(run, io) {
     console.warn(`${LOG} group failed for run ${run._id}: ${code}`);
     throw codedError(code, e);
   }
-  const grouped = Array.isArray(found && found.clusters) ? found.clusters.filter((c) => c && typeof c === 'object').slice(0, MAX_CLUSTERS) : [];
-  if (grouped.length < MIN_CLUSTERS) throw codedError('DISCOVERY_EMPTY');
+  const minNew = mode === 'more' ? 1 : MIN_CLUSTERS;
+  const maxNew = mode === 'more' ? moreCount : MAX_CLUSTERS;
+  const grouped = Array.isArray(found && found.clusters) ? found.clusters.filter((c) => c && typeof c === 'object').slice(0, maxNew) : [];
+  if (grouped.length < minNew) throw codedError('DISCOVERY_EMPTY');
   // The tracker answers (with their evidence) stay beside the clusters: the
   // stored `tracked` rows drop the evidence.
   const trackedOf = grouped.map((c) => (Array.isArray(c.tracked) ? c.tracked : []));
-  let clusters = storedClusters(grouped);
+  // "more": new ids continue after the parent's highest id.
+  const firstId = mode === 'more'
+    ? Math.max(0, ...((parent && parent.clusters) || []).map((c) => clusterNum(c.id))) + 1
+    : 1;
+  let clusters = storedClusters(grouped.map((c, i) => ({ ...c, id: `c${firstId + i}`, kept: false, answers: [] })), maxNew);
   io.assertAlive();
 
-  // 3. enrich (one Labs keyword_overview call, fail-soft).
+  // 3. enrich (one Labs keyword_overview call, fail-soft). New pages only.
   await io.write({ stage: 'enrich', progress: { stage: 'enrich', done: 0, total: 1 } });
   const demand = dep('demand');
   try {
@@ -487,63 +686,107 @@ async function pipeline(run, io) {
   }
   io.assertAlive();
 
-  // 4. evidence: the AI Tracker's answer first ($0), then the optional live
-  // check for the clusters without one.
-  clusters = clusters.map((c, i) => ({ ...c, evidence: trackerEvidenceOf(trackedOf[i]) }));
+  // 4. evidence: the AI Tracker's answer first ($0), then the live check of
+  // the ticked engines (new pages only).
+  clusters = clusters.map((c, i) => {
+    const tr = trackerEvidenceOf(trackedOf[i]);
+    return { ...c, evidence: tr, answers: tr ? [tr] : [] };
+  });
+  const engines = checkEnginesOf(run);
   let engine = null;
-  let checksOk = 0;
-  const toCheck = run.aiCheck === true ? clusters.map((c, i) => (c.evidence ? -1 : i)).filter((i) => i >= 0) : [];
+  let answeredEngines = [];
+  // A page whose tracker answer already comes from every ticked engine is not asked again.
+  const toCheck = engines.length > 0
+    ? clusters.map((c, i) => (c.evidence && engines.every((e) => e === c.evidence.engine) ? -1 : i)).filter((i) => i >= 0)
+    : [];
   if (toCheck.length > 0) {
     const evidence = dep('evidence');
-    engine = 'chatgpt';
+    engine = engines[0];
     let market = null;
     try {
       market = evidence.marketFor(isoCountry(run.countryCode)) || null;
     } catch {
       market = null;
     }
-    await io.write({ stage: 'check', engine, progress: { stage: 'check', done: 0, total: toCheck.length } });
+    await io.write({ stage: 'check', engine, progress: { stage: 'check', done: 0, total: toCheck.length * engines.length } });
     let checked = null;
     try {
       checked = await evidence.checkClusters({
         clusters: toCheck.map((i) => clusters[i]),
+        engines,
         brandDomain: run.brandDomain || null,
         market,
         ctx,
+        concurrency: CHECK_CONCURRENCY,
+        deadlineMs: CHECK_TIMEOUT_MS,
         timeoutMs: CHECK_TIMEOUT_MS,
+        budgetMs: checkBudgetMs(run),
         onProgress: (done, total) => io.progress('check', done, total),
       });
     } catch (e) {
       if (isLostError(e)) throw e;
       console.warn(`${LOG} check stage failed for run ${run._id} (run continues):`, e && e.message);
     }
-    clusters = clusters.slice();
-    toCheck.forEach((ci, k) => {
-      const got = Array.isArray(checked) ? storedEvidence(checked[k]) : null;
-      const ev = got ? { ...got, source: 'check' } : missingCheck(clusters[ci]);
-      if (ev.status === 'ok') checksOk += 1;
-      clusters[ci] = { ...clusters[ci], evidence: ev };
+    let perChecked;
+    if (Array.isArray(checked)) {
+      // v3 shape: one ChatGPT Evidence per checked cluster.
+      perChecked = checked.map((ev) => [ev]);
+      answeredEngines = checked.some((ev) => ev && ev.status === 'ok') ? ['chatgpt'] : [];
+    } else {
+      perChecked = checked && Array.isArray(checked.answers) ? checked.answers : [];
+      answeredEngines = checked && Array.isArray(checked.answeredEngines)
+        ? [...new Set(checked.answeredEngines.filter((e) => engines.includes(e)))]
+        : [];
+    }
+    const slotOf = new Map(toCheck.map((ci, k) => [ci, k]));
+    clusters = clusters.map((c, i) => {
+      if (!slotOf.has(i)) return c;
+      const got = (Array.isArray(perChecked[slotOf.get(i)]) ? perChecked[slotOf.get(i)] : [])
+        .map((ev) => storedEvidence(ev && typeof ev === 'object' ? { ...ev, source: 'check' } : null))
+        .filter(Boolean);
+      const answers = [...c.answers, ...got];
+      // Review F8: a page no call was made for (no prompt, engine gone) gets
+      // no invented answer. Only a check stage that broke as a whole marks
+      // its pages failed: calls may have been made for them.
+      if (answers.length === 0 && checked == null) answers.push(missingCheck(c, engine));
+      return { ...c, answers, evidence: summaryEvidence(answers) || c.evidence || answers[0] || null };
     });
     io.assertAlive();
   }
 
-  return { clusters: storedClusters(clusters), engine, checksOk };
+  // "more": the kept pages first, copied from the parent with their answers.
+  // A stored 'skipped' evidence is not an answer (derive's legacy rule), and
+  // the stored evidence is the same summary a new page gets (review F2).
+  const kept = keptClusters.map((c) => {
+    const list = (Array.isArray(c.answers) && c.answers.length ? c.answers : (c.evidence ? [c.evidence] : []))
+      .filter((a) => a && a.status !== 'skipped');
+    const ev = c.evidence && c.evidence.status !== 'skipped' ? c.evidence : null;
+    return { ...c, kept: true, answers: list, evidence: summaryEvidence(list) || ev || list[0] || null };
+  });
+  const all = [...kept, ...clusters];
+  return { clusters: storedClusters(all, mode === 'more' ? MAX_MORE_CLUSTERS : MAX_CLUSTERS), engine, answeredEngines };
 }
 
 /**
- * What a done run is settled at (kc/SPEC-v3.md Pricing): the hold, less the
- * check price when the check was asked for and no live check came back ok.
+ * What a done run is settled at (kc/SPEC-v4.md 2): base (15, 10 for "more")
+ * plus the credits of every engine that returned at least one answer, never
+ * above the hold.
  */
-function settleAmountOf(run, checksOk) {
+function settleAmountOf(run, answeredEngines = []) {
   const held = Math.max(0, Number(run.creditAmount) || 0);
-  if (run.aiCheck !== true || checksOk > 0) return held;
-  let extra = 0;
+  if (!held) return 0;
+  const answered = Array.isArray(answeredEngines) ? answeredEngines : [];
   try {
-    extra = Math.max(0, Number(require('../../config/creditCosts').CREDIT_COSTS.clusteringRun.aiCheckCredits) || 0);
-  } catch {
-    extra = 0;
-  }
-  return Math.max(0, held - extra);
+    const { resolveCredits } = require('../../config/creditRules');
+    const price = resolveCredits('clusteringRun', {
+      tier: run.tier || '',
+      mode: run.mode || 'new',
+      checkEngines: answered,
+      aiCheck: answered.includes('chatgpt'),
+    });
+    if (Number.isFinite(Number(price)) && Number(price) >= 0) return Math.min(held, Number(price));
+  } catch { /* settle at the hold */ }
+  return held;
 }
 
 /**
@@ -656,8 +899,8 @@ async function runPipeline(runId) {
       if (isLostError(err)) return { outcome: 'lost' };
       return await failRun(err);
     }
-    const { clusters, engine, checksOk } = result;
-    const settleAmount = settleAmountOf(run, checksOk);
+    const { clusters, engine, answeredEngines } = result;
+    const settleAmount = settleAmountOf(run, answeredEngines);
     const doneAt = new Date();
     const written = await AiSearchClusterRun.updateOne(fence, {
       $set: {
@@ -699,7 +942,7 @@ async function runPipeline(runId) {
         }
       }
     }
-    return { outcome: 'done', clusters: clusters.length, charged, released, checksOk };
+    return { outcome: 'done', clusters: clusters.length, charged, released, answeredEngines };
   } catch (err) {
     // The done write itself threw. It may still have landed (a lost reply),
     // so the failed write comes FIRST here: it only matches a run that is
@@ -902,9 +1145,16 @@ module.exports = {
       while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
     },
     storedClusters,
+    summaryEvidence,
+    missingCheck,
     storedInputs,
+    storedPool,
+    poolFromClusters,
+    checkBudgetMs,
+    checkEnginesOf,
     settleAmountOf,
     trackerEvidenceOf,
     withCreditRetry,
+    pipeline,
   },
 };

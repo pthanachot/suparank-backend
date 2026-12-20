@@ -59,6 +59,8 @@ const EXTRA_MODELS = {
   // AI Visits (aiv/SPEC.md D13).
   AiVisitSite: require('../src/models/AiVisitSite'),
   AiVisitDay: require('../src/models/AiVisitDay'),
+  // AI Search Clusters (kc/SPEC.md D4).
+  AiSearchClusterRun: require('../src/models/AiSearchClusterRun'),
 };
 
 const real = {};
@@ -210,6 +212,23 @@ describe('serializeWorkspace', () => {
     assert.equal(m.counts.aiVisitSites, 1);
     assert.equal(m.counts.aiVisitDays, 2);
     assert.ok(m.notIncluded.some((x) => /AI Visits/.test(x)));
+  });
+
+  it('AI Search Clusters: runs leave without the run token and the credit ledger id', async () => {
+    let selected = null;
+    EXTRA_MODELS.AiSearchClusterRun.find = (f) => {
+      assert.deepEqual(f, { workspaceId: 'ws1' });
+      const o = q([{ _id: 'run1', workspaceId: 'ws1', topic: 'crm for small business', status: 'done', clusters: [] }]);
+      o.select = (sel) => { selected = sel; return o; };
+      return o;
+    };
+    const entries = await exportService.serializeWorkspace('ws1');
+    for (const field of ['-runToken', '-creditTxId']) {
+      assert.ok(selected.split(' ').includes(field), `select drops ${field}`);
+    }
+    assert.equal(JSON.parse(byName(entries, 'search-clusters.json'))[0].topic, 'crm for small business');
+    const m = JSON.parse(byName(entries, 'manifest.json'));
+    assert.equal(m.readErrors, undefined);
   });
 
   it('prefix namespaces every entry (for org-level nesting)', async () => {

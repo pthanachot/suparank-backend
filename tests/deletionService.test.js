@@ -33,6 +33,8 @@ const DELETE_MODELS = {
   Plan: require('../src/models/Plan'),
   AgentUsageLog: require('../src/models/AgentUsageLog'),
   KeywordResearchHistory: require('../src/models/KeywordResearchHistory'),
+  // AI Search Clusters (kc/SPEC.md D4): runs go with their workspace.
+  AiSearchClusterRun: require('../src/models/AiSearchClusterRun'),
   ReportShare: require('../src/models/ReportShare'),
   ReportSnapshot: require('../src/models/ReportSnapshot'),
   ReportDesign: require('../src/models/ReportDesign'),
@@ -208,9 +210,11 @@ describe('deleteWorkspaceData', () => {
       'BrandVoice', 'Avatar', 'AiTracker', 'Invite', 'Workspace',
       'AiThread', // Threads P5
       'Opportunity', 'ContentOutcome', // Sites fix 2026-12-10: GSC-derived rows
+      'AiSearchClusterRun', // AI Search Clusters runs
     ]) {
       assert.ok(n.includes(expected), `expected ${expected} to be deleted`);
     }
+    assert.deepEqual(filterFor('AiSearchClusterRun'), { workspaceId: 'ws1' });
     // Threads P5: the COGS ledger keeps its numbers but loses tenant linkage.
     assert.equal(calls.costScrubs?.length, 1, 'AiCostLedger scrubbed exactly once');
     assert.deepEqual(calls.costScrubs[0].update.$set, { workspaceId: null, organizationId: null, userId: null, metadata: {} });

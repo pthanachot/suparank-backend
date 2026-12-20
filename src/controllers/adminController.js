@@ -2017,6 +2017,8 @@ async function cascadeDeleteWorkspaces(workspaceIds) {
     // their workspace, never by author across other orgs).
     BrandVoice.deleteMany({ workspace: { $in: workspaceIds } }),
     Avatar.deleteMany({ workspace: { $in: workspaceIds } }),
+    // AI Search Clusters runs; an active run's credit hold is refunded.
+    require('../services/aiSearchClusters/runner').purgeRuns({ workspaceId: { $in: workspaceIds } }),
   ]);
 
   const wsResult = await Workspace.deleteMany({ _id: { $in: workspaceIds } });
@@ -2082,6 +2084,9 @@ async function cascadeDeleteOrganization(orgId, { actorId = null } = {}) {
     // moved to another org before the N2 fix.
     // Report Builder agency templates (org-scoped)
     require('../models/OrgReportTemplate').deleteMany({ organizationId: orgId }),
+    // AI Search Clusters runs by org too (belt and braces): this also takes
+    // runs whose workspace was deleted earlier by another path.
+    require('../models/AiSearchClusterRun').deleteMany({ organizationId: orgId }),
   ]);
   counts.members = membersResult.deletedCount;
 
@@ -2254,6 +2259,7 @@ module.exports = {
   cancelStripeSubscription, // exported for unit tests (Phase 11)
   planReevaluation, // exported for unit tests (BIL-18)
   cascadeDeleteOrganization, // exported for unit tests (D20)
+  cascadeDeleteWorkspaces, // exported for unit tests (AI Search Clusters cascade)
   userLookup,
   getDashboardStats,
   getUsers,

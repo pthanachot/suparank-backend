@@ -186,7 +186,7 @@ const SIMPLE_LABELS = {
   keywordLookup: 'Keyword lookup',
   relatedIdeasReport: 'Related keyword ideas',
   serpDeepDive: 'SERP deep dive',
-  clusteringRun: 'Keyword clustering',
+  clusteringRun: 'AI Search clusters',
   // AI Tracker
   trackerRefreshAll: 'AI Tracker scan',
   trackerRefreshSingle: 'AI Tracker single-prompt scan',

@@ -44,6 +44,7 @@ const CREDIT_ACTION_TO_PERMISSION = {
 
   // ── Keywords (Table 3: "Search (credit spend)") ──
   keywordLookup: 'keywords.search', // POST …/keywords/search
+  clusteringRun: 'keywords.search', // POST …/search-clusters (kc/SPEC-v3.md)
 
   // ── AI Tracker ──
   promptResearch: 'tracker.managePrompts', // POST …/ai-tracker/suggest-prompts

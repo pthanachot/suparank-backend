@@ -104,6 +104,11 @@ const connectDB = async () => {
     // keeps two replicas' daily evaluations on the same row.
     const TrackerCostGuard = require('../models/TrackerCostGuard');
     await TrackerCostGuard.syncIndexes();
+    // AI Search Clusters (kc/SPEC.md D3): the partial unique { workspaceId }
+    // index where active IS the one-active-run-per-workspace guarantee.
+    const AiSearchClusterRun = require('../models/AiSearchClusterRun');
+    await AiSearchClusterRun.syncIndexes();
+    console.log('[db] AI Search Clusters indexes synced');
 
     return conn;
   } catch (error) {

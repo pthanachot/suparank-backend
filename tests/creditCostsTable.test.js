@@ -31,6 +31,7 @@ const EXPECTED_PAID = {
   briefOutline: 20,
   importUrl: 5,
   keywordLookup: 1, // 1 row
+  clusteringRun: 15, // Search Clusters (kc/SPEC-v3.md): flat per run, +5 with aiCheck
   promptResearch: 10,
   trackerRefreshAll: 15, // 1 active prompt (P15: 15 per prompt)
   trackerRefreshSingle: 15, // Phase 8: on-demand single-prompt refresh (P15: flat 15)
@@ -54,7 +55,7 @@ test('every active action deducts its exact Table-2 cost (paid tier)', () => {
 });
 
 test('roadmap / not-built actions are inactive and never wired', () => {
-  for (const a of ['serpDeepDive', 'clusteringRun', 'relatedIdeasReport',
+  for (const a of ['serpDeepDive', 'relatedIdeasReport',
     'scheduledReAudit', 'extraPromptSlotDaily', 'extraPromptSlotWeekly',
     'voiceExtraction', // Phase 6: no distinct endpoint → inactive (already billed via rewrite)
     'avatarCreate', // Brand Voice QA, Dec 2026: image is user-uploaded, samples are free previews
@@ -88,7 +89,7 @@ test('P15: articleGenerate is count-only on every tier (the slot gate meters it)
 test('Option B — Free à-la-carte actions still cost full price (drawn from sample pool)', () => {
   // Not in the fixed bundle → Free pays from its 50 sample pool, same as paid.
   for (const a of ['aiChatMessage', 'inlineAction', 'imageGenerate',
-    'fullDocPass', 'briefOutline', 'reScore', 'importUrl']) {
+    'fullDocPass', 'briefOutline', 'reScore', 'importUrl', 'clusteringRun']) {
     assert.equal(resolveCredits(a, { tier: 'free' }), resolveCredits(a, { tier: 'professional' }),
       `${a} costs the same for Free (à-la-carte)`);
   }
@@ -151,7 +152,7 @@ test('exact markup class per action (keyword=licensed_data, import+internal-link
 // ── Robustness (Phase-6 review hardening) ──────────────────────────────
 
 test('resolving an INACTIVE action throws — never bill a not-wired action', () => {
-  for (const a of ['serpDeepDive', 'clusteringRun', 'scheduledReAudit']) {
+  for (const a of ['serpDeepDive', 'relatedIdeasReport', 'scheduledReAudit']) {
     assert.throws(() => resolveCredits(a, { tier: 'professional' }), /not active/, `${a} must not resolve`);
   }
 });

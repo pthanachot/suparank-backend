@@ -54,9 +54,15 @@ describe('resolveCredits — tracker actions', () => {
   });
 
   it('inactive keyword-side actions THROW (never billed until built)', () => {
-    for (const action of ['serpDeepDive', 'relatedIdeasReport', 'clusteringRun']) {
+    for (const action of ['serpDeepDive', 'relatedIdeasReport']) {
       assert.throws(() => resolveCredits(action, {}), /not active/);
     }
+  });
+
+  it('clusteringRun (Search Clusters, live): flat 15, +5 with aiCheck, Free included', () => {
+    assert.equal(resolveCredits('clusteringRun', {}), 15);
+    assert.equal(resolveCredits('clusteringRun', { tier: 'free' }), 15);
+    assert.equal(resolveCredits('clusteringRun', { tier: 'free', aiCheck: true }), 20);
   });
 
   it('unknown and prototype-key actions THROW (own-property guard)', () => {

@@ -1830,6 +1830,36 @@ async function _liveTrackerHold(orphan, staleBefore, now) {
   }
 }
 
+// AI Search Clusters (review F2): the runner writes a run's result (status
+// done) BEFORE it settles the hold, so a run can be delivered with its hold
+// still pending (every settle attempt failed, or the process died between the
+// two). Such a hold is SETTLED at the run's price here, never refunded: the
+// customer has the result. settle() claims a pending hold atomically, so a
+// race with the runner settles once. Any other state falls through to the
+// refund. Returns true when the hold was settled.
+async function _settleDeliveredClusterRun(orphan) {
+  const md = orphan && orphan.metadata;
+  if (!md || md.feature !== 'clusteringRun' || !md.runId) return false;
+  try {
+    const AiSearchClusterRun = require('../models/AiSearchClusterRun');
+    const run = await AiSearchClusterRun.findById(md.runId).select('status creditAmount settleAmount').lean();
+    if (!run || run.status !== 'done') return false;
+    // settleAmount (kc/SPEC-v3.md): the base price when the optional live
+    // check gave nothing back; the rest of the hold is released by settle().
+    const held = Math.max(0, Number(run.creditAmount) || 0);
+    const amount = typeof run.settleAmount === 'number' && Number.isFinite(run.settleAmount) && run.settleAmount >= 0
+      ? Math.min(held, run.settleAmount)
+      : held;
+    await settle(orphan._id.toString(), amount);
+    if (amount > 0) {
+      await AiSearchClusterRun.updateOne({ _id: run._id, 'credits.charged': 0 }, { $set: { 'credits.charged': amount } });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function sweepOrphanedPendingCredits({ olderThanMs = 30 * 60 * 1000, logPrefix = '[credit-sweep]' } = {}) {
   const now = Date.now();
   const cutoff = new Date(now - olderThanMs);
@@ -1841,9 +1871,14 @@ async function sweepOrphanedPendingCredits({ olderThanMs = 30 * 60 * 1000, logPr
   let refundedGroups = 0;
   let failed = 0;
   let skippedLive = 0;
+  let settledDelivered = 0;
   for (const orphan of orphans) {
     if (await _liveTrackerHold(orphan, cutoff, now)) {
       skippedLive++;
+      continue;
+    }
+    if (await _settleDeliveredClusterRun(orphan)) {
+      settledDelivered++;
       continue;
     }
     try {
@@ -1858,7 +1893,8 @@ async function sweepOrphanedPendingCredits({ olderThanMs = 30 * 60 * 1000, logPr
     console.log(`${logPrefix} refunded ${refundedGroups} orphaned credit transaction group(s)`);
   }
   if (skippedLive > 0) console.log(`${logPrefix} kept ${skippedLive} hold(s) of AI Tracker scans still running`);
-  return { scanned: orphans.length, refundedGroups, failed, skippedLive };
+  if (settledDelivered > 0) console.log(`${logPrefix} settled ${settledDelivered} hold(s) of delivered AI Search Clusters runs`);
+  return { scanned: orphans.length, refundedGroups, failed, skippedLive, settledDelivered };
 }
 
 module.exports = {

@@ -81,13 +81,13 @@ test('reconcile: route wiring grounds the map for every direct-rc action', () =>
   // estimator that re-resolves the key), the requirePermission on that same route
   // line must match the map — proving the map reflects real enforcement, not intent.
   const routesDir = path.join(__dirname, '..', 'src', 'routes');
-  const src = ['workspaceRoutes.js', 'keywordRoutes.js', 'brandVoiceRoutes.js', 'aiTrackerRoutes.js']
+  const src = ['workspaceRoutes.js', 'keywordRoutes.js', 'brandVoiceRoutes.js', 'aiTrackerRoutes.js', 'aiSearchClusterRoutes.js']
     .map((f) => fs.readFileSync(path.join(routesDir, f), 'utf8'))
     .join('\n');
   const lines = src.split('\n').filter((l) => !l.trim().startsWith('//'));
 
   const DIRECT = ['reScore', 'importUrl', 'internalLinks', 'briefOutline', 'imageGenerate',
-    'contentAudit', 'keywordLookup', 'promptResearch', 'trackerRefreshSingle', 'brandVoiceTest', 'avatarTest'];
+    'contentAudit', 'keywordLookup', 'clusteringRun', 'promptResearch', 'trackerRefreshSingle', 'brandVoiceTest', 'avatarTest'];
   for (const action of DIRECT) {
     const perm = CREDIT_ACTION_TO_PERMISSION[action];
     const line = lines.find((l) => l.includes(`rc('${action}'`));

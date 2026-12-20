@@ -157,6 +157,18 @@ connectDB()
       console.error('[startup] analysis recovery sweep failed:', e.message);
     }
 
+    // AI Search Clusters (kc/SPEC.md D3): a run whose heartbeat stopped (its
+    // process died mid-run) is failed as INTERRUPTED and its hold refunded.
+    // Stale heartbeats only, so another instance's live runs are left alone;
+    // the cron below repeats it every minute. Wrapped like the sweep above.
+    try {
+      const { sweepStaleAiSearchClusterRuns } = require('./services/aiSearchClusters/runner');
+      const n = await sweepStaleAiSearchClusterRuns();
+      if (n > 0) console.log(`[startup] failed ${n} interrupted AI Search cluster run(s)`);
+    } catch (e) {
+      console.error('[startup] AI Search clusters sweep failed:', e.message);
+    }
+
     // QA R9 item 2: copy the done-time AI Search snapshot of done articles into
     // citabilityAtDone before any editor sends live snapshots (idempotent: only
     // rows that have never had the field).
@@ -325,6 +337,7 @@ const workspaceRoutes = require('./routes/workspaceRoutes');
 const workspaceCrudRoutes = require('./routes/workspaceCrudRoutes');
 const aiTrackerRoutes = require('./routes/aiTrackerRoutes');
 const keywordRoutes = require('./routes/keywordRoutes');
+const aiSearchClusterRoutes = require('./routes/aiSearchClusterRoutes');
 const imageRoutes = require('./routes/imageRoutes');
 const brandVoiceRoutes = require('./routes/brandVoiceRoutes');
 const sitesRoutes = require('./routes/sitesRoutes');
@@ -342,6 +355,8 @@ app.use('/api/billing', billingRoutes);
 app.use('/api/b2-image', require('./middleware/apiRateLimit').buildImageLimiter(), imageRoutes);
 app.use('/api/workspace', aiTrackerRoutes);
 app.use('/api/workspace', keywordRoutes);
+// Search Clusters (kc/SPEC-v3.md): /:workspaceNumber/search-clusters...
+app.use('/api/workspace', aiSearchClusterRoutes);
 app.use('/api/workspace', brandVoiceRoutes);
 app.use('/api/workspace', sitesRoutes);
 // GA4, Bing Webmaster Tools and IndexNow (Sites integrations, see ints/SPEC.md)
@@ -613,6 +628,25 @@ cron.schedule('* * * * *', async () => {
     console.error('[cron] stranded analysis sweep failed:', e.message);
   } finally {
     analysisSweepRunning = false;
+  }
+});
+
+// AI Search Clusters (kc/SPEC.md D3): a live run beats a heartbeat every 15 s.
+// A queued/running run silent for 2 minutes died with its process: it is
+// failed as INTERRUPTED and its credit hold refunded (once), so the workspace
+// can start the next run. Same reentrancy flag as the analysis sweep.
+let aiSearchClusterSweepRunning = false;
+cron.schedule('* * * * *', async () => {
+  if (aiSearchClusterSweepRunning || require('mongoose').connection.readyState !== 1) return;
+  aiSearchClusterSweepRunning = true;
+  try {
+    const { sweepStaleAiSearchClusterRuns } = require('./services/aiSearchClusters/runner');
+    const n = await sweepStaleAiSearchClusterRuns();
+    if (n > 0) console.log(`[cron] failed ${n} interrupted AI Search cluster run(s)`);
+  } catch (e) {
+    console.error('[cron] AI Search clusters sweep failed:', e.message);
+  } finally {
+    aiSearchClusterSweepRunning = false;
   }
 });
 
@@ -1185,6 +1219,14 @@ const cleanup = async () => {
     await require('./services/publish/signals').flush({ force: true });
   } catch (e) {
     console.error('[shutdown] publish signals flush failed:', e && e.message);
+  }
+  // AI Search Clusters runs in flight here would freeze until another
+  // instance's sweep: fail them now as INTERRUPTED and refund them (at most
+  // 5 s, never throws).
+  try {
+    await require('./services/aiSearchClusters/runner').abortInFlight({ timeoutMs: 5000 });
+  } catch (e) {
+    console.error('[shutdown] AI Search Clusters abort failed:', e && e.message);
   }
   // AI Visits counts are buffered in memory (flushed every 15 s): write what
   // is left (best effort, at most 5 s). stop() never rejects.

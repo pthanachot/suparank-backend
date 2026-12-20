@@ -110,6 +110,13 @@ const EVENTS = Object.freeze({
   opportunity_optimize_clicked: { lane: 'client', description: 'Striking-distance opportunity → optimize clicked' },
   report_viewed: { lane: 'client', description: 'Client report viewed in-app {period}' },
 
+  // ── AI Search Clusters (kc/SPEC.md D4) ─────────────────────────────────
+  ai_search_clusters_run_started: { lane: 'server', description: 'AI Search clusters run started {workspaceNumber, country, prompts, brandDomain: bool}, emitted once the run is queued and held' },
+  ai_search_clusters_exported: { lane: 'client', description: 'AI Search clusters CSV exported {clusters, prompts}' },
+  ai_search_clusters_article_clicked: { lane: 'client', description: 'Cluster Create article clicked {opportunity, isPillar}' },
+  ai_search_clusters_kr_handoff_clicked: { lane: 'client', description: 'Keyword Research to AI Search clusters bridge clicked' },
+  ai_search_clusters_prompts_copied: { lane: 'client', description: 'Cluster prompts copied to the clipboard {count}' },
+
   // ── Wave 3 friction (one listener each, app-wide) ──────────────────────
   error_shown: { lane: 'client', description: 'Error toast shown {surface: route} — one hook in Toast' },
   loading_exceeded: { lane: 'client', description: 'Shared spinner visible >3s {ms, surface: route}' },

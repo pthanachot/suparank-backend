@@ -48,6 +48,7 @@ const DELETE_MODELS = [
   'ReportDesign', 'ReportSchedule', 'ReportDelivery', 'ReportEmailSuppression',
   'GscPeriodStat', 'Opportunity', 'ContentOutcome', 'GenerationSnapshot',
   'ReportAsset', // Client Reports v3: report images
+  'AiSearchClusterRun', // AI Search Clusters runs (kc/SPEC.md D4)
 ].map((n) => [n, require(`../src/models/${n}`)]);
 // wl-fix D21: erasure runs the shared workspace teardown first (tested in
 // tests/orgTeardown.test.js); stubbed here.

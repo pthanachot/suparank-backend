@@ -109,13 +109,15 @@ function recordSerper(ctx, { data, num = 10, action = 'keyword', metadata = {} }
  * with web_search (tokens + search fees), or the Chat Completions fallback
  * (tokens only). `api` is 'responses' or 'chat'.
  */
-function recordPromptResearch(ctx, { api = 'responses', model = 'gpt-4o-mini', data } = {}) {
+// action: the COGS bucket. AI Tracker prompt research keeps the default;
+// AI Search Clusters discovery passes 'ai_search_clusters'.
+function recordPromptResearch(ctx, { api = 'responses', model = 'gpt-4o-mini', data, action = 'prompt_research' } = {}) {
   const usage = (data && data.usage) || {};
   const tokensIn = api === 'chat' ? usage.prompt_tokens : usage.input_tokens;
   const tokensOut = api === 'chat' ? usage.completion_tokens : usage.output_tokens;
   const x = api === 'responses' ? vendorFees.openAiWebSearchFees(data, model, { toolSent: true }) : { fees: [], estimated: false };
   return write(ctx, {
-    action: 'prompt_research',
+    action,
     model,
     tokensIn: Number(tokensIn) || 0,
     tokensOut: Number(tokensOut) || 0,

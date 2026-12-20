@@ -511,6 +511,10 @@ const deleteWorkspace = async (req, res) => {
       const Model = mongoose.models[name];
       if (Model) await Model.deleteMany(filter);
     }
+    // AI Search Clusters runs (topics, user prompts, brand domain, cited
+    // sites). A direct require, so the model is never skipped because it is
+    // not registered yet. A run still active gets its credit hold back.
+    await require('../services/aiSearchClusters/runner').purgeRuns({ workspaceId: workspace._id });
     // GA4 / Bing links and IndexNow rows of its sites (ints SPEC decision 12). Never throws.
     await require('../services/integrationsPurge').deleteWorkspaceIntegrations([workspace._id]);
     // Search Console rows: Site, GscPeriodStat and the GSC-derived Opportunity

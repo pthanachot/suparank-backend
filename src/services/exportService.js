@@ -51,6 +51,7 @@ const AiThreadMessage = require('../models/AiThreadMessage');
 const ReportSnapshot = require('../models/ReportSnapshot');
 const ReportDesign = require('../models/ReportDesign');
 const KeywordResearchHistory = require('../models/KeywordResearchHistory');
+const AiSearchClusterRun = require('../models/AiSearchClusterRun');
 const BrandVoice = require('../models/BrandVoice');
 const Workspace = require('../models/Workspace');
 const Organization = require('../models/Organization');
@@ -490,6 +491,14 @@ async function emitWorkspace(workspaceId, prefix, opts, emit) {
   const keywords = await KeywordResearchHistory.find({ workspaceId }).sort({ searchedAt: 1 }).lean();
   if (keywords.length) {
     await emit(`${p}keyword-research.json`, json(keywords));
+  }
+
+  // ── AI Search Clusters runs (kc/SPEC.md D4), without the run fencing
+  // token and the credit ledger ids.
+  const clusterRuns = await _optional('ai search clusters', readErrors, () =>
+    AiSearchClusterRun.find({ workspaceId }).select('-runToken -creditTxId -__v').sort({ createdAt: 1 }).lean());
+  if (clusterRuns.length) {
+    await emit(`${p}search-clusters.json`, json(clusterRuns));
   }
 
   // ── brand voices + writer personas (NOTE: scoped by `workspace`, not `workspaceId`) ──

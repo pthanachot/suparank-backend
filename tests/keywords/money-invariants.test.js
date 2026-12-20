@@ -229,9 +229,21 @@ describe('S8 — fail-open paths run the lookup free', () => {
 });
 
 describe('S9 — inactive keyword actions can never be billed', () => {
-  it('serpDeepDive / relatedIdeasReport / clusteringRun all throw', () => {
-    for (const action of ['serpDeepDive', 'relatedIdeasReport', 'clusteringRun']) {
+  it('serpDeepDive / relatedIdeasReport both throw', () => {
+    for (const action of ['serpDeepDive', 'relatedIdeasReport']) {
       assert.throws(() => resolveCredits(action, { rows: 10 }), /not active/, action);
+    }
+  });
+
+  // Search Clusters (kc/SPEC-v3.md Pricing): clusteringRun is a flat 15, the
+  // same on every tier (not a fixed bundle, so Free pays from its sample), +5
+  // only when the live ChatGPT check is asked for (aiCheck === true).
+  it('clusteringRun is live at a flat 15 on every tier (+5 aiCheck), rows ignored', () => {
+    for (const tier of ['free', 'standard', 'pro', 'agency']) {
+      assert.equal(resolveCredits('clusteringRun', { tier }), 15, tier);
+      assert.equal(resolveCredits('clusteringRun', { tier, rows: 10 }), 15, `${tier} rows`);
+      assert.equal(resolveCredits('clusteringRun', { tier, aiCheck: true }), 20, `${tier} aiCheck`);
+      assert.equal(resolveCredits('clusteringRun', { tier, aiCheck: 'true' }), 15, `${tier} aiCheck must be a boolean`);
     }
   });
 

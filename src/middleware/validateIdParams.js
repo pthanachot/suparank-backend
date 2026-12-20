@@ -46,6 +46,7 @@ const ID_PARAMS = [
   'historyId',
   'monitorId',
   'promptId',
+  'runId', // AiSearchClusterRun (kc/SPEC.md D4)
   'siteId',
   'sitemapId',
   'templateId', // OrgReportTemplate (Report Builder agency templates)

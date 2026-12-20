@@ -36,6 +36,8 @@ const REHOME_MODELS = [
   // AI Visits (aiv/SPEC.md D13): tracked websites follow their workspace (their
   // day and page rows carry only workspaceId and siteId).
   'AiVisitSite',
+  // AI Search Clusters (kc/SPEC.md D4): runs carry organizationId.
+  'AiSearchClusterRun',
 ];
 
 function modelFor(name) {

@@ -128,9 +128,15 @@ const KEYWORDS = {
     credits: 10, active: false, markupClass: 'licensed_data',
     note: 'PARTIAL — top-10 fetched but not analyzed as a keyword action. Not billed until built.',
   },
+  // Search Clusters (kc/SPEC-v3.md "Pricing"): one async run, a flat 15 in
+  // every scenario (KR / tracker data reused or not), +5 when the live ChatGPT
+  // check is asked for. Held at the gate price; settled at 15 (+5 only when at
+  // least one live check came back) when the run is done, refunded when it fails.
   clusteringRun: {
-    credits: 10, active: false, markupClass: 'platform_ai',
-    note: 'ROADMAP — SERP-overlap clustering is orphaned; embeddings unwired (inventory #14).',
+    credits: 15, aiCheckCredits: 5, active: true, markupClass: 'platform_ai',
+    variable: (ctx = {}) => 15 + (ctx && ctx.aiCheck === true ? 5 : 0),
+    note: 'Search clusters run: Labs keyword ideas, 1 grouping LLM call (+1 retry), 1 Labs keyword_overview call. '
+      + '+5 for the optional live ChatGPT check (LLM Scraper only, max 10 calls).',
   },
 };
 

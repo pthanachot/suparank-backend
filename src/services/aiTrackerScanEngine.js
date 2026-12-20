@@ -5123,6 +5123,9 @@ module.exports = {
   ownMentionStats,
   // UX audit (H8): where each brand is named, for the answer highlights.
   answerMentionSpans,
+  // The answer prose with source-looking link labels blanked (AI Search
+  // Clusters reads brand mentions the same way the tracker does).
+  answerProse,
   isNonCompetitorBrand,
   isPublisherName,
   isSourceSiteName,

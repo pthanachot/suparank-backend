@@ -57,6 +57,7 @@ const Content = require('../models/Content');
 const Plan = require('../models/Plan');
 const AgentUsageLog = require('../models/AgentUsageLog');
 const KeywordResearchHistory = require('../models/KeywordResearchHistory');
+const AiSearchClusterRun = require('../models/AiSearchClusterRun');
 const ReportShare = require('../models/ReportShare');
 const ReportSnapshot = require('../models/ReportSnapshot');
 const ReportDesign = require('../models/ReportDesign');
@@ -340,6 +341,8 @@ async function deleteWorkspaceData(workspaceId, counts = {}, opts = {}) {
   await _del(counts, 'plans', Plan, { workspaceId });
   await _del(counts, 'agentUsageLogs', AgentUsageLog, { workspaceId });
   await _del(counts, 'keywordResearch', KeywordResearchHistory, { workspaceId });
+  // AI Search Clusters (kc/SPEC.md D4): the workspace's runs (topics, prompts, brand domain).
+  await _del(counts, 'aiSearchClusterRuns', AiSearchClusterRun, { workspaceId });
   await _del(counts, 'reportShares', ReportShare, { workspaceId });
   await _del(counts, 'reportSnapshots', ReportSnapshot, { workspaceId });
   await _del(counts, 'reportDesigns', ReportDesign, { workspaceId });
@@ -472,6 +475,7 @@ async function deleteOrgData(orgId, counts = {}, opts = {}) {
     ['reportSchedules', ReportSchedule],
     ['reportDeliveries', ReportDelivery],
     ['reportEmailSuppressions', ReportEmailSuppression],
+    ['aiSearchClusterRuns', AiSearchClusterRun],
   ]) {
     const f = await scoped(Model);
     if (f) await _del(counts, label, Model, f);

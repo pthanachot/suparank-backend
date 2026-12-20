@@ -562,8 +562,9 @@ test('check: visits the site with the AIVisitsCheck agent, stores the result, on
   fetchRoutes = { 'https://example.com/?aiv_check=': { status: 200, body: '<html></html>', contentType: 'text/html' } };
   const r = await api('POST', `${S}/check`, { token: t.owner.token, body: {} });
   assert.equal(r.status, 200, r.raw);
-  assert.deepEqual(Object.keys(r.body).sort(), ['fetchError', 'fetchStatus', 'requestedAt']);
+  assert.deepEqual(Object.keys(r.body).sort(), ['fetchError', 'fetchStatus', 'requestedAt', 'tagOnPage']);
   assert.equal(r.body.fetchStatus, 200);
+  assert.equal(r.body.tagOnPage, 'missing');
   assert.equal(r.body.fetchError, null);
   assert.equal(fetchCalls.length, 1);
   const call = fetchCalls[0];
@@ -589,6 +590,7 @@ test('check: visits the site with the AIVisitsCheck agent, stores the result, on
   assert.equal(slow.status, 200, slow.raw);
   assert.equal(slow.body.fetchStatus, null);
   assert.equal(slow.body.fetchError, 'The website did not answer in time.');
+  assert.equal(slow.body.tagOnPage, null, 'no page, no tag verdict');
   const row2 = await AiVisitSite.findById(site.id).lean();
   assert.equal(row2.check.receivedAt, null, 'a new check clears the old receipt');
 
@@ -601,6 +603,33 @@ test('check: visits the site with the AIVisitsCheck agent, stores the result, on
   const paused = await api('POST', `${S}/check`, { token: t.owner.token, body: {} });
   assert.equal(paused.status, 409);
   assert.equal(paused.body.code, 'AIV_PAUSED');
+});
+
+test('check: reads the home page for the visitor tag, like a Google Analytics tag test', async () => {
+  const t = await seedOrg('check-tag');
+  const { site } = await createSite(t);
+  const S = `${W(t.wsA)}/${site.id}`;
+  const row = await AiVisitSite.findById(site.id).lean();
+  const mine = `<html><head></head><body><p>${'x'.repeat(40000)}</p><script async src="https://t.example/t.js" data-key="${row.publicKey}"></script></body></html>`;
+  const otherKey = 'aiv_pk_' + 'A'.repeat(24);
+  const cases = [
+    [mine, 'text/html; charset=utf-8', 200, 'found'],
+    [`<script data-key="${otherKey}"></script>`, 'text/html', 200, 'other'],
+    ['<html><body>no tag</body></html>', 'text/html', 200, 'missing'],
+    [`<script data-key="${row.publicKey}"></script>`, 'text/html', 500, null],
+    ['{"ok":true}', 'application/json', 200, null],
+  ];
+  for (const [body, contentType, status, want] of cases) {
+    await AiVisitSite.updateOne({ _id: site.id }, { $set: { 'check.requestedAt': new Date(Date.now() - 60000) } });
+    fetchRoutes = { 'https://example.com/?aiv_check=': { status, body, contentType } };
+    const r = await api('POST', `${S}/check`, { token: t.owner.token, body: {} });
+    assert.equal(r.status, 200, r.raw);
+    assert.equal(r.body.tagOnPage, want, `${status} ${contentType}`);
+    const list = await api('GET', W(t.wsA), { token: t.owner.token });
+    assert.equal(list.body.sites[0].check.tagOnPage, want, 'the Setup tab sees it after a reload');
+  }
+  const last = fetchCalls[fetchCalls.length - 1];
+  assert.equal(last.opts.maxBytes, 512 * 1024, 'reads far enough for a footer tag');
 });
 
 test('check: a site past the plan limit is refused at once, like a paused one; the site inside it still checks (V6-3)', async () => {

@@ -194,6 +194,7 @@ function checkDto(check) {
     source: check.source || null,
     fetchStatus: typeof check.fetchStatus === 'number' ? check.fetchStatus : null,
     fetchError: check.fetchError || null,
+    tagOnPage: check.tagOnPage || null,
   };
 }
 

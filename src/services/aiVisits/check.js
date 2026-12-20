@@ -12,6 +12,12 @@
  * check.requestedAt, so parallel clicks run one check. The fetch result
  * (status or a plain error) is stored for the Setup tab.
  *
+ * Like the Google Analytics tag test, the same visit also reads the home
+ * page HTML (first 512 KB) and looks for this site's visitor tag
+ * (data-key="aiv_pk_..."): tagOnPage is 'found', 'other' (a visitor tag
+ * with another site's key), 'missing', or null when no HTML came back. It
+ * answers at once, before any tracker reports, and is stored with the check.
+ *
  * A paused site and a site past the plan limit (review V6-3: the ingest
  * refuses its trackers, so the check could never pass) are refused with 409
  * before anything is claimed or fetched.
@@ -27,7 +33,23 @@ const { AivError } = sites;
 const CHECK_UA = 'Mozilla/5.0 (compatible; AIVisitsCheck/1.0)';
 const CHECK_INTERVAL_MS = 15 * 1000;
 const CHECK_TIMEOUT_MS = 10 * 1000;
-const CHECK_MAX_BYTES = 16 * 1024;
+// The visitor tag can sit at the end of a long page (a footer script).
+const CHECK_MAX_BYTES = 512 * 1024;
+const PUBLIC_KEY_IN_PAGE = /aiv_pk_[0-9A-Za-z]{24}/g;
+
+/**
+ * Whether the page HTML carries this site's visitor tag.
+ * @returns {'found'|'other'|'missing'|null}
+ */
+function tagOnPage(body, publicKey, { status, contentType } = {}) {
+  if (typeof body !== 'string' || !body) return null;
+  if (typeof status === 'number' && (status < 200 || status >= 400)) return null;
+  if (contentType && !/html|xml|text\/plain/i.test(String(contentType))) return null;
+  const keys = body.match(PUBLIC_KEY_IN_PAGE) || [];
+  if (publicKey && keys.includes(publicKey)) return 'found';
+  if (keys.length) return 'other';
+  return 'missing';
+}
 
 /**
  * True when the site is past its org's plan limit (sites.overLimitSiteIds, the
@@ -80,10 +102,11 @@ async function runCheck(site, { now = new Date() } = {}) {
         'check.source': null,
         'check.fetchStatus': null,
         'check.fetchError': null,
+        'check.tagOnPage': null,
       },
     },
     { new: true },
-  ).select('_id host').lean();
+  ).select('_id host publicKey').lean();
   if (!claimed) {
     const current = await AiVisitSite.findOne({ _id: site._id, workspaceId: site.workspaceId }).select('check').lean();
     if (!current) throw new AivError(404, 'AIV_NOT_FOUND', 'This website is not tracked in this workspace.');
@@ -94,6 +117,7 @@ async function runCheck(site, { now = new Date() } = {}) {
 
   let fetchStatus = null;
   let fetchError = null;
+  let tag = null;
   try {
     const res = await access.fetchPublic(`https://${claimed.host}/?aiv_check=${nonce}`, {
       timeoutMs: CHECK_TIMEOUT_MS,
@@ -102,14 +126,15 @@ async function runCheck(site, { now = new Date() } = {}) {
       accept: 'text/html,*/*;q=0.8',
     });
     fetchStatus = typeof res.status === 'number' ? res.status : null;
+    tag = tagOnPage(res.body, claimed.publicKey, { status: fetchStatus, contentType: res.contentType });
   } catch (err) {
     fetchError = err instanceof access.FetchError ? String(err.message).slice(0, 300) : 'We could not reach the website.';
   }
   await AiVisitSite.updateOne(
     { _id: site._id, 'check.nonce': nonce },
-    { $set: { 'check.fetchStatus': fetchStatus, 'check.fetchError': fetchError } },
+    { $set: { 'check.fetchStatus': fetchStatus, 'check.fetchError': fetchError, 'check.tagOnPage': tag } },
   );
-  return { requestedAt: now.toISOString(), fetchStatus, fetchError };
+  return { requestedAt: now.toISOString(), fetchStatus, fetchError, tagOnPage: tag };
 }
 
-module.exports = { runCheck, CHECK_UA, CHECK_INTERVAL_MS };
+module.exports = { runCheck, tagOnPage, CHECK_UA, CHECK_INTERVAL_MS };

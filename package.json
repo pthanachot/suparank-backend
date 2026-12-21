@@ -60,6 +60,7 @@
     "puppeteer": "^25.3.0",
     "stripe": "^20.4.1",
     "ws": "^8.20.0",
+    "yauzl": "^3.4.0",
     "zod": "^3.25.76"
   },
   "devDependencies": {

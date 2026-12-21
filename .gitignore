@@ -44,6 +44,10 @@ src/routes/devRoutes.js
 # Tracker 2.0 (T4): one-off data migrations (engine state seed, ...).
 !/scripts/migrations/
 
+# Puppeteer's Chrome download (.puppeteerrc.cjs keeps it inside the app so
+# the deploy image ships it). Downloaded at install, never committed.
+/.cache/
+
 # Rendered email previews (scripts/previewEmails.js output) — build artifact
 /.preview/
 

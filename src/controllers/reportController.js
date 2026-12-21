@@ -320,6 +320,19 @@ const revokeShareLink = async (req, res) => {
 
 // ─── PDF ─────────────────────────────────────────────────────────
 
+/**
+ * GET /:workspaceNumber/report-pdf-status  analysis:read (UX lane 2, #1)
+ * { available, checking, reason }: can this server render a PDF (and the
+ * server PNG, same renderer) right now. Cheap: the Chrome launch probe runs
+ * once per process and this waits at most 1.5 s for it. `reason` is
+ * 'not_configured' | 'no_browser' | 'launch_failed' | 'error' | null.
+ */
+const pdfStatus = async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const status = await reportPdfService.pdfStatus();
+  res.json({ available: status.available, checking: status.checking, reason: status.reason });
+};
+
 const downloadPdf = async (req, res) => {
   try {
     const snapshot = await _findSnapshotForPeriod(req, res);
@@ -482,7 +495,10 @@ const publicReport = async (req, res) => {
     if (!resolved) {
       return res.status(404).json({ error: INVALID_LINK });
     }
-    res.json(resolved);
+    // UX lane 2 (#1): the page hides Download PDF when no PDF can be made.
+    // Never waits for the launch probe (the page load must stay fast).
+    const pdf = await reportPdfService.pdfStatus({ waitMs: 0 });
+    res.json({ ...resolved, pdfAvailable: pdf.available });
   } catch (error) {
     _publicReportError(res, error, 'Public report');
   }
@@ -612,6 +628,7 @@ module.exports = {
   saveManualValues,
   createShareLink,
   revokeShareLink,
+  pdfStatus,
   downloadPdf,
   downloadPng,
   publicReport,

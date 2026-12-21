@@ -272,6 +272,9 @@ router.get('/:workspaceNumber/reports/:period', rwr, rp('analysis', 'read'), rep
 router.post('/:workspaceNumber/reports/:period/share', rwr, rp('members', 'manage'), reportController.createShareLink);
 router.delete('/:workspaceNumber/reports/:period/share', rwr, rp('members', 'manage'), reportController.revokeShareLink);
 router.get('/:workspaceNumber/reports/:period/pdf', rwr, rp('analysis', 'read'), reportController.downloadPdf);
+// UX lane 2 (#1): can this server make a PDF (and a server PNG) right now.
+// Own prefix (not /reports/...) so GET /reports/:period never captures it.
+router.get('/:workspaceNumber/report-pdf-status', rwr, rp('analysis', 'read'), reportController.pdfStatus);
 // Client Reports v3: one page of a design as a PNG (the PDF renderer's
 // pipeline, ?designId= required, ?page= 1-based).
 router.get('/:workspaceNumber/reports/:period/png', rwr, rp('analysis', 'read'), reportController.downloadPng);
@@ -298,6 +301,10 @@ router.put('/:workspaceNumber/report-designs/:designId/notes/:period', rwr, rp('
 // crq: publish = what clients see on the report's link (layout, month, note).
 // Owners and admins, like sharing.
 router.post('/:workspaceNumber/report-designs/:designId/publish', rwr, rp('members', 'manage'), reportDesignController.publishDesign);
+// UX lane 1: Unpublish (the client link stops showing the report). Same roles as Publish.
+router.post('/:workspaceNumber/report-designs/:designId/unpublish', rwr, rp('members', 'manage'), reportDesignController.unpublishDesign);
+// UX lane 1: Discard changes (the layout goes back to the published one). Same roles as Publish.
+router.post('/:workspaceNumber/report-designs/:designId/revert', rwr, rp('members', 'manage'), reportDesignController.revertDesign);
 // crq: one stable client link per report (design). Owners and admins.
 router.get('/:workspaceNumber/report-designs/:designId/share', rwr, rp('members', 'manage'), reportShareController.getDesignShare);
 router.post('/:workspaceNumber/report-designs/:designId/share', rwr, rp('members', 'manage'), reportShareController.createDesignShare);

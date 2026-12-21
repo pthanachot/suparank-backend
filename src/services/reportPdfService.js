@@ -50,6 +50,7 @@ const reportService = require('./reportService');
 const reportDesignService = require('./reportDesignService');
 const { resolveAllowedAddresses, pinnedLookup } = require('./ssrfGuard');
 const { appUrl, isConfigured } = require('../config/appUrl');
+const { createPdfCapability } = require('./reportPdfCapability');
 
 const INTERNAL_TOKEN_TTL_DAYS = 15 / (24 * 60); // 15 minutes
 const NAV_TIMEOUT_MS = 60 * 1000;
@@ -109,6 +110,25 @@ async function isAvailable() {
   } catch {
     return false;
   }
+}
+
+// Required for containerized deploys (Railway/Docker run as root without a
+// usable sandbox; /dev/shm is tiny in containers). Shared by every render
+// and the capability probe, so the probe starts Chrome the same way.
+const LAUNCH_ARGS = ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'];
+
+// UX lane 2 (#1): can a PDF be made right now? One cached launch probe per
+// process (reportPdfCapability). Every UI that offers Download PDF asks it.
+const capability = createPdfCapability({
+  isAvailable: () => isAvailable(),
+  loadPuppeteer: () => _loadPuppeteer(),
+  isConfigured: () => isConfigured(),
+  launchArgs: LAUNCH_ARGS,
+});
+
+/** { available, checking, reason }: never throws, waits at most `waitMs` for the probe. */
+function pdfStatus(opts) {
+  return capability.status(opts);
 }
 
 function _unavailableError(detail) {
@@ -660,13 +680,12 @@ async function _generatePdf({ mint, format = null, png = null }) {
     }
 
     try {
-      browser = await puppeteer.launch({
-        headless: true,
-        // Required for containerized deploys (Railway/Docker run as root
-        // without a usable sandbox; /dev/shm is tiny in containers).
-        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
-      });
+      browser = await puppeteer.launch({ headless: true, args: LAUNCH_ARGS });
+      capability.record(true);
     } catch (err) {
+      // Maybe passing: drop the cached answer so the next status call
+      // probes again (a probe that fails then turns the PDF items off).
+      capability.renderLaunchFailed();
       throw _unavailableError(`browser launch failed: ${err.message}`);
     }
 
@@ -752,6 +771,10 @@ async function _generatePdf({ mint, format = null, png = null }) {
 
 module.exports = {
   isAvailable,
+  pdfStatus,
+  // The shared capability (tests reset or record through it).
+  _pdfCapability: capability,
+  LAUNCH_ARGS,
   // The lazy puppeteer require, shared with reportImportService (PDF import).
   _loadPuppeteer,
   generatePdf,

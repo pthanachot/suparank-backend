@@ -356,6 +356,41 @@ const publishDesign = _handle('Publish report design', 'Failed to publish the re
   res.json({ design, published: design.published });
 });
 
+// UX lane 1: the client link stops showing the report until the next publish.
+const unpublishDesign = _handle('Unpublish report design', 'Failed to unpublish the report', async (req, res) => {
+  const design = await reportDesignService.unpublishDesign(req.workspace._id, req.params.designId);
+
+  auditService.fromReq(req, {
+    action: 'report.design_unpublish',
+    resourceId: design.id,
+    meta: { name: design.name },
+  });
+
+  res.json({ design, published: null });
+});
+
+// UX lane 1: the layout goes back to the published one (drafts dropped).
+const revertDesign = _handle('Revert report design', 'Failed to discard the changes', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  if (!Number.isInteger(body.version)) {
+    return res.status(400).json({ error: 'version must be an integer' });
+  }
+  const design = await reportDesignService.revertToPublished(
+    req.workspace._id,
+    req.params.designId,
+    { version: body.version },
+    req.user?.userId || null
+  );
+
+  auditService.fromReq(req, {
+    action: 'report.design_revert',
+    resourceId: design.id,
+    meta: { name: design.name },
+  });
+
+  res.json({ design });
+});
+
 module.exports = {
   listDesigns,
   createDesign,
@@ -367,4 +402,6 @@ module.exports = {
   undoTemplateUpdate,
   saveNote,
   publishDesign,
+  unpublishDesign,
+  revertDesign,
 };

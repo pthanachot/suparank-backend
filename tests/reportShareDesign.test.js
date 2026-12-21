@@ -422,7 +422,9 @@ describe('GET /api/public/reports/:token (design link)', () => {
     const { url } = (await call('createDesignShare', designId, { expiresInDays: 90 })).body.share;
     const res = await publicCall('publicReport', tokenOf(url));
     assert.equal(res.statusCode, 200);
-    assert.deepStrictEqual(Object.keys(res.body), ['report', 'brand', 'design', 'link']);
+    // UX lane 2 (#1): pdfAvailable tells the page whether to offer Download PDF.
+    assert.deepStrictEqual(Object.keys(res.body), ['report', 'brand', 'design', 'link', 'pdfAvailable']);
+    assert.equal(typeof res.body.pdfAvailable, 'boolean');
     assert.deepStrictEqual(res.body.link, { kind: 'design' });
     assert.deepStrictEqual(res.body.design, { doc: PUBLISHED_DOC });
     assert.equal(res.body.report.period, '2026-10');

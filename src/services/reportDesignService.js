@@ -2364,7 +2364,9 @@ async function publishDesign(workspaceId, designId, input = {}, userId = null, {
   if (isFuturePeriod(period, now)) throw _error(400, 'That month has not started yet.');
   if (!_isId(workspaceId) || !_isId(designId)) throw _notFound();
 
-  const d = await ReportDesign.findOne({ _id: designId, workspaceId }).select('version doc noteSync notes').lean();
+  const d = await ReportDesign.findOne({ _id: designId, workspaceId })
+    .select('version doc noteSync notes orgTemplateId orgTemplateDocVersion orgTemplateDocSig orgTemplateBlockIds orgTemplateBlockSigs')
+    .lean();
   if (!d) throw _notFound();
   if (d.version !== version) throw _versionConflict(d.version);
   const snapshot = await ReportSnapshot.findOne({ workspaceId, period }).select('_id data.commentary').lean();
@@ -2378,10 +2380,89 @@ async function publishDesign(workspaceId, designId, input = {}, userId = null, {
     by: userId || null,
     version,
   };
+  // TB-2: the agency-template link as it was for this layout, so Discard
+  // changes brings it back with the layout (see revertToPublished).
+  if (d.orgTemplateId) published.link = _publishedLink(d);
   const updated = await ReportDesign.findOneAndUpdate(
     { _id: designId, workspaceId, version },
     { $set: { published } },
     { new: true, timestamps: false }
+  ).lean();
+  if (!updated) {
+    const current = await ReportDesign.findOne({ _id: designId, workspaceId }).select('version').lean();
+    if (!current) throw _notFound();
+    throw _versionConflict(current.version);
+  }
+  return serializeDesign(updated, { withDoc: true });
+}
+
+/**
+ * The agency-template link fields of `src` (a design, or a stored
+ * `published.link`), cleaned the way undoTemplateUpdate restores them.
+ * `withId` false leaves orgTemplateId out.
+ */
+function _publishedLink(src, { withId = true } = {}) {
+  return {
+    ...(withId && { orgTemplateId: src.orgTemplateId || null }),
+    orgTemplateDocVersion: Number.isInteger(src.orgTemplateDocVersion) ? src.orgTemplateDocVersion : null,
+    orgTemplateDocSig: typeof src.orgTemplateDocSig === 'string' ? src.orgTemplateDocSig : null,
+    orgTemplateBlockIds: Array.isArray(src.orgTemplateBlockIds) ? src.orgTemplateBlockIds : null,
+    orgTemplateBlockSigs: _isPlainObject(src.orgTemplateBlockSigs) ? src.orgTemplateBlockSigs : null,
+  };
+}
+
+/**
+ * Unpublish a design (POST unpublish, UX lane 1): its client link stops
+ * showing the report (the public page answers like a never published
+ * report) until the next publish. The draft, the version and the share
+ * links stay as they are. Idempotent. Returns the full design.
+ */
+async function unpublishDesign(workspaceId, designId) {
+  if (!_isId(workspaceId) || !_isId(designId)) throw _notFound();
+  const updated = await ReportDesign.findOneAndUpdate(
+    { _id: designId, workspaceId },
+    { $unset: { published: '' } },
+    { new: true, timestamps: false }
+  ).lean();
+  if (!updated) throw _notFound();
+  return serializeDesign(updated, { withDoc: true });
+}
+
+/**
+ * Revert a design's layout to the published one (POST revert, UX lane 1):
+ * the layout edits made since the last publish are dropped. `version` must
+ * be the stored version (409 version_conflict otherwise). 409 not_published
+ * when the report was never published. A layout write like a save: version
+ * +1 and the template update's undo ends. The agency-template link goes back
+ * to the one stored at the publish (published.link), when there is one and
+ * the template is the same. Notes and what clients see stay as they are.
+ * Returns the full design.
+ */
+async function revertToPublished(workspaceId, designId, input = {}, userId = null) {
+  const body = input && typeof input === 'object' ? input : {};
+  const { version } = body;
+  if (!Number.isInteger(version)) throw _error(400, 'version must be an integer');
+  if (!_isId(workspaceId) || !_isId(designId)) throw _notFound();
+  const d = await ReportDesign.findOne({ _id: designId, workspaceId }).select('version published orgTemplateId').lean();
+  if (!d) throw _notFound();
+  const pub = d.published;
+  if (!pub || typeof pub !== 'object' || !pub.doc || !isValidPeriod(pub.period)) {
+    throw _error(409, 'This report has no published version yet.', 'not_published');
+  }
+  if (d.version !== version) throw _versionConflict(d.version);
+  const $set = { doc: sanitizeDoc(pub.doc), templateUndo: null, updatedBy: userId || null };
+  // TB-2: an update from the template applied after the publish is undone
+  // with the layout, so the link goes back too (the update is offered again).
+  // Only while the design is still linked to the same template. A publish
+  // from before the link was kept leaves the link as it is.
+  const link = _isPlainObject(pub.link) ? pub.link : null;
+  if (link && d.orgTemplateId && link.orgTemplateId && String(link.orgTemplateId) === String(d.orgTemplateId)) {
+    Object.assign($set, _publishedLink(link, { withId: false }));
+  }
+  const updated = await ReportDesign.findOneAndUpdate(
+    { _id: designId, workspaceId, version },
+    { $set, $inc: { version: 1 } },
+    { new: true }
   ).lean();
   if (!updated) {
     const current = await ReportDesign.findOne({ _id: designId, workspaceId }).select('version').lean();
@@ -2611,6 +2692,8 @@ module.exports = {
   getPublishedForShare,
   saveNote,
   publishDesign,
+  unpublishDesign,
+  revertToPublished,
   mergeKeepLocal,
   paramsFromTemplate,
   templateUpdatePreview,

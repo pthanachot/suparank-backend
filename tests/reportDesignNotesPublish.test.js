@@ -412,6 +412,58 @@ describe('POST publish', () => {
     assert.equal(await svc.getPublishedForShare(d.id, OTHER_WS), null);
     assert.equal(await svc.getPublishedForShare(String(new ObjectId()), WS), null);
   });
+
+  it('POST unpublish clears what the link shows; draft and version stay; idempotent; 404 for another workspace', async () => {
+    await snapshot(NOV, 'Shared Nov');
+    const d = await newDesign();
+    const p = await publish(d.id, { version: d.version, period: NOV });
+    assert.equal(p.statusCode, 200, JSON.stringify(p.body));
+    assert.equal((await svc.getPublishedForShare(d.id, WS)).published.period, NOV);
+
+    const r = await call(controller.unpublishDesign, { params: { designId: String(d.id) } });
+    assert.equal(r.statusCode, 200, JSON.stringify(r.body));
+    assert.equal(r.body.published, null);
+    assert.equal(r.body.design.published, null);
+    assert.equal(r.body.design.version, d.version);
+    assert.deepStrictEqual(await svc.getPublishedForShare(d.id, WS), { published: null });
+    const stored = await ReportDesign.findById(d.id).lean();
+    assert.equal(stored.published, undefined);
+    assert.equal(stored.doc.pages[0].blocks[0].props.text, 'Hello {{client}}');
+
+    const again = await call(controller.unpublishDesign, { params: { designId: String(d.id) } });
+    assert.equal(again.statusCode, 200);
+    await assert.rejects(svc.unpublishDesign(OTHER_WS, d.id), (e) => e.status === 404);
+  });
+
+  it('POST revert puts the published layout back (version +1); 409 not_published, 409 version_conflict, 400 without a version', async () => {
+    await snapshot(NOV, 'Shared Nov');
+    const d = await newDesign();
+    const revert = (body) => call(controller.revertDesign, { params: { designId: String(d.id) }, body });
+
+    const never = await revert({ version: d.version });
+    assert.equal(never.statusCode, 409);
+    assert.equal(never.body.code, 'not_published');
+    assert.equal((await revert({})).statusCode, 400);
+
+    const p = await publish(d.id, { version: d.version, period: NOV });
+    assert.equal(p.statusCode, 200, JSON.stringify(p.body));
+    const edited = await patch(d.id, { version: d.version, doc: docOf([page('p1', [heading('h1', 'Changed')]), page('p2', [])]) });
+    assert.equal(edited.statusCode, 200, JSON.stringify(edited.body));
+    assert.equal(edited.body.design.published.layoutChanged, true);
+
+    const stale = await revert({ version: d.version });
+    assert.equal(stale.statusCode, 409);
+    assert.equal(stale.body.code, 'version_conflict');
+
+    const r = await revert({ version: edited.body.design.version });
+    assert.equal(r.statusCode, 200, JSON.stringify(r.body));
+    assert.equal(r.body.design.version, edited.body.design.version + 1);
+    assert.equal(r.body.design.doc.pages.length, 1);
+    assert.equal(r.body.design.doc.pages[0].blocks[0].props.text, 'Hello {{client}}');
+    assert.equal(r.body.design.published.layoutChanged, false);
+    assert.equal(r.body.design.published.period, NOV);
+    await assert.rejects(svc.revertToPublished(OTHER_WS, d.id, { version: r.body.design.version }), (e) => e.status === 404);
+  });
 });
 
 // ─── list share summaries + delete revokes links (A1 contracts) ──
@@ -548,6 +600,35 @@ describe('update from template (keepLocal, dryRun, undo)', () => {
     const again = await undo(d.id, { version: 4 });
     assert.equal(again.statusCode, 409);
     assert.deepStrictEqual(again.body, { error: 'This update can no longer be undone.', code: 'undo_unavailable' });
+  });
+
+  it('TB-2: Discard changes after an update from the template puts the link back too (the update is offered again)', async () => {
+    const { t, d } = await linkedWithLocalEdits();
+    await snapshot(NOV, 'Nov');
+    const beforeDoc = (await ReportDesign.findById(d.id).lean()).doc;
+    const linkBefore = await ReportDesign.findById(d.id).select('orgTemplateDocVersion orgTemplateDocSig orgTemplateBlockIds orgTemplateBlockSigs').lean();
+    const p = await publish(d.id, { version: 2, period: NOV });
+    assert.equal(p.statusCode, 200, JSON.stringify(p.body));
+
+    const u = await updFromT(d.id, { version: 2 });
+    assert.equal(u.statusCode, 200, JSON.stringify(u.body));
+    assert.equal(u.body.design.orgTemplate.docVersion, 2);
+
+    const r = await call(controller.revertDesign, { params: { designId: String(d.id) }, body: { version: 3 } });
+    assert.equal(r.statusCode, 200, JSON.stringify(r.body));
+    assert.deepStrictEqual(r.body.design.doc, svc.sanitizeDoc(beforeDoc));
+    assert.equal(r.body.design.orgTemplate.id, String(t._id));
+    assert.equal(r.body.design.orgTemplate.docVersion, 1, 'the template update is offered again');
+    assert.equal(r.body.design.templateUndo, null);
+    const stored = await ReportDesign.findById(d.id).lean();
+    assert.equal(stored.orgTemplateDocVersion, linkBefore.orgTemplateDocVersion);
+    assert.equal(stored.orgTemplateDocSig, linkBefore.orgTemplateDocSig);
+    assert.deepStrictEqual(stored.orgTemplateBlockIds, linkBefore.orgTemplateBlockIds);
+    assert.deepStrictEqual(stored.orgTemplateBlockSigs, linkBefore.orgTemplateBlockSigs);
+    // The update applies again from here.
+    const again = await updFromT(d.id, { version: 4 });
+    assert.equal(again.statusCode, 200, JSON.stringify(again.body));
+    assert.equal(again.body.design.orgTemplate.docVersion, 2);
   });
 
   it('keepLocal false replaces the doc with the template doc', async () => {

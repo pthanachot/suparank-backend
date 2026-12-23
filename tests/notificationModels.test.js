@@ -51,6 +51,8 @@ describe('Notification model', () => {
       'tracker.prompts_paused',
       'sitemap.changes', 'sitemap.crawl_failed', 'integration.reconnect',
       'publish.succeeded', 'publish.failed', 'publish.connection_broken',
+      // aud/SPEC.md: AI Audits.
+      'audit.lead_new', 'audit.report_ready', 'audit.lead_hot',
     ]);
   });
 

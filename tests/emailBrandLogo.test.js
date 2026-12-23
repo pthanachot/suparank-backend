@@ -191,6 +191,8 @@ describe('call-to-action colour', () => {
     'monthly_report',
     'report_review_ready',
     'scan_completed',
+    'visibility_audit_ready',
+    'visibility_audit_lead',
   ];
 
   it('every brand CTA is driven by primaryColor, not a hardcoded hex', () => {

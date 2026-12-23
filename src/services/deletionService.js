@@ -106,6 +106,12 @@ const OrgMember = require('../models/OrgMember');
 const Subscription = require('../models/Subscription');
 const TriggerableEmailTemplate = require('../models/TriggerableEmailTemplate');
 const UsageTracker = require('../models/UsageTracker');
+// AI Audits (aud/SPEC.md): prospects of the agency, no workspace of their own.
+const VisibilityAuditPage = require('../models/VisibilityAuditPage');
+const VisibilityAudit = require('../models/VisibilityAudit');
+const VisibilityAuditLead = require('../models/VisibilityAuditLead');
+const VisibilityAuditDelivery = require('../models/VisibilityAuditDelivery');
+const VisibilityAuditSuppression = require('../models/VisibilityAuditSuppression');
 
 const flagService = require('./flagService');
 const auditService = require('./auditService');
@@ -465,6 +471,13 @@ async function deleteOrgData(orgId, counts = {}, opts = {}) {
   }
   await _del(counts, 'emailTemplates', TriggerableEmailTemplate, { organizationId: orgId });
   await _del(counts, 'usageTrackers', UsageTracker, { organizationId: orgId });
+  // AI Audits: the teardown above already removed them. Repeated here so an
+  // erasure is never certified on a teardown step that failed.
+  await _del(counts, 'visibilityAuditPages', VisibilityAuditPage, { organizationId: orgId });
+  await _del(counts, 'visibilityAudits', VisibilityAudit, { organizationId: orgId });
+  await _del(counts, 'visibilityAuditLeads', VisibilityAuditLead, { organizationId: orgId });
+  await _del(counts, 'visibilityAuditDeliveries', VisibilityAuditDelivery, { organizationId: orgId });
+  await _del(counts, 'visibilityAuditSuppressions', VisibilityAuditSuppression, { organizationId: orgId });
   // Org-level remnants of models that ALSO carry organizationId (belt-and-suspenders
   // in case a record's workspaceId was ever unset).
   if (csOrgFilter && orgCancel) {

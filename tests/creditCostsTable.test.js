@@ -37,6 +37,7 @@ const EXPECTED_PAID = {
   trackerRefreshSingle: 15, // Phase 8: on-demand single-prompt refresh (P15: flat 15)
   contentAudit: 5,
   internalLinks: 10,
+  visibilityAudit: 50, // AI Audits (aud/SPEC.md D1): one audit over the month's allowance
   // voiceExtraction is INACTIVE (Phase 6): no distinct endpoint — voice use during
   // a rewrite is already billed via the agent/chat path. See creditCosts note.
   // avatarCreate (10) is INACTIVE (Brand Voice QA decision, Dec 2026): the avatar

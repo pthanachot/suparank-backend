@@ -198,6 +198,8 @@ const SIMPLE_LABELS = {
   writingQualityAudit: 'Writing quality check',
   internalLinks: 'Internal link suggestions',
   scheduledReAudit: 'Scheduled re-audit',
+  // AI Audits (a prospect's AI visibility audit over the plan's allowance)
+  visibilityAudit: 'AI Audit',
   // Brand Voice
   voiceExtraction: 'Brand voice extraction',
   avatarCreate: 'Avatar created',
@@ -219,6 +221,7 @@ const FEATURE_GROUPS = {
   ],
   keywords: ['keywordLookup', 'relatedIdeasReport', 'serpDeepDive', 'clusteringRun'],
   brandVoice: ['brandVoiceTest', 'avatarTest', 'avatarCreate', 'voiceExtraction'],
+  audits: ['visibilityAudit'],
 };
 const CREDIT_ROW_TYPES = ['subscription_grant', 'general_grant', 'purchase', 'expiration', 'adjustment'];
 

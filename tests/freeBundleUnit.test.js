@@ -112,14 +112,15 @@ describe('device id and hashed IP', () => {
 });
 
 describe('withheld Free config', () => {
-  const free = { tier: 'free', maxArticlesPerMonth: 2, maxKeywordLookupsPerMonth: 20, maxAuditsPerMonth: 5, maxAiTrackerPromptsPerMonth: 5, maxBrandVoices: 1, articleLimitType: 'lifetime' };
+  const free = { tier: 'free', maxVisibilityAuditsPerMonth: 1, maxArticlesPerMonth: 2, maxKeywordLookupsPerMonth: 20, maxAuditsPerMonth: 5, maxAiTrackerPromptsPerMonth: 5, maxBrandVoices: 1, articleLimitType: 'lifetime' };
 
-  it('zeroes exactly the four Free allowances and leaves the rest', () => {
+  it('zeroes exactly the five Free allowances and leaves the rest', () => {
     const w = freeBundle.withheldConfig(free);
     assert.equal(w.maxArticlesPerMonth, 0);
     assert.equal(w.maxKeywordLookupsPerMonth, 0);
     assert.equal(w.maxAuditsPerMonth, 0);
     assert.equal(w.maxAiTrackerPromptsPerMonth, 0);
+    assert.equal(w.maxVisibilityAuditsPerMonth, 0);
     assert.equal(w.maxBrandVoices, 1);
     assert.equal(w.articleLimitType, 'lifetime');
     assert.equal(w.freeBundleWithheld, true);
@@ -149,13 +150,14 @@ describe('withheld Free config', () => {
       keywordSearches: { used: 0, limit: 20 },
       auditsRun: { used: 0, limit: 5 },
       aiTrackerPromptsCreated: { used: 0, limit: 5 },
+      visibilityAuditsRun: { used: 0, limit: 1 },
       creditsUsed: { used: 0, limit: 0 },
       seats: { used: 1, limit: 1 },
     });
     const usage = mk();
     const slots = mk();
     freeBundle.zeroWithheldUsage(usage, slots, 'free');
-    for (const k of ['articlesCreated', 'keywordSearches', 'auditsRun', 'aiTrackerPromptsCreated']) {
+    for (const k of ['articlesCreated', 'keywordSearches', 'auditsRun', 'aiTrackerPromptsCreated', 'visibilityAuditsRun']) {
       assert.equal(usage[k].limit, 0, k);
       assert.equal(slots[k].limit, 0, k);
     }

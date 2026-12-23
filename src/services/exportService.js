@@ -18,7 +18,9 @@
  *
  * Per-org wraps each workspace under workspaces/<name>-<id>/… and adds org-level
  * files (organization.json, agency-plans.json, client-subscriptions.json,
- * brand-config.json, report-templates/<name>-<id>.json).
+ * brand-config.json, report-templates/<name>-<id>.json, ai-audits/page.json,
+ * ai-audits/leads.json, ai-audits/audits.json (audits-2.json, ...): no links,
+ * tokens or webhook secret).
  *
  * Content is emitted three ways: Markdown (blocksToMarkdown), a standalone HTML
  * document, and the raw JSON (lossless).
@@ -70,6 +72,9 @@ const Domain = require('../models/Domain');
 const User = require('../models/User');
 const AiVisitSite = require('../models/AiVisitSite');
 const AiVisitDay = require('../models/AiVisitDay');
+const VisibilityAuditPage = require('../models/VisibilityAuditPage');
+const VisibilityAudit = require('../models/VisibilityAudit');
+const VisibilityAuditLead = require('../models/VisibilityAuditLead');
 
 const { blocksToMarkdown } = require('./blocksToMarkdown');
 const brandService = require('./brandService');
@@ -112,6 +117,12 @@ const AI_VISIT_DAY_PART_SIZE = 1000; // AI Visits day rows per file
 // AI Visits sites leave the server without any key material: no server key
 // hash or sealed copy, no hint, no public key, no pending check nonce.
 const AI_VISIT_SITE_EXPORT_SELECT = '-secretHash -secretSealed -secretHint -publicKey -check.nonce';
+// AI Audits: what the agency typed, its leads and the finished reports. Named
+// fields only: no link token or hash, no job or billing internals, no webhook.
+const AUDIT_PAGE_EXPORT_SELECT = 'slug live headline subheadline buttonText askPhone askName defaultService defaultArea defaultCountryCode revealMode bookingUrl bookingLabel replyToEmail services offer legalName privacyUrl postalAddress publicDailyCap funnel createdAt updatedAt';
+const AUDIT_LEAD_EXPORT_SELECT = '-organizationId -createdBy -convertedBy -events.userId -__v';
+const AUDIT_EXPORT_SELECT = 'leadId source input questions engines site result edits status revokedAt revokedBy startedAt finishedAt createdAt';
+const AUDIT_PART_SIZE = 200; // reports per file
 
 /** Iterate a query's documents: a Mongo cursor when available (bounded
  *  memory), else the resolved array (tests stub queries with plain values). */
@@ -648,6 +659,35 @@ async function emitOrg(orgId, opts, emit) {
   if (templates.length) await emit('email-templates.json', json(templates));
   if (domains.length) await emit('domains.json', json(domains));
 
+  // ── AI Audits (aud/SPEC.md): the page, the leads and their reports ──
+  const [auditPages, auditLeads] = await Promise.all([
+    _optional('ai audit page', readErrors, () => VisibilityAuditPage.find({ organizationId: orgId }).select(AUDIT_PAGE_EXPORT_SELECT).lean()),
+    _optional('ai audit leads', readErrors, () => VisibilityAuditLead.find({ organizationId: orgId, deletedAt: null }).select(AUDIT_LEAD_EXPORT_SELECT).sort({ createdAt: 1 }).lean()),
+  ]);
+  if (auditPages.length) await emit('ai-audits/page.json', json(auditPages[0]));
+  if (auditLeads.length) await emit('ai-audits/leads.json', json(auditLeads));
+  let auditCount = 0;
+  if (auditLeads.length) {
+    let part = [];
+    let partNo = 1;
+    const flushAudits = async () => {
+      await emit(`ai-audits/${partNo === 1 ? 'audits' : `audits-${partNo}`}.json`, json(part));
+      partNo++;
+      part = [];
+    };
+    try {
+      await _each(VisibilityAudit.find({ organizationId: orgId, status: 'done' }).select(AUDIT_EXPORT_SELECT).sort({ createdAt: 1 }), async (a) => {
+        part.push(a);
+        auditCount++;
+        if (part.length >= AUDIT_PART_SIZE) await flushAudits();
+      });
+    } catch (err) {
+      console.error('[export] ai audits not exported in full:', err.message);
+      readErrors.push('ai audits');
+    }
+    if (part.length) await flushAudits();
+  }
+
   const media = opts.media || { bytes: 0, files: 0, skipped: [], seen: new Set() };
   for (const ws of workspaces) {
     const wsPrefix = `workspaces/${slugify(ws.name)}-${ws._id}/`;
@@ -667,6 +707,8 @@ async function emitOrg(orgId, opts, emit) {
       invites: invites.length,
       emailTemplates: templates.length,
       domains: domains.length,
+      auditLeads: auditLeads.length,
+      audits: auditCount,
       mediaFiles: media.files,
     },
     ...(media.skipped.length && { mediaNotIncluded: media.skipped.slice(0, 1000) }),

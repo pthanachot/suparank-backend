@@ -354,6 +354,33 @@ function buildTenantLookupLimiter({ max = TENANT_LOOKUP_MAX, windowMs = TENANT_L
   });
 }
 
+// AI Audits (aud/SPEC.md section 4): the progress of one running audit.
+const AUDIT_STATUS_ROUTE_RE = /^\/api\/public\/visibility-audits\/runs\/[^/]+\/?$/i;
+const AUDIT_STATUS_MAX = PROD ? 240 : 10000;
+const AUDIT_STATUS_WINDOW_MS = 60 * 1000;
+
+/**
+ * Own per-IP limiter for GET /api/public/visibility-audits/runs/:token. A
+ * visitor's page asks every few seconds for about three minutes, so under the
+ * general anonymous bucket (60 per minute per IP) three people in one office
+ * would stop each other's audit page. One small read by an unguessable token;
+ * sized for a dozen audits behind one address. Always keyed by the client IP.
+ */
+function buildAuditStatusLimiter({ max = AUDIT_STATUS_MAX, windowMs = AUDIT_STATUS_WINDOW_MS } = {}) {
+  return rateLimit({
+    windowMs,
+    max,
+    keyGenerator: (req) => {
+      const key = `audit-status:${req.ip || req.socket?.remoteAddress || 'unknown'}`;
+      req._rateLimitKey = key;
+      return key;
+    },
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: makeHandler(windowMs, 'audit-status'),
+  });
+}
+
 // Server-to-server and separately-limited paths (see each limiter's comment).
 function skip(req) {
   // The path only (QA R12 review): with the query string included, any route
@@ -386,6 +413,11 @@ function skip(req) {
     // arrive through one edge IP. Key-gated; own in-memory limiter keyed by
     // the site key (controllers/aiVisitsIngestController).
     /^\/api\/public\/ai-visits\//i.test(url) ||
+    // AI Audits: the progress poll (GET only, buildAuditStatusLimiter) and the
+    // stop links of the emails, which mail providers call in bursts from one
+    // address (own per-IP limiter in routes/visibilityAuditPublicRoutes).
+    (req.method === 'GET' && AUDIT_STATUS_ROUTE_RE.test(url)) ||
+    /^\/api\/public\/visibility-audits\/stop\/[^/]+\/?$/i.test(url) ||
     // Ghost-text autocomplete fires on every typing pause; own limiter
     // (workspaceRoutes autocompleteLimiter).
     /\/ai\/autocomplete(?:\?|$)/.test(url) ||
@@ -453,6 +485,9 @@ module.exports = {
   REPORT_IMPORT_WINDOW_MS,
   buildNewsletterTrackingLimiter,
   buildTenantLookupLimiter,
+  buildAuditStatusLimiter,
+  AUDIT_STATUS_MAX,
+  AUDIT_STATUS_WINDOW_MS,
   TENANT_LOOKUP_MAX,
   TENANT_LOOKUP_WINDOW_MS,
   NEWSLETTER_TRACKING_MAX,

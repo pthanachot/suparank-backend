@@ -61,6 +61,10 @@ const EXTRA_MODELS = {
   AiVisitDay: require('../src/models/AiVisitDay'),
   // AI Search Clusters (kc/SPEC.md D4).
   AiSearchClusterRun: require('../src/models/AiSearchClusterRun'),
+  // AI Audits (aud/SPEC.md): org-scoped, no workspace.
+  VisibilityAuditPage: require('../src/models/VisibilityAuditPage'),
+  VisibilityAudit: require('../src/models/VisibilityAudit'),
+  VisibilityAuditLead: require('../src/models/VisibilityAuditLead'),
 };
 
 const real = {};
@@ -258,6 +262,15 @@ describe('serializeOrg', () => {
       'templates are not nested under a workspace');
     const m = JSON.parse(byName(entries, 'manifest.json'));
     assert.equal(m.counts.reportTemplates, 1);
+  });
+
+  it('AI Audits: a lead that the agency deleted is not in the export', async () => {
+    let asked = null;
+    EXTRA_MODELS.VisibilityAuditLead.find = (f) => { asked = f; return q([{ _id: 'l1', host: 'kept.com' }]); };
+    const entries = await exportService.serializeOrg('org1');
+    // An emptied "do not contact" row stays in the database with deletedAt set.
+    assert.deepEqual(asked, { organizationId: 'org1', deletedAt: null });
+    assert.equal(JSON.parse(byName(entries, 'ai-audits/leads.json'))[0].host, 'kept.com');
   });
 });
 

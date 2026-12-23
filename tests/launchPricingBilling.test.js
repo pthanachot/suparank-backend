@@ -469,6 +469,9 @@ describe('P6 extra clients and the K2 overlay', () => {
     tierService.invalidateOrgEntitlement(org._id);
     const { config } = await tierService.getOrgTierConfig(org._id);
     assert.equal(config.maxWorkspaces, 45, '15 + 30 extra clients above the 25 default');
+    // aud/SPEC.md D1: a deal can carry more AI Audits.
+    assert.equal((await run(adminController.updateEntitlementOverrides, req({ maxVisibilityAuditsPerMonth: 400 }))).status, 200);
+    assert.equal((await tierService.getOrgTierConfig(org._id)).config.maxVisibilityAuditsPerMonth, 400);
     assert.equal((await run(adminController.updateEntitlementOverrides, req({ tier: 'agency' }))).status, 400);
     assert.equal((await run(adminController.updateEntitlementOverrides, req({ maxSeats: -1 }))).status, 400);
     assert.equal((await run(adminController.updateEntitlementOverrides, req({ custom: { saasMode: true } }))).status, 400);

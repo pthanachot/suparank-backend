@@ -210,6 +210,32 @@ const SYSTEM_TRIGGERS = [
     variables: ['headline', 'intro', 'reportRows', 'reviewUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
     triggerCount: 0,
   },
+  // AI Audits (aud/SPEC.md D10)
+  {
+    // To the prospect who asked for the report on the agency's audit page.
+    // Only the website's host is theirs: no other text from the form, or the
+    // page could be used to mail strangers.
+    id: 'visibility_audit_ready',
+    preheader: 'See who AI names in your market, and what to fix first.',
+    name: 'AI Audit Report Ready',
+    description:
+      'Sent once to a prospect who asked for a report on your audit page. Keep the stop link in the footer: it goes to people outside your team.',
+    category: 'reports',
+    variables: ['host', 'agencyName', 'agencyLine', 'postalAddress', 'reportUrl', 'stopUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
+    triggerCount: 0,
+  },
+  {
+    // To the agency owner and admins: a new lead with its result, or a click
+    // on "Book a call". `details` and `talkTrack` are markup built (and
+    // escaped) by services/visibilityAudit/emails.
+    id: 'visibility_audit_lead',
+    preheader: 'A prospect used your AI audit page.',
+    name: 'AI Audit Lead',
+    description: 'Sent to the agency owner and admins when an audit lead is ready, waits for an audit, or clicks Book a call',
+    category: 'reports',
+    variables: ['headline', 'intro', 'details', 'talkTrack', 'leadUrl', 'footerNote', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
+    triggerCount: 0,
+  },
   // AI Tracker
   {
     id: 'scan_completed',
@@ -714,6 +740,33 @@ const ORIGINAL_DEFAULT_TEMPLATES = {
 `),
     variables: ['headline', 'intro', 'reportRows', 'reviewUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
   },
+  // AI Audits: short on purpose. The report does the selling, the email only
+  // opens it.
+  visibility_audit_ready: {
+    subject: 'Your AI visibility report for {{host}}',
+    html: wrapTemplate(`
+  ${BRAND_HEADER}
+  <h1 style="color:#111827;font-size:24px;margin-bottom:16px;">Your AI visibility report is ready</h1>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;overflow-wrap:anywhere;word-break:break-word;">We asked AI assistants the questions your customers ask. The report for <strong>{{host}}</strong> shows who they name, and what to fix first.</p>
+  ${ctaButton('{{reportUrl}}', 'View your report')}
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;">{{agencyLine}}</p>
+  <p style="color:#6B7280;font-size:14px;line-height:1.6;">You get this email because this address was entered on the audit page of {{agencyName}}. Not you? <a href="{{stopUrl}}" style="color:#6B7280;text-decoration:underline;">Stop these emails</a>.<br />{{postalAddress}}</p>
+`),
+    variables: ['host', 'agencyName', 'agencyLine', 'postalAddress', 'reportUrl', 'stopUrl', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
+  },
+  visibility_audit_lead: {
+    subject: '{{headline}}',
+    html: wrapTemplate(`
+  ${BRAND_HEADER}
+  <h1 style="color:#111827;font-size:24px;margin-bottom:16px;overflow-wrap:anywhere;word-break:break-word;">{{headline}}</h1>
+  <p style="color:#4B5563;font-size:16px;line-height:1.6;margin:0 0 20px 0;overflow-wrap:anywhere;word-break:break-word;">{{intro}}</p>
+  {{details}}
+  {{talkTrack}}
+  ${ctaButton('{{leadUrl}}', 'Open the lead')}
+  <p style="color:#6B7280;font-size:14px;line-height:1.6;overflow-wrap:anywhere;word-break:break-word;">{{footerNote}}</p>
+`),
+    variables: ['headline', 'intro', 'details', 'talkTrack', 'leadUrl', 'footerNote', 'brandName', 'logoUrl', 'primaryColor', 'preheader'],
+  },
   scan_completed: {
     subject: 'AI Scan Complete – {{trackerName}}',
     html: wrapTemplate(`
@@ -853,6 +906,8 @@ const TENANT_TEMPLATE_TRIGGERS = Object.freeze({
   analysis_ready: Object.freeze({ audience: 'team', required: ['editorUrl'] }),
   scan_completed: Object.freeze({ audience: 'team', required: ['dashboardUrl'] }),
   sitemap_changes: Object.freeze({ audience: 'team', required: ['crawlUrl'] }),
+  visibility_audit_ready: Object.freeze({ audience: 'clients', required: ['reportUrl', 'stopUrl'] }),
+  visibility_audit_lead: Object.freeze({ audience: 'team', required: ['leadUrl'] }),
 });
 
 /**
@@ -892,6 +947,8 @@ const REQUIRED_PLACEHOLDERS = Object.freeze({
   report_review_ready: ['reviewUrl'],
   scan_completed: ['dashboardUrl'],
   sitemap_changes: ['crawlUrl'],
+  visibility_audit_ready: ['reportUrl', 'stopUrl'],
+  visibility_audit_lead: ['leadUrl'],
 });
 
 /**
@@ -1153,6 +1210,11 @@ const renderIntoOptions = async (triggerId, template, emailOptions, organization
     }
     if (data.primaryColor === undefined) data.primaryColor = vars.primaryColor;
   }
+  // A caller that brings its own brand (the AI audit emails) passes '' for
+  // "none": no empty image, and no support line without an address. When the
+  // brand above has none, the markup is gone already and this does nothing.
+  if (data.logoUrl === '') html = stripLogoImage(html);
+  if (data.supportEmail === '') html = stripSupportLines(html);
 
   /**
    * Preheader — the inbox snippet line.

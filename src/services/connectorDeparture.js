@@ -54,6 +54,12 @@ function listLabels(keys) {
  * @returns {Promise<{ notified: boolean, connectors: string[] }>}
  */
 async function noticeConnectorDeparture({ organizationId, userId, email = '', reason, actorId = null }) {
+  // AI Audits: the address of somebody who left must not stay on public
+  // reports. It runs beside the notice, so neither waits for the other.
+  const cleared = organizationId
+    ? require('./visibilityAudit/pageSettings').forgetReplyTo({ orgId: organizationId, email })
+      .catch((err) => console.error('[visibility-audit] could not clear a reply address:', err.name))
+    : null;
   try {
     if (!organizationId || !userId) return { notified: false, connectors: [] };
     const connectors = await findConnectionsBy(organizationId, userId);
@@ -115,6 +121,8 @@ async function noticeConnectorDeparture({ organizationId, userId, email = '', re
   } catch (err) {
     console.error('[connectorDeparture] notice failed (non-fatal):', err.message);
     return { notified: false, connectors: [] };
+  } finally {
+    await cleared;
   }
 }
 

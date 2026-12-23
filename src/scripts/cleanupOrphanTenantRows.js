@@ -26,6 +26,10 @@ const MODELS = {
   TriggerableEmailTemplate: require('../models/TriggerableEmailTemplate'),
   ReportShare: require('../models/ReportShare'),
   ClientSubscription: require('../models/ClientSubscription'),
+  // AI Audits: prospects' personal data and public links (aud/SPEC.md).
+  VisibilityAuditPage: require('../models/VisibilityAuditPage'),
+  VisibilityAudit: require('../models/VisibilityAudit'),
+  VisibilityAuditLead: require('../models/VisibilityAuditLead'),
 };
 
 /** @returns {Promise<Map<string, object>>} orphan orgId -> { Model: count } */

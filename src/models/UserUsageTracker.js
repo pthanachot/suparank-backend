@@ -23,6 +23,8 @@ const userUsageTrackerSchema = new mongoose.Schema(
     articlesCreated: { type: Number, default: 0 },
     keywordSearches: { type: Number, default: 0 },
     auditsRun: { type: Number, default: 0 },
+    // AI Audits of prospects (aud/SPEC.md). auditsRun above is the content audit.
+    visibilityAuditsRun: { type: Number, default: 0 },
     aiTrackerPromptsCreated: { type: Number, default: 0 },
     creditsUsed: { type: Number, default: 0 },
   },

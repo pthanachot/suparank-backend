@@ -85,6 +85,12 @@ const DELETE_MODELS = {
   // Was unstubbed (a cast error was silently recorded); with LIFE-13 any
   // recorded error keeps the parent row, so the harness stubs it too.
   GscPeriodStat: require('../src/models/GscPeriodStat'),
+  // AI Audits (aud/SPEC.md): org-scoped, no workspace.
+  VisibilityAuditPage: require('../src/models/VisibilityAuditPage'),
+  VisibilityAudit: require('../src/models/VisibilityAudit'),
+  VisibilityAuditLead: require('../src/models/VisibilityAuditLead'),
+  VisibilityAuditDelivery: require('../src/models/VisibilityAuditDelivery'),
+  VisibilityAuditSuppression: require('../src/models/VisibilityAuditSuppression'),
 };
 // wl-fix D20/D21: erasure runs the shared teardown first (contract C6). It is
 // tested in tests/orgTeardown.test.js; here it is stubbed and recorded.

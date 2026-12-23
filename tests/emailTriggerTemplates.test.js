@@ -78,6 +78,8 @@ const CALLER_DATA_KEYS = {
   analysis_ready: ['userName', 'contentTitle', 'workspaceName', 'editorUrl'], // analysisController.notifyAnalysisOutcome
   monthly_report: ['workspaceName', 'period', 'reportUrl', 'unsubscribeUrl'], // reportEmailService.sendReportEmail
   report_review_ready: ['headline', 'intro', 'reportRows', 'reviewUrl'], // reportEmailService.sendReviewDigest
+  visibility_audit_ready: ['host', 'agencyName', 'agencyLine', 'postalAddress', 'reportUrl', 'stopUrl'], // visibilityAudit/emails.sendReportReady
+  visibility_audit_lead: ['headline', 'intro', 'details', 'talkTrack', 'leadUrl', 'footerNote'], // visibilityAudit/emails.sendAgencyEmail
   // scan_completed's rich payload is asserted structurally below, not key-by-key
 };
 

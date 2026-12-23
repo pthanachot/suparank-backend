@@ -4,7 +4,7 @@
  *
  * The Free bundle is the one-time 50-credit sample pool seeded at org
  * bootstrap plus the lifetime Free allowances (2 articles, 20 keyword
- * searches, 5 audits, 5 tracker prompts). Free counters are keyed by user, so
+ * searches, 5 audits, 5 tracker prompts, 1 AI Audit of a prospect). Free counters are keyed by user, so
  * a fresh account used to mean a fresh bundle. Now:
  *
  *  - At signup the account records its canonical email, the browser's
@@ -12,7 +12,7 @@
  *  - At org bootstrap (orgBootstrapService.grantOrgFreeCredits) decide()
  *    looks for ANOTHER account with the same canonical email or device id
  *    that received a bundle. When there is one, this account is marked
- *    `User.freeBundleWithheld`: the sample is not seeded and the four Free
+ *    `User.freeBundleWithheld`: the sample is not seeded and the five Free
  *    allowances resolve to 0 through the free-quota path
  *    (applyToFreeConfig, used by requireQuota, the article claim re-check,
  *    the AI article gate and the tracker prompt checks).
@@ -42,6 +42,7 @@ const FREE_BUNDLE_LIMIT_KEYS = Object.freeze([
   'maxKeywordLookupsPerMonth',
   'maxAuditsPerMonth',
   'maxAiTrackerPromptsPerMonth',
+  'maxVisibilityAuditsPerMonth',
 ]);
 
 /** tier-info usage keys -> their limit key. */
@@ -50,6 +51,7 @@ const USAGE_LIMIT_KEYS = Object.freeze({
   keywordSearches: 'maxKeywordLookupsPerMonth',
   auditsRun: 'maxAuditsPerMonth',
   aiTrackerPromptsCreated: 'maxAiTrackerPromptsPerMonth',
+  visibilityAuditsRun: 'maxVisibilityAuditsPerMonth',
 });
 
 // Shown in the app (rendered copy rules: plain words, one idea per sentence,

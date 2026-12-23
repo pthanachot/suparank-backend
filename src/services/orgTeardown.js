@@ -8,7 +8,8 @@
  * Teardown stops everything that keeps working for outsiders after a
  * workspace or org is gone: public report links, scheduled report emails,
  * access grants, pending invites, client billing, custom domains, the sender
- * domain, tenant templates and the brand. It does NOT erase content: callers
+ * domain, tenant templates and the brand, and the agency's AI Audits (public
+ * page, report links, leads). It does NOT erase content: callers
  * (deleteWorkspace, deleteOrganization, account deletion, admin delete,
  * erasure) delete their own data after calling it.
  *
@@ -33,6 +34,12 @@ const Invite = require('../models/Invite');
 const BrandConfig = require('../models/BrandConfig');
 const TriggerableEmailTemplate = require('../models/TriggerableEmailTemplate');
 const ClientSubscription = require('../models/ClientSubscription');
+// AI Audits (aud/SPEC.md): org-scoped, no workspace. Prospects' personal data.
+const VisibilityAuditPage = require('../models/VisibilityAuditPage');
+const VisibilityAudit = require('../models/VisibilityAudit');
+const VisibilityAuditLead = require('../models/VisibilityAuditLead');
+const VisibilityAuditDelivery = require('../models/VisibilityAuditDelivery');
+const VisibilityAuditSuppression = require('../models/VisibilityAuditSuppression');
 const auditService = require('./auditService');
 
 // Lazy requires so tests can stub the module objects and to avoid load cycles
@@ -193,6 +200,18 @@ async function teardownOrganization(orgId, { actorId = null, reason = 'org_delet
   });
   await _run(steps, 'tenant email templates', async () =>
     _deleted(await TriggerableEmailTemplate.deleteMany({ organizationId: orgId })));
+  // AI Audits. The public page first, so no visitor can add a row behind the
+  // sweep; a running audit loses its fence with its row and stops by itself.
+  await _run(steps, 'ai audit page', async () =>
+    _deleted(await VisibilityAuditPage.deleteMany({ organizationId: orgId })));
+  await _run(steps, 'ai audits', async () =>
+    _deleted(await VisibilityAudit.deleteMany({ organizationId: orgId })));
+  await _run(steps, 'ai audit leads', async () =>
+    _deleted(await VisibilityAuditLead.deleteMany({ organizationId: orgId })));
+  await _run(steps, 'ai audit webhook deliveries', async () =>
+    _deleted(await VisibilityAuditDelivery.deleteMany({ organizationId: orgId })));
+  await _run(steps, 'ai audit email stops', async () =>
+    _deleted(await VisibilityAuditSuppression.deleteMany({ organizationId: orgId })));
   await _run(steps, 'invites', async () => _deleted(await Invite.deleteMany({ organizationId: orgId })));
   // Stragglers still marked with the org (a workspace deleted earlier without
   // a teardown), never those of a workspace that moved to another org.

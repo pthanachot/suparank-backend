@@ -354,6 +354,16 @@ describe('K2 effective entitlement overlay', () => {
     assert.equal(p.maxWorkspaces, 3);
   });
 
+  test('AI Audits: 5 in a trial, and a plan row without the field stays without it (never 5)', () => {
+    const trialing = { status: 'trialing', trialEndsAt: new Date('2027-01-01T00:00:00Z') };
+    const cap = (config) => buildEffectiveConfig(config, { tier: 'agency', sub: trialing }).maxVisibilityAuditsPerMonth;
+    assert.equal(cap({ ...agency, maxVisibilityAuditsPerMonth: 100 }), 5);
+    assert.equal(cap({ ...agency, maxVisibilityAuditsPerMonth: 2 }), 2, 'min(plan, cap)');
+    assert.equal(cap({ ...agency, maxVisibilityAuditsPerMonth: null }), 5);
+    const { maxVisibilityAuditsPerMonth, ...without } = agency;
+    assert.equal(cap(without), undefined);
+  });
+
   test('review fix: a trial that never converted stays capped when its first charge fails (past_due)', () => {
     const trial = { trialStartedAt: new Date('2026-12-01'), trialEndsAt: new Date('2026-12-15'), trialConvertedAt: null, purchasedExtraClients: 2 };
     for (const status of ['past_due', 'incomplete', 'unpaid']) {

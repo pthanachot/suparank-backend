@@ -181,7 +181,7 @@ async function getTierConfig(tier) {
 
 // ─── Effective entitlement overlay (px/SPEC.md K2) ──────────────
 
-const { TRIAL_CAPS, EXTRA_CLIENT_MONTHLY_PROMPTS } = require('../config/billingPolicy');
+const { TRIAL_CAPS, MISSING_MEANS_NONE, EXTRA_CLIENT_MONTHLY_PROMPTS } = require('../config/billingPolicy');
 
 const addIfFinite = (value, delta) => (value == null ? value : value + delta);
 const capAt = (value, cap) => (value == null ? cap : Math.min(value, cap));
@@ -222,7 +222,10 @@ function buildEffectiveConfig(base, { tier, sub = null, overrides = null } = {})
   }
 
   if (trialCapped) {
-    for (const [field, cap] of Object.entries(TRIAL_CAPS)) cfg[field] = capAt(cfg[field], cap);
+    for (const [field, cap] of Object.entries(TRIAL_CAPS)) {
+      if (cfg[field] === undefined && MISSING_MEANS_NONE.includes(field)) continue;
+      cfg[field] = capAt(cfg[field], cap);
+    }
   }
 
   if (ov) {

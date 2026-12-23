@@ -18,7 +18,7 @@
  * money routes the audit found next to them (brand, tenant email templates,
  * agency plans, workspace delete/move/members, report share links and
  * monthly report email settings, recipients and delivery actions, client
- * checkout).
+ * checkout, AI Audits).
  */
 
 const MUTATING = ['POST', 'PUT', 'PATCH', 'DELETE'];
@@ -91,6 +91,14 @@ const RULES = [
   [ANY, `${WS_NUM}/ai-visits/[^/]+/plugin\\.zip`],
   [MUTATING, `${WS_NUM}/ai-visits/[^/]+/rotate`],
   [['DELETE'], `${WS_NUM}/ai-visits/[^/]+`],
+  // ── AI Audits (aud/SPEC.md): a run spends the agency's allowance and can
+  // email the prospect, the page and the links publish in the agency's name,
+  // the webhook sends leads elsewhere, convert creates a client. Every write
+  // is denied except correcting a lead (PUT leads/:id) and the free question
+  // preview. The CSV takes personal data out, like the exports above.
+  [MUTATING, `${ORG}/visibility-audits(?!/(?:leads/[^/]+|questions/preview)$)(/.*)?`],
+  [['DELETE'], `${ORG}/visibility-audits/leads/[^/]+`],
+  [ANY, `${ORG}/visibility-audits/leads/export`],
 ].map(([methods, src]) => ({ methods: new Set(methods), re: new RegExp(`^${src}$`, 'i') }));
 
 /** Strip the query, collapse repeated slashes, drop trailing slashes. Returns

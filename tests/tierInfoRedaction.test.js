@@ -57,6 +57,7 @@ const AGENCY = {
   custom: { whiteLabel: true, saasMode: true },
   creditsPerMonth: 30000, creditLimitType: 'monthly', maxSeats: 15, maxWorkspaces: 10, clientViewers: null,
   maxAiTrackerPlatforms: 4, maxAiTrackerMonitors: 40, aiTrackerRefreshInterval: 'daily',
+  maxVisibilityAuditsPerMonth: 100, visibilityAuditLimitType: 'monthly',
 };
 
 let member;
@@ -75,7 +76,7 @@ beforeEach(() => {
   BrandVoice.countDocuments = async () => 0;
   Site.countDocuments = async () => 0;
   Sitemap.countDocuments = async () => 0;
-  UsageTracker.getUsage = async () => ({ creditsUsed: 24800, articlesCreated: 120 });
+  UsageTracker.getUsage = async () => ({ creditsUsed: 24800, articlesCreated: 120, visibilityAuditsRun: 7 });
   UserUsageTracker.getUsage = async () => ({});
   Credit.findOne = () => lean({ subscriptionCredits: 2500, generalCredits: 100 });
   UserCredit.findOne = () => lean({ freeCredits: 200 });
@@ -88,7 +89,7 @@ const reqFor = (userId) => ({ user: { userId }, query: { orgId: 'org1' } });
 function assertRedacted(body) {
   assert.equal(body.redacted, true);
   assert.equal(body.tier, 'agency', 'the tier id stays (C12)');
-  for (const k of ['monthlyPrice', 'yearlyPrice', 'extraSeatPrice', 'displayName', 'custom']) {
+  for (const k of ['monthlyPrice', 'yearlyPrice', 'extraSeatPrice', 'displayName', 'custom', 'maxVisibilityAuditsPerMonth', 'visibilityAuditLimitType']) {
     assert.equal(k in body.config, false, `config.${k} must not reach a redacted reader`);
   }
   // Feature limits the app gates on stay.
@@ -129,7 +130,8 @@ describe('tier-info redaction (BIL-7 / C12)', () => {
     assert.equal(r.body.creditBalance.general, 100);
     assert.equal(r.body.creditBalance.total, 2800);
     assert.equal(r.body.usage.creditsUsed.used, 24800, 'quota numbers stay');
-    for (const k of ['monthlyPrice', 'yearlyPrice', 'extraSeatPrice', 'displayName', 'stripePriceIds']) {
+    assert.equal('visibilityAuditsRun' in r.body.usage, false, 'AI Audits is for full-access members');
+    for (const k of ['monthlyPrice', 'yearlyPrice', 'extraSeatPrice', 'displayName', 'stripePriceIds', 'maxVisibilityAuditsPerMonth']) {
       assert.equal(k in r.body.config, false, `config.${k} must not reach an assigned editor`);
     }
     assert.equal(r.body.config.creditsPerMonth, 30000);
@@ -190,7 +192,28 @@ describe('tier-info redaction (BIL-7 / C12)', () => {
     assert.equal(r.body.ghostTextEnabled, true, 'pricing launch S5: ghost text on by default');
     assert.equal(r.body.config.monthlyPrice, 299);
     assert.equal(r.body.usage.seats.limit, 17);
+    assert.deepEqual([r.body.usage.visibilityAuditsRun.used, r.body.usage.visibilityAuditsRun.limit], [7, 100]);
     assert.ok(Array.isArray(subQuery.$or), 'past_due in grace counts for purchased seats');
+  });
+
+  it('AI Audits on Free: every full-access member reads the count of the OWNER, and a missing limit is 0', async () => {
+    const getCount = UserUsageTracker.getCount;
+    after(() => { UserUsageTracker.getCount = getCount; });
+    const asked = [];
+    UserUsageTracker.getCount = async (id, key) => { asked.push([id, key]); return 1; };
+    const ownerId = { equals: (x) => x === OWNER };
+    Organization.findById = () => lean({ _id: 'org1', ownerId });
+    tierService.getOrgTierConfig = async () => ({ tier: 'free', config: { tier: 'free', maxVisibilityAuditsPerMonth: 1, visibilityAuditLimitType: 'lifetime' } });
+    member = { role: 'admin', status: 'active', accessScope: 'all' };
+    let r = res();
+    await tierController.getTierInfo(reqFor('adminU'), r);
+    assert.deepEqual(asked, [[ownerId, 'visibilityAuditsRun']]);
+    assert.deepEqual(r.body.usage.visibilityAuditsRun, { used: 1, limit: 1, limitType: 'lifetime', period: 'lifetime' });
+
+    tierService.getOrgTierConfig = async () => ({ tier: 'agency', config: { tier: 'agency' } });
+    r = res();
+    await tierController.getTierInfo(reqFor(OWNER), r);
+    assert.equal(r.body.usage.visibilityAuditsRun.limit, 0);
   });
 
   it('isRedactedReader fails closed', () => {

@@ -1626,6 +1626,7 @@ async function maybeNotifyLowBalance(orgId) {
     const User = require('../models/User');
     const { applyCustomTemplate } = require('../controllers/emailPortalController');
     const { sendEmail } = require('../utils/emailService');
+    const { maskEmail } = require('./reportEmailService');
 
     const org = await Organization.findById(orgId).lean();
     const owner = org?.ownerId ? await User.findById(org.ownerId).lean() : null;
@@ -1644,7 +1645,7 @@ async function maybeNotifyLowBalance(orgId) {
     await applyCustomTemplate('credits_low', emailOptions, null);
     if (!emailOptions.subject) return;
     await sendEmail(emailOptions);
-    console.log(`[creditService] credits_low email sent to ${owner.email} for org ${orgId} (balance=${balance})`);
+    console.log(`[creditService] credits_low email sent to ${maskEmail(owner.email)} for org ${orgId} (balance=${balance})`);
   } catch (err) {
     console.error(`[creditService] Low-balance notify failed for org ${orgId}:`, err.message);
   }
@@ -1860,6 +1861,23 @@ async function _settleDeliveredClusterRun(orphan) {
   }
 }
 
+// AI Audits (aud/SPEC.md D1): an audit can wait in its queue for longer than
+// the cutoff, and a delivered one can still have its hold open (the process
+// died between the two writes). 'live' is left alone, 'settled' was closed at
+// its price here, 'refund' and every other feature fall through. When the
+// audit cannot be read the hold stays for the next sweep: refunding it could
+// give away a report that is delivered or about to be.
+async function _visibilityAuditHold(orphan) {
+  const md = orphan && orphan.metadata;
+  if (!md || md.feature !== 'visibilityAudit') return 'refund';
+  try {
+    return await require('./visibilityAudit/allowance').resolveOrphanHold(orphan);
+  } catch (e) {
+    console.error('[credit-sweep] AI Audit hold kept, its audit could not be read:', e && e.message);
+    return 'live';
+  }
+}
+
 async function sweepOrphanedPendingCredits({ olderThanMs = 30 * 60 * 1000, logPrefix = '[credit-sweep]' } = {}) {
   const now = Date.now();
   const cutoff = new Date(now - olderThanMs);
@@ -1881,6 +1899,15 @@ async function sweepOrphanedPendingCredits({ olderThanMs = 30 * 60 * 1000, logPr
       settledDelivered++;
       continue;
     }
+    const audit = await _visibilityAuditHold(orphan);
+    if (audit === 'live') {
+      skippedLive++;
+      continue;
+    }
+    if (audit === 'settled') {
+      settledDelivered++;
+      continue;
+    }
     try {
       const result = await refund(orphan._id.toString());
       if (result.refunded > 0) refundedGroups++;
@@ -1892,8 +1919,8 @@ async function sweepOrphanedPendingCredits({ olderThanMs = 30 * 60 * 1000, logPr
   if (refundedGroups > 0) {
     console.log(`${logPrefix} refunded ${refundedGroups} orphaned credit transaction group(s)`);
   }
-  if (skippedLive > 0) console.log(`${logPrefix} kept ${skippedLive} hold(s) of AI Tracker scans still running`);
-  if (settledDelivered > 0) console.log(`${logPrefix} settled ${settledDelivered} hold(s) of delivered AI Search Clusters runs`);
+  if (skippedLive > 0) console.log(`${logPrefix} kept ${skippedLive} hold(s) of AI Tracker scans or AI Audits still running`);
+  if (settledDelivered > 0) console.log(`${logPrefix} settled ${settledDelivered} hold(s) of delivered AI Search Clusters runs or AI Audits`);
   return { scanned: orphans.length, refundedGroups, failed, skippedLive, settledDelivered };
 }
 

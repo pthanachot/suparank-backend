@@ -34,6 +34,12 @@ const NOTIFICATION_TYPES = [
   'publish.succeeded',
   'publish.failed',
   'publish.connection_broken',
+  // AI Audits (aud/SPEC.md): a prospect asked for an audit on the agency's
+  // page; an audit someone on the team started is ready; a prospect opened the
+  // report again or used the booking button.
+  'audit.lead_new',
+  'audit.report_ready',
+  'audit.lead_hot',
 ];
 
 const notificationSchema = new mongoose.Schema(

@@ -26,7 +26,9 @@ const { pinnedOrgId, refuseOutsidePin } = require('../utils/orgPin');
 // features on them for every role.
 // Launch pricing: the extra-client price and the effective overlay (add-ons,
 // trial) are the agency's SupaRank deal too (px/SPEC.md K2).
-const REDACTED_CONFIG_FIELDS = ['monthlyPrice', 'yearlyPrice', 'extraSeatPrice', 'extraClientPrice', 'displayName', 'custom', 'description', 'stripePriceIds', 'effective'];
+// AI Audits is the agency's own sales tool (aud/SPEC.md D3): clients and
+// workspace-scoped members do not read that it exists.
+const REDACTED_CONFIG_FIELDS = ['monthlyPrice', 'yearlyPrice', 'extraSeatPrice', 'extraClientPrice', 'displayName', 'custom', 'description', 'stripePriceIds', 'effective', 'maxVisibilityAuditsPerMonth', 'visibilityAuditLimitType'];
 
 function redactConfig(config) {
   if (!config) return config;
@@ -241,6 +243,23 @@ const getTierInfo = async (req, res) => {
         if (cap.limitUnits != null) usage.trackedPrompts = trackerPromptCapacity.usageEntry(cap);
       } catch (e) {
         console.error('[tier-info] tracked prompts read failed:', e.message);
+      }
+    }
+
+    // AI Audits (aud/SPEC.md D1). A missing limit is 0, never unlimited, and
+    // the one Free audit counts on the org OWNER, not on the reader (the same
+    // counter visibilityAudit/allowance uses). Best effort: no entry when the
+    // owner's count cannot be read.
+    if (!redacted && !planHidden) {
+      const entry = usageEntry('visibilityAuditsRun', 'maxVisibilityAuditsPerMonth', 'visibilityAuditLimitType');
+      if (entry.limit === undefined) entry.limit = 0;
+      try {
+        if (entry.limitType === 'lifetime' && !isOwner) {
+          entry.used = await UserUsageTracker.getCount(org.ownerId, 'visibilityAuditsRun');
+        }
+        usage.visibilityAuditsRun = entry;
+      } catch (e) {
+        console.error('[tier-info] AI Audits usage read failed:', e.message);
       }
     }
 

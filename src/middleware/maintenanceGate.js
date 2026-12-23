@@ -7,6 +7,8 @@
  *   /health       — health checks
  *   /api/public/newsletter — unsubscribe links and the bounce webhook must
  *                   work at all times (CAN-SPAM / RFC 8058); signup is cheap
+ *   /api/public/visibility-audits/stop/ — the stop links of AI Audits emails,
+ *                   for the same reason
  * Stripe webhooks are mounted ABOVE this middleware, so they bypass it entirely.
  *
  * The /api/admin exemption is the guarantee that an admin can never be locked
@@ -14,7 +16,7 @@
  */
 const systemSettingsService = require('../services/systemSettingsService');
 
-const EXEMPT_PREFIXES = ['/api/auth', '/api/admin', '/api/internal', '/health', '/api/public/newsletter'];
+const EXEMPT_PREFIXES = ['/api/auth', '/api/admin', '/api/internal', '/health', '/api/public/newsletter', '/api/public/visibility-audits/stop/'];
 
 function maintenanceGate(req, res, next) {
   if (!systemSettingsService.getSettings().maintenanceMode) return next();

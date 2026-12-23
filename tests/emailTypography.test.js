@@ -96,6 +96,8 @@ describe('one CTA spec', () => {
     'report_review_ready',
     'scan_completed',
     'sitemap_changes',
+    'visibility_audit_ready', // aud/SPEC.md D10: 'View your report'
+    'visibility_audit_lead', // 'Open the lead'
   ];
 
   it('the helper matches .btn--lg from homepage.css', () => {

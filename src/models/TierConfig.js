@@ -108,6 +108,18 @@ const tierConfigSchema = new mongoose.Schema(
     maxAiVisitSites: { type: Number, default: 1 },
     aiVisitsDailyEventCap: { type: Number, default: 2000 },
 
+    // ── AI Audits (aud/SPEC.md D1) ──
+    // Prospect audits one ORGANIZATION may run (NOT maxAuditsPerMonth, the
+    // content audit). null = unlimited, but a MISSING value means none:
+    // services/visibilityAudit/allowance.js reads undefined as 0, because each
+    // audit is a paid scan. Hence default 0 here, not null.
+    maxVisibilityAuditsPerMonth: { type: Number, default: 0 },
+    visibilityAuditLimitType: {
+      type: String,
+      enum: ['monthly', 'lifetime'],
+      default: 'monthly',
+    },
+
     // ── Seats (organization members) ──
     maxSeats: { type: Number, default: 1 },
     extraSeatPrice: { type: Number, default: 0 }, // USD per extra seat per month ($10 on Pro/Agency)

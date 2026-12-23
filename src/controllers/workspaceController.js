@@ -22,8 +22,10 @@ const trackerPromptCapacity = require('../services/trackerPromptCapacity');
 const orgTeardown = require('../services/orgTeardown');
 const clientBilling = require('../services/clientBilling');
 const workspaceRehome = require('../services/workspaceRehome');
+const workspaceCreateService = require('../services/workspaceCreateService');
 
 const { LockBusyError } = orgLock;
+const { isNameError } = workspaceCreateService;
 
 // ISO-19: ids that arrive in a request BODY are checked here (route params go
 // through validateIdParams). Strict 24-hex: mongoose.isValidObjectId also
@@ -96,10 +98,6 @@ function presentWorkspace(ws, role) {
   delete plain.members;
   if (role !== 'owner' && role !== 'admin') delete plain.clientProvisionedSubId;
   return role ? { ...plain, role } : plain;
-}
-
-function isNameError(error) {
-  return error?.code === 11000 && (!error.keyPattern || error.keyPattern.name);
 }
 
 function validName(name) {
@@ -310,53 +308,14 @@ const createWorkspace = async (req, res) => {
       return res.status(403).json({ error: 'Only org owners or admins with access to all workspaces can create workspaces' });
     }
 
-    // Count and create under one per-org lock (WSP-12: count-then-insert race).
-    const result = await orgLock.withLock(`workspace-create:${auth.org._id}`, async () => {
-      const { config, tier } = await tierService.getOrgTierConfig(auth.org._id);
-      const maxWs = config?.maxWorkspaces;
-      if (maxWs != null) {
-        const wsCount = await Workspace.countDocuments({ organizationId: auth.org._id, locked: { $ne: true } });
-        if (wsCount >= maxWs) {
-          // px/SPEC.md P6: on Agency, offer an extra client workspace ($19/mo)
-          // while extras remain (not during a trial: no add-ons then).
-          const extras = config.effective?.extraClients || 0;
-          const maxExtra = Number(config.maxExtraClients) || 0;
-          const addOn = tier === 'agency' && maxExtra > 0 && !config.effective?.trial
-            ? { kind: 'extra-client', price: Number(config.extraClientPrice) || 0, remaining: Math.max(0, maxExtra - extras) }
-            : null;
-          return { quota: { limit: maxWs, used: wsCount, tier, limitKey: 'maxWorkspaces' }, displayName: config.displayName || tier, addOn };
-        }
-      }
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const workspaceNumber = await Workspace.getNextNumber();
-        try {
-          const workspace = await Workspace.create({
-            workspaceNumber,
-            name: name.trim(),
-            userId, // creator, history only (D1)
-            organizationId: auth.org._id,
-            color: color || '#6366F1',
-          });
-          return { workspace };
-        } catch (err) {
-          // A workspaceNumber collision is retried; a name clash is the user's.
-          if (err?.code === 11000 && err.keyPattern?.workspaceNumber && attempt < 2) continue;
-          throw err;
-        }
-      }
-      return null;
-    });
-    if (result?.quota) {
-      const addOn = result.addOn || null;
-      const n = result.quota.limit;
-      let error = `Your ${result.displayName} plan allows ${n} workspace${n === 1 ? '' : 's'}. Upgrade for more.`;
-      if (addOn && addOn.remaining > 0) error = `Your ${result.displayName} plan has ${result.quota.limit} workspaces. Add a client workspace for $${addOn.price} a month.`;
-      else if (addOn) error = `Your ${result.displayName} plan has ${result.quota.limit} workspaces. Talk to sales for more clients.`;
+    // Counted and created under one per-org lock (services/workspaceCreateService).
+    const result = await workspaceCreateService.createWorkspaceForOrg({ orgId: auth.org._id, creatorId: userId, name, color });
+    if (result.quota) {
       return res.status(429).json({
-        error,
+        error: workspaceCreateService.quotaMessage(result),
         code: 'QUOTA_EXCEEDED',
         quota: result.quota,
-        ...(addOn ? { addOn } : {}),
+        ...(result.addOn ? { addOn: result.addOn } : {}),
       });
     }
     const workspace = result.workspace;

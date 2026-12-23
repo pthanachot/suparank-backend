@@ -131,7 +131,7 @@ describe('list (D26, EML-8)', () => {
     const res = mockRes();
     await controller.listEmailTemplates(req(), res);
     const ids = res.body.triggers.map((t) => t.id).sort();
-    assert.deepEqual(ids, ['analysis_ready', 'member_invite', 'monthly_report', 'scan_completed', 'sitemap_changes', 'welcome']);
+    assert.deepEqual(ids, ['analysis_ready', 'member_invite', 'monthly_report', 'scan_completed', 'sitemap_changes', 'visibility_audit_lead', 'visibility_audit_ready', 'welcome']);
     const invite = res.body.triggers.find((t) => t.id === 'member_invite');
     assert.equal(invite.audience, 'clients');
     assert.deepEqual(invite.requiredVariables, ['acceptUrl']);
@@ -144,7 +144,11 @@ describe('list (D26, EML-8)', () => {
       analysis_ready: 'team',
       scan_completed: 'team',
       sitemap_changes: 'team',
+      visibility_audit_ready: 'clients',
+      visibility_audit_lead: 'team',
     });
+    const ready = res.body.triggers.find((t) => t.id === 'visibility_audit_ready');
+    assert.deepEqual(ready.requiredVariables, ['reportUrl', 'stopUrl']);
   });
 
   it('credential and platform-billing triggers are excluded', () => {

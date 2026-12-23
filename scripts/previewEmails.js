@@ -123,6 +123,13 @@ const SAMPLE = {
   dashboardUrl: 'https://app.suparank.ai/workspace/1/ai-tracker',
   contentTitle: 'How to rank in AI answers in 2026',
   editorUrl: 'https://app.suparank.ai/workspace/12/drafts/34',
+  host: 'riverside-plumbing.test',
+  agencyName: 'Northwind Studio LLC',
+  agencyLine: 'Prepared for you by Northwind Studio LLC. Questions? Reply to this email.',
+  postalAddress: '100 Main Street, Austin, TX 78701',
+  stopUrl: 'https://app.suparank.ai/audit/stop/sample',
+  leadUrl: 'https://app.suparank.ai/workspace/12/ai-audits',
+  footerNote: 'Your reply goes to Dana Smith. You get this because you manage AI Audits for Northwind Studio.',
 };
 
 // The scan email's four row variables are <tr> fragments. These come from the
@@ -172,6 +179,23 @@ const ROWS = {
     BRAND.primaryColor
   ),
 };
+
+// The AI Audits lead email: also from its real builder.
+const AUDIT_LEAD = require('../src/services/visibilityAudit/emails').buildAgencyEmail({
+  kind: 'ready',
+  lead: {
+    host: 'riverside-plumbing.test', contactName: 'Dana Smith', email: 'dana@riverside-plumbing.test', phone: '+1 512 555 0100',
+    businessName: 'Riverside Plumbing', service: 'emergency plumber', area: 'Austin', customerValue: 1200, currency: 'USD',
+  },
+  audit: {
+    result: {
+      headline: 'low',
+      summary: { score: 6, named: 2, measured: 36, topRival: 'Radiant Plumbing', topRivalNamed: 19, topFix: 'Let AI crawlers read your site' },
+    },
+  },
+  reportUrl: 'https://app.suparank.ai/audit/r/sample?agency=1',
+});
+for (const name of ['headline', 'intro', 'details', 'talkTrack']) ROWS[name] = AUDIT_LEAD[name];
 
 // ─── Render ─────────────────────────────────────────────────
 

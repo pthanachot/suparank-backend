@@ -126,13 +126,14 @@ const opts = (data = {}) => ({ to: 'client@client.co', orgId: ORG, data });
 
 describe('applyCustomTemplate: strict brand for client mail', () => {
   it('client triggers are exactly the clients audience of the tenant list', () => {
-    assert.deepEqual([...portal.STRICT_BRAND_TRIGGERS].sort(), ['member_invite', 'monthly_report', 'welcome']);
+    assert.deepEqual([...portal.STRICT_BRAND_TRIGGERS].sort(), ['member_invite', 'monthly_report', 'visibility_audit_ready', 'welcome']);
   });
 
   for (const [triggerId, data] of [
     ['member_invite', { inviterName: 'Ann', orgName: 'Acme', role: 'viewer', acceptUrl: 'https://a.example/x' }],
     ['welcome', { userName: 'Bo', loginUrl: 'https://a.example/login' }],
     ['monthly_report', { workspaceName: 'Client', period: 'November 2026', reportUrl: 'https://a.example/r/1', unsubscribeUrl: 'https://a.example/u/1' }],
+    ['visibility_audit_ready', { host: 'client.example', agencyName: 'Acme', agencyLine: 'Prepared for you by Acme.', postalAddress: '', reportUrl: 'https://a.example/audit/r/1', stopUrl: 'https://a.example/audit/stop/1' }],
   ]) {
     it(`${triggerId}: a failed brand lookup throws BRAND_LOOKUP_FAILED instead of rendering SupaRank`, async () => {
       brandFails = true;

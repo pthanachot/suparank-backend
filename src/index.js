@@ -169,6 +169,12 @@ connectDB()
       console.error('[startup] AI Search clusters sweep failed:', e.message);
     }
 
+    // AI Audits (aud/SPEC.md): audits whose process died go back in the queue
+    // with the answers they have. Not awaited: an audit runs for minutes. The
+    // credit orphan sweep below leaves the hold of a waiting or running audit
+    // alone, so the order does not matter. Never throws.
+    require('./services/visibilityAudit/jobs').boot();
+
     // QA R9 item 2: copy the done-time AI Search snapshot of done articles into
     // citabilityAtDone before any editor sends live snapshots (idempotent: only
     // rows that have never had the field).
@@ -281,6 +287,9 @@ app.use('/api/users', express.json({ limit: '3mb' }));
 app.use('/api/public/ai-visits', express.text({ type: ['text/plain', 'application/json'], limit: '64kb' }));
 // The beacon answers 204 even when its body cannot be read (too large, bad charset).
 app.use('/api/public/ai-visits/b', (err, req, res, _next) => res.status(204).end());
+// AI Audits, the prospect's side (aud/SPEC.md section 4): a short form. The
+// form encoding is for the one-click stop request of a mail provider.
+app.use('/api/public/visibility-audits', express.json({ limit: '16kb' }), express.urlencoded({ extended: false, limit: '16kb' }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
@@ -403,6 +412,9 @@ app.get('/api/gsc/state-origin', sitesController.getStateOrigin);
 app.post('/api/gsc/hop', sitesController.gscHop);
 app.use('/api/workspace', workspaceRoutes);
 app.use('/api/workspaces', workspaceCrudRoutes);
+// AI Audits, the agency's side (aud/SPEC.md section 4). Before orgRoutes: its
+// gates are on its own path only, so no other /api/org request meets them.
+app.use('/api/org', require('./routes/visibilityAuditRoutes'));
 app.use('/api/org', orgRoutes);
 app.use('/api/organizations', organizationRoutes);
 app.use('/api/invites', require('./routes/inviteRoutes'));
@@ -450,6 +462,11 @@ app.use('/api/public/newsletter', require('./routes/publicNewsletterRoutes'));
 // /api/public-ai-visits. The global per-IP limiter skips this prefix; the
 // controller limits per key. Not exempt from maintenance mode.
 app.use('/api/public/ai-visits', require('./routes/aiVisitsPublicRoutes'));
+
+// AI Audits, the prospect's side (aud/SPEC.md section 4): the agency's page,
+// the form, the progress, the report and the stop links. Own limiters for the
+// status poll, the PDF and the stop links; the global one covers the rest.
+app.use('/api/public/visibility-audits', require('./routes/visibilityAuditPublicRoutes'));
 
 // Internal API for the Go writing-engine (CFS reads, plan writes, skills
 // bridge). Gated by internalAuth middleware — NOT user-facing.
@@ -649,6 +666,13 @@ cron.schedule('* * * * *', async () => {
     aiSearchClusterSweepRunning = false;
   }
 });
+
+// ─── AI Audits (aud/SPEC.md): queue, funding, side effects (every minute) ───
+// Each step is guarded and isolated in services/visibilityAudit/jobs. Never
+// throws. VISIBILITY_AUDIT_ENABLED=off stops new claims; waiting audits wait.
+cron.schedule('* * * * *', () => require('./services/visibilityAudit/jobs').minute());
+// Retention (D14), daily at 04:35 UTC, after the other privacy cleanups.
+cron.schedule('35 4 * * *', () => require('./services/visibilityAudit/jobs').daily(), { timezone: 'Etc/UTC' });
 
 // ─── Pricing launch A3: keyword-volume cache sync (every 2 minutes) ─────────
 // Keeps the SEO engine's DataForSEO volume cache in Mongo (KeywordVolume) and
@@ -1213,6 +1237,10 @@ const server = app.listen(PORT, () => {
 const cleanup = async () => {
   console.log('Shutting down...');
   server.close();
+  // AI Audits first: nothing more is claimed here, and the audits running in
+  // this process go back in the queue with their saved answers (at most 5 s,
+  // never throws). Awaited below, before the database closes.
+  const auditsReleased = require('./services/visibilityAudit/jobs').shutdown({ timeoutMs: 5000 });
   // Publish provider signals are buffered in memory (written once a minute):
   // write what is left while the database is still open. Never throws.
   try {
@@ -1235,6 +1263,7 @@ const cleanup = async () => {
   } catch (e) {
     console.error('[shutdown] AI Visits flush failed:', e && e.message);
   }
+  await auditsReleased;
   const mongoose = require('mongoose');
   await mongoose.connection.close();
   process.exit(0);

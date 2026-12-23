@@ -183,6 +183,15 @@ const AUDITS = {
     credits: 5, active: false, markupClass: 'platform_ai',
     note: 'NEW-BUILD — scheduled delta re-audit, 5 per changed page. No re-audit scheduler yet.',
   },
+  // AI Audits (aud/SPEC.md D1): a prospect's AI visibility audit. NOT the
+  // content audit above. The plan's monthly count comes first; this price is
+  // only paid for an audit over it, and only when an agency user asks for it
+  // (services/visibilityAudit/allowance.js). Never spent by a visitor.
+  visibilityAudit: {
+    credits: 50, active: true, markupClass: 'platform_ai',
+    note: 'AI Audits: one audit over the monthly allowance (up to 36 AI answers). '
+      + 'Held at the start, settled when the report is ready, refunded when it fails.',
+  },
 };
 
 // ─── Brand Voice ─────────────────────────────────────────────

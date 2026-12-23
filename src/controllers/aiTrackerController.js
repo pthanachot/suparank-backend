@@ -7326,9 +7326,11 @@ const createMonitor = async (req, res) => {
     let monitorName = (name && typeof name === 'string' && name.trim()) ? name.trim() : domain.trim();
 
     // Check duplicate name — auto-suffix if needed
-    console.log(`[createMonitor] workspaceId=${workspace._id}, monitorName="${monitorName}"`);
+    // Ids only in these lines: a converted AI Audit lead comes through here too,
+    // and its name and website are personal data (services/visibilityAudit/convert).
+    console.log(`[createMonitor] workspaceId=${workspace._id}`);
     const existing = await AiTracker.findOne({ workspaceId: workspace._id, name: monitorName });
-    console.log(`[createMonitor] existing check result:`, existing ? `found _id=${existing._id} name="${existing.name}"` : 'null (no match)');
+    console.log(`[createMonitor] existing check result:`, existing ? `found _id=${existing._id}` : 'null (no match)');
     if (existing) {
       let suffix = 2;
       let candidate = `${monitorName} (${suffix})`;
@@ -7341,7 +7343,7 @@ const createMonitor = async (req, res) => {
         }
       }
       monitorName = candidate;
-      console.log(`[createMonitor] auto-suffixed to "${monitorName}"`);
+      console.log(`[createMonitor] name taken, suffix (${suffix}) added`);
     }
 
     // Create tracker.
@@ -7353,7 +7355,7 @@ const createMonitor = async (req, res) => {
     const newPromptCount = prompts.filter((p) => typeof p === 'string' && p.trim()).length;
     const createTrackerAndPrompts = async () => {
       try {
-        console.log(`[createMonitor] creating tracker: workspace=${workspace._id}, name="${monitorName}", domain="${domain.trim()}"`);
+        console.log(`[createMonitor] creating tracker: workspace=${workspace._id}`);
         tracker = await AiTracker.create({
           workspaceId: workspace._id,
           name: monitorName,
@@ -7370,7 +7372,8 @@ const createMonitor = async (req, res) => {
         });
         console.log(`[createMonitor] created successfully: _id=${tracker._id}`);
       } catch (createErr) {
-        console.error(`[createMonitor] create error: code=${createErr.code}, message=${createErr.message}`);
+        // A duplicate key or validation message quotes the name or the domain.
+        console.error(`[createMonitor] create error: ${createErr.name} code=${createErr.code} fields=${Object.keys(createErr.keyPattern || createErr.errors || {}).join(',')}`);
         if (promptQuotaRollback) await promptQuotaRollback();
         if (createErr.code === 11000) {
           // Log indexes to diagnose stale unique constraints

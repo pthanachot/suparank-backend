@@ -131,6 +131,31 @@ test('skip list: the AI Visits ingest (own per-key limiter), never a look-alike 
   }
 });
 
+test('skip list: the AI Audits progress poll (GET only) and the stop links; the rest stays on the general bucket', () => {
+  const token = 'a'.repeat(64);
+  const base = '/api/public/visibility-audits';
+  for (const [method, url] of [
+    ['GET', `${base}/runs/${token}`],
+    ['GET', `${base}/runs/${token}/?x=1`],
+    ['GET', `${base}/stop/${token}`],
+    ['POST', `${base}/stop/abc.def`],
+  ]) {
+    assert.equal(skip({ method, originalUrl: url }), true, `${method} ${url}`);
+  }
+  for (const [method, url] of [
+    ['POST', `${base}/runs/${token}`],
+    ['POST', `${base}/runs/${token}/value`],
+    ['POST', `${base}/pages/north/start`],
+    ['GET', `${base}/pages/north`],
+    ['GET', `${base}/reports/${token}`],
+    ['GET', `${base}/reports/${token}/pdf`],
+    ['GET', `/api/auth/verify?next=${base}/runs/${token}`],
+    ['GET', `/api/org/organizations/${'b'.repeat(24)}/visibility-audits/overview`],
+  ]) {
+    assert.equal(skip({ method, originalUrl: url }), false, `${method} ${url}`);
+  }
+});
+
 test('re-auth routes count in the credential bucket: DELETE /me, and PUT /profile only with currentPassword', () => {
   const { bucketFor } = require('../src/middleware/apiRateLimit');
   const r = (method, originalUrl, body) => ({ method, originalUrl, headers: {}, ip: '203.0.113.9', body });

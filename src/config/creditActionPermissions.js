@@ -41,6 +41,9 @@ const CREDIT_ACTION_TO_PERMISSION = {
   // ── Audits / re-score (Table 3: "Run audit / re-score") ──
   contentAudit: 'ai.audit', // POST …/audit
   reScore: 'ai.audit', // POST …/reanalyze
+  // Org-level, no workspace: the controller's own gate is stricter (owner or
+  // full-access admin through resolveOrgWithAccess), POST …/visibility-audits/audits
+  visibilityAudit: 'ai.audit',
 
   // ── Keywords (Table 3: "Search (credit spend)") ──
   keywordLookup: 'keywords.search', // POST …/keywords/search

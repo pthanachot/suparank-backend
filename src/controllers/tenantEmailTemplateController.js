@@ -267,6 +267,37 @@ const resetEmailTemplate = async (req, res) => {
 const SAMPLE_ROW = (cols) =>
   `<tr>${Array.from({ length: cols }, (_, i) => `<td style="padding:8px 14px;border-bottom:1px solid #E5E7EB;">Sample ${i + 1}</td>`).join('')}</tr>`;
 
+/** AI Audits (aud/SPEC.md): the sample lead uses the real markup builder. */
+function _auditSamples(def, baseUrl) {
+  if (def.id === 'visibility_audit_ready') {
+    return {
+      host: 'example.com',
+      agencyName: 'Your agency',
+      agencyLine: 'Prepared for you by Your agency. Questions? Reply to this email.',
+      postalAddress: '100 Main Street, Austin, TX 78701',
+      stopUrl: `${baseUrl}/audit/stop/sample`,
+    };
+  }
+  const { headline, intro, details, talkTrack } = require('../services/visibilityAudit/emails').buildAgencyEmail({
+    kind: 'ready',
+    lead: {
+      host: 'example.com', contactName: 'Dana Smith', email: 'dana@example.com', phone: '+1 512 555 0100',
+      businessName: 'Example Plumbing', service: 'plumber', area: 'Austin',
+    },
+    audit: {
+      result: {
+        headline: 'low',
+        summary: { score: 6, named: 2, measured: 36, topRival: 'Sample Rival', topRivalNamed: 19, topFix: 'Let AI crawlers read your site' },
+      },
+    },
+  });
+  return {
+    headline, intro, details, talkTrack,
+    leadUrl: `${baseUrl}/workspace/1/ai-audits`,
+    footerNote: 'Your reply goes to Dana Smith. You get this because you manage AI Audits for your organization.',
+  };
+}
+
 /** Sample values for every variable a trigger uses. URLs point at the org's base URL. */
 function _sampleData(def, baseUrl, user) {
   const name = user?.name || 'Alex';
@@ -279,7 +310,7 @@ function _sampleData(def, baseUrl, user) {
     acceptUrl: `${baseUrl}/accept-invite?token=sample`,
     workspaceName: 'Sample client',
     period: 'November 2026',
-    reportUrl: `${baseUrl}/r/sample`,
+    reportUrl: def.id === 'visibility_audit_ready' ? `${baseUrl}/audit/r/sample` : `${baseUrl}/r/sample`,
     unsubscribeUrl: `${baseUrl}/report-email/unsubscribe/sample`,
     contentTitle: 'Sample article',
     editorUrl: `${baseUrl}/workspace/1`,
@@ -304,6 +335,7 @@ function _sampleData(def, baseUrl, user) {
     removedList: '<p>None</p>',
     brokenList: '<p>None</p>',
     crawlUrl: `${baseUrl}/workspace/1/sitemap`,
+    ...(def.id.startsWith('visibility_audit_') ? _auditSamples(def, baseUrl) : {}),
   };
   const out = {};
   for (const v of _knownVariables(def)) {

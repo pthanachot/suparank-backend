@@ -148,6 +148,10 @@ async function call(handler, r) {
   return out;
 }
 const flush = () => new Promise((r) => setTimeout(r, 30));
+/** The notice runs after the answer: wait for its email, not for a fixed time. */
+const mailArrives = async (to) => {
+  for (let i = 0; i < 200 && !sent.some((x) => x.to === to); i += 1) await new Promise((r) => setTimeout(r, 25));
+};
 
 // ─── D17: consent invites ───────────────────────────────────────────────────
 
@@ -710,8 +714,7 @@ describe('CRT-3 owner notice when a connector leaves', () => {
 
     const r = await call(orgMember.removeMember, req(owner, { orgId: String(org._id), memberId: String(m._id) }));
     assert.equal(r.statusCode, 200);
-    await flush();
-    await flush();
+    await mailArrives('owner@agency.com');
     const mail = sent.find((x) => x.to === 'owner@agency.com');
     assert.ok(mail, 'owner emailed');
     assert.match(mail.html, /Google Search Console/);
@@ -738,8 +741,7 @@ describe('CRT-3 owner notice when a connector leaves', () => {
     assert.equal(r.statusCode, 200);
     assert.equal(await OrgMember.countDocuments({ userId: sue._id }), 0);
     assert.equal(await WorkspaceMember.countDocuments({ userId: sue._id }), 0);
-    await flush();
-    await flush();
+    await mailArrives('owner@agency.com');
     assert.ok(sent.some((x) => x.to === 'owner@agency.com'));
   });
 

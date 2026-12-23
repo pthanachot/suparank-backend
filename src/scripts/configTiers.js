@@ -59,6 +59,9 @@ const TIERS = [
     // AI Visits (aiv/SPEC.md D3): tracked sites per org, events per site per UTC day.
     maxAiVisitSites: 1,
     aiVisitsDailyEventCap: 2000,
+    // AI Audits (aud/SPEC.md D1): prospect audits per org. Free: one in total.
+    maxVisibilityAuditsPerMonth: 1,
+    visibilityAuditLimitType: 'lifetime',
     maxSeats: 1,
     extraSeatPrice: 0,
     clientViewers: 0,
@@ -117,6 +120,8 @@ const TIERS = [
     maxCrawlPages: 1000,
     maxAiVisitSites: 3,
     aiVisitsDailyEventCap: 20000,
+    maxVisibilityAuditsPerMonth: 5,
+    visibilityAuditLimitType: 'monthly',
     maxSeats: 2,
     extraSeatPrice: 0,
     clientViewers: 3,
@@ -169,6 +174,8 @@ const TIERS = [
     maxCrawlPages: 5000,
     maxAiVisitSites: 10,
     aiVisitsDailyEventCap: 100000,
+    maxVisibilityAuditsPerMonth: 25,
+    visibilityAuditLimitType: 'monthly',
     maxSeats: 5,
     extraSeatPrice: 10,
     clientViewers: 10,
@@ -231,6 +238,8 @@ const TIERS = [
     maxCrawlPages: 25000,
     maxAiVisitSites: null,   // unlimited
     aiVisitsDailyEventCap: 250000,
+    maxVisibilityAuditsPerMonth: 100,
+    visibilityAuditLimitType: 'monthly',
     maxSeats: 15,
     extraSeatPrice: 10,
     clientViewers: null,     // unlimited

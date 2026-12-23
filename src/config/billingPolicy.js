@@ -16,7 +16,11 @@ const TRIAL_CAPS = Object.freeze({
   maxArticlesPerMonth: 10,
   maxAiTrackerDailyPrompts: 75,
   creditsPerMonth: 1000,
+  maxVisibilityAuditsPerMonth: 5,
 });
+// Limits whose ABSENCE means none, not unlimited (each unit is a paid scan):
+// the trial overlay never turns a missing value into its cap.
+const MISSING_MEANS_NONE = Object.freeze(['maxVisibilityAuditsPerMonth']);
 
 // ─── Extra clients (P6) ─────────────────────────────────────────
 // New tracked prompts per month each extra client adds (churn guard, K2).
@@ -85,6 +89,7 @@ module.exports = {
   TRIAL_DAYS,
   TRIAL_TIERS,
   TRIAL_CAPS,
+  MISSING_MEANS_NONE,
   EXTRA_CLIENT_MONTHLY_PROMPTS,
   SALES_CLIENT_THRESHOLD,
   SALES_CONTACT_URL,

@@ -109,6 +109,21 @@ const connectDB = async () => {
     const AiSearchClusterRun = require('../models/AiSearchClusterRun');
     await AiSearchClusterRun.syncIndexes();
     console.log('[db] AI Search Clusters indexes synced');
+    // AI Audits (aud/SPEC.md): the partial unique { dedupeKey } index where
+    // active makes a double click one paid audit; the unique token hashes are
+    // the public links; one page per organization and one agency per slug; the
+    // unique eventId keeps a webhook event from being stored twice.
+    const VisibilityAudit = require('../models/VisibilityAudit');
+    await VisibilityAudit.syncIndexes();
+    const VisibilityAuditLead = require('../models/VisibilityAuditLead');
+    await VisibilityAuditLead.syncIndexes();
+    const VisibilityAuditPage = require('../models/VisibilityAuditPage');
+    await VisibilityAuditPage.syncIndexes();
+    const VisibilityAuditDelivery = require('../models/VisibilityAuditDelivery');
+    await VisibilityAuditDelivery.syncIndexes();
+    const VisibilityAuditSuppression = require('../models/VisibilityAuditSuppression');
+    await VisibilityAuditSuppression.syncIndexes();
+    console.log('[db] AI Audits indexes synced');
 
     return conn;
   } catch (error) {

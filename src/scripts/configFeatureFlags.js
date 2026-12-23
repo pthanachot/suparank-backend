@@ -115,6 +115,23 @@ const FLAGS = [
     },
   },
   {
+    // AI Audits (aud/SPEC.md D1, D2): org-level, for owners and full-access
+    // admins (resolveOrgWithAccess in the controller). No minimumPlan on
+    // purpose: on org routes that check reads the CALLER's personal org, not
+    // :orgId. The plan is enforced in services/visibilityAudit (allowance and
+    // planOf). Off or not implemented also takes the public pages offline.
+    key: 'visibilityAudit',
+    displayName: 'AI Audits',
+    description: 'Show prospects how often AI names their business, and turn the report into a new client.',
+    enabled: true,
+    implemented: true,
+    conditions: {
+      minimumPlan: null,
+      // Tier limit: free=1 lifetime, standard=5/mo, pro=25/mo, agency=100/mo.
+      custom: { tierLimitKey: 'maxVisibilityAuditsPerMonth' },
+    },
+  },
+  {
     key: 'keywords',
     displayName: 'Keyword Research',
     description: 'Search keywords, view SERP details, and manage research history.',

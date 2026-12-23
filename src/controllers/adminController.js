@@ -850,6 +850,7 @@ const manageOrgCredits = async (req, res) => {
 const OVERRIDE_NUMBER_FIELDS = [
   'maxWorkspaces', 'maxExtraClients', 'maxAiTrackerDailyPrompts', 'maxAiTrackerPromptsPerMonth',
   'maxSeats', 'maxArticlesPerMonth', 'creditsPerMonth', 'clientViewers',
+  'maxVisibilityAuditsPerMonth', // AI Audits (aud/SPEC.md D1)
 ];
 const OVERRIDE_CUSTOM_FLAGS = ['whiteLabel', 'brandedReports', 'monthlyClientEmails'];
 
@@ -1227,7 +1228,7 @@ const getUserDetail = async (req, res) => {
 
 // ─── Manage user quota (UserUsageTracker) ───────────────────
 
-const VALID_COUNTERS = ['articlesCreated', 'keywordSearches', 'auditsRun', 'aiTrackerPromptsCreated', 'creditsUsed'];
+const VALID_COUNTERS = ['articlesCreated', 'keywordSearches', 'auditsRun', 'aiTrackerPromptsCreated', 'creditsUsed', 'visibilityAuditsRun'];
 
 const manageUserQuota = async (req, res) => {
   try {

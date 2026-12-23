@@ -72,6 +72,22 @@ describe('isDeniedForImpersonation: D29 routes are denied', () => {
     ['GET', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b/plugin.zip'],
     ['POST', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b/rotate'],
     ['DELETE', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b'],
+    // AI Audits (aud/SPEC.md): spend, publish, email a prospect, send leads
+    // elsewhere, create a client, destroy or take out personal data.
+    ['PUT', `${ORG}/visibility-audits/page`],
+    ['POST', `${ORG}/visibility-audits/page/webhook/secret`],
+    ['POST', `${ORG}/visibility-audits/page/webhook/test`],
+    ['POST', `${ORG}/visibility-audits/page/webhook/deliveries/65a1b2c3d4e5f60718293a4b/retry`],
+    ['POST', `${ORG}/visibility-audits/audits`],
+    ['POST', `${ORG}/visibility-audits/audits/batch`],
+    ['PUT', `${ORG}/visibility-audits/audits/65a1b2c3d4e5f60718293a4b/edits`],
+    ['POST', `${ORG}/visibility-audits/audits/65a1b2c3d4e5f60718293a4b/link`],
+    ['POST', `${ORG}/visibility-audits/leads/65a1b2c3d4e5f60718293a4b/run`],
+    ['POST', `${ORG}/visibility-audits/leads/65a1b2c3d4e5f60718293a4b/convert`],
+    ['DELETE', `${ORG}/visibility-audits/leads/65a1b2c3d4e5f60718293a4b`],
+    ['GET', `${ORG}/visibility-audits/leads/export?status=new`],
+    ['POST', `${ORG}/visibility-audits`],
+    ['POST', `${ORG}/visibility-audits/some/later/route`],
   ];
   for (const [m, p] of denied) {
     it(`${m} ${p}`, () => assert.equal(isDeniedForImpersonation(m, p), true));
@@ -98,6 +114,14 @@ describe('isDeniedForImpersonation: support work stays open', () => {
     ['GET', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b/overview?range=28d'],
     ['POST', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b/check'],
     ['PATCH', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b'],
+    // AI Audits: looking, correcting a lead, and the free question preview.
+    ['GET', `${ORG}/visibility-audits/overview`],
+    ['GET', `${ORG}/visibility-audits/leads?view=hot`],
+    ['GET', `${ORG}/visibility-audits/leads/65a1b2c3d4e5f60718293a4b`],
+    ['GET', `${ORG}/visibility-audits/leads/65a1b2c3d4e5f60718293a4b/convert`],
+    ['GET', `${ORG}/visibility-audits/audits/65a1b2c3d4e5f60718293a4b/pdf`],
+    ['PUT', `${ORG}/visibility-audits/leads/65a1b2c3d4e5f60718293a4b`],
+    ['POST', `${ORG}/visibility-audits/questions/preview`],
   ];
   for (const [m, p] of open) {
     it(`${m} ${p}`, () => assert.equal(isDeniedForImpersonation(m, p), false));

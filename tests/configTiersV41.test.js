@@ -144,6 +144,25 @@ test('AI Visits limits (aiv/SPEC.md D3) are set per tier and survive the TierCon
   }
 });
 
+test('AI Audits limits (aud/SPEC.md D1; GEO-PRICING-v5.md Table 1) are set per tier and survive the TierConfig schema', () => {
+  const want = {
+    free: { maxVisibilityAuditsPerMonth: 1, visibilityAuditLimitType: 'lifetime' },
+    standard: { maxVisibilityAuditsPerMonth: 5, visibilityAuditLimitType: 'monthly' },
+    professional: { maxVisibilityAuditsPerMonth: 25, visibilityAuditLimitType: 'monthly' },
+    agency: { maxVisibilityAuditsPerMonth: 100, visibilityAuditLimitType: 'monthly' },
+  };
+  for (const [tier, fields] of Object.entries(want)) {
+    const cfg = TIERS.find((t) => t.tier === tier);
+    const doc = new TierConfig(cfg);
+    for (const [field, value] of Object.entries(fields)) {
+      assert.strictEqual(cfg[field], value, `${tier}.${field} in configTiers`);
+      assert.strictEqual(doc[field], value, `${tier}.${field} survives the schema`);
+    }
+  }
+  // A row nobody filled in gives no audits, never unlimited ones.
+  assert.strictEqual(new TierConfig({ tier: 'free', displayName: 'Free' }).maxVisibilityAuditsPerMonth, 0);
+});
+
 test('supportTier enum rejects an unknown value', () => {
   const doc = new TierConfig({ tier: 'free', displayName: 'Free', supportTier: 'carrier-pigeon' });
   const err = doc.validateSync();

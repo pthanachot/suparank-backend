@@ -602,6 +602,22 @@ async function generateDesignLinkPdf(shareLean) {
   );
 }
 
+/**
+ * AI Audits: the PDF of one finished audit, printed from its own public page
+ * (/audit/r/<token>). `rawToken` is the audit's report token, already checked
+ * by the caller (services/visibilityAudit/pdf), so no internal ReportShare is
+ * made. Prints A4 like the classic report. Same errors, cap and cleanup as
+ * generatePdf.
+ */
+async function generateAuditPdf({ rawToken }) {
+  return _withPdfSlot(() =>
+    _generatePdf({
+      mint: async () => ({ share: null, rawToken }),
+      path: (token) => `/audit/r/${encodeURIComponent(token)}?pdf=1`,
+    })
+  );
+}
+
 /** The concurrency cap and the timeout mapping around one render. */
 async function _withPdfSlot(render) {
   if (_activePdfCount >= MAX_CONCURRENT_PDF) {
@@ -628,9 +644,10 @@ async function _withPdfSlot(render) {
  * One render. `mint()` makes the internal token ({ share, rawToken });
  * `format(share)` (optional) answers the design's page format, or null for
  * the classic A4 page. `png` (v3, { pageNumber }): screenshot that printed
- * design page at 2x instead of printing a PDF.
+ * design page at 2x instead of printing a PDF. `path(rawToken)` (optional):
+ * another page of the app than /r/<token>; its `mint` may answer share null.
  */
-async function _generatePdf({ mint, format = null, png = null }) {
+async function _generatePdf({ mint, format = null, png = null, path = (token) => `/r/${token}?pdf=1` }) {
   if (!(await isAvailable())) throw _unavailableError(_loadError);
   const puppeteer = _loadPuppeteer();
 
@@ -707,7 +724,7 @@ async function _generatePdf({ mint, format = null, png = null }) {
       );
       if (png) await page.emulateMediaType('print');
     }
-    await page.goto(`${baseUrl}/r/${rawToken}?pdf=1`, {
+    await page.goto(`${baseUrl}${path(rawToken)}`, {
       // A design marks itself ready only once its images and fonts settle
       // (5 s caps), so waiting for an idle network here would let one image
       // that never answers hold the render for the full timeout. The
@@ -761,10 +778,12 @@ async function _generatePdf({ mint, format = null, png = null }) {
       }
     }
     // Best-effort: the TTL index is the backstop if this delete fails
-    try {
-      await ReportShare.deleteOne({ _id: share._id });
-    } catch (err) {
-      console.error('[reportPdf] internal share cleanup failed:', err.message);
+    if (share) {
+      try {
+        await ReportShare.deleteOne({ _id: share._id });
+      } catch (err) {
+        console.error('[reportPdf] internal share cleanup failed:', err.message);
+      }
     }
   }
 }
@@ -779,6 +798,7 @@ module.exports = {
   _loadPuppeteer,
   generatePdf,
   generateDesignLinkPdf,
+  generateAuditPdf,
   generatePng,
   pageNotFoundError,
   // Request interception and the guarded image fetch, for unit tests.

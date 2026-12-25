@@ -281,6 +281,8 @@ app.use('/api/users', express.json({ limit: '3mb' }));
 app.use('/api/public/ai-visits', express.text({ type: ['text/plain', 'application/json'], limit: '64kb' }));
 // The beacon answers 204 even when its body cannot be read (too large, bad charset).
 app.use('/api/public/ai-visits/b', (err, req, res, _next) => res.status(204).end());
+// Free tools: the biggest honest body is a list of 25 addresses.
+app.use('/api/public/tools', express.json({ limit: '128kb' }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 

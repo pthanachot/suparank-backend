@@ -10,6 +10,9 @@ const scanEngine = require('./../services/aiTrackerScanEngine');
 const publicToolsService = require('../services/publicToolsService');
 const { engineFetch } = require('../services/analysisEngine');
 const costLedgerService = require('../services/costLedgerService');
+const vendorCostLedger = require('../services/vendorCostLedger');
+const { relatedTerms: findRelatedTerms } = require('../services/publicTools/relatedTerms');
+const { queryFanOut: askForFanOut } = require('../services/publicTools/queryFanOut');
 
 const ENGINE_SEARCH = {
   chatgpt: scanEngine.searchChatGPT,
@@ -72,6 +75,18 @@ function snippetAround(answer, brand) {
   return raw.length > 200 ? `${raw.slice(0, 197)}…` : raw;
 }
 
+const MAX_ANSWER_CHARS = 4000;
+const MAX_CITATIONS = 20;
+
+/** The engine's own answer, cut at a word. Rows cached before 2026-12 have no `answer` or `citations`. */
+function shownAnswer(answer) {
+  const s = String(answer || '').trim();
+  if (s.length <= MAX_ANSWER_CHARS) return s;
+  const cut = s.slice(0, MAX_ANSWER_CHARS - 1);
+  const space = cut.lastIndexOf(' ');
+  return `${space > MAX_ANSWER_CHARS - 200 ? cut.slice(0, space) : cut}…`;
+}
+
 async function checkOnePrompt(engine, prompt, brand, domain, ctx) {
   const search = ENGINE_SEARCH[engine];
   const result = await search(prompt, ctx);
@@ -92,6 +107,8 @@ async function checkOnePrompt(engine, prompt, brand, domain, ctx) {
     matchedCitations,
     totalCitations: citations.length,
     snippet: mentioned ? snippetAround(answer, brand) : null,
+    answer: shownAnswer(answer),
+    citations: citations.filter((url) => typeof url === 'string').slice(0, MAX_CITATIONS),
   };
 }
 
@@ -116,7 +133,7 @@ async function visibilityCheck(req, res, next) {
     const results = settled.map((s, i) =>
       s.status === 'fulfilled'
         ? s.value
-        : { prompt: prompts[i], status: 'error', matchedCitations: [], totalCitations: 0, snippet: null }
+        : { prompt: prompts[i], status: 'error', matchedCitations: [], totalCitations: 0, snippet: null, answer: '', citations: [] }
     );
 
     if (results.every((r) => r.status === 'error')) {
@@ -427,7 +444,102 @@ async function shareOfVoice(req, res, next) {
   }
 }
 
+/* ── Related terms and query fan-out ─────────────────────────────────────── */
+
+const RESEARCH_CACHE_TTL_SECONDS = 7 * 24 * 3600;
+
+const isPhrase = (s) => !/[\n\r]/.test(s) && !/https?:\/\//i.test(s);
+
+/** Strict shape check — runs in the guard BEFORE anything is metered. */
+function validateRelatedTerms(req) {
+  const kw = typeof req.body?.keyword === 'string' ? req.body.keyword.trim() : '';
+  if (kw.length < 2 || kw.length > 100) return 'keyword must be 2-100 characters';
+  if (!isPhrase(kw)) return 'keyword must be a plain search phrase';
+  return null;
+}
+
+const relatedTermsCacheInput = (req) => ({ keyword: req.body.keyword.trim().replace(/\s+/g, ' ').toLowerCase() });
+
+function validateQueryFanOut(req) {
+  const { query, context } = req.body || {};
+  const q = typeof query === 'string' ? query.trim() : '';
+  if (q.length < 3 || q.length > 200) return 'query must be 3-200 characters';
+  if (!isPhrase(q)) return 'query must be a plain question or search phrase';
+  if (context != null && (typeof context !== 'string' || context.length > 500)) return 'context must be at most 500 characters';
+  return null;
+}
+
+const queryFanOutCacheInput = (req) => ({
+  query: req.body.query.trim().replace(/\s+/g, ' '),
+  context: (req.body.context || '').trim().replace(/\s+/g, ' ') || null,
+});
+
+/**
+ * Runs one paid research tool. A failure gives the visitor's check back. What
+ * was billed is already in the ledger by then, so the budget still sees it.
+ */
+async function runResearch(req, res, next, run) {
+  const { toolId, input } = req.publicTool;
+  const refund = () => publicToolsService.refundRateLimit(req.ip, toolId).catch(() => {});
+  try {
+    const { result, cache = true, refundCheck = false } = await run(input);
+    if (refundCheck) await refund();
+    const payload = { ...result, checkedAt: new Date().toISOString() };
+    // The answer is paid for by now: a cache that cannot be written must not lose it.
+    if (cache) await publicToolsService.setCached(toolId, input, payload, RESEARCH_CACHE_TTL_SECONDS).catch((err) => console.warn(`[public-tools] ${toolId} not cached: ${err.message}`));
+    return res.json(payload);
+  } catch (err) {
+    await refund();
+    if (err.clientStatus) return res.status(err.clientStatus).json({ error: err.message });
+    return next(err);
+  }
+}
+
+/**
+ * POST /api/public/tools/related-terms
+ * Body: { keyword, _hp }
+ * One live results call, then our own fetcher reads the top 10 pages and
+ * plain code counts the words they share. No model call.
+ */
+function relatedTerms(req, res, next) {
+  return runResearch(req, res, next, async (input) => {
+    const { result, complete, usable } = await findRelatedTerms(input, {
+      onSearchPaid: () => {
+        costLedgerService
+          .record({
+            action: publicToolsService.LEDGER_ACTION,
+            model: 'brief-lite-pipeline',
+            costUsdOverride: BRIEF_DISCOVER_COST_ESTIMATE_USD,
+            metadata: { tool: 'related-terms' },
+          })
+          .catch(() => {});
+      },
+    });
+    // Too few pages opened to compare: show what we have, do not count the check, do not keep it.
+    return { result, cache: complete, refundCheck: !usable };
+  });
+}
+
+/**
+ * POST /api/public/tools/query-fan-out
+ * Body: { query, context?, _hp }
+ * One small model call: the searches an AI assistant would run for a question.
+ */
+function queryFanOut(req, res, next) {
+  return runResearch(req, res, next, async (input) => ({
+    result: await askForFanOut(input, {
+      onAnswer: (model, data) => vendorCostLedger.recordPromptResearch({}, { api: 'chat', model, data, action: publicToolsService.LEDGER_ACTION }),
+    }),
+  }));
+}
+
 module.exports = {
+  relatedTerms,
+  validateRelatedTerms,
+  relatedTermsCacheInput,
+  queryFanOut,
+  validateQueryFanOut,
+  queryFanOutCacheInput,
   visibilityCheck,
   validateVisibilityCheck,
   visibilityCacheInput,
@@ -439,6 +551,7 @@ module.exports = {
   shareOfVoiceCacheInput,
   // exported for tests
   _snippetAround: snippetAround,
+  _shownAnswer: shownAnswer,
   _normalizeQuestions: normalizeQuestions,
   _normalizeRelated: normalizeRelated,
   _computeSov: computeSov,

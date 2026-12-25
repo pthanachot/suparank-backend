@@ -14,6 +14,8 @@
  *   PUBLIC_TOOLS_ENABLED=off          every /api/public/tools route 404s
  *   PUBLIC_TOOL_<TOOL>=off            one tool answers 404 TOOL_PAUSED
  *                                     (TOOL_SWITCHES below)
+ *   PUBLIC_TOOL_FETCH=off             the page checks (/pages, /status, /site,
+ *                                     /sitemap) answer 404 TOOL_PAUSED
  * In production, a paid-call tool also stays paused while Turnstile is not
  * configured (middleware/turnstile.js isTurnstileConfigured, contract K8).
  */
@@ -42,25 +44,36 @@ function toolsEnabled(env = process.env) {
 }
 
 /**
- * Public tools as the pages know them. Every paid-call tool runs on one of
- * three endpoints (`endpoint`, also the guard's toolId for caps and cache).
- * The visibility endpoint serves three pages, one engine each.
- * `defaultOn: false` = no public page offers it (Gemini visibility is the
- * most expensive check and has no tool page), so it is off unless set on.
+ * Public tools as the pages know them. Every paid-call tool runs on one
+ * endpoint (`endpoint`, also the guard's toolId for caps and cache). The
+ * visibility endpoint serves four pages, one engine each.
+ *
+ * `oldSlug: true` = the page's name before the 2026-12 free tools release.
+ * /status keeps reporting it for one release, so a frontend that is still on
+ * the old build finds its tool. It shares the env switch of the new page and
+ * never answers a request (toolForRequest). Remove these rows afterwards.
  */
 const TOOL_SWITCHES = Object.freeze({
-  'claude-visibility-checker': { endpoint: 'visibility-check', engine: 'claude', env: 'PUBLIC_TOOL_CLAUDE_VISIBILITY', defaultOn: true },
+  'claude-rank-tracker': { endpoint: 'visibility-check', engine: 'claude', env: 'PUBLIC_TOOL_CLAUDE_VISIBILITY', defaultOn: true },
   'am-i-cited-by-chatgpt': { endpoint: 'visibility-check', engine: 'chatgpt', env: 'PUBLIC_TOOL_CHATGPT_CITATIONS', defaultOn: true },
-  'perplexity-citation-checker': { endpoint: 'visibility-check', engine: 'perplexity', env: 'PUBLIC_TOOL_PERPLEXITY_CITATIONS', defaultOn: true },
-  'gemini-visibility': { endpoint: 'visibility-check', engine: 'gemini', env: 'PUBLIC_TOOL_GEMINI_VISIBILITY', defaultOn: false },
-  'content-brief-generator': { endpoint: 'content-brief', env: 'PUBLIC_TOOL_CONTENT_BRIEF', defaultOn: true },
-  'ai-share-of-voice': { endpoint: 'share-of-voice', env: 'PUBLIC_TOOL_SHARE_OF_VOICE', defaultOn: true },
+  'perplexity-visibility-tracker': { endpoint: 'visibility-check', engine: 'perplexity', env: 'PUBLIC_TOOL_PERPLEXITY_CITATIONS', defaultOn: true },
+  'gemini-visibility-tracker': { endpoint: 'visibility-check', engine: 'gemini', env: 'PUBLIC_TOOL_GEMINI_VISIBILITY', defaultOn: true },
+  'seo-content-brief-generator': { endpoint: 'content-brief', env: 'PUBLIC_TOOL_CONTENT_BRIEF', defaultOn: true },
+  'share-of-voice-calculator': { endpoint: 'share-of-voice', env: 'PUBLIC_TOOL_SHARE_OF_VOICE', defaultOn: true },
+  'lsi-keyword-generator': { endpoint: 'related-terms', env: 'PUBLIC_TOOL_RELATED_TERMS', defaultOn: true },
+  'query-fan-out-tool': { endpoint: 'query-fan-out', env: 'PUBLIC_TOOL_QUERY_FAN_OUT', defaultOn: true },
+
+  'claude-visibility-checker': { endpoint: 'visibility-check', engine: 'claude', env: 'PUBLIC_TOOL_CLAUDE_VISIBILITY', defaultOn: true, oldSlug: true },
+  'perplexity-citation-checker': { endpoint: 'visibility-check', engine: 'perplexity', env: 'PUBLIC_TOOL_PERPLEXITY_CITATIONS', defaultOn: true, oldSlug: true },
+  'gemini-visibility': { endpoint: 'visibility-check', engine: 'gemini', env: 'PUBLIC_TOOL_GEMINI_VISIBILITY', defaultOn: true, oldSlug: true },
+  'content-brief-generator': { endpoint: 'content-brief', env: 'PUBLIC_TOOL_CONTENT_BRIEF', defaultOn: true, oldSlug: true },
+  'ai-share-of-voice': { endpoint: 'share-of-voice', env: 'PUBLIC_TOOL_SHARE_OF_VOICE', defaultOn: true, oldSlug: true },
 });
 
 /** The page tool for an endpoint request (visibility-check picks by engine). */
 function toolForRequest(endpoint, body) {
   for (const [id, t] of Object.entries(TOOL_SWITCHES)) {
-    if (t.endpoint !== endpoint) continue;
+    if (t.endpoint !== endpoint || t.oldSlug) continue;
     if (t.engine && (!body || body.engine !== t.engine)) continue;
     return id;
   }
@@ -86,6 +99,31 @@ function toolAvailability(toolId, { env = process.env, turnstileConfigured } = {
     : require('../middleware/turnstile').isTurnstileConfigured();
   if (_isProduction(env) && !configured) return { available: false, reason: 'turnstile' };
   return { available: true, reason: null };
+}
+
+/* ── Our own page fetcher (/pages, /status, /site, /sitemap) ───────────── */
+
+const DEFAULT_FETCH_UNITS_PER_DAY = 1500;
+const DEFAULT_FETCH_GLOBAL_UNITS_PER_DAY = 60_000;
+const FETCH_ID = 'fetch';
+
+/** PUBLIC_TOOL_FETCH=off pauses the page checks. They cost no vendor money, so Turnstile plays no part. */
+function fetchAvailable(env = process.env) {
+  return toolsEnabled(env) && envSwitch('PUBLIC_TOOL_FETCH', true, env);
+}
+
+function _cap(name, fallback, env) {
+  const raw = String(env[name] ?? '').trim();
+  const n = Number(raw);
+  return raw && Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
+/** Fetch units (about one per URL) per visitor and for everybody, per UTC day. */
+function fetchUnitCaps(env = process.env) {
+  return {
+    perIp: _cap('PUBLIC_FETCH_UNITS_PER_DAY', DEFAULT_FETCH_UNITS_PER_DAY, env),
+    global: _cap('PUBLIC_FETCH_GLOBAL_UNITS_PER_DAY', DEFAULT_FETCH_GLOBAL_UNITS_PER_DAY, env),
+  };
 }
 
 /** Normalize free-text input into a stable cache key. */
@@ -130,12 +168,12 @@ async function setCached(toolId, input, payload, ttlSeconds) {
 
 const utcDay = () => new Date().toISOString().slice(0, 10);
 
-async function _increment(key) {
+async function _increment(key, amount = 1) {
   return retryOnDuplicate(() =>
     PublicToolUsage.findOneAndUpdate(
       { key },
       {
-        $inc: { count: 1 },
+        $inc: { count: amount },
         $setOnInsert: { expiresAt: new Date(Date.now() + 48 * 3600 * 1000) },
       },
       { upsert: true, new: true }
@@ -162,6 +200,46 @@ async function consumeRateLimit(ip, toolId, maxPerDay) {
  *  (review fix M2). */
 async function refundRateLimit(ip, toolId) {
   await PublicToolUsage.updateOne({ key: `${ip}:${toolId}:${utcDay()}`, count: { $gt: 0 } }, { $inc: { count: -1 } });
+}
+
+async function _giveBack(key, amount) {
+  if (amount > 0) await PublicToolUsage.updateOne({ key, count: { $gte: amount } }, { $inc: { count: -amount } });
+}
+
+/**
+ * Take `amount` fetch units from the visitor and from the global day, all or
+ * nothing. Both counters move with one atomic $inc each, so parallel calls
+ * cannot slip past a cap together.
+ * @returns {Promise<{ allowed: boolean, reason: null|'visitor'|'global', remaining: number, day: string }>}
+ */
+async function consumeFetchUnits(ip, amount) {
+  const caps = fetchUnitCaps();
+  const day = utcDay();
+  const mine = `${ip}:${FETCH_ID}:${day}`;
+  const row = await _increment(mine, amount);
+  if (row.count > caps.perIp) {
+    await _giveBack(mine, amount);
+    return { allowed: false, reason: 'visitor', remaining: Math.max(0, caps.perIp - (row.count - amount)), day };
+  }
+  const all = await _increment(globalKey(FETCH_ID, day), amount);
+  if (all.count > caps.global) {
+    await _giveBack(globalKey(FETCH_ID, day), amount);
+    await _giveBack(mine, amount);
+    _logTrip('fetch-cap', `[public-tools] daily page check cap reached (${caps.global} units)`);
+    return { allowed: false, reason: 'global', remaining: Math.max(0, caps.perIp - (row.count - amount)), day };
+  }
+  return { allowed: true, reason: null, remaining: caps.perIp - row.count, day };
+}
+
+/** Give units back for URLs that never left our server. `day`: the one they were taken on. */
+async function refundFetchUnits(ip, amount, day = utcDay()) {
+  await _giveBack(`${ip}:${FETCH_ID}:${day}`, amount);
+  await _giveBack(globalKey(FETCH_ID, day), amount);
+}
+
+/** Read-only: is today's global room used up? */
+async function fetchCapReached() {
+  return (await globalRunsToday(FETCH_ID)) >= fetchUnitCaps().global;
 }
 
 /* ── Global per-tool daily run cap (pricing launch S3) ─────────────────── */
@@ -317,6 +395,13 @@ module.exports = {
   toolsEnabled,
   toolForRequest,
   toolAvailability,
+  fetchAvailable,
+  fetchUnitCaps,
+  consumeFetchUnits,
+  refundFetchUnits,
+  fetchCapReached,
+  DEFAULT_FETCH_UNITS_PER_DAY,
+  DEFAULT_FETCH_GLOBAL_UNITS_PER_DAY,
   cacheKeyFor,
   getCached,
   setCached,

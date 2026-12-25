@@ -1,8 +1,8 @@
 /**
  * Pricing launch S3: the free public tools switched on.
- *  - master and per-tool env kill switches, default ON (Gemini visibility,
- *    which has no tool page, defaults OFF);
- *  - the 3 paid-call endpoints need Turnstile (K8) and stay paused in
+ *  - master and per-tool env kill switches, default ON (all tools have a page
+ *    since the 2026-12 free tools release, Gemini included);
+ *  - the paid-call endpoints need Turnstile (K8) and stay paused in
  *    production while it is not configured;
  *  - a global per-tool daily run cap;
  *  - a fee-aware daily budget (estimated per-request fees on search rows that
@@ -47,23 +47,30 @@ describe('switches (default ON)', () => {
     assert.equal(svc.toolsEnabled({ PUBLIC_TOOLS_ENABLED: 'false' }), false);
   });
 
-  it('every page tool defaults on; Gemini visibility (no page) defaults off', () => {
-    const on = Object.entries(svc.TOOL_SWITCHES).filter(([, t]) => t.defaultOn).map(([id]) => id).sort();
-    assert.deepEqual(on, ['ai-share-of-voice', 'am-i-cited-by-chatgpt', 'claude-visibility-checker', 'content-brief-generator', 'perplexity-citation-checker']);
-    assert.equal(svc.TOOL_SWITCHES['gemini-visibility'].defaultOn, false);
-    const envs = Object.values(svc.TOOL_SWITCHES).map((t) => t.env);
-    assert.equal(new Set(envs).size, envs.length, 'one env switch per tool');
+  it('every page tool defaults on, with one env switch each; an old slug follows its new page', () => {
+    const pages = Object.entries(svc.TOOL_SWITCHES).filter(([, t]) => !t.oldSlug);
+    assert.deepEqual(pages.map(([id]) => id).sort(), ['am-i-cited-by-chatgpt', 'claude-rank-tracker', 'gemini-visibility-tracker', 'lsi-keyword-generator', 'perplexity-visibility-tracker', 'query-fan-out-tool', 'seo-content-brief-generator', 'share-of-voice-calculator']);
+    assert.ok(Object.values(svc.TOOL_SWITCHES).every((t) => t.defaultOn));
+    assert.equal(new Set(pages.map(([, t]) => t.env)).size, pages.length, 'one env switch per tool');
+    const old = Object.entries(svc.TOOL_SWITCHES).filter(([, t]) => t.oldSlug);
+    assert.deepEqual(old.map(([id]) => id).sort(), ['ai-share-of-voice', 'claude-visibility-checker', 'content-brief-generator', 'gemini-visibility', 'perplexity-citation-checker']);
+    for (const [id, t] of old) {
+      const { oldSlug, ...same } = t; // eslint-disable-line no-unused-vars
+      assert.ok(pages.some(([, p]) => JSON.stringify(p) === JSON.stringify(same)), id);
+    }
   });
 
   it('toolForRequest maps an endpoint (and engine) to its page tool', () => {
-    assert.equal(svc.toolForRequest('visibility-check', { engine: 'claude' }), 'claude-visibility-checker');
+    assert.equal(svc.toolForRequest('visibility-check', { engine: 'claude' }), 'claude-rank-tracker');
     assert.equal(svc.toolForRequest('visibility-check', { engine: 'chatgpt' }), 'am-i-cited-by-chatgpt');
-    assert.equal(svc.toolForRequest('visibility-check', { engine: 'perplexity' }), 'perplexity-citation-checker');
-    assert.equal(svc.toolForRequest('visibility-check', { engine: 'gemini' }), 'gemini-visibility');
+    assert.equal(svc.toolForRequest('visibility-check', { engine: 'perplexity' }), 'perplexity-visibility-tracker');
+    assert.equal(svc.toolForRequest('visibility-check', { engine: 'gemini' }), 'gemini-visibility-tracker');
     assert.equal(svc.toolForRequest('visibility-check', { engine: 'bing' }), null);
     assert.equal(svc.toolForRequest('visibility-check', null), null);
-    assert.equal(svc.toolForRequest('content-brief', {}), 'content-brief-generator');
-    assert.equal(svc.toolForRequest('share-of-voice', {}), 'ai-share-of-voice');
+    assert.equal(svc.toolForRequest('content-brief', {}), 'seo-content-brief-generator');
+    assert.equal(svc.toolForRequest('share-of-voice', {}), 'share-of-voice-calculator');
+    assert.equal(svc.toolForRequest('related-terms', {}), 'lsi-keyword-generator');
+    assert.equal(svc.toolForRequest('query-fan-out', {}), 'query-fan-out-tool');
   });
 
   it('toolAvailability: production without Turnstile pauses the paid-call tools; dev skips it', () => {
@@ -73,8 +80,10 @@ describe('switches (default ON)', () => {
     assert.deepEqual(a('ai-share-of-voice', { NODE_ENV: 'development' }, false), { available: true, reason: null });
     assert.deepEqual(a('ai-share-of-voice', { NODE_ENV: 'production', PUBLIC_TOOL_SHARE_OF_VOICE: 'off' }, true), { available: false, reason: 'off' });
     assert.deepEqual(a('content-brief-generator', { PUBLIC_TOOLS_ENABLED: '0' }, true), { available: false, reason: 'off' });
-    assert.deepEqual(a('gemini-visibility', {}, true), { available: false, reason: 'off' });
-    assert.deepEqual(a('gemini-visibility', { PUBLIC_TOOL_GEMINI_VISIBILITY: 'on' }, true), { available: true, reason: null });
+    for (const id of ['gemini-visibility-tracker', 'gemini-visibility']) {
+      assert.deepEqual(a(id, {}, true), { available: true, reason: null }, id);
+      assert.deepEqual(a(id, { PUBLIC_TOOL_GEMINI_VISIBILITY: 'off' }, true), { available: false, reason: 'off' }, id);
+    }
     assert.deepEqual(a('no-such-tool', {}, true), { available: false, reason: 'off' });
   });
 
@@ -195,7 +204,7 @@ describe('budget + global cap against Mongo', () => {
 
 describe('routes: kill switches, Turnstile, status and guard order', () => {
   const router = require('../src/routes/publicToolsRoutes');
-  const stubbed = ['getCached', 'budgetExhausted', 'globalCapReached', 'consumeRateLimit', 'consumeGlobalRun', 'refundRateLimit'];
+  const stubbed = ['fetchCapReached', 'getCached', 'budgetExhausted', 'globalCapReached', 'consumeRateLimit', 'consumeGlobalRun', 'refundRateLimit'];
   const realSvc = {};
   let server;
   let base;
@@ -229,6 +238,7 @@ describe('routes: kill switches, Turnstile, status and guard order', () => {
     svc.globalCapReached = async (t) => { calls.push(['globalCapReached', t]); return state.cap; };
     svc.consumeRateLimit = async (ip, t) => { calls.push(['consumeRateLimit', t]); return { allowed: state.ipAllowed, remaining: 1 }; };
     svc.consumeGlobalRun = async (t) => { calls.push(['consumeGlobalRun', t]); return state.globalOk; };
+    svc.fetchCapReached = async () => false;
     svc.refundRateLimit = async (ip, t, opts) => { calls.push(['refundRateLimit', t, opts]); };
   });
   afterEach(restoreEnv);
@@ -255,16 +265,16 @@ describe('routes: kill switches, Turnstile, status and guard order', () => {
     let body = await (await fetch(`${base}/status`)).json();
     assert.equal(body.ok, true);
     assert.equal(body.degraded, false);
-    assert.deepEqual(body.tools['claude-visibility-checker'], { available: true, paused: false });
-    assert.deepEqual(body.tools['gemini-visibility'], { available: false, paused: true });
+    assert.deepEqual(Object.keys(body.tools).sort(), Object.keys(svc.TOOL_SWITCHES).sort(), 'new slugs, and the old ones for one release');
+    for (const [id, t] of Object.entries(body.tools)) assert.deepEqual(t, { available: true, paused: false }, id);
+    assert.deepEqual(body.fetch, { available: true, paused: false });
     assert.doesNotMatch(JSON.stringify(body), /usd|budget|TURNSTILE/i, 'no spend numbers or config names');
 
     process.env.NODE_ENV = 'production';
     body = await (await fetch(`${base}/status`)).json();
-    for (const id of ['claude-visibility-checker', 'am-i-cited-by-chatgpt', 'perplexity-citation-checker', 'content-brief-generator', 'ai-share-of-voice']) {
-      assert.deepEqual(body.tools[id], { available: false, paused: true }, id);
-    }
-    for (const [p, b] of [['/visibility-check', VIS], ['/share-of-voice', SOV], ['/content-brief', BRIEF]]) {
+    for (const id of Object.keys(svc.TOOL_SWITCHES)) assert.deepEqual(body.tools[id], { available: false, paused: true }, id);
+    assert.deepEqual(body.fetch, { available: true, paused: false }, 'the page checks need no Turnstile');
+    for (const [p, b] of [['/visibility-check', VIS], ['/share-of-voice', SOV], ['/content-brief', BRIEF], ['/related-terms', BRIEF], ['/query-fan-out', { query: 'best crm' }]]) {
       const r = await post(p, b);
       assert.equal(r.status, 404, p);
       assert.equal((await r.json()).code, 'TOOL_PAUSED', p);
@@ -291,7 +301,7 @@ describe('routes: kill switches, Turnstile, status and guard order', () => {
     assert.equal(on.status, 200);
     assert.equal((await on.json()).cached, true);
     const gem = await post('/visibility-check', { ...VIS, engine: 'gemini' });
-    assert.equal(gem.status, 404, 'Gemini visibility is off by default');
+    assert.equal(gem.status, 200, 'Gemini has its page now and is on by default');
   });
 
   it('an unknown engine still gets the guard\'s 400', async () => {

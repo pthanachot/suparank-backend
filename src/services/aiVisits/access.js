@@ -276,9 +276,14 @@ function fetchPublic(url, opts) {
 
 // ─── robots.txt (RFC 9309) ────────────────────────────────────────────────
 
-/** The product token of a user-agent line value ("GPTBot/1.0" -> "gptbot"). */
+/**
+ * The product token of a user-agent line value. Only its leading letters
+ * count, as in Google's parser: "GPTBot/1.0", "GPTBot*" and "GPTBot, CCBot"
+ * are all "gptbot". Digits stay, because AI2Bot has one.
+ */
 function agentToken(value) {
-  return String(value || '').trim().toLowerCase().split(/[\s/]/)[0];
+  const v = String(value || '').trim().toLowerCase();
+  return /^\*(?:\s|$)/.test(v) ? '*' : /^[a-z0-9_-]*/.exec(v)[0];
 }
 
 /**

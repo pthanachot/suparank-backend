@@ -8,15 +8,18 @@
  *   - never read or return tenant data
  *   - log provider spend to AiCostLedger with action = publicToolsService.LEDGER_ACTION
  *
- * Tool endpoints land here in Phase 3.1+ (content-score, visibility checkers,
- * brief generator, share-of-voice).
+ * The page checks at the end (/pages, /status, /site, /sitemap) call no paid
+ * provider. They have their own guard: publicFetchGuard counts fetch units.
  */
 const express = require('express');
 const router = express.Router();
 const publicToolsService = require('../services/publicToolsService');
 const publicToolsGuard = require('../middleware/publicToolsGuard');
 const publicToolsController = require('../controllers/publicToolsController');
-// K8 (abuse lane): Cloudflare Turnstile on the three paid-call endpoints.
+const publicFetchGuard = require('../middleware/publicFetchGuard');
+const publicFetchController = require('../controllers/publicFetchController');
+const { buildPublicFetchLimiter } = require('../middleware/apiRateLimit');
+// K8 (abuse lane): Cloudflare Turnstile on the paid-call endpoints.
 const { requireTurnstile } = require('../middleware/turnstile');
 const { toolGate, PAUSED_BODY } = publicToolsGuard;
 const {
@@ -26,6 +29,10 @@ const {
   contentBriefCacheInput,
   validateShareOfVoice,
   shareOfVoiceCacheInput,
+  validateRelatedTerms,
+  relatedTermsCacheInput,
+  validateQueryFanOut,
+  queryFanOutCacheInput,
 } = publicToolsController;
 
 // MASTER KILL SWITCH (pricing launch S3: default ON). Everything under
@@ -38,7 +45,7 @@ router.use((req, res, next) => {
   return res.status(404).json({ ...PAUSED_BODY });
 });
 
-const ENDPOINTS = ['visibility-check', 'content-brief', 'share-of-voice'];
+const ENDPOINTS = [...new Set(Object.values(publicToolsService.TOOL_SWITCHES).map((t) => t.endpoint))];
 
 /**
  * GET /api/public/tools/status
@@ -49,6 +56,7 @@ const ENDPOINTS = ['visibility-check', 'content-brief', 'share-of-voice'];
  *   tools: { [pageSlug]: { available, paused } }
  *     paused     switched off (env) or, in production, Turnstile not set up
  *     available  not paused and today's budget and run cap still have room
+ *   fetch: { available, paused }, the same for the page checks
  */
 router.get('/status', async (req, res, next) => {
   try {
@@ -60,7 +68,9 @@ router.get('/status', async (req, res, next) => {
       const { available } = publicToolsService.toolAvailability(id);
       tools[id] = { available: available && !degraded && !capped[t.endpoint], paused: !available };
     }
-    res.json({ ok: true, degraded, tools });
+    const paused = !publicToolsService.fetchAvailable();
+    const fetch = { available: !paused && !(await publicToolsService.fetchCapReached()), paused };
+    res.json({ ok: true, degraded, tools, fetch });
   } catch (err) {
     next(err);
   }
@@ -119,5 +129,47 @@ router.post(
   }),
   publicToolsController.shareOfVoice
 );
+
+/**
+ * POST /api/public/tools/related-terms: words the top 10 pages share.
+ * 2 a day per IP, cached 7 days per keyword.
+ */
+router.post(
+  '/related-terms',
+  toolGate('related-terms'),
+  requireTurnstile({ mode: 'tool' }),
+  publicToolsGuard({
+    toolId: 'related-terms',
+    maxPerDay: 2,
+    validate: validateRelatedTerms,
+    cacheInput: relatedTermsCacheInput,
+  }),
+  publicToolsController.relatedTerms
+);
+
+/**
+ * POST /api/public/tools/query-fan-out: the searches an AI assistant runs for
+ * one question. 3 a day per IP, cached 7 days.
+ */
+router.post(
+  '/query-fan-out',
+  toolGate('query-fan-out'),
+  requireTurnstile({ mode: 'tool' }),
+  publicToolsGuard({
+    toolId: 'query-fan-out',
+    maxPerDay: 3,
+    validate: validateQueryFanOut,
+    cacheInput: queryFanOutCacheInput,
+  }),
+  publicToolsController.queryFanOut
+);
+
+/* ── Page checks: our own fetcher, no vendor cost, no Turnstile ─────────── */
+
+const fetchLimiter = buildPublicFetchLimiter();
+router.post('/pages', fetchLimiter, publicFetchGuard({ read: publicFetchController.readPagesBody }), publicFetchController.pages);
+router.post('/status', fetchLimiter, publicFetchGuard({ read: publicFetchController.readStatusBody }), publicFetchController.status);
+router.post('/site', fetchLimiter, publicFetchGuard({ read: publicFetchController.readSiteBody }), publicFetchController.site);
+router.post('/sitemap', fetchLimiter, publicFetchGuard({ read: publicFetchController.readSitemapBody }), publicFetchController.sitemap);
 
 module.exports = router;

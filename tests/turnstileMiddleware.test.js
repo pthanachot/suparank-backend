@@ -306,7 +306,7 @@ describe('frontend/backend mismatch signal', () => {
   });
 });
 
-describe('the three paid public tools carry the tool gate', () => {
+describe('the paid public tools carry the tool gate', () => {
   let server;
   let base;
 
@@ -337,8 +337,10 @@ describe('the three paid public tools carry the tool gate', () => {
     'visibility-check': { engine: 'claude' },
     'content-brief': {},
     'share-of-voice': {},
+    'related-terms': {},
+    'query-fan-out': {},
   };
-  for (const tool of ['visibility-check', 'content-brief', 'share-of-voice']) {
+  for (const tool of Object.keys(BODIES)) {
     it(`${tool}: production without a secret answers 404 TOOL_PAUSED before any guard work`, async () => {
       process.env.NODE_ENV = 'production';
       const res = await realFetch(`${base}/api/public/tools/${tool}`, {
@@ -380,7 +382,7 @@ describe('the three paid public tools carry the tool gate', () => {
     const status = router.stack.find((l) => l.route && l.route.path === '/status');
     assert.ok(status, 'status route exists');
     assert.equal(status.route.stack.length, 1, 'only its handler');
-    for (const path of ['/visibility-check', '/content-brief', '/share-of-voice']) {
+    for (const path of Object.keys(BODIES).map((tool) => `/${tool}`)) {
       const layer = router.stack.find((l) => l.route && l.route.path === path);
       assert.deepEqual(
         layer.route.stack.map((l) => l.handle.name).slice(0, 2),

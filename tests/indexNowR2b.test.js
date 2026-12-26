@@ -17,6 +17,7 @@ const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const http = require('node:http');
+const { createRequire } = require('node:module');
 const fs = require('node:fs');
 const express = require('express');
 const mongoose = require('mongoose');
@@ -165,7 +166,7 @@ function appWithIndexJsParsers() {
   const block = src.slice(start, end);
   const app = express();
   // eslint-disable-next-line no-new-func
-  new Function('app', 'express', block)(app, express);
+  new Function('app', 'express', 'require', block)(app, express, createRequire(require.resolve('../src/index.js')));
   const echo = (req, res) => res.json({ count: Array.isArray(req.body && req.body.urls) ? req.body.urls.length : null });
   app.post('/api/workspace/:workspaceNumber/sites/:siteId/indexnow/submit', echo);
   app.post('/api/workspace/:workspaceNumber/sites/:siteId/indexnow/verify', echo);

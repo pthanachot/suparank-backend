@@ -8,7 +8,7 @@
  * the sender's email arrives in the body and is validated here.
  *
  * Being unauthenticated and sending mail makes this an abuse target. The
- * posture mirrors publicToolsGuard: honeypot, strict validation, per-IP daily
+ * posture mirrors the free tools: honeypot, strict validation, per-IP daily
  * cap. Two additions matter specifically here:
  *
  *   - Every value interpolated into the notification email is HTML-escaped.

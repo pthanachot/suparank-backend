@@ -1,21 +1,34 @@
 /**
  * publicFetchGuard: guard for the free page checks (/pages, /status, /site,
- * /sitemap). They cost no vendor money, so there is no Turnstile and no cache.
+ * /sitemap). They call no paid service, so there is no Turnstile and no cache.
  * What they can cost is our bandwidth and somebody else's patience, so:
  *
  *   1. switch     PUBLIC_TOOL_FETCH=off answers 404 TOOL_PAUSED
  *   2. honeypot   and strict validation, before anything is counted
  *   3. in flight  MAX_IN_FLIGHT calls per visitor; one more waits a moment
- *   4. units      per visitor per UTC day, then the global day (atomic)
+ *   4. units      per visitor and per IPv6 network per UTC day, then the
+ *                 global day (atomic)
  *
- * The controller gets req.publicFetch = { input, signal, settle }:
- *   signal          aborts when the visitor leaves
- *   settle(unused)  gives the units of URLs that never left our server back
- *                   and sets X-Tool-Units-Remaining
+ * The controller gets req.publicFetch = { input, visitor, signal, settle }:
+ *   visitor                who asked, for a fair share of the reader
+ *   signal                 aborts when the visitor leaves
+ *   settle(unused, extra)  gives the units of URLs that never left our server
+ *                          back, counts `extra` for a heavy answer, and sets
+ *                          X-Tool-Units-Remaining
  */
-const net = require('net');
+const { visitorKey } = require('../utils/visitorKey');
 const publicToolsService = require('../services/publicToolsService');
-const { PAUSED_BODY, CAPACITY_BODY } = require('./publicToolsGuard');
+
+const PAUSED_BODY = Object.freeze({
+  error: 'This tool is paused right now.',
+  code: 'TOOL_PAUSED',
+  paused: true,
+});
+
+const CAPACITY_BODY = Object.freeze({
+  degraded: true,
+  message: "Today's free-tool capacity is used up. Come back tomorrow, or sign up free to run it from your account.",
+});
 
 const MAX_IN_FLIGHT = 3;
 const MAX_WAITING = 6;
@@ -23,20 +36,6 @@ let waitMs = 5000;
 
 const LIMIT_MESSAGE = "You have used today's free page checks. They reset at midnight UTC.";
 const BUSY_MESSAGE = 'Your other checks are still running. Wait a few seconds, then try again.';
-
-/**
- * Who a visitor is for the counters. One IPv6 connection owns a whole /64
- * (18 quintillion addresses), so those count as one visitor.
- */
-function visitorKey(ip) {
-  const s = String(ip || 'unknown').replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/i, '').split('%')[0].toLowerCase();
-  if (net.isIP(s) !== 6) return s;
-  const [left, right = ''] = s.split('::');
-  const l = left ? left.split(':') : [];
-  const r = right ? right.split(':') : [];
-  const full = s.includes('::') ? [...l, ...Array(Math.max(0, 8 - l.length - r.length)).fill('0'), ...r] : l;
-  return `${full.slice(0, 4).map((x) => parseInt(x, 16).toString(16)).join(':')}::/64`;
-}
 
 const visitors = new Map(); // key -> { active, waiting: [] }
 
@@ -89,19 +88,21 @@ function publicFetchGuard({ read }) {
       if (gone.signal.aborted) { release(); return undefined; }
 
       const spent = await publicToolsService.consumeFetchUnits(key, asked.units);
-      res.set('X-Tool-Units-Remaining', String(spent.remaining));
+      const showLeft = (change) => { if (spent.remaining !== null) res.set('X-Tool-Units-Remaining', String(Math.max(0, spent.remaining + change))); };
+      showLeft(0);
       if (!spent.allowed) {
         if (spent.reason === 'global') return res.status(503).json({ ...CAPACITY_BODY });
         return res.status(429).json({ error: 'daily limit reached', code: 'FETCH_LIMIT', message: LIMIT_MESSAGE });
       }
       req.publicFetch = {
         input: asked.input,
+        visitor: key,
         signal: gone.signal,
-        settle: async (unused = 0) => {
+        settle: async (unused = 0, extra = 0) => {
           const back = Math.min(asked.units, Math.max(0, unused));
-          if (!back) return;
-          res.set('X-Tool-Units-Remaining', String(spent.remaining + back));
-          await publicToolsService.refundFetchUnits(key, back, spent.day).catch(() => {});
+          if (back || extra) showLeft(back - extra);
+          if (back) await publicToolsService.refundFetchUnits(key, back, spent.day).catch(() => {});
+          if (extra) await publicToolsService.chargeFetchUnits(key, extra, spent.day).catch(() => {});
         },
       };
       return next();
@@ -111,7 +112,8 @@ function publicFetchGuard({ read }) {
   };
 }
 
-publicFetchGuard.visitorKey = visitorKey;
+publicFetchGuard.PAUSED_BODY = PAUSED_BODY;
+publicFetchGuard.CAPACITY_BODY = CAPACITY_BODY;
 publicFetchGuard.MAX_IN_FLIGHT = MAX_IN_FLIGHT;
 publicFetchGuard._setWaitMs = (ms) => { waitMs = ms; };
 publicFetchGuard._active = () => visitors.size;

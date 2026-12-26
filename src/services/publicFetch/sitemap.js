@@ -4,15 +4,19 @@
  * Sitemap checker (SitemapFacts in the frontend's lib/freeTools/types.ts).
  *
  * SitemapReader takes the file piece by piece, so a 50 MB sitemap never sits
- * in memory and never holds the event loop. The scan is linear: it only moves
- * forward, and a construct that stays open for more than MAX_PENDING
- * characters ends the read ("broken XML") instead of being searched again.
+ * in memory. A tag that stays open for more than MAX_PENDING characters ends
+ * the read ("broken XML"). A comment or CDATA may be as long as it likes: it is
+ * passed over, not kept. readSitemap runs the reader in a thread of its own
+ * (sitemapThread), in blocks of at least 64 KB: a file built for it, or one
+ * that arrives byte by byte, costs that thread time, never the app's.
  *
  * Reads XML sitemaps and indexes with any namespace prefix, plain text lists,
  * RSS and Atom feeds, all of them also as .gz.
  */
 const { fetchUrl } = require('./fetcher');
-const { detectBotProtection } = require('../sitemapCrawlerService')._internals;
+const { openReader } = require('./sitemapThread');
+const { PublicFetchError } = require('./errors');
+const { detectBotProtection } = require('../botProtection');
 
 const MAX_ENTRIES = 50_000; // the protocol's limit per file, and ours per answer
 const MAX_FILE_BYTES = 50 * 1024 * 1024; // the protocol's limit, unzipped
@@ -20,13 +24,14 @@ const READ_CAP_BYTES = 55 * 1024 * 1024; // enough to see that a file is over it
 const SITEMAP_TIMEOUT_MS = 20_000;
 const MAX_LOC_CHARS = 2048;
 const MAX_FIELD_CHARS = 8192;
-const MAX_PENDING = 1024 * 1024;
+const MAX_PENDING = 64 * 1024;
 const MAX_DEPTH = 100;
 const MAX_ALTERNATES = 200;
 const MAX_PREFIXES = 200;
 const SNIFF_BYTES = 300; // enough to read the encoding in the XML declaration
-const MAX_ANSWER_CHARS = 16 * 1024 * 1024;
-const MAX_KEPT_CHARS = 128 * 1024 * 1024; // all sitemaps being read in this process together
+// Counted as JSON in UTF-8, so exactly what we send: a control character takes six bytes there.
+const MAX_ANSWER_BYTES = 6 * 1024 * 1024; // 50,000 addresses of 85 characters with a date
+const MAX_KEPT_BYTES = 96 * 1024 * 1024; // all sitemaps being read at the same time together
 const DAY_MS = 24 * 3600 * 1000;
 
 let keptNow = 0;
@@ -79,6 +84,7 @@ class SitemapReader {
     this.decoder = null;
     this.buf = '';
     this.before = false; // something stands before the place we read now
+    this.skipping = null; // { marker, cdata }: inside a comment or CDATA, until this marker
     this.prefixes = new Set(['xml', 'xmlns']);
     this.mode = null; // 'xml' | 'text'
     this.format = null; // urlset | index | rss | atom | text
@@ -92,7 +98,8 @@ class SitemapReader {
     this.ampSeen = false;
     this.entries = [];
     this.total = 0;
-    this.keptChars = 0;
+    this.refused = 0; // addresses we count but do not send
+    this.keptBytes = 0;
     this.full = false;
     this.seen = new Set();
     this.lastmods = new Set();
@@ -196,6 +203,19 @@ class SitemapReader {
       return at < 0 ? -1 : at + marker.length;
     };
     while (!this.stopped) {
+      if (this.skipping) {
+        const { marker, cdata } = this.skipping;
+        const at = buf.indexOf(marker, i);
+        // The marker itself may be cut in two: leave its possible start for the next piece.
+        const stop = at < 0 ? Math.max(i, buf.length - marker.length + 1) : at;
+        if (cdata) this.addText(buf.slice(i, stop), true);
+        i = stop;
+        if (at < 0) break;
+        i += marker.length;
+        this.skipping = null;
+        this.before = true;
+        continue;
+      }
       const lt = buf.indexOf('<', i);
       if (lt < 0) {
         // A piece can end inside "&amp;": leave that for the next one.
@@ -212,10 +232,11 @@ class SitemapReader {
       const comment = buf.startsWith('<!--', lt);
       if (this.rootClosed && !comment && buf[lt + 1] !== '?') { this.breakXml('outside'); this.stopped = 'done'; break; }
       if (comment) {
-        end = skipTo('-->', lt + 4);
+        this.skipping = { marker: '-->', cdata: false };
+        end = lt + 4;
       } else if (buf.startsWith('<![CDATA[', lt)) {
-        end = skipTo(']]>', lt + 9);
-        if (end >= 0) this.addText(buf.slice(lt + 9, end - 3), true);
+        this.skipping = { marker: ']]>', cdata: true };
+        end = lt + 9;
       } else if (buf[lt + 1] === '?') {
         end = skipTo('?>', lt + 2);
         if (end >= 0 && this.before && /^<\?xml\s/.test(buf.slice(lt, lt + 6))) this.count('LEADING_WHITESPACE');
@@ -331,8 +352,9 @@ class SitemapReader {
     if (!this.record) return;
     if (this.format === 'urlset' && local === 'link') {
       const [rel, lang, href] = ['rel', 'hreflang', 'href'].map((k) => attributes.get(k));
-      if (/\balternate\b/i.test(rel || '') && lang && href && this.record.alternates.length < MAX_ALTERNATES) {
-        this.record.alternates.push({ lang: own(lang.slice(0, 40)), href: own(href.slice(0, MAX_LOC_CHARS)) });
+      // A cut language link would be a wrong address, so a link that is too long is left out.
+      if (/\balternate\b/i.test(rel || '') && lang && href && href.length <= MAX_LOC_CHARS && this.record.alternates.length < MAX_ALTERNATES) {
+        this.record.alternates.push({ lang: own(lang.slice(0, 40)), href: own(href) });
       }
       return;
     }
@@ -382,18 +404,24 @@ class SitemapReader {
   add({ loc, lastmod, alternates }) {
     this.total += 1;
     if (this.entries.length >= MAX_ENTRIES || this.full) return;
-    const entry = { loc: own(loc.slice(0, MAX_FIELD_CHARS)) };
-    this.check(entry.loc, lastmod);
+    if (CONTROL_CHARACTER.test(loc)) {
+      this.refused += 1;
+      if (this.broken !== 'control') this.count('BAD_URL', loc.slice(0, MAX_LOC_CHARS).replace(/[\x00-\x1f\ufffe\uffff]/g, '')); // eslint-disable-line no-control-regex
+      return;
+    }
+    const entry = { loc: own(loc.slice(0, MAX_LOC_CHARS)) };
+    this.check(loc, lastmod, entry.loc);
+    if (loc.length > MAX_LOC_CHARS) entry.cut = true; // not the real address any more
     if (lastmod) entry.lastmod = own(lastmod.slice(0, 60));
     if (alternates.length) entry.alternates = alternates;
-    const chars = entry.loc.length + 40 + alternates.reduce((n, a) => n + a.href.length + 30, 0);
-    if (this.keptChars + chars > MAX_ANSWER_CHARS || keptNow + chars > MAX_KEPT_CHARS) { this.full = true; return; }
-    this.keptChars += chars;
-    keptNow += chars;
+    const bytes = Buffer.byteLength(JSON.stringify(entry)) + 1;
+    if (this.keptBytes + bytes > MAX_ANSWER_BYTES || keptNow + bytes > MAX_KEPT_BYTES) { this.full = true; return; }
+    this.keptBytes += bytes;
+    keptNow += bytes;
     this.entries.push(entry);
   }
 
-  check(loc, lastmod) {
+  check(loc, lastmod, kept) {
     let u = null;
     if (/^https?:\/\//i.test(loc) && !/\s/.test(loc)) { try { u = new URL(loc); } catch { u = null; } }
     if (!u) this.count(/^https?:\/\//i.test(loc) ? 'BAD_URL' : 'RELATIVE_URL', loc);
@@ -404,7 +432,7 @@ class SitemapReader {
       if (u.hash) this.count('HASH_URL', loc);
     }
     if (this.seen.has(loc)) this.count('DUPLICATE_URL', loc);
-    else this.seen.add(loc);
+    else if (loc.length <= MAX_LOC_CHARS) this.seen.add(kept);
     if (!lastmod) return;
     this.withLastmod += 1;
     if (this.lastmods.size < 2) this.lastmods.add(own(lastmod.slice(0, 60)));
@@ -415,14 +443,30 @@ class SitemapReader {
   }
 
   release() {
-    keptNow -= this.keptChars;
-    this.keptChars = 0;
+    keptNow -= this.keptBytes;
+    this.keptBytes = 0;
   }
 
   // ── result ──
 
   get kind() {
     return { urlset: 'urlset', index: 'index', rss: 'feed', atom: 'feed', text: 'text' }[this.format] || 'invalid';
+  }
+
+  /** Everything SitemapFacts says about the file itself. `truncated`: we did not get the whole body. */
+  result({ bytes, truncated }) {
+    // The reader stopped by itself, or it has the whole list: that is not a cut.
+    const cut = truncated && this.stopped === null && !this.rootClosed;
+    this.end({ truncated: cut });
+    const { kind, total, entries } = this;
+    return {
+      kind,
+      total,
+      truncated: cut || entries.length + this.refused < total,
+      problems: this.problems({ bytes, truncated: cut }),
+      entries: kind === 'index' ? [] : entries,
+      children: kind === 'index' ? entries : [],
+    };
   }
 
   problems({ bytes, truncated }) {
@@ -477,26 +521,28 @@ class SitemapReader {
 
 /**
  * @param {string} url
- * @param {{ signal?: AbortSignal }} [o] the call's deadline
+ * @param {{ signal?: AbortSignal, visitor?: string }} [o] the call's deadline, and who asked
  * @returns {Promise<{ facts: object, notStarted: boolean }>} SitemapFacts
  */
-async function readSitemap(url, { signal = null, now = Date.now(), readCapBytes = READ_CAP_BYTES } = {}) {
+async function readSitemap(url, { signal = null, visitor = '', now = Date.now(), readCapBytes = READ_CAP_BYTES, workMs } = {}) {
   let reader = null;
+  let failure = null; // the file was too much work for the reader
   let head = null; // the first bytes of an error page, to tell a block from a plain error
   const res = await fetchUrl(url, {
     accept: 'application/xml,text/xml,text/plain;q=0.9,*/*;q=0.8',
     maxBytes: readCapBytes,
     timeoutMs: SITEMAP_TIMEOUT_MS,
     signal,
+    visitor,
     bodyOptions: ({ finalUrl, status, contentType }) => {
       const ok = status >= 200 && status < 300;
-      if (ok) reader = new SitemapReader({ url: finalUrl, contentType, now });
+      if (ok) reader = openReader({ url: finalUrl, contentType, now, workMs });
       return {
         sniffGzip: ok,
         keepPartial: true,
         onChunk: (chunk) => {
           if (!head) head = Buffer.from(chunk.subarray(0, 30_000));
-          return ok ? reader.write(chunk) : false;
+          return ok ? reader.write(chunk).catch((err) => { failure = err; return false; }) : false;
         },
       };
     },
@@ -511,17 +557,14 @@ async function readSitemap(url, { signal = null, now = Date.now(), readCapBytes 
   } else if (!res.error && !reader) {
     out.problems.push({ code: 'HTTP_STATUS', severity: 'error', message: `This address answers with status ${res.status}, so search engines cannot read a sitemap here.` });
   } else if (!res.error) {
-    // The reader stopped by itself, or it has the whole list: that is not a cut.
-    const cut = res.truncated && reader.stopped === null && !reader.rootClosed;
-    reader.end({ truncated: cut });
-    out.kind = reader.kind;
-    out.total = reader.total;
-    out.truncated = cut || reader.entries.length < reader.total;
-    out.problems = reader.problems({ bytes: res.bytes, truncated: cut });
-    if (reader.kind === 'index') out.children = reader.entries.map(({ loc, lastmod }) => ({ loc, ...(lastmod ? { lastmod } : {}) }));
-    else out.entries = reader.entries;
+    try {
+      if (failure) throw failure;
+      Object.assign(out, await reader.end({ bytes: res.bytes, truncated: res.truncated }));
+    } catch (err) {
+      out.error = (err instanceof PublicFetchError ? err : new PublicFetchError('NETWORK')).toJSON();
+    }
   }
-  if (reader) reader.release();
+  if (reader) reader.close();
   return { facts: out, notStarted: !!(res.error && res.error.notStarted) };
 }
 

@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
+const { createRequire } = require('node:module');
 const express = require('express');
 const mongoose = require('mongoose');
 
@@ -46,7 +47,7 @@ function buildApp() {
   const app = express();
   app.set('trust proxy', 1);
   // eslint-disable-next-line no-new-func
-  new Function('app', 'express', src.slice(start, end))(app, express);
+  new Function('app', 'express', 'require', src.slice(start, end))(app, express, createRequire(require.resolve('../src/index.js')));
   assert.match(src, /app\.use\('\/api\/public\/ai-visits', require\('\.\/routes\/aiVisitsPublicRoutes'\)\);/);
   app.use('/api/public/ai-visits', require('../src/routes/aiVisitsPublicRoutes'));
   // eslint-disable-next-line no-unused-vars

@@ -236,6 +236,7 @@ describe('time limits', () => {
     assert.deepEqual([a.error.code, a.status, b.error.code, b.status], ['TIMEOUT', 0, 'TIMEOUT', 200]);
     assert.ok(Date.now() - t < 1500);
     assert.ok(!a.error.notStarted, 'it did leave our server');
+    assert.equal(a.error.message, MESSAGES.TIMEOUT);
     const kept = await fetchUrl('http://site.test/half', { timeoutMs: 150, bodyOptions: () => ({ keepPartial: true }) });
     assert.deepEqual([kept.error, kept.truncated, kept.body.toString()], [null, true, 'half']);
   });
@@ -247,6 +248,7 @@ describe('time limits', () => {
     clock.stop();
     assert.ok(all.every((r) => r.error.code === 'TIMEOUT'));
     assert.deepEqual(all.map((r) => !!r.error.notStarted), [false, false, false, true, true, true]);
+    assert.deepEqual(all.map((r) => r.error.message), [0, 1, 2, 3, 4, 5].map((i) => (i < 3 ? TEXT.CUT_SHORT : TEXT.NOT_STARTED)), 'the website had less than its own time');
     assert.equal(web.log.length, 3);
     assert.deepEqual(fetcher._state(), { outbound: 0, waiting: 0, hosts: 0 }, 'every slot came back');
   });
@@ -266,10 +268,10 @@ describe('how many at once', () => {
   });
 
   it('at most 40 in the whole process', async () => {
-    for (let i = 0; i < 50; i += 1) web.page(`p${i}.test`, '/', after30);
+    for (let i = 0; i < 50; i += 1) web.page(`p${i}.test`, '/', after30).dns.set(`p${i}.test`, [`93.184.216.${i + 1}`]);
     const r = await Promise.all([...Array(50).keys()].map((i) => fetchUrl(`http://p${i}.test/`)));
     assert.ok(r.every((x) => x.error === null));
-    assert.ok(web.maxActive <= 40, `${web.maxActive}`);
+    assert.ok(web.maxActive > 20 && web.maxActive <= 40, `${web.maxActive}`);
     assert.deepEqual(fetcher._state(), { outbound: 0, waiting: 0, hosts: 0 });
   });
 

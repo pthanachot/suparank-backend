@@ -93,7 +93,7 @@ function configStatus() {
     trackerGoogleEnginesOn: present('DATAFORSEO_LOGIN') && present('DATAFORSEO_PASSWORD')
       && !/^(off|false|0)$/i.test(String(process.env.TRACKER_GOOGLE_ENGINES || '').trim()),
     // P17 (K8): the Turnstile bot check. Unset in production = signup runs
-    // without it and the three paid free tools answer 503 (paused).
+    // without it. The free tools do not use it.
     turnstileConfigured: require('../middleware/turnstile').isTurnstileConfigured(),
     // Security review: a Cloudflare TEST secret in production counts as not
     // configured; this says why.

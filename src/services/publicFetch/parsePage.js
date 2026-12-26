@@ -6,10 +6,12 @@
  * (parserPool), because a hostile page can keep an HTML parser busy for long.
  */
 const cheerio = require('cheerio');
+const { adapter } = require('parse5-htmlparser2-tree-adapter'); // the one cheerio builds its tree with
 
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
 const MAX = Object.freeze({
   TEXT: 60_000, LINKS: 3000, HEADINGS: 1000, IMAGES: 500, TAGS: 50, HREFLANG: 500, FIELD: 2000, SCHEMA_TYPES: 60, JSONLD_CHARS: 500_000,
+  BASE: 2048, PARSE_WORK: 60_000_000,
 });
 
 /** A soft hyphen only says where a word may break. Nobody sees it, so it must not split a word or spoil a comparison. */
@@ -82,6 +84,12 @@ function absolute(href, base, { keepHash = false } = {}) {
   }
 }
 
+/** The address of a canonical or a language link. One too long to be an address is none: `raw` still shows how it starts. */
+function linkAddress(href, base) {
+  const url = absolute(href, base, { keepHash: true });
+  return url.length > MAX.FIELD ? '' : url;
+}
+
 const bareHost = (url) => { try { return new URL(url).hostname.replace(/^www\./, '').toLowerCase(); } catch { return ''; } };
 
 /** `<https://x/>; rel="canonical", </de>; rel=alternate; hreflang="de"` -> entries. Linear, quotes respected. */
@@ -120,10 +128,10 @@ function linkHeaderFacts(linkHeader, finalUrl) {
   for (const { target, params } of parseLinkHeader(linkHeader)) {
     const rel = String(params.rel || '').toLowerCase().split(/\s+/);
     if (rel.includes('canonical') && canonicals.length < MAX.TAGS) {
-      canonicals.push({ href: absolute(target, finalUrl, { keepHash: true }), raw: clean(target), from: 'header', inHead: true });
+      canonicals.push({ href: linkAddress(target, finalUrl), raw: clean(target), from: 'header', inHead: true });
     }
     if (rel.includes('alternate') && params.hreflang && hreflang.length < MAX.HREFLANG) {
-      hreflang.push({ lang: clean(params.hreflang, 40), href: absolute(target, finalUrl, { keepHash: true }), from: 'header', inHead: true });
+      hreflang.push({ lang: clean(params.hreflang, 40), href: linkAddress(target, finalUrl), from: 'header', inHead: true });
     }
   }
   return { canonicals, hreflang };
@@ -168,6 +176,31 @@ function noindexOf({ metaRobots = [], robotsHeader = [] }) {
 }
 
 // ─── The DOM ────────────────────────────────────────────────────────────────
+
+/**
+ * HTML as a tree. For each tag the parser walks through the tags that are
+ * still open, so its time is about the sum of those: 100,000 nested tags take
+ * minutes. An honest page with 150,000 tags, all 200 deep, is at 30 million.
+ * Past PARSE_WORK (about a second) this throws. It counts the parser's own
+ * list of open tags, so a page that only forgets its closing tags is fine.
+ */
+function loadHtml(html) {
+  let open = 0;
+  let work = 0;
+  adapter.onItemPush = () => {
+    open += 1;
+    work += open;
+    if (work > MAX.PARSE_WORK) throw new Error('too much nesting');
+  };
+  adapter.onItemPop = () => { open -= 1; };
+  try {
+    // <noscript> stays plain text: it is not what the page shows (lazy images are in there twice).
+    return cheerio.load(html, { scriptingEnabled: true });
+  } finally {
+    delete adapter.onItemPush;
+    delete adapter.onItemPop;
+  }
+}
 
 const attr = (el, name) => (el.attribs && el.attribs[name] !== undefined ? el.attribs[name] : null);
 const isTag = (n) => n.type === 'tag' || n.type === 'script' || n.type === 'style';
@@ -420,8 +453,7 @@ function parsePage({ bytes, contentType = '', finalUrl, linkHeader = '', want = 
     return { isHtml: false, ...emptyFacts(), ...fromHeader, ...(headOnly ? {} : emptyParts(want)) };
   }
   const html = decodeHtml(bytes, contentType);
-  // <noscript> stays plain text: it is not what the page shows (lazy images are in there twice).
-  const $ = cheerio.load(html, { scriptingEnabled: true });
+  const $ = loadHtml(html);
   // Declarative shadow DOM is on the page without JavaScript, so its content stays. Inner ones first.
   for (const t of $('template[shadowrootmode]').get().reverse()) {
     if (/^(?:open|closed)$/i.test(attr(t, 'shadowrootmode'))) $(t).replaceWith($(t).contents().contents());
@@ -437,7 +469,8 @@ function parsePage({ bytes, contentType = '', finalUrl, linkHeader = '', want = 
   const meta = (key) => metaValues(key).find(Boolean) || null;
 
   const baseHref = $('base[href]').toArray().filter(inHtml)[0];
-  const base = (baseHref && absolute(attr(baseHref, 'href'), finalUrl)) || finalUrl;
+  // Every relative address of the page starts with it, so a very long one would multiply the page.
+  const base = (baseHref && attr(baseHref, 'href').length <= MAX.BASE && absolute(attr(baseHref, 'href'), finalUrl)) || finalUrl;
 
   const metaRobots = metas
     .map((m) => ({ name: clean(attr(m, 'name'), 60).toLowerCase(), content: clean(attr(m, 'content'), 300) }))
@@ -449,7 +482,7 @@ function parsePage({ bytes, contentType = '', finalUrl, linkHeader = '', want = 
   const canonicals = links
     .filter((l) => relOf(l).includes('canonical') && attr(l, 'href') !== null)
     .slice(0, MAX.TAGS)
-    .map((l) => ({ href: attr(l, 'href').trim() ? absolute(attr(l, 'href'), base, { keepHash: true }) : '', raw: clean(attr(l, 'href')), from: 'html', inHead: inHead(l) }))
+    .map((l) => ({ href: attr(l, 'href').trim() ? linkAddress(attr(l, 'href'), base) : '', raw: clean(attr(l, 'href')), from: 'html', inHead: inHead(l) }))
     .concat(fromHeader.canonicals);
 
   if (headOnly) return { isHtml: true, metaRobots, canonicals };
@@ -457,7 +490,7 @@ function parsePage({ bytes, contentType = '', finalUrl, linkHeader = '', want = 
   const hreflang = links
     .filter((l) => relOf(l).includes('alternate') && attr(l, 'hreflang') !== null)
     .slice(0, MAX.HREFLANG)
-    .map((l) => ({ lang: clean(attr(l, 'hreflang'), 40), href: attr(l, 'href') ? absolute(attr(l, 'href'), base, { keepHash: true }) : '', from: 'html', inHead: inHead(l) }))
+    .map((l) => ({ lang: clean(attr(l, 'hreflang'), 40), href: attr(l, 'href') ? linkAddress(attr(l, 'href'), base) : '', from: 'html', inHead: inHead(l) }))
     .concat(fromHeader.hreflang);
 
   const og = {};

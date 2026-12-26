@@ -27,8 +27,11 @@
  *      'signup' -> let the request through with an error log (signup still
  *                  needs the emailed code or Google, and an outage at
  *                  Cloudflare must not close signups);
- *      'tool'   -> 503 TURNSTILE_UNAVAILABLE (the paid public tools fail
- *                  closed: they spend vendor money for anonymous visitors).
+ *      'tool'   -> 503 TURNSTILE_UNAVAILABLE (fails closed).
+ *
+ * No route uses mode 'tool' any more: it guarded the free tools that spent
+ * vendor money for anonymous visitors, and those are gone (2026-12-26). It
+ * stays for the day a public endpoint costs money again.
  *
  * `hostname` is not checked: the site key's hostname list in the Cloudflare
  * dashboard already limits where a token can be solved, and a second list
@@ -103,8 +106,8 @@ let warnedTestSecret = false;
 /**
  * Security review: one of Cloudflare's dummy TEST secrets in production
  * (copied from staging). It accepts any token, the public dummy one too, so
- * the bot gate would be off for signup and the paid tools with no log line.
- * Treated as not configured there (tools paused, signup logged), logged once
+ * the bot gate would be off for signup with no log line.
+ * Treated as not configured there (signup logged), logged once
  * and shown on /health (turnstileTestSecretInProduction).
  */
 function testSecretInProduction() {
@@ -118,7 +121,7 @@ function isTurnstileConfigured() {
     if (!warnedTestSecret) {
       warnedTestSecret = true;
       console.error('[turnstile] TURNSTILE_SECRET_KEY is a Cloudflare TEST secret in production: treated as '
-        + 'not configured (paid free tools paused, signup without the bot check). Set the real secret.');
+        + 'not configured (signup without the bot check). Set the real secret.');
     }
     return false;
   }

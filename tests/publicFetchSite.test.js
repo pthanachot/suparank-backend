@@ -9,6 +9,7 @@ const { createPublicWeb } = require('./helpers/publicWeb');
 const publicFetch = require('../src/services/publicFetch');
 const robots = require('../src/services/publicFetch/robots');
 const sitemap = require('../src/services/publicFetch/sitemap');
+const { TEXT } = require('../src/services/publicFetch/errors');
 
 const { parseRobots, decide, botRules, sitemapLines } = robots;
 const web = createPublicWeb();
@@ -100,6 +101,9 @@ describe('obeyRobots', () => {
   it('a server error on robots.txt means stay away, a missing site is still DNS', async () => {
     web.page('down.test', '/robots.txt', { status: 503 }).page('down.test', '/', ok);
     assert.deepEqual(await check(['http://down.test/', 'http://nowhere.test/']), ['ROBOTS', 'DNS']);
+    web.page('silent.test', '/robots.txt', (req) => req.socket.destroy()).page('silent.test', '/', ok);
+    const { results } = await publicFetch.readStatuses(['http://down.test/', 'http://silent.test/'], { obeyRobots: true });
+    assert.deepEqual(results.map((r) => r.error.message), [TEXT.ROBOTS_DOWN, TEXT.ROBOTS_SILENT]);
   });
 });
 
@@ -120,6 +124,11 @@ describe('/site', () => {
       { url: 'https://www.site.test/gone.xml', from: 'robots', status: 404, ok: false },
       { url: 'https://www.site.test/page.xml', from: 'robots', status: 200, ok: false },
     ]);
+  });
+  it('a robots.txt that we had no time for is our problem, not a site that is closed for all bots', async () => {
+    web.page('site.test', '/', { body: 'home' }).page('site.test', '/robots.txt', () => {});
+    const { facts, notStarted } = await publicFetch.readSite('http://site.test', { deadlineMs: 200 });
+    assert.deepEqual([facts.error, facts.robots.bots, notStarted], [{ code: 'TIMEOUT', message: TEXT.CUT_SHORT }, {}, false]);
   });
   it('guesses the usual names only when robots.txt lists none, and counts one file once', async () => {
     web.page('site.test', '/', { body: 'home' }).page('site.test', '/robots.txt', { status: 404 });
@@ -163,6 +172,11 @@ describe('sitemaps', () => {
       { loc: 'https://site.test/a?x=1&y=2', lastmod: '2026-01-02' }, { loc: 'https://site.test/b?x=1&y=2', lastmod: '2026-01-02T10:00:00+01:00' },
       { loc: 'https://site.test/c', alternates: [{ lang: 'de', href: 'https://site.test/de?a=1&b=2' }] },
     ]);
+  });
+  it('leaves out a language link that is too long, because half an address is a wrong address', async () => {
+    const link = (lang, href) => `<xhtml:link rel="alternate" hreflang="${lang}" href="${href}"/>`;
+    const f = await read(urls(loc('/c', link('de', `https://site.test/${'x'.repeat(2100)}`) + link('fr', 'https://site.test/fr'))));
+    assert.deepEqual(f.entries, [{ loc: 'https://site.test/c', alternates: [{ lang: 'fr', href: 'https://site.test/fr' }] }]);
   });
   it('index, any prefix, gz by file and by header, text list, RSS and Atom', async () => {
     const index = await read(`<sm:sitemapindex xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9"><sm:sitemap><sm:loc>https://site.test/1.xml</sm:loc><sm:lastmod>2026-01-01</sm:lastmod></sm:sitemap></sm:sitemapindex>`);

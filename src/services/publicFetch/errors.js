@@ -27,7 +27,14 @@ const TEXT = Object.freeze({
   PRIVATE_REDIRECT: 'This address redirects to a place that is not a public website.',
   BAD_REDIRECT: 'This address redirects to something that is not a web address.',
   NOT_STARTED: 'We ran out of time before we could open this one. Try it again.',
+  CUT_SHORT: 'We ran out of time while this one was still loading. Try it again.',
   ROBOTS_DOWN: 'The robots.txt of this site answers with a server error. Crawlers must stay away until that is fixed.',
+  ROBOTS_SILENT: 'The robots.txt of this site did not answer. Crawlers must stay away until it does.',
+  BUSY: 'We are very busy right now. Try this one again in a minute.',
+  NAME_SERVER: 'The name server of this website did not answer. Try it again in a minute.',
+  YOUR_SHARE_TODAY: 'You checked this website very often today, so we give it a rest. Try again tomorrow.',
+  ENOUGH_TODAY: 'Many people checked this website today, so we give it a rest. Try again tomorrow.',
+  NOT_ALLOWED: 'The owner of this website asked us not to open it.',
 });
 
 class PublicFetchError extends Error {
@@ -59,6 +66,7 @@ function toFetchError(err) {
   const code = String((err && err.code) || '');
   const message = String((err && err.message) || '');
   if (code === 'SSRF_BLOCKED') return new PublicFetchError('PRIVATE');
+  if (code === 'SSRF_DNS' && message.includes('timed out')) return new PublicFetchError('DNS', TEXT.NAME_SERVER);
   if (code === 'SSRF_DNS' || code === 'ENOTFOUND' || code === 'EAI_AGAIN') return new PublicFetchError('DNS');
   if ((err && (err.name === 'AbortError' || err.name === 'TimeoutError')) || /^(ETIMEDOUT|ESOCKETTIMEDOUT|ABORT_ERR)$/.test(code)) return new PublicFetchError('TIMEOUT');
   if (code === 'ECONNREFUSED') return new PublicFetchError('REFUSED');

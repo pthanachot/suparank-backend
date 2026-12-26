@@ -48,6 +48,7 @@
 
 const jwt = require('jsonwebtoken');
 const rateLimit = require('express-rate-limit');
+const { visitorKey } = require('../utils/visitorKey');
 
 const PROD = process.env.NODE_ENV === 'production';
 // THE NUMBERS, in one place (QA R12). Each is "requests per window".
@@ -359,19 +360,20 @@ const PUBLIC_FETCH_MAX = PROD ? 240 : 5000;
 const PUBLIC_FETCH_WINDOW_MS = 60 * 1000;
 
 /**
- * Own per-IP limiter for the free page checks (POST /api/public/tools/pages,
- * /status, /site, /sitemap). The browser drives a crawl in many short calls,
- * so one honest visitor passes the anonymous 60 a minute, and would then find
- * the login page rate limited too. The daily fetch units and the calls in
- * flight are the real bound (middleware/publicFetchGuard). This only caps a
- * flood of calls that cost no unit.
+ * Own limiter per visitor (utils/visitorKey: an IPv6 /64 is one) for the free
+ * page checks (POST /api/public/tools/pages, /status, /site, /sitemap). The
+ * browser drives a crawl in many short calls, so one honest visitor passes the
+ * anonymous 60 a minute, and would then find the login page rate limited too.
+ * The daily fetch units and the calls in flight are the real bound
+ * (middleware/publicFetchGuard). This caps a flood of calls that cost no unit,
+ * broken bodies included: it runs before the body is read.
  */
 function buildPublicFetchLimiter({ max = PUBLIC_FETCH_MAX, windowMs = PUBLIC_FETCH_WINDOW_MS } = {}) {
   return rateLimit({
     windowMs,
     max,
     keyGenerator: (req) => {
-      const key = `pfetch:${req.ip || req.socket?.remoteAddress || 'unknown'}`;
+      const key = `pfetch:${visitorKey(req.ip || req.socket?.remoteAddress)}`;
       req._rateLimitKey = key;
       return key;
     },

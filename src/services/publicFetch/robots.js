@@ -2,25 +2,35 @@
 
 /**
  * robots.txt for the free tools (RFC 9309), on top of the parser and the
- * linear pattern matcher that AI Visits already uses (aiVisits/access).
+ * linear pattern matcher that AI Visits uses too (services/robotsTxt).
  *
  *   botRules(text, status)      one BotRule per known bot, for the home page
  *   decide(groups, token, path) which rule decides one path
+ *   readFile(file, origin, o)   the bot rules and the sitemaps of a fetched file
  *   assertAllowed(url, signal)  throws ROBOTS for a page our crawler must skip
  *
  * A bot follows the groups that name its token exactly (all of them together
  * when a file repeats the token), else the "*" groups. The longest matching
  * rule wins and Allow wins a tie. A 4xx answer allows everything. A 5xx answer
  * or no answer blocks everything.
+ *
+ * A file may be 500 KB, and it comes from a stranger. Only small amounts of
+ * work are done on the app's own thread (ON_THIS_THREAD), the rest in a worker.
  */
-const { parseRobots, patternMatches } = require('../aiVisits/access');
-const { fetchUrl } = require('./fetcher');
+const { parseRobots, patternMatches } = require('../robotsTxt');
+const { fetchUrl, timer } = require('./fetcher');
+const { runInWorker } = require('./parserPool');
 const { PublicFetchError, TEXT } = require('./errors');
 
 const MAX_ROBOTS_BYTES = 500 * 1024; // Google reads the first 500 KiB
 const CACHE_MS = 10 * 60 * 1000;
 const CACHE_MS_FAILED = 60 * 1000;
 const CACHE_MAX = 500;
+const CACHE_MAX_CHARS = 20 * 1024 * 1024; // all cached rules together
+const MAX_OUR_RULES = 10_000; // far above any honest file
+const FETCH_WAIT_MS = 20_000;
+// At most a few milliseconds each. A normal file has 2 KB.
+const ON_THIS_THREAD = Object.freeze({ FILE_CHARS: 16 * 1024, RULES_TIMES_PATH: 2_000_000 });
 const OUR_TOKEN = 'suparankbot';
 
 const BOT_TOKENS = Object.freeze([
@@ -44,33 +54,39 @@ function normalizePath(path) {
 /** A rule's path in that spelling. "*" and a "$" at the end are the wildcards, any other "$" is a letter. */
 const patternOf = (rule) => normalizePath(rule.path).replace(/\$(?!$)/g, '%24');
 
+/** The groups a bot follows, as they are: two bots with the same ones share one evaluation. */
 function groupsFor(groups, token) {
   for (const t of [token, ...(FALLBACK_TOKENS[token] || [])]) {
     const own = groups.filter((g) => g.agents.includes(t));
-    if (own.length) return { group: t, rules: own.flatMap((g) => g.rules) };
+    if (own.length) return { group: t, own };
   }
   const any = groups.filter((g) => g.agents.includes('*'));
-  return any.length ? { group: '*', rules: any.flatMap((g) => g.rules) } : { group: null, rules: [] };
+  return { group: any.length ? '*' : null, own: any };
 }
 
-function decideRules(rules, path) {
-  // A real * or $ in the address is what %2A and %24 in a rule mean (RFC 9309 2.2.3).
-  const target = normalizePath(path).replace(/\*/g, '%2A').replace(/\$/g, '%24');
+/** The rules of these groups with their patterns. "Disallow:" with nothing after it changes nothing. */
+const compile = (own) => own.flatMap((g) => g.rules).filter((r) => r.path).map((r) => ({ allow: r.allow, path: r.path, pattern: patternOf(r) }));
+
+/** A real * or $ in the address is what %2A and %24 in a rule mean (RFC 9309 2.2.3). */
+const targetOf = (path) => normalizePath(path).replace(/\*/g, '%2A').replace(/\$/g, '%24');
+
+/** The rule that wins for one address, or null. */
+function decideRules(rules, target) {
   let best = null;
   for (const r of rules) {
-    if (!r.path) continue; // "Disallow:" with nothing after it changes nothing
-    const pattern = patternOf(r);
-    if (best && (pattern.length < best.len || (pattern.length === best.len && (best.allow || !r.allow)))) continue;
-    if (patternMatches(pattern, target)) best = { len: pattern.length, allow: r.allow, text: `${r.allow ? 'Allow' : 'Disallow'}: ${r.path}` };
+    const len = r.pattern.length;
+    if (best && (len < best.pattern.length || (len === best.pattern.length && (best.allow || !r.allow)))) continue;
+    if (patternMatches(r.pattern, target)) best = r;
   }
   return best;
 }
+const ruleText = (r) => (r ? `${r.allow ? 'Allow' : 'Disallow'}: ${r.path}`.slice(0, 300) : null);
 
 /** @returns {{ allowed: boolean, group: string|null, rule: string|null }} */
 function decide(groups, token, path) {
-  const { group, rules } = groupsFor(groups, token);
-  const best = decideRules(rules, path);
-  return { allowed: best ? best.allow : true, group, rule: best ? best.text.slice(0, 300) : null };
+  const { group, own } = groupsFor(groups, token);
+  const best = decideRules(compile(own), targetOf(path));
+  return { allowed: best ? best.allow : true, group, rule: ruleText(best) };
 }
 
 /** Is robots.txt with this answer a rule file, "no rules", or "stay away"? 0 = nothing answered. */
@@ -82,25 +98,28 @@ function robotsState(status) {
 
 /** Does a Disallow close at least one path? Not one without a slash in front, and not one with its own twin among the Allow lines. */
 function closesSomething(rules) {
-  const opened = new Set(rules.filter((r) => r.allow).map(patternOf));
-  return rules.some((r) => !r.allow && /^[/*]/.test(r.path) && !opened.has(patternOf(r)));
+  const opened = new Set(rules.filter((r) => r.allow).map((r) => r.pattern));
+  return rules.some((r) => !r.allow && /^[/*]/.test(r.path) && !opened.has(r.pattern));
 }
 
 function botRules(text, status) {
   const state = robotsState(status);
   const groups = state === 'rules' ? parseRobots(text) : [];
-  const memo = new Map(); // most bots share the "*" group: read it once
+  const place = new Map(groups.map((g, i) => [g, i]));
+  const memo = new Map(); // bots that follow the same groups, by those groups: read them once
   const out = {};
   for (const token of BOT_TOKENS) {
     if (state === 'closed') { out[token] = { allowed: false, partial: false, group: null, rule: null }; continue; }
-    const { group, rules } = groupsFor(groups, token);
-    const key = String(group);
+    const { group, own } = groupsFor(groups, token);
+    const key = own.map((g) => place.get(g)).join();
     if (!memo.has(key)) {
+      const rules = compile(own);
       const best = decideRules(rules, '/');
       const allowed = best ? best.allow : true;
-      memo.set(key, { allowed, partial: allowed && closesSomething(rules), group, rule: best ? best.text.slice(0, 300) : null });
+      memo.set(key, { allowed, partial: allowed && closesSomething(rules), rule: ruleText(best) });
     }
-    out[token] = { ...memo.get(key) };
+    const { allowed, partial, rule } = memo.get(key);
+    out[token] = { allowed, partial, group, rule };
   }
   return out;
 }
@@ -121,10 +140,32 @@ function sitemapLines(text, baseUrl) {
   return out;
 }
 
+const readRules = (text, status, origin) => ({ bots: botRules(text, status), sitemaps: sitemapLines(text, origin) });
+
+/** What /site shows of a fetched robots.txt. Rejects when the file is too much work. */
+async function readFile({ text, status }, origin, { signal = null, visitor = '' } = {}) {
+  if (text.length <= ON_THIS_THREAD.FILE_CHARS) return readRules(text, status, origin);
+  return runInWorker('robotsFile', { text, status, origin }, { signal, visitor, bytes: text.length });
+}
+
+/**
+ * The rules our own crawler follows, one per line: "+" allows, "-" does not,
+ * then the pattern. One plain text, so the cache knows what it costs and holds
+ * nothing of the rest of the file.
+ */
+const ourRules = (text) => compile(groupsFor(parseRobots(text), OUR_TOKEN).own).slice(0, MAX_OUR_RULES).map((r) => (r.allow ? '+' : '-') + r.pattern).join('\n');
+
+/** May our crawler open this path? `rules` is what ourRules gave. */
+function allows(rules, path) {
+  if (!rules) return true;
+  const best = decideRules(rules.split('\n').map((line) => ({ allow: line[0] === '+', pattern: line.slice(1) })), targetOf(path));
+  return best ? best.allow : true;
+}
+
 /** GET <origin>/robots.txt. Never throws. */
-async function fetchRobots(origin, { signal = null, timeoutMs = 8000 } = {}) {
+async function fetchRobots(origin, { signal = null, timeoutMs = 8000, visitor = '', budget = null } = {}) {
   const url = `${origin}/robots.txt`;
-  const res = await fetchUrl(url, { accept: 'text/plain,*/*;q=0.8', maxBytes: MAX_ROBOTS_BYTES, maxRedirects: 5, timeoutMs, signal });
+  const res = await fetchUrl(url, { accept: 'text/plain,*/*;q=0.8', maxBytes: MAX_ROBOTS_BYTES, maxRedirects: 5, timeoutMs, signal, visitor, budget });
   // More than five redirects counts as "no robots.txt" (RFC 9309 2.3.1.2).
   const lost = res.error && res.error.code === 'TOO_MANY_REDIRECTS';
   return {
@@ -135,26 +176,59 @@ async function fetchRobots(origin, { signal = null, timeoutMs = 8000 } = {}) {
   };
 }
 
-const cache = new Map(); // origin -> { until, answer: Promise }
+/** We ran out of time or room, maybe after a first redirect. That says nothing about the site. */
+const isOurs = (error) => !!error && (error.notStarted || [TEXT.NOT_STARTED, TEXT.CUT_SHORT, TEXT.ENOUGH_TODAY, TEXT.YOUR_SHARE_TODAY].includes(error.message));
 
-function cachedRobots(origin) {
+const cache = new Map(); // origin -> { until, answer: Promise, chars }
+let cachedChars = 0;
+
+function forget(origin) {
+  const entry = cache.get(origin);
+  if (!entry) return;
+  cachedChars -= entry.chars;
+  cache.delete(origin);
+}
+
+async function loadRobots(origin, visitor) {
+  // Shared by every request that waits for it, so it runs on its own clock.
+  const clock = timer(FETCH_WAIT_MS);
+  try {
+    const { status, text, error } = await fetchRobots(origin, { signal: clock.signal, visitor });
+    const state = robotsState(status);
+    if (state !== 'rules' || !text) return { state, rules: '', error };
+    if (text.length <= ON_THIS_THREAD.FILE_CHARS) return { state, rules: ourRules(text), error };
+    return { state, ...(await runInWorker('ourRules', { text }, { signal: clock.signal, visitor, bytes: text.length })), error };
+  } catch (error) {
+    return { state: 'unread', rules: '', error }; // the worker could not read the file
+  } finally {
+    clock.stop();
+  }
+}
+
+function cachedRobots(origin, visitor) {
   const now = Date.now();
   const hit = cache.get(origin);
   if (hit && hit.until > now) return hit.answer;
-  if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
-  // Shared by every request that waits for it, so it runs on its own clock.
-  const entry = { until: now + CACHE_MS, answer: null };
-  entry.answer = fetchRobots(origin).then(({ status, text, error }) => {
-    if (error || robotsState(status) === 'closed') entry.until = Date.now() + CACHE_MS_FAILED;
-    return { state: robotsState(status), groups: parseRobots(text), error };
+  forget(origin);
+  const entry = { until: now + CACHE_MS, answer: null, chars: origin.length };
+  entry.answer = loadRobots(origin, visitor).then((answer) => {
+    if (answer.error || answer.state === 'closed') entry.until = Date.now() + CACHE_MS_FAILED;
+    if (cache.get(origin) !== entry) return answer;
+    // It failed because of us, not because of the site: the next call may try again.
+    if (answer.state === 'unread' || isOurs(answer.error)) { forget(origin); return answer; }
+    entry.chars += answer.rules.length;
+    cachedChars += answer.rules.length;
+    while (cachedChars > CACHE_MAX_CHARS) forget(cache.keys().next().value);
+    return answer;
   });
-  cache.delete(origin);
   cache.set(origin, entry);
+  cachedChars += entry.chars;
+  while (cache.size > CACHE_MAX) forget(cache.keys().next().value);
   return entry.answer;
 }
 
 /** Resolves when our crawler may open `url`, else throws. */
-async function assertAllowed(url, signal) {
+async function assertAllowed(url, signal, visitor = '') {
   if (url.pathname === '/robots.txt') return;
   let onAbort;
   const gaveUp = new Promise((resolve, reject) => {
@@ -162,18 +236,25 @@ async function assertAllowed(url, signal) {
     if (signal.aborted) onAbort();
     else signal.addEventListener('abort', onAbort, { once: true });
   });
+  const path = `${url.pathname}${url.search}`;
   let robots;
+  let allowed;
   try {
-    robots = await Promise.race([cachedRobots(url.origin), gaveUp]);
+    robots = await Promise.race([cachedRobots(url.origin, visitor), gaveUp]);
+    const { rules } = robots;
+    allowed = rules.length * path.length <= ON_THIS_THREAD.RULES_TIMES_PATH
+      ? allows(rules, path)
+      : (await Promise.race([runInWorker('allows', { rules, path }, { signal, visitor, bytes: rules.length }), gaveUp])).allowed;
   } finally {
     signal.removeEventListener('abort', onAbort);
   }
-  // The site itself is unreachable: say that, not "blocked by robots.txt".
-  if (robots.error && ['DNS', 'PRIVATE', 'REFUSED', 'TLS', 'BAD_URL'].includes(robots.error.code)) {
-    throw new PublicFetchError(robots.error.code, robots.error.message);
+  const { error, state } = robots;
+  // The site itself is unreachable, or we did not get to it: say that, not "blocked by robots.txt".
+  if (error && (state === 'unread' || isOurs(error) || ['DNS', 'PRIVATE', 'REFUSED', 'TLS', 'BAD_URL'].includes(error.code))) {
+    throw new PublicFetchError(error.code, error.message, { notStarted: error.notStarted });
   }
-  if (robots.state === 'closed') throw new PublicFetchError('ROBOTS', TEXT.ROBOTS_DOWN);
-  if (!decide(robots.groups, OUR_TOKEN, `${url.pathname}${url.search}`).allowed) throw new PublicFetchError('ROBOTS');
+  if (state === 'closed') throw new PublicFetchError('ROBOTS', error ? TEXT.ROBOTS_SILENT : TEXT.ROBOTS_DOWN);
+  if (!allowed) throw new PublicFetchError('ROBOTS');
 }
 
 module.exports = {
@@ -183,7 +264,14 @@ module.exports = {
   decide,
   botRules,
   sitemapLines,
+  readRules,
+  readFile,
+  ourRules,
+  allows,
   fetchRobots,
+  isOurs,
   assertAllowed,
-  _resetCache: () => cache.clear(),
+  CACHE_MAX_CHARS,
+  _resetCache: () => { cache.clear(); cachedChars = 0; },
+  _cached: () => ({ files: cache.size, chars: cachedChars }),
 };

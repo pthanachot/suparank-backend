@@ -12,8 +12,10 @@
  * Nothing here throws for a page that fails: the failure is in its `error`.
  * Every call ends within CALL_DEADLINE_MS. URLs that did not finish by then
  * get a TIMEOUT error. `unused` says how many URLs never left our server, so
- * the caller can give their units back.
+ * the caller can give their units back. `visitor` (all four): who asked, so
+ * that slots and parse workers are shared fairly.
  */
+const net = require('net');
 const { fetchUrl, checkUrl, timer, decodeHeader, LIMITS } = require('./fetcher');
 const { AGENT_IDS } = require('./agents');
 const { PublicFetchError, MESSAGES } = require('./errors');
@@ -21,14 +23,16 @@ const { emptyFacts, emptyParts, linkHeaderFacts, noindexOf } = require('./parseP
 const { parseInWorker } = require('./parserPool');
 const robots = require('./robots');
 const sitemap = require('./sitemap');
-const { detectBotProtection } = require('../sitemapCrawlerService')._internals;
+const { detectBotProtection } = require('../botProtection');
 
 const PAGE_PARTS = Object.freeze(['headings', 'links', 'text', 'jsonld', 'images']);
 const SHOWN_HEADERS = ['x-robots-tag', 'link', 'content-language', 'last-modified', 'cache-control', 'content-type', 'server'];
 const STATUS_BODY_BYTES = 1024 * 1024;
 const PARSE_SAFETY_MS = 1000;
 const GUESSED_SITEMAPS = ['/sitemap.xml', '/sitemap_index.xml', '/wp-sitemap.xml', '/sitemap-index.xml', '/sitemap.xml.gz'];
-const MAX_SITEMAP_CHECKS = 20;
+const MAX_SITEMAP_CHECKS = 5;
+const SITE_REQUESTS = 40; // redirects included. An honest site needs about 15.
+const CALL_FACTS_CHARS = 12_000_000; // all pages of one call together. Ten honest pages are far below 5 million.
 
 /** Each X-Robots-Tag header by itself: a bot name in one says nothing about the next. */
 const robotsLines = (res) => [].concat(res.headersDistinct['x-robots-tag'] || res.headers['x-robots-tag'] || []);
@@ -55,19 +59,18 @@ function isBlocked(res) {
   return !!detectBotProtection(res.status, { get: (k) => res.headers[k] }, res.body.subarray(0, 30_000).toString('utf8'));
 }
 
-/** Runs `parse` in the worker, but never past the call's deadline. */
-async function parseBefore(signal, input) {
-  let onAbort;
-  const late = new Promise((resolve, reject) => {
-    // The download may finish right at the deadline: the page still gets a moment to be read.
-    onAbort = () => setTimeout(() => reject(new PublicFetchError('TIMEOUT')), PARSE_SAFETY_MS).unref();
-    if (signal.aborted) onAbort();
-    else signal.addEventListener('abort', onAbort, { once: true });
-  });
-  late.catch(() => {});
+/** Reads the page in the worker, but never past the call's deadline: then the worker drops it too. */
+async function parseBefore(signal, input, { visitor, room }) {
+  const late = new AbortController();
+  let timeout;
+  // The download may finish right at the deadline: the page still gets a moment to be read.
+  const onAbort = () => { timeout = setTimeout(() => late.abort(), PARSE_SAFETY_MS); };
+  if (signal.aborted) onAbort();
+  else signal.addEventListener('abort', onAbort, { once: true });
   try {
-    return await Promise.race([parseInWorker(input), late]);
+    return await parseInWorker(input, { signal: late.signal, visitor, room });
   } finally {
+    clearTimeout(timeout);
     signal.removeEventListener('abort', onAbort);
   }
 }
@@ -78,12 +81,13 @@ const answeredStatus = (res) => {
   return last && last.location === null ? res.status : 0;
 };
 
-async function readOne(url, { as, want = [], obeyRobots, signal, headOnly = false }) {
+async function readOne(url, { as, want = [], obeyRobots, signal, visitor, room, headOnly = false }) {
   const res = await fetchUrl(url, {
     as,
     signal,
+    visitor,
     maxBytes: headOnly ? STATUS_BODY_BYTES : LIMITS.MAX_BODY_BYTES,
-    beforeHop: obeyRobots ? robots.assertAllowed : null,
+    beforeHop: obeyRobots ? (hop, hopSignal) => robots.assertAllowed(hop, hopSignal, visitor) : null,
     // A PDF or an image: its status and headers are all we need.
     wantBody: ({ contentType }) => !/^\s*(?:image|audio|video|font)\/|^\s*application\/(?:pdf|zip|gzip|x-gzip|msword|vnd\.)/i.test(contentType),
   });
@@ -101,7 +105,7 @@ async function readOne(url, { as, want = [], obeyRobots, signal, headOnly = fals
     try {
       facts = await parseBefore(signal, {
         bytes: res.body, contentType: res.contentType, finalUrl: res.finalUrl, linkHeader: linkHeaderOf(res), want, headOnly,
-      });
+      }, { visitor, room });
       if (!facts.isHtml) base.error = new PublicFetchError('NOT_HTML');
     } catch (err) {
       base.error = err instanceof PublicFetchError ? err : new PublicFetchError('NETWORK');
@@ -132,8 +136,8 @@ async function readPage(url, opts) {
 /** The canonical a crawler would use: the first usable one. */
 const firstCanonical = (list) => (list.find((c) => c.href && c.inHead) || {}).href || null;
 
-async function readStatus(url, { obeyRobots, signal }) {
-  const { res, base, facts } = await readOne(url, { obeyRobots, signal, headOnly: true });
+async function readStatus(url, opts) {
+  const { res, base, facts } = await readOne(url, { ...opts, headOnly: true });
   // A block page says noindex about itself, not about the page behind it.
   const known = !res.error && !base.blocked;
   const noindexFrom = !known ? null : noindexOf({ metaRobots: facts ? facts.metaRobots || [] : [], robotsHeader: robotsLines(res) });
@@ -148,10 +152,11 @@ async function readStatus(url, { obeyRobots, signal }) {
   };
 }
 
-async function readMany(urls, read, { deadlineMs = LIMITS.CALL_DEADLINE_MS, signal: parent } = {}) {
+async function readMany(urls, read, { deadlineMs = LIMITS.CALL_DEADLINE_MS, signal: parent, visitor = '' } = {}) {
   const clock = timer(deadlineMs, parent);
+  const call = { signal: clock.signal, visitor, room: { left: CALL_FACTS_CHARS } };
   try {
-    const answers = await Promise.all(urls.map((u) => read(u, clock.signal)));
+    const answers = await Promise.all(urls.map((u) => read(u, call)));
     return { results: answers.map((a) => a.page), unused: answers.filter((a) => a.notStarted).length };
   } finally {
     clock.stop();
@@ -159,10 +164,10 @@ async function readMany(urls, read, { deadlineMs = LIMITS.CALL_DEADLINE_MS, sign
 }
 
 const readPages = (urls, { as = 'bot', want = [], obeyRobots = false, ...call } = {}) =>
-  readMany(urls, (u, signal) => readPage(u, { as, want, obeyRobots, signal }), call);
+  readMany(urls, (u, own) => readPage(u, { as, want, obeyRobots, ...own }), call);
 
 const readStatuses = (urls, { obeyRobots = false, ...call } = {}) =>
-  readMany(urls, (u, signal) => readStatus(u, { obeyRobots, signal }), call);
+  readMany(urls, (u, own) => readStatus(u, { obeyRobots, ...own }), call);
 
 // ─── One site ───────────────────────────────────────────────────────────────
 
@@ -177,21 +182,34 @@ function homeUrl(site) {
   }
 }
 
-async function checkSitemap(url, signal) {
+/**
+ * Do two hosts belong to one owner, as far as their names say? The last two
+ * labels must be the same, or three for names like example.co.uk.
+ */
+function sameSite(a, b) {
+  const owner = (host) => {
+    const labels = host.toLowerCase().replace(/\.$/, '').split('.');
+    const country = labels.length > 2 && labels[labels.length - 1].length === 2 && /^(?:com?|net|org|gov|edu|ac|or|ne|go|gob|gouv|mil|sch|nom|ltd|plc|me|web|in|biz|info)$/.test(labels[labels.length - 2]);
+    return net.isIP(host) ? host : labels.slice(country ? -3 : -2).join('.');
+  };
+  return owner(a) === owner(b);
+}
+
+async function checkSitemap(url, call) {
   const res = await fetchUrl(url, {
+    ...call,
     accept: 'application/xml,text/xml,*/*;q=0.8',
     maxBytes: 64 * 1024,
     timeoutMs: 10_000,
-    signal,
     bodyOptions: () => ({ sniffGzip: true, keepPartial: true }),
   });
   const status = answeredStatus(res);
   return { status, finalUrl: res.finalUrl, ok: status >= 200 && status < 300 && !isBlocked(res) && sitemap.looksLikeSitemap(res.body) };
 }
 
-async function readLlms(origin, signal) {
+async function readLlms(origin, call) {
   const url = `${origin}/llms.txt`;
-  const res = await fetchUrl(url, { accept: 'text/plain,text/markdown,*/*;q=0.8', maxBytes: 512 * 1024, timeoutMs: 8000, signal });
+  const res = await fetchUrl(url, { accept: 'text/plain,text/markdown,*/*;q=0.8', maxBytes: 512 * 1024, timeoutMs: 8000, ...call });
   const status = answeredStatus(res);
   const text = res.body.toString('utf8').replace(/^\ufeff/, '');
   // Many sites answer every unknown address with a web page and status 200.
@@ -200,20 +218,20 @@ async function readLlms(origin, signal) {
   return { url, status, present, bytes: present ? res.bytes : 0, preview: present ? text.slice(0, 4000) : '' };
 }
 
-async function readSite(site, { deadlineMs = LIMITS.CALL_DEADLINE_MS, signal: parent } = {}) {
+async function readSite(site, { deadlineMs = LIMITS.CALL_DEADLINE_MS, signal: parent, visitor = '' } = {}) {
   const input = String(site || '').trim();
   const empty = {
     site: input.slice(0, 300), origin: '', homeStatus: 0, error: null,
     robots: { url: '', status: 0, text: '', sitemaps: [], bots: {} },
     llmsTxt: { url: '', status: 0, present: false, bytes: 0, preview: '' },
-    sitemaps: [],
+    sitemaps: [], sitemapsNotChecked: [],
   };
   const start = homeUrl(input);
   if (!start) return { facts: { ...empty, error: { code: 'BAD_URL', message: MESSAGES.BAD_URL } }, notStarted: true };
   const clock = timer(deadlineMs, parent);
-  const { signal } = clock;
+  const call = { signal: clock.signal, visitor, budget: { left: SITE_REQUESTS } };
   try {
-    const open = (url) => fetchUrl(url, { signal, wantBody: () => false });
+    const open = (url) => fetchUrl(url, { ...call, wantBody: () => false });
     let home = await open(start);
     // The visitor typed a name, not a scheme: a site without https still counts.
     if (home.error && !home.hops.length && start.startsWith('https:') && ['REFUSED', 'TLS', 'NETWORK', 'TIMEOUT'].includes(home.error.code)) {
@@ -222,21 +240,31 @@ async function readSite(site, { deadlineMs = LIMITS.CALL_DEADLINE_MS, signal: pa
     }
     const lastUrl = home.error ? start : home.finalUrl;
     const { origin } = new URL(lastUrl);
-    if (home.error && home.error.code !== 'TOO_MANY_REDIRECTS') {
-      return {
-        facts: {
-          ...empty, origin, error: home.error.toJSON(),
-          robots: { ...empty.robots, url: `${origin}/robots.txt` },
-          llmsTxt: { ...empty.llmsTxt, url: `${origin}/llms.txt` },
-        },
-        notStarted: home.error.notStarted,
-      };
+    const failed = (error) => ({
+      facts: {
+        ...empty, origin, error: error.toJSON(),
+        robots: { ...empty.robots, url: `${origin}/robots.txt` },
+        llmsTxt: { ...empty.llmsTxt, url: `${origin}/llms.txt` },
+      },
+      notStarted: error.notStarted,
+    });
+    if (home.error && home.error.code !== 'TOO_MANY_REDIRECTS') return failed(home.error);
+    const [file, llmsTxt] = await Promise.all([robots.fetchRobots(origin, call), readLlms(origin, call)]);
+    // We did not get to the file. "No answer" would read as "closed for every bot".
+    if (robots.isOurs(file.error)) return { ...failed(file.error), notStarted: false };
+    let rules;
+    try {
+      rules = await robots.readFile(file, origin, call);
+    } catch (err) {
+      return failed(err);
     }
-    const [file, llmsTxt] = await Promise.all([robots.fetchRobots(origin, { signal }), readLlms(origin, signal)]);
-    const listed = robots.sitemapLines(file.text, origin);
+    const listed = rules.sitemaps;
     const from = listed.length ? 'robots' : 'guess';
-    const candidates = listed.length ? listed.slice(0, MAX_SITEMAP_CHECKS) : GUESSED_SITEMAPS.map((p) => origin + p);
-    const checked = await Promise.all(candidates.map(async (url) => ({ url, ...(await checkSitemap(url, signal)) })));
+    // Anybody can write a stranger's address into a robots.txt of their own: we open only the site's own files.
+    const candidates = listed.length
+      ? listed.filter((url) => sameSite(new URL(url).hostname, new URL(origin).hostname)).slice(0, MAX_SITEMAP_CHECKS)
+      : GUESSED_SITEMAPS.map((p) => origin + p);
+    const checked = await Promise.all(candidates.map(async (url) => ({ url, ...(await checkSitemap(url, call)) })));
     const seen = new Set();
     const sitemaps = [];
     for (const { url, status, ok, finalUrl } of checked) {
@@ -253,9 +281,10 @@ async function readSite(site, { deadlineMs = LIMITS.CALL_DEADLINE_MS, signal: pa
         origin,
         homeStatus: answeredStatus(home),
         error: home.error ? home.error.toJSON() : null,
-        robots: { url: file.url, status: file.status, text: file.text, sitemaps: listed, bots: robots.botRules(file.text, file.status) },
+        robots: { url: file.url, status: file.status, text: file.text, sitemaps: listed, bots: rules.bots },
         llmsTxt,
         sitemaps,
+        sitemapsNotChecked: listed.filter((url) => !candidates.includes(url)),
       },
       notStarted: false,
     };

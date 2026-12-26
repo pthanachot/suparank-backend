@@ -16,6 +16,7 @@ const { seedOrg, seedPage, seedTiers, seedLead, until, vendor, queue, config, Vi
 const AiCostLedger = require('../../src/models/AiCostLedger');
 const Organization = require('../../src/models/Organization');
 const PublicToolUsage = require('../../src/models/PublicToolUsage');
+const { counterKey } = require('../../src/services/publicToolsService');
 const domainService = require('../../src/services/domainService');
 const publicTools = require('../../src/services/publicToolsService');
 const reportEmailService = require('../../src/services/reportEmailService');
@@ -109,7 +110,7 @@ function proofFor(slug, at = Date.now() - 5000) {
 const form = (over = {}) => ({ ...FORM, email: CONTACT.email, name: CONTACT.name, marketingConsent: true, consentText: '[x] Send me tips.', company_url: '', proof: proofFor(page.slug), ...over });
 const start = (over = {}, options = {}) => post(`/pages/${page.slug}/start`, form(over), options);
 const counter = async (who, what) => {
-  const row = await PublicToolUsage.findOne({ key: new RegExp(`^${who}:${what}:\\d`) }).lean();
+  const row = await PublicToolUsage.findOne({ key: counterKey(who, what, new Date().toISOString().slice(0, 10)) }).lean();
   return row ? row.count : 0;
 };
 const audits = () => VisibilityAudit.find({}).lean();
@@ -207,7 +208,7 @@ describe('start', () => {
     assert.equal((await leads()).length, 1);
     assert.equal((await allowance.getUsage(org._id)).used, 1);
     assert.equal(await counter(`org:${org._id}`, config.LEDGER_ACTION.replace('_', '-')), 1);
-    assert.equal(await counter(ip.replace(/\./g, '\\.'), 'visibility-audit-start'), 1);
+    assert.equal(await counter(ip, 'visibility-audit-start'), 1);
   });
 
   test('a mistake in the form costs neither the proof nor a start', async () => {
@@ -218,7 +219,7 @@ describe('start', () => {
     refused(await start({ proof, question: 'short' }, { ip }), 400, 'VALIDATION', 'question');
     refused(await post(`/pages/${page.slug}/start`, [], { ip }), 400, 'VALIDATION', 'website');
     assert.equal((await start({ proof }, { ip })).status, 202);
-    assert.equal(await counter(ip.replace(/\./g, '\\.'), 'visibility-audit-start'), 1);
+    assert.equal(await counter(ip, 'visibility-audit-start'), 1);
   });
 
   test('robots: the hidden field, no proof, an old, too fast or used one', async () => {
@@ -259,7 +260,7 @@ describe('limits against abuse', () => {
     assert.ok(res.body.retryAfter > 0 && res.body.retryAfter <= 86400);
     assert.equal(res.headers.get('retry-after'), String(res.body.retryAfter));
     assert.equal((await start(nth(5))).status, 202, 'somebody else can');
-    assert.equal(await counter(ip.replace(/\./g, '\\.'), 'visibility-audit-start'), 5);
+    assert.equal(await counter(ip, 'visibility-audit-start'), 5);
   });
 
   test('15 a day for one address over all agencies; IPv6 counts by network', async () => {
@@ -575,7 +576,9 @@ describe('remove and stop', () => {
     const otherOrg = await seedOrg({ tier: 'pro' });
     const theirs = await finished({ source: 'agency', o: otherOrg });
     assert.deepEqual((await post(`/reports/${report}/remove`)).body, { ok: true });
-    refused(await get(`/reports/${report}`), 410, 'REPORT_OFF');
+    const off = await get(`/reports/${report}`);
+    refused(off, 410, 'REPORT_OFF');
+    assert.equal(off.body.revokedBy, 'prospect', 'the page says that they removed it');
     refused(await get(`/reports/${second.report}`), 410, 'REPORT_OFF');
     assert.equal((await get(`/reports/${theirs.report}?agency=1`)).status, 200, 'only this agency');
     const lead = await VisibilityAuditLead.findById(audit.leadId).lean();

@@ -51,11 +51,14 @@ function running(audit) {
   );
 }
 
-/** The report is ready. The name found on the website fills an empty one. */
+/**
+ * The report is ready. The name found on the website fills an empty one. A name
+ * guessed from the address does not: the next check would take it for a typed one.
+ */
 async function done(audit) {
   await VisibilityAuditLead.updateOne({ _id: audit.leadId, latestAuditId: audit._id }, { $set: { latest: latestOf(audit) } });
   const business = audit.result && audit.result.business;
-  if (business && business.name && business.name !== business.host) {
+  if (business && business.name && business.name !== business.host && !business.nameGuessed) {
     await VisibilityAuditLead.updateOne({ _id: audit.leadId, businessName: null }, { $set: { businessName: String(business.name).slice(0, 120) } });
   }
 }

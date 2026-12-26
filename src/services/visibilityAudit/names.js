@@ -131,7 +131,7 @@ const LEADS = new Set(words(`
 /** What follows a one word name when the word IS the name ("Zola offers..."). */
 const NAME_VERBS = new Set(words('is are was has have had offers offer provides provide specializes specialises can will also and or in at for by serves gives does stands gets with near handles covers focuses'));
 
-const CANON = { saint: 'st', mount: 'mt', fort: 'ft', centre: 'center' };
+const CANON = { saint: 'st', mount: 'mt', fort: 'ft', centre: 'center', bros: 'brothers', bbq: 'barbecue', barbeque: 'barbecue' };
 const canon = (f) => CANON[f] || f;
 /** "5 Star Plumbing" is also written "Five Star Plumbing". */
 const NUMBERS = { two: '2', three: '3', four: '4', five: '5', six: '6', eight: '8', nine: '9', ten: '10' };
@@ -362,7 +362,8 @@ function parseName(name, lex = EMPTY_LEXICON) {
     const p = parseName(labelOf(text).replace(/-+/g, ' '), lex);
     return p && { ...p, text };
   }
-  const bare = text.replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').trim() || text;
+  // "Dr. med. dent. Thomas M\u00fcller": only behind Dr., "Dent Wizard" and "Med First" are names.
+  const bare = text.replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').replace(/^((?:Prof\.?\s+)?Dr\.?)\s+med\.\s*(?:dent\.\s*)?/i, '$1 ').trim() || text;
   const joined = bare.replace(/(?<![\p{L}\p{N}])(?:\p{L}\.){2,}(?:\p{L}(?![\p{L}\p{N}]))?/gu, (m) => `${m.replace(/\./g, '')} `);
   let list = indexText(joined).words.filter((w) => !w.conn);
   let titled = null;
@@ -495,6 +496,8 @@ function sameBusiness(a, b, lex = EMPTY_LEXICON, { wide = false } = {}) {
 
 // ─── Hosts ──────────────────────────────────────────────────────────────────
 
+/** Website builders: every shop is its own site, so "kens.square.site" is not "square.site". */
+const SHARED_ROOTS = new Set(words('square.site godaddysites.com weebly.com webflow.io carrd.co myshopify.com wixstudio.com wixstudio.io strikingly.com mystrikingly.com jimdofree.com jimdosite.com site123.me ueniweb.com'));
 const SECOND_LEVEL = new Set(words('com co net org gov edu ac or ne go in web biz mil'));
 
 function bareHost(value) {
@@ -509,6 +512,7 @@ function siteOf(host) {
   if (!h) return '';
   const root = registrableDomain(h);
   const parts = h.split('.');
+  if (SHARED_ROOTS.has(root) && parts.length > 2) return parts.slice(-3).join('.');
   const rootParts = root.split('.');
   // A country's second level the shared list does not know ("acme.com.kh").
   if (rootParts.length === 2 && parts.length >= 3 && SECOND_LEVEL.has(rootParts[0]) && rootParts[1].length === 2) return parts.slice(-3).join('.');
@@ -597,7 +601,7 @@ function labelFits(label, parsed, lex, strict) {
 
 // ─── Finding a name in a text ───────────────────────────────────────────────
 
-const ABBREVIATIONS = new Set(words('dr st mt ft co jr sr mrs mr ms drs'));
+const ABBREVIATIONS = new Set(words('dr st mt ft co jr sr mrs mr ms drs bros'));
 
 /** May a name go on from word a to word b? Same line, only a space, "-" or "'" between. */
 function joins(ti, a, b, comma) {
@@ -806,7 +810,7 @@ function buildIdentity({ host, businessName, brand, site, service, area, country
     || (p.telling && p.tokens.some((t) => t.length >= 4 && !lex.isFiller(t) && squash.includes(t)));
 
   const typed = read(businessName);
-  typed.forEach(add);
+  typed.map((p) => (/\p{Lu}/u.test(p.text) ? p : { ...p, needUp: true, firstUp: true })).forEach(add);
   const rivals = read(brand && brand.competitors);
   const alike = read(brand && brand.lookalikes);
   /** The site's own data, or the research, writes our name longer: "Austin Dental Care". */
@@ -822,10 +826,12 @@ function buildIdentity({ host, businessName, brand, site, service, area, country
   for (const p of read(brand && brand.name)) if (p.telling || backed(p) || pageNames.some((x) => x.squash === p.squash)) add(p);
   [...schema, ...siteName].filter((p) => backed(p) || longerName(p)).forEach(add);
   if (!accepted.length) [...schema, ...siteName].filter((p) => p.telling).slice(0, 1).forEach(add);
+  // Plain words only, and one source: still better than a guess from the address.
+  if (!accepted.length) [...read(brand && brand.name), ...schema, ...siteName].filter((p) => p.tokens.length > 1 && p.needUp && !p.tokens.some((t) => PLACE_LINKS.has(t))).slice(0, 2).forEach(add);
   parts.filter((p) => backed(p) && p.tokens.length <= 6).forEach(add);
   for (const p of read(brand && brand.spellings)) {
     // One word of a longer name ("Smith") would also find other businesses.
-    if (p.tokens.length === 1 && !p.letters && !backed(p) && !p.caps) continue;
+    if (p.tokens.length === 1 && !p.letters && !backed(p) && !p.caps && !/^\p{Lu}{4,6}$/u.test(p.text)) continue;
     if (p.tokens.length === 1 && !p.letters && accepted.some((x) => x.tokens.length > 1 && x.tokens.includes(p.tokens[0]))) continue;
     if (rivals.some((r) => r.squash === p.squash)) continue;
     if (p.telling ? true : backed(p) || longerName(p)) add(p);
@@ -843,7 +849,7 @@ function buildIdentity({ host, businessName, brand, site, service, area, country
       let k = p.tokens.length;
       while (k > 2 && lex.isFiller(p.tokens[k - 1]) && p.tokens.slice(0, k - 1).some((t) => !lex.isFiller(t))) k -= 1;
       while (k > 1 && PLACE_LINKS.has(p.tokens[k - 1])) k -= 1;
-      if (k < p.tokens.length && (k > 1 || p.compound)) search({ ...p, tokens: p.tokens.slice(0, k), squash: p.tokens.slice(0, k).join(''), derived: true });
+      if (k < p.tokens.length && (k > 1 || p.compound)) search({ ...p, tokens: p.tokens.slice(0, k), squash: p.tokens.slice(0, k).join(''), derived: true, short: !p.compound && !tradesIn(p.tokens.slice(0, k)).size });
     }
   }
   // "Kim Dental" is also written "Kim Dentistry".
@@ -883,6 +889,8 @@ function isOwnName(name, id, { wide = false } = {}) {
   if (id.lookalikes.some((x) => x.squash === p.squash)) return false;
   // "Mr. Rooter of Dallas" is not "Mr. Rooter of Austin", also at mrrooter.com.
   if (otherPlace(id.place, p.place)) return false;
+  // boulder.dental: the tracker lists "Boulder" wherever the town is named.
+  if (p.squash === squashLabel(id.label) && id.lex.isArea(p.squash) && !id.accepted.some((x) => x.squash === p.squash)) return false;
   if (id.spellings.some((x) => x.squash === p.squash)) return true;
   // A name alone is not enough for another trade: "Summit Dental" is not the
   // roofer at summit.com. A shared word is: "ABC Home & Commercial Pest Control".
@@ -914,13 +922,20 @@ const NOT_FOUND = [
   /\bno\s+(?:pude|pudimos|puedo|he podido|logr[e\u00e9])\s+(?:encontrar|verificar|confirmar)\b|\bno\s+(?:encontr[e\u00e9]|hay informaci[o\u00f3]n|tengo informaci[o\u00f3]n)/iu,
   /\u0e44\u0e21\u0e48\u0e1e\u0e1a|\u0e44\u0e21\u0e48\u0e21\u0e35\u0e02\u0e49\u0e2d\u0e21\u0e39\u0e25/u,
 ];
+/** "Smith Plumbing did not come up in my search". */
+const NOT_FOUND_AFTER = /^\s+(?:did|does|do)(?:\s+not|n['\u2019]t)\s+(?:(?:come|show|turn)\s+up\b|appear\s+in\s+(?:my|the|any)\s+(?:\w+\s+)?(?:search|results?)\b)/iu;
 // "I could not find a better plumber than Smith Plumbing", "..., but Smith Plumbing is good".
 const TURNS = /\b(?:than|besides|except|but|instead|however|although|other than|try|call|recommend|que|excepto|pero|sino)\b|[,;:]|\u0e41\u0e15\u0e48/iu;
+
+/** "Dr. Jane Smith", "Jane Smith, DDS": a person, not a part of town ("in Park Slope"). */
+const aboutPerson = (text, span) => /(?:^|[^\p{L}])(?:dr|prof|doctor|attorney|dra)\.?\s+$/iu.test(text.slice(Math.max(0, span.start - 12), span.start))
+  || /^,?\s+(?:DDS|DMD|MD|DO|DC|DPM|DVM|OD|CPA|Esq|D\.D\.S|D\.M\.D|M\.D)(?![\p{L}\p{N}])/u.test(text.slice(span.end, span.end + 12));
 
 /** Does the sentence say that it found nothing about the name at this place? */
 function saysNotFound(text, span) {
   const from = Math.max(text.lastIndexOf('\n', span.start - 1), text.lastIndexOf('. ', span.start - 1), text.lastIndexOf('! ', span.start - 1), text.lastIndexOf('? ', span.start - 1));
   const before = text.slice(Math.max(from + 1, span.start - 160), span.start);
+  if (NOT_FOUND_AFTER.test(text.slice(span.end, span.end + 60))) return true;
   return NOT_FOUND.some((re) => {
     const m = re.exec(before);
     // "If you cannot find a plumber" is about the reader, not about the name.
@@ -955,7 +970,13 @@ function findOwn(ti, id, { listed = [], links = [], cited = false } = {}) {
     const others = parsed.filter((x) => !mine.includes(x)).map((x) => x.p).concat(id.lookalikes)
       .flatMap((p) => findName(ti, p, id.lex, { listed: true }));
     const exact = new Set(parsed.map((x) => x.p.squash));
-    for (const p of id.spellings) own.push(...findName(ti, p, id.lex, { listed: exact.has(p.squash) }));
+    // The name without its trade word can be a part of town ("Park Slope Dental"):
+    // when the analyzer read this answer and did not list it, only a person counts.
+    for (const p of id.spellings) {
+      const on = exact.has(p.squash);
+      const at = findName(ti, p, id.lex, { listed: on });
+      own.push(...(p.short && !on && listed.length ? at.filter((s) => aboutPerson(ti.src, s)) : at));
+    }
     return own.filter((s) => !others.some((o) => covers(o, s))).filter(counts);
   };
   let kept = read();
@@ -978,7 +999,9 @@ function findOwn(ti, id, { listed = [], links = [], cited = false } = {}) {
   }
   // A name the analyzer listed counts also when we do not find its place,
   // but not when every place we found says something else.
-  return { spans: tidySpans(kept), names: mine.map((x) => x.name), named: kept.length > 0 || (mine.length > 0 && !turnedDown) };
+  // The tracker adds the address label itself wherever that word stands ("helps brands thrive"): that needs a place with its capital.
+  const real = (x) => x.p.squash !== squashLabel(id.label) || findName(ti, { ...x.p, needUp: true }, id.lex, { listed: true }).length > 0;
+  return { spans: tidySpans(kept), names: mine.map((x) => x.name), named: kept.length > 0 || (mine.some(real) && !turnedDown) };
 }
 
 // ─── Directories and other names that are never a rival ─────────────────────

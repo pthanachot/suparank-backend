@@ -31,6 +31,7 @@ const RECONCILE_AFTER_MS = 10 * 60 * 1000;
 const loaders = {
   tierService: () => require('../tierService'),
   creditService: () => require('../creditService'),
+  publicTools: () => require('../publicToolsService'),
   freeBundle: () => require('../freeBundle'),
   VisibilityAudit: () => require('../../models/VisibilityAudit'),
   Organization: () => require('../../models/Organization'),
@@ -193,6 +194,32 @@ async function giveBack(orgId, funding) {
 }
 
 /**
+ * The audits a person may start on one day. An audit that fails or has no score
+ * gives its unit back, but the AI services were paid for it, so without this
+ * one account could start such audits all day. Visitors have their own caps.
+ */
+function startsPerDay(plan) {
+  const { free, paidLeast, noLimit } = config.OWN_STARTS_PER_DAY;
+  if (plan.tier === 'free') return free;
+  return plan.limit === null ? noLimit : Math.max(paidLeast, 2 * plan.limit);
+}
+
+/** Count one start. Throws, with the funding given back, when the day is used up or cannot be counted. */
+async function countStart(plan, funding) {
+  const who = plan.counterUserId ? `user:${plan.counterUserId}` : `org:${plan.orgId}`;
+  let allowed;
+  try {
+    ({ allowed } = await dep('publicTools').consumeRateLimit(who, 'visibility-audit-own', startsPerDay(plan)));
+  } catch (e) {
+    await giveBack(plan.orgId, funding);
+    throw e;
+  }
+  if (allowed) return;
+  await giveBack(plan.orgId, funding);
+  throw Object.assign(codedError('TOO_MANY_TODAY', 'You started many audits today. Please try again tomorrow.'), { status: 429 });
+}
+
+/**
  * Take what one audit costs. The allowance first; credits only when it is used
  * up, the plan is paid and `useCredits` is true.
  *
@@ -234,6 +261,8 @@ async function reserve({ orgId, userId = null, useCredits = false, auditId = nul
     funding = await holdCredits({ orgId, userId, auditId });
     if (!funding) return { ok: false, reason: 'credits', usage: await usageOf(plan), tier: plan.tier };
   }
+
+  if (userId) await countStart(plan, funding);
 
   if (!auditId) return { ok: true, funding, tier: plan.tier };
 

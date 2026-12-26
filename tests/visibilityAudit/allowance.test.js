@@ -21,6 +21,8 @@ const UserUsageTracker = require('../../src/models/UserUsageTracker');
 const CreditTransaction = require('../../src/models/CreditTransaction');
 const VisibilityAudit = require('../../src/models/VisibilityAudit');
 const User = require('../../src/models/User');
+const PublicToolUsage = require('../../src/models/PublicToolUsage');
+const { counterKey } = require('../../src/services/publicToolsService');
 
 const KEY = 'visibilityAuditsRun';
 const month = () => tierService.getPeriod('monthly');
@@ -184,6 +186,58 @@ describe('taking a unit', () => {
     const broken = Object.create(VisibilityAudit, { updateOne: { value: async () => { throw new Error('write failed'); } } });
     allowance.__test.setDeps({ VisibilityAudit: broken });
     await assert.rejects(allowance.reserve({ orgId: org._id, auditId: audit._id }), /write failed/);
+    assert.equal(await orgCount(org._id), 0);
+  });
+});
+
+// An audit that fails or has no score gives its unit back, but the AI services
+// were paid for it: without a cap one Free account could start them all day.
+describe('starts per day', () => {
+  const again = async (org, userId, times) => {
+    const out = [];
+    for (let i = 0; i < times; i += 1) {
+      const audit = await seedAudit(org._id);
+      try {
+        await allowance.reserve({ orgId: org._id, userId, auditId: audit._id });
+        await allowance.release(audit._id);
+        out.push('ok');
+      } catch (e) { out.push(`${e.status} ${e.code}`); }
+    }
+    return out;
+  };
+
+  test('Free: 3 a day for one owner, in every organization, and the unit stays theirs', async () => {
+    const ownerId = oid();
+    const [a, b] = [await seedOrg({ tier: 'free', ownerId }), await seedOrg({ tier: 'free', ownerId })];
+    assert.deepEqual(await again(a, ownerId, 2), ['ok', 'ok']);
+    assert.deepEqual(await again(b, ownerId, 2), ['ok', '429 TOO_MANY_TODAY']);
+    assert.equal((await allowance.getUsage(a._id)).used, 0);
+  });
+
+  test('paid: a full list of 25 and a few more, or twice the month', async () => {
+    const day = new Date().toISOString().slice(0, 10);
+    for (const [tier, most] of [['standard', 30], ['agency', 200]]) {
+      const org = await seedOrg({ tier });
+      await PublicToolUsage.create({ key: counterKey(`org:${org._id}`, 'visibility-audit-own', day), count: most - 1, expiresAt: new Date(Date.now() + 9e7) });
+      assert.deepEqual(await again(org, oid(), 2), ['ok', '429 TOO_MANY_TODAY'], tier);
+      assert.equal(await orgCount(org._id), 0);
+    }
+  });
+
+  test('credits are given back too, and visitors are not counted here', async () => {
+    const org = await seedOrg({ tier: 'standard', credits: 100 });
+    await fill(org._id, 5);
+    allowance.__test.setDeps({ publicTools: { consumeRateLimit: async () => ({ allowed: false }) } });
+    await assert.rejects(allowance.reserve({ orgId: org._id, userId: oid(), useCredits: true }), { code: 'TOO_MANY_TODAY' });
+    assert.equal(await balance(org._id), 100);
+    const other = await seedOrg({ tier: 'standard' });
+    assert.equal((await allowance.reserve({ orgId: other._id })).ok, true);
+  });
+
+  test('a counter that cannot be read starts nothing', async () => {
+    const org = await seedOrg({ tier: 'standard' });
+    allowance.__test.setDeps({ publicTools: { consumeRateLimit: async () => { throw new Error('db down'); } } });
+    await assert.rejects(allowance.reserve({ orgId: org._id, userId: oid() }), /db down/);
     assert.equal(await orgCount(org._id), 0);
   });
 });

@@ -628,7 +628,10 @@ function buildResult({ audit: auditDoc, lead: leadDoc, answers, site, brand, ana
   const asked = cells.map((c) => c.answer && c.status !== 'not_checked' && isoOf(c.answer.askedAt)).filter(Boolean).sort();
 
   return {
-    business: { name: id.name, host: id.host, service, area, country: marketOf(input.countryCode).countryName },
+    business: {
+      name: id.name, host: id.host, service, area, country: marketOf(input.countryCode).countryName,
+      nameGuessed: Boolean((brand || audit.brand || {}).nameGuessed),
+    },
     checkedAt: asked[asked.length - 1] || isoOf(audit.startedAt) || isoOf(audit.createdAt),
     headline,
     score,

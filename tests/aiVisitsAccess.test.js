@@ -42,6 +42,12 @@ test('groups: consecutive user-agent lines share a group; Sitemap and Crawl-dela
   assert.deepEqual(groups[1].rules, [{ allow: false, path: '' }]);
 });
 
+test('the agent name ends at the first other sign: "GPTBot*" and "GPTBot, CCBot" are GPTBot, digits stay', () => {
+  const agents = (line) => access.parseRobots(`User-agent: ${line}\nDisallow: /`)[0].agents;
+  assert.deepEqual(['GPTBot*', 'GPTBot, CCBot', 'GPTBot/1.2', 'AI2Bot', '*', '* everybody', 'cohere-ai', '"x"'].map(agents), [['gptbot'], ['gptbot'], ['gptbot'], ['ai2bot'], ['*'], ['*'], ['cohere-ai'], []]);
+  assert.deepEqual(verdict('User-agent: *\nDisallow: /\n\nUser-agent: GPTBot*\nAllow: /\n', 'GPTBot'), { verdict: 'allowed', rule: 'specific' });
+});
+
 test('a specific group beats the * group', () => {
   const robots = 'User-agent: *\nDisallow: /\n\nUser-agent: GPTBot\nAllow: /\n';
   assert.deepEqual(verdict(robots, 'GPTBot'), { verdict: 'allowed', rule: 'specific' });

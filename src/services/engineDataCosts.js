@@ -11,9 +11,7 @@
  * metadata. An older engine sends none and nothing is recorded.
  *
  * Callers: analysisController.runAnalysis (action "analyze") and
- * driftService (action "drift"). publicToolsController books a flat estimate
- * per content-brief run today (switchon lane); the integrator switches it to
- * this helper once the ledger lane's fees land (see the lane NOTES).
+ * driftService (action "drift").
  */
 
 const costLedger = require('./costLedgerService');

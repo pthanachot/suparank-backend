@@ -431,6 +431,8 @@ async function researchProspect({
       competitors: notOwn(brand && brand.competitors),
       lookalikes: notOwn(brand && brand.lookalikes),
       businessType: businessType || null,
+      // Neither the site nor the research knew a name: this one comes from the address.
+      nameGuessed: !id.accepted.length,
     },
     questions,
     api: found.length ? api : 'template',

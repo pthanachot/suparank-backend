@@ -3,11 +3,12 @@ const mongoose = require('mongoose');
 /**
  * PublicToolUsage — per-IP daily counters for the free marketing tools.
  * Mongo-backed (not in-memory) so limits survive restarts and apply across
- * instances. One row per (ip, toolId, UTC day); TTL cleans them up.
+ * instances. One row per (visitor, toolId, UTC day); TTL cleans them up. The
+ * visitor's address is never stored (publicToolsService counterKey).
  */
 const publicToolUsageSchema = new mongoose.Schema(
   {
-    // e.g. '203.0.113.7:content-score:2026-07-14'
+    // '<keyed hash of the visitor and the day>:<toolId>:2026-07-14', or 'global:fetch:2026-07-14'
     key: { type: String, required: true, unique: true },
     count: { type: Number, default: 0 },
     expiresAt: { type: Date, required: true },

@@ -72,8 +72,8 @@ function recordTrackerCost(ctx, { model, engine, step, tokensIn = 0, tokensOut =
   }
   const answerEngine = platform || ctx.platform || (step === 'search' ? engine : null);
   costLedger.record({
-    // Public free tools reuse the search functions with ctx.ledgerAction =
-    // 'public_tool' so their spend lands under the tools' daily budget cap.
+    // Search Clusters reuses the search functions with its own ledgerAction, so
+    // its spend is not counted as a tracker scan.
     action: ctx.ledgerAction || 'tracker_scan',
     model,
     tokensIn,
@@ -5076,8 +5076,8 @@ module.exports = {
   // Re-exported from config/aiTrackerEngines (the single source) for old callers.
   PLATFORMS,
   PLATFORM_IDS,
-  // Single-engine search functions — used by the public free tools
-  // (publicToolsController) for one-shot visibility checks.
+  // Single-engine search functions. Never for the public free tools: they
+  // must not call a paid service.
   searchChatGPT,
   searchGemini,
   searchPerplexity,
@@ -5087,13 +5087,12 @@ module.exports = {
   searchGoogleAiOverview,
   searchGoogleAiMode,
   googleMarket,
-  // Tracker 2.0 (T4): ChatGPT / Gemini app answers (DataForSEO LLM Scraper),
-  // also for the public free tools (D15) when they are switched on. The
-  // OpenAI helpers are shared with the prompt suggestions (aiTrackerController).
+  // Tracker 2.0 (T4): ChatGPT / Gemini app answers (DataForSEO LLM Scraper).
+  // The OpenAI helpers are shared with the prompt suggestions (aiTrackerController).
   searchChatGPTScraper,
   searchGeminiScraper,
   // The provider chain (scraper first, capped API fallback) for one engine:
-  // what the public tools should call to get the same answers as a scan.
+  // what to call to get the same answers as a scan.
   searchPlatform,
   openAiReasoningEffort,
   isOpenAiReasoningModel,

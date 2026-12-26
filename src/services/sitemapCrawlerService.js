@@ -29,6 +29,8 @@ const { URL, domainToUnicode } = require('url');
 const dns = require('dns');
 const { assertUrlAllowed } = require('./ssrfGuard');
 const { withLock, LockBusyError } = require('./orgLock');
+// Bot protection (S5) lives in its own file: the free tools read it too, and must not load this service.
+const { headerOf, detectChallengeHeaders, detectBotProtection } = require('./botProtection');
 const Sitemap = require('../models/Sitemap');
 const CrawlPage = require('../models/CrawlPage');
 
@@ -1131,68 +1133,6 @@ function httpReason(status) {
   if (status >= 500) return `Server error (${status})`;
   if (status >= 400) return `Client error (${status})`;
   return `Unexpected response (${status})`;
-}
-
-// ─── Bot protection (S5) ─────────────────────────────────────────────────────
-
-/**
- * Name the bot-protection service behind a blocked response, or null. Only
- * 403 / 429 / 503 answers qualify (a challenge page), and header checks use
- * the vendors' specific values, so an ordinary 200 page on a Cloudflare site
- * (which also loads /cdn-cgi/challenge-platform scripts) is never "blocked".
- */
-function headerOf(headers, name) {
-  try {
-    const v = headers && typeof headers.get === 'function' ? headers.get(name) : null;
-    return v ? String(v).toLowerCase().trim() : '';
-  } catch { return ''; }
-}
-
-/**
- * A challenge that vendors mark with an explicit header, whatever the status:
- * AWS WAF answers a Challenge or CAPTCHA action with 202 / 405 and
- * "x-amzn-waf-action: challenge|captcha"; Cloudflare marks its challenge
- * pages "cf-mitigated: challenge". Ordinary pages never carry these.
- */
-function detectChallengeHeaders(headers) {
-  const waf = headerOf(headers, 'x-amzn-waf-action');
-  if (waf === 'challenge' || waf === 'captcha') return 'AWS WAF';
-  if (headerOf(headers, 'cf-mitigated') === 'challenge') return 'Cloudflare';
-  return null;
-}
-
-function detectBotProtection(status, headers, body) {
-  const marked = detectChallengeHeaders(headers);
-  if (marked) return marked;
-  // Challenge pages served with a 200: Imperva's, and Sucuri's JavaScript
-  // check ("You are being redirected...", a script that sets a cookie and
-  // reloads). Ordinary pages behind Sucuri never carry its script variable.
-  if (status >= 200 && status < 300) {
-    const head = String(body || '').slice(0, 30000).toLowerCase();
-    if (head.includes('request unsuccessful. incapsula incident id')) return 'Imperva';
-    if (head.includes('sucuri_cloudproxy_js')) return 'Sucuri';
-    return null;
-  }
-  if (!(status === 403 || status === 429 || status === 503)) return null;
-  const h = (name) => {
-    try {
-      const v = headers && typeof headers.get === 'function' ? headers.get(name) : null;
-      return v ? String(v).toLowerCase() : '';
-    } catch { return ''; }
-  };
-  const text = String(body || '').slice(0, 30000).toLowerCase();
-  const title = ((text.match(/<title[^>]*>([\s\S]*?)<\/title>/) || [])[1] || '').trim();
-  if (h('cf-mitigated') === 'challenge' || title.startsWith('just a moment') || title.includes('attention required')
-    || text.includes('/cdn-cgi/challenge-platform/') || text.includes('cf-browser-verification') || text.includes('cf_chl_')) {
-    return 'Cloudflare';
-  }
-  if (h('x-datadome') === 'protected' || text.includes('captcha-delivery.com') || text.includes('datadome')) return 'DataDome';
-  if (h('server').includes('akamaighost') || (title === 'access denied' && text.includes('edgesuite'))) return 'Akamai';
-  if (text.includes('px-captcha') || text.includes('perimeterx') || text.includes('_pxappid')) return 'PerimeterX';
-  if (/^\d+-\d+/.test(h('x-iinfo')) || text.includes('incapsula') || text.includes('imperva')) return 'Imperva';
-  if (/^\d+$/.test(h('x-sucuri-id')) || text.includes('sucuri website firewall')) return 'Sucuri';
-  if (status === 429) return 'rate limiting';
-  return null;
 }
 
 // ─── Page fetching ───────────────────────────────────────────────────────────

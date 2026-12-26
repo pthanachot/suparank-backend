@@ -73,6 +73,12 @@ const PUBLIC_LIMITS = Object.freeze({
   /** New leads without an audit the agency is told about per day. More are saved, without a notice. */
   waitingNoticesPerOrgPerDay: 20,
 });
+/**
+ * Audits a signed-in person may start per UTC day, counted per Free owner or per
+ * paid organization. A paid plan gets twice its month, and never less than
+ * `paidLeast` (one full list of 25 and a few more).
+ */
+const OWN_STARTS_PER_DAY = Object.freeze({ free: 3, paidLeast: 30, noLimit: 300 });
 /** What one audit costs us, for the budget check before it has cost anything. */
 const EST_AUDIT_USD = 0.25;
 /** One agency may use this share of a daily platform cap. */
@@ -287,6 +293,7 @@ module.exports = {
   CREDITS_PER_AUDIT,
   BATCH_MAX,
   PUBLIC_LIMITS,
+  OWN_STARTS_PER_DAY,
   EST_AUDIT_USD,
   AGENCY_LEAD_EMAILS_PER_DAY,
   PROSPECT_EMAILS_PER_DAY,

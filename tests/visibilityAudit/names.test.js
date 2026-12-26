@@ -396,3 +396,66 @@ test('an address at the start of a list item is a name, a source chip is not', (
   assert.equal(toPlainText('Text\n- [yelp.com](https://yelp.com/a)\n- [1](https://b.com)').text, 'Text');
   yes(toPlainText('1. [smithplumbing.com](https://smithplumbing.com): open 24/7').text, { ...AT.plumber, host: 'smithplumbing.com', businessName: 'Smith Plumbing' });
 });
+
+// ── Review before the launch (26 December 2026) ──
+
+test('a name that is a part of town counts only as the business', () => {
+  const park = { host: 'parkslopedental.com', businessName: 'Park Slope Dental', service: 'dentist', area: 'Brooklyn, NY' };
+  no('Dr. Lee & Associates, gentle care in Park Slope', park, { listed: ['Dr. Lee & Associates'] });
+  yes('Park Slope Dental is open late.', park, { listed: ['Tend'] });
+  yes('**Park Slope** is my first pick.', park, { listed: ['Park Slope'] });
+  // The analyzer is told to leave people out, so a person is still found.
+  const jane = { host: 'smithdentistry.com', businessName: 'Jane Smith Dentistry', service: 'dentist', area: 'Austin, TX' };
+  yes('Many patients also like Dr. Jane Smith.', jane, { listed: ['Toothbar'] });
+  yes('Jane Smith, DDS has 200 reviews', jane, { listed: ['Toothbar'] });
+});
+
+test('a plain name with one source is still the name, not a guess from the address', () => {
+  const at = { host: 'adcsmiles.com', service: 'dentist', area: 'Austin, TX' };
+  for (const who of [{ ...at, brand: { name: 'Austin Dental Care' } }, { ...at, site: { identity: { siteName: 'Austin Dental Care' } } }]) {
+    const id = names.buildIdentity(who);
+    assert.equal(id.name, 'Austin Dental Care');
+    assert.ok(id.accepted.length);
+  }
+  assert.equal(names.buildIdentity(at).accepted.length, 0, 'nothing known: only a guess');
+  // The title of a page is not a name.
+  assert.notEqual(names.buildIdentity({ ...at, site: { identity: { siteName: 'Best Dentist in Austin' } } }).name, 'Best Dentist in Austin');
+});
+
+test('an address that is one ordinary word or a town', () => {
+  const thrive = { host: 'thrive.agency', service: 'marketing agency', area: 'Austin, TX' };
+  assert.equal(names.findOwn(names.indexText('They help local brands thrive.'), names.buildIdentity(thrive), { listed: ['Thrive'] }).named, false);
+  yes('Thrive is a good choice.', thrive, { listed: ['Thrive'] });
+  const boulder = { host: 'boulder.dental', businessName: 'Boulder Dental Group', service: 'dentist', area: 'Boulder, CO' };
+  for (const cited of [false, true]) {
+    assert.equal(names.findOwn(names.indexText('Good dentists in Boulder: Flatirons Dental.'), names.buildIdentity(boulder), { listed: ['Boulder', 'Flatirons Dental'], cited }).named, false);
+  }
+  yes('Boulder Dental Group is great.', boulder, { listed: ['Boulder Dental Group'] });
+});
+
+test('a name typed in small letters does not match ordinary words', () => {
+  const typed = { ...DENTAL, businessName: 'austin dental' };
+  no('Most Austin dental offices take PPO plans.', typed);
+  yes('**Austin Dental** is great.', typed);
+  no('If you need reliable plumbing help at night, call Radiant.', plumber('reliableplumbing.com', 'reliable plumbing'));
+});
+
+test('a shop on a website builder is its own site', () => {
+  assert.equal(names.siteOf('fadesbyken.square.site'), 'fadesbyken.square.site');
+  assert.equal(names.siteOf('www.kens.weebly.com'), 'kens.weebly.com');
+  assert.equal(names.siteOf('blog.smithplumbing.com'), 'smithplumbing.com');
+});
+
+test('other ways to write the same name', () => {
+  yes('Baker Bros. Plumbing is quick', plumber('bakerplumbing.com', 'Baker Brothers Plumbing'));
+  yes('Salt Lick Barbecue has long lines', { host: 'saltlickbbq.com', businessName: 'Salt Lick BBQ', service: 'restaurant', area: 'Austin, TX' });
+  yes('Dr. med. dent. Thomas Müller', { host: 'zahnarzt-mueller.de', businessName: 'Dr. Thomas Müller', service: 'Zahnarzt', area: 'München' });
+  yes('Dr. Thomas Müller', { host: 'zahnarzt-mueller.de', businessName: 'Dr. med. dent. Thomas Müller', service: 'Zahnarzt', area: 'München' });
+  no('Wizard Auto Glass is cheap', { host: 'dentwizard.com', businessName: 'Dent Wizard', service: 'car repair', area: 'Austin, TX' }, { listed: ['Wizard Auto Glass'] });
+});
+
+test('"did not come up in my search" is not a mention', () => {
+  no('Smith Plumbing did not come up in my search. Radiant did.', SMITH);
+  no("Smith Plumbing didn't show up, but Radiant did.", SMITH);
+  yes('Smith Plumbing did not charge for the visit.', SMITH);
+});

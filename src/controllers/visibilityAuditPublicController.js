@@ -65,7 +65,7 @@ const handle = (name, fn) => async (req, res) => {
     if ((status >= 400 && status < 500 && err.code) || String(err && err.code).startsWith('pdf_')) {
       if (err.retryAfter) res.set('Retry-After', String(err.retryAfter));
       const body = { error: err.message, code: err.code };
-      for (const key of ['field', 'retryAfter', 'brand', 'contactEmail']) if (err[key] !== undefined) body[key] = err[key];
+      for (const key of ['field', 'retryAfter', 'brand', 'contactEmail', 'revokedBy']) if (err[key] !== undefined) body[key] = err[key];
       res.status(status).json(body);
       return;
     }

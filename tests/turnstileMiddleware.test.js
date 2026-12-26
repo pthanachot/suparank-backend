@@ -1,17 +1,17 @@
 /**
- * P17 / K8: middleware/turnstile.js and its use on the three paid public
- * tools. siteverify is stubbed on globalThis.fetch; no network.
+ * P17 / K8: middleware/turnstile.js. Signup uses mode 'signup'. No route uses
+ * mode 'tool' since the free tools call no paid service (2026-12-26); it still
+ * has to fail closed. siteverify is stubbed on globalThis.fetch; no network.
  */
 const { describe, it, beforeEach, afterEach, after } = require('node:test');
 const assert = require('node:assert/strict');
-const express = require('express');
 
 const { requireTurnstile, isTurnstileConfigured, turnstileFrontendMismatchSeen, _resetForTests } = require('../src/middleware/turnstile');
 const { configStatus } = require('../src/config/configStatus');
 
 const SITEVERIFY = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 const realFetch = globalThis.fetch;
-const realEnv = { secret: process.env.TURNSTILE_SECRET_KEY, node: process.env.NODE_ENV, timeout: process.env.TURNSTILE_TIMEOUT_MS, tools: process.env.PUBLIC_TOOLS_ENABLED };
+const realEnv = { secret: process.env.TURNSTILE_SECRET_KEY, node: process.env.NODE_ENV, timeout: process.env.TURNSTILE_TIMEOUT_MS };
 
 let calls = [];
 let answer = null; // (url, opts) => Response | Promise<Response> | throws
@@ -38,7 +38,6 @@ after(() => {
   restoreEnv('TURNSTILE_SECRET_KEY', realEnv.secret);
   restoreEnv('NODE_ENV', realEnv.node);
   restoreEnv('TURNSTILE_TIMEOUT_MS', realEnv.timeout);
-  restoreEnv('PUBLIC_TOOLS_ENABLED', realEnv.tools);
 });
 
 beforeEach(() => {
@@ -240,7 +239,7 @@ describe('requireTurnstile: secret set', () => {
 });
 
 // Security review: Cloudflare's dummy TEST secrets accept any token. In
-// production they count as not configured (paid tools paused), logged once
+// production they count as not configured (mode 'tool' refuses), logged once
 // and shown on /health.
 describe('a Cloudflare test secret in production', () => {
   it('is not configured in production: tools answer 503 paused and /health says why; outside production it works', async () => {
@@ -303,90 +302,5 @@ describe('frontend/backend mismatch signal', () => {
     await run('signup', { headers: { 'x-turnstile-site': 'off', 'cf-turnstile-response': 't' } });
     await run('tool', { headers: { 'x-turnstile-site': 'off' } });
     assert.equal(turnstileFrontendMismatchSeen(), false);
-  });
-});
-
-describe('the three paid public tools carry the tool gate', () => {
-  let server;
-  let base;
-
-  beforeEach(async () => {
-    process.env.PUBLIC_TOOLS_ENABLED = 'true';
-    const app = express();
-    app.use(express.json());
-    app.use('/api/public/tools', require('../src/routes/publicToolsRoutes'));
-    server = app.listen(0);
-    await new Promise((r) => server.once('listening', r));
-    base = `http://127.0.0.1:${server.address().port}`;
-  });
-
-  // Close the server AND its keep-alive sockets before the next test: a
-  // pooled connection to the previous server (same port reused under load)
-  // must never answer the next request.
-  afterEach(async () => {
-    if (!server) return;
-    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
-    await new Promise((r) => server.close(() => r()));
-    server = null;
-  });
-
-  // Integrated order (switch-on lane): toolGate runs first, then Turnstile.
-  // Bodies name a real tool (visibility-check picks its tool by engine), so the
-  // tool gate matches; with no tool matched it would skip to Turnstile.
-  const BODIES = {
-    'visibility-check': { engine: 'claude' },
-    'content-brief': {},
-    'share-of-voice': {},
-  };
-  for (const tool of ['visibility-check', 'content-brief', 'share-of-voice']) {
-    it(`${tool}: production without a secret answers 404 TOOL_PAUSED before any guard work`, async () => {
-      process.env.NODE_ENV = 'production';
-      const res = await realFetch(`${base}/api/public/tools/${tool}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(BODIES[tool]),
-      });
-      assert.equal(res.status, 404);
-      const body = await res.json();
-      assert.equal(body.code, 'TOOL_PAUSED');
-      assert.equal(body.paused, true);
-    });
-
-    it(`${tool}: with a secret, no token is 403 TURNSTILE_REQUIRED`, async () => {
-      process.env.TURNSTILE_SECRET_KEY = 'secret-1';
-      const res = await realFetch(`${base}/api/public/tools/${tool}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(BODIES[tool]),
-      });
-      assert.equal(res.status, 403);
-      assert.equal((await res.json()).code, 'TURNSTILE_REQUIRED');
-    });
-  }
-
-  it('visibility-check with no known engine skips the tool gate and Turnstile still fails closed', async () => {
-    process.env.NODE_ENV = 'production';
-    const res = await realFetch(`${base}/api/public/tools/visibility-check`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({}),
-    });
-    assert.equal(res.status, 503);
-    assert.equal((await res.json()).code, 'TURNSTILE_NOT_CONFIGURED');
-  });
-
-  it('the status route stays open (no gate)', () => {
-    const router = require('../src/routes/publicToolsRoutes');
-    const status = router.stack.find((l) => l.route && l.route.path === '/status');
-    assert.ok(status, 'status route exists');
-    assert.equal(status.route.stack.length, 1, 'only its handler');
-    for (const path of ['/visibility-check', '/content-brief', '/share-of-voice']) {
-      const layer = router.stack.find((l) => l.route && l.route.path === path);
-      assert.deepEqual(
-        layer.route.stack.map((l) => l.handle.name).slice(0, 2),
-        ['toolGate', 'turnstileGate'],
-        `${path} starts with the tool gate, then Turnstile`,
-      );
-    }
   });
 });

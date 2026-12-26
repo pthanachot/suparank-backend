@@ -290,6 +290,8 @@ app.use('/api/public/ai-visits/b', (err, req, res, _next) => res.status(204).end
 // AI Audits, the prospect's side (aud/SPEC.md section 4): a short form. The
 // form encoding is for the one-click stop request of a mail provider.
 app.use('/api/public/visibility-audits', express.json({ limit: '16kb' }), express.urlencoded({ extended: false, limit: '16kb' }));
+// Free tools: their per-minute limit, JSON only, 128 KB.
+app.use('/api/public/tools', require('./routes/publicToolsRoutes').readBody);
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
@@ -439,8 +441,8 @@ app.use('/api/observe', require('./routes/observeRoutes')); // Phase 7.3 product
 // Public, unauthenticated endpoints (token-gated shared reports)
 app.use('/api/public', require('./routes/publicRoutes'));
 
-// Free marketing tools (unauthenticated compute — guarded per-route by
-// publicToolsGuard: honeypot, per-IP daily caps, daily budget kill-switch)
+// Free marketing tools (unauthenticated, guarded per route by publicFetchGuard:
+// honeypot, daily units per visitor and for everybody). They call no paid service.
 app.use('/api/public/tools', require('./routes/publicToolsRoutes'));
 
 // Public contact form (unauthenticated: honeypot, per-IP daily cap, HTML-
@@ -1185,6 +1187,10 @@ app.use((req, res) => {
   res.status(404).json({ status: 'error', message: 'Route not found' });
 });
 
+// A body that cannot be read (broken JSON, over its limit): its message quotes
+// the body, so it must not reach the log below.
+app.use(require('./middleware/bodyErrors'));
+
 // Error handler
 // Express recognises an error handler by its four parameters, so _next stays.
 app.use((err, req, res, _next) => {
@@ -1216,10 +1222,6 @@ app.use((err, req, res, _next) => {
     });
   }
 
-  // body-parser: over the per-prefix limit (D10).
-  if (err && err.type === 'entity.too.large') {
-    return res.status(413).json({ error: 'Request body too large', code: 'PAYLOAD_TOO_LARGE' });
-  }
   console.error('Error:', err.message);
   res.status(err.status || 500).json({
     status: 'error',

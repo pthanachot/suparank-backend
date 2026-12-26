@@ -12,6 +12,7 @@ const { connect, clear, disconnect } = require('../helpers/memoryMongo');
 const Notification = require('../../src/models/Notification');
 const Organization = require('../../src/models/Organization');
 const PublicToolUsage = require('../../src/models/PublicToolUsage');
+const { counterKey } = require('../../src/services/publicToolsService');
 const VisibilityAudit = require('../../src/models/VisibilityAudit');
 const VisibilityAuditDelivery = require('../../src/models/VisibilityAuditDelivery');
 const VisibilityAuditLead = require('../../src/models/VisibilityAuditLead');
@@ -388,7 +389,7 @@ describe('sweep', () => {
 
   test('over the daily cap: the managers are told once a day', async () => {
     await PublicToolUsage.create({
-      key: `org:${world.org._id}:visibility-audit-report-email:${new Date().toISOString().slice(0, 10)}`, count: 50, expiresAt: new Date(Date.now() + DAY),
+      key: counterKey(`org:${world.org._id}`, 'visibility-audit-report-email', new Date().toISOString().slice(0, 10)), count: 50, expiresAt: new Date(Date.now() + DAY),
     });
     for (const email of ['a@x.test', 'b@x.test', 'c@x.test']) {
       const l = await lead({ email });

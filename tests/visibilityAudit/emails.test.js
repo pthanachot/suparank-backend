@@ -11,6 +11,7 @@ const assert = require('node:assert/strict');
 const { mailbox, oid, setBrand, restoreBrand, seedAgency, seedLead, seedAudit, seedUser } = require('./helpers/comms');
 const { connect, clear, disconnect } = require('../helpers/memoryMongo');
 const PublicToolUsage = require('../../src/models/PublicToolUsage');
+const { counterKey } = require('../../src/services/publicToolsService');
 const User = require('../../src/models/User');
 const VisibilityAudit = require('../../src/models/VisibilityAudit');
 const VisibilityAuditSuppression = require('../../src/models/VisibilityAuditSuppression');
@@ -254,8 +255,8 @@ describe('to the prospect', () => {
   describe('the daily caps', () => {
     const REPORT = 'visibility-audit-report-email';
     const today = () => new Date().toISOString().slice(0, 10);
-    const count = async (who) => ((await PublicToolUsage.findOne({ key: `${who}:${REPORT}:${today()}` }).lean()) || { count: 0 }).count;
-    const used = (who, n) => PublicToolUsage.create({ key: `${who}:${REPORT}:${today()}`, count: n, expiresAt: new Date(Date.now() + 48 * HOUR) });
+    const count = async (who) => ((await PublicToolUsage.findOne({ key: counterKey(who, REPORT, today()) }).lean()) || { count: 0 }).count;
+    const used = (who, n) => PublicToolUsage.create({ key: counterKey(who, REPORT, today()), count: n, expiresAt: new Date(Date.now() + 48 * HOUR) });
     let strangers = 0;
     const many = async (n) => {
       const pairs = [];

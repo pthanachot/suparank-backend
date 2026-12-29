@@ -5,6 +5,8 @@ const nodemailer = require('nodemailer');
 const SMTP_TIMEOUTS = {
   pool: true,
   maxConnections: 3,
+  // A server that closes every connection before it greets: give up instead of trying for ever.
+  maxRequeues: 3,
   connectionTimeout: 10000,
   greetingTimeout: 10000,
   socketTimeout: 20000,

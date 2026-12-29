@@ -38,6 +38,12 @@ const DELETE_MODELS = {
   ReportShare: require('../src/models/ReportShare'),
   ReportSnapshot: require('../src/models/ReportSnapshot'),
   ReportDesign: require('../src/models/ReportDesign'),
+  // Client Dashboard: the pages and their client links
+  ClientDashboard: require('../src/models/ClientDashboard'),
+  DashboardShare: require('../src/models/DashboardShare'),
+  DashboardSchedule: require('../src/models/DashboardSchedule'),
+  DashboardMail: require('../src/models/DashboardMail'),
+  DashboardDataCache: require('../src/models/DashboardDataCache'),
   // Client Reports v3: report images (uploads, Figma frames)
   ReportAsset: require('../src/models/ReportAsset'),
   // Dec 20: the report image library's folders

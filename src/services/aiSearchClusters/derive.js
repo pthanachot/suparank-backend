@@ -539,6 +539,21 @@ function placedKeys(clusters) {
   return keys;
 }
 
+/**
+ * The hexagons of a run on the Topical Map: every keyword of its pages once,
+ * the main ones and the AI-suggested ones too. The maps list shows this
+ * number, so it equals the "Keywords" of the open map (map/model.ts).
+ * keywordCount stays Google keywords only.
+ */
+function mapKeywordCount(clusters) {
+  const keys = new Set();
+  for (const c of clusters) {
+    const main = promptKey(c.keyword) || promptKey(c.name);
+    for (const key of [main, ...c.keywords.map((k) => promptKey(k.keyword))]) if (key) keys.add(key);
+  }
+  return keys.size;
+}
+
 /** extras.children lean docs → RunDetail.children, newest first (bad rows dropped). */
 function viewChildren(list) {
   const out = [];
@@ -610,6 +625,7 @@ function summaryFields(run, clusters) {
     clusterCount: clusters.length,
     promptCount: clusters.reduce((n, c) => n + c.prompts.length, 0),
     keywordCount: clusters.reduce((n, c) => n + c.keywords.filter((k) => k.source !== 'ai').length, 0),
+    mapKeywordCount: mapKeywordCount(clusters),
     brandCitedClusters: clusters.filter((c) => c.opportunity === 'covered').length,
     // Clusters whose answer was checked FOR THE SITE (review ASC-UX-04): 0
     // without a brand domain, so the runs list never reads "0 of 7 cited"

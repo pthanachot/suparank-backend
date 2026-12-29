@@ -41,6 +41,13 @@ const MATRIX = [
   ['aiVisits', 'read', true, true, true, true, true],
   ['aiVisits', 'manage', true, true, false, false, false],
 
+  // Client Dashboard: everyone reads. The role `client` gets only published
+  // dashboards in the form of the client link (clientDashboardController).
+  // Publishing and the link are for owners and admins, like report links.
+  ['dashboards', 'read', true, true, true, true, true],
+  ['dashboards', 'use', true, true, true, false, false],
+  ['dashboards', 'manage', true, true, false, false, false],
+
   // Keywords
   ['keywords', 'read', true, true, true, true, true],
   ['keywords', 'use', true, true, true, false, false],

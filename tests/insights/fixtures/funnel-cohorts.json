@@ -1,0 +1,47 @@
+{
+  "meta": { "generatedAt": "2026-12-29T10:15:00.000Z", "rolledUpTo": "2026-12-29T09:50:04.000Z", "trackingOn": true, "paymentsLive": true, "firstBrowserDay": "2026-09-25" },
+  "filters": { "channel": null, "device": null, "plan": null, "tool": null },
+  "weeks": 8,
+  "rows": [
+    {
+      "week": "2026-11-09",
+      "counts": { "account": 131, "setup": 93, "value": 81, "habit": 37, "checkout": 14, "paid": 12, "kept": 5 },
+      "running": { "setup": false, "value": false, "habit": false, "checkout": false, "paid": false, "kept": true }
+    },
+    {
+      "week": "2026-11-16",
+      "counts": { "account": 144, "setup": 107, "value": 86, "habit": 49, "checkout": 15, "paid": 11, "kept": 1 },
+      "running": { "setup": false, "value": false, "habit": false, "checkout": true, "paid": false, "kept": true }
+    },
+    {
+      "week": "2026-11-23",
+      "counts": { "account": 143, "setup": 104, "value": 83, "habit": 44, "checkout": 10, "paid": 8, "kept": 0 },
+      "running": { "setup": false, "value": false, "habit": false, "checkout": true, "paid": true, "kept": true }
+    },
+    {
+      "week": "2026-11-30",
+      "counts": { "account": 122, "setup": 91, "value": 66, "habit": 30, "checkout": 12, "paid": 7, "kept": 0 },
+      "running": { "setup": false, "value": false, "habit": false, "checkout": true, "paid": true, "kept": true }
+    },
+    {
+      "week": "2026-12-07",
+      "counts": { "account": 141, "setup": 98, "value": 71, "habit": 40, "checkout": 14, "paid": 9, "kept": 0 },
+      "running": { "setup": false, "value": false, "habit": false, "checkout": true, "paid": true, "kept": true }
+    },
+    {
+      "week": "2026-12-14",
+      "counts": { "account": 116, "setup": 80, "value": 63, "habit": 34, "checkout": 9, "paid": 4, "kept": 0 },
+      "running": { "setup": false, "value": true, "habit": true, "checkout": true, "paid": true, "kept": true }
+    },
+    {
+      "week": "2026-12-21",
+      "counts": { "account": 130, "setup": 83, "value": 66, "habit": 10, "checkout": 1, "paid": 1, "kept": 0 },
+      "running": { "setup": true, "value": true, "habit": true, "checkout": true, "paid": false, "kept": true }
+    },
+    {
+      "week": "2026-12-28",
+      "counts": { "account": 39, "setup": 26, "value": 13, "habit": 0, "checkout": 0, "paid": 0, "kept": 0 },
+      "running": { "setup": true, "value": true, "habit": true, "checkout": false, "paid": false, "kept": false }
+    }
+  ]
+}

@@ -373,6 +373,8 @@ function invalidateOrgCache(orgId) {
   for (const [key, entry] of cache) {
     if (entry.orgId === id) cache.delete(key);
   }
+  // The dashboards' answers too, in memory and in the database.
+  require('./dashboardData/cache').purgeSource(id, 'bing');
 }
 
 /** Cached + de-duplicated: parallel requests for one key share one call. */
@@ -976,6 +978,11 @@ async function rawCrawl(ctx, orgId, bingSiteUrl) {
   });
 }
 
+/** Every day Bing has for the site: [{ date, clicks, impressions }], oldest first. */
+async function getDaily(orgId, bingSiteUrl) {
+  return rawDaily(await getAuthContext(orgId), orgId, bingSiteUrl);
+}
+
 async function getOverview(orgId, bingSiteUrl, dateRange, { now } = {}) {
   const range = normalizeDateRange(dateRange);
   const ctx = await getAuthContext(orgId);
@@ -1062,6 +1069,7 @@ module.exports = {
   sameBingSiteUrl,
   getSiteLink,
   // data
+  getDaily, // dashboards cut any range from it
   getOverview,
   getTopQueries,
   getTopPages,
@@ -1086,6 +1094,7 @@ module.exports = {
   normalizeDaily,
   apiBase,
   DATE_RANGE_DAYS,
+  windowEnd,
   _cache: cache,
   _refreshing: refreshing,
 };

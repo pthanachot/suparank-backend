@@ -96,6 +96,9 @@ async function orgAuthority(orgId, userId) {
 function presentWorkspace(ws, role) {
   const plain = ws && typeof ws.toObject === 'function' ? ws.toObject() : { ...ws };
   delete plain.members;
+  // The voice choice is read through GET brand-voice/pro-voices (clients may not).
+  delete plain.proVoice;
+  delete plain.voiceTurn;
   if (role !== 'owner' && role !== 'admin') delete plain.clientProvisionedSubId;
   return role ? { ...plain, role } : plain;
 }
@@ -474,6 +477,12 @@ const deleteWorkspace = async (req, res) => {
     // sites). A direct require, so the model is never skipped because it is
     // not registered yet. A run still active gets its credit hold back.
     await require('../services/aiSearchClusters/runner').purgeRuns({ workspaceId: workspace._id });
+    // Client dashboards and their links (the teardown above already closed the links).
+    await require('../models/DashboardShare').deleteMany({ workspaceId: workspace._id });
+    await require('../models/DashboardSchedule').deleteMany({ workspaceId: workspace._id });
+    await require('../models/DashboardMail').deleteMany({ workspaceId: workspace._id });
+    await require('../models/ClientDashboard').deleteMany({ workspaceId: workspace._id });
+    await require('../models/DashboardDataCache').deleteMany({ workspaceId: workspace._id });
     // GA4 / Bing links and IndexNow rows of its sites (ints SPEC decision 12). Never throws.
     await require('../services/integrationsPurge').deleteWorkspaceIntegrations([workspace._id]);
     // Search Console rows: Site, GscPeriodStat and the GSC-derived Opportunity

@@ -288,7 +288,7 @@ describe('moveWorkspace: source AND target authority (D1)', () => {
     stub(WorkspaceMember, 'updateMany', async (f, u) => { rehomed.push([f, u]); });
     const Invite = require('../src/models/Invite');
     stub(Invite, 'updateMany', async () => {});
-    for (const name of ['Sitemap', 'SitemapRunSnapshot', 'ReportSnapshot', 'ReportShare', 'ReportDesign', 'ReportSchedule', 'ReportDelivery', 'ReportEmailSuppression']) {
+    for (const name of ['Sitemap', 'SitemapRunSnapshot', 'ReportSnapshot', 'ReportShare', 'ReportDesign', 'ReportSchedule', 'ReportDelivery', 'ReportEmailSuppression', 'ClientDashboard', 'DashboardShare', 'DashboardSchedule', 'DashboardMail']) {
       const M = require(`../src/models/${name}`);
       stub(M, 'updateMany', async () => {});
     }

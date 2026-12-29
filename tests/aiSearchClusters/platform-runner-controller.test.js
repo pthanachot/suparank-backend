@@ -764,11 +764,13 @@ describe('one active run per workspace', () => {
     const world = await seedWorld({ credits: 200 });
     const before = await ledger.snapshot(world.orgId);
     const gate = deferred();
-    groupImpl = async () => { await gate.promise; return { clusters: fixtureClusters(), model: 'm', api: 'responses' }; };
+    const hung = deferred();
+    groupImpl = async () => { hung.resolve(); await gate.promise; return { clusters: fixtureClusters(), model: 'm', api: 'responses' }; };
     runner.__test.setTimings({ heartbeatMs: 60_000 });
     const first = await create(world, validBody());
     // Wait for the last runner write before the hung stage (the group stage
-    // write also beats), then age the heartbeat.
+    // write also beats) and for the stage itself, then age the heartbeat.
+    await hung.promise;
     for (let i = 0; i < 200; i++) {
       const r = await AiSearchClusterRun.findById(first.body.run.id).select('stage').lean();
       if (r && r.stage === 'group') break;
@@ -1519,7 +1521,7 @@ describe('end to end with the real enrich + derive modules (fetch stubbed)', () 
     groupImpl = async () => ({ clusters: fixtureClusters(5, { tracked: { 0: [trackedItem(1)] } }), model: 'm', api: 'chat' });
     const res = await create(world, validBody({ brandDomain: 'acme-test.com' }));
     assert.equal(res.statusCode, 202);
-    const detailKeys = ['id', 'topic', 'countryCode', 'countryName', 'status', 'stage', 'createdAt', 'finishedAt', 'clusterCount', 'promptCount', 'keywordCount',
+    const detailKeys = ['id', 'topic', 'countryCode', 'countryName', 'status', 'stage', 'createdAt', 'finishedAt', 'clusterCount', 'promptCount', 'keywordCount', 'mapKeywordCount',
       'brandCitedClusters', 'checkedClusters', 'brandDomain', 'userPrompts', 'aiCheck', 'engine', 'inputs', 'progress', 'error', 'credits', 'clusters', 'topDomains', 'summary',
       // v4
       'mode', 'parentRunId', 'parentClusterId', 'checkEngines', 'parent', 'children', 'moreCount'];

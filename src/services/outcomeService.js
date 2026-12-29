@@ -311,6 +311,54 @@ async function getReportDeltas(workspaceId, { maxRows = 20 } = {}) {
   return rows;
 }
 
+// First and last reading must lie this far apart to say "before" and "after".
+const MIN_SPAN_DAYS = 14;
+const BEFORE_AFTER_ROWS = 20000;
+
+/**
+ * Place and clicks of each article's main search, first reading against the
+ * newest one up to `until` (exclusive), over the 12 months before it: the same
+ * two points as getReportDeltas, with the values themselves, in one read.
+ * Articles without two Google readings 14 days apart are left out. Each value
+ * covers 28 days, so values of articles or weeks are never added up.
+ * [{ contentId, title, url, from, to, positionBefore, positionAfter,
+ *    clicksBefore, clicksAfter }]
+ */
+async function getBeforeAfter(workspaceId, { until = new Date() } = {}) {
+  const since = new Date(until.getTime() - 365 * 86400000);
+  const rows = await ContentOutcome.find({ workspaceId, date: { $gte: since, $lt: until } })
+    .select('contentId date gscPosition gscClicks').sort({ contentId: 1, date: 1 }).limit(BEFORE_AFTER_ROWS).lean();
+  const byContent = new Map();
+  for (const r of rows) {
+    if (r.gscPosition == null && r.gscClicks == null) continue;
+    const key = String(r.contentId);
+    if (!byContent.has(key)) byContent.set(key, []);
+    byContent.get(key).push(r);
+  }
+  const kept = [...byContent.entries()].filter(([, s]) => (new Date(s[s.length - 1].date) - new Date(s[0].date)) / 86400000 >= MIN_SPAN_DAYS);
+  if (kept.length === 0) return [];
+  const contents = await Content.find({ workspaceId, _id: { $in: kept.map(([id]) => id) } })
+    .select('title publishedUrl targetPageUrl').lean();
+  const about = new Map(contents.map((c) => [String(c._id), c]));
+  const ends = (series, key) => {
+    const points = series.filter((s) => s[key] != null);
+    return points.length >= 2 ? [points[0][key], points[points.length - 1][key]] : [null, null];
+  };
+  return kept.filter(([id]) => about.has(id)).map(([id, series]) => {
+    const c = about.get(id);
+    const [positionBefore, positionAfter] = ends(series, 'gscPosition');
+    const [clicksBefore, clicksAfter] = ends(series, 'gscClicks');
+    return {
+      contentId: id,
+      title: c.title || 'Untitled',
+      url: c.publishedUrl || c.targetPageUrl || '',
+      from: new Date(series[0].date).toISOString().slice(0, 10),
+      to: new Date(series[series.length - 1].date).toISOString().slice(0, 10),
+      positionBefore, positionAfter, clicksBefore, clicksAfter,
+    };
+  }).filter((r) => r.positionAfter !== null || r.clicksAfter !== null);
+}
+
 module.exports = {
   snapshotContent,
   gscQueryForm,
@@ -318,5 +366,6 @@ module.exports = {
   getOutcomeSeries,
   computeDelta,
   getReportDeltas,
+  getBeforeAfter,
   utcDay,
 };

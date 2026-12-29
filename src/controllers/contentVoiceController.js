@@ -6,7 +6,7 @@
  *
  *   GET /:workspaceNumber/content/:contentNumber/ai/voice
  *   PUT /:workspaceNumber/content/:contentNumber/ai/voice
- *       body { voice?: 'workspace' | 'none' | <voiceId>, avatarId?: <id> | null }
+ *       body { voice?: 'workspace' | 'none' | <voiceId> | 'pro:<slug>', avatarId?: <id> | null }
  *
  * Both answer the article's choice, what the next AI run uses (resolved: the
  * voice, the writer, the checkable rules the engine receives and a signature
@@ -14,6 +14,10 @@
  * writers for the two menus. The choice is stored on the article
  * (Content.voiceChoice), so every editor of the article gets the same result.
  * It is not article text: no revision bump, allowed on a done article.
+ *
+ * Custom Voice (Dec 2026): the answer also lists the pro voices for the menu
+ * (`proVoices`) and says whether the plan covers them (`entitled`). Free gets
+ * the list too: the menu shows them locked.
  */
 
 const mongoose = require('mongoose');
@@ -22,7 +26,9 @@ const BrandVoice = require('../models/BrandVoice');
 const Avatar = require('../models/Avatar');
 const contentVoice = require('../services/contentVoice');
 const sessionVoice = require('../services/sessionVoice');
-const { isDormantDefault } = require('../services/activeBrandVoice');
+const { isDormantDefault, standInOf } = require('../services/activeBrandVoice');
+const proVoice = require('../services/proVoice');
+const proCatalogue = require('../config/proVoices');
 
 const PROJECTION = { _id: 1, workspaceId: 1, contentNumber: 1, locked: 1, voiceChoice: 1 };
 
@@ -44,16 +50,40 @@ function cleanName(name, fallback) {
   return n || fallback;
 }
 
+/** A pro voice as a menu line. Everything else is on the Pro voices page. */
+function proVoiceLine(entry) {
+  return {
+    id: `${proVoice.PREFIX}${entry.slug}`,
+    slug: entry.slug,
+    name: entry.name,
+    role: entry.role,
+    group: entry.group,
+    promise: entry.promise,
+  };
+}
+
+/**
+ * The article's own voice that does not apply, for the note under the chips.
+ * reason 'plan': it is still there, but the plan does not cover it. 'gone': it
+ * was deleted.
+ */
+function missingVoice(id, voices) {
+  const pro = proVoice.entryOf(id);
+  if (pro) return { id, name: pro.name, reason: 'plan' };
+  const locked = voices.find((v) => String(v._id) === id);
+  return locked ? { id, name: cleanName(locked.name, 'Untitled'), reason: 'plan' } : { id, name: '', reason: 'gone' };
+}
+
 /** The answer of GET and PUT for this article (lean content). */
 async function voiceState(content) {
   const workspaceId = content.workspaceId;
   const choice = contentVoice.choiceOf(content);
-  const [voices, avatars, resolvedVoice, chosenAvatar] = await Promise.all([
+  const [voices, avatars, resolvedVoice, chosenAvatar, pro] = await Promise.all([
     // Locked voices (a downgraded plan) are listed too, marked locked: the
     // workspace's voice in use can be one of them (findActiveVoice), and the
     // chip must name it (round 3 trace D12). An article cannot pick one.
     BrandVoice.find({ workspace: workspaceId })
-      .select('_id name active chosenAt settings imageStyle locked')
+      .select('_id name active chosenAt switchedOffAt turn createdAt settings imageStyle locked')
       .sort({ createdAt: 1 })
       .lean(),
     Avatar.find({ workspace: workspaceId, locked: { $ne: true } })
@@ -65,8 +95,11 @@ async function voiceState(content) {
     // (as a voice is), flagged switchedOff so the chip can say so. The same
     // rule as the AI runs (aiController.loadSessionVoice).
     choice.avatarChosen && choice.avatarId ? contentVoice.findChosenAvatar(content, choice.avatarId) : Promise.resolve(null),
+    proVoice.workspaceProState(workspaceId),
   ]);
   const brandVoice = resolvedVoice.brandVoice;
+  // The plan no longer covers the workspace's pro voice: this one is used now.
+  const standIn = pro.paused ? standInOf(voices, pro.chosenAt) : null;
   const payload = sessionVoice.sessionVoicePayload(brandVoice, chosenAvatar);
   // Round 3 trace: the choice as it applies. A chosen voice that was deleted
   // or locked reads as the workspace default (what runs use), with
@@ -81,9 +114,16 @@ async function voiceState(content) {
   };
   return {
     choice: effective,
-    ...(missingChoice ? { missingChoice: true } : {}),
+    ...(missingChoice ? { missingChoice: true, missing: missingVoice(choice.voice, voices) } : {}),
     resolved: {
-      voice: brandVoice ? { id: String(brandVoice._id), name: cleanName(brandVoice.name, 'Untitled'), source: resolvedVoice.source } : null,
+      voice: brandVoice
+        ? {
+          id: String(brandVoice._id),
+          name: cleanName(brandVoice.name, 'Untitled'),
+          source: resolvedVoice.source,
+          ...(brandVoice.pro === true ? { pro: true, slug: brandVoice.slug, role: brandVoice.role } : {}),
+        }
+        : null,
       avatar: chosenAvatar
         ? {
           id: String(chosenAvatar._id),
@@ -98,10 +138,16 @@ async function voiceState(content) {
       id: String(v._id),
       name: cleanName(v.name, 'Untitled'),
       // An untouched, auto-created Default nobody chose reads as off, as on
-      // the Brand Voice page (activeBrandVoice.isDormantDefault).
-      active: v.active === true && !isDormantDefault(v),
+      // the Brand Voice page (activeBrandVoice.isDormantDefault). While a pro
+      // voice is in use, no custom voice is.
+      active: v === standIn || (v.active === true && !isDormantDefault(v) && !pro.inUse),
       ...(v.locked === true ? { locked: true } : {}),
     })),
+    // The workspace's own voice, for the "workspace voice" line of the menu
+    // while the article has another one.
+    proVoiceInUse: pro.inUse ? proVoiceLine(pro.inUse) : null,
+    proVoices: proCatalogue.list().map(proVoiceLine),
+    entitled: pro.entitled,
     avatars: avatars.map((a) => ({
       id: String(a._id),
       name: cleanName(a.name, 'Untitled writer'),
@@ -144,10 +190,15 @@ const putVoice = async (req, res) => {
         set['voiceChoice.voice'] = v;
       } else if (contentVoice.isId(v)) {
         const exists = await BrandVoice.exists({ _id: v, workspace: workspaceId, locked: { $ne: true } });
-        if (!exists) return res.status(404).json({ error: 'That brand voice is not in this workspace.', code: 'VOICE_NOT_FOUND' });
+        if (!exists) return res.status(404).json({ error: 'That voice is not in this workspace.', code: 'VOICE_NOT_FOUND' });
+        set['voiceChoice.voice'] = v;
+      } else if (proVoice.isProId(v)) {
+        const chosen = await proVoice.findChosenProVoice(workspaceId, v);
+        if (chosen.reason === 'gone') return res.status(404).json({ error: 'That pro voice does not exist.', code: 'VOICE_NOT_FOUND' });
+        if (!chosen.voice) return res.status(403).json({ error: proVoice.LOCKED_MESSAGE, code: proVoice.LOCKED_CODE });
         set['voiceChoice.voice'] = v;
       } else {
-        return res.status(400).json({ error: 'Choose a brand voice, the workspace default or no voice.', code: 'INVALID_VOICE' });
+        return res.status(400).json({ error: 'Choose a voice, the workspace voice or no voice.', code: 'INVALID_VOICE' });
       }
     }
 
@@ -163,7 +214,7 @@ const putVoice = async (req, res) => {
         const current = contentVoice.choiceOf(content);
         const keeps = current.avatarChosen && current.avatarId === String(avatar._id);
         if (avatar.active !== true && !keeps) {
-          return res.status(409).json({ error: 'That writer is turned off. Turn it on in Brand Voice, Writer Avatars.', code: 'AVATAR_OFF' });
+          return res.status(409).json({ error: 'That writer is turned off. Turn it on in Custom Voice, Writers.', code: 'AVATAR_OFF' });
         }
         set['voiceChoice.avatarId'] = new mongoose.Types.ObjectId(a);
       } else {

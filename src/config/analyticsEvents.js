@@ -56,6 +56,10 @@ const EVENTS = Object.freeze({
   import_url_succeeded: { lane: 'server', description: 'URL import succeeded {workspaceNumber, contentNumber} — authoritative (credit rows are free-tier-lossy)' },
   report_share_opened: { lane: 'server', description: 'Public report opened by an end client {shareId, orgId} — internal PDF renders excluded' },
   report_pdf_exported: { lane: 'server', description: 'Report PDF downloaded {workspaceNumber, period, orgId}' },
+  dashboard_created: { lane: 'server', description: 'Client dashboard created {workspaceNumber, templateKey, tabs}' },
+  dashboard_published: { lane: 'server', description: 'Client dashboard published {workspaceNumber, first: bool}' },
+  dashboard_shared: { lane: 'server', description: 'Client link of a dashboard turned on {workspaceNumber, created: bool, hasPassword: bool}' },
+  dashboard_share_opened: { lane: 'server', description: 'Client link of a dashboard opened {workspaceNumber}, once per visitor and half hour, nothing about the visitor' },
   onboarding_completed: { lane: 'server', description: 'Onboarding finished {answers} — answers become segmentation properties' },
   onboarding_skipped: { lane: 'server', description: 'Onboarding skipped' },
 
@@ -64,7 +68,7 @@ const EVENTS = Object.freeze({
   editor_closed: { lane: 'client', description: 'Editor session ended {scoreAtOpen, scoreAtClose, durationMs, wordDelta}' },
   format_applied: { lane: 'client', description: 'Inline mark applied {mark, via: toolbar|floating|shortcut} — via the applyMark choke point' },
   slash_menu_opened: { lane: 'client', description: 'Block slash-menu opened' },
-  slash_menu_item_selected: { lane: 'client', description: 'Slash-menu block chosen {item, query} — query captured before the filter clears' },
+  slash_menu_item_selected: { lane: 'client', description: 'Slash-menu block chosen {item} — the typed search is never stored' },
   toolbar_button_clicked: { lane: 'client', description: 'Top-toolbar action {button} — single onFormat funnel' },
   floating_toolbar_action: { lane: 'client', description: 'Floating-toolbar action {action}' },
   version_restored: { lane: 'client', description: 'Version history restore — the heaviest undo the product has' },
@@ -81,7 +85,7 @@ const EVENTS = Object.freeze({
   image_generated: { lane: 'client', description: 'AI image generation attempted from ImageBlock {ok}' },
   plan_action: { lane: 'client', description: 'Plan decision {action: approve|reject|reopen} — discrete twin of plan_approval_rate' },
   sidebar_panel_opened: { lane: 'client', description: 'Sidebar panel/tab opened {tab} — one event, five tab-state hooks' },
-  internal_link_inserted: { lane: 'client', description: 'Internal-link suggestion inserted {targetUrl, anchor}' },
+  internal_link_inserted: { lane: 'client', description: 'Internal-link suggestion inserted — the address and the text are never stored' },
   // Wave 5 Phase 6: the outline review is the one place a human visibly
   // corrects the engine, and until now approving it recorded nothing.
   outline_approved: { lane: 'client', description: 'Outline review approved {depth, sections}' },
@@ -94,6 +98,7 @@ const EVENTS = Object.freeze({
   notification_bell_opened: { lane: 'client', description: 'Notification bell panel opened' },
   notification_bell_item_clicked: { lane: 'client', description: 'Notification item followed {type?}' },
   upgrade_clicked: { lane: 'client', description: 'Upgrade link clicked {surface} — the 6 real link sites' },
+  limit_shown: { lane: 'client', description: 'A screen said that a limit is reached and kept its button off {surface}: nothing is refused by the server then' },
   settings_tab_viewed: { lane: 'client', description: 'Settings tab viewed {tab} — pathname effect in SettingsLayout' },
   checkout_started: { lane: 'client', description: 'Stripe Checkout initiated {surface} — portal redirects excluded' },
   onboarding_answer_selected: { lane: 'client', description: 'Onboarding question answered {step, choice} — last step = drop-off point' },

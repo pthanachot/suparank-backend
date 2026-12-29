@@ -92,8 +92,7 @@ function askedLine(commandName, n) {
     case 'grammar': return 'Fix grammar';
     case 'humanize': return 'Rewrite to sound natural';
     case 'readability': return 'Make sentences easier to read';
-    // Brand Voice QA (Dec 2026): the command's label is "Match brand voice" now.
-    case 'writer-tone': return 'Match your brand voice';
+    case 'writer-tone': return 'Match your voice';
     case 'auto-optimize': return 'Optimize the article';
     case 'title': return 'Rewrite the title';
     case 'alt-text': return 'Write alt text';

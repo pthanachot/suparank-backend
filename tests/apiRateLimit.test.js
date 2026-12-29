@@ -256,3 +256,42 @@ test('report builder: a design autosave (PATCH) uses the protected save bucket; 
   const anon = { method: 'PATCH', originalUrl: `/api/workspace/12/report-designs/${id}`, headers: {}, ip: '203.0.113.9', _rateLimitIdentity: { key: 'ip:x', kind: 'ip' } };
   assert.equal(bucketFor(anon), 'general', 'anonymous traffic never gets a protected bucket');
 });
+
+test('client dashboards: autosave uses the save bucket; the client link has its own limiters', async () => {
+  const id = '0123456789abcdef01234567';
+  const token = 'c'.repeat(64);
+  const userReq = (method, url) => ({ method, originalUrl: url, headers: {}, ip: '203.0.113.9', _rateLimitIdentity: { key: 'u:x', kind: 'user' } });
+  assert.equal(bucketFor(userReq('PATCH', `/api/workspace/12/client-dashboards/${id}`)), 'save');
+  assert.equal(bucketFor(userReq('PATCH', `/api/workspace/12/client-dashboards/${id}/share`)), 'general');
+  assert.equal(bucketFor(userReq('POST', `/api/workspace/12/client-dashboards/${id}/data`)), 'general');
+
+  for (const url of [`/api/public/dashboards/${token}`, `/api/public/dashboards/${token}/data?tab=a`, `/api/public/dashboards/${token}/meta`]) {
+    assert.equal(skip({ method: 'GET', originalUrl: url }), true, url);
+  }
+  for (const url of ['/api/public/dashboardsx/a', `/api/workspace/1/client-dashboards/${id}`, `/api/auth/verify?next=/api/public/dashboards/${token}`]) {
+    assert.equal(skip({ method: 'GET', originalUrl: url }), false, url);
+  }
+
+  const { buildDashboardLimiters } = require('../src/middleware/apiRateLimit');
+  const app = express();
+  app.set('trust proxy', 1);
+  app.get('/:token', ...buildDashboardLimiters({ perVisitorAndLink: 2, perVisitor: 3, perLink: 4 }), (_req, res) => res.json({ ok: true }));
+  const warned = [];
+  const realWarn = console.warn;
+  console.warn = (line) => warned.push(String(line));
+  const server = app.listen(0);
+  const hit = async (link, ip) => (await fetch(`http://127.0.0.1:${server.address().port}/${link}`, { headers: { 'x-forwarded-for': ip } })).status;
+  try {
+    const other = 'd'.repeat(64);
+    assert.deepEqual([await hit(token, '198.51.100.1'), await hit(token, '198.51.100.1'), await hit(token, '198.51.100.1')], [200, 200, 429], 'one visitor on one link');
+    assert.equal(await hit(other, '198.51.100.1'), 429, 'the same visitor over all links');
+    assert.equal(await hit(token, '198.51.100.2'), 200, 'another visitor is not affected');
+    assert.equal(await hit(token, '198.51.100.3'), 200);
+    assert.equal(await hit(token, '198.51.100.4'), 429, 'the link over all visitors');
+    assert.ok(warned.length > 0);
+    assert.ok(warned.every((line) => !line.includes(token)), 'the token is never logged');
+  } finally {
+    console.warn = realWarn;
+    server.close();
+  }
+});

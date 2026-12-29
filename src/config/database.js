@@ -124,6 +124,30 @@ const connectDB = async () => {
     const VisibilityAuditSuppression = require('../models/VisibilityAuditSuppression');
     await VisibilityAuditSuppression.syncIndexes();
     console.log('[db] AI Audits indexes synced');
+    // Client Dashboard: the unique token hash is the client link, the partial
+    // unique index keeps one open link per dashboard, and the TTLs remove
+    // ended links, deleted dashboards and old answers. One e-mail row per
+    // dashboard and period is what keeps an e-mail from going out twice.
+    const DashboardShare = require('../models/DashboardShare');
+    await DashboardShare.syncIndexes();
+    const ClientDashboard = require('../models/ClientDashboard');
+    await ClientDashboard.syncIndexes();
+    const DashboardDataCache = require('../models/DashboardDataCache');
+    await DashboardDataCache.syncIndexes();
+    await require('../models/DashboardCounter').syncIndexes();
+    await require('../models/DashboardSchedule').syncIndexes();
+    await require('../models/DashboardMail').syncIndexes();
+    console.log('[db] Client Dashboard indexes synced');
+    // Logos of websites: the unique name is what makes one process fetch it.
+    await require('../models/SiteIcon').syncIndexes();
+    await require('../models/BrandSite').syncIndexes();
+
+    // Usage statistics: the unique indexes keep one row per day, visitor and
+    // account, the end dates (45 days, 13 months) are indexes too.
+    await require('../models/UsageEvent').syncIndexes();
+    await require('../models/UsageDaily').syncIndexes();
+    await require('../models/FeatureDaily').syncIndexes();
+    await require('../models/JourneyProfile').syncIndexes();
 
     return conn;
   } catch (error) {

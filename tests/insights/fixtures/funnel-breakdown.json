@@ -1,0 +1,82 @@
+{
+  "range": { "from": "2026-12-02T00:00:00.000Z", "to": "2026-12-29T23:59:59.999Z", "days": 28 },
+  "previous": { "from": "2026-11-04T00:00:00.000Z", "to": "2026-12-01T23:59:59.999Z", "days": 28 },
+  "meta": { "generatedAt": "2026-12-29T10:15:00.000Z", "rolledUpTo": "2026-12-29T09:50:04.000Z", "trackingOn": true, "paymentsLive": true, "firstBrowserDay": "2026-09-25" },
+  "filters": { "channel": null, "device": null, "plan": null, "tool": null },
+  "by": "channel",
+  "total": 8,
+  "rows": [
+    {
+      "key": "search",
+      "label": "Search",
+      "visitors": 2195,
+      "visitorsSignedUp": 93,
+      "signUpShare": 0.042,
+      "counts": { "account": 93, "setup": 70, "value": 54, "habit": 21, "checkout": 5, "paid": 3, "kept": 0 },
+      "paidShare": 0.032
+    },
+    {
+      "key": "direct",
+      "label": "Direct",
+      "visitors": 1040,
+      "visitorsSignedUp": 69,
+      "signUpShare": 0.066,
+      "counts": { "account": 70, "setup": 55, "value": 44, "habit": 16, "checkout": 4, "paid": 3, "kept": 0 },
+      "paidShare": 0.043
+    },
+    {
+      "key": "ai",
+      "label": "AI assistant",
+      "visitors": 530,
+      "visitorsSignedUp": 61,
+      "signUpShare": 0.115,
+      "counts": { "account": 61, "setup": 40, "value": 31, "habit": 16, "checkout": 4, "paid": 1, "kept": 0 },
+      "paidShare": 0.016
+    },
+    {
+      "key": "referral",
+      "label": "Referral",
+      "visitors": 322,
+      "visitorsSignedUp": 19,
+      "signUpShare": 0.059,
+      "counts": { "account": 19, "setup": 13, "value": 8, "habit": 3, "checkout": 1, "paid": 0, "kept": 0 },
+      "paidShare": null
+    },
+    {
+      "key": "newsletter",
+      "label": "Newsletter",
+      "visitors": 204,
+      "visitorsSignedUp": 18,
+      "signUpShare": 0.088,
+      "counts": { "account": 18, "setup": 13, "value": 9, "habit": 3, "checkout": 1, "paid": 1, "kept": 0 },
+      "paidShare": null
+    },
+    {
+      "key": "ads",
+      "label": "Ads",
+      "visitors": 167,
+      "visitorsSignedUp": 6,
+      "signUpShare": 0.036,
+      "counts": { "account": 6, "setup": 4, "value": 3, "habit": 2, "checkout": 1, "paid": 0, "kept": 0 },
+      "paidShare": null
+    },
+    {
+      "key": "social",
+      "label": "Social",
+      "visitors": 263,
+      "visitorsSignedUp": 4,
+      "signUpShare": 0.015,
+      "counts": { "account": 4, "setup": 3, "value": 3, "habit": 1, "checkout": 1, "paid": 0, "kept": 0 },
+      "paidShare": null
+    },
+    {
+      "key": null,
+      "label": "Not known",
+      "visitors": null,
+      "visitorsSignedUp": null,
+      "signUpShare": null,
+      "counts": { "account": 232, "setup": 150, "value": 108, "habit": 45, "checkout": 16, "paid": 11, "kept": 0 },
+      "paidShare": 0.047
+    }
+  ]
+}

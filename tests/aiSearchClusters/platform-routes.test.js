@@ -51,12 +51,13 @@ const routes = activeLines
   .map(([line, verb, routePath, gates]) => ({ line, verb, path: routePath, gates }));
 
 describe('route source guard', () => {
-  it('exactly the five SPEC D4 routes, each on ONE line', () => {
+  it('exactly the five SPEC D4 routes and the map read, each on ONE line', () => {
     assert.deepEqual(routes.map((r) => `${r.verb.toUpperCase()} ${r.path}`), [
       'GET /:workspaceNumber/search-clusters/meta',
       'GET /:workspaceNumber/search-clusters',
       'POST /:workspaceNumber/search-clusters',
       'GET /:workspaceNumber/search-clusters/:runId',
+      'GET /:workspaceNumber/search-clusters/:runId/map',
       'DELETE /:workspaceNumber/search-clusters/:runId',
     ]);
     // No route definition spans lines (the CI parsers are line based).
@@ -213,7 +214,7 @@ describe('real HTTP: role gates, tenancy, limiter', () => {
   it('no token: 401 on every route', async () => {
     const t = await tenant('Anon', 'owner');
     const id = String(new mongoose.Types.ObjectId());
-    for (const [m, p] of [['GET', '/meta'], ['GET', ''], ['POST', ''], ['GET', `/${id}`], ['DELETE', `/${id}`]]) {
+    for (const [m, p] of [['GET', '/meta'], ['GET', ''], ['POST', ''], ['GET', `/${id}`], ['GET', `/${id}/map`], ['DELETE', `/${id}`]]) {
       const res = await request(server, m, `${base(t)}${p}`, { body: m === 'POST' ? body() : undefined });
       assert.equal(res.status, 401, `${m} ${p}`);
     }

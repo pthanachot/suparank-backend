@@ -28,6 +28,7 @@ const ReportDesign = require('../models/ReportDesign');
 const ReportSnapshot = require('../models/ReportSnapshot');
 const OrgReportTemplate = require('../models/OrgReportTemplate');
 const SPEC = require('../config/reportWidgetSpec.json');
+const proReports = require('../config/proReports');
 
 const FORMATS = SPEC.formats;
 const DEFAULT_FORMAT = SPEC.defaultFormat;
@@ -40,7 +41,8 @@ const WIDGET_SPECS = SPEC.widgets;
  * Client Reports v3 (params, recipe, page art, report images, 5 fonts),
  * 4 = the Dec 19 design elements (shape text, icon, link and fit; typed and
  * ring KPIs; see V4_PROPS), 5 = report assets (the client logo in params and
- * on images, typed tables; see V5_PROPS and usesV5Features).
+ * on images, typed tables; see V5_PROPS and usesV5Features), 6 = the full
+ * report widgets (config/proReports PRO_WIDGET_TYPES; see usesV6Features).
  */
 const EDITOR_SCHEMA = SPEC.editorSchema;
 
@@ -59,7 +61,7 @@ const V3_HEADING_LEVEL = 'hero';
 const RECIPE_DETAILS = ['summary', 'standard', 'detailed'];
 
 /** Starters a design can be cloned from (frontend TemplateKey). */
-const TEMPLATE_KEYS = ['seo-monthly', 'ai-visibility', 'executive-summary', 'blank'];
+const TEMPLATE_KEYS = ['seo-monthly', 'ai-visibility', 'executive-summary', 'blank', ...proReports.PRO_TEMPLATE_KEYS];
 
 function _hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -100,7 +102,7 @@ function assetPath(id) {
 }
 
 function _enumValues(spec) {
-  if (spec.valuesFrom === 'metrics') return SPEC.metrics;
+  if (spec.valuesFrom === 'metrics') return spec.values ? [...SPEC.metrics, ...spec.values] : SPEC.metrics;
   return spec.values || [];
 }
 
@@ -150,6 +152,22 @@ function sanitizeProp(spec, value) {
       }
       const capped = out.slice(0, spec.max);
       return capped.length < spec.min ? [...spec.default] : capped;
+    }
+    case 'rows': {
+      // Editor schema 6. An empty row stays: the inspector adds one before it is filled in.
+      const out = [];
+      for (const raw of Array.isArray(value) ? value : []) {
+        if (out.length >= spec.max) break;
+        if (!_isPlainObject(raw)) continue;
+        const row = {};
+        let keep = true;
+        for (const [key, f] of Object.entries(spec.fields)) {
+          if (f.kind === 'enum' && f.required === true && !_enumValues(f).includes(raw[key])) keep = false;
+          row[key] = sanitizeProp(f, raw[key]);
+        }
+        if (keep) out.push(row);
+      }
+      return out;
     }
     default:
       return undefined;
@@ -388,6 +406,10 @@ function _dropLoneGroupIds(blocks) {
  * Editor schema 5 (no new rule, the spec drives it): image.source takes
  * "clientLogo"; table gains source (dataset | typed) and typedRows (text);
  * params.clientLogo via sanitizeParams (rule 10).
+ * Editor schema 6: the full report widgets, and the prop kind "rows": the
+ * plain objects of an array, in order, the first max kept. Every row gets
+ * exactly the spec's fields (same rules as a prop). A row whose `required`
+ * enum is not in the list is dropped. An empty row is kept.
  * Doc key order: schemaVersion, format, theme, pages, showComparisons?, params?, recipe?
  */
 function sanitizeDoc(input) {
@@ -475,9 +497,13 @@ function sanitizeDoc(input) {
  * crosses only on a typed table (source "typed"): rows an agency typed and
  * then switched away from are not on the client's pages, so the prop is
  * blanked to "" (its default, so rendering does not change).
+ * Editor schema 6: a goal table shows every goal; a trend or a number strip
+ * needs one only while it draws the goal. What an agency typed into a full
+ * report widget and does not show stays private too (_publicProProps).
  */
 function publicDoc(doc, opts = {}) {
   const { recipe: _recipe, params, ...rest } = doc;
+  const goalKeys = new Set(params ? params.goals.map((g) => g.metric) : []);
   const out = {
     ...rest,
     pages: doc.pages.map((p) => {
@@ -485,16 +511,18 @@ function publicDoc(doc, opts = {}) {
         id: p.id,
         name: '',
         background: p.background,
-        blocks: p.blocks.filter((b) => b.hidden !== true).map(_publicBlock),
+        blocks: p.blocks.filter((b) => b.hidden !== true).map((b) => _publicBlock(b, goalKeys)),
       };
       if (p.backgroundImage) page.backgroundImage = { ...p.backgroundImage };
       return page;
     }),
   };
   if (params) {
-    const metrics = _shownMetricKeys(out.pages);
+    const shown = _shownGoals(out.pages);
     const tokens = _tokenKeys(out.pages, opts && typeof opts.note === 'string' ? opts.note : '');
-    const goals = params.goals.filter((g) => metrics.has(g.metric)).map((g) => ({ ...g }));
+    // The two goal sentences ({{headline_goals}}) read the whole list too.
+    const allGoals = shown.all || tokens.has('headline_goals') || tokens.has('reading_goals');
+    const goals = params.goals.filter((g) => allGoals || shown.metrics.has(g.metric)).map((g) => ({ ...g }));
     const fields = params.fields.filter((f) => tokens.has(f.key)).map((f) => ({ key: f.key, label: '', value: f.value }));
     const clientLogo = isAssetId(params.clientLogo) && _showsClientLogo(out.pages) ? params.clientLogo : null;
     if (params.client !== '' || params.preparedFor !== '' || goals.length > 0 || fields.length > 0 || clientLogo !== null) {
@@ -516,30 +544,31 @@ function isTypedTable(b) {
 }
 
 // The props of each widget type that hold metric keys (spec valuesFrom "metrics").
-const METRIC_PROPS_BY_TYPE = (() => {
-  const out = {};
-  for (const [type, widget] of Object.entries(WIDGET_SPECS || {})) {
-    for (const [prop, def] of Object.entries((widget && widget.props) || {})) {
-      if (def && def.valuesFrom === 'metrics') (out[type] = out[type] || []).push(prop);
-    }
-  }
-  return out;
-})();
+const { METRIC_PROPS_BY_TYPE } = require('./reportReads');
 
-/** The metric keys the (visible) blocks of `pages` show. */
-function _shownMetricKeys(pages) {
+/**
+ * Whose goals the (visible) blocks of `pages` show: `metrics`, the keys whose
+ * goal a widget may draw, and `all`, true when a goal table lists every goal.
+ */
+function _shownGoals(pages) {
   const keys = new Set();
+  let all = false;
   for (const p of pages) {
     for (const b of p.blocks) {
+      if (b.type === 'goalTable') all = true;
       // Editor schema 4: a typed KPI ("Big number") shows the agency's own number: its metric prop is only a default.
       if (b.type === 'kpi' && b.props.source === 'typed') continue;
+      if (b.type === 'detailTable') continue;
+      if ((b.type === 'statStrip' || b.type === 'trend') && b.props.showGoal !== true) continue;
+      // A goal typed on the trend itself stands in for the report's.
+      if (b.type === 'trend' && b.props.goal > 0) continue;
       for (const prop of METRIC_PROPS_BY_TYPE[b.type] || []) {
         const v = b.props[prop];
         for (const k of Array.isArray(v) ? v : [v]) if (typeof k === 'string') keys.add(k);
       }
     }
   }
-  return keys;
+  return { metrics: keys, all };
 }
 
 // The frontend's TOKEN_PATTERN (variables.ts); a key is the inside trimmed and lowercased.
@@ -563,7 +592,7 @@ function _tokenKeys(pages, note) {
   return keys;
 }
 
-function _publicBlock(b) {
+function _publicBlock(b, goalKeys) {
   const out = { ...b };
   delete out.name;
   delete out.groupId;
@@ -571,7 +600,47 @@ function _publicBlock(b) {
   if (b.type === 'table' && _isPlainObject(b.props) && !isTypedTable(b) && typeof b.props.typedRows === 'string' && b.props.typedRows !== '') {
     out.props = { ...b.props, typedRows: '' };
   }
+  const pro = _isPlainObject(b.props) ? _publicProProps(b.type, b.props, goalKeys) : null;
+  if (pro) out.props = pro;
   return out;
+}
+
+/** The columns of an action the agency can hide. What it is, and its group, always show. */
+const ACTION_COLUMNS = ['why', 'owner', 'due', 'effect', 'status'];
+
+/**
+ * Editor schema 6: the props of a full report widget without what its page
+ * does not show, or null when nothing changes. An action's owner in a hidden
+ * column, rows past the limit, texts for a number that is not in the strip
+ * or has no goal in the goal table (`goalKeys`: the metrics with a goal), a
+ * goal typed on a line that does not draw it and the numbers of another table
+ * must not travel to a client link.
+ */
+function _publicProProps(type, props, goalKeys) {
+  if (type === 'actions' && Array.isArray(props.rows) && props.rows.length > 0) {
+    const shown = Array.isArray(props.columns) && props.columns.length > 0 ? new Set(props.columns) : null;
+    const rows = props.rows
+      .filter((r) => typeof r.what === 'string' && r.what.trim() !== '')
+      .slice(0, props.limit)
+      .map((r) => {
+        if (!shown) return r;
+        const out = { ...r };
+        for (const key of ACTION_COLUMNS) if (!shown.has(key) && _hasOwn(out, key)) out[key] = key === 'status' ? 'none' : '';
+        return out;
+      });
+    return { ...props, rows };
+  }
+  if (type === 'statStrip' && Array.isArray(props.texts) && props.texts.length > 0) {
+    return { ...props, texts: props.texts.filter((t) => props.metrics.includes(t.metric)) };
+  }
+  if (type === 'goalTable' && Array.isArray(props.texts) && props.texts.length > 0) {
+    return { ...props, texts: props.texts.filter((t) => goalKeys.has(t.metric)) };
+  }
+  if (type === 'trend' && props.showGoal !== true && props.goal > 0) return { ...props, goal: 0 };
+  if (type === 'detailTable' && props.dataset !== 'periods' && Array.isArray(props.metrics) && props.metrics.length > 0) {
+    return { ...props, metrics: [] };
+  }
+  return null;
 }
 
 /**
@@ -872,6 +941,33 @@ function preV5Doc(doc) {
   return _mapBlocks(doc, preV5Block);
 }
 
+// ─── Editor schema 6: the full report widgets ───────────────────
+
+/** Values schema 6 added to older widgets: a slide title and large quotes. An older editor resets them to the default. */
+const V6_VALUES = {
+  heading: ['level', 'slide'],
+  highlights: ['frame', 'large'],
+};
+
+/**
+ * True when a doc holds a full report widget (config/proReports) or one of
+ * V6_VALUES. An editor from before schema 6 does not know the types and
+ * drops the whole block on its next save. Hidden blocks count. Schema 6
+ * added types and values only, no prop to an older widget: a doc without one
+ * is stored, signed and shown exactly as before, so it needs no "before
+ * schema 6" signature step. Who may use what (paid plans) looks at the
+ * widget types alone, never at this.
+ */
+function usesV6Features(doc) {
+  if (proReports.proWidgetTypesIn(doc).size > 0) return true;
+  return (_isPlainObject(doc) && Array.isArray(doc.pages) ? doc.pages : []).some((p) =>
+    (_isPlainObject(p) && Array.isArray(p.blocks) ? p.blocks : []).some((b) => {
+      const [prop, value] = (_isPlainObject(b) && _isPlainObject(b.props) && V6_VALUES[b.type]) || [];
+      return prop !== undefined && b.props[prop] === value;
+    })
+  );
+}
+
 /**
  * The editor schema level behind a doc write: the body's `editorSchema`
  * when it is an integer (the frontend sends SPEC.editorSchema), else 2 when
@@ -910,7 +1006,10 @@ function writerKeepsCanvas(rawDoc, editorSchema) {
  *    produce none);
  *  - level < 5: refused when the clean write uses no schema 5 feature while
  *    the stored doc uses one (usesV5Features: a client logo in params or on
- *    an image, a typed table; an editor before schema 5 can produce none).
+ *    an image, a typed table; an editor before schema 5 can produce none);
+ *  - level < 6: refused when the clean write holds no full report widget, no
+ *    slide title and no large quotes while the stored doc holds one
+ *    (usesV6Features).
  * A writer at EDITOR_SCHEMA or above is never refused. A design or template
  * without those features stays writable by older editors (a schema 3 tab
  * keeps saving a report that has no Dec 19 element).
@@ -925,6 +1024,7 @@ function isOutdatedEditorWrite(storedDoc, rawDoc, cleanDoc, editorSchema) {
   if (level < 3 && !usesV3Features(cleanDoc) && usesV3Features(stored)) return true;
   if (level < 4 && !usesV4Features(cleanDoc) && usesV4Features(stored)) return true;
   if (level < 5 && !usesV5Features(cleanDoc) && usesV5Features(stored)) return true;
+  if (level < 6 && !usesV6Features(cleanDoc) && usesV6Features(stored)) return true;
   return false;
 }
 
@@ -1215,6 +1315,31 @@ function _capError() {
   );
 }
 
+/**
+ * Full reports are for paid plans: the effective tier of the ORGANIZATION is
+ * not 'free' (tierService: trials and the past-due grace count as paid).
+ * No organization counts as free, like pro voices.
+ */
+async function hasFullReports(organizationId) {
+  if (!organizationId) return false;
+  // Lazy: only a doc with a full report widget needs the billing code.
+  const { tier } = (await require('./tierService').getOrgTierConfig(organizationId)) || {};
+  return !!tier && tier !== 'free';
+}
+
+/**
+ * 403 UPGRADE_REQUIRED when a free organization would get a full report: the
+ * starter is one (`templateKey`), or `doc` holds a full report widget type
+ * that is not in `keep` (a Set: what the stored report already has). The
+ * types count, not only the key, so a changed templateKey opens nothing.
+ */
+async function assertProAllowed(organizationId, doc, { templateKey = null, keep = null } = {}) {
+  const added = [...proReports.proWidgetTypesIn(doc)].some((t) => !(keep && keep.has(t)));
+  if (!added && !proReports.isProTemplateKey(templateKey)) return;
+  if (await hasFullReports(organizationId)) return;
+  throw _error(403, proReports.UPGRADE_MESSAGE, proReports.UPGRADE_CODE);
+}
+
 /** An agency template that is missing, deleted, or not in this org. */
 function _templateGone() {
   return _error(404, 'This template was deleted.', 'template_gone');
@@ -1469,6 +1594,7 @@ async function createDesign({
   if (key !== null && !TEMPLATE_KEYS.includes(key)) throw _error(400, 'Unknown template');
   const clean = sanitizeDoc(doc);
   if (docTooLarge(clean)) throw _tooLargeError();
+  await assertProAllowed(organizationId, clean, { templateKey: key });
   await _assertBelowCap(workspaceId);
 
   const created = await _createBelowCap(workspaceId, {
@@ -1519,9 +1645,10 @@ async function createDesignFromOrgTemplate({
     ? sanitizeDoc({ ...templateDoc, params: paramsFromTemplate(templateDoc.params || null, params) })
     : templateDoc;
   if (docTooLarge(clean)) throw _tooLargeError();
+  const key = TEMPLATE_KEYS.includes(template.baseTemplateKey) ? template.baseTemplateKey : null;
+  await assertProAllowed(organizationId, clean, { templateKey: key });
   await _assertBelowCap(workspaceId);
 
-  const key = TEMPLATE_KEYS.includes(template.baseTemplateKey) ? template.baseTemplateKey : null;
   const created = await _createBelowCap(workspaceId, {
     organizationId: organizationId || null,
     name: cleanName,
@@ -1570,7 +1697,7 @@ async function updateFromTemplate(workspaceId, organizationId, designId, input =
   if (!_isId(workspaceId) || !_isId(designId)) throw _notFound();
 
   const current = await ReportDesign.findOne({ _id: designId, workspaceId })
-    .select('orgTemplateId orgTemplateDocVersion orgTemplateDocSig orgTemplateBlockIds orgTemplateBlockSigs version doc')
+    .select('orgTemplateId orgTemplateDocVersion orgTemplateDocSig orgTemplateBlockIds orgTemplateBlockSigs version doc templateKey published.doc proTypes')
     .lean();
   if (!current) throw _notFound();
   if (!current.orgTemplateId) throw _templateGone();
@@ -1582,6 +1709,7 @@ async function updateFromTemplate(workspaceId, organizationId, designId, input =
   const merged = mergeKeepLocal(templateDoc, currentDoc, current.orgTemplateBlockIds, current.orgTemplateBlockSigs, { keepLocal });
   const clean = sanitizeDoc(merged.doc);
   if (docTooLarge(clean)) throw _tooLargeError();
+  await assertProAllowed(organizationId, clean, { keep: proReports.keptProTypes(current, current.templateKey) });
   const resultSig = docSignature(clean);
 
   if (body.dryRun === true) {
@@ -1624,6 +1752,7 @@ async function updateFromTemplate(workspaceId, organizationId, designId, input =
         updatedBy: userId || null,
       },
       $inc: { version: 1 },
+      ...proReports.seenProTypes(clean),
     },
     { new: true }
   ).lean();
@@ -2047,6 +2176,10 @@ async function _fillEmptyNotesForEmail(workspaceId, designId) {
  * doc uses answers 409 editor_outdated (isOutdatedEditorWrite). The editor
  * sends `editorSchema`; without it the stored doc is read first.
  *
+ * A doc that adds a full report widget the stored report does not have
+ * answers 403 UPGRADE_REQUIRED for a free organization. `organizationId` is
+ * the workspace's live one; left out, the design's own stands in.
+ *
  * A PATCH whose only change is isDefault is not a layout edit (the editor's
  * autosave never sends it), so it skips the version check and the bump and
  * returns the current version (review fix): setting the monthly default
@@ -2054,7 +2187,7 @@ async function _fillEmptyNotesForEmail(workspaceId, designId) {
  * 409, just as setDefault never bumps the designs it clears. `version` is
  * still required in the body.
  */
-async function updateDesign(workspaceId, designId, input = {}, userId = null) {
+async function updateDesign(workspaceId, designId, input = {}, userId = null, { organizationId } = {}) {
   const body = input && typeof input === 'object' ? input : {};
   const { version } = body;
   if (!Number.isInteger(version)) throw _error(400, 'version must be an integer');
@@ -2134,10 +2267,13 @@ async function updateDesign(workspaceId, designId, input = {}, userId = null) {
       throw editorOutdatedError(stored.version, 'report');
     }
   }
+  if ($set.doc !== undefined && proReports.proWidgetTypesIn($set.doc).size > 0) {
+    await _assertNoNewProWidgets(workspaceId, designId, $set.doc, { version, organizationId });
+  }
 
   const updated = await ReportDesign.findOneAndUpdate(
     { _id: designId, workspaceId, version },
-    { $set, $inc: { version: 1 } },
+    { $set, $inc: { version: 1 }, ...($set.doc ? proReports.seenProTypes($set.doc) : {}) },
     { new: true }
   ).lean();
 
@@ -2166,6 +2302,21 @@ async function updateDesign(workspaceId, designId, input = {}, userId = null) {
     out.isDefault = true;
   }
   return serializeDesign(out, { withDoc: true });
+}
+
+/**
+ * updateDesign's paid check. A paid organization costs one plan lookup; only
+ * a free one (a downgraded account) also reads the stored report. A write
+ * that is behind the stored version passes: it gets its 409 right after.
+ */
+async function _assertNoNewProWidgets(workspaceId, designId, doc, { version, organizationId }) {
+  if (organizationId !== undefined && (await hasFullReports(organizationId))) return;
+  const stored = await ReportDesign.findOne({ _id: designId, workspaceId })
+    .select('version organizationId templateKey doc published.doc proTypes')
+    .lean();
+  if (!stored) throw _notFound();
+  if (stored.version > version) return;
+  await assertProAllowed(organizationId === undefined ? stored.organizationId : organizationId, doc, { keep: proReports.keptProTypes(stored, stored.templateKey) });
 }
 
 /**
@@ -2513,18 +2664,21 @@ async function getPublishedForShare(designId, workspaceId) {
  * never the monthly default, version 1. The design cap applies. A copy of a
  * linked design stays linked to the same agency template (same docVersion
  * and sync signature, so the same local-edit state); it never inherits the
- * source's applyId (that tags the bulk apply's own design only).
+ * source's applyId (that tags the bulk apply's own design only). A copy of
+ * a full report needs a paid plan.
  */
 async function duplicateDesign(workspaceId, designId, { userId = null, organizationId } = {}) {
   if (!_isId(workspaceId) || !_isId(designId)) throw _notFound();
   const src = await ReportDesign.findOne({ _id: designId, workspaceId }).lean();
   if (!src) throw _notFound();
+  const orgId = (organizationId !== undefined ? organizationId : src.organizationId) || null;
+  await assertProAllowed(orgId, src.doc, { templateKey: src.templateKey });
   await _assertBelowCap(workspaceId);
 
   const baseName = typeof src.name === 'string' && src.name.trim() ? src.name.trim() : 'Untitled report';
   const name = `${baseName} copy`.slice(0, LIMITS.nameMax).trim();
   const created = await _createBelowCap(workspaceId, {
-    organizationId: (organizationId !== undefined ? organizationId : src.organizationId) || null,
+    organizationId: orgId,
     name,
     templateKey: typeof src.templateKey === 'string' ? src.templateKey : null,
     doc: sanitizeDoc(src.doc),
@@ -2654,6 +2808,9 @@ module.exports = {
   preV5Doc,
   isTypedTable,
   writerLevel,
+  usesV6Features,
+  hasFullReports,
+  assertProAllowed,
   sanitizePageBackgroundImage,
   sanitizeParams,
   sanitizeRecipe,

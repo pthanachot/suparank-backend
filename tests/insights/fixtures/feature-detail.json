@@ -1,0 +1,64 @@
+{
+  "range": { "from": "2026-12-02T00:00:00.000Z", "to": "2026-12-29T23:59:59.999Z", "days": 28 },
+  "previous": { "from": "2026-11-04T00:00:00.000Z", "to": "2026-12-01T23:59:59.999Z", "days": 28 },
+  "meta": { "generatedAt": "2026-12-29T10:15:00.000Z", "rolledUpTo": "2026-12-29T09:50:04.000Z", "trackingOn": true, "paymentsLive": true, "firstBrowserDay": "2026-09-25" },
+  "every": "day",
+  "feature": {
+    "key": "keyword-research",
+    "name": "Keyword Research",
+    "area": "research",
+    "plan": "all",
+    "openedPeople": 264,
+    "people": 336,
+    "accounts": 312,
+    "times": 2546,
+    "signedOutTimes": 0,
+    "previousTimes": 2339,
+    "successShare": 0.975,
+    "errors": 62,
+    "limits": 59,
+    "limitPeople": 41,
+    "medianSeconds": 2.3,
+    "again7": { "share": 0.532, "of": 269 },
+    "week4": { "share": 0.357, "of": 235 },
+    "freePeople": 281,
+    "paidPeople": 55,
+    "payShare": { "users": { "share": 0.163, "of": 312 }, "others": { "share": 0.179, "of": 390 } },
+    "points": [81, 106, 129, 29, 40, 79, 128, 112, 121, 88, 31, 29, 148, 114, 114, 118, 107, 44, 44, 106, 94, 156, 120, 93, 40, 38, 164, 73]
+  },
+  "actions": [
+    {
+      "key": "search",
+      "label": "Search keywords",
+      "kind": "do",
+      "credits": "keywordLookup",
+      "people": 336,
+      "times": 1400,
+      "ok": 1307,
+      "limits": 59,
+      "errors": 34,
+      "successShare": 0.975,
+      "medianSeconds": 3.8
+    },
+    { "key": "detail", "label": "Open a keyword", "kind": "see", "credits": null, "people": 235, "times": 942, "ok": 919, "limits": 0, "errors": 23, "successShare": 0.976, "medianSeconds": 0.6 },
+    {
+      "key": "history",
+      "label": "Open or delete an old search",
+      "kind": "see",
+      "credits": null,
+      "people": 81,
+      "times": 204,
+      "ok": 199,
+      "limits": 0,
+      "errors": 5,
+      "successShare": 0.975,
+      "medianSeconds": 0.2
+    }
+  ],
+  "plans": [
+    { "plan": "free", "people": 281, "times": 1477 },
+    { "plan": "standard", "people": 30, "times": 484 },
+    { "plan": "professional", "people": 18, "times": 382 },
+    { "plan": "agency", "people": 7, "times": 203 }
+  ]
+}

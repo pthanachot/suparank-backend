@@ -94,6 +94,8 @@ function invalidateOrgCache(orgId) {
   for (const [key, entry] of [...cache]) {
     if (entry.orgId === id) cacheDelete(key);
   }
+  // The dashboards' answers too, in memory and in the database.
+  require('./dashboardData/cache').purgeSource(id, 'ga4');
 }
 
 // ─── Errors (decision 9) ──────────────────────────────────────────────────
@@ -1457,7 +1459,10 @@ module.exports = {
   getAiTraffic,
   getLandingPages,
   CHANNELS,
+  channelFilter, // dashboards: the same organic and AI filters
+  metaOf,
   // Dates
+  todayIn,
   DATE_RANGES: Object.keys(DATE_RANGE_DAYS),
   normalizeDateRange,
   windowsFor,

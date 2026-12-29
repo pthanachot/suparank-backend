@@ -79,7 +79,7 @@ describe('issue 1: NO_SEARCH_DATA', () => {
   it('serves plain copy for the code', () => {
     assert.deepEqual(runner.runError('NO_SEARCH_DATA'), {
       code: 'NO_SEARCH_DATA',
-      message: 'We found no Google search data for this topic, so we did not build a plan. You were not charged. Try a broader or more common topic.',
+      message: 'We found no Google search data for this topic, so we did not build a map. You were not charged. Try a broader or more common topic.',
     });
     assert.ok(!/[\u2013\u2014]/.test(runner.ERROR_COPY.NO_SEARCH_DATA), 'no en or em dashes');
   });

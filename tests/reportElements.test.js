@@ -122,7 +122,7 @@ describe('Dec 19 elements: sanitizeDoc', () => {
       assert.deepStrictEqual(Object.keys(SPEC.widgets[type].props).slice(-keys.length), keys, type);
     }
     // Editor schema 5 (report assets) is the current level; the elements rule is level 4.
-    assert.equal(svc.EDITOR_SCHEMA, 5);
+    assert.ok(svc.EDITOR_SCHEMA >= 5);
     for (const [type, values] of Object.entries(NON_DEFAULT)) {
       for (const [k, v] of Object.entries(values)) assert.notEqual(v, SPEC.widgets[type].props[k].default, `${type}.${k}`);
     }

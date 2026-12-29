@@ -68,8 +68,18 @@ function buildResearchOutlineMd(content) {
   const conversations = content.aiConversations || [];
   if (conversations.length > 0) {
     lines.push('## AI Search Insights\n');
-    for (const conv of conversations.slice(0, 3)) {
-      if (conv.query) lines.push(`**Query:** ${conv.query}`);
+    // Rows are stored with `prompt` (older ones with `query`), and the first
+    // rows are one question asked of every engine: show one answer for each
+    // question first, then fill up.
+    const asked = new Set();
+    const firstOfQuestion = conversations.filter((conv) => {
+      const key = String(conv.prompt || conv.query || '').trim().toLowerCase();
+      return key && !asked.has(key) && asked.add(key);
+    });
+    const shown = [...firstOfQuestion, ...conversations.filter((conv) => !firstOfQuestion.includes(conv))];
+    for (const conv of shown.slice(0, 3)) {
+      const question = conv.prompt || conv.query;
+      if (question) lines.push(`**Query:** ${question}`);
       if (conv.summary) lines.push(conv.summary);
       if (conv.answer) lines.push(conv.answer);
       lines.push('');

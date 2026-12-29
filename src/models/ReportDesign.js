@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { PRO_TYPES_FIELD } = require('../config/proReports');
 
 /**
  * Report Builder design (feat/report-builder).
@@ -116,6 +117,8 @@ const reportDesignSchema = new mongoose.Schema(
     noteSync: { type: Boolean },
     published: { type: mongoose.Schema.Types.Mixed, default: null },
     templateUndo: { type: mongoose.Schema.Types.Mixed, default: null },
+    // The full report widget types this report has held (config/proReports).
+    proTypes: PRO_TYPES_FIELD,
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',

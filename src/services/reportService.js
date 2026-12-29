@@ -1,8 +1,8 @@
 /**
  * Monthly workspace reporting engine (Phase 14).
  *
- * generateSnapshot aggregates data that already lives in Mongo (GA4 and
- * Bing, at the end of this list, are the only API reads):
+ * generateSnapshot aggregates data that already lives in Mongo (GA4, Bing
+ * and `deep`, at the end of this list, are the only API reads):
  *   - Content:        score / wordCount / status / title / contentNumber
  *   - AiTracker(+Scan): per-monitor scans-in-period + current-view metrics
  *                       (visibility / mentionRate / shareOfVoice over each
@@ -15,19 +15,23 @@
  *                       by the GSC sync + daily cron sweep) — the named month's
  *                       real numbers. Falls back to Site.snapshotStats
  *                       (trailing-28d-at-last-sync) flagged approximate: true.
- *                       Report generation NEVER calls Google APIs — no local
+ *                       This block NEVER calls Google APIs — no local
  *                       data at all → gsc: null.
  *   - AI Visits:      the AiVisitDay / AiVisitPage rollups of the workspace's
  *                       tracked sites (services/aiVisitReportService). Key
  *                       absent when no site is tracked; null with
  *                       aiVisitsReason when tracking covers no day of the month.
- *   - GA4 and Bing (crq M13): the ONLY sources read from a provider's API
+ *   - GA4 and Bing (crq M13): read from the provider's API
  *                       at generation time (nothing stores a calendar month
  *                       of them in Mongo). One GA4 property and one Bing site
  *                       per workspace; a failure is a status with null
  *                       numbers (_aggregateGa4, _aggregateBing).
  *   - Manual values (crq M13): leads and revenue typed in by the agency,
  *                       carried across regenerates like the commentary.
+ *   - deep:           the detail behind the full reports (services/reportDeep):
+ *                       months, searches, pages, channels, engines, work. It
+ *                       asks Google beside the other sources, for at most 15
+ *                       seconds; a part that does not come is null.
  *
  * Each source is wrapped individually: a failing source lands as null with
  * a note in data.sourceErrors, never a thrown partial.
@@ -48,10 +52,16 @@ const GscConnection = require('../models/GscConnection');
 const Opportunity = require('../models/Opportunity');
 const Ga4SiteLink = require('../models/Ga4SiteLink');
 const BingSiteLink = require('../models/BingSiteLink');
+// Read by services that load inside a report. A model makes its collection when it
+// loads, and a preview must not make any.
+require('../models/AiVisitPage');
+require('../models/PublishJob');
 const siteResolver = require('./gscSiteResolver');
 const brandService = require('./brandService');
 // The display-safe brand of a public page (shared with services/visibilityAudit).
 const { publicReportBrand: _publicReportBrand } = require('./publicReportBrand');
+// What a report shows, and so what may reach its client link.
+const { docReads, pickDeep, withoutEarlier, changeNotes } = require('./reportReads');
 // Brand/URL matching reused from the scan engine so report numbers dedup
 // and attribute exactly like the AI-tracker dashboard.
 const { isSameBrand, extractBrand, urlMatchesDomain, isPublisherName, canonicalBrandName, aggregateCompetitors } = require('./aiTrackerScanEngine');
@@ -411,7 +421,7 @@ function _carryForward() {
  * metrics projection. The trend/baseline scan objects themselves are reused
  * (they are already in hand and get normalized and cleaned with the rest).
  */
-async function _loadTrendCarry(tracker, metricScans, { end }) {
+async function _loadTrendCarry(tracker, metricScans, { end, projection = SCAN_METRICS_PROJECTION, limit = TREND_CARRY_CAP }) {
   if (!metricScans || metricScans.length === 0) return [];
   const oldest = metricScans.reduce((min, s) => (s.completedAt && (!min || s.completedAt < min) ? s.completedAt : min), null);
   let runs = [];
@@ -422,8 +432,8 @@ async function _loadTrendCarry(tracker, metricScans, { end }) {
       completedAt: { $gte: new Date(new Date(oldest).getTime() - TREND_CARRY_MS), $lt: end },
     })
       .sort({ completedAt: -1 })
-      .limit(TREND_CARRY_CAP)
-      .select(SCAN_METRICS_PROJECTION)
+      .limit(limit)
+      .select(projection)
       .lean();
   }
   const byId = new Map();
@@ -460,13 +470,17 @@ async function _patchAnswerText(scans, scanIds) {
 //     citations / highlights / prompt detail) ──────────────────────
 //
 // Everything below ships verbatim to the logged-out public report page and
-// the A4 PDF, so it is bounded by design: query-level detail caps at 20
-// rows (market guidance: 10–20 priority queries), answer text NEVER lands
-// whole — ±200-char excerpts only, max one highlight per kind.
+// the A4 PDF, so it is bounded by design: query-level detail caps at 60
+// rows (the full reports list the questions that need work, so those without
+// a mention are kept too), answer text NEVER lands whole — ±200-char excerpts
+// only, max one highlight per kind.
 
-const PROMPT_ROWS_CAP = 20;
+const PROMPT_ROWS_CAP = 60;
+// Of a longer list: the questions with the weakest answers for the brand, those
+// without its name first. The rest are the best ones.
+const WEAK_ROWS_MIN = 20;
 const COMPETITORS_CAP = 10; // non-own rows; the own row is always included
-const CITATIONS_CAP = 10;
+const CITATIONS_CAP = 50; // pages, the most linked first
 const EXCERPT_RADIUS = 200;
 // One engine list (config/aiTrackerEngines), so the Google surfaces
 // (ai_overview, ai_mode) sort after the four chat engines like the dashboard.
@@ -704,16 +718,16 @@ function _quotePunctuation(text) {
 }
 
 /**
- * ±EXCERPT_RADIUS chars around the first case-insensitive occurrence of
+ * ±`radius` chars around the first case-insensitive occurrence of
  * `needle` in the cleaned answer text; null when the needle is absent.
  */
-function _excerptAround(text, needle) {
+function _excerptAround(text, needle, radius = EXCERPT_RADIUS) {
   const clean = _cleanAnswerText(text);
   if (!clean || !needle) return null;
   const idx = clean.toLowerCase().indexOf(String(needle).toLowerCase());
   if (idx === -1) return null;
-  const start = Math.max(0, idx - EXCERPT_RADIUS);
-  const end = Math.min(clean.length, idx + String(needle).length + EXCERPT_RADIUS);
+  const start = Math.max(0, idx - radius);
+  const end = Math.min(clean.length, idx + String(needle).length + radius);
   return `${start > 0 ? '…' : ''}${clean.slice(start, end).trim()}${end < clean.length ? '…' : ''}`;
 }
 
@@ -766,6 +780,24 @@ function _firstRival(p, e) {
     !(e.ownBrand && isSameBrand(b.brandName, e.ownBrand)) &&
     !(e.isHidden && e.isHidden(b.brandName))
   ) || null;
+}
+
+/**
+ * Who a question names instead of the brand: the rival that comes first in
+ * most of the answers without the brand, and in how many of them. The engine
+ * order decides a tie. null when none of those answers names a rival.
+ */
+function _namedInstead(e) {
+  const rows = [];
+  for (const p of [...e.platforms].sort(_engineSort)) {
+    const rival = p.mentioned ? null : _firstRival(p, e);
+    if (!rival) continue;
+    const name = rival.brandName.trim();
+    const row = rows.find((r) => isSameBrand(r.name, name));
+    if (row) row.answers += 1;
+    else rows.push({ name: _truncate(name, 80), answers: 1 });
+  }
+  return rows.reduce((best, r) => (best && best.answers >= r.answers ? best : r), null);
 }
 
 /**
@@ -904,7 +936,7 @@ function _compareEngineIds(a, b) {
  *    own hosts that fall outside them.
  * Returns null when no answer cited anything (the key stays absent).
  */
-function _trackerSources(entries) {
+function _trackerSources(entries, { cap = SOURCES_CAP, ownExtra = SOURCES_OWN_EXTRA_CAP } = {}) {
   let totalAnswers = 0;
   let answersWithSources = 0;
   const byHost = new Map(); // host -> { answers, prompts: Set, engines: Set, isOwn }
@@ -942,9 +974,33 @@ function _trackerSources(entries) {
       isOwn: r.isOwn,
     }))
     .sort((a, b) => b.answers - a.answers || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0));
-  const rows = ranked.slice(0, SOURCES_CAP);
-  rows.push(...ranked.slice(SOURCES_CAP).filter((r) => r.isOwn).slice(0, SOURCES_OWN_EXTRA_CAP));
+  const rows = ranked.slice(0, cap);
+  rows.push(...ranked.slice(cap).filter((r) => r.isOwn).slice(0, ownExtra));
   return { answersWithSources, totalAnswers, rows };
+}
+
+/**
+ * tracker.rivalSites: [{ name, site }], the rivals whose own website the
+ * answers link to, from ALL cited hosts (tracker.sources keeps the top ones
+ * only). For the logos: siteIcons.withSiteIcons reads it and takes it out, so
+ * it never leaves the server. A list, because a name may hold a dot.
+ */
+function _rivalSites(names, entries) {
+  const { citedSite } = require('./siteIcons');
+  const { brandKey } = require('./siteIcons/domains');
+  const hosts = new Set();
+  for (const e of entries) {
+    for (const p of e.platforms || []) {
+      for (const url of Array.isArray(p.citedUrls) ? p.citedUrls : []) {
+        const host = _sourceHost(url);
+        if (host && !urlMatchesDomain(url, e.domain)) hosts.add(host);
+      }
+    }
+  }
+  const cited = [...hosts];
+  return names
+    .map((name) => ({ name, site: name ? citedSite(brandKey(name), cited, null) : null }))
+    .filter((r) => r.site);
 }
 
 /**
@@ -1089,6 +1145,58 @@ function _baselineEngineComparison(withBaselines) {
 }
 
 /**
+ * How many measured answers of all monitors name each listed brand, and that
+ * share of them: sets `answers` and `visibility` (percent) on the rows. An
+ * answer counts once, however often it says the name (`mentions` counts every
+ * time). Two monitors with 8 of 10 and 2 of 10 answers give 10 and 50%, never
+ * the better one's 80%.
+ * Scans from before the brand lists only have a stored share per monitor:
+ * those are weighted by their answers, and no `answers` is set.
+ */
+function _countBrandAnswers(brands, monitors) {
+  const own = brands.find((b) => b.isOwn);
+  const rivals = brands.filter((b) => !b.isOwn);
+  const named = new Map(brands.map((b) => [b, 0]));
+  const rowOf = new Map(); // a name as the answers spell it -> its row, or null
+  const find = (name) => {
+    if (!rowOf.has(name)) {
+      const canonical = canonicalBrandName(name) || name;
+      rowOf.set(name, rivals.find((r) => isSameBrand(r.name, canonical) || isSameBrand(r.name, name)) || null);
+    }
+    return rowOf.get(name);
+  };
+  let total = 0;
+  let exact = true;
+  for (const m of monitors) {
+    const answers = m.view.results.flatMap((r) => (r.platforms || []).filter(isMeasured));
+    total += answers.length;
+    if (answers.some((p) => Array.isArray(p.brandRanking) && p.brandRanking.length > 0)) {
+      for (const p of answers) {
+        const ranking = Array.isArray(p.brandRanking) ? p.brandRanking : [];
+        const here = new Set();
+        if (own && (p.mentioned || ranking.some((b) => b && b.isTargetBrand))) here.add(own);
+        for (const b of ranking) {
+          if (b && !b.isTargetBrand && typeof b.brandName === 'string' && b.brandName.trim()) here.add(find(b.brandName));
+        }
+        for (const row of here) if (row) named.set(row, named.get(row) + 1);
+      }
+      continue;
+    }
+    exact = false;
+    const ownBrand = m.tracker.domain ? extractBrand(m.tracker.domain) : null;
+    for (const cr of m.view.competitorResults || []) {
+      const isOwn = cr.isOwn === true || (ownBrand && isSameBrand(cr.name || '', ownBrand));
+      const row = isOwn ? own : find(cr.name || '');
+      if (row) named.set(row, named.get(row) + ((cr.visibility || 0) / 100) * answers.length);
+    }
+  }
+  for (const [row, n] of named) {
+    row.visibility = total > 0 ? Math.min(100, Math.round((n / total) * 100)) : 0;
+    if (exact) row.answers = n;
+  }
+}
+
+/**
  * Build the enriched tracker sections from each monitor's current view
  * (each active prompt's latest delivered answer, hidden competitors left
  * out). Returns null when no monitor has an answer (keys stay absent,
@@ -1198,21 +1306,19 @@ function _trackerEnrichment(perMonitor) {
         if (!own.name) own.name = m.brandName || name || ownBrand;
         own.mentions += cr.mentions || 0;
         own.citations += cr.citations || 0;
-        own.visibility = Math.max(own.visibility, cr.visibility || 0);
         continue;
       }
       const existing = rivals.find((d) => isSameBrand(d.name, name));
       if (existing) {
         existing.mentions += cr.mentions || 0;
         existing.citations += cr.citations || 0;
-        existing.visibility = Math.max(existing.visibility, cr.visibility || 0);
         if (name.length > existing.name.length) existing.name = name; // keep longest alias
       } else {
         rivals.push({
           name,
           mentions: cr.mentions || 0,
           citations: cr.citations || 0,
-          visibility: cr.visibility || 0,
+          visibility: 0,
           isOwn: false,
         });
       }
@@ -1230,6 +1336,7 @@ function _trackerEnrichment(perMonitor) {
   }
   rivals.sort((a, b) => b.mentions - a.mentions || a.name.localeCompare(b.name));
   const competitors = [own, ...rivals.slice(0, COMPETITORS_CAP)];
+  _countBrandAnswers(ownFound ? competitors : competitors.slice(1), withScans);
   // Report builder: the brands cut by the cap, as one aggregate, so a share
   // chart can show "Other brands" instead of overstating every listed share.
   const cutRivals = rivals.slice(COMPETITORS_CAP);
@@ -1239,17 +1346,26 @@ function _trackerEnrichment(perMonitor) {
       : null;
 
   // ── Citations won: the client's OWN pages the AI actually linked ──
-  const citationsWon = [];
-  const seenUrls = new Set();
+  // One row per page (tracking parts and a closing slash make no other page),
+  // with the number of answers that link to it. The question and the engine
+  // are those of the first of them.
+  const { pageKey } = require('./dashboardData/pageKey');
+  const linkedPages = new Map();
   for (const e of entries) {
     for (const p of e.platforms) {
+      const inAnswer = new Set();
       for (const url of p.citedUrls || []) {
-        if (seenUrls.has(url) || !urlMatchesDomain(url, e.domain)) continue;
-        seenUrls.add(url);
-        citationsWon.push({ url, prompt: _truncate(e.prompt, 120), platformId: p.platformId });
+        if (!urlMatchesDomain(url, e.domain)) continue;
+        const key = pageKey(url) || url;
+        if (inAnswer.has(key)) continue;
+        inAnswer.add(key);
+        const row = linkedPages.get(key) || { url, prompt: _truncate(e.prompt, 120), platformId: p.platformId, answers: 0 };
+        row.answers += 1;
+        linkedPages.set(key, row);
       }
     }
   }
+  const citationsWon = [...linkedPages.values()].sort((a, b) => b.answers - a.answers);
 
   // ── Highlights: max one per kind, deterministic picks ──
   const scored = entries.map((e) => ({ e, vis: _promptVisibility(e.platforms) }));
@@ -1319,9 +1435,18 @@ function _trackerEnrichment(perMonitor) {
   }
 
   // ── Prompt detail: capped table, best-visibility first, never silent ──
-  const rows = [...scored]
-    .sort((a, b) => _visKey(b.vis) - _visKey(a.vis) || a.e.prompt.localeCompare(b.e.prompt))
-    .slice(0, PROMPT_ROWS_CAP)
+  const { realRankOf } = require('./dashboardData/aiReader');
+  const ranked = [...scored].sort((a, b) => _visKey(b.vis) - _visKey(a.vis) || a.e.prompt.localeCompare(b.e.prompt));
+  // No engine names the brand: where a rival is named comes first, as in the
+  // highlights. A subject-only question (no score) is not one of them.
+  const rivalFirst = new Map(compCands.map((c, i) => [c.e, i]));
+  const unnamed = ranked.filter(({ e, vis }) => vis != null && !e.platforms.some((p) => p.mentioned))
+    .sort((a, b) => (rivalFirst.get(a.e) ?? Infinity) - (rivalFirst.get(b.e) ?? Infinity) || 0);
+  const weakest = [...unnamed, ...ranked.filter((s) => s.vis != null && !unnamed.includes(s)).reverse()];
+  const keptPrompts = new Set(ranked.length > PROMPT_ROWS_CAP ? weakest.slice(0, WEAK_ROWS_MIN) : []);
+  for (const s of ranked) if (keptPrompts.size < PROMPT_ROWS_CAP) keptPrompts.add(s);
+  const rows = ranked
+    .filter((s) => keptPrompts.has(s))
     .map(({ e, vis }) => ({
       prompt: _truncate(e.prompt, 200),
       ...(multi ? { monitor: e.monitorName } : {}),
@@ -1333,8 +1458,12 @@ function _trackerEnrichment(perMonitor) {
         platformId: p.platformId,
         mentioned: !!p.mentioned,
         cited: !!p.cited,
+        // `position` is the place scaled to 1..10 for the score. `rank` is
+        // the place itself, among `rankTotal` brands: what a report prints.
         position: p.position ?? null,
+        ...realRankOf(p),
       })),
+      instead: _namedInstead(e),
     }));
 
   // ── What's next: AI-visibility actions that name the prompt (and the
@@ -1344,6 +1473,7 @@ function _trackerEnrichment(perMonitor) {
 
   // ── Sources: the domains the answers cite (report builder) ──
   const sources = _trackerSources(entries);
+  const rivalSites = _rivalSites(rivals.map((r) => r.name), entries);
 
   return {
     engines,
@@ -1352,10 +1482,12 @@ function _trackerEnrichment(perMonitor) {
     competitors,
     ...(competitorsOther ? { competitorsOther } : {}),
     citationsWon: citationsWon.slice(0, CITATIONS_CAP),
+    ...(citationsWon.length > CITATIONS_CAP ? { citationsWonCut: true } : {}),
     highlights,
-    promptsDetail: { totalTracked: entries.length, rows },
+    promptsDetail: { totalTracked: entries.length, unnamed: unnamed.length, rows },
     ...(promptSuggestions.length > 0 ? { promptSuggestions } : {}),
     ...(sources ? { sources } : {}),
+    ...(rivalSites.length > 0 ? { rivalSites } : {}),
   };
 }
 
@@ -1541,10 +1673,11 @@ async function _loadMonitorView(tracker, latestScan, hidden, { end, baselineAt =
   return { view, activeIds, recordedIds, baseView };
 }
 
-async function _aggregateTracker(workspaceId, { start, end }) {
+// `monitorId` (services/dashboardData): one monitor of the workspace only.
+async function _aggregateTracker(workspaceId, { start, end }, { monitorId = null } = {}) {
   // Sorted by name so monitorsDetail ordering is deterministic across
   // regenerations (stable PDF/page ordering; find() natural order is not).
-  const trackers = await AiTracker.find({ workspaceId })
+  const trackers = await AiTracker.find({ workspaceId, ...(monitorId ? { _id: monitorId } : {}) })
     // v3 review (lane G): + the brand profile (aliases, own domains, look-alikes).
     .select('_id name domain dismissedCompetitors brandAliases ownDomains ignoreNames ignoreDomains')
     .sort({ name: 1 })
@@ -2254,13 +2387,14 @@ async function _aggregateGscHistory(workspaceId, period, gsc, { sites } = {}) {
  * DB-sorted — a single capped list could return an arbitrary window when
  * many rows are open, silently dropping every citation-gap row whenever
  * striking rows dominate it. Display-safe rows only; null when nothing is
- * open (section omitted).
+ * open (section omitted). `perSource` gives up to `limit` rows of each
+ * source, for the `deep` block of the full reports (reportDeep.js).
  */
-async function _aggregateOpportunities(workspaceId, { sites = [], since = null } = {}) {
+async function _aggregateOpportunities(workspaceId, { sites = [], since = null, limit = 3, perSource = false } = {}) {
   const fetchTop = (source, extra = {}) =>
     Opportunity.find({ workspaceId, status: 'open', source, ...extra })
       .sort({ 'metrics.potentialClicks': -1, _id: 1 }) // _id: deterministic tiebreak
-      .limit(3)
+      .limit(limit)
       .select('source query page topQuery metrics')
       .lean();
 
@@ -2290,7 +2424,7 @@ async function _aggregateOpportunities(workspaceId, { sites = [], since = null }
   const rows = [...(gaps || []), ...(striking || [])];
   if (rows.length === 0) return null;
 
-  return rows.slice(0, 3).map((o) => ({
+  return (perSource ? rows : rows.slice(0, limit)).map((o) => ({
     source: o.source,
     query: o.query || o.topQuery || '',
     page: o.page || '',
@@ -2843,6 +2977,7 @@ async function _reportWorkspace(workspaceId, period) {
  */
 async function _aggregateSnapshotData(workspaceId, period, workspace) {
   const bounds = periodBounds(period);
+  let deepJob = null;
   const data = {
     workspaceName: workspace.name || 'Workspace',
     content: null,
@@ -2885,6 +3020,17 @@ async function _aggregateSnapshotData(workspaceId, period, workspace) {
     } catch (err) {
       sourceErrors.push({ source: 'gsc_history', error: err.message });
     }
+  }
+  // The extra block of the full reports (reportDeep.js). It runs beside the
+  // steps below, stops after 15 seconds and never throws. No database (unit
+  // tests with stubbed models): no block.
+  if (analyticsDeps.connected()) {
+    deepJob = require('./reportDeep').buildDeep({
+      workspace: { ...workspace, _id: workspaceId },
+      period,
+      sources: { sites: gscSites || [], gsc: data.gsc, tracker: data.tracker },
+      now: analyticsDeps.now(),
+    });
   }
   // AI Visits: first-party AI crawler and AI referral counts, from the
   // Mongo rollups only. The key stays absent when the workspace tracks no
@@ -2969,6 +3115,18 @@ async function _aggregateSnapshotData(workspaceId, period, workspace) {
     }
   }
 
+  let deepFailed = [];
+  if (deepJob) {
+    try {
+      const built = await deepJob;
+      data.deep = built.deep;
+      deepFailed = built.failed;
+    } catch (err) {
+      console.warn(`[reports] deep block left out for workspace ${workspaceId}:`, err.message);
+    }
+    if (deepFailed.length > 0) sourceErrors.push({ source: 'deep', error: deepFailed.join(', ').slice(0, 200) });
+  }
+
   // crq M13: the month before's manual values, for the comparison.
   try {
     const before = await ReportSnapshot.findOne({ workspaceId, period: _shiftPeriod(period, -1) })
@@ -2981,13 +3139,13 @@ async function _aggregateSnapshotData(workspaceId, period, workspace) {
   }
 
   if (sourceErrors.length > 0) data.sourceErrors = sourceErrors;
-  return { data, freshAnalytics: { ga4: data.ga4, bing: data.bing } };
+  return { data, freshAnalytics: { ga4: data.ga4, bing: data.bing, deepFailed } };
 }
 
 /** The month's stored values a generate carries forward (null: no snapshot yet). */
 function _readCarriedValues(workspaceId, period) {
   return ReportSnapshot.findOne({ workspaceId, period })
-    .select('data.commentary data.manual data.ga4 data.bing')
+    .select('data.commentary data.manual data.ga4 data.bing data.deep')
     .lean();
 }
 
@@ -3022,6 +3180,10 @@ function _mergeCarriedValues(data, freshAnalytics, existing, commentary) {
       ? old
       : fresh;
     if (data[kind] === undefined) delete data[kind];
+  }
+  // The same for each part of the full reports' block that failed this time.
+  if (data.deep && freshAnalytics.deepFailed && freshAnalytics.deepFailed.length > 0) {
+    require('./reportDeep').keepOlderParts(data.deep, freshAnalytics.deepFailed, existing?.data?.deep);
   }
   return storedManual;
 }
@@ -3842,7 +4004,7 @@ async function createInternalDesignShare(shareLean) {
  * charts and sparklines, never the classic layout. resolvePublicReport keeps
  * them out of sourcesUnavailable; the snapshot still records them.
  */
-const BUILDER_ONLY_SOURCES = new Set(['gsc_history', 'ga4', 'bing']);
+const BUILDER_ONLY_SOURCES = new Set(['gsc_history', 'ga4', 'bing', 'deep']);
 
 /**
  * Offboarding states in which an org's report links stop answering (BRD-12,
@@ -4230,7 +4392,8 @@ async function resolvePublicReport(rawToken, { password } = {}) {
     });
   }
 
-  const report = _publicReportBody(snapshot, note, design ? design.doc : null);
+  // The logos are read now, never kept in the snapshot, and only for what crosses.
+  const report = await require('./siteIcons').withSiteIcons(_publicReportBody(snapshot, note, design ? design.doc : null));
   if (kind === 'design') return { report, brand, design, link: { kind: 'design' } };
   return design ? { report, brand, design } : { report, brand };
 }
@@ -4248,47 +4411,14 @@ const PUBLIC_METRIC_FIELDS = {
 // The metric source of each public block.
 const PUBLIC_BLOCK_SOURCE = { ga4: 'ga4', bing: 'bing', manual: 'manual', manualPrevious: 'manual' };
 
-// Per widget type, the props that hold metric keys: every prop whose spec
-// says valuesFrom "metrics" (today kpi.metric and scorecard.metrics).
-const METRIC_PROPS_BY_TYPE = (() => {
-  const spec = require('../config/reportWidgetSpec.json');
-  const out = {};
-  for (const [type, widget] of Object.entries((spec && spec.widgets) || {})) {
-    for (const [prop, def] of Object.entries((widget && widget.props) || {})) {
-      if (def && def.valuesFrom === 'metrics') (out[type] = out[type] || []).push(prop);
-    }
-  }
-  return out;
-})();
-
 /**
- * The metric keys ('ga4.revenue', 'gsc.clicks', ...) a design doc shows
- * through its KPI and scorecard widgets (hidden blocks left out). Empty for
- * no doc. The frontend has no text token for GA4, Bing or manual values
- * (dataTokens.ts), so text props are not read. Tables hold no metric key
- * (a dataset is a whole source), and a typed table (editor schema 5,
- * source "typed") shows the agency's own rows: neither adds a key.
+ * The metric keys ('ga4.revenue', 'gsc.clicks', ...) a design doc shows:
+ * its KPIs, scorecards and full report widgets, and the sentences its texts
+ * and its note bring in ({{headline_leads}}). Hidden blocks are left out,
+ * and so are the KPIs and tables an agency typed itself. Empty for no doc.
  */
-function _docMetricKeys(doc) {
-  const keys = new Set();
-  const pages = doc && typeof doc === 'object' && Array.isArray(doc.pages) ? doc.pages : [];
-  for (const page of pages) {
-    const blocks = page && Array.isArray(page.blocks) ? page.blocks : [];
-    for (const b of blocks) {
-      if (!b || b.hidden === true) continue;
-      const props = METRIC_PROPS_BY_TYPE[b.type];
-      if (!props || !b.props || typeof b.props !== 'object') continue;
-      // Editor schema 4: a typed KPI ("Big number") shows the agency's own number, not its metric prop.
-      if (b.type === 'kpi' && b.props.source === 'typed') continue;
-      for (const prop of props) {
-        const value = b.props[prop];
-        for (const key of Array.isArray(value) ? value : [value]) {
-          if (typeof key === 'string' && key.indexOf('.') > 0) keys.add(key);
-        }
-      }
-    }
-  }
-  return keys;
+function _docMetricKeys(doc, note) {
+  return docReads(doc, note).metrics;
 }
 
 /** The metric sources ('ga4', 'bing', 'manual', 'gsc', ...) a doc shows. */
@@ -4302,14 +4432,16 @@ const _publicScalar = (v) => (typeof v === 'number' || typeof v === 'string' ? v
  * The public copy of one GA4 / Bing / manual block: only `fields` (the
  * shown metrics), plus status / dataThrough (ga4, bing), currency with a
  * shown revenue, and `previous` with the same fields. undefined when the
- * doc shows none of its metrics (the key is then left out).
+ * doc shows none of its metrics (the key is then left out). `stateShown`:
+ * a full report widget needs to know how far the source counts; without a
+ * shown metric only the status and that day cross.
  */
-function _publicMetricBlock(key, block, shownKeys) {
+function _publicMetricBlock(key, block, shownKeys, stateShown = false) {
   const source = PUBLIC_BLOCK_SOURCE[key];
   const fields = Object.entries(PUBLIC_METRIC_FIELDS[source])
     .filter(([metric]) => shownKeys.has(metric))
     .map(([, field]) => field);
-  if (fields.length === 0) return undefined;
+  if (fields.length === 0 && !stateShown) return undefined;
   if (!block || typeof block !== 'object') return null;
   const pick = (src) => {
     const o = {};
@@ -4324,7 +4456,7 @@ function _publicMetricBlock(key, block, shownKeys) {
     out.propertyName = null;
     if (fields.includes('revenue')) out.currency = _publicScalar(block.currency);
   }
-  out.previous = block.previous && typeof block.previous === 'object' ? pick(block.previous) : null;
+  out.previous = fields.length > 0 && block.previous && typeof block.previous === 'object' ? pick(block.previous) : null;
   return out;
 }
 
@@ -4363,13 +4495,25 @@ function _publicReportBody(snapshot, note, doc = null) {
   // A block crosses only when the rendered doc shows one of its metrics
   // (revenue and leads are sensitive and links get forwarded); a link with
   // no doc (classic layout) gets none of them.
-  const shown = _docMetricKeys(doc);
+  const commentary = note !== undefined ? note : data.commentary;
+  const reads = docReads(doc, commentary);
   for (const key of Object.keys(PUBLIC_BLOCK_SOURCE)) {
     if (!(key in data)) continue;
-    const block = _publicMetricBlock(key, data[key], shown);
+    const block = _publicMetricBlock(key, data[key], reads.metrics, reads.sources.has(key));
     if (block !== undefined) report[key] = block;
   }
-  const commentary = note !== undefined ? note : data.commentary;
+  // The detail of the full reports: only the parts that this report's own
+  // widgets and sentences read. A report without them carries no `deep`.
+  const deep = pickDeep(data.deep, reads.deep, snapshot.period);
+  if (deep !== undefined) report.deep = deep;
+  // A full report with "Show comparisons" off: the values it hides stay here.
+  if (doc && doc.showComparisons === false && reads.deep.size > 0) {
+    if (report.deep) report.deep = withoutEarlier(report.deep);
+    for (const key of ['ga4', 'bing']) if (report[key]) delete report[key].previous;
+    delete report.manualPrevious;
+    // A text can still name a change itself ({{clicks_change}}).
+    if (!reads.changes && 'deltas' in report) report.deltas = changeNotes(report.deltas);
+  }
   if (typeof commentary === 'string' && commentary.trim() !== '') {
     report.commentary = commentary;
   }
@@ -4616,6 +4760,7 @@ module.exports = {
   _shiftPeriod,
   _isPartialMonth,
   _trackerSources,
+  _rivalSites,
   _sourceHost,
   // Report Builder v2: per-engine baseline counts, for unit tests.
   _baselineEngines,
@@ -4628,4 +4773,16 @@ module.exports = {
   _platformLabel,
   VIEW_BASELINE_PROJECTION,
   ENGINE_ORDER,
+  // Client Dashboard and `deep` (services/dashboardData, services/reportDeep):
+  // one reading of the tracker and the articles for every surface.
+  _aggregateTracker,
+  _aggregateContent,
+  _loadMonitorView,
+  _loadTrendCarry,
+  _patchAnswerText,
+  _cleanCompetitorRows,
+  _excerptAround,
+  _truncate,
+  _analyticsLink,
+  _aggregateOpportunities,
 };

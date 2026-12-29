@@ -11,7 +11,8 @@ const mongoose = require('mongoose');
  * AiVisitDay, AiVisitPage) and earlier snapshots of the same workspace
  * (gsc.history gap fill). Report generation calls no external API except
  * GA4 and Bing (crq M13: ga4 / bing below, one property / site per
- * workspace, failures land as a status); the rest is read from Mongo.
+ * workspace, failures land as a status) and Google for `deep` (at most 15
+ * seconds, a part that fails is null); the rest is read from Mongo.
  *
  * data shape:
  *   {
@@ -26,16 +27,25 @@ const mongoose = require('mongoose');
  *                       monitorsDetail: [{ name, domain, brandName?, scansInPeriod,
  *                         latest: null | { visibility, mentionRate, shareOfVoice, scannedAt } }],
  *                       // Phase 3 enrichment — keys ABSENT when no monitor has a scan.
- *                       // All bounded: prompts ≤20 rows, competitors ≤1+10, citations ≤10,
+ *                       // All bounded: prompts ≤60 rows, competitors ≤1+10, citations ≤50,
  *                       // highlights ≤3 (one per kind), excerpts ±200 chars, never full answers.
  *                       engines?: [{ platformId, prompts, mentioned, cited, visibility }],
  *                       funnel?: { prompts, mentioned, cited },   // prompt-level: named vs linked
  *                       competitors?: [{ name, mentions, citations, visibility, isOwn }],
- *                       citationsWon?: [{ url, prompt, platformId }],
+ *                       // One row per page, the most linked first; answers = how many AI
+ *                       // answers link to it (absent on older snapshots, which hold the
+ *                       // first 10 addresses). citationsWonCut: there are more pages.
+ *                       citationsWon?: [{ url, prompt, platformId, answers }],
+ *                       citationsWonCut?: true,
  *                       highlights?: [{ kind: 'win'|'competitor'|'absence', prompt,
  *                                       platformId, excerpt, competitor? }],
- *                       promptsDetail?: { totalTracked, rows: [{ prompt, monitor?, visibility,
- *                         engines: [{ platformId, mentioned, cited, position }] }] },
+ *                       // unnamed: questions for which no engine names the brand. position
+ *                       // is scaled to 1..10 for the score; rank is the place of rankTotal.
+ *                       // instead: the rival named first in most of the answers without the
+ *                       // brand (null: none is named; absent on older snapshots).
+ *                       promptsDetail?: { totalTracked, unnamed, rows: [{ prompt, monitor?, visibility,
+ *                         engines: [{ platformId, mentioned, cited, position, rank, rankTotal }],
+ *                         instead?: null | { name, answers } }] },
  *                       // Phase 4 — every trend point is a REAL scan (no synthetic
  *                       // zeros for scanless gaps); baseline = last pre-period scan,
  *                       // flagged in trend and merged for delta anchoring. ≤31
@@ -139,6 +149,36 @@ const mongoose = require('mongoose');
  *     // The month before's manual values; absent when it has none. Filled at
  *     // generation, refreshed when the month before is saved.
  *     manualPrevious?: { leads, revenue, currency },
+ *     // The detail behind the full reports (services/reportDeep.js). Absent on
+ *     // older snapshots: a refresh of the month brings it. A part is null when
+ *     // its source is not connected or did not answer; a list inside a part is
+ *     // null when only that list failed, [] when there is nothing in it. A
+ *     // failed part or list keeps what an earlier refresh of the month stored.
+ *     // `previous` is the month before; for Search Console in a month that is
+ *     // not over it is the same first days of it.
+ *     // Reaches a client link only through reportReads.pickDeep.
+ *     deep?: { v: 1,
+ *       gsc: null | { months: [{ period, clicks, impressions, ctr, position, partial? }] (≤16),
+ *                     daily: [{ date, clicks, impressions }],
+ *                     queries: [{ query, clicks, impressions, ctr, position, previous, brand }] (≤60),
+ *                     pages: [{ path, url, clicks, impressions, ctr, position, previous }] (≤60),
+ *                     devices, countries: [{ key, label, clicks, impressions, previous }] (10 countries + 'rest'),
+ *                     brand: null | { branded, other: { clicks, impressions, previous }, shownShare: 0..1 },
+ *                     ai: null | { clicks, impressions, previous, pages: [{ path, clicks, impressions }] (≤25) },
+ *                     sites?: { counted, of } },
+ *       ga4: null | { currency, months: [{ period, sessions, users, keyEvents, revenue, organicSessions,
+ *                       organicKeyEvents, organicRevenue, aiSessions }] (≤14),
+ *                     channels: [{ channel, sessions, keyEvents, revenue, previous }],
+ *                     landingPages: [{ path, sessions, keyEvents, revenue, previous, clicks }] (≤25, Organic Search),
+ *                     assistants: [{ id, label, sessions, keyEvents, previous }],
+ *                     organic: { sessions, keyEvents, revenue, orders, previous, lastYear },
+ *                     ai: { sessions, keyEvents, revenue, previous } },
+ *       ai: null | { months: [{ period, visibility, mentionRate, shareOfVoice, linkRate, averageRank, answers, scans, break? }] (≤14),
+ *                    engines: [{ platformId, answers, named, linked, previous }] },
+ *       work: null | { published: [{ title, url, date }], updated: number|null,
+ *                      results: [{ title, url, positionBefore, positionAfter, clicksBefore, clicksAfter }] },
+ *       opportunities: null | [{ source, query, page, position, impressions, potentialClicks }] (≤12),
+ *       health: null | { asOf, pages, errors, redirects, noindex } },
  *     commentary?: string,  // Phase 5 — freelancer-written narrative, ≤1500
  *                           // chars, plain text. Edited via the commentary-only
  *                           // $set path (never re-aggregates a past period);
@@ -146,10 +186,11 @@ const mongoose = require('mongoose');
  *     sourceErrors?: [{ source, error }]   // present only when a source failed:
  *                                          // content, tracker, gsc, gsc_history,
  *                                          // aiVisits, outcomes, opportunities,
- *                                          // deltas.
- *                                          // gsc_history is builder-only: the
- *                                          // public payload's sourcesUnavailable
- *                                          // leaves it out (classic layout).
+ *                                          // deltas, ga4, bing, deep.
+ *                                          // gsc_history, ga4, bing and deep are
+ *                                          // builder-only: the public payload's
+ *                                          // sourcesUnavailable leaves them out
+ *                                          // (classic layout).
  *   }
  */
 const reportSnapshotSchema = new mongoose.Schema(

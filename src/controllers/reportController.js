@@ -28,6 +28,7 @@ const ReportSnapshot = require('../models/ReportSnapshot');
 const reportService = require('../services/reportService');
 const reportPdfService = require('../services/reportPdfService');
 const reportDesignService = require('../services/reportDesignService');
+const siteIcons = require('../services/siteIcons');
 const domainService = require('../services/domainService');
 const auditService = require('../services/auditService');
 
@@ -38,11 +39,12 @@ const auditService = require('../services/auditService');
  * link (never "My Workspace", never the old content-editor tips).
  */
 function _serialize(snapshot) {
-  return {
+  // siteIcons: the logos of the brands and websites it names, read now.
+  return siteIcons.withSiteIcons({
     period: snapshot.period,
     generatedAt: snapshot.generatedAt,
     ...(reportService.presentReportData(snapshot.data || {}) || {}),
-  };
+  });
 }
 
 /** Find the workspace's snapshot for :period, replying 400/404 on failure. */
@@ -150,7 +152,7 @@ const generateReport = async (req, res) => {
           resourceId: updated._id,
           meta: { period, commentaryOnly: true },
         });
-        return res.json({ report: _serialize(updated) });
+        return res.json({ report: await _serialize(updated) });
       }
       // No snapshot for this period yet — fall through to a full generation
       // (which bakes the commentary alongside the fresh aggregate).
@@ -170,7 +172,7 @@ const generateReport = async (req, res) => {
       meta: { period },
     });
 
-    res.json({ report: _serialize(snapshot) });
+    res.json({ report: await _serialize(snapshot) });
   } catch (error) {
     console.error('Generate report error:', error);
     res.status(500).json({ error: 'Failed to generate report' });
@@ -211,7 +213,7 @@ const previewReport = async (req, res) => {
       }
       throw err;
     }
-    res.json({ report: { ..._serialize({ period, generatedAt: null, data }), preview: true } });
+    res.json({ report: { ...(await _serialize({ period, generatedAt: null, data })), preview: true } });
   } catch (error) {
     console.error('Preview report error:', error);
     res.status(500).json({ error: 'Could not load the preview.' });
@@ -224,7 +226,7 @@ const getReport = async (req, res) => {
   try {
     const snapshot = await _findSnapshotForPeriod(req, res);
     if (!snapshot) return;
-    res.json({ report: _serialize(snapshot) });
+    res.json({ report: await _serialize(snapshot) });
   } catch (error) {
     console.error('Get report error:', error);
     res.status(500).json({ error: 'Failed to load report' });
@@ -255,7 +257,7 @@ const saveManualValues = async (req, res) => {
       resourceId: snapshot._id,
       meta: { period: snapshot.period, fields: Object.keys(reportService.parseManualValues(req.body)) },
     });
-    res.json({ report: _serialize(snapshot) });
+    res.json({ report: await _serialize(snapshot) });
   } catch (error) {
     console.error('Save report manual values error:', error);
     res.status(500).json({ error: 'Could not save the values.' });

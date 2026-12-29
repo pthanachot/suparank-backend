@@ -61,6 +61,11 @@ const EXTRA_MODELS = {
   AiVisitDay: require('../src/models/AiVisitDay'),
   // AI Search Clusters (kc/SPEC.md D4).
   AiSearchClusterRun: require('../src/models/AiSearchClusterRun'),
+  // Client Dashboard.
+  ClientDashboard: require('../src/models/ClientDashboard'),
+  DashboardShare: require('../src/models/DashboardShare'),
+  DashboardSchedule: require('../src/models/DashboardSchedule'),
+  DashboardMail: require('../src/models/DashboardMail'),
   // AI Audits (aud/SPEC.md): org-scoped, no workspace.
   VisibilityAuditPage: require('../src/models/VisibilityAuditPage'),
   VisibilityAudit: require('../src/models/VisibilityAudit'),

@@ -46,6 +46,7 @@
  *    lockout can be explained. Never the token, an email or a body.
  */
 
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const rateLimit = require('express-rate-limit');
 const { visitorKey } = require('../utils/visitorKey');
@@ -135,6 +136,8 @@ const SAVE_ROUTE_RE = /^\/api\/workspace\/[^/?]+\/content\/\d+\/?(?:\?|$)/i;
 // Report builder autosave (PATCH a design) shares the protected save bucket,
 // so a busy editing session can never lock the user out of the rest of the app.
 const REPORT_DESIGN_SAVE_RE = /^\/api\/workspace\/[^/?]+\/report-designs\/[a-f0-9]{24}\/?(?:\?|$)/i;
+// Client Dashboard autosave (PATCH a dashboard): the same bucket, same reason.
+const DASHBOARD_SAVE_RE = /^\/api\/workspace\/[^/?]+\/client-dashboards\/[a-f0-9]{24}\/?(?:\?|$)/i;
 const SESSION_ROUTE_RE = /^\/api\/(?:auth\/(?:verify|profile)|organizations|org\/tier-info)\/?(?:\?|$)/i;
 // Every route that checks a password, a code or a reset token. change-password
 // checks the CURRENT password, so it belongs here too: a stolen session must
@@ -168,7 +171,7 @@ function bucketFor(req) {
   if (CREDENTIAL_ROUTE_RE.test(url) || isReauthRequest(req, url)) return 'credential';
   if (rateLimitIdentity(req).kind !== 'user') return 'general';
   if (req.method === 'PUT' && SAVE_ROUTE_RE.test(url)) return 'save';
-  if (req.method === 'PATCH' && REPORT_DESIGN_SAVE_RE.test(url)) return 'save';
+  if (req.method === 'PATCH' && (REPORT_DESIGN_SAVE_RE.test(url) || DASHBOARD_SAVE_RE.test(url))) return 'save';
   if (req.method === 'GET' && SESSION_ROUTE_RE.test(url)) return 'session';
   return 'general';
 }
@@ -269,6 +272,20 @@ function buildReportAssetLimiter() {
     standardHeaders: true,
     legacyHeaders: false,
     handler: makeHandler(IMAGE_WINDOW_MS, 'report-asset'),
+  });
+}
+
+const SITE_ICON_ROUTE_PREFIX = '/api/public/site-icons/';
+
+/** The logos of websites in reports and dashboards: as report images, many small ones per page. */
+function buildSiteIconLimiter() {
+  return rateLimit({
+    windowMs: IMAGE_WINDOW_MS,
+    max: IMAGE_MAX,
+    keyGenerator: (req) => `sicon:${req.ip || req.socket?.remoteAddress || 'unknown'}`,
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: makeHandler(IMAGE_WINDOW_MS, 'site-icon'),
   });
 }
 
@@ -382,6 +399,51 @@ function buildAuditStatusLimiter({ max = AUDIT_STATUS_MAX, windowMs = AUDIT_STAT
   });
 }
 
+const DASHBOARD_PUBLIC_ROUTE_RE = /^\/api\/public\/dashboards\//i;
+const DASHBOARD_WINDOW_MS = 60 * 1000;
+// A whole office behind one address may open the same link at once (first), or
+// several dashboards (second). A link that went around the world still cannot
+// cost more than the third. These protect our server. What a link may ask
+// Google has its own, much lower limit (services/dashboards/limits.js).
+const DASHBOARD_PER_VISITOR_AND_LINK = PROD ? 300 : 3000;
+const DASHBOARD_PER_VISITOR = PROD ? 600 : 6000;
+const DASHBOARD_PER_LINK = PROD ? 900 : 9000;
+
+/**
+ * Own limiters for the client link of a dashboard (GET /api/public/dashboards
+ * /:token, /data, /meta). A page asks once per tab and date range, so under
+ * the general anonymous bucket (60 per minute per IP) three clients in one
+ * office would stop each other. Three counters: visitor and link, visitor over
+ * all links (somebody trying addresses), link over all visitors. The token
+ * never reaches the store or the log line, only the start of its hash.
+ */
+function buildDashboardLimiters({
+  perVisitorAndLink = DASHBOARD_PER_VISITOR_AND_LINK,
+  perVisitor = DASHBOARD_PER_VISITOR,
+  perLink = DASHBOARD_PER_LINK,
+  windowMs = DASHBOARD_WINDOW_MS,
+} = {}) {
+  const linkOf = (req) => crypto.createHash('sha256').update(String(req.params.token || '')).digest('hex').slice(0, 16);
+  const visitorOf = (req) => visitorKey(req.ip || req.socket?.remoteAddress);
+  const limiter = (max, keyOf) => rateLimit({
+    windowMs,
+    max,
+    keyGenerator: (req) => {
+      const key = keyOf(req);
+      req._rateLimitKey = key;
+      return key;
+    },
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: makeHandler(windowMs, 'dashboard-link'),
+  });
+  return [
+    limiter(perVisitor, (req) => `dash:v:${visitorOf(req)}`),
+    limiter(perVisitorAndLink, (req) => `dash:vl:${visitorOf(req)}:${linkOf(req)}`),
+    limiter(perLink, (req) => `dash:l:${linkOf(req)}`),
+  ];
+}
+
 const PUBLIC_FETCH_ROUTE_RE = /^\/api\/public\/tools\/(?:pages|status|site|sitemap)\/?$/i;
 const PUBLIC_FETCH_MAX = PROD ? 240 : 5000;
 const PUBLIC_FETCH_WINDOW_MS = 60 * 1000;
@@ -410,6 +472,28 @@ function buildPublicFetchLimiter({ max = PUBLIC_FETCH_MAX, windowMs = PUBLIC_FET
   });
 }
 
+const TRACK_ROUTE_RE = /^\/api\/track\/?$/i;
+const TRACK_MAX = 120;
+const TRACK_WINDOW_MS = 60 * 1000;
+
+/**
+ * Own limiter per visitor for POST /api/track (page views and clicks, sent at
+ * most every 10 seconds per tab). It runs before the body is read. The address
+ * stays in this memory for a minute: it is not stored, and on purpose there is
+ * no log line with it. What one address may send in a whole day is
+ * services/insights/addressLimit.
+ */
+function buildTrackLimiter({ max = TRACK_MAX, windowMs = TRACK_WINDOW_MS } = {}) {
+  return rateLimit({
+    windowMs,
+    max,
+    keyGenerator: (req) => `track:${visitorKey(req.ip || req.socket?.remoteAddress)}`,
+    standardHeaders: false,
+    legacyHeaders: false,
+    handler: (_req, res) => res.status(429).json({ error: 'rate_limited' }),
+  });
+}
+
 // Server-to-server and separately-limited paths (see each limiter's comment).
 function skip(req) {
   // The path only (QA R12 review): with the query string included, any route
@@ -427,11 +511,15 @@ function skip(req) {
     url.startsWith(IMAGE_ROUTE_PREFIX) ||
     // Report images (v3): same reasoning, own per-IP limiter (publicRoutes).
     url.startsWith(REPORT_ASSET_ROUTE_PREFIX) ||
+    // Logos of websites: the same, own per-IP limiter (publicRoutes).
+    url.startsWith(SITE_ICON_ROUTE_PREFIX) ||
     // The notification bell polls every ~90s per tab and has its own per-user
     // limiter (notificationRoutes).
     url.startsWith('/api/notifications') ||
     // Telemetry batches have their own per-user limiter (observeRoutes).
     url.startsWith('/api/observe') ||
+    // Page views and clicks: own limiter per visitor (buildTrackLimiter).
+    TRACK_ROUTE_RE.test(url) ||
     // Newsletter tracking, unsubscribe and the Brevo webhook: mail clients,
     // link scanners and the relay hit these in bursts right after a send, often
     // through one proxy IP. Each is cheap and signature- or token-gated; the
@@ -450,6 +538,9 @@ function skip(req) {
     // address (own per-IP limiter in routes/visibilityAuditPublicRoutes).
     (req.method === 'GET' && AUDIT_STATUS_ROUTE_RE.test(url)) ||
     /^\/api\/public\/visibility-audits\/stop\/[^/]+\/?$/i.test(url) ||
+    // The client link of a dashboard: own limiters per visitor and per link
+    // (buildDashboardLimiters, wired in routes/dashboardPublicRoutes).
+    DASHBOARD_PUBLIC_ROUTE_RE.test(url) ||
     // Ghost-text autocomplete fires on every typing pause; own limiter
     // (workspaceRoutes autocompleteLimiter).
     /\/ai\/autocomplete(?:\?|$)/.test(url) ||
@@ -512,6 +603,8 @@ module.exports = {
   buildImageLimiter,
   buildReportAssetLimiter,
   REPORT_ASSET_ROUTE_PREFIX,
+  buildSiteIconLimiter,
+  SITE_ICON_ROUTE_PREFIX,
   buildReportImportLimiter,
   REPORT_IMPORT_MAX,
   REPORT_IMPORT_WINDOW_MS,
@@ -520,8 +613,11 @@ module.exports = {
   buildAuditStatusLimiter,
   AUDIT_STATUS_MAX,
   AUDIT_STATUS_WINDOW_MS,
+  buildDashboardLimiters,
   buildPublicFetchLimiter,
   PUBLIC_FETCH_MAX,
+  buildTrackLimiter,
+  TRACK_MAX,
   TENANT_LOOKUP_MAX,
   TENANT_LOOKUP_WINDOW_MS,
   NEWSLETTER_TRACKING_MAX,

@@ -12,13 +12,14 @@
  * Before this decision that Default was created ON, so many workspaces hold an
  * active Default nobody ever touched. Such a voice is dormant (isDormantDefault)
  * and is treated as off everywhere: every lookup of the voice in use goes
- * through findActiveVoice, and the voice list reports it off. Either one
- * switches it off once, lazily. A voice a user turns on again has chosenAt
- * set, so it is never switched off again, and a customized voice is never
- * touched by this rule.
+ * through findActiveVoice (a pro voice of the plan first, services/proVoice),
+ * and the voice list reports it off. Either one switches it off once, lazily.
+ * A voice a user turns on again has chosenAt set, so it is never switched off
+ * again, and a customized voice is never touched by this rule.
  */
 
 const BrandVoice = require('../models/BrandVoice');
+const proVoice = require('./proVoice');
 
 /* ── Default settings (matches frontend BRAND_VOICE_DEFAULT) ─────────── */
 
@@ -96,7 +97,7 @@ function predatesChosenAt(voice) {
 /**
  * Someone chose this voice (saved it or turned it on), or customized it
  * before chosenAt existed. Only such a voice is put in use without a user
- * action (deleting the voice in use passes the role on; its only caller).
+ * action (deleting the voice in use passes the role on, and standInOf).
  *
  * Round 3 trace (D6): customized settings count only for a voice created
  * before chosenAt existed. A Duplicate copies customized settings, and a
@@ -133,15 +134,73 @@ async function switchOffDormantVoice(voice) {
 }
 
 /**
- * The workspace's voice in use (lean), or null. A dormant Default is not in
+ * The workspace's voice in use (lean), or null. THE rule (Custom Voice, Dec
+ * 2026): a pro voice that is chosen, known and covered by the plan is the voice
+ * in use (services/proVoice; its _id is the string 'pro:<slug>'), else the
+ * active custom voice, else the one that stands in for a pro voice the plan no
+ * longer covers (standInOf). A failed read throws, so a caller can tell "no
+ * voice" from "lookup failed".
+ * @param {*} workspaceId  the workspace _id
+ * @param {object} [opts]  as for findActiveCustomVoice
+ */
+async function findActiveVoice(workspaceId, opts = {}) {
+  if (!workspaceId) return null;
+  // Together: almost every workspace has no pro voice and needs the second.
+  const [pro, custom] = await Promise.all([
+    proVoice.findProVoiceInUse(workspaceId),
+    findActiveCustomVoice(workspaceId, opts),
+  ]);
+  return pro || custom || findStandIn(workspaceId);
+}
+
+/**
+ * The plan ended while a pro voice was chosen (SPEC V7). Switching the pro
+ * voice on had turned every custom voice off, so the custom voice used last
+ * stands in: the one with the highest turn, else the latest choice. As after a
+ * delete, it is an unlocked voice someone chose and nobody switched off by
+ * hand. A voice switched off since the pro voice was chosen was the stand-in:
+ * the workspace then wants no voice, and no other one steps in. A voice first
+ * saved since then was never in use: a save is no switch (UX pass, issue 4).
+ *
+ * Nothing is written, so paying again brings the pro voice back. Every reader
+ * of the voice in use asks this one rule: findActiveVoice, the voice list and
+ * the editor's voice menu.
+ * @param {object[]} voices  the workspace's voices (lean), oldest first
+ * @param {Date|null} proChosenAt  when the paused pro voice was chosen
+ * @returns {object|null} one of `voices`
+ */
+function standInOf(voices, proChosenAt) {
+  const time = (d) => (d ? new Date(d).getTime() : 0);
+  const turn = (v) => (typeof v.turn === 'number' ? v.turn : -1);
+  const before = (v) => turn(v) >= 0 || !proChosenAt || time(v.chosenAt) <= time(proChosenAt);
+  if (voices.some((v) => v.active === true && !isDormantDefault(v))) return null;
+  if (proChosenAt && voices.some((v) => time(v.switchedOffAt) > time(proChosenAt))) return null;
+  const [last] = voices
+    .filter((v) => v.locked !== true && !v.switchedOffAt && wasChosen(v) && before(v))
+    .sort((a, b) => turn(b) - turn(a) || time(b.chosenAt) - time(a.chosenAt));
+  return last || null;
+}
+
+/** The workspace's voice that stands in for its paused pro voice (lean, reads as on), or null. */
+async function findStandIn(workspaceId) {
+  const paused = await proVoice.findPausedChoice(workspaceId);
+  if (!paused) return null;
+  const voices = await BrandVoice.find({ workspace: workspaceId }).sort({ createdAt: 1 }).lean();
+  const voice = standInOf(voices, paused.chosenAt);
+  return voice ? { ...voice, active: true } : null;
+}
+
+/**
+ * The workspace's active CUSTOM voice (lean BrandVoice record), or null, also
+ * while a pro voice is in use. Only for code that edits the record; whoever
+ * asks which voice writes needs findActiveVoice. A dormant Default is not in
  * use: it is switched off, and another active voice (older data can hold two)
- * is returned instead, if there is one. A failed read throws, so a caller can
- * tell "no voice" from "lookup failed".
+ * is returned instead, if there is one.
  * @param {*} workspaceId  the workspace _id
  * @param {object} [opts]
  * @param {boolean} [opts.switchOff=true]  false only reads: a dormant Default still reads as off
  */
-async function findActiveVoice(workspaceId, { switchOff = true } = {}) {
+async function findActiveCustomVoice(workspaceId, { switchOff = true } = {}) {
   if (!workspaceId) return null;
   const voice = await BrandVoice.findOne({ workspace: workspaceId, active: true }).lean();
   if (!voice) return null;
@@ -184,5 +243,8 @@ module.exports = {
   wasChosen,
   switchOffDormantVoice,
   findActiveVoice,
+  findActiveCustomVoice,
+  standInOf,
+  findStandIn,
   findAvatarVoice,
 };

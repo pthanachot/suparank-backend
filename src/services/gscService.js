@@ -44,12 +44,28 @@ function cacheSet(key, data, orgId) {
   }
 }
 
+// getQueryPositions keeps up to 25,000 rows per site for hours, so it has its
+// own cache with a limit on the rows of all sites together.
+const POSITIONS_TTL_MS = 6 * 60 * 60 * 1000;
+const POSITIONS_MAX_ROWS = 250000;
+// One shared request never blocks the next one longer than this.
+const POSITIONS_GIVE_UP_MS = 60 * 1000;
+const positionsCache = new Map(); // key -> { data, ts, orgId }
+const positionsRunning = new Map(); // key -> { promise, orgId }
+
 /** Drop every cached GSC response of one org (connect, switch, disconnect, revoke). */
 function invalidateOrgCache(orgId) {
   const id = String(orgId);
   for (const [key, entry] of cache) {
     if (entry.orgId === id) cache.delete(key);
   }
+  for (const map of [positionsCache, positionsRunning]) {
+    for (const [key, entry] of map) {
+      if (entry.orgId === id) map.delete(key);
+    }
+  }
+  // The dashboards' answers too, in memory and in the database.
+  require('./dashboardData/cache').purgeSource(id, 'gsc');
 }
 
 // ─── Error classification (decision 8) ─────────────────────────────────────
@@ -848,10 +864,49 @@ async function listProperties(orgId, { fresh = false } = {}) {
   return properties;
 }
 
-async function querySearchAnalytics(orgId, siteUrl, params, auth) {
+// Google asks callers to wait 15 minutes after a load limit. The dashboards
+// (requestOptions.pause) then ask nothing about that property until it is over.
+// Everything else keeps asking: a person who presses Refresh wants to know.
+const QUOTA_PAUSE_MS = 15 * 60 * 1000;
+const QUOTA_PAUSE_MAX_KEYS = 1000;
+const quotaPausedUntil = new Map();
+
+/** A GSC_QUOTA error with the seconds left, or null when the property is not paused. */
+function quotaPauseError(orgId, siteUrl, now = Date.now()) {
+  const key = `${orgId}:${siteUrl}`;
+  const until = quotaPausedUntil.get(key);
+  if (!until) return null;
+  if (until <= now) {
+    quotaPausedUntil.delete(key);
+    return null;
+  }
+  const err = gscError('GSC_QUOTA');
+  err.retryAfter = Math.max(1, Math.ceil((until - now) / 1000));
+  return err;
+}
+
+function pauseForQuota(orgId, siteUrl, now = Date.now()) {
+  const key = `${orgId}:${siteUrl}`;
+  quotaPausedUntil.delete(key);
+  quotaPausedUntil.set(key, now + QUOTA_PAUSE_MS);
+  while (quotaPausedUntil.size > QUOTA_PAUSE_MAX_KEYS) quotaPausedUntil.delete(quotaPausedUntil.keys().next().value);
+}
+
+/**
+ * One searchanalytics.query. params: startDate, endDate, dimensions, rowLimit,
+ * startRow, dimensionFilterGroups, and as Google names them type,
+ * aggregationType and scope ('generativeAi' = AI Overviews and AI Mode only).
+ * requestOptions (optional): { timeout } for gaxios, { pause: true } to
+ * respect the pause after a load limit.
+ */
+async function querySearchAnalytics(orgId, siteUrl, params, auth, requestOptions = null) {
+  if (requestOptions?.pause) {
+    const paused = quotaPauseError(orgId, siteUrl);
+    if (paused) throw paused;
+  }
   const ctx = auth || await getAuthContext(orgId);
   try {
-    const res = await ctx.searchconsole.searchanalytics.query({
+    const request = {
       siteUrl,
       requestBody: {
         startDate: params.startDate,
@@ -860,11 +915,22 @@ async function querySearchAnalytics(orgId, siteUrl, params, auth) {
         rowLimit: params.rowLimit || 1000,
         startRow: params.startRow || 0,
         ...(params.dimensionFilterGroups ? { dimensionFilterGroups: params.dimensionFilterGroups } : {}),
+        ...(params.type ? { type: params.type } : {}),
+        ...(params.aggregationType ? { aggregationType: params.aggregationType } : {}),
+        ...(params.scope ? { scope: params.scope } : {}),
       },
-    });
+    };
+    const res = requestOptions?.timeout
+      ? await ctx.searchconsole.searchanalytics.query(request, { timeout: requestOptions.timeout })
+      : await ctx.searchconsole.searchanalytics.query(request);
     return res.data || {};
   } catch (err) {
-    throw await toGscError(err, ctx);
+    const coded = await toGscError(err, ctx);
+    if (coded.code === 'GSC_QUOTA') {
+      pauseForQuota(orgId, siteUrl);
+      coded.retryAfter = coded.retryAfter || QUOTA_PAUSE_MS / 1000;
+    }
+    throw coded;
   }
 }
 
@@ -1272,6 +1338,65 @@ async function getStrikingDistance(orgId, siteUrl, opts = {}) {
   };
   cacheSet(cacheKey, result, orgId);
   return result;
+}
+
+/** `promise`, or a GSC_UPSTREAM error after `ms`. */
+function within(promise, ms) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(gscError('GSC_UPSTREAM')), ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+function keepPositions(key, data, orgId) {
+  positionsCache.delete(key);
+  positionsCache.set(key, { data, ts: Date.now(), orgId: String(orgId) });
+  let rows = 0;
+  for (const entry of positionsCache.values()) rows += entry.data.rows.length;
+  for (const [oldest, entry] of positionsCache) {
+    if (rows <= POSITIONS_MAX_ROWS || oldest === key) break;
+    positionsCache.delete(oldest);
+    rows -= entry.data.rows.length;
+  }
+}
+
+/**
+ * Every query the site ranks for in the last 28 days with its average
+ * position, from one request (Topical Map). Cached for hours, and parallel
+ * callers share the running request. Rejects after waitMs: the request then
+ * goes on, so a later call finds its rows.
+ *
+ * @returns {Promise<{ rows: {query, position, impressions, clicks}[] }>} the queries with
+ *   the most clicks first, at most GSC_MAX_ROWS.
+ */
+async function getQueryPositions(orgId, siteUrl, { maxAgeMs = POSITIONS_TTL_MS, waitMs = 4000, now } = {}) {
+  const key = `${orgId}:${siteUrl}`;
+  const cached = positionsCache.get(key);
+  if (cached && Date.now() - cached.ts <= maxAgeMs) {
+    positionsCache.delete(key);
+    positionsCache.set(key, cached);
+    return cached.data;
+  }
+  let job = positionsRunning.get(key);
+  if (!job) {
+    const { startDate, endDate } = parseDateRange('28d', now);
+    const request = querySearchAnalytics(orgId, siteUrl, { startDate, endDate, dimensions: ['query'], rowLimit: GSC_MAX_ROWS });
+    job = { orgId: String(orgId) };
+    job.promise = within(request, POSITIONS_GIVE_UP_MS).then((res) => {
+      const data = {
+        rows: (res.rows || []).map((r) => ({ query: r.keys[0], position: r.position, impressions: r.impressions, clicks: r.clicks })),
+      };
+      // Not when the connection changed meanwhile (invalidateOrgCache).
+      if (positionsRunning.get(key) === job) keepPositions(key, data, orgId);
+      return data;
+    }).finally(() => {
+      if (positionsRunning.get(key) === job) positionsRunning.delete(key);
+    });
+    positionsRunning.set(key, job);
+  }
+  return within(job.promise, waitMs);
 }
 
 /** Optional page filter for keyword lookups: opts.pageRegex (RE2, wins) or opts.page (exact). */
@@ -1840,6 +1965,14 @@ module.exports = {
   isClientConfigError,
   isServerConfigError,
   querySearchAnalytics,
+  // Shared with the dashboards (services/dashboardData)
+  getAuthContext,
+  fillDaily,
+  weightedTotals,
+  aggregateTotals,
+  listDates,
+  QUOTA_PAUSE_MS,
+  _clearQuotaPause: () => quotaPausedUntil.clear(),
   // Errors
   classifyGoogleError,
   gscErrorMessage,
@@ -1855,6 +1988,7 @@ module.exports = {
   getDecliningPages,
   getTopPages,
   getStrikingDistance,
+  getQueryPositions,
   rankStrikingDistance,
   getKeywordPosition,
   getKeywordStats,
@@ -1878,5 +2012,6 @@ module.exports = {
   _monthPeriod,
   _cacheSize: () => cache.size,
   CACHE_MAX_ENTRIES,
+  CACHE_TTL,
   _resetServerConfigAlert: () => { lastServerConfigAlertAt = 0; },
 };

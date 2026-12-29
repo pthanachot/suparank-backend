@@ -1,14 +1,17 @@
 'use strict';
 
 /**
- * Search Clusters API (kc/SPEC-v3.md; v2 job model kc/SPEC.md D4). Routes:
+ * Topical Map API, called Search Clusters before (kc/SPEC-v3.md; v2 job model
+ * kc/SPEC.md D4). Paths, field names and codes keep the old name. In the text
+ * a person reads, a run is a "map" and a cluster is a "topic". Routes:
  * routes/aiSearchClusterRoutes.js.
  *
- *   GET    /:workspaceNumber/search-clusters/meta     getMeta
- *   GET    /:workspaceNumber/search-clusters          listRuns
- *   POST   /:workspaceNumber/search-clusters          createRun (202)
- *   GET    /:workspaceNumber/search-clusters/:runId   getRun
- *   DELETE /:workspaceNumber/search-clusters/:runId   deleteRun
+ *   GET    /:workspaceNumber/search-clusters/meta         getMeta
+ *   GET    /:workspaceNumber/search-clusters              listRuns
+ *   POST   /:workspaceNumber/search-clusters              createRun (202)
+ *   GET    /:workspaceNumber/search-clusters/:runId       getRun
+ *   GET    /:workspaceNumber/search-clusters/:runId/map   getRunMap (free)
+ *   DELETE /:workspaceNumber/search-clusters/:runId       deleteRun
  *
  * Every read and write is scoped by req.workspace._id (set by
  * resolveWorkspaceWithRole), so another workspace's run id answers 404.
@@ -30,6 +33,7 @@ const tierService = require('../services/tierService');
 const keywordService = require('../services/keywordService');
 const brandProfile = require('../services/aiTrackerBrandProfile');
 const runner = require('../services/aiSearchClusters/runner');
+const runMap = require('../services/aiSearchClusters/map');
 const { resolveCredits } = require('../config/creditRules');
 const { COUNTRY_LOCALES, SUPPORTED_LANGUAGES } = require('../config/locales');
 const { recordObservation } = require('./observeController');
@@ -54,6 +58,8 @@ const LIST_FIELDS = `${PRIVATE_FIELDS} -clusters.page -clusters.summary -cluster
 const VIEW_FIELDS = `${PRIVATE_FIELDS} -pool`;
 
 const derive = () => runner.dep('derive');
+
+const NOT_FOUND_BODY = Object.freeze({ error: 'Topical map not found', code: 'NOT_FOUND' });
 
 // ─── Input helpers ─────────────────────────────────────────────────────────
 
@@ -265,14 +271,14 @@ async function readChildBody(body, ws, mode) {
   const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
   const bad = (field, error) => ({ status: 400, body: { error, code: 'VALIDATION', field } });
   if (typeof b.parentRunId !== 'string' || !OBJECT_ID_RE.test(b.parentRunId)) {
-    return { status: 404, body: { error: 'Run not found', code: 'NOT_FOUND' } };
+    return { status: 404, body: { ...NOT_FOUND_BODY } };
   }
   const parent = await AiSearchClusterRun.findOne({ _id: b.parentRunId, workspaceId: ws._id })
     .select('topic countryCode countryName languageName brandDomain userPrompts status clusters.id clusters.keyword')
     .lean();
-  if (!parent) return { status: 404, body: { error: 'Run not found', code: 'NOT_FOUND' } };
+  if (!parent) return { status: 404, body: { ...NOT_FOUND_BODY } };
   if (parent.status !== 'done') {
-    return { status: 409, body: { error: 'This run has not finished yet. Try again when it is done.', code: 'PARENT_NOT_DONE' } };
+    return { status: 409, body: { error: 'This map has not finished yet. Try again when it is done.', code: 'PARENT_NOT_DONE' } };
   }
   const ids = new Set((parent.clusters || []).map((c) => c.id));
 
@@ -300,21 +306,21 @@ async function readChildBody(body, ws, mode) {
 
   if (mode === 'more') {
     if (!Array.isArray(b.keepClusterIds) || b.keepClusterIds.length === 0) {
-      return bad('keepClusterIds', 'Choose at least one page to keep.');
+      return bad('keepClusterIds', 'Choose at least one topic to keep.');
     }
     const keep = [];
     for (const id of b.keepClusterIds) {
-      if (typeof id !== 'string' || !ids.has(id)) return bad('keepClusterIds', 'Choose pages from this run.');
+      if (typeof id !== 'string' || !ids.has(id)) return bad('keepClusterIds', 'Choose topics from this map.');
       if (!keep.includes(id)) keep.push(id);
     }
     const count = b.count === undefined || b.count === null ? MORE_COUNT.default : b.count;
     if (!Number.isInteger(count) || count < MORE_COUNT.min || count > MORE_COUNT.max) {
-      return bad('count', `Find between ${MORE_COUNT.min} and ${MORE_COUNT.max} new pages.`);
+      return bad('count', `Find between ${MORE_COUNT.min} and ${MORE_COUNT.max} new topics.`);
     }
     // Kept plus new pages must fit in one plan, so no paid new page is cut.
     // Owner decision: one message, field count.
     if (keep.length + count > MAX_MORE_PAGES) {
-      return bad('count', `A plan can hold up to ${MAX_MORE_PAGES} pages. Keep fewer pages or find fewer new ones.`);
+      return bad('count', `A map can hold up to ${MAX_MORE_PAGES} topics. Keep fewer topics or find fewer new ones.`);
     }
     return {
       value: {
@@ -329,7 +335,7 @@ async function readChildBody(body, ws, mode) {
 
   // drill
   if (typeof b.parentClusterId !== 'string' || !ids.has(b.parentClusterId)) {
-    return bad('parentClusterId', 'Choose a page from this run.');
+    return bad('parentClusterId', 'Choose a topic from this map.');
   }
   const page = parent.clusters.find((c) => c.id === b.parentClusterId);
   let topic;
@@ -369,7 +375,7 @@ async function activeRunId(workspaceId) {
   return row ? String(row._id) : null;
 }
 
-const RUN_IN_PROGRESS_ERROR = 'A run is already in progress in this workspace. Open it to follow its progress.';
+const RUN_IN_PROGRESS_ERROR = 'A map is already being built in this workspace. Open it to follow its progress.';
 
 // ─── GET /meta ─────────────────────────────────────────────────────────────
 
@@ -522,7 +528,7 @@ async function listRuns(req, res) {
     return res.json({ runs: rows.map((r) => summarizeRun(r)) });
   } catch (err) {
     console.error(`${LOG} listRuns error:`, err && err.message);
-    return res.status(500).json({ error: 'We could not load your runs. Try again.', code: 'INTERNAL' });
+    return res.status(500).json({ error: 'We could not load your maps. Try again.', code: 'INTERNAL' });
   }
 }
 
@@ -586,7 +592,7 @@ async function holdCredits(req, run) {
 async function createRun(req, res) {
   const ws = req.workspace;
   const mode = modeOf(req.body);
-  if (!mode) return invalid(res, 'mode', 'Choose how to start the run.');
+  if (!mode) return invalid(res, 'mode', 'Choose how to start the map.');
   let input;
   if (mode === 'new') {
     const parsed = readCreateBody(req.body);
@@ -598,7 +604,7 @@ async function createRun(req, res) {
       child = await readChildBody(req.body, ws, mode);
     } catch (e) {
       console.error(`${LOG} createRun parent read failed:`, e && e.message);
-      return res.status(500).json({ error: 'We could not start the run. Try again.', code: 'INTERNAL' });
+      return res.status(500).json({ error: 'We could not start the map. Try again.', code: 'INTERNAL' });
     }
     if (child.status) return res.status(child.status).json(child.body);
     input = child.value;
@@ -674,7 +680,7 @@ async function createRun(req, res) {
       );
       if (!linked) {
         await runner.refundHold(hold.txId, `refund of an unlinked hold for run ${run._id}`);
-        return res.status(503).json({ error: 'We could not start the run. Nothing was charged. Try again.', code: 'INTERNAL' });
+        return res.status(503).json({ error: 'We could not start the map. Nothing was charged. Try again.', code: 'INTERNAL' });
       }
       run = linked;
     }
@@ -707,7 +713,7 @@ async function createRun(req, res) {
       if (txId) await runner.refundHold(txId, `refund of an unstarted run ${run._id}`);
     }
     if (res.headersSent) return undefined;
-    return res.status(500).json({ error: 'We could not start the run. Try again.', code: 'INTERNAL' });
+    return res.status(500).json({ error: 'We could not start the map. Try again.', code: 'INTERNAL' });
   }
 }
 
@@ -734,12 +740,16 @@ async function parentView(run) {
   }
 }
 
-/** Runs started from this one, newest first, max 20. [] on error. */
+/**
+ * Runs started from this one, newest first, max 20 (per earlier map too), and
+ * the finished drill-downs of its kept topics. [] on error.
+ */
 async function childrenOf(run) {
   try {
-    const rows = await AiSearchClusterRun.find({ workspaceId: run.workspaceId, parentRunId: run._id })
+    const query = await runMap.childrenQuery(run);
+    const rows = await AiSearchClusterRun.find(query)
       .sort({ createdAt: -1 })
-      .limit(20)
+      .limit(20 * query.$or.length)
       .select('mode status topic parentClusterId createdAt')
       .lean();
     return rows.map((r) => ({
@@ -761,12 +771,34 @@ async function getRun(req, res) {
     const run = await AiSearchClusterRun.findOne({ _id: req.params.runId, workspaceId: req.workspace._id })
       .select(VIEW_FIELDS)
       .lean();
-    if (!run) return res.status(404).json({ error: 'Run not found', code: 'NOT_FOUND' });
+    if (!run) return res.status(404).json({ ...NOT_FOUND_BODY });
     const [parent, children] = await Promise.all([parentView(run), childrenOf(run)]);
     return res.json({ run: derive().deriveRunView(run, { parent, children }) });
   } catch (err) {
     console.error(`${LOG} getRun error:`, err && err.message);
-    return res.status(500).json({ error: 'We could not load this run. Try again.', code: 'INTERNAL' });
+    return res.status(500).json({ error: 'We could not load this map. Try again.', code: 'INTERNAL' });
+  }
+}
+
+// ─── GET /:runId/map ───────────────────────────────────────────────────────
+
+/**
+ * What the workspace already has for each keyword of the run, and its
+ * finished drill-downs (services/aiSearchClusters/map.js). Free and read only.
+ * Same gates and same 404 as getRun.
+ */
+async function getRunMap(req, res) {
+  try {
+    const run = await AiSearchClusterRun.findOne({ _id: req.params.runId, workspaceId: req.workspace._id })
+      .select(VIEW_FIELDS)
+      .lean();
+    if (!run) return res.status(404).json({ ...NOT_FOUND_BODY });
+    return res.json(await runMap.buildRunMap({
+      run, workspace: req.workspace, role: req.workspaceRole, fields: VIEW_FIELDS,
+    }));
+  } catch (err) {
+    console.error(`${LOG} getRunMap error:`, err && err.message);
+    return res.status(500).json({ error: 'We could not load this map. Try again.', code: 'INTERNAL' });
   }
 }
 
@@ -776,17 +808,17 @@ async function deleteRun(req, res) {
   try {
     const scope = { _id: req.params.runId, workspaceId: req.workspace._id };
     const run = await AiSearchClusterRun.findOne(scope).select('_id active').lean();
-    if (!run) return res.status(404).json({ error: 'Run not found', code: 'NOT_FOUND' });
+    if (!run) return res.status(404).json({ ...NOT_FOUND_BODY });
     if (run.active) {
-      return res.status(409).json({ error: 'This run is still in progress. You can delete it when it ends.', code: 'RUN_ACTIVE' });
+      return res.status(409).json({ error: 'This map is still being built. You can delete it when it is done.', code: 'RUN_ACTIVE' });
     }
     // active never goes back to true, so this cannot remove a live run.
     const { deletedCount } = await AiSearchClusterRun.deleteOne({ ...scope, active: false });
-    if (!deletedCount) return res.status(404).json({ error: 'Run not found', code: 'NOT_FOUND' });
+    if (!deletedCount) return res.status(404).json({ ...NOT_FOUND_BODY });
     return res.json({ ok: true });
   } catch (err) {
     console.error(`${LOG} deleteRun error:`, err && err.message);
-    return res.status(500).json({ error: 'We could not delete this run. Try again.', code: 'INTERNAL' });
+    return res.status(500).json({ error: 'We could not delete this map. Try again.', code: 'INTERNAL' });
   }
 }
 
@@ -795,6 +827,7 @@ module.exports = {
   listRuns,
   createRun,
   getRun,
+  getRunMap,
   deleteRun,
   LIMITS,
   MORE_COUNT,

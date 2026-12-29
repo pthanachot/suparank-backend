@@ -76,6 +76,13 @@ router.delete('/:workspaceNumber/brand-voice/voices/:brandVoiceId', rwr, require
 router.post('/:workspaceNumber/brand-voice/voices/:brandVoiceId/duplicate', rwr, requirePermission('brandVoice.manage'), rejectIfLocked(BrandVoice, 'brandVoiceId'), brandVoiceController.duplicateBrandVoice);
 router.patch('/:workspaceNumber/brand-voice/voices/:brandVoiceId/toggle', rwr, requirePermission('brandVoice.manage'), rejectIfLocked(BrandVoice, 'brandVoiceId'), brandVoiceController.toggleBrandVoice);
 
+// Pro voices (Custom Voice, Dec 2026): ready-made voices for paid plans, by
+// slug. Reading and switching need the same rights as for a custom voice; the
+// plan is checked in the controller (403 PRO_VOICES_LOCKED), after the role.
+router.get('/:workspaceNumber/brand-voice/pro-voices', rwr, rp('brandVoice', 'read'), brandVoiceController.listProVoices);
+router.patch('/:workspaceNumber/brand-voice/pro-voices/:slug/toggle', rwr, requirePermission('brandVoice.manage'), brandVoiceController.toggleProVoice);
+router.post('/:workspaceNumber/brand-voice/pro-voices/:slug/copy', rwr, requirePermission('brandVoice.manage'), brandVoiceController.copyProVoice);
+
 // Avatars
 router.get('/:workspaceNumber/brand-voice/avatars', rwr, rp('brandVoice', 'read'), brandVoiceController.listAvatars);
 router.get('/:workspaceNumber/brand-voice/avatars/:avatarId', rwr, rp('brandVoice', 'read'), brandVoiceController.getAvatar);

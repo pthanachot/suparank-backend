@@ -80,6 +80,8 @@ const ADMIN_AUDIT_ACTIONS = Object.freeze({
   PUBLISHING_VERSION_VERIFY: 'admin.publishing.version_verify',
   // Pricing launch (T5): the AI Tracker cost guard override (targetType 'system').
   TRACKER_COST_GUARD_OVERRIDE: 'admin.tracker_cost_guard.override',
+  // Analytics: an email address was shown (targetType 'user').
+  INSIGHTS_ACCOUNT_OPEN: 'admin.insights.account_open',
 });
 
 module.exports = ADMIN_AUDIT_ACTIONS;

@@ -2020,6 +2020,12 @@ async function cascadeDeleteWorkspaces(workspaceIds) {
     Avatar.deleteMany({ workspace: { $in: workspaceIds } }),
     // AI Search Clusters runs; an active run's credit hold is refunded.
     require('../services/aiSearchClusters/runner').purgeRuns({ workspaceId: { $in: workspaceIds } }),
+    // Client dashboards and their links.
+    require('../models/DashboardShare').deleteMany({ workspaceId: { $in: workspaceIds } }),
+    require('../models/DashboardSchedule').deleteMany({ workspaceId: { $in: workspaceIds } }),
+    require('../models/DashboardMail').deleteMany({ workspaceId: { $in: workspaceIds } }),
+    require('../models/ClientDashboard').deleteMany({ workspaceId: { $in: workspaceIds } }),
+    require('../models/DashboardDataCache').deleteMany({ workspaceId: { $in: workspaceIds } }),
   ]);
 
   const wsResult = await Workspace.deleteMany({ _id: { $in: workspaceIds } });
@@ -2088,6 +2094,12 @@ async function cascadeDeleteOrganization(orgId, { actorId = null } = {}) {
     // AI Search Clusters runs by org too (belt and braces): this also takes
     // runs whose workspace was deleted earlier by another path.
     require('../models/AiSearchClusterRun').deleteMany({ organizationId: orgId }),
+    // The same for client dashboards, their links and kept answers.
+    require('../models/DashboardShare').deleteMany({ organizationId: orgId }),
+    require('../models/DashboardSchedule').deleteMany({ organizationId: orgId }),
+    require('../models/DashboardMail').deleteMany({ organizationId: orgId }),
+    require('../models/ClientDashboard').deleteMany({ organizationId: orgId }),
+    require('../models/DashboardDataCache').deleteMany({ organizationId: orgId }),
   ]);
   counts.members = membersResult.deletedCount;
 
@@ -2248,6 +2260,14 @@ const adminDeleteUser = async (req, res) => {
     // 6. Delete the user document
     await User.deleteOne({ _id: user._id });
 
+    // 7. Our own usage statistics of the account. A miss is repeated every
+    //    night (services/insights/purge.sweepDeleted).
+    try {
+      await require('../services/insights/purge').purgeInsights({ userId: user._id, orgIds: ownedOrgs.map((o) => o._id) });
+    } catch (err) {
+      console.error('[admin] usage statistics not deleted yet:', err.message);
+    }
+
     adminAudit.fromReq(req, { action: AUDIT.USER_DELETE, targetType: 'user', targetId: user.userId, meta: { email: user.email, ...deleted } });
     res.json({ success: true, deleted });
   } catch (error) {
@@ -2275,6 +2295,7 @@ module.exports = {
   refundSubscription,
   updateEntitlementOverrides,
   subMonthlyRevenue, // exported for tests (P11: trialing is not revenue)
+  loadTierPriceMap, // for services/insights/journeyService: money per account
   getUserDetail,
   manageUserQuota,
   manageOrgQuota,

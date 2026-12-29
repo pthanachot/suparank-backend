@@ -16,6 +16,10 @@
  *                                   off on the Brand Voice page. A voice that
  *                                   was deleted or locked by a downgrade falls
  *                                   back to the workspace's voice in use.
+ *           'pro:<slug>'            that pro voice (services/proVoice). When
+ *                                   the plan no longer covers it, or this
+ *                                   version does not know it, the article
+ *                                   falls back as for a deleted voice.
  *   writer  avatarChosen false      the run's own avatarId (the editor's
  *                                   chooser, as before this change)
  *           avatarChosen true       avatarId (null = no writer). Round 4: a
@@ -30,6 +34,7 @@ const mongoose = require('mongoose');
 const BrandVoice = require('../models/BrandVoice');
 const Avatar = require('../models/Avatar');
 const activeBrandVoice = require('./activeBrandVoice');
+const proVoice = require('./proVoice');
 
 const VOICE_WORKSPACE = 'workspace';
 const VOICE_NONE = 'none';
@@ -40,7 +45,7 @@ const isId = (v) => typeof v === 'string' && mongoose.Types.ObjectId.isValid(v) 
 function choiceOf(content) {
   const c = content && content.voiceChoice && typeof content.voiceChoice === 'object' ? content.voiceChoice : {};
   const raw = typeof c.voice === 'string' ? c.voice.trim() : '';
-  const voice = raw === VOICE_NONE ? VOICE_NONE : (isId(raw) ? raw : VOICE_WORKSPACE);
+  const voice = raw === VOICE_NONE || isId(raw) || proVoice.isProId(raw) ? raw : VOICE_WORKSPACE;
   const avatarChosen = c.avatarChosen === true;
   const avatarId = avatarChosen && c.avatarId ? String(c.avatarId) : null;
   return { voice, avatarId, avatarChosen };
@@ -55,6 +60,8 @@ function workspaceOf(content) {
  * from: { brandVoice, source }. source is 'article' when the article chose a
  * voice or no voice, 'workspace' otherwise. A failed read throws (a caller
  * that treats the voice as optional catches it, as loadSessionVoice did).
+ * `missing`: the article's own choice does not apply (deleted, locked, or a
+ * pro voice this plan does not cover) and the workspace's voice is used.
  */
 async function resolveBrandVoice(content) {
   const workspaceId = workspaceOf(content);
@@ -67,6 +74,10 @@ async function resolveBrandVoice(content) {
     if (v) return { brandVoice: v, source: 'article' };
     // Round 3 trace (7.2-D5): the chosen voice was deleted or locked. The
     // fallback is said, not silent: the editor names it under the chips.
+    missing = true;
+  } else if (proVoice.isProId(choice.voice)) {
+    const { voice } = await proVoice.findChosenProVoice(workspaceId, choice.voice);
+    if (voice) return { brandVoice: voice, source: 'article' };
     missing = true;
   }
   const v = await activeBrandVoice.findActiveVoice(workspaceId);

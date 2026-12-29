@@ -104,7 +104,7 @@ describe('readChildBody: kept plus new pages fit in one plan', () => {
     const r = await controller.__test.readChildBody({ parentRunId: PARENT_ID, keepClusterIds: ids, count: 3 }, ws, 'more');
     assert.equal(r.status, 400);
     assert.equal(r.body.field, 'count');
-    assert.equal(r.body.error, 'A plan can hold up to 18 pages. Keep fewer pages or find fewer new ones.');
+    assert.equal(r.body.error, 'A map can hold up to 18 topics. Keep fewer topics or find fewer new ones.');
   });
 
   it('refuses with field count when no room is left (owner decision)', async () => {
@@ -113,7 +113,7 @@ describe('readChildBody: kept plus new pages fit in one plan', () => {
     const r = await controller.__test.readChildBody({ parentRunId: PARENT_ID, keepClusterIds: pages(18).map((c) => c.id), count: 1 }, ws, 'more');
     assert.equal(r.status, 400);
     assert.equal(r.body.field, 'count');
-    assert.equal(r.body.error, 'A plan can hold up to 18 pages. Keep fewer pages or find fewer new ones.');
+    assert.equal(r.body.error, 'A map can hold up to 18 topics. Keep fewer topics or find fewer new ones.');
   });
 
   it('accepts a run that fits exactly', async () => {

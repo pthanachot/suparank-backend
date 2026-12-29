@@ -51,7 +51,8 @@ const withHero = (doc) => edited(doc, (d) => (d.pages[0].blocks[0].props.level =
 
 describe('the hero heading level (wave 2)', () => {
   it('the spec lists hero; the sanitizer keeps it and turns near misses into h2', () => {
-    assert.deepStrictEqual(SPEC.widgets.heading.props.level.values, ['display', 'h1', 'h2', 'h3', 'eyebrow', 'hero']);
+    // "slide" is a level of editor schema 6 (tests/reportFullReports.test.js).
+    assert.deepStrictEqual(SPEC.widgets.heading.props.level.values, ['display', 'h1', 'h2', 'h3', 'eyebrow', 'hero', 'slide']);
     assert.equal(clean(withHero(V2)).pages[0].blocks[0].props.level, 'hero');
     for (const near of ['HERO', 'Hero', ' hero', 'hero ', 'heros', 80, null, ['hero']]) {
       const d = clean(edited(V2, (x) => (x.pages[0].blocks[0].props.level = near)));

@@ -71,7 +71,7 @@ describe('stateFor / labelFor (pure)', () => {
     assert.equal(labelFor({ type: 'deduction', metadata: { feature: 'aiAgent', estimatedTotal: 2 } }), 'Editor AI command');
     assert.equal(labelFor({ type: 'deduction', metadata: { feature: 'aiChat', estimatedTotal: 1 } }), 'Inline rewrite');
     assert.equal(labelFor({ type: 'deduction', metadata: { feature: 'aiChat', estimatedTotal: 2 } }), 'AI chat message');
-    assert.equal(labelFor({ type: 'deduction', metadata: { feature: 'brandVoiceTest', estimatedTotal: 2 } }), 'Brand voice test');
+    assert.equal(labelFor({ type: 'deduction', metadata: { feature: 'brandVoiceTest', estimatedTotal: 2 } }), 'Voice test');
   });
   it('labels tracker runs by the scan trigger, else by the prompt count', () => {
     const scan = { type: 'deduction', metadata: { feature: 'aiTrackerScan', estimatedTotal: 25 } };
@@ -95,7 +95,7 @@ describe('stateFor / labelFor (pure)', () => {
     assert.notEqual(labelFor({ type: 'deduction', metadata: { feature: 'aiAgent', estimatedTotal: 0 }, deducted: 0 }), 'Article generation');
   });
   it('falls back to the description prefix when metadata has no feature', () => {
-    assert.equal(labelFor({ type: 'deduction', description: 'brandVoiceTest: 2 credits', metadata: {} }), 'Brand voice test');
+    assert.equal(labelFor({ type: 'deduction', description: 'brandVoiceTest: 2 credits', metadata: {} }), 'Voice test');
   });
 });
 
@@ -207,7 +207,7 @@ describe('GET /api/org/credits/history on the real ledger (report case, shared Q
   it('Brand Voice runs are named and attributed to the other tester', () => {
     const byLabel = (l) => body.items.filter((i) => i.label === l);
     assert.equal(byLabel('Full-document AI command')[0].credits, 25);
-    assert.equal(byLabel('Brand voice test')[0].credits, 2);
+    assert.equal(byLabel('Voice test')[0].credits, 2);
     assert.equal(byLabel('Inline rewrite')[0].credits, 1);
     for (const i of body.items.filter((x) => x.userId === bvTester.toString())) {
       assert.equal(i.userName, 'Brand Voice Tester');

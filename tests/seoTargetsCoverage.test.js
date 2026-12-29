@@ -6,7 +6,7 @@
 // treats it as a fraction.
 const test = require('node:test');
 const assert = require('node:assert');
-const { buildSeoTargetsMd } = require('../src/services/contextFileGenerators');
+const { buildSeoTargetsMd, buildResearchOutlineMd } = require('../src/services/contextFileGenerators');
 
 test('subtopic coverage prints as a percentage of competitors', () => {
   const md = buildSeoTargetsMd({
@@ -27,4 +27,28 @@ test('subtopic coverage prints as a percentage of competitors', () => {
 test('a value already given as a percentage is not multiplied again', () => {
   const md = buildSeoTargetsMd({ subtopics: [{ label: 'legacy', docPercent: 45 }] });
   assert.match(md, /\| legacy \| 45% \|/);
+});
+
+// research-outline.md: conversations are stored with `prompt`, and the file
+// read `query`, so the writer saw answers without their questions.
+const row = (engine, prompt, answer) => ({ engine, prompt, answer });
+
+test('AI Search insights name the question of every answer', () => {
+  const md = buildResearchOutlineMd({ aiConversations: [row('chatgpt', 'How much does a roof replacement cost?', 'About $9,000.')] });
+  assert.match(md, /\*\*Query:\*\* How much does a roof replacement cost\?\nAbout \$9,000\./);
+});
+
+test('AI Search insights show different questions before the same one again', () => {
+  const md = buildResearchOutlineMd({ aiConversations: [
+    row('chatgpt', 'roof replacement', 'A1'), row('gemini', 'Roof replacement ', 'A2'), row('perplexity', 'roof replacement', 'A3'),
+    row('chatgpt', 'How long does a roof last?', 'B1'), row('gemini', 'How long does a roof last?', 'B2'),
+  ] });
+  assert.deepStrictEqual(md.match(/^[AB]\d$/gm), ['A1', 'B1', 'A2']);
+});
+
+test('older rows with query, and rows without a question, still print', () => {
+  const md = buildResearchOutlineMd({ aiConversations: [{ answer: 'no question' }, { query: 'old shape', summary: 'S' }] });
+  assert.match(md, /\*\*Query:\*\* old shape\nS/);
+  assert.match(md, /no question/);
+  assert.doesNotMatch(md, /undefined/);
 });

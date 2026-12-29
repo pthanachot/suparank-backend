@@ -38,6 +38,11 @@ const REHOME_MODELS = [
   'AiVisitSite',
   // AI Search Clusters (kc/SPEC.md D4): runs carry organizationId.
   'AiSearchClusterRun',
+  // Client dashboards, their links and their e-mails follow the workspace.
+  'ClientDashboard',
+  'DashboardShare',
+  'DashboardSchedule',
+  'DashboardMail',
 ];
 
 function modelFor(name) {

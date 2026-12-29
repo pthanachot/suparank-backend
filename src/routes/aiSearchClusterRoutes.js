@@ -12,7 +12,8 @@ const { requireCredits: rc } = require('../middleware/creditGate');
 const { resolveCredits } = require('../config/creditRules');
 const { makeHandler: rateLimitedHandler } = require('../middleware/apiRateLimit');
 
-// Search Clusters (kc/SPEC-v3.md; job model kc/SPEC.md D3/D4). Same flag,
+// Topical Map, called Search Clusters before (kc/SPEC-v3.md; job model
+// kc/SPEC.md D3/D4). The paths keep the old name. Same flag,
 // plan and role visibility as Keyword Research: every route sits behind
 // rwr + rf('keywords').
 router.use(authenticateToken);
@@ -51,6 +52,7 @@ router.get('/:workspaceNumber/search-clusters/meta', ...rwrKw, rp('keywords', 'r
 router.get('/:workspaceNumber/search-clusters', ...rwrKw, rp('keywords', 'read'), aiSearchClusterController.listRuns);
 router.post('/:workspaceNumber/search-clusters', createRunLimiter, ...rwrKw, requirePermission('keywords.search'), rc('clusteringRun', estClusteringRun), aiSearchClusterController.createRun);
 router.get('/:workspaceNumber/search-clusters/:runId', ...rwrKw, rp('keywords', 'read'), aiSearchClusterController.getRun);
+router.get('/:workspaceNumber/search-clusters/:runId/map', ...rwrKw, rp('keywords', 'read'), aiSearchClusterController.getRunMap);
 router.delete('/:workspaceNumber/search-clusters/:runId', ...rwrKw, requirePermission('keywords.deleteHistory'), aiSearchClusterController.deleteRun);
 
 module.exports = router;

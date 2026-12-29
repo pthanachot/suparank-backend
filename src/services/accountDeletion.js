@@ -304,6 +304,14 @@ async function finalizeAccountDeletion(user, { personalOrg, notify = true, skipG
       console.error('[account] deletion notice failed:', err.message));
   }
 
+  // Our own usage statistics of this account. A miss is repeated every night
+  // (services/insights/purge.sweepDeleted).
+  try {
+    await require('./insights/purge').purgeInsights({ userId: user._id, orgIds: org ? [org._id] : [] });
+  } catch (err) {
+    console.error('[account] usage statistics not deleted yet:', err.message);
+  }
+
   return { originalEmail, teardown };
 }
 

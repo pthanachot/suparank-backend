@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "editorSchema": 5,
+  "editorSchema": 6,
   "formats": {
     "a4-portrait": {
       "width": 794,
@@ -102,7 +102,8 @@
             "h2",
             "h3",
             "eyebrow",
-            "hero"
+            "hero",
+            "slide"
           ],
           "default": "h2"
         },
@@ -921,7 +922,8 @@
           "values": [
             "none",
             "outline",
-            "filled"
+            "filled",
+            "large"
           ],
           "default": "none"
         }
@@ -1075,6 +1077,1035 @@
         "containerColor": {
           "kind": "color",
           "default": "accent-soft"
+        }
+      }
+    },
+    "statStrip": {
+      "defaultW": 698,
+      "defaultH": 120,
+      "minW": 120,
+      "minH": 48,
+      "props": {
+        "metrics": {
+          "kind": "enumArray",
+          "valuesFrom": "metrics",
+          "values": [
+            "gsc.aiClicks",
+            "gsc.aiImpressions",
+            "ga4.organicSessions",
+            "ga4.organicKeyEvents",
+            "ga4.organicRevenue",
+            "ga4.aiKeyEvents",
+            "ga4.aiRevenue",
+            "ai.linkRate",
+            "ai.averageRank",
+            "ai.answers",
+            "aiv.crawlerHits",
+            "aiv.answerFetches",
+            "aiv.referralVisits",
+            "content.published"
+          ],
+          "min": 1,
+          "max": 12,
+          "default": [
+            "gsc.clicks",
+            "ga4.sessions",
+            "ai.mentionRate"
+          ]
+        },
+        "variant": {
+          "kind": "enum",
+          "values": [
+            "divided",
+            "plain",
+            "cards"
+          ],
+          "default": "divided"
+        },
+        "compare": {
+          "kind": "enum",
+          "values": [
+            "month",
+            "year",
+            "both",
+            "none"
+          ],
+          "default": "month"
+        },
+        "spark": {
+          "kind": "bool",
+          "default": false
+        },
+        "columns": {
+          "kind": "int",
+          "min": 0,
+          "max": 6,
+          "default": 0
+        },
+        "limit": {
+          "kind": "int",
+          "min": 0,
+          "max": 6,
+          "default": 0
+        },
+        "size": {
+          "kind": "enum",
+          "values": [
+            "sm",
+            "md",
+            "lg"
+          ],
+          "default": "md"
+        },
+        "showGoal": {
+          "kind": "bool",
+          "default": false
+        },
+        "texts": {
+          "kind": "rows",
+          "max": 6,
+          "fields": {
+            "metric": {
+              "kind": "enum",
+              "valuesFrom": "metrics",
+              "values": [
+                "gsc.aiClicks",
+                "gsc.aiImpressions",
+                "ga4.organicSessions",
+                "ga4.organicKeyEvents",
+                "ga4.organicRevenue",
+                "ga4.aiKeyEvents",
+                "ga4.aiRevenue",
+                "ai.linkRate",
+                "ai.averageRank",
+                "ai.answers",
+                "aiv.crawlerHits",
+                "aiv.answerFetches",
+                "aiv.referralVisits",
+                "content.published"
+              ],
+              "default": "gsc.clicks",
+              "required": true
+            },
+            "label": {
+              "kind": "string",
+              "max": 40,
+              "default": ""
+            },
+            "note": {
+              "kind": "string",
+              "max": 100,
+              "default": ""
+            }
+          },
+          "default": []
+        },
+        "title": {
+          "kind": "string",
+          "max": 120,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": false
+        },
+        "note": {
+          "kind": "string",
+          "max": 200,
+          "default": ""
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "trend": {
+      "defaultW": 698,
+      "defaultH": 280,
+      "minW": 200,
+      "minH": 120,
+      "props": {
+        "metric": {
+          "kind": "enum",
+          "valuesFrom": "metrics",
+          "values": [
+            "gsc.aiClicks",
+            "gsc.aiImpressions",
+            "ga4.organicSessions",
+            "ga4.organicKeyEvents",
+            "ga4.organicRevenue",
+            "ga4.aiKeyEvents",
+            "ga4.aiRevenue",
+            "ai.linkRate",
+            "ai.averageRank",
+            "ai.answers",
+            "aiv.crawlerHits",
+            "aiv.answerFetches",
+            "aiv.referralVisits",
+            "content.published"
+          ],
+          "default": "gsc.clicks"
+        },
+        "span": {
+          "kind": "enum",
+          "values": [
+            "month",
+            "6m",
+            "12m",
+            "13m",
+            "16m"
+          ],
+          "default": "13m"
+        },
+        "form": {
+          "kind": "enum",
+          "values": [
+            "line",
+            "column"
+          ],
+          "default": "line"
+        },
+        "showLastYear": {
+          "kind": "bool",
+          "default": true
+        },
+        "showGoal": {
+          "kind": "bool",
+          "default": true
+        },
+        "goal": {
+          "kind": "int",
+          "min": 0,
+          "max": 1000000000000,
+          "default": 0
+        },
+        "labels": {
+          "kind": "enum",
+          "values": [
+            "last",
+            "all",
+            "none"
+          ],
+          "default": "last"
+        },
+        "marks": {
+          "kind": "rows",
+          "max": 6,
+          "fields": {
+            "period": {
+              "kind": "string",
+              "max": 10,
+              "default": ""
+            },
+            "text": {
+              "kind": "string",
+              "max": 80,
+              "default": ""
+            }
+          },
+          "default": []
+        },
+        "markPublished": {
+          "kind": "bool",
+          "default": false
+        },
+        "title": {
+          "kind": "string",
+          "max": 120,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "note": {
+          "kind": "string",
+          "max": 200,
+          "default": ""
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "compareBars": {
+      "defaultW": 698,
+      "defaultH": 280,
+      "minW": 200,
+      "minH": 96,
+      "props": {
+        "dataset": {
+          "kind": "enum",
+          "values": [
+            "ga4.channels",
+            "ga4.assistants",
+            "ai.engines",
+            "ai.rivals",
+            "gsc.brand",
+            "gsc.devices",
+            "gsc.countries",
+            "aiv.companies"
+          ],
+          "default": "ga4.channels"
+        },
+        "metric": {
+          "kind": "enum",
+          "values": [
+            "auto",
+            "clicks",
+            "impressions",
+            "sessions",
+            "keyEvents",
+            "revenue",
+            "mentionRate",
+            "shareOfVoice",
+            "linkRate",
+            "reads"
+          ],
+          "default": "auto"
+        },
+        "limit": {
+          "kind": "int",
+          "min": 1,
+          "max": 15,
+          "default": 8
+        },
+        "sort": {
+          "kind": "enum",
+          "values": [
+            "value",
+            "change"
+          ],
+          "default": "value"
+        },
+        "showChange": {
+          "kind": "bool",
+          "default": true
+        },
+        "title": {
+          "kind": "string",
+          "max": 120,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "note": {
+          "kind": "string",
+          "max": 200,
+          "default": ""
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "beforeAfter": {
+      "defaultW": 698,
+      "defaultH": 280,
+      "minW": 200,
+      "minH": 96,
+      "props": {
+        "dataset": {
+          "kind": "enum",
+          "values": [
+            "ai.engines",
+            "gsc.queries",
+            "gsc.pages",
+            "work.results"
+          ],
+          "default": "ai.engines"
+        },
+        "metric": {
+          "kind": "enum",
+          "values": [
+            "auto",
+            "position",
+            "clicks",
+            "impressions",
+            "mentionRate",
+            "linkRate"
+          ],
+          "default": "auto"
+        },
+        "limit": {
+          "kind": "int",
+          "min": 1,
+          "max": 15,
+          "default": 8
+        },
+        "sort": {
+          "kind": "enum",
+          "values": [
+            "change",
+            "value"
+          ],
+          "default": "change"
+        },
+        "title": {
+          "kind": "string",
+          "max": 120,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "note": {
+          "kind": "string",
+          "max": 200,
+          "default": ""
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "movers": {
+      "defaultW": 698,
+      "defaultH": 300,
+      "minW": 240,
+      "minH": 120,
+      "props": {
+        "dataset": {
+          "kind": "enum",
+          "values": [
+            "gsc.queries",
+            "gsc.pages",
+            "ga4.channels",
+            "ga4.landingPages"
+          ],
+          "default": "gsc.queries"
+        },
+        "metric": {
+          "kind": "enum",
+          "values": [
+            "auto",
+            "clicks",
+            "impressions",
+            "position",
+            "sessions",
+            "keyEvents",
+            "revenue"
+          ],
+          "default": "auto"
+        },
+        "limit": {
+          "kind": "int",
+          "min": 1,
+          "max": 10,
+          "default": 5
+        },
+        "show": {
+          "kind": "enum",
+          "values": [
+            "both",
+            "gains",
+            "losses"
+          ],
+          "default": "both"
+        },
+        "title": {
+          "kind": "string",
+          "max": 120,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "note": {
+          "kind": "string",
+          "max": 200,
+          "default": ""
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "waterfall": {
+      "defaultW": 698,
+      "defaultH": 300,
+      "minW": 240,
+      "minH": 140,
+      "props": {
+        "dataset": {
+          "kind": "enum",
+          "values": [
+            "ga4.channels",
+            "gsc.devices",
+            "gsc.brand"
+          ],
+          "default": "ga4.channels"
+        },
+        "metric": {
+          "kind": "enum",
+          "values": [
+            "auto",
+            "sessions",
+            "keyEvents",
+            "revenue",
+            "clicks"
+          ],
+          "default": "auto"
+        },
+        "limit": {
+          "kind": "int",
+          "min": 2,
+          "max": 10,
+          "default": 6
+        },
+        "form": {
+          "kind": "enum",
+          "values": [
+            "column",
+            "row"
+          ],
+          "default": "column"
+        },
+        "title": {
+          "kind": "string",
+          "max": 120,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "note": {
+          "kind": "string",
+          "max": 200,
+          "default": ""
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "detailTable": {
+      "defaultW": 698,
+      "defaultH": 320,
+      "minW": 200,
+      "minH": 80,
+      "props": {
+        "dataset": {
+          "kind": "enum",
+          "values": [
+            "gsc.queries",
+            "gsc.pages",
+            "gsc.nearPageOne",
+            "gsc.aiPages",
+            "gsc.devices",
+            "gsc.countries",
+            "ga4.channels",
+            "ga4.landingPages",
+            "ga4.assistants",
+            "ai.engines",
+            "ai.sources",
+            "aiv.companies",
+            "pages.joined",
+            "work.published",
+            "work.results",
+            "months",
+            "periods"
+          ],
+          "default": "gsc.queries"
+        },
+        "columns": {
+          "kind": "enumArray",
+          "values": [
+            "clicks",
+            "impressions",
+            "ctr",
+            "position",
+            "sessions",
+            "keyEvents",
+            "revenue",
+            "mentionRate",
+            "linkRate",
+            "answers",
+            "named",
+            "linked",
+            "citations",
+            "reads",
+            "aiVisits",
+            "aiImpressions",
+            "potential",
+            "previous",
+            "lastYear",
+            "change",
+            "share",
+            "tag",
+            "page",
+            "date"
+          ],
+          "min": 0,
+          "max": 8,
+          "default": []
+        },
+        "metrics": {
+          "kind": "enumArray",
+          "valuesFrom": "metrics",
+          "values": [
+            "gsc.aiClicks",
+            "gsc.aiImpressions",
+            "ga4.organicSessions",
+            "ga4.organicKeyEvents",
+            "ga4.organicRevenue",
+            "ga4.aiKeyEvents",
+            "ga4.aiRevenue",
+            "ai.linkRate",
+            "ai.averageRank",
+            "ai.answers",
+            "aiv.crawlerHits",
+            "aiv.answerFetches",
+            "aiv.referralVisits",
+            "content.published"
+          ],
+          "min": 0,
+          "max": 12,
+          "default": []
+        },
+        "limit": {
+          "kind": "int",
+          "min": 1,
+          "max": 50,
+          "default": 10
+        },
+        "sort": {
+          "kind": "enum",
+          "values": [
+            "auto",
+            "change"
+          ],
+          "default": "auto"
+        },
+        "density": {
+          "kind": "enum",
+          "values": [
+            "comfortable",
+            "compact"
+          ],
+          "default": "comfortable"
+        },
+        "showBars": {
+          "kind": "bool",
+          "default": true
+        },
+        "showRank": {
+          "kind": "bool",
+          "default": false
+        },
+        "showTotal": {
+          "kind": "bool",
+          "default": false
+        },
+        "title": {
+          "kind": "string",
+          "max": 120,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "note": {
+          "kind": "string",
+          "max": 200,
+          "default": ""
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "matrix": {
+      "defaultW": 698,
+      "defaultH": 360,
+      "minW": 240,
+      "minH": 100,
+      "props": {
+        "limit": {
+          "kind": "int",
+          "min": 1,
+          "max": 30,
+          "default": 12
+        },
+        "sort": {
+          "kind": "enum",
+          "values": [
+            "weakest",
+            "strongest",
+            "tracked"
+          ],
+          "default": "weakest"
+        },
+        "brandedToo": {
+          "kind": "bool",
+          "default": true
+        },
+        "showPlace": {
+          "kind": "bool",
+          "default": true
+        },
+        "showLegend": {
+          "kind": "bool",
+          "default": true
+        },
+        "title": {
+          "kind": "string",
+          "max": 120,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "note": {
+          "kind": "string",
+          "max": 200,
+          "default": ""
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "goalTable": {
+      "defaultW": 698,
+      "defaultH": 240,
+      "minW": 240,
+      "minH": 72,
+      "props": {
+        "showPrevious": {
+          "kind": "bool",
+          "default": true
+        },
+        "showLastYear": {
+          "kind": "bool",
+          "default": true
+        },
+        "texts": {
+          "kind": "rows",
+          "max": 6,
+          "fields": {
+            "metric": {
+              "kind": "enum",
+              "valuesFrom": "metrics",
+              "values": [
+                "gsc.aiClicks",
+                "gsc.aiImpressions",
+                "ga4.organicSessions",
+                "ga4.organicKeyEvents",
+                "ga4.organicRevenue",
+                "ga4.aiKeyEvents",
+                "ga4.aiRevenue",
+                "ai.linkRate",
+                "ai.averageRank",
+                "ai.answers",
+                "aiv.crawlerHits",
+                "aiv.answerFetches",
+                "aiv.referralVisits",
+                "content.published"
+              ],
+              "default": "gsc.clicks",
+              "required": true
+            },
+            "label": {
+              "kind": "string",
+              "max": 40,
+              "default": ""
+            },
+            "note": {
+              "kind": "string",
+              "max": 100,
+              "default": ""
+            }
+          },
+          "default": []
+        },
+        "title": {
+          "kind": "string",
+          "max": 120,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "note": {
+          "kind": "string",
+          "max": 200,
+          "default": ""
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "actions": {
+      "defaultW": 698,
+      "defaultH": 420,
+      "minW": 200,
+      "minH": 72,
+      "props": {
+        "dataset": {
+          "kind": "enum",
+          "values": [
+            "typed",
+            "next",
+            "done",
+            "nextAi"
+          ],
+          "default": "next"
+        },
+        "form": {
+          "kind": "enum",
+          "values": [
+            "table",
+            "timeline",
+            "columns",
+            "checklist"
+          ],
+          "default": "table"
+        },
+        "rows": {
+          "kind": "rows",
+          "max": 20,
+          "fields": {
+            "what": {
+              "kind": "string",
+              "max": 160,
+              "default": ""
+            },
+            "why": {
+              "kind": "string",
+              "max": 240,
+              "default": ""
+            },
+            "owner": {
+              "kind": "string",
+              "max": 60,
+              "default": ""
+            },
+            "due": {
+              "kind": "string",
+              "max": 40,
+              "default": ""
+            },
+            "effect": {
+              "kind": "string",
+              "max": 120,
+              "default": ""
+            },
+            "status": {
+              "kind": "enum",
+              "values": [
+                "none",
+                "planned",
+                "active",
+                "done",
+                "waiting",
+                "missed"
+              ],
+              "default": "none"
+            },
+            "group": {
+              "kind": "string",
+              "max": 40,
+              "default": ""
+            }
+          },
+          "default": []
+        },
+        "addData": {
+          "kind": "bool",
+          "default": false
+        },
+        "columns": {
+          "kind": "enumArray",
+          "values": [
+            "why",
+            "owner",
+            "due",
+            "effect",
+            "status"
+          ],
+          "min": 0,
+          "max": 5,
+          "default": []
+        },
+        "limit": {
+          "kind": "int",
+          "min": 1,
+          "max": 20,
+          "default": 6
+        },
+        "numbered": {
+          "kind": "bool",
+          "default": false
+        },
+        "title": {
+          "kind": "string",
+          "max": 120,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "note": {
+          "kind": "string",
+          "max": 200,
+          "default": ""
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
+        }
+      }
+    },
+    "sources": {
+      "defaultW": 698,
+      "defaultH": 200,
+      "minW": 200,
+      "minH": 16,
+      "props": {
+        "form": {
+          "kind": "enum",
+          "values": [
+            "compact",
+            "full"
+          ],
+          "default": "compact"
+        },
+        "include": {
+          "kind": "enumArray",
+          "values": [
+            "google",
+            "analytics",
+            "bing",
+            "ai",
+            "aiVisits",
+            "content",
+            "typed"
+          ],
+          "min": 0,
+          "max": 7,
+          "default": []
+        },
+        "terms": {
+          "kind": "enumArray",
+          "values": [
+            "clicks",
+            "impressions",
+            "ctr",
+            "position",
+            "possibleClicks",
+            "brandSearches",
+            "sessions",
+            "keyEvents",
+            "revenue",
+            "visibility",
+            "mentionRate",
+            "shareOfVoice",
+            "linkRate",
+            "aiReads",
+            "aiSessions",
+            "googleAi",
+            "change"
+          ],
+          "min": 0,
+          "max": 17,
+          "default": []
+        },
+        "showMissing": {
+          "kind": "bool",
+          "default": true
+        },
+        "title": {
+          "kind": "string",
+          "max": 120,
+          "default": ""
+        },
+        "showTitle": {
+          "kind": "bool",
+          "default": true
+        },
+        "note": {
+          "kind": "string",
+          "max": 200,
+          "default": ""
+        },
+        "frame": {
+          "kind": "enum",
+          "values": [
+            "none",
+            "outline",
+            "filled"
+          ],
+          "default": "none"
         }
       }
     }

@@ -313,6 +313,13 @@ test('client role: reads reports + AI visibility, can never generate or share', 
   assert.equal(cell('aiVisits', 'manage'), false, 'client cannot manage tracked sites or keys');
 });
 
+test('dashboards rows: everyone reads, editors build, only owner and admin publish and share', () => {
+  const row = (action) => MATRIX.find((r) => r[0] === 'dashboards' && r[1] === action).slice(2);
+  assert.deepEqual(row('read'), [true, true, true, true, true]);
+  assert.deepEqual(row('use'), [true, true, true, false, false]);
+  assert.deepEqual(row('manage'), [true, true, false, false, false]);
+});
+
 test('aiVisits rows (aiv/SPEC.md D2): everyone reads, only owner and admin manage', () => {
   const row = (action) => MATRIX.find((r) => r[0] === 'aiVisits' && r[1] === action).slice(2);
   assert.deepEqual(row('read'), [true, true, true, true, true]);

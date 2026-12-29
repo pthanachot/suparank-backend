@@ -201,7 +201,9 @@ const optionalAuth = (req, res, next) => {
     }
 
     try {
-      const user = await User.findById(decoded.userId);
+      // Only what is checked here: this runs for every tracking batch, and a
+      // whole user can hold a picture of megabytes.
+      const user = await User.findById(decoded.userId, 'status tokenVersion', { lean: true });
       if (!user || (user.status !== 'active' && user.status !== 'pending_deletion')) {
         req.user = null;
         return next();

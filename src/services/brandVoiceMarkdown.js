@@ -250,9 +250,35 @@ const FORMATTING_RULES = {
  *   they say "the brand (the company this content is published for)".
  * @returns {string} Markdown content
  */
-function generateBrandVoiceMarkdown(s, { brandName, readerBanned = false } = {}) {
+function generateBrandVoiceMarkdown(s, opts = {}) {
+  return ['# Brand Voice Guide', '', ...voiceSettingLines(s, opts)].join('\n');
+}
+
+/**
+ * The guide of a pro voice (config/proVoices): how it writes, then the same
+ * sections every voice has. The written guide stands FIRST on purpose: the
+ * writing engine cuts the voice of an inline edit at 4,000 bytes and always
+ * sends the checkable rules whole, so the part only this text holds must fit
+ * before the cut.
+ * @param {Object} s - settings, as for generateBrandVoiceMarkdown
+ * @param {string} guide - the voice's own writing guide
+ * @param {Object} [opts] - as for generateBrandVoiceMarkdown
+ * @returns {string} Markdown content
+ */
+function generateProVoiceMarkdown(s, guide, opts = {}) {
+  const lines = ['# Brand Voice Guide', '', String(guide || '').trim(), ''];
+  // The writer avatar of this run bans "you": the settings below say so too,
+  // and the guide may still speak of the reader as "you".
+  if (opts.readerBanned === true) {
+    lines.push('For this article, never write "you" or "your", also where the text above speaks of "you". Name the reader in the third person.', '');
+  }
+  return [...lines, ...voiceSettingLines(s, opts)].join('\n');
+}
+
+/** Everything under the title that comes from the settings, as lines. */
+function voiceSettingLines(s, { brandName, readerBanned = false } = {}) {
   const settings = s || {};
-  const lines = ['# Brand Voice Guide', '', VOICE_PRECEDENCE, ''];
+  const lines = [VOICE_PRECEDENCE, ''];
 
   const toneKeys = Object.keys(SLIDER_BANDS).filter((key) => isSliderValue(settings[key]));
   if (toneKeys.length > 0) {
@@ -297,7 +323,7 @@ function generateBrandVoiceMarkdown(s, { brandName, readerBanned = false } = {})
     perspective,
   });
 
-  return lines.join('\n');
+  return lines;
 }
 
 /* ── Avatar Markdown ──────────────────────────────────────────────────────── */
@@ -428,6 +454,7 @@ function generateAvatarMarkdown(avatar) {
 
 module.exports = {
   generateBrandVoiceMarkdown,
+  generateProVoiceMarkdown,
   generateAvatarMarkdown,
   SLIDER_BANDS,
   SLIDER_BAND_LIMITS,

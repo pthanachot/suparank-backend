@@ -1,0 +1,124 @@
+{
+  "range": { "from": "2026-12-02T00:00:00.000Z", "to": "2026-12-29T23:59:59.999Z", "days": 28 },
+  "meta": { "generatedAt": "2026-12-29T10:15:00.000Z", "rolledUpTo": "2026-12-29T09:50:04.000Z", "trackingOn": true, "paymentsLive": true, "firstBrowserDay": "2026-09-25" },
+  "filters": { "channel": null, "device": null, "plan": null, "tool": null },
+  "step": "value",
+  "after": "setup",
+  "state": "all",
+  "page": 1,
+  "limit": 10,
+  "total": 88,
+  "pages": 9,
+  "rows": [
+    {
+      "account": 100945,
+      "email": "a***@example.com",
+      "createdAt": "2026-12-29T07:40:51.841Z",
+      "reachedAt": "2026-12-29T08:37:15.163Z",
+      "lastActiveDay": "2026-12-29",
+      "plan": "free",
+      "channel": "ai",
+      "firstFeature": null,
+      "state": "running"
+    },
+    {
+      "account": 100941,
+      "email": "b***@example.com",
+      "createdAt": "2026-12-29T04:42:12.928Z",
+      "reachedAt": "2026-12-29T10:10:58.054Z",
+      "lastActiveDay": "2026-12-29",
+      "plan": "free",
+      "channel": "search",
+      "firstFeature": null,
+      "state": "running"
+    },
+    {
+      "account": 100946,
+      "email": "c***@example.com",
+      "createdAt": "2026-12-29T03:43:05.552Z",
+      "reachedAt": "2026-12-29T09:56:02.051Z",
+      "lastActiveDay": "2026-12-29",
+      "plan": "free",
+      "channel": "ai",
+      "firstFeature": null,
+      "state": "running"
+    },
+    {
+      "account": 100937,
+      "email": "d***@example.com",
+      "createdAt": "2026-12-29T03:42:28.585Z",
+      "reachedAt": "2026-12-29T04:46:56.577Z",
+      "lastActiveDay": "2026-12-29",
+      "plan": "free",
+      "channel": "referral",
+      "firstFeature": null,
+      "state": "running"
+    },
+    {
+      "account": 100942,
+      "email": "e***@example.com",
+      "createdAt": "2026-12-29T02:47:01.921Z",
+      "reachedAt": "2026-12-29T07:17:34.670Z",
+      "lastActiveDay": "2026-12-29",
+      "plan": "free",
+      "channel": "newsletter",
+      "firstFeature": null,
+      "state": "running"
+    },
+    {
+      "account": 101830,
+      "email": "f***@example.com",
+      "createdAt": "2026-12-29T01:58:06.584Z",
+      "reachedAt": "2026-12-29T03:42:37.493Z",
+      "lastActiveDay": "2026-12-29",
+      "plan": "free",
+      "channel": null,
+      "firstFeature": null,
+      "state": "running"
+    },
+    {
+      "account": 100944,
+      "email": "g***@example.com",
+      "createdAt": "2026-12-29T01:51:40.129Z",
+      "reachedAt": "2026-12-29T07:16:36.294Z",
+      "lastActiveDay": "2026-12-29",
+      "plan": "free",
+      "channel": "ai",
+      "firstFeature": null,
+      "state": "running"
+    },
+    {
+      "account": 100930,
+      "email": "h***@example.com",
+      "createdAt": "2026-12-28T17:10:15.197Z",
+      "reachedAt": "2026-12-28T17:52:52.083Z",
+      "lastActiveDay": "2026-12-29",
+      "plan": "free",
+      "channel": "ai",
+      "firstFeature": null,
+      "state": "running"
+    },
+    {
+      "account": 101827,
+      "email": "i***@example.com",
+      "createdAt": "2026-12-28T14:46:44.948Z",
+      "reachedAt": "2026-12-28T15:14:47.595Z",
+      "lastActiveDay": "2026-12-29",
+      "plan": "free",
+      "channel": null,
+      "firstFeature": null,
+      "state": "running"
+    },
+    {
+      "account": 100928,
+      "email": "j***@example.com",
+      "createdAt": "2026-12-28T12:23:21.336Z",
+      "reachedAt": "2026-12-28T15:36:40.035Z",
+      "lastActiveDay": "2026-12-29",
+      "plan": "free",
+      "channel": "search",
+      "firstFeature": null,
+      "state": "running"
+    }
+  ]
+}

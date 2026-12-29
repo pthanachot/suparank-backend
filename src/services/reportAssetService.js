@@ -62,6 +62,7 @@ const mongoose = require('mongoose');
 const ReportAsset = require('../models/ReportAsset');
 const ReportDesign = require('../models/ReportDesign');
 const ReportShare = require('../models/ReportShare');
+const ClientDashboard = require('../models/ClientDashboard');
 const OrgReportTemplate = require('../models/OrgReportTemplate');
 const Workspace = require('../models/Workspace');
 const BrandConfig = require('../models/BrandConfig');
@@ -479,6 +480,27 @@ function _docProjection(paths) {
   return out;
 }
 
+// Client dashboards show library images too: image tiles and the client logo,
+// in the draft and in the state the client link shows. A dashboard in its undo
+// day still counts.
+const DASHBOARD_ASSET_PATHS = ['draft.tabs.tiles.assetId', 'draft.theme.clientLogo', 'published.tabs.tiles.assetId', 'published.theme.clientLogo'];
+
+async function _dashboardAssetIds(workspaceIds, ids, into) {
+  const rows = await ClientDashboard.find({
+    workspaceId: { $in: workspaceIds },
+    $or: DASHBOARD_ASSET_PATHS.map((path) => ({ [path]: { $in: ids } })),
+  })
+    .select(DASHBOARD_ASSET_PATHS.join(' '))
+    .lean();
+  for (const row of rows) {
+    for (const doc of [row.draft, row.published]) {
+      if (!doc) continue;
+      if (doc.theme && doc.theme.clientLogo) into.add(doc.theme.clientLogo);
+      for (const tab of doc.tabs || []) for (const tile of tab.tiles || []) if (tile.assetId) into.add(tile.assetId);
+    }
+  }
+}
+
 /** The asset ids the org's brand (BrandConfig logo, icon, favicon) points at. */
 async function _brandAssetIds(organizationId, into) {
   const row = await BrandConfig.findOne({ scopeKey: String(organizationId) })
@@ -496,9 +518,9 @@ const _get = (obj, path) => path.split('.').reduce((v, k) => (v && typeof v === 
 /**
  * Which of `assetIds` are still used (a Set of ids): by a report of
  * `workspaceIds` (its doc, its published doc, or the doc an "Undo update"
- * would restore), by an email sent from one of them (a period link's frozen
- * doc), by an agency template of `organizationId`, or (Dec 20) by that
- * org's brand logo, icon or favicon.
+ * would restore), by a client dashboard of one of them, by an email sent from
+ * one of them (a period link's frozen doc), by an agency template of
+ * `organizationId`, or (Dec 20) by that org's brand logo, icon or favicon.
  */
 async function referencedAssetIds(assetIds, { workspaceIds = [], organizationId = null } = {}) {
   const ids = [...new Set((assetIds || []).filter((id) => reportDesignService.isAssetId(id)))];
@@ -518,6 +540,7 @@ async function referencedAssetIds(assetIds, { workspaceIds = [], organizationId 
       .select(_docProjection(['frozen.doc']))
       .lean();
     for (const s of shares) _collectAssetIds(_get(s, 'frozen.doc'), found);
+    await _dashboardAssetIds(workspaceIds, ids, found);
   }
   if (organizationId) {
     const templates = await OrgReportTemplate.find({ organizationId, $or: _docFilter('doc', ids, urls) })

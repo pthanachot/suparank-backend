@@ -86,6 +86,10 @@ connectDB()
       console.log(`[startup] recovered ${recovered.modifiedCount} interrupted scan(s)`);
     }
 
+    // Logos of websites are fetched in the background from now on, never by a
+    // script or a test that only loads the service.
+    require('./services/siteIcons').work.start();
+
     // Recover sitemap crawls that stopped. Only crawls whose run stopped
     // beating are recovered: during a deploy overlap the old instance may
     // still be finishing a crawl, which must not be marked failed. Crawls
@@ -120,6 +124,14 @@ connectDB()
       require('./services/aiVisits/aggregator').start();
     } catch (e) {
       console.error('[startup] AI Visits start failed:', e.message);
+    }
+
+    // Our own usage statistics: write the counters every 15 s, and 90 s from
+    // now make the rows of accounts that have none. Kill switch: USAGE_TRACKING=off.
+    try {
+      require('./services/insights/jobs').start();
+    } catch (e) {
+      console.error('[startup] usage statistics start failed:', e.message);
     }
 
     // Publish jobs (pub/SPEC.md D14): a run whose heartbeat stopped is
@@ -292,6 +304,8 @@ app.use('/api/public/ai-visits/b', (err, req, res, _next) => res.status(204).end
 app.use('/api/public/visibility-audits', express.json({ limit: '16kb' }), express.urlencoded({ extended: false, limit: '16kb' }));
 // Free tools: their per-minute limit, JSON only, 128 KB.
 app.use('/api/public/tools', require('./routes/publicToolsRoutes').readBody);
+// Our own usage statistics: their per-minute limit, 16 KB, always 204.
+app.use('/api/track', require('./routes/trackRoutes').readBody);
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
@@ -309,6 +323,8 @@ const REQUEST_TIMING_MIN_MS = parseInt(process.env.REQUEST_TIMING_MIN_MS || '250
 // AFTER body parsing on purpose: raw-body's stream callbacks would drop the
 // AsyncLocalStorage context it runs requests in.
 app.use('/api/', requestTiming.middleware);
+// Counts which feature a request belongs to, in memory, after the answer.
+app.use('/api/', require('./middleware/featureUsage'));
 // Path only, long segments masked (crq wave 2: public report links carry
 // the raw share token in the path); never the query string.
 app.use(require('./middleware/slowRequestLog').slowRequestLog({ minMs: REQUEST_TIMING_MIN_MS }));
@@ -386,6 +402,13 @@ try {
 } catch (e) {
   console.error('[boot] AI Visits routes failed to load:', e && e.message);
 }
+// Client Dashboard: /:ws/client-dashboards/... with per-route auth. Must stay
+// before workspaceRoutes. The client link is mounted at /api/public/dashboards.
+try {
+  app.use('/api/workspace', require('./routes/clientDashboardRoutes'));
+} catch (e) {
+  console.error('[boot] Client Dashboard routes failed to load:', e && e.message);
+}
 // Static GSC OAuth callback (Google redirects here — workspace number is in the state param).
 // The org comes from the signed state; the controller checks the state's
 // signature, expiry, X-GSC-Nonce, user, and that the caller is still an
@@ -432,11 +455,19 @@ try {
     console.error('[boot] admin publishing routes failed to load:', e && e.message);
   }
 }
+// Funnel, features, buttons and sources for the admin area. Same gate, loaded
+// the same careful way.
+try {
+  app.use('/api/admin/insights', require('./routes/adminInsightsRoutes'));
+} catch (e) {
+  console.error('[boot] admin insights routes failed to load:', e && e.message);
+}
 app.use('/api/admin', adminRoutes);
 app.use('/api/feedback', feedbackRoutes);
 app.use('/api/notifications', require('./routes/notificationRoutes'));
 app.use('/api/contact', contactRoutes);
 app.use('/api/observe', require('./routes/observeRoutes')); // Phase 7.3 product metrics
+app.use('/api/track', require('./routes/trackRoutes')); // page views and clicks, with consent only
 
 // Public, unauthenticated endpoints (token-gated shared reports)
 app.use('/api/public', require('./routes/publicRoutes'));
@@ -469,6 +500,14 @@ app.use('/api/public/ai-visits', require('./routes/aiVisitsPublicRoutes'));
 // the form, the progress, the report and the stop links. Own limiters for the
 // status poll, the PDF and the stop links; the global one covers the rest.
 app.use('/api/public/visibility-audits', require('./routes/visibilityAuditPublicRoutes'));
+
+// The client link of a dashboard (GET only, by token). Own limiters per
+// visitor and per link; the global per-IP limiter skips this prefix.
+try {
+  app.use('/api/public/dashboards', require('./routes/dashboardPublicRoutes'));
+} catch (e) {
+  console.error('[boot] Client Dashboard public routes failed to load:', e && e.message);
+}
 
 // Internal API for the Go writing-engine (CFS reads, plan writes, skills
 // bridge). Gated by internalAuth middleware — NOT user-facing.
@@ -875,6 +914,25 @@ cron.schedule('20 * * * *', async () => {
   }
 }, { timezone: 'Etc/UTC' });
 
+// ─── Client Dashboard e-mails: hourly tick ──────────────────────────────────
+// At :25, after the report e-mails. Two servers at once never send twice
+// (services/dashboards/mail/tick.js). The flag only keeps one server from
+// starting a second run while the first one is still at work.
+const dashboardMailForCron = require('./services/dashboards/mail/tick');
+let dashboardMailRunning = false;
+cron.schedule('25 * * * *', async () => {
+  if (dashboardMailRunning || require('mongoose').connection.readyState !== 1) return;
+  dashboardMailRunning = true;
+  try {
+    const r = await dashboardMailForCron.tick({ now: new Date() });
+    if (Object.values(r).some((n) => n > 0)) console.log('[cron] dashboard e-mails:', JSON.stringify(r));
+  } catch (err) {
+    console.error('[cron] dashboard e-mail tick error:', err.message);
+  } finally {
+    dashboardMailRunning = false;
+  }
+}, { timezone: 'Etc/UTC' });
+
 // ─── Phase 7: monthly subscription credit grant (daily, idempotent) ─────────
 // Grants each active paid org its monthly allocation with one-month rollover.
 // grantMonthlyCreditsIfDue keys on the calendar month (UTC), so running DAILY is
@@ -1062,6 +1120,13 @@ cron.schedule('10 2 * * *', async () => {
   }
 }, { timezone: 'Etc/UTC' });
 
+// ─── Our own usage statistics, UTC ─────────────────────────────────────────
+// Every write is $min, $max or $set of a value that was just counted, so every
+// replica may run these. They check the database, the kill switch and whether
+// a job still runs, and never throw (services/insights/jobs).
+cron.schedule('50 * * * *', () => require('./services/insights/jobs').hourly(), { timezone: 'Etc/UTC' });
+cron.schedule('55 3 * * *', () => require('./services/insights/jobs').nightly(), { timezone: 'Etc/UTC' });
+
 // QA R9 item 2: every 15 minutes, the backend and SEO engine AI key checks
 // feed the ops alerts (services/opsAlertChecks), so a broken key alerts the
 // team without anyone reading /health.
@@ -1239,6 +1304,10 @@ const server = app.listen(PORT, () => {
 const cleanup = async () => {
   console.log('Shutting down...');
   server.close();
+  require('./services/siteIcons').work.stop();
+  // Usage statistics: the first write starts now, not awaited. The host may end
+  // us before the steps below are done. The second one is below.
+  require('./services/insights/jobs').stop({ timeoutMs: 5000 });
   // AI Audits first: nothing more is claimed here, and the audits running in
   // this process go back in the queue with their saved answers (at most 5 s,
   // never throws). Awaited below, before the database closes.
@@ -1264,6 +1333,13 @@ const cleanup = async () => {
     await require('./services/aiVisits/aggregator').stop({ timeoutMs: 5000 });
   } catch (e) {
     console.error('[shutdown] AI Visits flush failed:', e && e.message);
+  }
+  // Usage statistics: what came in since the first write above, at most 5 s.
+  // stop() never rejects.
+  try {
+    await require('./services/insights/jobs').stop({ timeoutMs: 5000 });
+  } catch (e) {
+    console.error('[shutdown] usage statistics flush failed:', e && e.message);
   }
   await auditsReleased;
   const mongoose = require('mongoose');

@@ -17,7 +17,7 @@ const brandVoiceSchema = new mongoose.Schema(
     // The voice the editor's AI uses (one per workspace). A voice is off until
     // someone turns it on or saves it (services/activeBrandVoice).
     active: { type: Boolean, default: false },
-    // When a user last chose this voice: saved it, or turned it on. null = never
+    // When a user chose this voice: first saved it, or last turned it on. null = never
     // (the page's auto-created "Default", a New Voice not saved yet). An active
     // voice with no chosenAt that is still the untouched Default is dormant and
     // reads as off (activeBrandVoice.isDormantDefault).
@@ -27,6 +27,10 @@ const brandVoiceSchema = new mongoose.Schema(
     // put in use for the user when the voice in use is deleted. Turning it on
     // clears it. null = nobody switched it off.
     switchedOffAt: { type: Date, default: null },
+    // The turn of the switch that last put this voice on (Workspace.voiceTurn).
+    // Of two switches at the same moment the higher turn wins. Written only by
+    // services/proVoice. Unset = switched on before turns existed.
+    turn: { type: Number },
     // Counts saves of the editor's fields (name, settings, image style), for
     // the two-tabs check (round 3): a save names the revision it was edited
     // from and gets 409 VOICE_CHANGED when someone saved since. A toggle does

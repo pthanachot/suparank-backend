@@ -43,7 +43,7 @@ const reportService = require('../services/reportService');
 const reportEmailService = require('../services/reportEmailService');
 const monthlyReportService = require('../services/monthlyReportService');
 const reportDesignService = require('../services/reportDesignService');
-const brandService = require('../services/brandService');
+const dashboardView = require('../services/dashboards/publicView');
 const auditService = require('../services/auditService');
 const { MATRIX, ROLE_NAMES } = require('../scripts/configPermissions');
 
@@ -671,9 +671,11 @@ const publicUnsubscribeInfo = async (req, res) => {
     let brandName = '';
     let logoUrl = null;
     try {
-      const { brand } = await brandService.getBrandForOrg(workspace.organizationId || null);
-      if (brand?.productName) brandName = brand.productName;
-      logoUrl = brand?.logoIconUrl || brand?.logoUrl || null;
+      // The rules of the public pages: an agency that has no brand of its own
+      // yet is called by its name here too, as in its dashboard e-mail.
+      const brand = await dashboardView.brandOf(workspace.organizationId || null);
+      brandName = brand.name || '';
+      logoUrl = brand.logoIconUrl || brand.logoUrl || null;
     } catch (err) {
       console.error('[report-email] brand lookup for unsubscribe failed:', err.message);
     }

@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { PRO_TYPES_FIELD } = require('../config/proReports');
 
 /**
  * Agency report template (Report Builder v2, "Agency templates").
@@ -46,6 +47,8 @@ const orgReportTemplateSchema = new mongoose.Schema(
     version: { type: Number, default: 1 },
     docVersion: { type: Number, default: 1 },
     docSig: { type: String, required: true },
+    // The full report widget types this template has held (config/proReports).
+    proTypes: PRO_TYPES_FIELD,
     sourceDesignId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'ReportDesign',

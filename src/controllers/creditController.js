@@ -186,7 +186,7 @@ const SIMPLE_LABELS = {
   keywordLookup: 'Keyword lookup',
   relatedIdeasReport: 'Related keyword ideas',
   serpDeepDive: 'SERP deep dive',
-  clusteringRun: 'AI Search clusters',
+  clusteringRun: 'Topical Map',
   // AI Tracker
   trackerRefreshAll: 'AI Tracker scan',
   trackerRefreshSingle: 'AI Tracker single-prompt scan',
@@ -200,11 +200,11 @@ const SIMPLE_LABELS = {
   scheduledReAudit: 'Scheduled re-audit',
   // AI Audits (a prospect's AI visibility audit over the plan's allowance)
   visibilityAudit: 'AI Audit',
-  // Brand Voice
-  voiceExtraction: 'Brand voice extraction',
-  avatarCreate: 'Avatar created',
-  brandVoiceTest: 'Brand voice test',
-  avatarTest: 'Avatar test',
+  // Custom Voice (was Brand Voice) and its writers (were Avatars)
+  voiceExtraction: 'Voice from your site',
+  avatarCreate: 'Writer created',
+  brandVoiceTest: 'Voice test',
+  avatarTest: 'Writer test',
 };
 
 /**

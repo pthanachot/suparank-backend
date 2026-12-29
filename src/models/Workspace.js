@@ -40,6 +40,22 @@ const workspaceSchema = new mongoose.Schema(
       validate: [arr => arr.length <= 3, 'Maximum 3 members allowed per workspace'],
     },
 
+    // Custom Voice (Dec 2026): the pro voice this workspace chose, a slug of
+    // config/proVoices. It is the voice in use while the organization is on a
+    // paid plan (services/proVoice, activeBrandVoice.findActiveVoice). Unset =
+    // the active custom voice, or none. Written only by services/proVoice.
+    proVoice: {
+      type: new mongoose.Schema({
+        slug: { type: String, required: true, maxlength: 60 },
+        chosenAt: { type: Date, required: true },
+        by: { type: String, default: '' },
+      }, { _id: false }),
+      default: undefined,
+    },
+    // Counts every time a voice of this workspace is switched on, so switches
+    // at the same moment have an order (services/proVoice.takeTurn).
+    voiceTurn: { type: Number },
+
     // Downgrade locking — locked workspaces are inaccessible until the org upgrades
     locked: { type: Boolean, default: false },
 

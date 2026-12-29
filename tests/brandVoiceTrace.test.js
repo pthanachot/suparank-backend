@@ -67,6 +67,8 @@ function matchCond(v, cond) {
       if (op === '$ne') return x === null ? !(v === null || v === undefined) : String(v) !== String(x);
       if (op === '$in') return x.some((y) => (y === null ? v === null || v === undefined : String(v) === String(y)));
       if (op === '$lte') return v instanceof Date ? v.getTime() <= new Date(x).getTime() : v <= x;
+      if (op === '$lt') return v instanceof Date ? v.getTime() < new Date(x).getTime() : v < x;
+      if (op === '$gt') return v > x;
       if (op === '$gte') return v instanceof Date ? v.getTime() >= new Date(x).getTime() : v >= x;
       return false;
     });
@@ -447,7 +449,7 @@ test('Tracer 1: a switched-off fallback voice warns but never blocks; a voice sw
   const on = res();
   await controller.updateAvatar(req({ avatarId: a._id }, { vocabulary: { uses: [], avoids: ['your'] } }), on);
   assert.strictEqual(on.statusCode, 400);
-  assert.match(on.body.error, /The brand voice "Sales" writes as "you"\./);
+  assert.match(on.body.error, /The voice "Sales" writes as "you"\./);
   assert.doesNotMatch(on.body.error, /active brand voice/);
 });
 
@@ -778,7 +780,7 @@ test('D13: two tabs deleting the last two voices leave at least one', async () =
   ]);
   assert.ok(voices.store.length >= 1);
   assert.ok([r1, r2].filter((r) => r.statusCode === 200).length <= 1);
-  for (const r of [r1, r2]) if (r.statusCode !== 200) assert.match(r.body.error, /last brand voice/);
+  for (const r of [r1, r2]) if (r.statusCode !== 200) assert.match(r.body.error, /your last voice/);
 });
 
 test('D13: a take-over after a delete steps back for a voice switched on meanwhile', async () => {

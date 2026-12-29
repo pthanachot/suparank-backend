@@ -1,0 +1,15 @@
+{
+  "range": { "from": "2026-12-02T00:00:00.000Z", "to": "2026-12-29T23:59:59.999Z", "days": 28 },
+  "meta": { "generatedAt": "2026-12-29T10:15:00.000Z", "rolledUpTo": "2026-12-29T09:50:04.000Z", "trackingOn": true, "paymentsLive": true, "firstBrowserDay": "2026-09-25" },
+  "total": 8,
+  "rows": [
+    { "page": "/", "views": 3912, "people": 2977, "clicks": 2806 },
+    { "page": "/workspace/[n]/new/[id]", "views": 3104, "people": 214, "clicks": 9417 },
+    { "page": "/workspace/[n]/content-editors", "views": 2230, "people": 236, "clicks": 3380 },
+    { "page": "/pricing", "views": 1306, "people": 988, "clicks": 977 },
+    { "page": "/tools/sitemap-checker", "views": 1188, "people": 902, "clicks": 1467 },
+    { "page": "/workspace/[n]/keyword-research", "views": 1014, "people": 183, "clicks": 2744 },
+    { "page": "/register", "views": 512, "people": 431, "clicks": 688 },
+    { "page": "/settings/billing", "views": 203, "people": 77, "clicks": 214 }
+  ]
+}

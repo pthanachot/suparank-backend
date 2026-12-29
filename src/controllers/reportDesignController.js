@@ -65,11 +65,12 @@ const { roleHasPermission } = require('../middleware/orgWideManage');
 function _serializeReport(snapshot) {
   const reportService = require('../services/reportService');
   const s = snapshot && typeof snapshot.toObject === 'function' ? snapshot.toObject() : snapshot;
-  return {
+  // The logos of the brands and websites it names (siteIcons), read now.
+  return require('../services/siteIcons').withSiteIcons({
     period: s.period,
     generatedAt: s.generatedAt,
     ...(reportService.presentReportData(s.data || {}) || {}),
-  };
+  });
 }
 
 /**
@@ -184,7 +185,8 @@ const updateDesign = _handle('Update report design', 'Failed to save design', as
       noteSync: body.noteSync,
       editorSchema: body.editorSchema,
     },
-    req.user?.userId || null
+    req.user?.userId || null,
+    { organizationId: req.workspace.organizationId || null }
   );
 
   // Autosave fires about once a second while editing: dedupe to one entry
@@ -329,7 +331,7 @@ const saveNote = _handle('Save report note', 'Failed to save the note', async (r
 
   res.json({
     note: result.note,
-    ...(result.snapshot && { report: _serializeReport(result.snapshot) }),
+    ...(result.snapshot && { report: await _serializeReport(result.snapshot) }),
   });
 });
 

@@ -712,7 +712,10 @@ describe('docTooLarge and serializeDesign', () => {
   });
 
   it('TEMPLATE_KEYS are the frontend TemplateKey values', () => {
-    assert.deepStrictEqual(svc.TEMPLATE_KEYS, ['seo-monthly', 'ai-visibility', 'executive-summary', 'blank']);
+    assert.deepStrictEqual(svc.TEMPLATE_KEYS, [
+      'seo-monthly', 'ai-visibility', 'executive-summary', 'blank',
+      'pro-monthly', 'pro-executive', 'pro-ai-search', 'pro-work', 'pro-review',
+    ]);
   });
 });
 
@@ -755,9 +758,9 @@ function edited(doc, fn) {
 }
 
 describe('editor schema and canvas props (outdated editor guard)', () => {
-  it('EDITOR_SCHEMA is 5 (report assets), from the shared spec; CANVAS_PROPS are the props the upgrade appended, last in spec order before the V4_PROPS and V5_PROPS', () => {
-    assert.equal(svc.EDITOR_SCHEMA, 5);
-    assert.equal(SPEC.editorSchema, 5);
+  it('EDITOR_SCHEMA is 6 (the full report widgets), from the shared spec; CANVAS_PROPS are the props the upgrade appended, last in spec order before the V4_PROPS and V5_PROPS', () => {
+    assert.equal(svc.EDITOR_SCHEMA, 6);
+    assert.equal(SPEC.editorSchema, 6);
     for (const [type, keys] of Object.entries(svc.CANVAS_PROPS)) {
       const later = [...(svc.V4_PROPS[type] || []), ...(svc.V5_PROPS[type] || [])];
       const beforeV4 = Object.keys(SPEC.widgets[type].props).filter((k) => !later.includes(k));

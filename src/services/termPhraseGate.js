@@ -139,7 +139,8 @@ function danglingParticiple(w) {
 const LEAD_CONNECTORS = new Set([
   'vs', 'versus', 'and', 'or', 'of', 'with', 'than', 'as', 'but', 'for', 'the', 'via',
 ]);
-const TAIL_CONNECTORS = new Set([...DANGLING_TAIL, 'vs', 'versus', 'via']);
+// "near" is what is left of "near me" ("lawyers near").
+const TAIL_CONNECTORS = new Set([...DANGLING_TAIL, 'vs', 'versus', 'via', 'near']);
 const COMPARISON_WORDS = new Set(['vs', 'versus']);
 // CE10 T-lows: a term that opens on one of these is a cut even when a
 // target keyword starts or ends with it ("vs traditional flashcards", "and

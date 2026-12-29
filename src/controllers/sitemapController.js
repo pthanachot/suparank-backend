@@ -731,6 +731,8 @@ module.exports = {
   triggerCrawl,
   exportXml,
   compareSitemapRuns,
+  // The page counts of a sitemap (Client Dashboard: services/dashboardData).
+  pageCounts,
   // Exposed for unit tests.
   _internals: { parseSitemapInput, siteKeyOf, findDuplicate, cleanLabel, nextCrawlFor, InputError, presentCrawlError, presentPage, presentSitemap, presentLabel },
 };

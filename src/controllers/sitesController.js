@@ -793,6 +793,7 @@ const updatePersistData = async (req, res) => {
     let purged = null;
     let purgeFailed = false;
     if (!persistData) {
+      gscService.invalidateOrgCache(orgId);
       // Snapshots, monthly rows, Opportunity metrics, ContentOutcome GSC
       // fields and site sync errors of every workspace of the org (C3).
       // Lazy require: gscPurge loads the consumer models.

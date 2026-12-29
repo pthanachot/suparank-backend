@@ -163,6 +163,17 @@ const detectedBrandSchema = new mongoose.Schema({
   mentionCount: { type: Number, default: 1 },
 }, { _id: false });
 
+// One engine of a full scan. `answers` are measured answers; `named` and
+// `linked` count the answers that name the brand and that link to its site.
+const recordedEngineSchema = new mongoose.Schema({
+  id: { type: String, required: true },
+  answers: { type: Number, default: 0 },
+  named: { type: Number, default: 0 },
+  linked: { type: Number, default: 0 },
+  visibility: { type: Number, default: null },
+  rank: { type: Number, default: null },
+}, { _id: false });
+
 // QA retest 3 (T13): the monitor's metrics as recorded when a full scan
 // completed, over the prompts active at that moment. Charts and Scan History
 // show these, so pausing a prompt later never rewrites a past point. Absent on
@@ -196,6 +207,9 @@ const recordedMetricsSchema = new mongoose.Schema({
   // answers left out), beside answersMeasured (the latest known answers,
   // carried included): "measured today" vs "latest known".
   answersFresh: { type: Number, default: undefined },
+  // The same numbers per engine, so a trend of one engine never has to read
+  // the answers of every past scan. Absent on scans recorded before.
+  byEngine: { type: [recordedEngineSchema], default: undefined },
 }, { _id: false });
 
 const aiTrackerScanSchema = new mongoose.Schema({

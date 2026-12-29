@@ -60,8 +60,8 @@ const FLAGS = [
   },
   {
     key: 'brandVoice',
-    displayName: 'Brand Voice',
-    description: 'Configure brand voice settings and avatars.',
+    displayName: 'Custom Voice',
+    description: 'Your own voices, pro voices and writers.',
     enabled: true,
     implemented: true,
     conditions: {
@@ -113,6 +113,19 @@ const FLAGS = [
       // site per UTC day).
       custom: { tierLimitKey: 'maxAiVisitSites' },
     },
+  },
+  {
+    // Client Dashboard: a live page per client behind one link. For paid plans,
+    // but no minimumPlan on purpose: it would close every route after a
+    // downgrade, also list, delete and "turn the link off". The plan is
+    // checked per route (middleware/requirePaidPlan) and for each open of the
+    // link (services/dashboards/publicView). Off also takes the links offline.
+    key: 'clientDashboards',
+    displayName: 'Client Dashboard',
+    description: 'Build a live page with AI search and SEO numbers for each client, in your brand, behind one link.',
+    enabled: true,
+    implemented: true,
+    conditions: { minimumPlan: null, custom: {} },
   },
   {
     // AI Audits (aud/SPEC.md D1, D2): org-level, for owners and full-access

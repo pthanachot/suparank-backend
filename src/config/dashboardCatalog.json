@@ -1,0 +1,112 @@
+{
+  "v": 1,
+  "limits": { "queries": 60, "metricsPerQuery": 6, "rows": 100, "rangeDays": 480 },
+  "presets": {
+    "7d": { "label": "Last 7 days", "days": 7 },
+    "28d": { "label": "Last 28 days", "days": 28 },
+    "90d": { "label": "Last 90 days", "days": 90 },
+    "6m": { "label": "Last 6 months", "days": 180 },
+    "12m": { "label": "Last 12 months", "days": 365 },
+    "this_month": { "label": "This month" },
+    "last_month": { "label": "Last month" }
+  },
+  "compares": {
+    "previous": "Previous period",
+    "year": "Same dates last year",
+    "none": "No comparison"
+  },
+  "sources": {
+    "gsc": { "label": "Google Search Console", "group": "Google Search" },
+    "ga4": { "label": "Google Analytics", "group": "Website" },
+    "bing": { "label": "Bing Webmaster Tools", "group": "Bing" },
+    "ai": { "label": "AI Tracker", "group": "AI answers" },
+    "aiv": { "label": "AI Visits", "group": "AI visitors" },
+    "content": { "label": "Content", "group": "Content" },
+    "health": { "label": "Sitemap crawl", "group": "Content" },
+    "pages": { "label": "All sources", "group": "Content" },
+    "changes": { "label": "All sources", "group": "Content" }
+  },
+  "metrics": {
+    "gsc.clicks": { "source": "gsc", "label": "Clicks", "short": "Clicks", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date", "gsc.query", "gsc.page", "gsc.country", "gsc.device", "gsc.nearPageOne", "content.result", "pages.joined", "changes"], "about": "Clicks from Google Search to your site." },
+    "gsc.impressions": { "source": "gsc", "label": "Impressions", "short": "Impressions", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date", "gsc.query", "gsc.page", "gsc.country", "gsc.device", "gsc.nearPageOne", "pages.joined"], "about": "Times your pages showed in Google." },
+    "gsc.ctr": { "source": "gsc", "label": "CTR", "short": "CTR", "unit": "percent", "add": "ratio", "better": "up", "dimensions": ["date", "gsc.query", "gsc.page", "gsc.country", "gsc.device", "gsc.nearPageOne"], "about": "Clicks divided by impressions." },
+    "gsc.position": { "source": "gsc", "label": "Average place", "short": "Place", "unit": "position", "add": "weighted", "better": "down", "dimensions": ["date", "gsc.query", "gsc.page", "gsc.country", "gsc.device", "gsc.nearPageOne", "content.result"], "about": "Average place in Google results. Lower is better." },
+    "gsc.aiClicks": { "source": "gsc", "label": "Google AI clicks", "short": "AI clicks", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date", "gsc.aiPage"], "partOf": "gsc.clicks", "since": "2026-05-18", "about": "Clicks from AI answers in Google text searches. They are part of all clicks. Searches with a picture are not counted." },
+    "gsc.aiImpressions": { "source": "gsc", "label": "Google AI impressions", "short": "AI impressions", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date", "gsc.aiPage", "pages.joined"], "partOf": "gsc.impressions", "since": "2026-05-18", "about": "Times your pages were linked in AI answers of Google text searches. They are part of all impressions. Searches with a picture are not counted." },
+
+    "ga4.sessions": { "source": "ga4", "label": "Visits", "short": "Visits", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date", "ga4.channel", "ga4.landingPage", "ga4.device", "ga4.country", "ga4.source", "changes"], "about": "Visits to your site." },
+    "ga4.users": { "source": "ga4", "label": "People", "short": "People", "unit": "count", "add": "never", "better": "up", "dimensions": ["date", "ga4.channel", "ga4.device", "ga4.country", "ga4.source"], "about": "All people who visited your site. One person counts once in the period. Google Analytics often shows \"active users\", which can be a lower number." },
+    "ga4.engagementRate": { "source": "ga4", "label": "Engagement rate", "short": "Engagement", "unit": "percent", "add": "ratio", "better": "up", "dimensions": ["date", "ga4.channel", "ga4.landingPage", "ga4.device", "ga4.country", "ga4.source"], "about": "Share of visits that lasted more than 10 seconds, saw 2 pages or had a key event." },
+    "ga4.keyEvents": { "source": "ga4", "label": "Key events", "short": "Key events", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date", "ga4.channel", "ga4.landingPage", "ga4.device", "ga4.country", "ga4.source", "pages.joined", "changes"], "about": "Key events (conversions) on your site, such as a form or a purchase." },
+    "ga4.revenue": { "source": "ga4", "label": "Revenue", "short": "Revenue", "unit": "money", "add": "sum", "better": "up", "dimensions": ["date", "ga4.channel", "ga4.landingPage", "ga4.device", "ga4.country", "ga4.source"], "sensitive": true, "about": "Revenue in Google Analytics." },
+    "ga4.organicSessions": { "source": "ga4", "label": "Visits from search", "short": "From search", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date", "ga4.landingPage", "ga4.device", "ga4.country"], "partOf": "ga4.sessions", "about": "Visits from unpaid search results." },
+    "ga4.organicKeyEvents": { "source": "ga4", "label": "Key events from search", "short": "Search key events", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date", "ga4.landingPage", "ga4.device", "ga4.country"], "partOf": "ga4.keyEvents", "about": "Key events in visits from unpaid search results." },
+    "ga4.organicRevenue": { "source": "ga4", "label": "Revenue from search", "short": "Search revenue", "unit": "money", "add": "sum", "better": "up", "dimensions": ["date", "ga4.landingPage", "ga4.device", "ga4.country"], "partOf": "ga4.revenue", "sensitive": true, "about": "Revenue in visits from unpaid search results." },
+    "ga4.aiSessions": { "source": "ga4", "label": "Visits from AI", "short": "From AI", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date", "ga4.assistant", "ga4.landingPage", "pages.joined"], "partOf": "ga4.sessions", "about": "Visits from AI assistants like ChatGPT. Some are not counted." },
+    "ga4.aiKeyEvents": { "source": "ga4", "label": "Key events from AI", "short": "AI key events", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date", "ga4.assistant", "ga4.landingPage"], "partOf": "ga4.keyEvents", "about": "Key events in visits from AI assistants. Some are not counted." },
+    "ga4.aiRevenue": { "source": "ga4", "label": "Revenue from AI", "short": "AI revenue", "unit": "money", "add": "sum", "better": "up", "dimensions": ["date", "ga4.assistant", "ga4.landingPage"], "partOf": "ga4.revenue", "sensitive": true, "about": "Revenue in visits from AI assistants. Some is not counted." },
+
+    "bing.clicks": { "source": "bing", "label": "Bing clicks", "short": "Clicks", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date"], "about": "Clicks from Bing." },
+    "bing.impressions": { "source": "bing", "label": "Bing impressions", "short": "Impressions", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date"], "about": "Times your pages showed in Bing. Copilot is part of it." },
+
+    "ai.visibility": { "source": "ai", "label": "AI visibility", "short": "Visibility", "unit": "score", "add": "state", "better": "up", "dimensions": ["date", "ai.engine", "ai.prompt"], "about": "A score from 0 to 100. It counts how often AI names you, how high you are in the answer, and if it links to you." },
+    "ai.mentionRate": { "source": "ai", "label": "Answers that name you", "short": "Naming you", "unit": "percent", "add": "ratio", "better": "up", "dimensions": ["date", "ai.engine", "ai.brand"], "about": "Share of AI answers that name the brand." },
+    "ai.shareOfVoice": { "source": "ai", "label": "Mention share", "short": "Mention share", "unit": "percent", "add": "ratio", "better": "up", "dimensions": ["date", "ai.brand"], "about": "Your share of all brand mentions." },
+    "ai.linkRate": { "source": "ai", "label": "Answers linking you", "short": "Linking you", "unit": "percent", "add": "ratio", "better": "up", "dimensions": ["date", "ai.engine"], "about": "Share of AI answers that link to your site." },
+    "ai.averageRank": { "source": "ai", "label": "Place in answers", "short": "Place", "unit": "position", "add": "state", "better": "down", "dimensions": ["date", "ai.engine", "ai.brand", "ai.prompt"], "about": "Average place of your brand when an answer lists brands. Lower is better." },
+    "ai.sentiment": { "source": "ai", "label": "Tone of answers", "short": "Tone", "unit": "score", "add": "state", "better": "up", "dimensions": ["date"], "about": "How AI answers talk about your brand, from 0 (bad) to 100 (good)." },
+    "ai.answers": { "source": "ai", "label": "AI answers checked", "short": "Answers", "unit": "count", "add": "state", "better": "none", "dimensions": ["date", "ai.engine", "ai.answer"], "about": "AI answers read in the newest full scan." },
+    "ai.mentions": { "source": "ai", "label": "Mentions in AI answers", "short": "Mentions", "unit": "count", "add": "state", "better": "up", "dimensions": ["date", "ai.engine", "ai.brand", "ai.prompt", "ai.answer", "changes"], "about": "AI answers in the newest full scan that name the brand." },
+    "ai.links": { "source": "ai", "label": "Links in AI answers", "short": "AI links", "unit": "count", "add": "state", "better": "up", "dimensions": ["date", "ai.engine", "ai.domain", "ai.prompt", "pages.joined"], "about": "AI answers in the newest full scan that link to the site." },
+    "ai.prompts": { "source": "ai", "label": "Questions tracked", "short": "Questions", "unit": "count", "add": "state", "better": "none", "dimensions": ["date"], "about": "Questions we ask the AI engines." },
+
+    "aiv.crawlerHits": { "source": "aiv", "label": "Pages read by AI", "short": "Read by AI", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date", "aiv.company", "aiv.purpose", "aiv.page", "pages.joined"], "about": "Times an AI bot read a page of your site. These are not visits by people." },
+    "aiv.answerFetches": { "source": "aiv", "label": "Read for a live answer", "short": "Live answers", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date", "aiv.company", "aiv.page"], "partOf": "aiv.crawlerHits", "about": "Times AI read a page because a person asked a question at that moment." },
+    "aiv.referralVisits": { "source": "aiv", "label": "Visitors from AI", "short": "Visitors", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date", "aiv.assistant", "aiv.page", "pages.joined"], "about": "Visits by people who came from an AI assistant, counted by our tag." },
+    "aiv.pagesRead": { "source": "aiv", "label": "Different pages read by AI", "short": "Pages", "unit": "count", "add": "never", "better": "up", "dimensions": ["date"], "about": "How many different pages AI bots read. Each page counts once." },
+
+    "content.published": { "source": "content", "label": "Articles published", "short": "Published", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date", "content.article"], "about": "Articles that went live in the period." },
+    "content.created": { "source": "content", "label": "New articles", "short": "New", "unit": "count", "add": "sum", "better": "up", "dimensions": ["date"], "about": "Articles started in the period." },
+    "content.total": { "source": "content", "label": "Articles", "short": "Articles", "unit": "count", "add": "state", "better": "none", "dimensions": [], "about": "Articles at the end of the period." },
+    "content.avgScore": { "source": "content", "label": "Avg. content score", "short": "Score", "unit": "score", "add": "state", "better": "up", "dimensions": [], "about": "Average score of your scored articles." },
+
+    "health.pages": { "source": "health", "label": "Pages found", "short": "Pages", "unit": "count", "add": "state", "better": "none", "dimensions": [], "about": "Pages found in the last crawl of your sitemap." },
+    "health.errors": { "source": "health", "label": "Pages with errors", "short": "Errors", "unit": "count", "add": "state", "better": "down", "dimensions": [], "about": "Pages that did not open in the last crawl." },
+    "health.redirects": { "source": "health", "label": "Redirects", "short": "Redirects", "unit": "count", "add": "state", "better": "down", "dimensions": [], "about": "Pages that send visitors to another address." },
+    "health.noindex": { "source": "health", "label": "Hidden from search", "short": "Hidden", "unit": "count", "add": "state", "better": "none", "dimensions": [], "about": "Pages that tell search engines not to show them." }
+  },
+  "dimensions": {
+    "date": { "source": "date", "label": "Over time", "short": "Date", "kind": "time", "about": "One value for each day, week or month." },
+
+    "gsc.query": { "source": "gsc", "label": "Google searches", "short": "Search", "kind": "list", "about": "What people typed in Google. Google hides rare searches." },
+    "gsc.page": { "source": "gsc", "label": "Pages in Google", "short": "Page", "kind": "list", "about": "Your pages in Google results." },
+    "gsc.country": { "source": "gsc", "label": "Countries in Google", "short": "Country", "kind": "parts", "about": "Where people searched." },
+    "gsc.device": { "source": "gsc", "label": "Devices in Google", "short": "Device", "kind": "parts", "about": "Computer, phone or tablet." },
+    "gsc.aiPage": { "source": "gsc", "label": "Pages in Google AI", "short": "Page", "kind": "list", "about": "Your pages in Google AI Overviews and AI Mode." },
+    "gsc.nearPageOne": { "source": "gsc", "label": "Searches close to page one", "short": "Search", "kind": "list", "about": "Searches where you are at place 4 to 20. A small step can bring more clicks." },
+
+    "ga4.channel": { "source": "ga4", "label": "Channels", "short": "Channel", "kind": "parts", "about": "How people came to your site. Google finds fewer visits from AI than we do. Our count is in Visits from AI." },
+    "ga4.landingPage": { "source": "ga4", "label": "First pages", "short": "Page", "kind": "list", "about": "The first page people saw in a visit." },
+    "ga4.device": { "source": "ga4", "label": "Devices", "short": "Device", "kind": "parts", "about": "Computer, phone or tablet." },
+    "ga4.country": { "source": "ga4", "label": "Countries", "short": "Country", "kind": "parts", "about": "Where your visitors were." },
+    "ga4.source": { "source": "ga4", "label": "Sources", "short": "Source", "kind": "list", "about": "The site or tool that sent the visit." },
+    "ga4.assistant": { "source": "ga4", "label": "AI assistants that send visits", "short": "Assistant", "kind": "parts", "about": "Which AI assistant sent the visit." },
+
+    "ai.engine": { "source": "ai", "label": "AI engines", "short": "Engine", "kind": "list", "about": "Your numbers in each AI engine." },
+    "ai.brand": { "source": "ai", "label": "You and other brands", "short": "Brand", "kind": "list", "about": "Which brands AI answers name." },
+    "ai.prompt": { "source": "ai", "label": "Questions", "short": "Question", "kind": "list", "about": "Each question and what each AI engine did with your brand." },
+    "ai.domain": { "source": "ai", "label": "Sites that AI links", "short": "Site", "kind": "list", "about": "Sites linked in AI answers to your questions." },
+    "ai.answer": { "source": "ai", "label": "Real AI answers", "short": "Question", "kind": "list", "about": "The newest AI answers that name you." },
+
+    "aiv.company": { "source": "aiv", "label": "AI companies", "short": "Company", "kind": "parts", "about": "Whose AI bots read your pages." },
+    "aiv.purpose": { "source": "aiv", "label": "Why AI reads", "short": "Reason", "kind": "parts", "about": "For a live answer, for search, or to train a model." },
+    "aiv.assistant": { "source": "aiv", "label": "Assistants that send people", "short": "Assistant", "kind": "parts", "about": "Which AI assistant people came from." },
+    "aiv.page": { "source": "aiv", "label": "Pages AI reads most", "short": "Page", "kind": "list", "about": "Your pages that AI bots read." },
+
+    "content.article": { "source": "content", "label": "Published articles", "short": "Article", "kind": "list", "about": "Articles that went live in the period." },
+    "content.result": { "source": "content", "label": "Article results", "short": "Article", "kind": "list", "about": "Each article before and after we worked on it." },
+
+    "pages.joined": { "source": "pages", "label": "Pages across all sources", "short": "Page", "kind": "list", "about": "One row for each page: Google, AI answers, AI bots and visits." },
+    "changes": { "source": "changes", "label": "What changed", "short": "What", "kind": "list", "about": "The biggest gains and drops." }
+  }
+}

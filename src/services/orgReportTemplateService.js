@@ -30,6 +30,7 @@ const Organization = require('../models/Organization');
 const OrgMember = require('../models/OrgMember');
 const Workspace = require('../models/Workspace');
 const { resolveWorkspaceRole } = require('../middleware/permissions');
+const { keptProTypes, seenProTypes } = require('../config/proReports');
 const reportDesignService = require('./reportDesignService');
 
 const { sanitizeDoc, docTooLarge, docSignature, docShape, TEMPLATE_KEYS, LIMITS } = reportDesignService;
@@ -260,6 +261,7 @@ async function _insertBelowCap(organizationId, fields) {
  *    and the design is still linked, synced to its own current doc (no local
  *    edits: it renders the same for this client).
  *  - { name, description?, doc, baseTemplateKey? }: a template from a doc.
+ * A full report (config/proReports) needs a paid plan: 403 UPGRADE_REQUIRED.
  * Returns { template, linkedDesignId }.
  */
 async function createTemplate({ organizationId, workspaceId, userId = null, body = {} } = {}) {
@@ -295,6 +297,7 @@ async function createTemplate({ organizationId, workspaceId, userId = null, body
     doc = reportDesignService.docForTemplate(_cleanDocObject(input.doc));
     baseTemplateKey = _cleanBaseKey(input.baseTemplateKey);
   }
+  await reportDesignService.assertProAllowed(organizationId, doc, { templateKey: baseTemplateKey });
 
   const created = await _insertBelowCap(organizationId, {
     name,
@@ -405,7 +408,7 @@ async function updateTemplate(organizationId, templateId, input = {}, userId = n
   // The stored doc is read only for a doc write: the outdated-editor guard
   // and the pre-upgrade signature check below need it, a rename does not.
   const current = await OrgReportTemplate.findOne({ _id: templateId, organizationId })
-    .select(clean !== null ? 'version docSig doc' : 'version docSig')
+    .select(clean !== null ? 'version docSig doc baseTemplateKey proTypes' : 'version docSig')
     .lean();
   if (!current) throw _notFound();
   // An editor from before the canvas upgrade or v3 (or a rolled back
@@ -421,6 +424,11 @@ async function updateTemplate(organizationId, templateId, input = {}, userId = n
   // Wave 3 (INT-2): a template never stores a client name, prepared-for
   // line or goals (each report sets its own).
   if (clean !== null) clean = reportDesignService.docForTemplate(clean);
+  // A free organization keeps what the template has or had, and adds no full
+  // report widget to it.
+  if (clean !== null) {
+    await reportDesignService.assertProAllowed(organizationId, clean, { keep: keptProTypes(current, current.baseTemplateKey) });
+  }
 
   let docChanged = false;
   if (clean !== null) {
@@ -447,7 +455,7 @@ async function updateTemplate(organizationId, templateId, input = {}, userId = n
   // bumped the version, so a stale comparison can never land.
   const updated = await OrgReportTemplate.findOneAndUpdate(
     { _id: templateId, organizationId, version },
-    { $set, $inc },
+    { $set, $inc, ...($set.doc ? seenProTypes($set.doc) : {}) },
     { new: true }
   ).lean();
 
@@ -587,6 +595,8 @@ async function _settleFailedDefault(workspaceId, designId, prev) {
 async function applyTemplate({ organizationId, templateId, userId, body } = {}) {
   const { ids, applyId, name, setDefault, skipIfLinked } = _parseApplyBody(body);
   const template = await reportDesignService.loadOrgTemplate(organizationId, templateId);
+  // One answer for the whole batch, before any workspace is looked at.
+  await reportDesignService.assertProAllowed(organizationId, template.doc, { templateKey: template.baseTemplateKey });
   const designName = name || reportDesignService.cleanName(template.name) || 'Untitled report';
   // The idempotency key as stored: the client's applyId can never contain ':'.
   const applyKey = `${String(template._id)}:${applyId}`;

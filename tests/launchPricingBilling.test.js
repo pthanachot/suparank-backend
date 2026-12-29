@@ -1203,6 +1203,133 @@ describe('webhooks: trial, founding, extra-client sync', () => {
   });
 });
 
+// ─── An invoice that was declined first and paid later ──────────
+
+describe('a declined invoice that is paid later', () => {
+  const CREATED = Math.floor(Date.now() / 1000) - 2 * 86400;
+  const invoiceOf = (sub, extra = {}) => ({
+    id: 'in_retry', number: 'INV-0007', currency: 'usd', created: CREATED, billing_reason: 'subscription_cycle',
+    amount_due: 29900, amount_paid: 0, hosted_invoice_url: 'https://pay.test/in_retry',
+    parent: { subscription_details: { subscription: sub.stripeSubscriptionId } },
+    ...extra,
+  });
+  const failed = (sub, live = 'past_due') => {
+    S.retrieve = (id) => ({ id, status: live, items: { data: [] } });
+    return hook({ type: 'invoice.payment_failed', data: { object: invoiceOf(sub) } });
+  };
+  const paid = (sub, extra = {}) => hook({
+    type: 'invoice.payment_succeeded', data: { object: invoiceOf(sub, { amount_paid: 29900, ...extra }) },
+  });
+  const rowsOf = async (sub) => (await Subscription.findById(sub._id).lean()).paymentHistory;
+  const creditsOf = async (org) => (await Credit.findOne({ organizationId: org._id }).lean())?.subscriptionCredits || 0;
+  const mails = (id) => templated.filter((t) => t.triggerId === id).length;
+
+  test('its failed row turns paid, with one receipt and one month of credits', async () => {
+    const { org } = await owner();
+    const sub = await paidSub(org);
+    await failed(sub);
+    assert.deepEqual((await rowsOf(sub)).map((p) => p.status), ['failed']);
+    assert.equal(mails('payment_failed'), 1);
+
+    // A part came from the customer balance: the amount is what was paid.
+    const r = await paid(sub, { amount_paid: 25000, invoice_pdf: 'https://pay.test/in_retry.pdf' });
+    assert.equal(r.status, 200);
+    const rows = await rowsOf(sub);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, 'paid');
+    assert.equal(rows[0].amount, 250);
+    assert.equal(rows[0].date.getTime(), CREATED * 1000);
+    assert.equal(rows[0].number, 'INV-0007');
+    assert.equal(rows[0].paymentIntentId, 'pi_from_invoice', 'a refund can find the payment');
+    assert.equal(rows[0].billingReason, 'subscription_cycle');
+    assert.equal(rows[0].invoiceUrl, 'https://pay.test/in_retry');
+    assert.equal(rows[0].pdfUrl, 'https://pay.test/in_retry.pdf');
+    assert.equal(mails('payment_confirmation'), 1);
+    assert.equal(await creditsOf(org), 15000);
+  });
+
+  test('repeated and simultaneous paid events change nothing more', async () => {
+    const { org } = await owner();
+    const sub = await paidSub(org);
+    await failed(sub);
+    await Promise.all([paid(sub), paid(sub), paid(sub)]);
+    await paid(sub);
+    assert.deepEqual((await rowsOf(sub)).map((p) => [p.status, p.amount]), [['paid', 299]]);
+    assert.equal(mails('payment_confirmation'), 1);
+    assert.equal(await creditsOf(org), 15000);
+  });
+
+  test('credits the monthly job already gave for this cycle are not given again', async () => {
+    const { org } = await owner();
+    const sub = await paidSub(org);
+    await failed(sub);
+    await creditService.grantMonthlyCreditsIfDue(org._id, 15000);
+    await paid(sub);
+    assert.equal((await rowsOf(sub))[0].status, 'paid');
+    assert.equal(await creditsOf(org), 15000);
+  });
+
+  test('an invoice that is no renewal gives no credits', async () => {
+    const { org } = await owner();
+    const sub = await paidSub(org);
+    await failed(sub);
+    await paid(sub, { billing_reason: 'subscription_update' });
+    assert.equal((await rowsOf(sub))[0].status, 'paid');
+    assert.equal(await creditsOf(org), 0);
+  });
+
+  test('paid after dunning ended: no smaller grant takes the place of the full month', async () => {
+    const { org } = await owner();
+    const sub = await paidSub(org);
+    await failed(sub, 'unpaid');
+    await paid(sub); // Stripe may send this before the subscription is active again
+    assert.equal((await rowsOf(sub))[0].status, 'paid');
+    assert.equal(await creditsOf(org), 0, 'still on Free at this moment');
+
+    await hook({ type: 'customer.subscription.updated', data: { object: stripeSubOf(sub) } });
+    const { config } = await tierService.getOrgTierConfig(org._id);
+    await creditService.grantMonthlyCreditsIfDue(org._id, config.creditsPerMonth); // the daily job
+    assert.equal(await creditsOf(org), 15000);
+  });
+
+  for (const first of ['paid', 'active']) {
+    test(`a trial whose first charge was declined gets one full month when it is paid (${first} event first)`, async () => {
+      const { org } = await owner();
+      const sub = await paidSub(org, {
+        status: 'trialing', trialStartedAt: new Date(Date.now() - 17 * DAY), trialEndsAt: new Date(Date.now() - 3 * DAY),
+      });
+      await creditService.grantSubscriptionCredits(org._id, 1000, null);
+      await failed(sub);
+      const active = () => hook({ type: 'customer.subscription.updated', data: { object: stripeSubOf(sub) } });
+      if (first === 'paid') { await paid(sub); await active(); } else { await active(); await paid(sub); }
+      assert.deepEqual((await rowsOf(sub)).map((p) => [p.status, p.amount]), [['paid', 299]]);
+      assert.equal(await creditsOf(org), 15000);
+      assert.equal(mails('payment_confirmation'), 1);
+    });
+  }
+
+  test('a late failed event does not turn a paid invoice back', async () => {
+    const { org } = await owner();
+    const sub = await paidSub(org);
+    await failed(sub);
+    await paid(sub);
+    await failed(sub, 'active');
+    assert.deepEqual((await rowsOf(sub)).map((p) => [p.status, p.amount]), [['paid', 299]]);
+    assert.equal(mails('payment_failed'), 1, 'only the first decline was mailed');
+  });
+
+  test('a refunded invoice stays refunded when its paid event comes again', async () => {
+    const { org } = await owner();
+    const sub = await paidSub(org, {
+      paymentHistory: [{ invoiceId: 'in_retry', amount: 299, status: 'refunded', paymentIntentId: 'pi_r', date: new Date() }],
+    });
+    await paid(sub);
+    assert.deepEqual((await rowsOf(sub)).map((p) => p.status), ['refunded']);
+    assert.equal(mails('payment_confirmation'), 0);
+    assert.equal(await creditsOf(org), 0);
+  });
+});
+
 // ─── P12 refunds, disputes, fraud; P14 pack clawback ────────────
 
 describe('refunds, disputes, fraud warnings, pack clawback', () => {

@@ -903,6 +903,16 @@ describe('public unsubscribe (handlers)', () => {
     });
   });
 
+  it('a white label agency without a brand of its own has its name here, not ours', async () => {
+    brandService.getBrandForOrg = real.getBrandForOrg;
+    const entitled = brandService.isWhiteLabelEntitled;
+    brandService.isWhiteLabelEntitled = async () => true;
+    const r = await info(reportEmailService.signUnsubscribeToken(ws._id, 'jane@client.co')).finally(() => { brandService.isWhiteLabelEntitled = entitled; });
+    assert.equal(r.statusCode, 200);
+    assert.equal(r.body.brandName, org.name);
+    assert.doesNotMatch(JSON.stringify(r.body), /suparank/i);
+  });
+
   it('a failed brand lookup shows a neutral sender, never the platform name (review R4-9)', async () => {
     const saved = brandService.getBrandForOrg;
     brandService.getBrandForOrg = async () => { throw new Error('db blip'); };

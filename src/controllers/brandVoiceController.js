@@ -20,7 +20,11 @@ const { sessionVoicePayload, cleanVoiceSettings } = require('../services/session
 // The voice in use: a voice steers the editor's AI only once someone chose it.
 const activeBrandVoice = require('../services/activeBrandVoice');
 
-const { findActiveVoice, isDormantDefault, switchOffDormantVoice, wasChosen } = activeBrandVoice;
+// Pro voices (Custom Voice, Dec 2026): the catalogue, the plan and the choice.
+const proVoice = require('../services/proVoice');
+const proCatalogue = require('../config/proVoices');
+
+const { findActiveVoice, findActiveCustomVoice, findStandIn, isDormantDefault, standInOf, switchOffDormantVoice, wasChosen } = activeBrandVoice;
 
 /**
  * Round 4 (follow-up): the voice an avatar writes under for its samples and
@@ -360,7 +364,7 @@ function normalizeAvatarFields(body, { perspective, voiceName, current } = {}) {
       ? validateWordList(body.vocabulary.avoids, AVATAR_LIST_LABELS.avoid)
       : { value: normalizeWordList(saved.avoids) };
     if (avoids.error) return { error: avoids.error };
-    const who = voiceName ? `The brand voice "${voiceName}"` : 'The brand voice in use';
+    const who = voiceName ? `The voice "${voiceName}"` : 'The voice in use';
     const conflict = vocabularyConflict(uses.value, avoids.value, perspective,
       AVATAR_LIST_LABELS, `${who} writes as "${perspective}".`);
     if (conflict) return { error: conflict };
@@ -1233,7 +1237,7 @@ function sendVoiceChanged(res, current) {
   });
 }
 
-const AVATAR_CHANGED_MESSAGE = 'This avatar was changed in another tab or by someone else since you opened it.';
+const AVATAR_CHANGED_MESSAGE = 'This writer was changed in another tab or by someone else since you opened it.';
 
 function sendAvatarChanged(res, current) {
   return res.status(409).json({
@@ -1247,14 +1251,26 @@ function sendAvatarChanged(res, current) {
 
 /**
  * The voice the single-voice routes (GET and PUT /brand-voice) work on: the
- * voice in use, else any voice (all off, or locked), lean. A dormant Default
- * is not in use (findActiveVoice switches it off) and always reads as off.
+ * custom voice in use, else any voice (all off, or locked), lean. A dormant
+ * Default is not in use (findActiveCustomVoice switches it off) and always
+ * reads as off. Never a pro voice: these routes edit a record. The voice that
+ * stands in for a paused pro voice is in use.
  */
 async function findPageVoice(workspaceId) {
-  const inUse = await findActiveVoice(workspaceId);
+  const inUse = (await findActiveCustomVoice(workspaceId)) || (await findStandIn(workspaceId));
   if (inUse) return inUse;
   const voice = await BrandVoice.findOne({ workspace: workspaceId }).lean();
   return voice && isDormantDefault(voice) ? { ...voice, active: false } : voice;
+}
+
+/**
+ * A stored voice as the list shows it: on, too, while it stands in for a
+ * paused pro voice. A failed read must not turn a finished save into an error.
+ */
+async function asListed(voice) {
+  if (voice.active) return voice;
+  const standIn = await findStandIn(voice.workspace).catch(() => null);
+  return standIn && String(standIn._id) === String(voice._id) ? { ...voice, active: true } : voice;
 }
 
 /**
@@ -1307,10 +1323,13 @@ const getBrandVoice = async (req, res) => {
       if (ensured.created) uploadBuffer(Buffer.from(content, 'utf-8'), 'text/markdown', b2Key).catch(() => {});
     }
 
+    // While a pro voice is in use, no custom voice is.
+    if (brandVoice.active && (await proVoice.findProVoiceInUse(workspace._id))) brandVoice = { ...brandVoice, active: false };
+
     res.json({ brandVoice });
   } catch (err) {
     console.error('getBrandVoice error:', err.message);
-    res.status(500).json({ error: 'Failed to fetch brand voice' });
+    res.status(500).json({ error: 'Failed to load this voice' });
   }
 };
 
@@ -1355,7 +1374,7 @@ const saveBrandVoice = async (req, res) => {
     // Default starts off, and its first save must still find it).
     const brandVoiceId = req.params.brandVoiceId;
     if (brandVoiceId && !mongoose.Types.ObjectId.isValid(brandVoiceId)) {
-      return res.status(400).json({ error: 'Invalid brand voice id' });
+      return res.status(400).json({ error: 'Invalid voice id' });
     }
 
     let brandVoice = null;
@@ -1366,7 +1385,7 @@ const saveBrandVoice = async (req, res) => {
       if (pageVoice) brandVoice = await BrandVoice.findOne({ _id: pageVoice._id, workspace: workspace._id });
     }
     if (!brandVoice) {
-      return res.status(404).json({ error: 'Brand voice not found' });
+      return res.status(404).json({ error: 'Voice not found' });
     }
 
     // Parity with the by-id route's rejectIfLocked(BrandVoice,'brandVoiceId')
@@ -1394,7 +1413,7 @@ const saveBrandVoice = async (req, res) => {
       return res.status(400).json({ error: 'baseRevision must be a whole number.' });
     }
     if (conflict === 'changed') {
-      return sendVoiceChanged(res, brandVoice.toObject());
+      return sendVoiceChanged(res, await asListed(brandVoice.toObject()));
     }
 
     // D7: word lists split, trimmed and de-duplicated; conflicts rejected.
@@ -1427,8 +1446,12 @@ const saveBrandVoice = async (req, res) => {
     // in use is deleted, and a writer avatar may fall back to it. UX pass
     // (2026-12-20, issue 4): a save NEVER changes the on/off state. The "Use in
     // editor" switch (toggleBrandVoice) is the only on/off control, so a voice
-    // that is off stays off when saved, and one that is on stays on.
-    updateFields.chosenAt = new Date();
+    // that is off stays off when saved, and one that is on stays on. So a later
+    // save keeps the time of the choice: standInOf reads which voice was used
+    // last from it. (A voice from before chosenAt was chosen when it was made.)
+    if (!brandVoice.chosenAt) {
+      updateFields.chosenAt = (wasChosen(brandVoice.toObject()) && brandVoice.createdAt) || new Date();
+    }
 
     // Written only if the stored copy is still the one checked above: a save
     // from another tab that landed in between gets the same 409. Every save
@@ -1442,14 +1465,14 @@ const saveBrandVoice = async (req, res) => {
     );
     if (!saved) {
       const current = await BrandVoice.findOne({ _id: brandVoice._id, workspace: workspace._id }).lean();
-      if (!current) return res.status(404).json({ error: 'Brand voice not found' });
-      return sendVoiceChanged(res, current);
+      if (!current) return res.status(404).json({ error: 'Voice not found' });
+      return sendVoiceChanged(res, await asListed(current));
     }
     console.log(`[saveBrandVoice] DB save took ${Date.now() - t0}ms`);
     // The full saved voice (name, settings as stored after D7 tidying,
     // imageStyle, active, guide content, updatedAt): the form loads THIS after
     // a save, so a second Save can't resend the old values.
-    res.json({ brandVoice: saved.toObject() });
+    res.json({ brandVoice: await asListed(saved.toObject()) });
   } catch (err) {
     if (err instanceof mongoose.Error.ValidationError) {
       return res.status(400).json({ error: err.message });
@@ -1458,7 +1481,7 @@ const saveBrandVoice = async (req, res) => {
       return res.status(400).json({ error: `Invalid ${err.path || 'id'} format` });
     }
     console.error('saveBrandVoice error:', err.message);
-    res.status(500).json({ error: 'Failed to save brand voice' });
+    res.status(500).json({ error: 'Failed to save this voice' });
   }
 };
 
@@ -1620,7 +1643,7 @@ const testBrandVoice = async (req, res) => {
     } else {
       const brandVoice = await findActiveVoice(workspace._id);
       if (!brandVoice) {
-        return res.status(400).json({ error: 'Save your brand voice settings first' });
+        return res.status(400).json({ error: 'Save your voice settings first' });
       }
       const payload = sessionVoicePayload(brandVoice, null);
       guide = payload.content;
@@ -1868,7 +1891,7 @@ const listAvatars = async (req, res) => {
     res.json({ avatars, limit: allowance.limit, used: allowance.used });
   } catch (err) {
     console.error('listAvatars error:', err.message);
-    res.status(500).json({ error: 'Failed to fetch avatars' });
+    res.status(500).json({ error: 'Failed to load the writers' });
   }
 };
 
@@ -1889,7 +1912,7 @@ const createAvatar = async (req, res) => {
     // Check avatar count against tier limit (per workspace)
     const allowance = await workspaceAllowance(workspace, Avatar, 'maxAvatars');
     if (allowance.limit != null && allowance.used >= allowance.limit) {
-      return sendQuotaExceeded(res, allowance, 'maxAvatars', 'writer avatar');
+      return sendQuotaExceeded(res, allowance, 'maxAvatars', 'writer');
     }
 
     // D7 (name, vocabulary). The avatar inherits the active voice's perspective.
@@ -1925,7 +1948,7 @@ const createAvatar = async (req, res) => {
     const avatar = await Avatar.create(avatarData);
     // D13: two creates at limit - 1 can't both stay.
     if (!(await keptWithinLimit(Avatar, workspace._id, avatar, allowance.limit))) {
-      return sendQuotaExceeded(res, { ...allowance, used: allowance.limit }, 'maxAvatars', 'writer avatar');
+      return sendQuotaExceeded(res, { ...allowance, used: allowance.limit }, 'maxAvatars', 'writer');
     }
 
     // Upload avatar.md to B2 — best-effort. The avatar's markdown already lives
@@ -1960,7 +1983,7 @@ const createAvatar = async (req, res) => {
     }
     if (handleMongooseError(res, err)) return;
     console.error('createAvatar error:', err.message);
-    res.status(500).json({ error: 'Failed to create avatar' });
+    res.status(500).json({ error: 'Failed to create this writer' });
   }
 };
 
@@ -1971,18 +1994,18 @@ const getAvatar = async (req, res) => {
     const workspace = req.workspace;
 
     const { avatarId } = req.params;
-    if (!ensureValidObjectId(res, avatarId, 'avatar id')) return;
+    if (!ensureValidObjectId(res, avatarId, 'writer id')) return;
 
     const avatar = await Avatar.findOne({ _id: avatarId, workspace: workspace._id });
     if (!avatar) {
-      return res.status(404).json({ error: 'Avatar not found' });
+      return res.status(404).json({ error: 'Writer not found' });
     }
 
     res.json({ avatar });
   } catch (err) {
     if (handleMongooseError(res, err)) return;
     console.error('getAvatar error:', err.message);
-    res.status(500).json({ error: 'Failed to fetch avatar' });
+    res.status(500).json({ error: 'Failed to load this writer' });
   }
 };
 
@@ -2064,7 +2087,7 @@ const updateAvatar = async (req, res) => {
     const workspace = req.workspace;
 
     const { avatarId } = req.params;
-    if (!ensureValidObjectId(res, avatarId, 'avatar id')) return;
+    if (!ensureValidObjectId(res, avatarId, 'writer id')) return;
 
     const inputErr = validateAvatarInput(req.body);
     if (inputErr) {
@@ -2079,7 +2102,7 @@ const updateAvatar = async (req, res) => {
     ]);
     const brandVoice = found ? found.voice : null;
     if (!avatar) {
-      return res.status(404).json({ error: 'Avatar not found' });
+      return res.status(404).json({ error: 'Writer not found' });
     }
 
     // Round 3: the two-tabs check (as for voices). A save that names the
@@ -2173,7 +2196,7 @@ const updateAvatar = async (req, res) => {
     );
     if (!saved) {
       const current = await Avatar.findOne({ _id: avatar._id, workspace: workspace._id }).lean();
-      if (!current) return res.status(404).json({ error: 'Avatar not found' });
+      if (!current) return res.status(404).json({ error: 'Writer not found' });
       return sendAvatarChanged(res, current);
     }
 
@@ -2192,7 +2215,7 @@ const updateAvatar = async (req, res) => {
     }
     if (!res.headersSent && handleMongooseError(res, err)) return;
     console.error('updateAvatar error:', err.message);
-    if (!res.headersSent) res.status(500).json({ error: 'Failed to update avatar' });
+    if (!res.headersSent) res.status(500).json({ error: 'Failed to save this writer' });
   }
 };
 
@@ -2212,7 +2235,7 @@ const setAvatarPreviewTopic = async (req, res) => {
     const workspace = req.workspace;
 
     const { avatarId } = req.params;
-    if (!ensureValidObjectId(res, avatarId, 'avatar id')) return;
+    if (!ensureValidObjectId(res, avatarId, 'writer id')) return;
 
     const body = req.body || {};
     const raw = body.previewTopic !== undefined ? body.previewTopic : body.topic;
@@ -2232,7 +2255,7 @@ const setAvatarPreviewTopic = async (req, res) => {
       avatarVoiceOf(workspace._id),
     ]);
     if (!avatar) {
-      return res.status(404).json({ error: 'Avatar not found' });
+      return res.status(404).json({ error: 'Writer not found' });
     }
 
     const changed = (avatar.previewTopicCustom || '') !== topic;
@@ -2251,7 +2274,7 @@ const setAvatarPreviewTopic = async (req, res) => {
       { new: true, runValidators: true },
     );
     if (!saved) {
-      return res.status(404).json({ error: 'Avatar not found' });
+      return res.status(404).json({ error: 'Writer not found' });
     }
 
     res.json({ avatar: saved, previewStatus: plan.status, previewCost: 0 });
@@ -2276,11 +2299,11 @@ const deleteAvatar = async (req, res) => {
     const workspace = req.workspace;
 
     const { avatarId } = req.params;
-    if (!ensureValidObjectId(res, avatarId, 'avatar id')) return;
+    if (!ensureValidObjectId(res, avatarId, 'writer id')) return;
 
     const avatar = await Avatar.findOneAndDelete({ _id: avatarId, workspace: workspace._id });
     if (!avatar) {
-      return res.status(404).json({ error: 'Avatar not found' });
+      return res.status(404).json({ error: 'Writer not found' });
     }
 
     // Clean up ALL B2 files under avatar prefix (fire-and-forget)
@@ -2292,11 +2315,11 @@ const deleteAvatar = async (req, res) => {
       console.error(`[brand-voice] B2 cleanup failed for ${avatarPrefix}:`, err.message)
     );
 
-    res.json({ message: 'Avatar deleted' });
+    res.json({ message: 'Writer deleted' });
   } catch (err) {
     if (handleMongooseError(res, err)) return;
     console.error('deleteAvatar error:', err.message);
-    res.status(500).json({ error: 'Failed to delete avatar' });
+    res.status(500).json({ error: 'Failed to delete this writer' });
   }
 };
 
@@ -2307,11 +2330,11 @@ const toggleAvatar = async (req, res) => {
     const workspace = req.workspace;
 
     const { avatarId } = req.params;
-    if (!ensureValidObjectId(res, avatarId, 'avatar id')) return;
+    if (!ensureValidObjectId(res, avatarId, 'writer id')) return;
 
     const avatar = await Avatar.findOne({ _id: avatarId, workspace: workspace._id });
     if (!avatar) {
-      return res.status(404).json({ error: 'Avatar not found' });
+      return res.status(404).json({ error: 'Writer not found' });
     }
 
     // Tracer fix: the switch sends the state it shows ({ active }), so a stale
@@ -2326,7 +2349,7 @@ const toggleAvatar = async (req, res) => {
   } catch (err) {
     if (handleMongooseError(res, err)) return;
     console.error('toggleAvatar error:', err.message);
-    res.status(500).json({ error: 'Failed to toggle avatar' });
+    res.status(500).json({ error: 'Failed to switch this writer' });
   }
 };
 
@@ -2337,7 +2360,7 @@ const testAvatar = async (req, res) => {
     const workspace = req.workspace;
 
     const { avatarId } = req.params;
-    if (!ensureValidObjectId(res, avatarId, 'avatar id')) return;
+    if (!ensureValidObjectId(res, avatarId, 'writer id')) return;
 
     const input = typeof req.body.input === 'string' ? req.body.input.trim() : '';
     if (!input) {
@@ -2356,7 +2379,7 @@ const testAvatar = async (req, res) => {
     ]);
     const brandVoice = found ? found.voice : null;
     if (!avatar) {
-      return res.status(404).json({ error: 'Avatar not found' });
+      return res.status(404).json({ error: 'Writer not found' });
     }
 
     // C5: draft avatar fields preview the unsaved form, checked like a save
@@ -2407,15 +2430,15 @@ const uploadAvatarFile = async (req, res) => {
     const workspace = req.workspace;
 
     const { avatarId } = req.params;
-    if (!ensureValidObjectId(res, avatarId, 'avatar id')) return;
+    if (!ensureValidObjectId(res, avatarId, 'writer id')) return;
 
     const avatar = await Avatar.findOne({ _id: avatarId, workspace: workspace._id });
     if (!avatar) {
-      return res.status(404).json({ error: 'Avatar not found' });
+      return res.status(404).json({ error: 'Writer not found' });
     }
 
     if (avatar.uploads.length >= 5) {
-      return res.status(400).json({ error: 'Maximum 5 uploads per avatar' });
+      return res.status(400).json({ error: 'Maximum 5 uploads per writer' });
     }
 
     if (!req.file) {
@@ -2537,12 +2560,12 @@ const deleteAvatarUpload = async (req, res) => {
     const workspace = req.workspace;
 
     const { avatarId, uploadId } = req.params;
-    if (!ensureValidObjectId(res, avatarId, 'avatar id')) return;
+    if (!ensureValidObjectId(res, avatarId, 'writer id')) return;
     if (!ensureValidObjectId(res, uploadId, 'upload id')) return;
 
     const avatar = await Avatar.findOne({ _id: avatarId, workspace: workspace._id });
     if (!avatar) {
-      return res.status(404).json({ error: 'Avatar not found' });
+      return res.status(404).json({ error: 'Writer not found' });
     }
 
     const upload = avatar.uploads.id(uploadId);
@@ -2612,11 +2635,11 @@ const uploadAvatarImage = async (req, res) => {
     const workspace = req.workspace;
 
     const { avatarId } = req.params;
-    if (!ensureValidObjectId(res, avatarId, 'avatar id')) return;
+    if (!ensureValidObjectId(res, avatarId, 'writer id')) return;
 
     const avatar = await Avatar.findOne({ _id: avatarId, workspace: workspace._id });
     if (!avatar) {
-      return res.status(404).json({ error: 'Avatar not found' });
+      return res.status(404).json({ error: 'Writer not found' });
     }
 
     if (!req.file) {
@@ -2642,7 +2665,7 @@ const uploadAvatarImage = async (req, res) => {
   } catch (err) {
     if (handleMongooseError(res, err)) return;
     console.error('uploadAvatarImage error:', err.message);
-    res.status(500).json({ error: 'Failed to upload avatar image' });
+    res.status(500).json({ error: 'Failed to upload the picture' });
   }
 };
 
@@ -2653,11 +2676,11 @@ const deleteAvatarImage = async (req, res) => {
     const workspace = req.workspace;
 
     const { avatarId } = req.params;
-    if (!ensureValidObjectId(res, avatarId, 'avatar id')) return;
+    if (!ensureValidObjectId(res, avatarId, 'writer id')) return;
 
     const avatar = await Avatar.findOne({ _id: avatarId, workspace: workspace._id });
     if (!avatar) {
-      return res.status(404).json({ error: 'Avatar not found' });
+      return res.status(404).json({ error: 'Writer not found' });
     }
 
     if (avatar.avatarImage) {
@@ -2672,7 +2695,7 @@ const deleteAvatarImage = async (req, res) => {
   } catch (err) {
     if (handleMongooseError(res, err)) return;
     console.error('deleteAvatarImage error:', err.message);
-    res.status(500).json({ error: 'Failed to delete avatar image' });
+    res.status(500).json({ error: 'Failed to delete the picture' });
   }
 };
 
@@ -2807,15 +2830,15 @@ const importAvatarSample = async (req, res) => {
     const workspace = req.workspace;
 
     const { avatarId } = req.params;
-    if (!ensureValidObjectId(res, avatarId, 'avatar id')) return;
+    if (!ensureValidObjectId(res, avatarId, 'writer id')) return;
 
     const avatar = await Avatar.findOne({ _id: avatarId, workspace: workspace._id });
     if (!avatar) {
-      return res.status(404).json({ error: 'Avatar not found' });
+      return res.status(404).json({ error: 'Writer not found' });
     }
 
     if (avatar.uploads.length >= 5) {
-      return res.status(400).json({ error: 'Maximum 5 uploads per avatar' });
+      return res.status(400).json({ error: 'Maximum 5 uploads per writer' });
     }
 
     // Every error below is in `error`, the field the page reads.
@@ -2914,12 +2937,21 @@ const importAvatarSample = async (req, res) => {
 
 /* ── Brand Voice CRUD (multiple voices per workspace) ─────────────────── */
 
+/** The pro voice in use, as the voice list names it, or null. */
+function proVoiceSummary(entry) {
+  return entry ? { id: `${proVoice.PREFIX}${entry.slug}`, slug: entry.slug, name: entry.name, role: entry.role } : null;
+}
+
 const listBrandVoices = async (req, res) => {
   try {
     const workspace = req.workspace;
-    const voices = await BrandVoice.find({ workspace: workspace._id })
-      .sort({ createdAt: 1 })
-      .lean();
+    const [voices, pro] = await Promise.all([
+      BrandVoice.find({ workspace: workspace._id })
+        .sort({ createdAt: 1 })
+        .lean(),
+      proVoice.workspaceProState(workspace._id),
+    ]);
+    const proInUse = proVoiceSummary(pro.inUse);
 
     // Auto-create default if none exist, so the page has a voice to show. It
     // is off: a voice steers the editor's AI only once someone saves it or
@@ -2951,7 +2983,7 @@ const listBrandVoices = async (req, res) => {
       }));
       if (ensured.created) uploadBuffer(Buffer.from(content, 'utf-8'), 'text/markdown', b2Key).catch(() => {});
       const allowance = await workspaceAllowance(workspace, BrandVoice, 'maxBrandVoices');
-      return res.json({ voices: [ensured.voice], limit: allowance.limit, used: allowance.used });
+      return res.json({ voices: [ensured.voice], proVoice: proInUse, limit: allowance.limit, used: allowance.used });
     }
 
     // An untouched "Default" that the page once created ON is not in use. It
@@ -2962,16 +2994,21 @@ const listBrandVoices = async (req, res) => {
       await Promise.all(dormant.map((v) => switchOffDormantVoice(v)));
       for (const v of dormant) v.active = false;
     }
+    // While a pro voice is in use (proVoice), no custom voice is.
+    if (proInUse) for (const v of voices) v.active = false;
+    // While one is paused (the plan ended), the voice that stands in for it is.
+    const standIn = pro.paused ? standInOf(voices, pro.chosenAt) : null;
+    if (standIn) standIn.active = true;
 
     // Tracer fix: `chosen` (activeBrandVoice.wasChosen) lets the page pick an
     // avatar's fallback voice as the server does (findAvatarVoice).
     for (const v of voices) v.chosen = wasChosen(v);
     // limit (null = unlimited) and used let the page disable "New Voice".
     const allowance = await workspaceAllowance(workspace, BrandVoice, 'maxBrandVoices');
-    res.json({ voices, limit: allowance.limit, used: allowance.used });
+    res.json({ voices, proVoice: proInUse, limit: allowance.limit, used: allowance.used });
   } catch (err) {
     console.error('listBrandVoices error:', err.message);
-    res.status(500).json({ error: 'Failed to list brand voices' });
+    res.status(500).json({ error: 'Failed to load the voices' });
   }
 };
 
@@ -2988,7 +3025,7 @@ const createBrandVoice = async (req, res) => {
     // Check brand voice count against tier limit (per workspace)
     const allowance = await workspaceAllowance(workspace, BrandVoice, 'maxBrandVoices');
     if (allowance.limit != null && allowance.used >= allowance.limit) {
-      return sendQuotaExceeded(res, allowance, 'maxBrandVoices', 'brand voice');
+      return sendQuotaExceeded(res, allowance, 'maxBrandVoices', 'custom voice');
     }
 
     // Plan tier at creation time (no org counts as free).
@@ -3009,7 +3046,7 @@ const createBrandVoice = async (req, res) => {
     });
     // D13: two creates at limit - 1 can't both stay.
     if (!(await keptWithinLimit(BrandVoice, workspace._id, brandVoice, allowance.limit))) {
-      return sendQuotaExceeded(res, { ...allowance, used: allowance.limit }, 'maxBrandVoices', 'brand voice');
+      return sendQuotaExceeded(res, { ...allowance, used: allowance.limit }, 'maxBrandVoices', 'custom voice');
     }
 
     // Upload to B2, best effort: the voice already exists in Mongo, so a failed
@@ -3031,22 +3068,60 @@ const createBrandVoice = async (req, res) => {
     res.status(201).json({ brandVoice });
   } catch (err) {
     console.error('createBrandVoice error:', err.message);
-    res.status(500).json({ error: 'Failed to create brand voice' });
+    res.status(500).json({ error: 'Failed to create this voice' });
   }
 };
 
 /** "Sales (copy)", or "Sales (copy 2)" when that name is taken; within 60 characters. */
-function copyName(name, taken) {
-  const base = String(name || 'Brand voice').replace(/\s+/g, ' ').trim();
+function copyName(name, taken, suffixOf = (i) => (i === 1 ? ' (copy)' : ` (copy ${i})`)) {
+  const base = String(name || 'Voice').replace(/\s+/g, ' ').trim();
   const keys = new Set(taken.map((n) => String(n).toLowerCase()));
+  const nameWith = (suffix) => `${[...base].slice(0, NAME_MAX_CHARS - [...suffix].length).join('').trim()}${suffix}`;
   for (let i = 1; i < 100; i += 1) {
-    const suffix = i === 1 ? ' (copy)' : ` (copy ${i})`;
-    const room = NAME_MAX_CHARS - [...suffix].length;
-    const head = [...base].slice(0, room).join('').trim();
-    const candidate = `${head}${suffix}`;
+    const candidate = nameWith(suffixOf(i));
     if (!keys.has(candidate.toLowerCase())) return candidate;
   }
-  return `${[...base].slice(0, NAME_MAX_CHARS - 7).join('')} (copy)`;
+  return nameWith(suffixOf(1));
+}
+
+/** A pro voice's copy: "Ann Example copy", then "Ann Example copy 2". */
+const proCopySuffix = (i) => (i === 1 ? ' copy' : ` copy ${i}`);
+
+/**
+ * Store a copy (of a custom or a pro voice) as a new custom voice: switched
+ * off and unchosen, like a New Voice. Answers 403 QUOTA_EXCEEDED itself when
+ * the workspace is at its plan limit, and returns null then.
+ */
+async function storeCopy(req, res, allowance, { name, settings, imageStyle = '' }) {
+  const { workspace } = req;
+  const content = generateBrandVoiceMarkdown(settings);
+  const copy = await BrandVoice.create({
+    workspace: workspace._id,
+    createdBy: req.user.userId,
+    name,
+    active: false,
+    settings,
+    imageStyle,
+    content,
+    filename: 'brand_voice.md',
+    createdOnPlan: (allowance.tier || 'free') === 'free' ? 'free' : 'paid',
+  });
+  // D13: a second copy made at the same moment can't take the workspace past its limit.
+  if (!(await keptWithinLimit(BrandVoice, workspace._id, copy, allowance.limit))) {
+    sendQuotaExceeded(res, { ...allowance, used: allowance.limit }, 'maxBrandVoices', 'custom voice');
+    return null;
+  }
+
+  // B2 archival copy, best effort (as createBrandVoice).
+  const b2Key = `brand-voice/${workspace._id}/bv-${copy._id}.md`;
+  try {
+    await uploadBuffer(Buffer.from(content, 'utf-8'), 'text/markdown', b2Key);
+    copy.b2Key = b2Key;
+    await copy.save();
+  } catch (uploadErr) {
+    console.warn('[copyBrandVoice] B2 upload failed (voice still created):', uploadErr.message);
+  }
+  return copy.toObject();
 }
 
 /**
@@ -3068,16 +3143,16 @@ const duplicateBrandVoice = async (req, res) => {
     const workspace = req.workspace;
     const { brandVoiceId } = req.params;
     if (!mongoose.Types.ObjectId.isValid(brandVoiceId)) {
-      return res.status(400).json({ error: 'Invalid brand voice id' });
+      return res.status(400).json({ error: 'Invalid voice id' });
     }
     const source = await BrandVoice.findOne({ _id: brandVoiceId, workspace: workspace._id }).lean();
     if (!source) {
-      return res.status(404).json({ error: 'Brand voice not found' });
+      return res.status(404).json({ error: 'Voice not found' });
     }
 
     const allowance = await workspaceAllowance(workspace, BrandVoice, 'maxBrandVoices');
     if (allowance.limit != null && allowance.used >= allowance.limit) {
-      return sendQuotaExceeded(res, allowance, 'maxBrandVoices', 'brand voice');
+      return sendQuotaExceeded(res, allowance, 'maxBrandVoices', 'custom voice');
     }
 
     // The source's settings as the editor's AI reads them, then tidied the
@@ -3090,41 +3165,19 @@ const duplicateBrandVoice = async (req, res) => {
         error: 'This voice can\'t be copied as it is. Open it, fix its word lists and save it. Then copy it.',
       });
     }
-    const { settings } = normalized;
     const names = (await BrandVoice.find({ workspace: workspace._id }).select('name').lean()).map((v) => v.name);
-    const content = generateBrandVoiceMarkdown(settings);
-
-    const copy = await BrandVoice.create({
-      workspace: workspace._id,
-      createdBy: req.user.userId,
+    const copy = await storeCopy(req, res, allowance, {
       name: copyName(source.name, names),
-      active: false,
-      settings,
+      settings: normalized.settings,
       imageStyle: typeof source.imageStyle === 'string' ? source.imageStyle : '',
-      content,
-      filename: 'brand_voice.md',
-      createdOnPlan: (allowance.tier || 'free') === 'free' ? 'free' : 'paid',
     });
-    // D13: a second copy made at the same moment can't take the workspace past its limit.
-    if (!(await keptWithinLimit(BrandVoice, workspace._id, copy, allowance.limit))) {
-      return sendQuotaExceeded(res, { ...allowance, used: allowance.limit }, 'maxBrandVoices', 'brand voice');
-    }
+    if (!copy) return;
 
-    // B2 archival copy, best effort (as createBrandVoice).
-    const b2Key = `brand-voice/${workspace._id}/bv-${copy._id}.md`;
-    try {
-      await uploadBuffer(Buffer.from(content, 'utf-8'), 'text/markdown', b2Key);
-      copy.b2Key = b2Key;
-      await copy.save();
-    } catch (uploadErr) {
-      console.warn('[duplicateBrandVoice] B2 upload failed (voice still created):', uploadErr.message);
-    }
-
-    res.status(201).json({ brandVoice: copy.toObject(), leftOut });
+    res.status(201).json({ brandVoice: copy, leftOut });
   } catch (err) {
     if (handleMongooseError(res, err)) return;
     console.error('duplicateBrandVoice error:', err.message);
-    res.status(500).json({ error: 'Failed to duplicate brand voice' });
+    res.status(500).json({ error: 'Failed to duplicate this voice' });
   }
 };
 
@@ -3134,22 +3187,27 @@ const deleteBrandVoice = async (req, res) => {
     const { brandVoiceId } = req.params;
 
     if (!mongoose.Types.ObjectId.isValid(brandVoiceId)) {
-      return res.status(400).json({ error: 'Invalid brand voice id' });
+      return res.status(400).json({ error: 'Invalid voice id' });
     }
 
     const bv = await BrandVoice.findOne({ _id: brandVoiceId, workspace: workspace._id });
     if (!bv) {
-      return res.status(404).json({ error: 'Brand voice not found' });
+      return res.status(404).json({ error: 'Voice not found' });
     }
 
     // Prevent deleting the last brand voice
     const count = await BrandVoice.countDocuments({ workspace: workspace._id });
     if (count <= 1) {
-      return res.status(400).json({ error: 'Cannot delete the last brand voice' });
+      return res.status(400).json({ error: 'You cannot delete your last voice' });
     }
 
-    // A dormant Default (an untouched "Default" created on) was not in use.
-    const wasActive = bv.active && !isDormantDefault(bv.toObject());
+    // A dormant Default (an untouched "Default" created on) was not in use,
+    // and no custom voice is while a pro voice is.
+    const wasActive = bv.active && !isDormantDefault(bv.toObject())
+      && !(await proVoice.findProVoiceInUse(workspace._id));
+    // Or it stood in for a paused pro voice (nothing is stored for that).
+    const standIn = bv.active ? null : await findStandIn(workspace._id);
+    const stoodIn = !!standIn && String(standIn._id) === String(bv._id);
     const stored = bv.toObject();
     await bv.deleteOne();
 
@@ -3159,7 +3217,7 @@ const deleteBrandVoice = async (req, res) => {
     // and refused as the last voice.
     if ((await BrandVoice.countDocuments({ workspace: workspace._id })) === 0) {
       await BrandVoice.collection.insertOne(stored);
-      return res.status(400).json({ error: 'Cannot delete the last brand voice' });
+      return res.status(400).json({ error: 'You cannot delete your last voice' });
     }
 
     // Clean up B2
@@ -3188,22 +3246,38 @@ const deleteBrandVoice = async (req, res) => {
           .select('_id name active chosenAt settings imageStyle')
           .lean();
         const inUse = (others || []).find((v) => !isDormantDefault(v));
+        // (The turn: someone may have switched this very voice on just now.)
+        const stepBack = () => BrandVoice.updateOne(
+          { _id: next._id, workspace: workspace._id, turn: next.turn ?? null }, { $set: { active: false } },
+        );
         if (inUse) {
-          await BrandVoice.updateOne({ _id: next._id, workspace: workspace._id }, { $set: { active: false } });
+          await stepBack();
           takesOver = { _id: String(inUse._id), name: inUse.name };
+        } else {
+          // The same for a pro voice someone turned on meanwhile.
+          const pro = await proVoice.findProVoiceInUse(workspace._id);
+          if (pro) {
+            await stepBack();
+            takesOver = { _id: pro._id, name: pro.name };
+          }
         }
       }
     }
 
+    if (stoodIn) {
+      const next = await findActiveVoice(workspace._id);
+      if (next) takesOver = { _id: String(next._id), name: next.name };
+    }
+
     // wasActive and activeVoice let the page say what happened: which voice
     // the editor's AI uses now (activeVoice), or none.
-    res.json({ success: true, wasActive, activeVoice: takesOver });
+    res.json({ success: true, wasActive: wasActive || stoodIn, activeVoice: takesOver });
   } catch (err) {
     if (err instanceof mongoose.Error.CastError) {
       return res.status(400).json({ error: `Invalid ${err.path || 'id'} format` });
     }
     console.error('deleteBrandVoice error:', err.message);
-    res.status(500).json({ error: 'Failed to delete brand voice' });
+    res.status(500).json({ error: 'Failed to delete this voice' });
   }
 };
 
@@ -3214,6 +3288,7 @@ const deleteBrandVoice = async (req, res) => {
  * only this voice goes off, so the editor's AI uses no voice until one is
  * turned on, and switchedOffAt keeps a later save from turning it on again.
  * Answers { brandVoice, activeVoiceId } (null when no voice is in use).
+ * A custom voice that goes on ends the pro voice in use (services/proVoice).
  */
 const toggleBrandVoice = async (req, res) => {
   try {
@@ -3221,7 +3296,7 @@ const toggleBrandVoice = async (req, res) => {
     const { brandVoiceId } = req.params;
 
     if (!mongoose.Types.ObjectId.isValid(brandVoiceId)) {
-      return res.status(400).json({ error: 'Invalid brand voice id' });
+      return res.status(400).json({ error: 'Invalid voice id' });
     }
     const wanted = req.body && req.body.active !== undefined ? req.body.active : true;
     if (typeof wanted !== 'boolean') {
@@ -3230,7 +3305,7 @@ const toggleBrandVoice = async (req, res) => {
 
     const bv = await BrandVoice.findOne({ _id: brandVoiceId, workspace: workspace._id });
     if (!bv) {
-      return res.status(404).json({ error: 'Brand voice not found' });
+      return res.status(404).json({ error: 'Voice not found' });
     }
 
     if (!wanted) {
@@ -3242,46 +3317,127 @@ const toggleBrandVoice = async (req, res) => {
       return res.json({ brandVoice: bv.toObject(), activeVoiceId: inUse ? String(inUse._id) : null });
     }
 
-    // Deactivate all others in the workspace, activate this one
-    await BrandVoice.updateMany(
-      { workspace: workspace._id, _id: { $ne: bv._id } },
-      { $set: { active: false } }
-    );
-    bv.active = true;
-    // Written even when it reads as on: a dormant Default may have been
-    // switched off since it was loaded.
-    bv.markModified('active');
-    // Turning a voice on is a choice: it is never switched off as dormant.
-    const chosenAt = new Date();
-    bv.chosenAt = chosenAt;
-    bv.switchedOffAt = null;
-    await bv.save();
-    // Round 3 trace (D13): a first save of another voice (which turns itself
-    // on when none is) can land between the sweep above and this write.
-    // Sweep again: every other voice that is on and was not chosen after
-    // this one goes off. A later switch of another voice wins, so two
-    // switches at once still leave one voice on.
-    await BrandVoice.updateMany(
-      {
-        workspace: workspace._id,
-        _id: { $ne: bv._id },
-        active: true,
-        $or: [{ chosenAt: null }, { chosenAt: { $lte: chosenAt } }],
-      },
-      { $set: { active: false } },
-    );
-
-    res.json({ brandVoice: bv.toObject(), activeVoiceId: String(bv._id) });
+    // This voice on, every other one and the pro voice off. Two switches at
+    // the same moment leave exactly one voice on (services/proVoice).
+    const on = await proVoice.switchOnCustom(workspace._id, bv._id);
+    if (!on) return res.status(404).json({ error: 'Voice not found' });
+    // Read back: someone may have switched another voice on after this press.
+    const inUse = await findActiveVoice(workspace._id);
+    res.json({ brandVoice: on.toObject(), activeVoiceId: inUse ? String(inUse._id) : null });
   } catch (err) {
     if (err instanceof mongoose.Error.CastError) {
       return res.status(400).json({ error: `Invalid ${err.path || 'id'} format` });
     }
     console.error('toggleBrandVoice error:', err.message);
-    res.status(500).json({ error: 'Failed to toggle brand voice' });
+    res.status(500).json({ error: 'Failed to switch this voice' });
+  }
+};
+
+/* ── Pro voices (Custom Voice, Dec 2026) ──────────────────────────────── */
+
+function sendProVoicesLocked(res) {
+  return res.status(403).json({ error: proVoice.LOCKED_MESSAGE, message: proVoice.LOCKED_MESSAGE, code: proVoice.LOCKED_CODE });
+}
+
+function sendProVoiceNotFound(res) {
+  return res.status(404).json({ error: 'That pro voice does not exist.', code: 'PRO_VOICE_NOT_FOUND' });
+}
+
+/**
+ * GET …/brand-voice/pro-voices: every pro voice (without its writing guide),
+ * also for a Free workspace, which shows them locked. Answers { entitled,
+ * inUse, paused, voices }: inUse is the slug of the one in use, paused the
+ * slug of the one chosen before the plan ended (it does not apply now).
+ */
+const listProVoices = async (req, res) => {
+  try {
+    const state = await proVoice.workspaceProState(req.workspace._id);
+    return res.json({
+      entitled: state.entitled,
+      inUse: state.inUse ? state.inUse.slug : null,
+      paused: state.paused ? state.paused.slug : null,
+      voices: proCatalogue.list().map(proCatalogue.publicView),
+    });
+  } catch (err) {
+    console.error('listProVoices error:', err.message);
+    return res.status(500).json({ error: 'Could not load the pro voices. Try again.' });
+  }
+};
+
+/**
+ * PATCH …/brand-voice/pro-voices/:slug/toggle with { active: true | false }
+ * (no body means on, as for a custom voice). On: this voice goes into use and
+ * every other one goes off. Off: only this one goes off. Free of credits, and
+ * it never counts against the voice limit. Answers { inUse, activeVoiceId }:
+ * the pro voice in use now, and the voice in use of any kind.
+ */
+const toggleProVoice = async (req, res) => {
+  try {
+    const { workspace } = req;
+    const entry = proCatalogue.get(req.params.slug);
+    if (!entry) return sendProVoiceNotFound(res);
+    const wanted = req.body && req.body.active !== undefined ? req.body.active : true;
+    if (typeof wanted !== 'boolean') {
+      return res.status(400).json({ error: 'active must be true or false.' });
+    }
+    if (!(await proVoice.orgEntitled(workspace.organizationId))) return sendProVoicesLocked(res);
+
+    if (wanted) await proVoice.switchOn(workspace._id, entry, req.user.userId);
+    else await proVoice.switchOff(workspace._id, entry.slug);
+
+    // Read back: someone may have switched another voice on at the same moment.
+    const inUse = await findActiveVoice(workspace._id);
+    return res.json({
+      inUse: inUse && inUse.pro === true ? inUse.slug : null,
+      activeVoiceId: inUse ? String(inUse._id) : null,
+    });
+  } catch (err) {
+    console.error('toggleProVoice error:', err.message);
+    return res.status(500).json({ error: 'Could not switch the voice. Try again.' });
+  }
+};
+
+/**
+ * POST …/brand-voice/pro-voices/:slug/copy: an editable custom voice with the
+ * pro voice's settings and word lists, named "<Name> copy", switched off. It
+ * counts against the plan's voice limit like any custom voice. The written
+ * guide stays with the pro voice: a custom voice is what its form shows, and a
+ * hidden guide would overrule what the user changes there.
+ */
+const copyProVoice = async (req, res) => {
+  try {
+    const { workspace } = req;
+    const entry = proCatalogue.get(req.params.slug);
+    if (!entry) return sendProVoiceNotFound(res);
+    if (!(await proVoice.orgEntitled(workspace.organizationId))) return sendProVoicesLocked(res);
+
+    const allowance = await workspaceAllowance(workspace, BrandVoice, 'maxBrandVoices');
+    if (allowance.limit != null && allowance.used >= allowance.limit) {
+      return sendQuotaExceeded(res, allowance, 'maxBrandVoices', 'custom voice');
+    }
+    // Checked like a save, so the copy can be opened and saved as it is.
+    const { settings } = cleanVoiceSettings(entry.settings);
+    const normalized = normalizeVoiceSettings({}, settings);
+    if (normalized.error) throw new Error(`pro voice ${entry.slug} has settings a save refuses: ${normalized.error}`);
+
+    const names = (await BrandVoice.find({ workspace: workspace._id }).select('name').lean()).map((v) => v.name);
+    const copy = await storeCopy(req, res, allowance, {
+      name: copyName(entry.name, names, proCopySuffix),
+      settings: normalized.settings,
+    });
+    if (!copy) return;
+    return res.status(201).json({ brandVoice: copy });
+  } catch (err) {
+    if (handleMongooseError(res, err)) return;
+    console.error('copyProVoice error:', err.message);
+    return res.status(500).json({ error: 'Could not copy this voice. Try again.' });
   }
 };
 
 module.exports = {
+  listProVoices,
+  toggleProVoice,
+  copyProVoice,
   getBrandVoice,
   saveBrandVoice,
   testBrandVoice,
@@ -3314,7 +3470,7 @@ module.exports = {
     revisionConflict, revisionFilter, copyName, buildTestSystemPrompt, buildPreviewSystemPrompt,
     humorRule, lengthRule, rulesFromSettings, checkAndRepair,
     // Round 3 trace.
-    wordListRules, sharedVoiceRules, keptWithinLimit, planAvatarPreviews, generateAvatarPreviews,
+    wordListRules, sharedVoiceRules, normalizeVoiceSettings, keptWithinLimit, planAvatarPreviews, generateAvatarPreviews,
     // Round 4.
     draftFetches, DRAFT_FETCH_LIMIT, buildFixPrompt, isInstruction, clientTextOf,
   },

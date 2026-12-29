@@ -1,0 +1,13 @@
+{
+  "range": { "from": "2026-12-02T00:00:00.000Z", "to": "2026-12-29T23:59:59.999Z", "days": 28 },
+  "previous": { "from": "2026-11-04T00:00:00.000Z", "to": "2026-12-01T23:59:59.999Z", "days": 28 },
+  "meta": { "generatedAt": "2026-12-29T10:15:00.000Z", "rolledUpTo": null, "trackingOn": true, "paymentsLive": true, "firstBrowserDay": null },
+  "every": "day",
+  "page": "/pricing",
+  "peopleFrom": "2026-12-02T00:00:00.000Z",
+  "stats": { "views": 0, "people": 0, "clicks": 0, "activeSeconds": null, "scrollShare": null, "previousViews": 0 },
+  "total": 0,
+  "rows": [],
+  "clicked": [],
+  "forms": []
+}

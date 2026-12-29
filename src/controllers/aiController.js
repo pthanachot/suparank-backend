@@ -2027,7 +2027,7 @@ async function setupSession(content, { avatarId, reuseSession, secondary, memory
 // The lead sentence of the editor's live line (EditorChatBar). Round 4
 // verify (N7): no charge sentence, as for every typed-run row (p9 Y5): the
 // next run replays this row as the model's own words.
-const VOICE_REVERTED_LINE = "The AI's draft broke the brand voice and could not be fixed, so the article was left as it was.";
+const VOICE_REVERTED_LINE = "The AI's draft broke the voice rules, so the article was left as it was.";
 
 // SSE event shapes for a context-file-system (CFS) failure (QA N5/B34).
 // chat / agent (degraded run continues):

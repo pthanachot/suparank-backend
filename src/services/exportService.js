@@ -9,6 +9,8 @@
  *   ai-tracker/<name>-<id>/{tracker,prompts,scans}.json
  *   reports/<period>.json
  *   report-designs/<name>-<id>.json      — Report Builder layouts
+ *   client-dashboards/<name>-<id>.json   — Client Dashboard pages, each with its
+ *                                            link's settings (no address, no password)
  *   monthly-email.json                   — monthly report email schedule, sends, unsubscribes
  *   keyword-research.json
  *   brand-voices.json
@@ -52,6 +54,9 @@ const AiThread = require('../models/AiThread');
 const AiThreadMessage = require('../models/AiThreadMessage');
 const ReportSnapshot = require('../models/ReportSnapshot');
 const ReportDesign = require('../models/ReportDesign');
+const ClientDashboard = require('../models/ClientDashboard');
+const DashboardShare = require('../models/DashboardShare');
+const dashboardMailSettings = require('./dashboards/mail/settings');
 const KeywordResearchHistory = require('../models/KeywordResearchHistory');
 const AiSearchClusterRun = require('../models/AiSearchClusterRun');
 const BrandVoice = require('../models/BrandVoice');
@@ -61,6 +66,7 @@ const AgencyPlan = require('../models/AgencyPlan');
 const ClientSubscription = require('../models/ClientSubscription');
 const OrgReportTemplate = require('../models/OrgReportTemplate');
 const Avatar = require('../models/Avatar');
+const proVoices = require('../config/proVoices');
 const AiTrackerCompetitor = require('../models/AiTrackerCompetitor');
 const Site = require('../models/Site');
 const Sitemap = require('../models/Sitemap');
@@ -376,7 +382,7 @@ async function emitWorkspace(workspaceId, prefix, opts, emit) {
   const p = prefix || '';
 
   const workspace = await Workspace.findById(workspaceId)
-    .select('workspaceNumber name organizationId color createdAt')
+    .select('workspaceNumber name organizationId color createdAt proVoice')
     .lean();
   if (!workspace) return false;
 
@@ -491,6 +497,25 @@ async function emitWorkspace(workspaceId, prefix, opts, emit) {
     await emit(`${p}report-designs/${slugify(d.name)}-${d._id}.json`, json(d));
   }
 
+  // ── client dashboards. The link's address opens the page without an account
+  // and its password is a secret, so only its settings and counters go along.
+  const [dashboards, dashboardShares, dashboardMail] = await Promise.all([
+    _optional('client dashboards', readErrors, () =>
+      ClientDashboard.find({ workspaceId, deletedAt: null }).select('-deletedAt -purgeAt -deletedShareIds -lastSave -__v').lean()),
+    _optional('client dashboard links', readErrors, () =>
+      DashboardShare.find({ workspaceId }).select('-tokenHash -tokenEnc -passwordHash -__v').lean()),
+    // Outside addresses as in monthly-email.json below.
+    _optional('client dashboard emails', readErrors, () =>
+      dashboardMailSettings.exportMail(workspaceId, { fullEmails: opts.orgExport === true })),
+  ]);
+  for (const d of dashboards) {
+    await emit(`${p}client-dashboards/${slugify(d.name)}-${d._id}.json`, json({
+      ...d,
+      links: dashboardShares.filter((s) => String(s.dashboardId) === String(d._id)),
+      email: dashboardMail[String(d._id)] || null,
+    }));
+  }
+
   // ── monthly report email (Report Builder v2): schedule, sends, unsubscribes.
   // Outside addresses are masked except in the org export (owner/full admin).
   const monthlyEmail = await reportEmailService.exportMonthlyEmail(workspaceId, { fullEmails: opts.orgExport === true });
@@ -557,10 +582,14 @@ async function emitWorkspace(workspaceId, prefix, opts, emit) {
   }
 
   // ── manifest ──
+  const proVoice = workspace.proVoice ? proVoices.get(workspace.proVoice.slug) : null;
   await emit(`${p}manifest.json`, json({
     generatedBy: GENERATED_BY,
     exportedAt: new Date().toISOString(),
     workspace: { id: String(workspace._id), number: workspace.workspaceNumber, name: workspace.name },
+    // Custom Voice (Dec 2026): a pro voice is no record of the workspace, so
+    // brand-voices.json cannot hold the choice.
+    ...(proVoice && { proVoice: { id: `pro:${proVoice.slug}`, name: proVoice.name, chosenAt: workspace.proVoice.chosenAt } }),
     counts: {
       content: contents.length,
       // P5 review: locked bodies are withheld by design in the workspace
@@ -571,6 +600,7 @@ async function emitWorkspace(workspaceId, prefix, opts, emit) {
       conversations: threads.filter((t) => t.messageCount).length,
       reports: reportCount,
       reportDesigns: reportDesigns.length,
+      clientDashboards: dashboards.length,
       keywordSearches: keywords.length,
       brandVoices: brandVoices.length,
       avatars: avatars.length,

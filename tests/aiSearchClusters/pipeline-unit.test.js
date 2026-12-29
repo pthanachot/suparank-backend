@@ -1281,7 +1281,7 @@ describe('deriveRunView', () => {
     const view = deriveRunView(run);
     assert.deepEqual(Object.keys(view).sort(), [
       'aiCheck', 'brandCitedClusters', 'brandDomain', 'checkEngines', 'checkedClusters', 'children', 'clusterCount', 'clusters', 'countryCode', 'countryName',
-      'createdAt', 'credits', 'engine', 'error', 'finishedAt', 'id', 'inputs', 'keywordCount', 'mode', 'moreCount', 'parent', 'parentClusterId', 'parentRunId',
+      'createdAt', 'credits', 'engine', 'error', 'finishedAt', 'id', 'inputs', 'keywordCount', 'mapKeywordCount', 'mode', 'moreCount', 'parent', 'parentClusterId', 'parentRunId',
       'progress', 'promptCount', 'stage', 'status', 'summary', 'topDomains', 'topic', 'userPrompts',
     ]);
     assert.deepEqual(view.checkEngines, ['chatgpt'], 'a v3 run with aiCheck reads as checkEngines [chatgpt]');
@@ -1426,8 +1426,22 @@ describe('summarizeRun', () => {
     assert.deepEqual(s, {
       id: '6765a1b2c3d4e5f6a7b8c9d0', topic: 't', countryCode: 'TH', countryName: 'Thailand', status: 'done', stage: 'done',
       createdAt: '2026-12-01T00:00:00.000Z', finishedAt: null,
-      clusterCount: 3, promptCount: 6, keywordCount: 0, brandCitedClusters: 1, checkedClusters: 2, mode: 'new', parentRunId: null, parentClusterId: null,
+      clusterCount: 3, promptCount: 6, keywordCount: 0, mapKeywordCount: 3, brandCitedClusters: 1, checkedClusters: 2, mode: 'new', parentRunId: null, parentClusterId: null,
     });
+  });
+
+  it('counts every hexagon of the map once: main, Google and AI keywords, whatever their case and spaces', () => {
+    const word = (keyword, source = 'google') => ({ keyword, volume: 10, difficulty: 5, intent: 'informational', isQuestion: false, source });
+    const s = summarizeRun({
+      _id: '6765a1b2c3d4e5f6a7b8c9d0', topic: 't', status: 'done',
+      clusters: [
+        storedCluster('c1', { keyword: 'crm', keywords: [word('CRM'), word('what is  a crm', 'question'), word('crm for a bakery', 'ai')] }),
+        // An older run: the main keyword is not in its list, and one keyword stands in two pages.
+        storedCluster('c2', { keyword: 'รองเท้าวิ่ง', keywords: [word('What is a CRM'), word('best "crm" 🚀')] }),
+      ],
+    });
+    assert.equal(s.keywordCount, 4, 'Google keywords only, as before');
+    assert.equal(s.mapKeywordCount, 5);
   });
 });
 

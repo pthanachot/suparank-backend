@@ -3,7 +3,8 @@
  *
  *   rangeInfo(range, now)        7d / 28d / 90d ending TODAY (UTC, today
  *                                included) and the previous range of the same
- *                                length
+ *                                length; or { start, end } with own days
+ *                                (Client Dashboard, never from a request here)
  *   overview(site, opts)         OverviewResponse
  *   pages(site, query)           PagesResponse (one per-path scan of the site
  *                                and range, cached 60 s; filters, sorts and
@@ -117,8 +118,31 @@ function parseRange(raw, fallback = '28d') {
   return raw;
 }
 
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const isDay = (v) => typeof v === 'string' && DAY_RE.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00.000Z`));
+
+/**
+ * The same shape for chosen days, both included. `prevStart` / `prevEnd` name
+ * another range to compare with (last year); without them it is the same
+ * number of days just before.
+ */
+function customRangeInfo({ start, end, prevStart, prevEnd }) {
+  if (!isDay(start) || !isDay(end) || start > end) throw new AivError(400, 'AIV_BAD_RANGE', 'Choose a first and a last day.');
+  const length = Math.round((Date.parse(end) - Date.parse(start)) / DAY_MS) + 1;
+  const days = [];
+  for (let i = 0; i < length; i++) days.push(addDays(start, i));
+  const own = isDay(prevStart) && isDay(prevEnd) && prevStart <= prevEnd;
+  const before = addDays(start, -1);
+  return {
+    range: 'custom', start, end, days,
+    prevStart: own ? prevStart : addDays(before, -(length - 1)),
+    prevEnd: own ? prevEnd : before,
+  };
+}
+
 /** RangeInfo of FE lib/types.ts. Days are UTC; the range ends today and includes it. */
 function rangeInfo(range, now = new Date()) {
+  if (range && typeof range === 'object') return customRangeInfo(range);
   const length = RANGE_DAYS[range];
   if (!length) throw new AivError(400, 'AIV_BAD_RANGE', 'Choose a range of 7d, 28d or 90d.');
   const end = dayOf(now);
@@ -946,6 +970,10 @@ module.exports = {
   comparability,
   overview,
   parsePagesQuery,
+  // Client Dashboard (services/dashboardData): the cached per-path scan and
+  // the counts of read pages, so its numbers are the AI Visits page's own.
+  pathRows,
+  pageFacts,
   pages,
   pagesCsv,
   escapeCsvField,

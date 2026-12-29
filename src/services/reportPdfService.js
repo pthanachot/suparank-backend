@@ -71,6 +71,10 @@ const IMAGE_TYPE_RE = /^image\/[a-z0-9][a-z0-9.+-]*$/;
 // way, so the body's first bytes decide (sniffImageType). Never SVG: Chrome
 // needs image/svg+xml for it.
 const UNTYPED_IMAGE_TYPES = new Set(['', 'application/octet-stream', 'binary/octet-stream']);
+// A picture of one page takes a second or two. Chrome itself waits three
+// minutes before it gives up, and holds the render's slot for all of them.
+const limits = { screenshotMs: 30 * 1000, closeMs: 5 * 1000 };
+const PNG_FAILED_MESSAGE = 'The picture could not be made. Try again, or download the SVG.';
 const PDF_TIMEOUT_MESSAGE = 'The PDF took too long to render. Try again in a minute.';
 
 // Concurrency cap: each generatePdf spawns a full Chromium. Without a cap a
@@ -149,6 +153,38 @@ function _timeoutError(cause) {
   const err = new Error(PDF_TIMEOUT_MESSAGE, { cause });
   err.status = 504;
   return err;
+}
+
+/** The picture did not come: too slow, or Chrome's own refusal to take it. */
+function _pictureError(cause) {
+  const err = new Error(PNG_FAILED_MESSAGE, { cause });
+  err.status = 504;
+  err.code = 'png_failed';
+  return err;
+}
+
+/** `promise`, or a rejection after `ms`. A late answer is dropped. */
+function _within(promise, ms, what) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} took longer than ${ms} ms`)), ms);
+  });
+  promise.catch(() => {});
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+/** Closes Chrome; one that does not answer is ended, so it holds no slot. */
+async function _closeBrowser(browser) {
+  try {
+    await _within(browser.close(), limits.closeMs, 'browser close');
+  } catch (err) {
+    console.error('[reportPdf] browser close failed:', err.message);
+    try {
+      browser.process?.()?.kill('SIGKILL');
+    } catch {
+      /* already gone */
+    }
+  }
 }
 
 // ─── Request interception (review fix) ──────────────────────────
@@ -544,8 +580,8 @@ async function generatePdf(reportId, { designId = null, frozen = null } = {}) {
  * pages, the nth `.rb-print-page` (the print leaves out pages with no data
  * this month, and the editor's Export menu counts the same way with
  * emptiness.visiblePageIndexes on the same month). Past the last printed
- * page: 404 page_not_found. Same errors, cap and cleanup as generatePdf
- * otherwise.
+ * page: 404 page_not_found. A picture that does not come within 30 seconds:
+ * 504 png_failed. Same errors, cap and cleanup as generatePdf otherwise.
  */
 async function generatePng(reportId, { designId, pageNumber = 1 } = {}) {
   if (!designId) {
@@ -755,8 +791,12 @@ async function _generatePdf({ mint, format = null, png = null, path = (token) =>
       const boxes = await page.$$('.rb-print-page');
       const box = boxes[png.pageNumber - 1];
       if (!box) throw pageNotFoundError();
-      const shot = await box.screenshot({ type: 'png', omitBackground: false });
-      return Buffer.from(shot);
+      try {
+        return Buffer.from(await _within(box.screenshot({ type: 'png', omitBackground: false }), limits.screenshotMs, 'the picture'));
+      } catch (err) {
+        console.warn('[reportPdf] no picture:', err.message);
+        throw _pictureError(err);
+      }
     }
 
     // A design sizes its own pages through @page CSS (Chrome's A4 is
@@ -770,13 +810,7 @@ async function _generatePdf({ mint, format = null, png = null, path = (token) =>
     // page is gone) and nothing is left holding a socket.
     renderAbort.abort();
     images.close();
-    if (browser) {
-      try {
-        await browser.close();
-      } catch (err) {
-        console.error('[reportPdf] browser close failed:', err.message);
-      }
-    }
+    if (browser) await _closeBrowser(browser);
     // Best-effort: the TTL index is the backstop if this delete fails
     if (share) {
       try {
@@ -812,4 +846,7 @@ module.exports = {
   EXTERNAL_IMAGE_MAX_REDIRECTS,
   MAX_EXTERNAL_IMAGES,
   PDF_TIMEOUT_MESSAGE,
+  PNG_FAILED_MESSAGE,
+  // Test seam: tests shorten the waits, the app never does.
+  _limits: limits,
 };

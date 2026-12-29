@@ -162,6 +162,53 @@ describe('trackContentKeyword', () => {
     assert.equal(r.body.tracking.trackedTrackerId, 't1');
   });
 
+  // Follow-ups can be the raw searches of an AI engine: what gets tracked is a
+  // person's question first, whichever conversation it stands in.
+  const FOLLOW_UP_CASES = [
+    ['health: questions of a later conversation beat raw searches', 'plantar fasciitis',
+      [['plantar fasciitis night splint evidence', 'plantar fasciitis recovery time weeks'], ['How long does plantar fasciitis last?', 'Can I run with plantar fasciitis?']],
+      ['How long does plantar fasciitis last?', 'Can I run with plantar fasciitis?']],
+    ['finance: a question mark beats a question word, which beats a raw search', 'home equity loan',
+      [['home equity loan rates 2026', 'how much equity do you need', 'What credit score do I need?']],
+      ['What credit score do I need?', 'how much equity do you need']],
+    ['home services: one question, then the first raw search fills up', 'gutter cleaning',
+      [['gutter cleaning cost per foot', 'gutter guard types'], ['Is gutter cleaning worth it?']],
+      ['Is gutter cleaning worth it?', 'gutter cleaning cost per foot']],
+    ['no question at all: raw searches in their order, as before', 'hiking boots',
+      [['hiking boots waterproof test'], ['hiking boots wide fit', 'hiking boots weight']],
+      ['hiking boots waterproof test', 'hiking boots wide fit']],
+    ['German: the question word is enough', 'wärmepumpe',
+      [['wärmepumpe stromverbrauch kwh', 'wie laut ist eine wärmepumpe'], ['Lohnt sich eine Wärmepumpe im Altbau?']],
+      ['Lohnt sich eine Wärmepumpe im Altbau?', 'wie laut ist eine wärmepumpe']],
+    ['Thai: question words stand inside the sentence', 'ปลูกมะม่วง',
+      [['ปลูกมะม่วง ระยะห่าง เมตร', 'ปลูกมะม่วงกี่ปีถึงออกผล']],
+      ['ปลูกมะม่วงกี่ปีถึงออกผล', 'ปลูกมะม่วง ระยะห่าง เมตร']],
+    ['Japanese: the full-width question mark counts', '味噌汁',
+      [['味噌汁 塩分 グラム', '味噌汁は毎日飲んでも大丈夫？']],
+      ['味噌汁は毎日飲んでも大丈夫？', '味噌汁 塩分 グラム']],
+    ['a question equal to the keyword is not tracked twice', 'is oat milk healthy?',
+      [['oat milk sugar per cup', 'Is Oat Milk Healthy?', 'Does oat milk raise blood sugar?']],
+      ['Does oat milk raise blood sugar?', 'oat milk sugar per cup']],
+  ];
+  for (const [name, keyword, conversations, want] of FOLLOW_UP_CASES) {
+    it(`follow-ups, ${name}`, async () => {
+      content.targetKeywords = [keyword];
+      content.analyzedInputs = { keywords: [keyword] };
+      content.aiConversations = conversations.map((c) => ({ fanout_queries: c.map((query) => ({ query })) }));
+      const r = res();
+      await trackContentKeyword(req(), r);
+      assert.deepEqual(r.body.prompts, [keyword, ...want]);
+      assert.equal(createdPrompts.length, 3, 'same number of prompts as before');
+    });
+  }
+
+  it('follow-ups: broken rows and too long texts are passed over', async () => {
+    content.aiConversations = [null, {}, { fanout_queries: [null, { query: '  ' }, { query: `${'x'.repeat(500)}?` }, { query: ' Which CRM is easiest? ' }] }];
+    const r = res();
+    await trackContentKeyword(req(), r);
+    assert.deepEqual(r.body.prompts, ['best crm software', 'Which CRM is easiest?']);
+  });
+
   it('kicks an idle tracker so the cron picks it up', async () => {
     await trackContentKeyword(req(), res());
     assert.ok(trackerKick.nextScanAt instanceof Date);

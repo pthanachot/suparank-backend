@@ -64,6 +64,13 @@ const ReportDesign = require('../models/ReportDesign');
 const ReportAsset = require('../models/ReportAsset');
 // Dec 20: report image library folders (workspace-scoped, no organizationId).
 const ReportAssetFolder = require('../models/ReportAssetFolder');
+// Client Dashboard: the live pages and their client links.
+const ClientDashboard = require('../models/ClientDashboard');
+const DashboardShare = require('../models/DashboardShare');
+const DashboardDataCache = require('../models/DashboardDataCache');
+// Its regular e-mail: when and to whom (addresses), and what was sent.
+const DashboardSchedule = require('../models/DashboardSchedule');
+const DashboardMail = require('../models/DashboardMail');
 // Report Builder v2 monthly email: schedule (holds contact emails), the
 // per-month deliveries (recipient emails), and unsubscribe suppressions.
 const ReportSchedule = require('../models/ReportSchedule');
@@ -354,6 +361,11 @@ async function deleteWorkspaceData(workspaceId, counts = {}, opts = {}) {
   await _del(counts, 'reportShares', ReportShare, { workspaceId });
   await _del(counts, 'reportSnapshots', ReportSnapshot, { workspaceId });
   await _del(counts, 'reportDesigns', ReportDesign, { workspaceId });
+  await _del(counts, 'dashboardShares', DashboardShare, { workspaceId });
+  await _del(counts, 'dashboardSchedules', DashboardSchedule, { workspaceId });
+  await _del(counts, 'dashboardMails', DashboardMail, { workspaceId });
+  await _del(counts, 'clientDashboards', ClientDashboard, { workspaceId });
+  await _del(counts, 'dashboardAnswers', DashboardDataCache, { workspaceId });
   // Client Reports v3 wave 3 (CR3-4 / INT-3): images that another
   // workspace's reports or an agency template still use move to the org
   // first (deleteOrgData removes them); the rest go now. When the check
@@ -488,6 +500,11 @@ async function deleteOrgData(orgId, counts = {}, opts = {}) {
     ['reportSnapshots', ReportSnapshot],
     ['reportShares', ReportShare],
     ['reportDesigns', ReportDesign],
+    ['dashboardShares', DashboardShare],
+    ['dashboardSchedules', DashboardSchedule],
+    ['dashboardMails', DashboardMail],
+    ['clientDashboards', ClientDashboard],
+    ['dashboardAnswers', DashboardDataCache],
     ['reportAssets', ReportAsset],
     ['reportSchedules', ReportSchedule],
     ['reportDeliveries', ReportDelivery],

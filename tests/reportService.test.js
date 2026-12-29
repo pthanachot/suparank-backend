@@ -1101,12 +1101,12 @@ describe('reportService tracker enrichment (Phase 3)', () => {
     // rivalco.com (1 citation). Before, the stored {citations 0, visibility
     // 66} were reported, which ignored hidden competitors and refreshes.
     assert.deepEqual(tracker.competitors[1], {
-      name: 'RivalCo', mentions: 6, citations: 1, visibility: 50, isOwn: false,
+      name: 'RivalCo', mentions: 6, citations: 1, visibility: 50, isOwn: false, answers: 2,
     });
 
     // Citations won: ONLY own-domain URLs
     assert.deepEqual(tracker.citationsWon, [
-      { url: 'https://acme.com/blog/crm', prompt: 'best crm software', platformId: 'chatgpt' },
+      { url: 'https://acme.com/blog/crm', prompt: 'best crm software', platformId: 'chatgpt', answers: 1 },
     ]);
 
     // Highlights: one per kind, sanitized excerpts
@@ -1128,8 +1128,15 @@ describe('reportService tracker enrichment (Phase 3)', () => {
     assert.equal(tracker.promptsDetail.rows[0].prompt, 'best crm software');
     assert.equal(tracker.promptsDetail.rows[0].monitor, undefined); // single monitor
     assert.deepEqual(Object.keys(tracker.promptsDetail.rows[0].engines[0]).sort(), [
-      'cited', 'mentioned', 'platformId', 'position',
+      'cited', 'mentioned', 'platformId', 'position', 'rank', 'rankTotal',
     ]);
+    assert.equal(tracker.promptsDetail.unnamed, 2);
+    // Who is named instead: a rival, or nobody. null too where every answer names the brand or says nothing.
+    assert.deepEqual(Object.fromEntries(tracker.promptsDetail.rows.map((r) => [r.prompt, r.instead])), {
+      'best crm software': null,
+      'top marketing tools': { name: 'RivalCo', answers: 1 },
+      'how to run an seo audit': null,
+    });
 
     // Nothing internal leaks: no promptIds anywhere in the baked tracker
     assert.ok(!JSON.stringify(tracker).includes('promptId'));
@@ -1186,6 +1193,31 @@ describe('reportService tracker enrichment (Phase 3)', () => {
     );
   });
 
+  it('the share of a brand is counted over the answers of all monitors, never the best monitor', () => {
+    // Named in 8 of 10 and 2 of 10 answers; the rival in 9 of 10 and 1 of 10. One answer can say a name twice.
+    const monitor = (name, own, rival, { lists = true } = {}) => ({
+      tracker: { name, domain: 'acme.com' }, brandName: 'Acme', isHidden: null,
+      view: {
+        results: Array.from({ length: 10 }, (_, i) => ({
+          prompt: `${name} ${i}`,
+          platforms: [{
+            platformId: 'chatgpt', mentioned: i < own, cited: false, citedUrls: [], position: null, aiResponse: '',
+            brandRanking: lists ? [...(i < own ? [{ brandName: 'Acme', isTargetBrand: true, mentionCount: 3 }] : []), ...(i < rival ? [{ brandName: 'RivalCo', mentionCount: 2 }] : [])] : [],
+          }],
+        })),
+        competitorResults: [
+          { name: 'Acme', isOwn: true, mentions: own * 3, citations: 0, visibility: own * 10 },
+          { name: 'RivalCo', mentions: rival * 2, citations: 0, visibility: rival * 10 },
+        ],
+      },
+    });
+    const rows = (...monitors) => reportService._trackerEnrichment(monitors).competitors.map((c) => [c.name, c.mentions, c.visibility, c.answers]);
+    assert.deepEqual(rows(monitor('One', 8, 9), monitor('Two', 2, 1)), [['Acme', 30, 50, 10], ['RivalCo', 20, 50, 10]]);
+    assert.deepEqual(rows(monitor('One', 8, 9)), [['Acme', 24, 80, 8], ['RivalCo', 18, 90, 9]]);
+    // Scans from before the brand lists: the stored shares, weighted, and no count of answers.
+    assert.deepEqual(rows(monitor('One', 8, 9, { lists: false }), monitor('Two', 2, 1)), [['Acme', 30, 50, undefined], ['RivalCo', 20, 50, undefined]]);
+  });
+
   it('synthesizes the own row when no competitor row identifies us', async () => {
     const t1 = new ObjectId();
     state.trackers = [{ _id: t1, name: 'Main', domain: 'acme.com' }];
@@ -1227,7 +1259,7 @@ describe('reportService tracker enrichment (Phase 3)', () => {
     state.latestScanByTracker = {
       [String(t1)]: {
         completedAt: new Date('2026-06-20T00:00:00Z'),
-        results: Array.from({ length: 30 }, (_, i) => ({
+        results: Array.from({ length: 80 }, (_, i) => ({
           promptId: new ObjectId(),
           prompt: `keyword research question number ${i} with some extra words`,
           platforms: [
@@ -1247,14 +1279,80 @@ describe('reportService tracker enrichment (Phase 3)', () => {
     const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
     const tracker = data.tracker;
 
-    assert.equal(tracker.promptsDetail.totalTracked, 30); // cap is never silent
-    assert.equal(tracker.promptsDetail.rows.length, 20);
-    assert.equal(tracker.citationsWon.length, 10);
+    assert.equal(tracker.promptsDetail.totalTracked, 80); // cap is never silent
+    assert.equal(tracker.promptsDetail.rows.length, 60);
+    assert.equal(tracker.citationsWon.length, 50);
+    assert.equal(tracker.citationsWonCut, true);
     assert.equal(tracker.highlights.length, 1); // win only — nothing absent
 
     const json = JSON.stringify(tracker);
     assert.ok(!json.includes('ZZUNIQUEZZ'), 'answer tails must never be baked');
     assert.ok(json.length < 64000, `payload budget exceeded: ${json.length}`);
+  });
+
+  it('a long list keeps questions without a mention, the real place, and the answers behind each linked page', async () => {
+    const t1 = new ObjectId();
+    state.trackers = [{ _id: t1, name: 'Main', domain: 'acme.com' }];
+    state.scansByTracker = { [String(t1)]: 1 };
+    const brands = (own, n) => Array.from({ length: n }, (_, i) => ({ brandName: i + 1 === own ? 'Acme' : `Rival ${i}`, isTargetBrand: i + 1 === own, mentionCount: 1 }));
+    const answer = (platformId, own, citedUrls = []) => ({
+      platformId, mentioned: own > 0, cited: own > 0 && citedUrls.length > 0, position: own === 3 ? 10 : own > 0 ? 6 : null, citedUrls,
+      brandRanking: brands(own, 3), aiResponse: own > 0 ? 'Rival 0 and Acme are good choices.' : 'Rival 0 is a good choice.', error: false,
+    });
+    state.latestScanByTracker = {
+      [String(t1)]: {
+        completedAt: new Date('2026-06-20T00:00:00Z'),
+        results: Array.from({ length: 90 }, (_, i) => ({
+          promptId: new ObjectId(), prompt: `question ${String(i).padStart(2, '0')}`,
+          platforms: i < 65
+            ? [answer('chatgpt', 3, i < 3 ? ['https://acme.com/guide', 'https://www.acme.com/guide/?utm_source=chatgpt.com'] : []), answer('gemini', 2, i < 1 ? ['https://acme.com/guide', 'https://acme.com/'] : [])]
+            : [answer('chatgpt', 0), answer('gemini', 0)],
+        })),
+        competitorResults: [{ name: 'Acme', mentions: 130, isOwn: true }],
+      },
+    };
+    const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+    const { promptsDetail: detail, citationsWon } = data.tracker;
+    assert.deepEqual([detail.totalTracked, detail.unnamed, detail.rows.length], [90, 25, 60]);
+    const without = detail.rows.filter((r) => !r.engines.some((e) => e.mentioned));
+    assert.equal(without.length, 20, 'without a rule for them none of these questions would be on the list');
+    assert.ok(detail.rows.slice(-20).every((r) => without.includes(r)), 'best visibility first, as before');
+    // Third of 3 brands is not tenth: `position` is only the scaled score.
+    assert.deepEqual(detail.rows[0].engines.map((e) => [e.position, e.rank, e.rankTotal]), [[10, 3, 3], [6, 2, 3]]);
+    assert.deepEqual(citationsWon.map((c) => [c.url, c.answers]), [['https://acme.com/guide', 4], ['https://acme.com/', 1]]);
+    assert.equal(data.tracker.citationsWonCut, undefined);
+    assert.deepEqual(without[0].instead, { name: 'Rival 0', answers: 2 });
+    assert.equal(detail.rows[0].instead, null, 'both engines name the brand: nobody is named instead');
+  });
+
+  it('named instead is the brand that comes first in most answers without the client', async () => {
+    const t1 = new ObjectId();
+    state.trackers = [{ _id: t1, name: 'Main', domain: 'acme.com' }];
+    state.scansByTracker = { [String(t1)]: 1 };
+    const answer = (platformId, ...names) => ({
+      platformId, mentioned: names.includes('Acme'), cited: false, position: names.includes('Acme') ? 1 : null, citedUrls: [],
+      brandRanking: names.map((n) => ({ brandName: n, isTargetBrand: n === 'Acme', mentionCount: 1 })), aiResponse: `${names.join(', ')}.`, error: false,
+    });
+    const question = (prompt, ...platforms) => ({ promptId: new ObjectId(), prompt, platforms });
+    state.latestScanByTracker = {
+      [String(t1)]: {
+        completedAt: new Date('2026-06-20T00:00:00Z'),
+        results: [
+          question('most first', answer('gemini', 'Beta', 'Delta'), answer('claude', 'Delta', 'Beta'), answer('chatgpt', 'Delta')),
+          // Beta leads the answer that names the brand: that answer names nobody instead of it.
+          question('partly named', answer('chatgpt', 'Beta', 'Acme'), answer('gemini', 'Beta', 'Acme'), answer('claude', 'Delta')),
+          // One answer each: the engine order decides.
+          question('a tie', answer('claude', 'Delta'), answer('chatgpt', 'Beta')),
+        ],
+        competitorResults: [{ name: 'Acme', mentions: 2, isOwn: true }],
+      },
+    };
+    const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+    assert.deepEqual(Object.fromEntries(data.tracker.promptsDetail.rows.map((r) => [r.prompt, r.instead])), {
+      'most first': { name: 'Delta', answers: 2 },
+      'partly named': { name: 'Delta', answers: 1 },
+      'a tie': { name: 'Beta', answers: 1 },
+    });
   });
 
   it('drops prompts whose every engine errored — outages are not "absence"', async () => {
@@ -1962,9 +2060,9 @@ describe('reportService worst case (Phase 9 hardening)', () => {
     assert.ok(!JSON.stringify(data).includes(filler));
 
     // ── Caps hold globally across monitors, disclosed ──
-    assert.equal(data.tracker.promptsDetail.rows.length, 20);
+    assert.equal(data.tracker.promptsDetail.rows.length, 60);
     assert.equal(data.tracker.promptsDetail.totalTracked, MONITORS * PROMPTS);
-    assert.equal(data.tracker.citationsWon.length, 10);
+    assert.ok(data.tracker.citationsWon.length <= 50);
     assert.equal(data.tracker.monitorsDetail.length, MONITORS);
     // Trend: (baseline + 31 real scans) per monitor, all real points
     assert.equal(data.tracker.trend.length, MONITORS * (TREND_SCANS + 1));

@@ -103,11 +103,11 @@ const ERROR_COPY = Object.freeze({
   DISCOVERY_FAILED: 'We could not research this topic just now. Try again in a few minutes.',
   DISCOVERY_EMPTY: 'We could not find enough AI questions for this topic. Try a broader topic.',
   // kc/SPEC-ux.md decision 1: no Google keywords and no questions after gather.
-  NO_SEARCH_DATA: 'We found no Google search data for this topic, so we did not build a plan. You were not charged. Try a broader or more common topic.',
+  NO_SEARCH_DATA: 'We found no Google search data for this topic, so we did not build a map. You were not charged. Try a broader or more common topic.',
   // D8: the same stop when the keyword source failed, without blaming the topic.
-  SEARCH_DATA_UNAVAILABLE: 'Google search data is not available right now, so we did not build a plan. You were not charged. Try again later.',
-  INTERRUPTED: 'The run stopped before it finished. Try again.',
-  INTERNAL: 'Something went wrong during the run. Try again.',
+  SEARCH_DATA_UNAVAILABLE: 'Google search data is not available right now, so we did not build a map. You were not charged. Try again later.',
+  INTERRUPTED: 'The map stopped before it was finished. Try again.',
+  INTERNAL: 'Something went wrong while we built the map. Try again.',
 });
 const DISCOVER_CODES = new Set(['AI_UNAVAILABLE', 'DISCOVERY_FAILED', 'DISCOVERY_EMPTY']);
 

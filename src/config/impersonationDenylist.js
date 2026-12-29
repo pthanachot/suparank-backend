@@ -76,6 +76,10 @@ const RULES = [
   [MUTATING, `${WS_CRUD}/members(/.*)?`],
   // ── Publishing client data to outsiders ──
   [['POST', 'PUT', 'PATCH'], `${WS_NUM}/reports/[^/]+/share`],
+  // Client Dashboard: publish changes the client's page, share opens it to
+  // anybody with the link, mail sends it to people. Turning the link off,
+  // removing a person and looking at the e-mail stay possible.
+  [['POST', 'PUT', 'PATCH'], `${WS_NUM}/client-dashboards/[^/]+/(?:publish|share(?:/.*)?|mail(?:/(?:people|test))?)`],
   // Monthly report email: settings, contacts, and (R2-10) the delivery
   // actions approve, pause, resume and resend, which release a report to
   // the client's recipients in the agency's name.

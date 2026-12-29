@@ -14,7 +14,8 @@
  *     and an avatar's learned uploads live on the avatar document, so nothing
  *     the stored copy holds is lost). An improved guide therefore reaches
  *     voices saved before it without a re-save. A voice with no settings keeps
- *     its stored copy.
+ *     its stored copy. A pro voice (Custom Voice, Dec 2026) adds the writing
+ *     guide of its catalogue entry in front.
  *   - rules: the checkable part (contract C2, writing-engine internal/voice
  *     Rules): perspective, sentence style, habits, always-use and never-use
  *     words (voice plus avatar), tone (the voice's sliders with the avatar's
@@ -37,7 +38,7 @@ const brandVoiceMarkdown = require('./brandVoiceMarkdown');
 // check agree on what a banned pronoun covers.
 const { pronounBan, PRONOUN_FAMILIES } = require('./voiceOutputCheck');
 
-const { generateBrandVoiceMarkdown, generateAvatarMarkdown } = brandVoiceMarkdown;
+const { generateBrandVoiceMarkdown, generateProVoiceMarkdown, generateAvatarMarkdown } = brandVoiceMarkdown;
 
 const PERSPECTIVES = ['you', 'we', 'they'];
 const SENTENCE_STYLES = ['short', 'mixed', 'detailed'];
@@ -269,8 +270,13 @@ function sessionVoicePayload(brandVoice, avatar) {
     // Round 3 trace (N3): a writer avatar that bans "you" makes the session's
     // rules third person for the reader; the voice guide must say the same.
     const readerBanned = bansReaderWords(lists.avatarAvoid);
+    // A pro voice (services/proVoice) also has a written guide of its own.
+    const written = voice.pro === true && typeof voice.guide === 'string' ? voice.guide : '';
+    const generate = written
+      ? (input) => generateProVoiceMarkdown(input, written, { readerBanned })
+      : (input) => generateBrandVoiceMarkdown(input, { readerBanned });
     const md = hasSettings
-      ? guideFrom((input) => generateBrandVoiceMarkdown(input, { readerBanned }), { ...settings, useWords: lists.voiceUse, avoidWords: lists.voiceAvoid }, stored, 'brand voice')
+      ? guideFrom(generate, { ...settings, useWords: lists.voiceUse, avoidWords: lists.voiceAvoid }, stored, 'brand voice')
       : stored;
     if (md.trim()) parts.push(md);
   }
@@ -478,7 +484,7 @@ function briefVoiceConflict(briefText, rules, { formalityFromAvatar = false } = 
     if (p === 'we' && !bansReaderWords(rules.avoidWords)) asked.delete('you');
     if (asked.size > 0 && !asked.has(p)) {
       const ask = PERSPECTIVES.find((a) => asked.has(a));
-      lines.push(`Your brief asks for ${ASK_LABEL[ask]}. Your brand voice uses "${p}".`);
+      lines.push(`Your brief asks for ${ASK_LABEL[ask]}. Your voice uses "${p}".`);
     }
   }
 
@@ -486,19 +492,19 @@ function briefVoiceConflict(briefText, rules, { formalityFromAvatar = false } = 
   if (f !== null && (f >= 76 || f <= 25)) {
     const word = askedTone(text, f >= 76 ? CASUAL_TONE_RE : FORMAL_TONE_RE);
     if (word) {
-      // "Your brief also asks", not "It also asks": after "Your brand voice
-      // uses ...", "It" would read as the brand voice.
+      // "Your brief also asks", not "It also asks": after "Your voice
+      // uses ...", "It" would read as the voice.
       const lead = lines.length ? 'Your brief also asks for' : 'Your brief asks for';
-      const who = formalityFromAvatar && rules.avatarName ? `Your writer ${rules.avatarName}` : 'Your brand voice';
+      const who = formalityFromAvatar && rules.avatarName ? `Your writer ${rules.avatarName}` : 'Your voice';
       lines.push(`${lead} ${withArticle(word)} tone. ${who} is ${formalityLabel(f)}.`);
     }
   }
 
   if (!lines.length) return null;
-  let winner = 'the brand voice';
+  let winner = 'the voice';
   // A voice stored without settings has no perspective in its rules, but it
   // still has its name (and its guide on the session).
-  if (rules.avatarName) winner = rules.perspective || rules.voiceName ? 'the brand voice and writer' : 'the writer';
+  if (rules.avatarName) winner = rules.perspective || rules.voiceName ? 'the voice and writer' : 'the writer';
   return {
     type: 'warning',
     code: VOICE_CONFLICT_CODE,

@@ -1,0 +1,90 @@
+{
+  "range": { "from": "2026-12-02T00:00:00.000Z", "to": "2026-12-29T23:59:59.999Z", "days": 28 },
+  "previous": { "from": "2026-11-04T00:00:00.000Z", "to": "2026-12-01T23:59:59.999Z", "days": 28 },
+  "meta": { "generatedAt": "2026-12-29T10:15:00.000Z", "rolledUpTo": "2026-12-29T09:50:04.000Z", "trackingOn": true, "paymentsLive": true, "firstBrowserDay": "2026-09-25" },
+  "by": "channel",
+  "total": 8,
+  "rows": [
+    {
+      "key": "search",
+      "label": "Search",
+      "visitors": 2195,
+      "visitorsSignedUp": 93,
+      "signUpShare": 0.042,
+      "accounts": 93,
+      "firstValue": 54,
+      "paid": 3,
+      "paidShare": 0.032,
+      "paying": 2,
+      "moneyPerMonth": 158
+    },
+    {
+      "key": "direct",
+      "label": "Direct",
+      "visitors": 1040,
+      "visitorsSignedUp": 69,
+      "signUpShare": 0.066,
+      "accounts": 70,
+      "firstValue": 44,
+      "paid": 3,
+      "paidShare": 0.043,
+      "paying": 3,
+      "moneyPerMonth": 187
+    },
+    {
+      "key": "ai",
+      "label": "AI assistant",
+      "visitors": 530,
+      "visitorsSignedUp": 61,
+      "signUpShare": 0.115,
+      "accounts": 61,
+      "firstValue": 31,
+      "paid": 1,
+      "paidShare": 0.016,
+      "paying": 1,
+      "moneyPerMonth": 29
+    },
+    {
+      "key": "referral",
+      "label": "Referral",
+      "visitors": 322,
+      "visitorsSignedUp": 19,
+      "signUpShare": 0.059,
+      "accounts": 19,
+      "firstValue": 8,
+      "paid": 0,
+      "paidShare": null,
+      "paying": 0,
+      "moneyPerMonth": 0
+    },
+    {
+      "key": "newsletter",
+      "label": "Newsletter",
+      "visitors": 204,
+      "visitorsSignedUp": 18,
+      "signUpShare": 0.088,
+      "accounts": 18,
+      "firstValue": 9,
+      "paid": 1,
+      "paidShare": null,
+      "paying": 1,
+      "moneyPerMonth": 29
+    },
+    { "key": "ads", "label": "Ads", "visitors": 167, "visitorsSignedUp": 6, "signUpShare": 0.036, "accounts": 6, "firstValue": 3, "paid": 0, "paidShare": null, "paying": 0, "moneyPerMonth": 0 },
+    { "key": "social", "label": "Social", "visitors": 263, "visitorsSignedUp": 4, "signUpShare": 0.015, "accounts": 4, "firstValue": 3, "paid": 0, "paidShare": null, "paying": 0, "moneyPerMonth": 0 },
+    {
+      "key": null,
+      "label": "Not known",
+      "visitors": null,
+      "visitorsSignedUp": null,
+      "signUpShare": null,
+      "accounts": 232,
+      "firstValue": 108,
+      "paid": 11,
+      "paidShare": 0.047,
+      "paying": 11,
+      "moneyPerMonth": 519
+    }
+  ],
+  "sum": { "visitors": 4721, "accounts": 503, "firstValue": 260, "paid": 19, "paying": 18, "moneyPerMonth": 922 }
+}

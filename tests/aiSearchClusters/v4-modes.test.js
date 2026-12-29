@@ -195,7 +195,7 @@ describe('mode "more"', () => {
     stubStages();
     const r = await controller.__test.readChildBody({ parentRunId: PARENT_ID, keepClusterIds: pages(15).map((c) => c.id), count: 4 }, { _id: 'w'.repeat(24) }, 'more');
     assert.equal(r.status, 400);
-    assert.deepEqual([r.body.field, r.body.error], ['count', 'A plan can hold up to 18 pages. Keep fewer pages or find fewer new ones.']);
+    assert.deepEqual([r.body.field, r.body.error], ['count', 'A map can hold up to 18 topics. Keep fewer topics or find fewer new ones.']);
     assert.equal(controller.MAX_MORE_PAGES, 18);
   });
 

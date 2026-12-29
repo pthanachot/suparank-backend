@@ -72,6 +72,15 @@ describe('isDeniedForImpersonation: D29 routes are denied', () => {
     ['GET', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b/plugin.zip'],
     ['POST', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b/rotate'],
     ['DELETE', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b'],
+    // Client Dashboard: change what the client sees, or open it to outsiders.
+    ['POST', '/api/workspace/12/client-dashboards/65a1b2c3d4e5f60718293a4b/publish'],
+    ['POST', '/api/workspace/12/client-dashboards/65a1b2c3d4e5f60718293a4b/share'],
+    ['PATCH', '/api/workspace/12/client-dashboards/65a1b2c3d4e5f60718293a4b/share'],
+    ['POST', '/api/workspace/12/client-dashboards/65a1b2c3d4e5f60718293a4b/share/restore'],
+    ['POST', '/api/workspace/12/client-dashboards/65a1b2c3d4e5f60718293a4b/share/rotate'],
+    ['PATCH', '/api/workspace/12/client-dashboards/65a1b2c3d4e5f60718293a4b/mail'],
+    ['POST', '/api/workspace/12/client-dashboards/65a1b2c3d4e5f60718293a4b/mail/people'],
+    ['POST', '/api/workspace/12/client-dashboards/65a1b2c3d4e5f60718293a4b/mail/test'],
     // AI Audits (aud/SPEC.md): spend, publish, email a prospect, send leads
     // elsewhere, create a client, destroy or take out personal data.
     ['PUT', `${ORG}/visibility-audits/page`],
@@ -114,6 +123,14 @@ describe('isDeniedForImpersonation: support work stays open', () => {
     ['GET', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b/overview?range=28d'],
     ['POST', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b/check'],
     ['PATCH', '/api/workspace/12/ai-visits/65a1b2c3d4e5f60718293a4b'],
+    // Client Dashboard: looking, building, and turning a link off.
+    ['GET', '/api/workspace/12/client-dashboards'],
+    ['PATCH', '/api/workspace/12/client-dashboards/65a1b2c3d4e5f60718293a4b'],
+    ['POST', '/api/workspace/12/client-dashboards/65a1b2c3d4e5f60718293a4b/data'],
+    ['DELETE', '/api/workspace/12/client-dashboards/65a1b2c3d4e5f60718293a4b/share'],
+    ['GET', '/api/workspace/12/client-dashboards/65a1b2c3d4e5f60718293a4b/mail'],
+    ['POST', '/api/workspace/12/client-dashboards/65a1b2c3d4e5f60718293a4b/mail/preview'],
+    ['DELETE', '/api/workspace/12/client-dashboards/65a1b2c3d4e5f60718293a4b/mail/people/65a1b2c3d4e5f60718293a4b'],
     // AI Audits: looking, correcting a lead, and the free question preview.
     ['GET', `${ORG}/visibility-audits/overview`],
     ['GET', `${ORG}/visibility-audits/leads?view=hot`],

@@ -816,6 +816,7 @@ const createCheckoutSession = async (req, res) => {
 
     auditBilling(req, org, 'billing.checkout_started', {
       priceId: planPriceId, plan: planId, surface, trial: wantsTrial, founding: wantsFounding, extraClients,
+      live: billingPolicy.stripeLive(), // the funnel counts real checkouts only
     });
 
     // Wave 5 (§9 P3-1): recorded SERVER-side. The client also emits this, but

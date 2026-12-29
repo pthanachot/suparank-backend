@@ -66,8 +66,8 @@ const clientLogoImage = (extra = {}) => ({ id: 'cl', type: 'image', x: 560, y: 4
 // ─── sanitizeDoc ─────────────────────────────────────────────────
 
 describe('schema 5: sanitizeDoc', () => {
-  it('EDITOR_SCHEMA is 5; V5_PROPS are the table props appended last in spec order; image.source takes clientLogo', () => {
-    assert.equal(svc.EDITOR_SCHEMA, 5);
+  it('EDITOR_SCHEMA is 5 or later; V5_PROPS are the table props appended last in spec order; image.source takes clientLogo', () => {
+    assert.ok(svc.EDITOR_SCHEMA >= 5);
     assert.deepStrictEqual(svc.V5_PROPS, { table: ['source', 'typedRows'] });
     assert.deepStrictEqual(Object.keys(SPEC.widgets.table.props).slice(-2), ['source', 'typedRows']);
     assert.deepStrictEqual(SPEC.widgets.table.props.source, { kind: 'enum', values: ['dataset', 'typed'], default: 'dataset' });

@@ -14,6 +14,7 @@ const scanProgressSvc = require('../services/aiTrackerScanProgress');
 // market the Google engines are asked in (a pure env read).
 const { PLATFORM_IDS, GOOGLE_PLATFORM_IDS, platformName, googleMarket, googleCountryOf } = require('../config/aiTrackerEngines');
 const { ownCitationTotals } = require('../services/aiTrackerCitations');
+const { isQuestionKeyword } = require('../services/keywordService');
 // The read-side view shared with the client report (QA retest 2, N7).
 const aiTrackerView = require('../services/aiTrackerView');
 const { promptDelivered, buildEffectiveScan, brandDisplayName, isBrandedPrompt } = aiTrackerView;
@@ -304,6 +305,36 @@ function pooledMetrics(results, competitorResults, domain) {
   // for older clients and the CSV). The dashboard now shows unique own pages
   // and the answers citing you (services/aiTrackerCitations.js).
   return { mentionRate, citationRate, shareOfVoice, avgSentiment, averagePosition, totalCitationCount, ...ownCitationTotals(allPlatforms, domain) };
+}
+
+/**
+ * One row per engine over a set of results, in the display order: measured
+ * answers, answers naming the brand, answers linking to its site, the
+ * engine's visibility and the average real rank. An engine that measured
+ * nothing has no row. Stored on full scans (`recorded.byEngine`) and read by
+ * the Client Dashboard.
+ */
+function engineMetrics(results, domain) {
+  const byEngine = new Map();
+  for (const r of results || []) {
+    for (const p of (r && r.platforms) || []) {
+      if (!isMeasured(p) || typeof p.platformId !== 'string' || !p.platformId) continue;
+      if (!byEngine.has(p.platformId)) byEngine.set(p.platformId, []);
+      byEngine.get(p.platformId).push(p);
+    }
+  }
+  const order = require('../config/aiTrackerEngines').PLATFORM_IDS;
+  const place = (id) => (order.includes(id) ? order.indexOf(id) : order.length);
+  return [...byEngine.entries()]
+    .sort((a, b) => place(a[0]) - place(b[0]) || (a[0] < b[0] ? -1 : 1))
+    .map(([id, list]) => ({
+      id,
+      answers: list.length,
+      named: list.filter((p) => p.mentioned).length,
+      linked: ownCitationTotals(list, domain).answersCitingYou,
+      visibility: averageAnswerVisibility(list).score,
+      rank: averageRealRank(list),
+    }));
 }
 
 /**
@@ -2738,6 +2769,7 @@ async function recordFullScanMetricsInScope(tracker, scanId, { summary = true } 
       pausedCount,
       // UX audit (D1): readers trust `visibility` only at this version.
       scoreVersion: SCORE_VERSION,
+      byEngine: engineMetrics(effective.results, tracker.domain),
     };
     await AiTrackerScan.updateOne({ _id: scanId }, { $set: { recorded } });
     if (!summary) return { recorded, previousVisibility: null, topChange: null };
@@ -8460,19 +8492,29 @@ const PROMPT_LIMIT_TYPE_KEY = 'aiTrackerPromptLimitType';
 
 const normPrompt = (s) => String(s == null ? '' : s).trim().toLowerCase();
 
+// How much a follow-up reads like a person's question: 0 = it ends with a
+// question mark, 1 = it opens with a question word, 2 = a raw search string.
+function followUpRank(q) {
+  if (/[?？؟]["'”’»)]*$/.test(q)) return 0;
+  return isQuestionKeyword(q) ? 1 : 2;
+}
+
 // Primary target keyword + up to 2 fanout queries from the stored
-// conversations (dedup case-insensitively, cap 3).
+// conversations (dedup case-insensitively, cap 3). Some follow-ups are the raw
+// searches an AI engine made ("kidney stone size mm passage"), and nobody asks
+// an assistant like that: questions come first, over all conversations and in
+// their order, and raw searches only fill what is left.
 function buildTrackPrompts(primary, aiConversations) {
+  const followUps = (aiConversations || [])
+    .flatMap((conv) => conv?.fanout_queries || [])
+    .map((fq) => String(fq?.query || '').trim())
+    .filter((q) => q && q.length <= 500)
+    .map((q) => ({ q, rank: followUpRank(q) }))
+    .sort((a, b) => a.rank - b.rank); // stable: the order inside a rank stays
   const prompts = [primary];
-  for (const conv of aiConversations || []) {
-    for (const fq of conv?.fanout_queries || []) {
-      const q = String(fq?.query || '').trim();
-      if (q && q.length <= 500 && !prompts.some((p) => normPrompt(p) === normPrompt(q))) {
-        prompts.push(q);
-      }
-      if (prompts.length >= 3) break;
-    }
+  for (const { q } of followUps) {
     if (prompts.length >= 3) break;
+    if (!prompts.some((p) => normPrompt(p) === normPrompt(q))) prompts.push(q);
   }
   return prompts;
 }
@@ -8942,4 +8984,6 @@ Object.assign(module.exports.__test, { brandedPromptView, correctionScanId });
 // Test report v3 (lane F, M6): the free retry of a full scan's failed checks
 // (both route families: resolveRouteTracker reads req.params.monitorId).
 Object.assign(module.exports, { retryFailedChecks, executeRetryFailed });
+// Client Dashboard (services/dashboardData/aiReader.js): the tracker's own formulas.
+Object.assign(module.exports, { metricFormulas: { pooledMetrics, averageRealRank, realRankOf, engineMetrics } });
 Object.assign(module.exports.__test, { failedChecksOfScan, failedChecksSummary, queuedRetryProgress, latestFullScanOf, FAILED_RETRY_MAX });

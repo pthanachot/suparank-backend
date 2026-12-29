@@ -19,7 +19,7 @@ const mongoose = require('mongoose');
 const { connect, clear, disconnect } = require('./helpers/memoryMongo');
 
 // ── Fake puppeteer ──
-const pptr = { calls: [], boxes: 0, resolved: null };
+const pptr = { calls: [], boxes: 0, resolved: null, hang: false, killed: 0 };
 const fakePuppeteer = {
   executablePath: async () => process.execPath,
   launch: async () => ({
@@ -44,13 +44,15 @@ const fakePuppeteer = {
         return Array.from({ length: pptr.boxes }, (_, i) => ({
           screenshot: async (opts) => {
             pptr.calls.push(['screenshot', i, opts]);
+            if (pptr.hang) return new Promise(() => {});
             return new Uint8Array([0x89, 0x50, 0x4e, 0x47, i]);
           },
         }));
       },
       pdf: async () => new Uint8Array([0x25, 0x50, 0x44, 0x46]),
     }),
-    close: async () => {},
+    close: async () => (pptr.hang ? new Promise(() => {}) : undefined),
+    process: () => ({ kill: () => { pptr.killed += 1; } }),
   }),
 };
 const realModuleLoad = Module._load;
@@ -282,6 +284,26 @@ describe('GET /reports/:period/png (one page as a 2x PNG)', () => {
     } finally {
       reportPdfService.generatePng = realPng;
     }
+  });
+
+  it('a picture that never comes ends in plain words and frees its slot', async () => {
+    await seedSnapshot();
+    const designId = await seedDesign();
+    const real = { ...reportPdfService._limits };
+    Object.assign(reportPdfService._limits, { screenshotMs: 20, closeMs: 20 });
+    Object.assign(pptr, { hang: true, boxes: 1 });
+    try {
+      // More tries than there are slots: a held slot would answer 429.
+      for (let i = 0; i < 3; i += 1) {
+        const res = await wsCall('downloadPng', { query: { designId } });
+        assert.deepStrictEqual([res.statusCode, res.body], [504, { error: 'The picture could not be made. Try again, or download the SVG.', code: 'png_failed' }]);
+      }
+      assert.equal(pptr.killed, 3, 'a Chrome that does not close is ended');
+    } finally {
+      pptr.hang = false;
+      Object.assign(reportPdfService._limits, real);
+    }
+    assert.equal((await wsCall('downloadPng', { query: { designId } })).statusCode, 200);
   });
 
   it('generatePng needs a design', async () => {

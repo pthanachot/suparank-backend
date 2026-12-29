@@ -1803,6 +1803,48 @@
    ],
    "keep": true,
    "topic": "ce10-lows"
+  },
+  {
+   "term": "personal injury lawyers near",
+   "lang": "en",
+   "keyword": "car accident lawyer",
+   "keep": false,
+   "topic": "near-me"
+  },
+  {
+   "term": "dentists near",
+   "lang": "en",
+   "keyword": "emergency dentist",
+   "keep": false,
+   "topic": "near-me"
+  },
+  {
+   "term": "financial advisors near",
+   "lang": "en",
+   "keyword": "financial advisor",
+   "keep": false,
+   "topic": "near-me"
+  },
+  {
+   "term": "hotels near the airport",
+   "lang": "en",
+   "keyword": "airport hotels",
+   "keep": true,
+   "topic": "near-me"
+  },
+  {
+   "term": "restaurants near downtown",
+   "lang": "en",
+   "keyword": "brunch spots",
+   "keep": true,
+   "topic": "near-me"
+  },
+  {
+   "term": "near field communication",
+   "lang": "en",
+   "keyword": "contactless payment",
+   "keep": true,
+   "topic": "near-me"
   }
  ]
 }

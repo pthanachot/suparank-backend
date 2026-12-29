@@ -36,10 +36,13 @@ const id = () => String(nextId++).padStart(24, '0');
 
 function matches(doc, filter) {
   return Object.entries(filter || {}).every(([k, cond]) => {
+    if (k === '$or') return cond.some((f) => matches(doc, f));
     const v = doc[k];
     if (cond && typeof cond === 'object' && !(cond instanceof Date) && !Array.isArray(cond)) {
       if ('$ne' in cond) return String(v) !== String(cond.$ne) && v !== cond.$ne;
       if ('$in' in cond) return cond.$in.some((x) => (x === null ? v === null || v === undefined : v === x));
+      if ('$lt' in cond) return v < cond.$lt;
+      if ('$gt' in cond) return v > cond.$gt;
       return false;
     }
     if (cond === null) return v === null || v === undefined;
@@ -257,7 +260,7 @@ test('duplicate past the plan limit answers 403 QUOTA_EXCEEDED with the limit', 
     await controller.duplicateBrandVoice(req({ brandVoiceId: v._id }, {}, { _id: 'ws1', organizationId: 'org1' }), r);
     assert.strictEqual(r.statusCode, 403);
     assert.strictEqual(r.body.code, 'QUOTA_EXCEEDED');
-    assert.match(r.body.error, /allows 1 brand voice per workspace/);
+    assert.match(r.body.error, /allows 1 custom voice per workspace/);
     assert.strictEqual(store.length, 1);
   } finally {
     tierService.getOrgTierConfig = realConfig;

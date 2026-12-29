@@ -57,9 +57,9 @@ describe('U17 labels: every key has a name, none shows raw', () => {
   const permissionKeys = Object.keys(CREDIT_ACTION_TO_PERMISSION);
   const allKeys = [...new Set([...Object.keys(CREDIT_COSTS), ...permissionKeys, ...gateKeys])];
 
-  it('the reported row: avatarCreate reads "Avatar created"', () => {
-    assert.equal(labelFor({ type: 'deduction', metadata: { feature: 'avatarCreate', estimatedTotal: 10 } }), 'Avatar created');
-    assert.equal(labelFor({ type: 'deduction', description: 'avatarCreate: 10 credits', metadata: {} }), 'Avatar created');
+  it('the reported row: avatarCreate reads "Writer created"', () => {
+    assert.equal(labelFor({ type: 'deduction', metadata: { feature: 'avatarCreate', estimatedTotal: 10 } }), 'Writer created');
+    assert.equal(labelFor({ type: 'deduction', description: 'avatarCreate: 10 credits', metadata: {} }), 'Writer created');
   });
 
   it(`every key in creditCosts, creditActionPermissions and the gates gets a non-camelCase label (${allKeys.length} keys)`, () => {
@@ -138,7 +138,7 @@ describe('U17 on the real ledger: a member spending their own free credits (the 
 
   it('no row shows a raw key', () => {
     for (const i of all.items) assert.doesNotMatch(i.label, /^[a-z]+[A-Z]/, i.label);
-    assert.ok(all.items.some((i) => i.label === 'Avatar created'));
+    assert.ok(all.items.some((i) => i.label === 'Writer created'));
   });
 
   it('feature=brandVoice: only Brand Voice runs, including the description-only row; total and pages follow the filter', async () => {
@@ -149,7 +149,7 @@ describe('U17 on the real ledger: a member spending their own free credits (the 
     assert.equal(bv.items.length, 2);
     const p2 = await history(owner, { orgId: orgId.toString(), feature: 'brandVoice', limit: '2', page: '2' });
     const labels = [...bv.items, ...p2.items].map((i) => i.label).sort();
-    assert.deepEqual(labels, ['Avatar created', 'Avatar test', 'Brand voice test', 'Brand voice test']);
+    assert.deepEqual(labels, ['Voice test', 'Voice test', 'Writer created', 'Writer test']);
     assert.deepEqual(bv.poolMix, { personal: 4, shared: 0 });
   });
 

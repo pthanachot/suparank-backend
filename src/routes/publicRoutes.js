@@ -9,7 +9,8 @@ const router = express.Router();
 const reportController = require('../controllers/reportController');
 const reportDeliveryController = require('../controllers/reportDeliveryController');
 const reportAssetController = require('../controllers/reportAssetController');
-const { makeHandler, buildReportAssetLimiter } = require('../middleware/apiRateLimit');
+const siteIconController = require('../controllers/siteIconController');
+const { makeHandler, buildReportAssetLimiter, buildSiteIconLimiter } = require('../middleware/apiRateLimit');
 
 // Shared monthly report (Phase 14) — token minted via the share endpoint
 router.get('/reports/:token', reportController.publicReport);
@@ -35,6 +36,10 @@ router.get('/reports/:token/pdf', publicPdfLimiter, reportController.publicRepor
 // PDFs and the editor, several per page, so it skips the global limiter and
 // has its own large per-IP flood guard (like /api/b2-image). Cached a year.
 router.get('/report-assets/:assetId', buildReportAssetLimiter(), reportAssetController.publicAsset);
+
+// The logo of a public website that a report or a dashboard names. The address
+// is the key of a stored icon, never a website or a URL (services/siteIcons).
+router.get('/site-icons/:key', buildSiteIconLimiter(), siteIconController.publicIcon);
 
 // Monthly report email unsubscribe (Report Builder v2). The token is a
 // signed { workspace, email } pair (reportEmailService). GET shows the page,

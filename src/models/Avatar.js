@@ -121,7 +121,7 @@ const avatarSchema = new mongoose.Schema(
     uploads: {
       type: [uploadSchema],
       default: [],
-      validate: [arr => arr.length <= 5, 'Maximum 5 uploads per avatar'],
+      validate: [arr => arr.length <= 5, 'Maximum 5 uploads per writer'],
     },
 
     // Downgrade locking — locked avatars are read-only until the org upgrades

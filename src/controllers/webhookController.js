@@ -1103,11 +1103,12 @@ async function handlePaymentSucceeded(invoice) {
   });
   if (!sub) return;
 
-  // Avoid duplicates
-  const exists = sub.paymentHistory.some((p) => p.invoiceId === invoice.id);
-  if (exists) return;
+  // Avoid duplicates. An invoice that was declined first and paid later is not
+  // one: its only row says "failed" and turns paid below.
+  const rows = sub.paymentHistory.filter((p) => p.invoiceId === invoice.id);
+  if (rows.some((p) => p.status !== 'failed')) return;
 
-  sub.paymentHistory.push({
+  const payment = {
     invoiceId: invoice.id,
     number: invoice.number || invoice.id,
     amount: (invoice.amount_paid || 0) / 100,
@@ -1120,8 +1121,23 @@ async function handlePaymentSucceeded(invoice) {
     // P12: what a refund and charge.refunded need.
     paymentIntentId: (invoice.amount_paid || 0) > 0 ? await invoicePaymentIntentId(invoice) : null,
     billingReason: invoice.billing_reason || null,
-  });
-  await sub.save();
+  };
+  if (rows.length) {
+    // One atomic step: of two deliveries at the same moment only one still
+    // finds the row "failed", so the credits and the receipt below go out once.
+    const set = {};
+    for (const [key, value] of Object.entries(payment)) {
+      if (value != null) set[`paymentHistory.$.${key}`] = value; // never erase what the row knows
+    }
+    const turned = await Subscription.updateOne(
+      { _id: sub._id, paymentHistory: { $elemMatch: { invoiceId: invoice.id, status: 'failed' } } },
+      { $set: set }
+    );
+    if (turned.modifiedCount !== 1) return;
+  } else {
+    sub.paymentHistory.push(payment);
+    await sub.save();
+  }
 
   // Grant credits on subscription renewal (not initial checkout). Phase 7:
   // ROLL OVER instead of expire+replace — grantMonthlyCreditsIfDue carries up to

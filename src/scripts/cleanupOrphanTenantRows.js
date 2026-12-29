@@ -25,6 +25,9 @@ const MODELS = {
   Invite: require('../models/Invite'),
   TriggerableEmailTemplate: require('../models/TriggerableEmailTemplate'),
   ReportShare: require('../models/ReportShare'),
+  DashboardShare: require('../models/DashboardShare'),
+  DashboardSchedule: require('../models/DashboardSchedule'),
+  DashboardMail: require('../models/DashboardMail'),
   ClientSubscription: require('../models/ClientSubscription'),
   // AI Audits: prospects' personal data and public links (aud/SPEC.md).
   VisibilityAuditPage: require('../models/VisibilityAuditPage'),

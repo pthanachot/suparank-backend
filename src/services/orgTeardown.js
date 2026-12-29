@@ -28,6 +28,9 @@
 const Workspace = require('../models/Workspace');
 const WorkspaceMember = require('../models/WorkspaceMember');
 const ReportShare = require('../models/ReportShare');
+const DashboardShare = require('../models/DashboardShare');
+const DashboardSchedule = require('../models/DashboardSchedule');
+const DashboardMail = require('../models/DashboardMail');
 const ReportSchedule = require('../models/ReportSchedule');
 const ReportDelivery = require('../models/ReportDelivery');
 const Invite = require('../models/Invite');
@@ -116,6 +119,10 @@ async function teardownWorkspace(workspaceId, { actorId = null, reason = 'worksp
   });
   // Public report links stop resolving at once.
   await _run(steps, 'report shares', async () => _deleted(await ReportShare.deleteMany({ workspaceId })));
+  await _run(steps, 'dashboard links', async () => _deleted(await DashboardShare.deleteMany({ workspaceId })));
+  // No further dashboard emails. The schedule goes first: it is what opens new ones.
+  await _run(steps, 'dashboard email schedules', async () => _deleted(await DashboardSchedule.deleteMany({ workspaceId })));
+  await _run(steps, 'dashboard emails', async () => _deleted(await DashboardMail.deleteMany({ workspaceId })));
   // No further monthly report emails.
   await _run(steps, 'report schedule', async () => _deleted(await ReportSchedule.deleteMany({ workspaceId })));
   await _run(steps, 'pending report deliveries', async () =>
@@ -217,6 +224,12 @@ async function teardownOrganization(orgId, { actorId = null, reason = 'org_delet
   // a teardown), never those of a workspace that moved to another org.
   await _run(steps, 'org report shares', async () =>
     _deleted(await ReportShare.deleteMany(await orgScopedFilter(orgId, ReportShare))));
+  await _run(steps, 'org dashboard links', async () =>
+    _deleted(await DashboardShare.deleteMany(await orgScopedFilter(orgId, DashboardShare))));
+  await _run(steps, 'org dashboard email schedules', async () =>
+    _deleted(await DashboardSchedule.deleteMany(await orgScopedFilter(orgId, DashboardSchedule))));
+  await _run(steps, 'org dashboard emails', async () =>
+    _deleted(await DashboardMail.deleteMany(await orgScopedFilter(orgId, DashboardMail))));
   await _run(steps, 'org report schedules', async () =>
     _deleted(await ReportSchedule.deleteMany(await orgScopedFilter(orgId, ReportSchedule))));
   await _run(steps, 'org pending report deliveries', async () => {

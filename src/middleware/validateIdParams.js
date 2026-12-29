@@ -42,6 +42,7 @@ const ID_PARAMS = [
   'avatarId',
   'brandVoiceId',
   'competitorId',
+  'dashboardId', // ClientDashboard
   'designId', // ReportDesign (Report Builder)
   'historyId',
   'monitorId',

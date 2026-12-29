@@ -7,13 +7,23 @@ const ObservationEvent = require('../models/ObservationEvent');
 // Wave 0 (§3.2): the set itself now lives in the analytics event registry —
 // adding an event is a one-line registry change, covered by a conformance test
 // that parses the frontend's emit sites.
-const { ALLOWED_EVENTS } = require('../config/analyticsEvents');
+const { EVENTS, ALLOWED_EVENTS } = require('../config/analyticsEvents');
+// A browser may only send its own events. The others are written by our code
+// (recordObservation), and reports trust them, as in "quota_denied".
+const fromBrowser = (name) => ALLOWED_EVENTS.has(name) && EVENTS[name].lane === 'client';
 
 const MAX_EVENTS = 50;
 // Wave 0 review (F6): payload is Mixed under a 10MB body limit — without a cap,
 // one authed user at the 30/min limiter ceiling could push ~300MB/min into
 // Mongo. Oversized payloads are replaced, not dropped: the event still counts.
 const MAX_PAYLOAD_BYTES = 4096;
+
+// The Privacy Policy says that the statistics never include what people type.
+// These fields hold typed words or parts of an article, and no report reads
+// them. They are left out here, so an old page in an open tab cannot store
+// them either.
+const TYPED = ['query', 'keyword', 'anchor', 'targetUrl', 'section'];
+const withoutTyped = (payload) => Object.fromEntries(Object.entries(payload).filter(([key]) => !TYPED.includes(key)));
 
 // Wave 0 review (F2): organizationId is DERIVED from workspaceNumber, never
 // taken from the client — payload.orgId was client-controlled, so any authed
@@ -94,6 +104,32 @@ async function orgForUser(userId) {
   return orgId;
 }
 
+/**
+ * The workspace number comes from the browser, so it can be anybody's. An event
+ * counts for the organization only when the user belongs to it. Otherwise one
+ * customer could put "met a limit" on the account of another.
+ */
+const OrgMember = require('../models/OrgMember');
+const MEMBER_CACHE = new Map(); // userId:orgId → { yes: bool, at: ms }
+
+async function belongsTo(userId, orgId) {
+  if (!userId || !orgId) return false;
+  const key = `${userId}:${orgId}`;
+  const now = Date.now();
+  const hit = MEMBER_CACHE.get(key);
+  if (hit && now - hit.at < ORG_CACHE_TTL_MS) return hit.yes;
+  let yes = false;
+  try {
+    yes = Boolean(await OrgMember.exists({ organizationId: orgId, userId, status: 'active' })
+      || await Organization.exists({ _id: orgId, ownerId: userId }));
+  } catch {
+    return hit ? hit.yes : false;
+  }
+  if (MEMBER_CACHE.size >= ORG_CACHE_MAX) MEMBER_CACHE.clear();
+  MEMBER_CACHE.set(key, { yes, at: now });
+  return yes;
+}
+
 // Coerce a string-or-number id to a finite number, else null. The editor's
 // workspaceNumber/contentNumber props are strings, so a strict typeof check
 // would drop them.
@@ -115,8 +151,8 @@ async function ingestObservations(req, res) {
 
     const docs = [];
     for (const e of raw) {
-      if (!e || typeof e.event !== 'string' || !ALLOWED_EVENTS.has(e.event)) continue;
-      let payload = e.payload && typeof e.payload === 'object' ? e.payload : {};
+      if (!e || typeof e.event !== 'string' || !fromBrowser(e.event)) continue;
+      let payload = e.payload && typeof e.payload === 'object' ? withoutTyped(e.payload) : {};
       // Scoping fields are read BEFORE the size cap below — an oversized
       // payload loses its blob, never its workspace/content attribution.
       const workspaceNumber = toNum(payload.workspaceNumber);
@@ -148,7 +184,10 @@ async function ingestObservations(req, res) {
     // numbers only — cached, so this is usually zero lookups).
     const wsNums = [...new Set(docs.map((d) => d.workspaceNumber).filter((n) => n != null))];
     const orgByWs = new Map();
-    for (const n of wsNums) orgByWs.set(n, await orgForWorkspace(n));
+    for (const n of wsNums) {
+      const orgId = await orgForWorkspace(n);
+      orgByWs.set(n, (await belongsTo(userId, orgId)) ? orgId : null);
+    }
     // One lookup for the whole batch: every doc here belongs to the same
     // authenticated user, and events off a workspace route still need an org.
     const needsFallback = docs.some((d) => d.workspaceNumber == null);

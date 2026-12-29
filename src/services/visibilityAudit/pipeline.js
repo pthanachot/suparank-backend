@@ -22,6 +22,10 @@
  * asked again. Still no score: the report is delivered and costs nothing
  * (allowance.settle).
  *
+ * A question whose answers are all in is read while others are still asked,
+ * but only once a score is certain. What was read is saved in the stage
+ * "read" as always, so after a crash these few readings are paid twice too.
+ *
  * Throws coded errors for queue.js. Never logs an answer, a website or an email.
  */
 
@@ -50,6 +54,7 @@ const defaults = {
   checkReadiness: (p) => siteReadiness.checkReadiness(p),
   researchProspect: (p) => questionService.researchProspect(p),
   askAll: (p) => askService.askAll(p),
+  analyzeOne: (p) => resultService.analyzeOne(p),
   analyzeAll: (p) => resultService.analyzeAll(p),
   buildResult: (p) => resultService.buildResult(p),
   onDone: (audit) => events.onDone(audit),
@@ -94,6 +99,42 @@ function enoughAnswers(cells, answers) {
   return {
     report: good.length >= config.MIN_REPORT_MEASURED && engines >= config.MIN_REPORT_ENGINES,
     score: good.length >= config.MIN_MEASURED && engines >= config.MIN_ENGINES,
+  };
+}
+
+/** The answers that nobody has read yet. */
+const unreadOf = (cells, answers) => Object.fromEntries(cells.map((c) => [c.key, answers[c.key]])
+  .filter(([, a]) => isAnswer(a) && !(a.analysis && !a.analysis.degraded)));
+
+/**
+ * Reads questions as they come, a few at once and each of them once.
+ * @param {(question: object) => Promise<object>} read a failed one is left to analyzeAll
+ */
+function questionReader(read, isStopped) {
+  const found = {};
+  const seen = new Set();
+  const waiting = [];
+  const running = new Set();
+  const next = () => {
+    while (waiting.length && running.size < resultService.ANALYZER_CALLS && !isStopped()) {
+      const question = waiting.shift();
+      const work = Promise.resolve().then(() => read(question))
+        .then((analyses) => { Object.assign(found, analyses); }, () => {})
+        .then(() => { running.delete(work); next(); });
+      running.add(work);
+    }
+  };
+  return {
+    add(question) {
+      if (seen.has(question.id)) return;
+      seen.add(question.id);
+      waiting.push(question);
+      next();
+    },
+    async all() {
+      while (running.size) await Promise.all(running);
+      return found;
+    },
   };
 }
 
@@ -182,7 +223,18 @@ async function run(audit, job) {
   }
   await enter('ask', { ...asked, 'progress.total': start.total, 'progress.first': first, 'progress.askFrom': start.done }, doneMax);
 
-  const open = cells.filter((c) => !answers[c.key] || answers[c.key].status === 'error');
+  const isOpen = (c) => !answers[c.key] || answers[c.key].status === 'error';
+  const about = { brand, input, site, ctx };
+  const reader = questionReader((question) => deps.analyzeOne({
+    question, answers: unreadOf(cells.filter((c) => c.questionId === question.id), answers), ...about,
+  }), job.isStopped);
+  const readWhatIsComplete = () => {
+    // With a score for certain there is a report and no second try: no reading is paid for nothing.
+    if (!enoughAnswers(cells, answers).score) return;
+    for (const q of questions) if (!cells.some((c) => c.questionId === q.id && isOpen(c))) reader.add(q);
+  };
+
+  const open = cells.filter(isOpen);
   // Not by the number of tries: a deploy gives the try back, not the money.
   const spent = audit.startedAt && open.length ? await spentUsd(ctx.runId) : 0;
   if (spent >= SPEND_STOP_USD) {
@@ -210,6 +262,7 @@ async function run(audit, job) {
         if (err.code === 'RUN_LOST') throw err;
         unsaved.set(key, value); // paid for: saved again with the next stage
       }
+      readWhatIsComplete();
     };
     await deps.askAll({
       questions,
@@ -241,12 +294,12 @@ async function run(audit, job) {
 
   // ── Who is in them ──
   await enter('read');
-  const unread = Object.fromEntries(cells.map((c) => [c.key, answers[c.key]])
-    .filter(([, a]) => isAnswer(a) && !(a.analysis && !a.analysis.degraded)));
+  const unread = unreadOf(cells, answers);
   if (Object.keys(unread).length) {
-    const analyses = await deps.analyzeAll({
-      questions, answers: unread, brand, input, site, ctx, deadlineAt: Math.min(Date.now() + READ_BUDGET_MS, job.endsAt - 10 * SECOND),
-    });
+    const deadlineAt = Math.min(Date.now() + READ_BUDGET_MS, job.endsAt - 10 * SECOND);
+    questions.forEach((q) => reader.add(q));
+    const early = await reader.all();
+    const analyses = await deps.analyzeAll({ questions, answers: unread, early, ...about, deadlineAt });
     const set = {};
     for (const [key, analysis] of Object.entries(analyses)) {
       answers[key] = { ...answers[key], analysis };

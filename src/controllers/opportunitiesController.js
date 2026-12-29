@@ -23,19 +23,31 @@ const APPLIED_QUERY_CAP = 5;
 const RECOVERED_RECHECK_DAYS = 28;
 const RECOVERED_RECHECK_CAP = 10;
 const RECHECK_CONCURRENCY = 2;
+// Rows of one refresh that are written at the same time. One after another, 50
+// rows were 50 trips to the database in a row.
+const UPSERT_CONCURRENCY = 8;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** Run fn over items with at most `limit` in flight. */
+/**
+ * Run fn(item, index) over items with at most `limit` in flight. After an error
+ * no new item starts, and the ones on their way end before it is thrown.
+ */
 async function runLimited(items, limit, fn) {
   let next = 0;
+  const errors = [];
   const worker = async () => {
-    while (next < items.length) {
-      const item = items[next];
+    while (next < items.length && errors.length === 0) {
+      const at = next;
       next += 1;
-      await fn(item);
+      try {
+        await fn(items[at], at);
+      } catch (err) {
+        errors.push(err);
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (errors.length > 0) throw errors[0];
 }
 
 /** W11 / R4-8: a recovered row back in the page-2 band is applied again. */
@@ -287,9 +299,10 @@ async function syncStriking(workspaceId, ctx) {
   // C3: read again right before the metric writes (the recovery pass above
   // can take a while); after them, blank what was written if it turned OFF.
   if (!(await storageAllowed(orgId))) return liveStriking(workspaceId, top, truncated);
-  const enriched = [];
+  const found = new Array(top.length).fill(null); // in the order of `top`, whoever is written first
   const written = [];
-  for (const r of top) {
+  // Each keyword is one row of `top`, so no two writes meet on the same row.
+  await runLimited(top, UPSERT_CONCURRENCY, async (r, at) => {
     const metrics = {
       position: r.position, impressions: r.impressions, clicks: r.clicks,
       opportunity: r.opportunity, potentialClicks: r.potentialClicks,
@@ -298,7 +311,7 @@ async function syncStriking(workspaceId, ctx) {
       workspaceId, 'gsc_striking', r.keyword, '', metrics, { siteId: ctx.siteId || null },
     );
     if (doc?._id) written.push(doc._id);
-    if (doc.status === 'dismissed') continue; // never resurface
+    if (doc.status === 'dismissed') return; // never resurface
     let { status } = doc;
     // R4-8: a recovered row not re-checked this GET (older than 28 days or
     // past the cap) that the fresh striking list shows on page 2 again goes
@@ -310,8 +323,9 @@ async function syncStriking(workspaceId, ctx) {
       );
       status = 'applied';
     }
-    enriched.push({ ...r, opportunityId: doc._id, status, stored: true });
-  }
+    found[at] = { ...r, opportunityId: doc._id, status, stored: true };
+  });
+  const enriched = found.filter(Boolean);
   await blankIfStorageTurnedOff(orgId, written);
 
   // W4: open rows of this site that the fresh result no longer has (moved to
@@ -369,7 +383,13 @@ async function syncDecay(workspaceId, ctx, contents) {
   }
 
   const written = [];
-  for (const { p, content, norm } of pairs) {
+  const found = new Array(pairs.length).fill(null); // in the order of `pairs`
+  // Two addresses of Google can be one page here: those are written one after
+  // another, so the last one wins as before.
+  const samePage = new Map();
+  pairs.forEach((x, at) => samePage.set(x.norm, [...(samePage.get(x.norm) || []), at]));
+  const refresh = async (at) => {
+    const { p, content, norm } = pairs[at];
     const metrics = {
       position: null, impressions: p.impressions, clicks: p.clicks7,
       opportunity: null, potentialClicks: null,
@@ -381,14 +401,17 @@ async function syncDecay(workspaceId, ctx, contents) {
       { contentId: content._id, topQuery: p.topKeyword || '', siteId: ctx.siteId || null },
     );
     if (doc?._id) written.push(doc._id);
-    if (doc.status === 'dismissed') continue;
-    matched.push({
+    if (doc.status === 'dismissed') return;
+    found[at] = {
       ...p, opportunityId: doc._id, status: doc.status, stored: true,
       contentId: content._id, contentNumber: content.contentNumber,
-    });
-  }
+    };
+  };
+  await runLimited([...samePage.values()], UPSERT_CONCURRENCY, async (places) => {
+    for (const at of places) await refresh(at);
+  });
   await blankIfStorageTurnedOff(orgId, written);
-  return { matched, unmapped: unmapped.slice(0, 5) };
+  return { matched: found.filter(Boolean), unmapped: unmapped.slice(0, 5) };
 }
 
 // Best-effort per-tier credit cost of the agent run that Apply launches (a
@@ -412,13 +435,17 @@ const getWorkspaceOpportunities = async (req, res) => {
     if (ctx.needsReconnect) return sendNeedsReconnect(res);
     if (!ctx.propertyMatched) return res.json({ connected: true, propertyMatched: false });
 
-    const contents = await Content.find({
-      workspaceId: req.workspace._id, publishedUrl: { $nin: [null, ''] },
-    }).select('_id contentNumber publishedUrl').lean();
+    // Only the decay part needs the articles.
+    const decayOfArticles = async () => {
+      const contents = await Content.find({
+        workspaceId: req.workspace._id, publishedUrl: { $nin: [null, ''] },
+      }).select('_id contentNumber publishedUrl').lean();
+      return syncDecay(req.workspace._id, ctx, contents);
+    };
 
     const [{ rows, truncated }, decay, applyCreditCost] = await Promise.all([
       syncStriking(req.workspace._id, ctx),
-      syncDecay(req.workspace._id, ctx, contents),
+      decayOfArticles(),
       resolveApplyCost(ctx.orgId),
     ]);
 
@@ -440,7 +467,8 @@ const getWorkspaceOpportunities = async (req, res) => {
 
 const getContentOpportunities = async (req, res) => {
   try {
-    const content = await Content.findByNumber(req.workspace._id, req.params.contentNumber);
+    // Without the old versions: up to ten whole copies of the article, not used here.
+    const content = await Content.findByNumber(req.workspace._id, req.params.contentNumber, undefined, { versions: false });
     if (!content) return res.status(404).json({ error: 'Content not found' });
     // B4: same lock gate as getContent — a locked doc leaks no data.
     if (content.locked) return res.status(403).json({ error: 'This content is locked. Upgrade your plan to regain access.', locked: true });
@@ -452,8 +480,13 @@ const getContentOpportunities = async (req, res) => {
     if (ctx.needsReconnect) return sendNeedsReconnect(res);
     if (!ctx.propertyMatched) return res.json({ connected: true, propertyMatched: false });
 
-    const [{ rows, truncated }, applyCreditCost] = await Promise.all([
+    // Decay for this content (only if it has a publishedUrl). We only surface
+    // THIS article's own decline here — the "unmapped" list is a workspace-level
+    // concept (every OTHER declining page) and would be pure noise in a
+    // single-article panel, so it's intentionally omitted.
+    const [{ rows, truncated }, decay, applyCreditCost] = await Promise.all([
       syncStriking(req.workspace._id, ctx),
+      content.publishedUrl ? syncDecay(req.workspace._id, ctx, [content]) : { matched: [] },
       resolveApplyCost(ctx.orgId),
     ]);
 
@@ -473,22 +506,12 @@ const getContentOpportunities = async (req, res) => {
       else siteOpportunities.push(r);
     }
 
-    // Decay for this content (only if it has a publishedUrl). We only surface
-    // THIS article's own decline here — the "unmapped" list is a workspace-level
-    // concept (every OTHER declining page) and would be pure noise in a
-    // single-article panel, so it's intentionally omitted.
-    let decayOpportunities = [];
-    if (content.publishedUrl) {
-      const decay = await syncDecay(req.workspace._id, ctx, [content]);
-      decayOpportunities = decay.matched;
-    }
-
     res.json({
       connected: true,
       propertyMatched: true,
       contentOpportunities: contentOpportunities.slice(0, 15),
       siteOpportunities: siteOpportunities.slice(0, 10),
-      decayOpportunities,
+      decayOpportunities: decay.matched,
       truncated,
       applyCreditCost,
     });
@@ -568,7 +591,7 @@ const applyOpportunity = async (req, res) => {
     // decay item the article published at its page.
     let content = null;
     if (req.body?.contentNumber != null) {
-      content = await Content.findByNumber(req.workspace._id, req.body.contentNumber);
+      content = await Content.findByNumber(req.workspace._id, req.body.contentNumber, undefined, { versions: false });
     } else if (opp?.contentId) {
       content = await Content.findById(opp.contentId);
     } else if (live && live.source === 'gsc_decay') {

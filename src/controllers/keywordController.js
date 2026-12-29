@@ -965,6 +965,21 @@ async function getKeywordDetail(req, res) {
 // GET /:workspaceNumber/keywords/history
 // ═══════════════════════════════════════════════════════════════════════════════
 
+/** A search as KeywordSearch writes it: keyword trimmed and in lower case, country in upper case. */
+function searchPairKey({ seedKeyword, country }) {
+  return JSON.stringify([String(seedKeyword ?? '').trim().toLowerCase(), String(country ?? '').toUpperCase()]);
+}
+
+/** The number of rows saved for each of these searches, in one read: Map of searchPairKey to number. */
+async function savedRowCounts(entries) {
+  const pairs = new Map(entries.map((e) => [searchPairKey(e), { seedKeyword: e.seedKeyword, country: e.country }]));
+  if (pairs.size === 0) return new Map();
+  const rows = await KeywordSearch.find({ $or: [...pairs.values()] })
+    .select('seedKeyword country totalCount')
+    .lean();
+  return new Map(rows.map((row) => [searchPairKey(row), row.totalCount]));
+}
+
 async function getSearchHistory(req, res) {
   try {
     const workspace = req.workspace;
@@ -975,26 +990,16 @@ async function getSearchHistory(req, res) {
       .lean();
 
     // Enrich with totalCount from cache where available
-    const searches = await Promise.all(
-      historyEntries.map(async (entry) => {
-        const cached = await KeywordSearch.findOne({
-          seedKeyword: entry.seedKeyword,
-          country: entry.country,
-        })
-          .select('totalCount')
-          .lean();
-
-        return {
-          _id: entry._id,
-          seedKeyword: entry.seedKeyword,
-          country: entry.country,
-          searchedAt: entry.searchedAt,
-          totalCount: cached?.totalCount ?? 0,
-          locked: entry.locked || false,
-          createdOnPlan: entry.createdOnPlan || 'free',
-        };
-      }),
-    );
+    const counts = await savedRowCounts(historyEntries);
+    const searches = historyEntries.map((entry) => ({
+      _id: entry._id,
+      seedKeyword: entry.seedKeyword,
+      country: entry.country,
+      searchedAt: entry.searchedAt,
+      totalCount: counts.get(searchPairKey(entry)) ?? 0,
+      locked: entry.locked || false,
+      createdOnPlan: entry.createdOnPlan || 'free',
+    }));
 
     return res.json({ searches });
   } catch (err) {

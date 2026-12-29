@@ -39,6 +39,10 @@ const CrawlPage = require('../models/CrawlPage');
 const DEFAULT_MAX_PAGES = 500;
 const CONCURRENCY = 5;
 const REQUEST_DELAY_MS = 100;
+// How far a crawl may run ahead of the slow page it waits for. The pages that
+// came back meanwhile are kept in memory, so their size has a limit too.
+const MAX_AHEAD = 100;
+const MAX_AHEAD_CHARS = 20 * 1000 * 1000;
 const REQUEST_TIMEOUT_MS = 20000;
 const PROGRESS_SAVE_INTERVAL = 10;
 const MAX_CRAWL_HISTORY = 10; // keep last N crawl runs
@@ -1287,29 +1291,6 @@ function extractLinksAndTitle(html, pageUrl, baseDomain, originScheme = null) {
   return { title, links: [...links], linkPairs, noindex, h1, metaDescription, canonicalUrl };
 }
 
-/**
- * Simple async concurrency pool.
- */
-async function asyncPool(concurrency, items, fn) {
-  const results = [];
-  const executing = new Set();
-
-  for (const item of items) {
-    const p = fn(item).then((r) => {
-      executing.delete(p);
-      return r;
-    });
-    executing.add(p);
-    results.push(p);
-
-    if (executing.size >= concurrency) {
-      await Promise.race(executing);
-    }
-  }
-
-  return Promise.all(results);
-}
-
 // ─── robots.txt Sitemap lines (S15) ─────────────────────────────────────────
 
 /**
@@ -2312,40 +2293,94 @@ async function runCrawl(sitemap, { maxPages, trigger, startedAtMs, runStartMs = 
     let lastProgressSave = 0;
     let maxProgress = 0;
     let stoppedEarly = false;
-    while (!startBlocked && qi < queue.length && visited.size < maxPages) {
-      const batchSize = Math.min(CONCURRENCY, maxPages - visited.size);
-      const batch = [];
-      while (batch.length < batchSize && qi < queue.length) {
-        const item = queue[qi++];
-        if (visited.has(item.url)) continue;
-        visited.add(item.url);
-        batch.push(item);
+    // CONCURRENCY requests stay on the way all the time: while a slow page of
+    // the batch is awaited, the next URLs of the queue are asked for already.
+    // What is recorded, and in which order, is decided batch by batch as if
+    // nothing had been asked for early, so the rows do not depend on which page
+    // was faster. An early answer nobody needs (a redirect led to that page
+    // first, or the crawl stopped) is thrown away.
+    const asked = new Map(); // queue item -> { r, done }: asked for, not recorded yet
+    const flying = new Set(); // the `done` of those still on the way
+    let next = 0; // the queue place to ask for next
+    let batch = [];
+    let open = true;
+    const mayRunAhead = () => {
+      let early = 0; // asked for before their batch: they need a free place under the cap
+      let chars = 0;
+      let noPage = 0;
+      for (const [item, { r }] of asked) {
+        if (!visited.has(item.url)) early++;
+        if (!r) continue;
+        if (r.html) chars += r.html.length;
+        if (!(r.statusCode >= 200 && r.statusCode < 300)) noPage++;
       }
-      if (batch.length === 0) break;
-
-      const fetched = await asyncPool(CONCURRENCY, batch, async (item) => {
-        await new Promise((r) => setTimeout(r, deps.delayMs));
-        return { item, r: await fetchPage(item.fetchUrl || item.url) };
-      });
-      for (const { item, r } of fetched) recordFetch(item, r);
-      pagesProcessed += batch.length;
-
-      // Stop hammering a site that blocks us: after 10 checks, if 9 in 10
-      // were blocked, the rest will be too.
-      if (rows.length >= 10 && (counters.blocked + counters.forbidden) >= 0.9 * rows.length) {
-        stoppedEarly = true;
-        break;
+      if (visited.size + early >= maxPages) return false;
+      // Far ahead only on a site that keeps giving us pages: refusals are
+      // counted when they are recorded (below).
+      return asked.size < 2 * CONCURRENCY || (asked.size < MAX_AHEAD && chars < MAX_AHEAD_CHARS && noPage < CONCURRENCY);
+    };
+    const ask = () => {
+      while (open && flying.size < CONCURRENCY && next < queue.length) {
+        const item = queue[next];
+        if (!batch.includes(item)) {
+          if (visited.has(item.url)) { next++; continue; }
+          if (!mayRunAhead()) return;
+        }
+        next++;
+        const page = { r: null, done: null };
+        page.done = (async () => {
+          await new Promise((r) => setTimeout(r, deps.delayMs));
+          page.r = await fetchPage(item.fetchUrl || item.url);
+          flying.delete(page.done);
+          ask();
+        })();
+        page.done.catch(() => {}); // thrown where it is awaited
+        flying.add(page.done);
+        asked.set(item, page);
       }
+    };
+    try {
+      while (!startBlocked && qi < queue.length && visited.size < maxPages) {
+        const batchSize = Math.min(CONCURRENCY, maxPages - visited.size);
+        batch = [];
+        while (batch.length < batchSize && qi < queue.length) {
+          const item = queue[qi++];
+          if (visited.has(item.url)) { asked.delete(item); continue; }
+          visited.add(item.url);
+          batch.push(item);
+        }
+        if (batch.length === 0) break;
 
-      if (pagesProcessed - lastProgressSave >= PROGRESS_SAVE_INTERVAL) {
-        lastProgressSave = pagesProcessed;
-        const remaining = queue.length - qi;
-        const totalEstimate = Math.min(pagesProcessed + remaining, maxPages);
-        const rawProgress = Math.min(95, Math.round((pagesProcessed / Math.max(1, totalEstimate)) * 100));
-        maxProgress = Math.max(rawProgress, maxProgress); // never go backwards
-        const beatRes = await Sitemap.updateOne(ownFilter(sitemap), { $set: { crawlProgress: maxProgress, crawlHeartbeatAt: new Date() } });
-        if (!beatRes.matchedCount) throw new LostRunError();
+        for (const item of batch) {
+          ask();
+          while (!asked.has(item)) await Promise.race(flying); // all places taken: wait for one
+          const page = asked.get(item);
+          await page.done;
+          asked.delete(item);
+          recordFetch(item, page.r);
+        }
+        pagesProcessed += batch.length;
+
+        // Stop hammering a site that blocks us: after 10 checks, if 9 in 10
+        // were blocked, the rest will be too.
+        if (rows.length >= 10 && (counters.blocked + counters.forbidden) >= 0.9 * rows.length) {
+          stoppedEarly = true;
+          break;
+        }
+
+        if (pagesProcessed - lastProgressSave >= PROGRESS_SAVE_INTERVAL) {
+          lastProgressSave = pagesProcessed;
+          const remaining = queue.length - qi;
+          const totalEstimate = Math.min(pagesProcessed + remaining, maxPages);
+          const rawProgress = Math.min(95, Math.round((pagesProcessed / Math.max(1, totalEstimate)) * 100));
+          maxProgress = Math.max(rawProgress, maxProgress); // never go backwards
+          const beatRes = await Sitemap.updateOne(ownFilter(sitemap), { $set: { crawlProgress: maxProgress, crawlHeartbeatAt: new Date() } });
+          if (!beatRes.matchedCount) throw new LostRunError();
+        }
       }
+    } finally {
+      open = false; // a run that ended or stopped asks for nothing more
+      asked.clear();
     }
 
     // ── 7. Blocked? (S5) ───────────────────────────────────────────────────

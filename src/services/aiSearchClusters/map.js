@@ -258,9 +258,18 @@ async function loadLive({ orgId, sites, brand, keywords, maxAgeMs, now }) {
   };
 }
 
+/** The workspace's Search Console connection and its sites, null when it is not connected. */
+async function loadConnection(workspace) {
+  if (!workspace.organizationId) return null;
+  const conn = await GscConnection.findOne({ organizationId: workspace.organizationId })
+    .select('refreshToken persistData').maxTimeMS(LIMITS.queryMs).lean();
+  if (!siteResolver.isGscConnected(conn)) return null;
+  return { conn, all: await siteResolver.listGscSites(workspace._id) };
+}
+
 /**
  * The Google positions of the run's site: `live` rows first, stored `rows` for
- * the keywords Google did not answer.
+ * the keywords Google did not answer. `connection`: the promise of loadConnection.
  *   'not_connected'  no connection, or no property of this site
  *   'ok'             Google answered in full
  *   'partial'        a part only: stored rows, or a part of the site
@@ -268,12 +277,11 @@ async function loadLive({ orgId, sites, brand, keywords, maxAgeMs, now }) {
  *                    stored
  * Throws on a database error (the caller reports 'error').
  */
-async function loadSearch({ workspace, brand, keywords, now }) {
-  if (!workspace.organizationId) return NO_SEARCH;
-  const conn = await GscConnection.findOne({ organizationId: workspace.organizationId })
-    .select('refreshToken persistData').maxTimeMS(LIMITS.queryMs).lean();
-  if (!siteResolver.isGscConnected(conn)) return NO_SEARCH;
-  const sites = sitesFor(await siteResolver.listGscSites(workspace._id), brand);
+async function loadSearch({ workspace, brand, keywords, now, connection }) {
+  const connected = await connection;
+  if (!connected) return NO_SEARCH;
+  const { conn, all } = connected;
+  const sites = sitesFor(all, brand);
   if (sites.length === 0) return NO_SEARCH;
 
   // Storage off is "live queries only": nothing stored, and no longer in memory than any other live view.
@@ -461,14 +469,20 @@ async function buildRunMap({ run, workspace, role, fields, now = new Date() }) {
   // client opens the map but does not read the site's Google numbers.
   const mayReadSearch = can(role, 'sites.viewDashboards');
 
+  // The articles and the connection do not depend on the drill-downs, so they
+  // are read beside them. Only the keywords wait for the drill-downs.
+  const articlesJob = settle(() => loadArticles(workspace._id), 'articles');
+  const connection = mayReadSearch ? loadConnection(workspace) : null;
+  if (connection) connection.catch(() => {}); // loadSearch reports it
+
   const children = (await settle(() => loadChildren(run, fields), 'drill-downs')).value || [];
   const views = [main, ...children.map((c) => c.run)];
   const keywords = keywordsOf(views);
 
   const [articleRead, searchRead] = await Promise.all([
-    settle(() => loadArticles(workspace._id), 'articles'),
+    articlesJob,
     mayReadSearch
-      ? settle(() => loadSearch({ workspace, brand: main.brandDomain, keywords, now }), 'Search Console')
+      ? settle(() => loadSearch({ workspace, brand: main.brandDomain, keywords, now, connection }), 'Search Console')
       : { ok: true, value: NO_SEARCH },
   ]);
   const articles = indexArticles(articleRead.value || []);

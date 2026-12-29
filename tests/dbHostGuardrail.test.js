@@ -6,7 +6,7 @@
 const { describe, it, after } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { hostMismatch, checkConnectionHealth } = require('../src/config/database');
+const { hostMismatch, checkConnectionHealth, poolOptions } = require('../src/config/database');
 
 const ORIGINAL = process.env.EXPECTED_DB_HOST;
 after(() => {
@@ -59,5 +59,30 @@ describe('checkConnectionHealth (disconnected)', () => {
     process.env.EXPECTED_DB_HOST = 'abc123.mongodb.net';
     const health = checkConnectionHealth();
     assert.equal(health.expectedHostMatch, false);
+  });
+});
+
+describe('poolOptions', () => {
+  it('25 connections, 5 kept open, an idle one stays 5 minutes', () => {
+    assert.deepEqual(poolOptions({}), { maxPoolSize: 25, minPoolSize: 5, maxIdleTimeMS: 300000 });
+  });
+
+  it('takes the values of the environment', () => {
+    assert.deepEqual(
+      poolOptions({ DB_POOL_MAX: '40', DB_POOL_MIN: ' 0 ', DB_POOL_IDLE_MS: '60000' }),
+      { maxPoolSize: 40, minPoolSize: 0, maxIdleTimeMS: 60000 },
+    );
+  });
+
+  it('never keeps more open than the most allowed', () => {
+    assert.deepEqual(poolOptions({ DB_POOL_MAX: '3' }), { maxPoolSize: 3, minPoolSize: 3, maxIdleTimeMS: 300000 });
+  });
+
+  it('ignores a value that is no whole number, or one that would mean "no limit"', () => {
+    const usual = poolOptions({});
+    for (const bad of ['', ' ', '0', '-5', '2.5', 'many', '1e3']) {
+      assert.equal(poolOptions({ DB_POOL_MAX: bad }).maxPoolSize, usual.maxPoolSize, JSON.stringify(bad));
+    }
+    assert.equal(poolOptions({ DB_POOL_IDLE_MS: '5' }).maxIdleTimeMS, usual.maxIdleTimeMS);
   });
 });

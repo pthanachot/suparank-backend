@@ -18,6 +18,9 @@ const platformStatusSchema = new mongoose.Schema({
   cells: { type: String },
   busyMs: { type: Number, min: 0 },
   runningSince: { type: Date },
+  // Checks this engine has on its way at the same time; only in a scan that
+  // asks several prompts at once (services/aiTrackerScanSlots).
+  atOnce: { type: Number, min: 1 },
 }, { _id: false });
 
 const aiTrackerSchema = new mongoose.Schema({
@@ -71,6 +74,10 @@ const aiTrackerSchema = new mongoose.Schema({
   // earlier during a run ($min), so the time left never goes up. Unset when
   // a run starts (no default: $min sets a missing field, never a null one).
   scanEtaAt: { type: Date },
+  // Prompts each engine is asked at once in the queued or running scan, for
+  // the time a queued scan takes. Set when a person starts a scan; a
+  // scheduled one asks one after another (1, or not set).
+  scanAtOnce: { type: Number, min: 1 },
   dismissedCompetitors: { type: [String], default: [] },
   // v3 (UX #2 "Confirm your brand", "This is my site"): the brand profile
   // (services/aiTrackerBrandProfile). Other names of the brand, its other
@@ -93,6 +100,8 @@ const aiTrackerSchema = new mongoose.Schema({
  * 'queued'. Null when the run's prompts are unknown.
  * Examples (5 prompts): [0,0] → scanning, queued ×4; [2,2] → done ×2,
  * scanning, queued ×2; [5,3] → done ×3, scanning ×2; [5,5] → done ×5.
+ * A scan that asks several prompts at once (rows with `atOnce`) can finish
+ * the second before the first: there each prompt's own checks are read.
  */
 function promptStatesOf(promptIds, platformStatuses, scanStatus) {
   if (!Array.isArray(promptIds) || promptIds.length === 0) return null;
@@ -101,9 +110,26 @@ function promptStatesOf(promptIds, platformStatuses, scanStatus) {
     .filter((n) => n != null);
   const ids = promptIds.map((id) => String(id));
   if (scanStatus === 'pending' || counts.length === 0) return ids.map((promptId) => ({ promptId, state: 'queued' }));
+  const letters = sideBySideCells(platformStatuses);
+  if (letters) return ids.map((promptId, i) => ({ promptId, state: promptStateOfCells(letters, i) }));
   const lo = Math.min(...counts);
   const hi = Math.max(...counts);
   return ids.map((promptId, i) => ({ promptId, state: i < lo ? 'done' : i <= hi ? 'scanning' : 'queued' }));
+}
+
+/** The engines' cells of a scan that asks several prompts at once, else null. */
+function sideBySideCells(platformStatuses) {
+  const rows = (Array.isArray(platformStatuses) ? platformStatuses : []).filter(Boolean);
+  return rows.some((s) => s.atOnce > 0) && rows.every((s) => typeof s.cells === 'string' && s.cells.length > 0)
+    ? rows.map((s) => s.cells) : null;
+}
+
+/** Prompt `i` from the engines' cells: 'done' when no check of it is left,
+ *  'scanning' once one has started, else 'queued' (as the website reads them). */
+function promptStateOfCells(letters, i) {
+  const own = letters.map((cells) => cells[i] || 'q').filter((c) => c !== 's');
+  if (own.every((c) => c !== 'q' && c !== 'r')) return 'done';
+  return own.some((c) => c !== 'q') ? 'scanning' : 'queued';
 }
 
 /**
@@ -116,6 +142,13 @@ function promptsDoneOfStatuses(platformStatuses, total) {
     .map((s) => (s && Number.isFinite(s.completed) ? s.completed : null))
     .filter((n) => n != null);
   if (counts.length === 0) return null;
+  const letters = sideBySideCells(platformStatuses);
+  if (letters) {
+    const n = Number.isFinite(total) && total >= 0 ? total : letters[0].length;
+    let done = 0;
+    for (let i = 0; i < n; i += 1) if (promptStateOfCells(letters, i) === 'done') done += 1;
+    return done;
+  }
   const min = Math.max(0, Math.min(...counts));
   return Number.isFinite(total) && total >= 0 ? Math.min(total, min) : min;
 }

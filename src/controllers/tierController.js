@@ -141,38 +141,107 @@ const getTierInfo = async (req, res) => {
     const now = new Date();
     const monthPeriod = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
+    // Avatars and brand voices belong to workspaces: every one of the org, a
+    // locked one too (the tracker pool below counts unlocked workspaces only).
+    const inWorkspaces = async () => {
+      const wsIds = await Workspace.find({ organizationId: orgId }).distinct('_id');
+      return Promise.all([
+        Avatar.countDocuments({ workspace: { $in: wsIds }, locked: { $ne: true } }),
+        BrandVoice.countDocuments({ workspace: { $in: wsIds }, locked: { $ne: true } }),
+      ]);
+    };
+
+    // Money review: a paid org's monthly article count follows its billing
+    // cycle, the same key the article gates read (tierService.getArticlePeriod).
+    // null: the calendar month, or the read failed.
+    const articleCycle = async () => {
+      if ((config.articleLimitType || 'monthly') === 'lifetime') return null;
+      try {
+        const articlePeriod = await tierService.getArticlePeriod(orgId, 'monthly', now);
+        if (!tierService.isCyclePeriod(articlePeriod)) return null;
+        return { period: articlePeriod, used: await tierService.getArticleCount(orgId, articlePeriod) };
+      } catch (err) {
+        console.error('[tier-info] article cycle usage failed (calendar month shown):', err.message);
+        return null;
+      }
+    };
+
+    // px/SPEC.md T1 / contract K4: the AI Tracker ACTIVE-prompt pool (paid
+    // plans). usage.aiTrackerPromptsCreated stays (now the churn guard), so
+    // an older frontend keeps rendering during the deploy window. Free has
+    // no pool and keeps its lifetime entry only. Best effort: no entry when
+    // the count fails.
+    const trackerPool = async () => {
+      if (tier === 'free') return null;
+      try {
+        const cap = await trackerPromptCapacity.capacity(orgId, { tierInfo: { tier, config } });
+        return cap.limitUnits != null ? trackerPromptCapacity.usageEntry(cap) : null;
+      } catch (e) {
+        console.error('[tier-info] tracked prompts read failed:', e.message);
+        return null;
+      }
+    };
+
+    // AI Audits (aud/SPEC.md D1): the one Free audit counts on the org OWNER,
+    // not on the reader (the same counter visibilityAudit/allowance uses).
+    // null: the reader's own row is the right one. { failed }: no entry.
+    const auditsOfOwner = async () => {
+      if (redacted || planHidden || isOwner || config.visibilityAuditLimitType !== 'lifetime') return null;
+      try {
+        return { used: await UserUsageTracker.getCount(org.ownerId, 'visibilityAuditsRun') };
+      } catch (e) {
+        console.error('[tier-info] AI Audits usage read failed:', e.message);
+        return { failed: true };
+      }
+    };
+
+    // QA B112 (R6): the credit pools are already net of any run still in
+    // progress (preDeduct takes its reservation at the start), so a command
+    // waiting minutes for the writer's answer read as charged. `held` says how
+    // much of the gap is a hold that settles at the run's end; the editor shows
+    // the balance with it added back. `total` stays what can be spent now.
+    // Best effort: no figure (null) when the read fails.
+    const heldCredits = () => creditService.getHeld(orgId, req.user.userId, { orgPools: canViewOrgCredits })
+      .catch((e) => { console.error('[tier-info] held credits read failed:', e.message); return null; });
+
+    // None of these needs the answer of another one, so they run together.
     // QA B42: credits are deducted at the ORG level (creditService.preDeduct
     // increments UsageTracker{org, period: getPeriod(creditLimitType)}), so a
     // lifetime credit limit (Free) lives on the org's 'lifetime' row, not the
     // per-user tracker the other lifetime counters use. Reading the user row
     // made creditsUsed read 0 forever on Free.
-    const [monthlyUsage, userLifetimeUsage, orgLifetimeUsage] = await Promise.all([
+    const [
+      monthlyUsage, userLifetimeUsage, orgLifetimeUsage, sub,
+      seatUsage, [avatarCount, brandVoiceCount], wsCount, siteCount, sitemapCount,
+      cycle, trackedPrompts, ownerAudits, creditDoc, userCreditDoc, held, freeTierConfig,
+    ] = await Promise.all([
       UsageTracker.getUsage(orgId, monthPeriod),
       UserUsageTracker.getUsage(req.user.userId),
       UsageTracker.getUsage(orgId, 'lifetime'),
-    ]);
-
-    // Extra seats from the paid subscription (D4: past_due in grace still pays)
-    const sub = await Subscription.findOne({
-      organizationId: orgId,
-      ...tierService.paidStatusQuery(),
-    }).lean();
-    const extraSeats = sub?.purchasedExtraSeats || 0;
-
-    // Total counts (live from documents, unlocked only for consistency with creation checks)
-    const wsIds = await Workspace.find({ organizationId: orgId }).distinct('_id');
-    const [seatUsage, avatarCount, brandVoiceCount, wsCount, siteCount, sitemapCount] = await Promise.all([
+      // Extra seats from the paid subscription (D4: past_due in grace still pays)
+      Subscription.findOne({
+        organizationId: orgId,
+        ...tierService.paidStatusQuery(),
+      }).lean(),
+      // Total counts (live from documents, unlocked only for consistency with creation checks)
       // Phase 9: editor seats (org-wide) vs free client viewers (assigned) —
       // counted separately, both include pending invites.
       seatService.getSeatUsage(orgId),
-      Avatar.countDocuments({ workspace: { $in: wsIds }, locked: { $ne: true } }),
-      BrandVoice.countDocuments({ workspace: { $in: wsIds }, locked: { $ne: true } }),
+      inWorkspaces(),
       Workspace.countDocuments({ organizationId: orgId, locked: { $ne: true } }),
       // Same plain org-scoped counts the creation gates use (sitesController /
       // sitemapController) — the meter must never disagree with the 429.
       Site.countDocuments({ organizationId: orgId }),
       Sitemap.countDocuments({ organizationId: orgId }),
+      articleCycle(),
+      trackerPool(),
+      auditsOfOwner(),
+      Credit.findOne({ organizationId: orgId }).lean(),
+      UserCredit.findOne({ userId: req.user.userId }).lean(),
+      heldCredits(),
+      tierService.getTierConfig('free'),
     ]);
+    const extraSeats = sub?.purchasedExtraSeats || 0;
 
     // Build usage response keyed by counter name
     // Lifetime quotas are now user-level, so read from userLifetimeUsage.
@@ -197,19 +266,10 @@ const getTierInfo = async (req, res) => {
     // raw extraSeats count, which would mis-render as a finite cap.
     const seatsLimit = config.maxSeats != null ? config.maxSeats + extraSeats : null;
 
-    // Money review: a paid org's monthly article count follows its billing
-    // cycle, the same key the article gates read (tierService.getArticlePeriod).
     const articlesEntry = usageEntry('articlesCreated', 'maxArticlesPerMonth', 'articleLimitType');
-    if (articlesEntry.limitType !== 'lifetime') {
-      try {
-        const articlePeriod = await tierService.getArticlePeriod(orgId, 'monthly', now);
-        if (tierService.isCyclePeriod(articlePeriod)) {
-          articlesEntry.used = await tierService.getArticleCount(orgId, articlePeriod);
-          articlesEntry.period = articlePeriod;
-        }
-      } catch (err) {
-        console.error('[tier-info] article cycle usage failed (calendar month shown):', err.message);
-      }
+    if (cycle) {
+      articlesEntry.used = cycle.used;
+      articlesEntry.period = cycle.period;
     }
 
     const usage = {
@@ -232,42 +292,18 @@ const getTierInfo = async (req, res) => {
       sitemaps: { used: sitemapCount, limit: config.maxSitemaps ?? 3 },
     };
 
-    // px/SPEC.md T1 / contract K4: the AI Tracker ACTIVE-prompt pool (paid
-    // plans). aiTrackerPromptsCreated above stays (now the churn guard), so
-    // an older frontend keeps rendering during the deploy window. Free has
-    // no pool and keeps its lifetime entry only. Best effort: no entry when
-    // the count fails.
-    if (tier !== 'free') {
-      try {
-        const cap = await trackerPromptCapacity.capacity(orgId, { tierInfo: { tier, config } });
-        if (cap.limitUnits != null) usage.trackedPrompts = trackerPromptCapacity.usageEntry(cap);
-      } catch (e) {
-        console.error('[tier-info] tracked prompts read failed:', e.message);
-      }
-    }
+    if (trackedPrompts) usage.trackedPrompts = trackedPrompts;
 
-    // AI Audits (aud/SPEC.md D1). A missing limit is 0, never unlimited, and
-    // the one Free audit counts on the org OWNER, not on the reader (the same
-    // counter visibilityAudit/allowance uses). Best effort: no entry when the
-    // owner's count cannot be read.
-    if (!redacted && !planHidden) {
+    // AI Audits: a missing limit is 0, never unlimited. No entry when the
+    // owner's count could not be read.
+    if (!redacted && !planHidden && !ownerAudits?.failed) {
       const entry = usageEntry('visibilityAuditsRun', 'maxVisibilityAuditsPerMonth', 'visibilityAuditLimitType');
       if (entry.limit === undefined) entry.limit = 0;
-      try {
-        if (entry.limitType === 'lifetime' && !isOwner) {
-          entry.used = await UserUsageTracker.getCount(org.ownerId, 'visibilityAuditsRun');
-        }
-        usage.visibilityAuditsRun = entry;
-      } catch (e) {
-        console.error('[tier-info] AI Audits usage read failed:', e.message);
-      }
+      if (ownerAudits) entry.used = ownerAudits.used;
+      usage.visibilityAuditsRun = entry;
     }
 
     // ── Credit balance (org + user free) ──
-    const [creditDoc, userCreditDoc] = await Promise.all([
-      Credit.findOne({ organizationId: orgId }).lean(),
-      UserCredit.findOne({ userId: req.user.userId }).lean(),
-    ]);
     const userFree = userCreditDoc?.freeCredits || 0;
     // Editor+ see the full org balance; viewers/clients see only their own
     // user_free sample pool (org subscription/general balances are redacted — a
@@ -277,14 +313,6 @@ const getTierInfo = async (req, res) => {
     // 200). Balances can legitimately EXCEED the cap — admins top up user_free
     // directly — so consumers must clamp, never assume used = cap - balance.
     const userFreeCap = FREE_SAMPLE_POOL_CREDITS;
-    // QA B112 (R6): the pools above are already net of any run still in
-    // progress (preDeduct takes its reservation at the start), so a command
-    // waiting minutes for the writer's answer read as charged. `held` says how
-    // much of the gap is a hold that settles at the run's end; the editor shows
-    // the balance with it added back. `total` stays what can be spent now.
-    // Best effort: no figure (null) when the read fails.
-    const held = await creditService.getHeld(orgId, req.user.userId, { orgPools: canViewOrgCredits })
-      .catch((e) => { console.error('[tier-info] held credits read failed:', e.message); return null; });
     const creditBalance = canViewOrgCredits ? {
       subscription: creditDoc?.subscriptionCredits || 0,
       general: creditDoc?.generalCredits || 0,
@@ -309,7 +337,6 @@ const getTierInfo = async (req, res) => {
     // px/SPEC.md T1 (promptcap D10): a paid organization cannot spend personal
     // free slots on tracker prompts (the routes drop quotaSource 'free'), so
     // the tracker slot is served only on Free.
-    const freeTierConfig = await tierService.getTierConfig('free');
     const freeQuotaSlots = freeTierConfig ? {
       articlesCreated: {
         used: userLifetimeUsage?.articlesCreated ?? 0,

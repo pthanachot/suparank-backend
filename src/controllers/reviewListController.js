@@ -24,7 +24,7 @@ async function setItemCheck(req, res) {
     const state = body.state === null || body.state === undefined || body.state === 'open' ? null : body.state;
     if (state !== null && !REVIEW_CHECK_STATES.has(state)) return res.status(400).json({ error: 'Invalid state' });
 
-    const content = await Content.findByNumber(req.workspace._id, req.params.contentNumber);
+    const content = await Content.findByNumber(req.workspace._id, req.params.contentNumber, undefined, { versions: false });
     if (!content) return res.status(404).json({ error: 'Content not found' });
     if (content.locked) {
       return res.status(403).json({ error: 'This content is locked. Upgrade your plan to regain access.', locked: true });

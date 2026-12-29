@@ -161,11 +161,14 @@ const listWorkspaces = async (req, res) => {
     const tenantOrgId = tenantOf(req);
 
     // Active, UNLOCKED memberships only: a locked member is denied by detail.
-    const memberships = await OrgMember.find({
-      userId,
-      status: 'active',
-      locked: { $ne: true },
-    }).lean();
+    const [memberships, ownedOrgs] = await Promise.all([
+      OrgMember.find({
+        userId,
+        status: 'active',
+        locked: { $ne: true },
+      }).lean(),
+      Organization.find({ ownerId: userId }).select('_id').lean(),
+    ]);
 
     const roleByOrg = {}; // 'all'-scope org memberships
     const memberOrgIds = [];
@@ -204,7 +207,6 @@ const listWorkspaces = async (req, res) => {
       return g.workspaceId;
     });
 
-    const ownedOrgs = await Organization.find({ ownerId: userId }).select('_id').lean();
     const ownedOrgIds = ownedOrgs.map((o) => o._id);
     const ownedSet = new Set(ownedOrgIds.map(String));
 

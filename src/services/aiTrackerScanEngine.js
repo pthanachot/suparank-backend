@@ -30,6 +30,8 @@ const { isMeasured } = require('./aiTrackerVisibility');
 // Tracker 2.0 (T4): carried entries for the engines a run does not ask.
 // aiTrackerCarry requires only config, so there is no cycle.
 const { appendCarried } = require('./aiTrackerCarry');
+// The extra questions at once of a scan a person started (shared by all scans).
+const scanSlots = require('./aiTrackerScanSlots');
 // Test report Dec 19 (C1, H2, H3, M1, M2, M3): answer text and citation
 // repair, shared with the read paths. It reads this module lazily (no cycle).
 const answerRepair = require('./aiTrackerAnswerRepair');
@@ -4539,7 +4541,10 @@ function aggregateCompetitors(results, ownBrand, { isExcluded = null } = {}) {
  *   `plan`  Map promptId → engine ids to ask this run (a prompt not in it is
  *           asked on every engine, as before); the others are skipped;
  *   `carry` Map promptId → carried entries (services/aiTrackerCarry), appended
- *           to the prompt's result before the competitor table is built.
+ *           to the prompt's result before the competitor table is built;
+ *   `atOnce` prompts one engine may be asked at the same time (default 1, one
+ *           after another; more only for a scan a person started, see
+ *           services/aiTrackerScanSlots).
  * @returns {Promise<{ results: Array, competitorResults: Array }>}
  */
 // v3 lane G: every analysis of this run sees the monitor's brand profile
@@ -4549,7 +4554,7 @@ function runScan(tracker, ...rest) {
   return brandProfile.runWithTracker(tracker, () => runScanWithProfile(tracker, ...rest));
 }
 
-async function runScanWithProfile(tracker, prompts, competitors, onProgress, ctx, { plan = null, carry = null } = {}) {
+async function runScanWithProfile(tracker, prompts, competitors, onProgress, ctx, { plan = null, carry = null, atOnce = 1 } = {}) {
   // Phase 9 observability: wall-clock + analyzer-fallback rate per scan.
   // Fallback rate is the alert signal for "analyzer key dead / vendor down"
   // — the failure mode that silently degrades every metric (F3-13).
@@ -4572,6 +4577,8 @@ async function runScanWithProfile(tracker, prompts, competitors, onProgress, ctx
   availablePlatforms = availablePlatforms.filter((p) => tracker.defaultModels.includes(p.id));
 
   const totalSteps = availablePlatforms.length * prompts.length;
+  // Several prompts at once per engine? With one prompt there is nothing to share.
+  const sideBySide = atOnce > 1 && prompts.length > 1;
 
   // Guard: nothing to scan
   if (prompts.length === 0 || availablePlatforms.length === 0) {
@@ -4631,6 +4638,9 @@ async function runScanWithProfile(tracker, prompts, competitors, onProgress, ctx
     cells: (checkCells.get(p.id) || []).join(''),
     busyMs: checkTiming.get(p.id)?.busyMs || 0,
     runningSince: checkTiming.get(p.id)?.runningSince || null,
+    // Only when prompts run side by side: how many this engine has on its way.
+    // `completed` is then no longer "done up to here"; readers use the cells.
+    ...(sideBySide ? { atOnce: Math.max(1, checkTiming.get(p.id)?.lanes || 0) } : {}),
   }));
   // The percent is finished checks of the checks this run asks (skipped
   // ones left out), so the bar matches "12 of 30 checks".
@@ -4647,6 +4657,21 @@ async function runScanWithProfile(tracker, prompts, competitors, onProgress, ctx
     const pct = asked > 0 ? Math.round((done / asked) * 100) : (totalSteps > 0 ? 0 : 100);
     await onProgress(pct, buildPlatformStatuses());
   };
+  // The same with one write at a time, for prompts side by side: the next
+  // write says the newest state for everyone who asked meanwhile, so an older
+  // state is never written over a newer one.
+  let writing = null;
+  let nextWrite = null;
+  const emitInOrder = () => {
+    if (!writing) {
+      writing = emitProgress().finally(() => { writing = null; });
+      return writing;
+    }
+    if (!nextWrite) {
+      nextWrite = writing.catch(() => {}).then(() => { nextWrite = null; return emitInOrder(); });
+    }
+    return nextWrite;
+  };
 
   // Tracker 2.0 (T4): is this engine asked for this prompt on this run? Not
   // when executeScan's plan leaves it out (not due: it is carried instead).
@@ -4660,7 +4685,7 @@ async function runScanWithProfile(tracker, prompts, competitors, onProgress, ctx
     checkCells.set(platform.id, prompts.map((prompt) => (
       (prompt.models && prompt.models.length > 0 && !prompt.models.includes(platform.id)) || !isAsked(platform, prompt) ? 's' : 'q'
     )));
-    checkTiming.set(platform.id, { busyMs: 0, runningSince: null });
+    checkTiming.set(platform.id, { busyMs: 0, runningSince: null, running: new Map(), lanes: 0 });
   }
   // Pricing launch (T5): each (prompt, engine) call gets its own cost ctx, so
   // every ledger row it writes carries the prompt (a refresh unit is runId +
@@ -4728,7 +4753,8 @@ async function runScanWithProfile(tracker, prompts, competitors, onProgress, ctx
     : null;
 
   // `ctx` here is the per-call cost ctx (costCtxOf), shadowing runScan's.
-  const scanOnePromptOnPlatform = async (platform, prompt, ctx) => {
+  // `report` null: the caller writes the progress (prompts side by side).
+  const scanOnePromptOnPlatform = async (platform, prompt, ctx, report = emitProgress) => {
     // Skip if this prompt has per-prompt model selection and current platform isn't included
     if (prompt.models && prompt.models.length > 0 && !prompt.models.includes(platform.id)) {
       platformProgress.get(platform.id).completed++;
@@ -4738,7 +4764,9 @@ async function runScanWithProfile(tracker, prompts, competitors, onProgress, ctx
     // QA 19 Dec (M5): this engine's check of this prompt is running now.
     const checkStartedAt = Date.now();
     setCell(platform.id, prompt, 'r');
-    checkTiming.get(platform.id).runningSince = new Date(checkStartedAt);
+    const timing = checkTiming.get(platform.id);
+    timing.running.set(prompt, checkStartedAt);
+    timing.runningSince = new Date(checkStartedAt);
 
     const platformResult = {
       platformId: platform.id,
@@ -4839,15 +4867,17 @@ async function runScanWithProfile(tracker, prompts, competitors, onProgress, ctx
     platformProgress.get(platform.id).completed++;
     // QA 19 Dec (M5, UX #1): the check's outcome and the time it took.
     setCell(platform.id, prompt, platformResult.error ? 'f' : platformResult.noAnswer ? 'n' : 'd');
-    const timing = checkTiming.get(platform.id);
     timing.busyMs += Math.max(0, Date.now() - checkStartedAt);
-    timing.runningSince = null;
-    await emitProgress();
+    // The check that started last is the one that ends the run (time left).
+    timing.running.delete(prompt);
+    timing.runningSince = timing.running.size > 0 ? new Date(Math.max(...timing.running.values())) : null;
+    if (report) await report();
   };
 
   // UX audit H6: report once before any answer, so the first prompt reads
   // "Scanning" from second 0 (the first answer can take a minute or more).
-  await emitProgress();
+  // (Side by side: right after the first questions went out, below.)
+  if (!sideBySide) await emitProgress();
 
   // Tracker 2.0 (engines lane): a scheduled scan in priority mode
   // (TRACKER_SCRAPER_MODE_SCHEDULED=priority) queues every ChatGPT / Gemini
@@ -4863,8 +4893,59 @@ async function runScanWithProfile(tracker, prompts, competitors, onProgress, ctx
     googleMarketOfScan, ctx,
   );
 
+  // A scan a person started (`atOnce`): up to `atOnce` prompts of an engine at
+  // the same time. The first lane is always there, as in the loop below; the
+  // others need a place that all scans share (aiTrackerScanSlots), and a scan
+  // that found none tries again after each answer. Prompts start in run order.
+  const askSideBySide = async (platform) => {
+    const timing = checkTiming.get(platform.id);
+    const progress = platformProgress.get(platform.id);
+    const todo = prompts.filter((prompt) => checkCells.get(platform.id)[promptIndex.get(prompt._id.toString())] === 'q');
+    progress.completed += prompts.length - todo.length; // not asked: done at once
+    let at = 0;
+    const lanes = [];
+    const next = () => {
+      if (at >= todo.length) return null;
+      const prompt = todo[at++];
+      return scanOnePromptOnPlatform(platform, prompt, costCtxOf(platform, prompt), null);
+    };
+    const lane = async (extra) => {
+      try {
+        let check = next();
+        while (check) {
+          await check;
+          // The next question goes out before the state is written, so the
+          // page never shows an engine at work without a running check.
+          check = next();
+          if (check) check.catch(() => {}); // awaited above, unless the write fails
+          else timing.lanes--;
+          openLanes();
+          await emitInOrder();
+        }
+      } catch (err) {
+        at = todo.length; // the run failed: ask nothing more
+        throw err;
+      } finally {
+        if (extra) scanSlots.giveBackExtra(platform.id);
+      }
+    };
+    function openLanes() {
+      while (at < todo.length && timing.lanes < atOnce && (timing.lanes === 0 || scanSlots.takeExtra(platform.id))) {
+        const extra = timing.lanes > 0;
+        timing.lanes++;
+        const run = lane(extra);
+        run.catch(() => {}); // awaited below
+        lanes.push(run);
+      }
+    }
+    openLanes();
+    for (let i = 0; i < lanes.length; i++) await lanes[i]; // grows while they run
+    progress.status = 'completed';
+    await emitInOrder();
+  };
+
   // Each platform runs its prompts sequentially; platforms run in parallel.
-  const platformPromises = availablePlatforms.map(async (platform) => {
+  const platformPromises = sideBySide ? [...availablePlatforms.map(askSideBySide), emitInOrder()] : availablePlatforms.map(async (platform) => {
     for (const prompt of prompts) {
       // Tracker 2.0 (T4): a not-due engine is not asked; it counts as done at
       // once (in prompt order, so promptStatesOf's prefix rule holds) and

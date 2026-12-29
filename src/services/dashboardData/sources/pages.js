@@ -207,4 +207,4 @@ async function state() {
   return { status: 'ok', name: null };
 }
 
-module.exports = { run, state, countsToday: require('./ai').countsToday, joinPages, _internals: { flagOf } };
+module.exports = { run, state, countsToday: (ctx, today) => require('./ai').countsToday(ctx, today), joinPages, _internals: { flagOf } };

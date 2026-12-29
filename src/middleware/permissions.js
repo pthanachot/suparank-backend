@@ -116,6 +116,13 @@ function isOutsideTenant(organizationId, tenantOrgId) {
   return String(organizationId) !== String(tenantOrgId);
 }
 
+/** Starts a read before it is known to be needed. Its error is told only to who awaits it. */
+function readAhead(read) {
+  const job = Promise.resolve().then(read);
+  job.catch(() => {});
+  return job;
+}
+
 // resolveWorkspaceRole(workspace, userId, { tenantOrgId }) — the role-resolution
 // CORE of resolveWorkspaceWithRole, given an ALREADY-FETCHED workspace document.
 // Returns the role string ('owner' | org/ws role) or null when the user has no
@@ -136,26 +143,28 @@ async function resolveWorkspaceAccess(workspace, userId, { tenantOrgId = null } 
   if (isOutsideTenant(workspace.organizationId, tenantOrgId)) return none;
 
   if (workspace.organizationId) {
-    const org = await Organization.findById(workspace.organizationId).lean();
+    const readMember = () => OrgMember.findMembershipByOrg(workspace.organizationId, userId);
+    const readGrant = () => WorkspaceMember.findMembership(workspace._id, userId, workspace.organizationId);
+    // The three rows are read together, and the decision below takes them one
+    // by one. Who made the workspace is nearly always the owner, who needs only
+    // the first one. That is a guess about the reads, it grants nothing.
+    const guessOwner = Boolean(workspace.userId) && String(workspace.userId) === String(userId);
+    const memberAhead = guessOwner ? null : readAhead(readMember);
+    const grantAhead = guessOwner ? null : readAhead(readGrant);
+
+    const org = await Organization.findById(workspace.organizationId, 'ownerId').lean();
     if (!org) return none;
     // Org owner = workspace owner
     if (org.ownerId && org.ownerId.equals(userId)) {
       return { role: 'owner', orgWide: true };
     }
-    const membership = await OrgMember.findMembershipByOrg(
-      workspace.organizationId,
-      userId
-    );
+    const membership = await (memberAhead || readMember());
     if (!membership) return none;
     if (membership.accessScope === 'assigned') {
       // Scoped member: role comes from the per-workspace grant of THIS org
       // (a grant left behind by another org never resolves, MEM-10). No grant
       // for this workspace = no access.
-      const wsMembership = await WorkspaceMember.findMembership(
-        workspace._id,
-        userId,
-        workspace.organizationId
-      );
+      const wsMembership = await (grantAhead || readGrant());
       return wsMembership ? { role: wsMembership.role, orgWide: false } : none;
     }
     // accessScope 'all' (default): org-wide role

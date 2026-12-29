@@ -1348,7 +1348,7 @@ async function resolveContent(req, res) {
   const pre = req._prefetchedContent;
   const content = (pre && String(pre.contentNumber) === String(contentNumber))
     ? pre
-    : await Content.findByNumber(req.workspace._id, contentNumber);
+    : await Content.findByNumber(req.workspace._id, contentNumber, undefined, { versions: false });
   if (!content) {
     res.status(404).json({ error: 'Content not found' });
     return null;
@@ -1755,6 +1755,8 @@ async function setupSession(content, { avatarId, reuseSession, secondary, memory
           const ref = await timed(timings, 'styleRefLookup', () => Content.findByNumber(
             content.workspaceId,
             content.styleReferenceContentNumber,
+            undefined,
+            { versions: false },
           ));
           if (ref && !ref.locked && Array.isArray(ref.blocks) && ref.blocks.length > 0) {
             const refMd = blocksToMarkdown(ref.blocks);

@@ -2977,7 +2977,6 @@ async function _reportWorkspace(workspaceId, period) {
  */
 async function _aggregateSnapshotData(workspaceId, period, workspace) {
   const bounds = periodBounds(period);
-  let deepJob = null;
   const data = {
     workspaceName: workspace.name || 'Workspace',
     content: null,
@@ -2985,124 +2984,82 @@ async function _aggregateSnapshotData(workspaceId, period, workspace) {
     gsc: null,
     outcomes: null,
   };
-  const sourceErrors = [];
-
   // Each source is independent — one failing must not lose the others.
-  try {
-    data.content = await _aggregateContent(workspaceId, bounds);
-  } catch (err) {
-    sourceErrors.push({ source: 'content', error: err.message });
-  }
-  try {
-    data.tracker = await _aggregateTracker(workspaceId, bounds);
-  } catch (err) {
-    sourceErrors.push({ source: 'tracker', error: err.message });
-  }
+  const failed = new Map(); // source -> its error
+
+  // First what the other parts read, together: articles, tracker and Search
+  // Console (its own steps in a row).
+  const [content, tracker, search] = await Promise.all([
+    _orFailed('content', failed, () => _aggregateContent(workspaceId, bounds)),
+    _orFailed('tracker', failed, () => _aggregateTracker(workspaceId, bounds)),
+    _snapshotSearch(workspaceId, period, workspace, failed),
+  ]);
+  data.content = content;
+  data.tracker = tracker;
   data.reportTitle = reportTitleFor(data.workspaceName, data.tracker);
-  // The workspace's sites, read once for the GSC section, the deltas and
-  // What's Next (null when the read failed: each reader retries on its own).
-  let gscSites = null;
-  try {
-    gscSites = await _loadGscSites(workspaceId);
-    data.gsc = await _aggregateGsc(workspaceId, period, { sites: gscSites });
-    // W6: say why there are no numbers (storage off, not synced yet, ...).
-    if (!data.gsc) data.gscReason = await _gscMissingReason(workspace, gscSites);
-  } catch (err) {
-    sourceErrors.push({ source: 'gsc', error: err.message });
+  data.gsc = search.gsc;
+  if (search.reason !== undefined) data.gscReason = search.reason;
+  const gscSites = search.sites;
+  const sitesAgain = async () => gscSites || (await _loadGscSites(workspaceId));
+
+  // Then everything else, together.
+  const connected = analyticsDeps.connected();
+  if (!connected && !analyticsSkipWarned) {
+    analyticsSkipWarned = true;
+    console.warn('[reports] Mongo is not connected: GA4 and Bing are left out of report snapshots');
   }
-  // Report builder: Search Console month by month, on real period numbers
-  // only (never the approximate fallback). Its own source: a failure here
-  // keeps the headline numbers above.
-  if (data.gsc && !data.gsc.approximate) {
+  // crq M13: GA4 and Bing for the month. A failure is the block's status
+  // (null numbers), never a failed snapshot.
+  const analytics = async (kind, aggregate) => {
+    if (!connected) return undefined;
     try {
-      const history = await _aggregateGscHistory(workspaceId, period, data.gsc, { sites: gscSites || [] });
-      if (history) data.gsc.history = history;
+      return await aggregate({ ...workspace, _id: workspaceId }, period, await sitesAgain());
     } catch (err) {
-      sourceErrors.push({ source: 'gsc_history', error: err.message });
+      console.warn(`[reports] ${kind} source failed for workspace ${workspaceId}:`, err.message);
+      return _analyticsErrorBlock(kind);
     }
-  }
-  // The extra block of the full reports (reportDeep.js). It runs beside the
-  // steps below, stops after 15 seconds and never throws. No database (unit
-  // tests with stubbed models): no block.
-  if (analyticsDeps.connected()) {
-    deepJob = require('./reportDeep').buildDeep({
-      workspace: { ...workspace, _id: workspaceId },
-      period,
-      sources: { sites: gscSites || [], gsc: data.gsc, tracker: data.tracker },
-      now: analyticsDeps.now(),
-    });
-  }
-  // AI Visits: first-party AI crawler and AI referral counts, from the
-  // Mongo rollups only. The key stays absent when the workspace tracks no
-  // site; null plus aiVisitsReason when tracking covers no day of the month
-  // (namespace require so tests can stub it).
-  try {
-    const aiVisitReport = require('./aiVisitReportService');
-    const aiVisits = await aiVisitReport.aggregateForReport(workspaceId, period, bounds);
-    if (aiVisits !== undefined) data.aiVisits = aiVisits;
-    if (aiVisits === null) data.aiVisitsReason = await aiVisitReport.aiVisitsReason(workspaceId, period, bounds);
-  } catch (err) {
-    data.aiVisits = null;
-    delete data.aiVisitsReason;
-    sourceErrors.push({ source: 'aiVisits', error: err.message });
-  }
-  // Rec 14: per-content before/after deltas for contents with ≥2 outcome
-  // snapshots ≥14 days apart (namespace require so tests can stub it).
-  try {
-    const outcomeService = require('./outcomeService');
-    const rows = await outcomeService.getReportDeltas(workspaceId);
-    data.outcomes = rows.length > 0 ? { deltas: rows } : null;
-  } catch (err) {
-    sourceErrors.push({ source: 'outcomes', error: err.message });
-  }
-  // Phase 4: top open opportunities for "What's next" (AEO gaps first).
-  try {
+  };
+  const [visits, outcomes, opportunities, ga4, bing, built, manualPrevious] = await Promise.all([
+    // AI Visits, and after them the deltas: those read the sections above
+    // (tracker.latest/baseline, gsc, content, AI Visits) and only query for
+    // the previous-period counterparts.
+    _snapshotVisits(workspaceId, period, bounds, failed).then(async (aiVisits) => {
+      // Phase 4: headline deltas vs the previous period.
+      const deltas = await _orFailed('deltas', failed, () => _computeDeltas(
+        { ...data, ...aiVisits }, workspaceId, period, { sites: gscSites || undefined },
+      ));
+      return { aiVisits, deltas };
+    }),
+    // Rec 14: per-content before/after deltas for contents with ≥2 outcome
+    // snapshots ≥14 days apart (namespace require so tests can stub it).
+    _orFailed('outcomes', failed, async () => {
+      const rows = await require('./outcomeService').getReportDeltas(workspaceId);
+      return rows.length > 0 ? { deltas: rows } : null;
+    }),
+    // Phase 4: top open opportunities for "What's next" (AEO gaps first).
     // QA retest 3 (T11): SEO page rows only when this report has Search
-    // Console data (gsc is aggregated above).
-    data.opportunities = _reportOpportunities(
-      await _aggregateOpportunities(workspaceId, {
-        sites: gscSites || (await _loadGscSites(workspaceId)),
-        since: bounds.start,
-      }),
+    // Console data.
+    _orFailed('opportunities', failed, async () => _reportOpportunities(
+      await _aggregateOpportunities(workspaceId, { sites: await sitesAgain(), since: bounds.start }),
       data.gsc,
-    );
-  } catch (err) {
-    data.opportunities = null;
-    sourceErrors.push({ source: 'opportunities', error: err.message });
-  }
-  // Phase 4: headline deltas vs the previous period. Runs LAST — it reads
-  // the sections above (tracker.latest/baseline, gsc, content) and only
-  // queries for the previous-period counterparts.
-  try {
-    data.deltas = await _computeDeltas(data, workspaceId, period, { sites: gscSites || undefined });
-  } catch (err) {
-    data.deltas = null;
-    sourceErrors.push({ source: 'deltas', error: err.message });
-  }
-  // crq M13: GA4 and Bing for the month, side by side. A failure is the
-  // block's status (null numbers), never a failed snapshot.
-  if (!analyticsDeps.connected()) {
-    if (!analyticsSkipWarned) {
-      analyticsSkipWarned = true;
-      console.warn('[reports] Mongo is not connected: GA4 and Bing are left out of report snapshots');
-    }
-  } else {
-    const [ga4, bing] = await Promise.all([
-      ['ga4', _aggregateGa4],
-      ['bing', _aggregateBing],
-    ].map(async ([kind, aggregate]) => {
-      try {
-        const sites = gscSites || (await _loadGscSites(workspaceId));
-        return await aggregate({ ...workspace, _id: workspaceId }, period, sites);
-      } catch (err) {
-        console.warn(`[reports] ${kind} source failed for workspace ${workspaceId}:`, err.message);
-        return _analyticsErrorBlock(kind);
-      }
-    }));
+    )),
+    analytics('ga4', _aggregateGa4),
+    analytics('bing', _aggregateBing),
+    // The extra block of the full reports (reportDeep.js). It stops after 15
+    // seconds and never throws. No database (unit tests with stubbed models):
+    // no block.
+    connected ? _snapshotDeep(workspaceId, period, workspace, { sites: gscSites || [], gsc: data.gsc, tracker: data.tracker }) : null,
+    _manualOfMonthBefore(workspaceId, period),
+  ]);
+
+  Object.assign(data, visits.aiVisits);
+  data.outcomes = outcomes;
+  data.opportunities = opportunities;
+  data.deltas = visits.deltas;
+  if (connected) {
     data.ga4 = ga4;
     data.bing = bing;
   }
-
   // crq review fix: a failed GA4 / Bing read is a builder-only source error
   // (the classic public page never shows these sources).
   for (const kind of ['ga4', 'bing']) {
@@ -3110,36 +3067,103 @@ async function _aggregateSnapshotData(workspaceId, period, workspace) {
     // Only a failed read ('error': 5xx, timeout, quota): not_connected,
     // no_property and needs_reconnect are states, not failures (the monthly
     // email would otherwise retry an empty month forever).
-    if (block && typeof block === 'object' && block.status === 'error') {
-      sourceErrors.push({ source: kind, error: block.status });
-    }
+    if (block && typeof block === 'object' && block.status === 'error') failed.set(kind, block.status);
   }
+  const deepFailed = built ? built.failed : [];
+  if (built) data.deep = built.deep;
+  if (deepFailed.length > 0) failed.set('deep', deepFailed.join(', ').slice(0, 200));
+  if (manualPrevious) data.manualPrevious = manualPrevious;
 
-  let deepFailed = [];
-  if (deepJob) {
+  // In a fixed order, whichever source gave up first.
+  const sourceErrors = SNAPSHOT_SOURCES.filter((s) => failed.has(s)).map((source) => ({ source, error: failed.get(source) }));
+  if (sourceErrors.length > 0) data.sourceErrors = sourceErrors;
+  return { data, freshAnalytics: { ga4: data.ga4, bing: data.bing, deepFailed } };
+}
+
+/** The sources of a snapshot in the order the report lists those that failed. */
+const SNAPSHOT_SOURCES = [
+  'content', 'tracker', 'gsc', 'gsc_history', 'aiVisits', 'outcomes', 'opportunities', 'deltas', 'ga4', 'bing', 'deep',
+];
+
+/** What `read` answers, or null with its error in `failed`. */
+async function _orFailed(source, failed, read) {
+  try {
+    return await read();
+  } catch (err) {
+    failed.set(source, err.message);
+    return null;
+  }
+}
+
+/** Search Console of the month: { sites, gsc, reason }. No `reason` when there are numbers, or none could be read. */
+async function _snapshotSearch(workspaceId, period, workspace, failed) {
+  // The workspace's sites, read once for the GSC section, the deltas and
+  // What's Next (null when the read failed: each reader retries on its own).
+  const out = { sites: null, gsc: null };
+  try {
+    out.sites = await _loadGscSites(workspaceId);
+    out.gsc = await _aggregateGsc(workspaceId, period, { sites: out.sites });
+    // W6: say why there are no numbers (storage off, not synced yet, ...).
+    if (!out.gsc) out.reason = await _gscMissingReason(workspace, out.sites);
+  } catch (err) {
+    failed.set('gsc', err.message);
+  }
+  // Report builder: Search Console month by month, on real period numbers
+  // only (never the approximate fallback). Its own source: a failure here
+  // keeps the headline numbers above.
+  if (out.gsc && !out.gsc.approximate) {
     try {
-      const built = await deepJob;
-      data.deep = built.deep;
-      deepFailed = built.failed;
+      const history = await _aggregateGscHistory(workspaceId, period, out.gsc, { sites: out.sites || [] });
+      if (history) out.gsc.history = history;
     } catch (err) {
-      console.warn(`[reports] deep block left out for workspace ${workspaceId}:`, err.message);
+      failed.set('gsc_history', err.message);
     }
-    if (deepFailed.length > 0) sourceErrors.push({ source: 'deep', error: deepFailed.join(', ').slice(0, 200) });
   }
+  return out;
+}
 
-  // crq M13: the month before's manual values, for the comparison.
+/**
+ * AI Visits: first-party AI crawler and AI referral counts, from the Mongo
+ * rollups only, as { aiVisits, aiVisitsReason }. The key stays absent when the
+ * workspace tracks no site; null plus aiVisitsReason when tracking covers no
+ * day of the month (namespace require so tests can stub it).
+ */
+async function _snapshotVisits(workspaceId, period, bounds, failed) {
+  try {
+    const aiVisitReport = require('./aiVisitReportService');
+    const aiVisits = await aiVisitReport.aggregateForReport(workspaceId, period, bounds);
+    if (aiVisits === undefined) return {};
+    if (aiVisits !== null) return { aiVisits };
+    return { aiVisits, aiVisitsReason: await aiVisitReport.aiVisitsReason(workspaceId, period, bounds) };
+  } catch (err) {
+    failed.set('aiVisits', err.message);
+    return { aiVisits: null };
+  }
+}
+
+/** The deep block, { deep, failed }, or null when it could not be built. */
+async function _snapshotDeep(workspaceId, period, workspace, sources) {
+  try {
+    return await require('./reportDeep').buildDeep({
+      workspace: { ...workspace, _id: workspaceId }, period, sources, now: analyticsDeps.now(),
+    });
+  } catch (err) {
+    console.warn(`[reports] deep block left out for workspace ${workspaceId}:`, err.message);
+    return null;
+  }
+}
+
+/** crq M13: the month before's manual values, for the comparison. */
+async function _manualOfMonthBefore(workspaceId, period) {
   try {
     const before = await ReportSnapshot.findOne({ workspaceId, period: _shiftPeriod(period, -1) })
       .select('data.manual')
       .lean();
-    const manualPrevious = _manualPreviousOf(before?.data?.manual);
-    if (manualPrevious) data.manualPrevious = manualPrevious;
+    return _manualPreviousOf(before?.data?.manual);
   } catch (err) {
     console.warn(`[reports] manualPrevious read failed for ${period}:`, err.message);
+    return null;
   }
-
-  if (sourceErrors.length > 0) data.sourceErrors = sourceErrors;
-  return { data, freshAnalytics: { ga4: data.ga4, bing: data.bing, deepFailed } };
 }
 
 /** The month's stored values a generate carries forward (null: no snapshot yet). */

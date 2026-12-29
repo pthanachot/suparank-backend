@@ -57,14 +57,15 @@ const listOrganizations = async (req, res) => {
     const userId = req.user.userId;
     const tenantOrgId = tenantOf(req);
 
-    // Orgs user owns
-    let ownedOrgs = await Organization.find({ ownerId: userId }).lean();
-
-    // Orgs user is a member of
-    const memberships = await OrgMember.find({
-      userId,
-      status: 'active',
-    }).lean();
+    // Orgs user owns, and orgs user is a member of
+    const [owned, memberships] = await Promise.all([
+      Organization.find({ ownerId: userId }).lean(),
+      OrgMember.find({
+        userId,
+        status: 'active',
+      }).lean(),
+    ]);
+    let ownedOrgs = owned;
 
     // Self-heal: this list drives the frontend's "needs org" guard. A
     // self-serve user with none (legacy account, or a signup whose bootstrap

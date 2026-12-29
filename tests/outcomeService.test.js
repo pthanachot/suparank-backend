@@ -401,6 +401,32 @@ describe('getReportDeltas', () => {
       positionDelta: -6, clicksDelta: 20, scoreDelta: 20,
     });
   });
+
+  it('reads several articles at once: the same rows in the same order, and never more than maxRows', async () => {
+    const articles = Array.from({ length: 34 }, (_, i) => ({ _id: `c${i}`, title: `Article ${i}`, contentNumber: i }));
+    Content.find = () => ({ select: () => ({ lean: async () => articles }) });
+    let now = 0; let most = 0; const asked = [];
+    ContentOutcome.find = (filter) => ({ sort: () => ({ select: () => ({
+      lean: async () => {
+        const i = Number(filter.contentId.slice(1));
+        asked.push(i);
+        now += 1; most = Math.max(most, now);
+        await new Promise((resolve) => { setTimeout(resolve, 10 - (i % 10)); }); // the later ones answer first
+        now -= 1;
+        // Every third article has no history yet.
+        return i % 3 === 0 ? [] : [
+          { date: new Date('2026-06-01'), gscPosition: 20, gscClicks: 1, overallScore: 50 },
+          { date: new Date('2026-07-01'), gscPosition: 20 - i, gscClicks: 1 + i, overallScore: 50 },
+        ];
+      },
+    }) }) });
+    const expected = articles.filter((_, i) => i % 3 !== 0).map((a) => a.title);
+    assert.deepEqual((await getReportDeltas('ws1')).map((r) => r.title), expected.slice(0, 20));
+    assert.ok(most > 1 && most <= 10, `at once: ${most}`);
+    assert.ok(asked.length <= 30, 'articles behind the last row are not read');
+    assert.deepEqual((await getReportDeltas('ws1', { maxRows: 3 })).map((r) => r.positionDelta), [-1, -2, -4]);
+    assert.deepEqual((await getReportDeltas('ws1', { maxRows: 100 })).map((r) => r.title), expected);
+  });
 });
 
 describe('utcDay', () => {

@@ -376,9 +376,11 @@ async function getArticlePeriod(orgId, limitType = 'monthly', now = new Date()) 
  * also counts the current calendar month (see the transition note above).
  */
 async function getArticleCount(orgId, period) {
-  const used = await UsageTracker.getCount(orgId, ARTICLE_COUNTER, period);
-  if (!isCyclePeriod(period)) return used;
-  const legacy = await UsageTracker.getCount(orgId, ARTICLE_COUNTER, getPeriod('monthly'));
+  if (!isCyclePeriod(period)) return UsageTracker.getCount(orgId, ARTICLE_COUNTER, period);
+  const [used, legacy] = await Promise.all([
+    UsageTracker.getCount(orgId, ARTICLE_COUNTER, period),
+    UsageTracker.getCount(orgId, ARTICLE_COUNTER, getPeriod('monthly')),
+  ]);
   return (Number(used) || 0) + (Number(legacy) || 0);
 }
 

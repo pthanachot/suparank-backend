@@ -84,7 +84,7 @@ async function resolveContentInternal(req, res) {
     res.status(404).json({ error: 'Workspace not found' });
     return null;
   }
-  const content = await Content.findByNumber(workspace._id, contentNumber);
+  const content = await Content.findByNumber(workspace._id, contentNumber, undefined, { versions: false });
   if (!content) {
     res.status(404).json({ error: 'Content not found' });
     return null;
@@ -101,7 +101,7 @@ async function resolveContentInternal(req, res) {
 // path — no user scope — and deliberately keeps its own lookup.)
 async function resolveContentForUser(req, res) {
   const { contentNumber } = req.params;
-  const content = await Content.findByNumber(req.workspace._id, contentNumber);
+  const content = await Content.findByNumber(req.workspace._id, contentNumber, undefined, { versions: false });
   if (!content) {
     res.status(404).json({ error: 'Content not found' });
     return null;

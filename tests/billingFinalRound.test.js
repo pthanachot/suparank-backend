@@ -26,7 +26,8 @@ const mongoose = require('mongoose');
 
 // ── Fake Stripe (shared by every `new Stripe()`) ──
 const stripeState = {
-  retrieve: null, // (id) => subscription, may throw
+  retrieve: null, // (id, options) => subscription, may throw
+  schedule: null, // what subscriptionSchedules.retrieve answers
   list: [],
   sessions: [],
   portal: [],
@@ -37,11 +38,11 @@ class FakeStripe {
   constructor() {
     const count = (fn) => async (...a) => { stripeState.calls += 1; return fn(...a); };
     this.subscriptions = {
-      retrieve: count(async (id) => (stripeState.retrieve ? stripeState.retrieve(id) : { id, status: 'active', items: { data: [] } })),
+      retrieve: count(async (id, opts) => (stripeState.retrieve ? stripeState.retrieve(id, opts) : { id, status: 'active', items: { data: [] } })),
       list: count(async () => ({ data: stripeState.list })),
       update: count(async (id, p) => { stripeState.updates.push({ id, ...p }); return { id }; }),
     };
-    this.subscriptionSchedules = { release: count(async () => ({})), retrieve: count(async () => ({ phases: [] })) };
+    this.subscriptionSchedules = { release: count(async () => ({})), retrieve: count(async () => stripeState.schedule || { phases: [] }) };
     this.subscriptionItems = { del: count(async (id) => ({ id })), create: count(async () => ({ id: 'si_new' })), update: count(async () => ({})) };
     this.paymentMethods = { retrieve: count(async () => ({})) };
     this.customers = { create: count(async () => ({ id: 'cus_new' })) };
@@ -105,6 +106,7 @@ beforeEach(async () => {
   templated.length = 0;
   rearmed.length = 0;
   stripeState.retrieve = null;
+  stripeState.schedule = null;
   stripeState.list = [];
   stripeState.sessions.length = 0;
   stripeState.portal.length = 0;
@@ -553,5 +555,39 @@ describe('R6-3: the subscription endpoint says whether seats can be bought', () 
     const r = await run(billingController.getSubscription, as(user, { query: { orgId: String(org._id) } }));
     assert.equal(r.body.extraSeatsPurchasable, true);
     assert.equal(r.body.extraSeatsUnavailableCode, null);
+  });
+});
+
+// ─── The planned change comes with the subscription ─────────────────────────
+
+describe('getSubscription: a planned plan change', () => {
+  test('one call to Stripe, and the same answer as with the schedule read on its own', async () => {
+    const user = await makeUser();
+    const org = await orgOf(user);
+    await paidSub(org, { planId: 'agency-monthly' });
+    const nextPrice = Object.keys(PRICE_TO_PLAN).find((k) => PRICE_TO_PLAN[k] === 'pro-monthly');
+    const start = Math.floor(Date.now() / 1000) + 10 * 24 * 3600;
+    const schedule = { id: 'sub_sched_1', phases: [{ start_date: 1, items: [{ price: AGENCY_MONTHLY_PRICE }] }, { start_date: start, items: [{ price: nextPrice }] }] };
+    const ask = () => run(billingController.getSubscription, as(user, { query: { orgId: String(org._id) } }));
+    const base = (id) => ({ id, status: 'active', items: { data: [{ id: 'si_1', quantity: 1, price: { id: AGENCY_MONTHLY_PRICE, unit_amount: 29900, currency: 'usd', recurring: { interval: 'month', interval_count: 1 } } }] } });
+
+    let options = null;
+    stripeState.retrieve = (id, opts) => { options = opts; return { ...base(id), schedule }; };
+    stripeState.calls = 0;
+    const joined = await ask();
+    assert.deepEqual(options, { expand: ['schedule'] });
+    assert.equal(stripeState.calls, 1);
+    assert.equal(joined.body.pendingPlanChange.planId, 'pro-monthly');
+    assert.equal(joined.body.pendingPlanChange.effectiveDate, new Date(start * 1000).toISOString());
+
+    // Only its id came: it is read on its own.
+    stripeState.schedule = schedule;
+    stripeState.retrieve = (id) => ({ ...base(id), schedule: 'sub_sched_1' });
+    stripeState.calls = 0;
+    assert.deepEqual((await ask()).body, joined.body);
+    assert.equal(stripeState.calls, 2);
+
+    stripeState.retrieve = (id) => ({ ...base(id), schedule: null });
+    assert.equal((await ask()).body.pendingPlanChange, null);
   });
 });

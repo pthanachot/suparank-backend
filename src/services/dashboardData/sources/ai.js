@@ -463,16 +463,23 @@ async function answerOne(q, plan, tracker, load) {
   return baseResult(plan, { status: 'unavailable', notes });
 }
 
-/** A scan of today is whole, so it counts at once. */
-async function countsToday(ctx, today) {
+/** A scan of today is whole, so it counts at once. The monitor and its stamp stay in `seen` for run(). */
+async function countsToday(ctx, today, seen) {
   const tracker = await reader.findMonitor(ctx);
-  return !!tracker && reader.scannedSince(tracker, dayStart(today));
+  if (!tracker) return false;
+  if (seen) {
+    seen.tracker = tracker;
+    seen.stamp = reader.stampOf(tracker);
+    seen.stamp.catch(() => {}); // told to run(), which waits for it
+  }
+  return reader.scannedSince(tracker, dayStart(today));
 }
 
 async function run(ctx, plan) {
-  const tracker = await reader.findMonitor(ctx);
+  const seen = plan.seen || {};
+  const tracker = seen.tracker || await reader.findMonitor(ctx);
   if (!tracker) return sameForAll(plan, 'not_linked');
-  const stamp = await reader.stampOf(tracker);
+  const stamp = await (seen.stamp || reader.stampOf(tracker));
   return reader.inScope(tracker, () => {
     const load = stateLoader(tracker, plan);
     return answerEach(plan, (q) => answerOne(q, plan, tracker, load), { source: 'ai', ctx, stamp, fresh: FRESH_MS });

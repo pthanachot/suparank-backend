@@ -317,6 +317,66 @@ describe('a deploy', () => {
   });
 });
 
+describe('reading while others are still asked', () => {
+  const shownOf = ({ result }) => ({ score: result.score, headline: result.headline, rivals: result.rivals, openQuestions: result.openQuestions, engines: result.engines, fixes: result.fixes });
+
+  test('complete questions are read early, each once, and the visitor stays at "ask"', async () => {
+    const readings = [];
+    vendor.read = async (items, question) => { readings.push({ question, engines: items.map((i) => i.engine) }); };
+    const { audit } = await start();
+    holdAfter(30); // the answers of the last six questions by Perplexity are missing
+    await queue.pump();
+    await until(async () => keysOf(await read(audit)).length >= 30, '30 answers');
+    await until(() => readings.length >= 2, 'the first two questions');
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    assert.deepEqual(readings.map((r) => r.question.slice(0, 10)).sort(), ['Question 1', 'Question 2'], 'only what is complete');
+    const running = await read(audit);
+    assert.equal(running.stage, 'ask');
+    assert.ok(Object.values(running.answers).every((a) => !a.analysis));
+
+    vendor.open();
+    const done = await status(audit, 'done');
+    assert.equal(readings.length, config.QUESTION_COUNT, 'each question is paid for once');
+    assert.equal(new Set(readings.map((r) => r.question)).size, config.QUESTION_COUNT);
+    // The same answers in the same order as when everything is read at the end.
+    for (const r of readings) assert.deepEqual(r.engines, config.ENGINES.filter((e) => e.questions > Number(r.question.match(/\d+/)[0]) - 1).map((e) => e.id));
+    assert.ok(Object.values(done.answers).every((a) => a.analysis && !a.analysis.degraded));
+
+    // The report of an audit that reads everything at the end, as before.
+    run.resetRun();
+    run.pipeline.__test.setDeps({ analyzeOne: async () => ({}) });
+    org = await seedOrg({ tier: 'pro' });
+    await seedPage(org._id);
+    const late = await start();
+    await queue.pump();
+    assert.deepEqual(shownOf(done), shownOf(await status(late.audit, 'done')));
+  });
+
+  test('nothing is read early while a second try is still possible', async () => {
+    config.availableEngines = () => config.ENGINES.slice(0, 2); // enough for a report, never for a score
+    const { audit } = await start();
+    holdAfter(14);
+    await queue.pump();
+    await until(async () => keysOf(await read(audit)).length >= 14, '14 answers');
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    assert.equal(vendor.readings, 0);
+    vendor.open();
+    await status(audit, 'done');
+    assert.equal(vendor.readings, config.QUESTION_COUNT);
+  });
+
+  test('an early reading that fails is done again with the others', async () => {
+    let failed = 0;
+    vendor.read = async (items, question, n) => { if (n <= 2) { failed += 1; throw new Error('503'); } };
+    const { audit } = await start();
+    await queue.pump();
+    const done = await status(audit, 'done');
+    assert.equal(failed, 2);
+    assert.equal(vendor.readings, config.QUESTION_COUNT + 2);
+    assert.ok(Object.values(done.answers).every((a) => a.analysis && !a.analysis.degraded));
+  });
+});
+
 describe('no report', () => {
   const dead = async () => { throw new Error('503'); };
 

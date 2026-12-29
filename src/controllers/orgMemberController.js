@@ -204,19 +204,47 @@ const listMembers = async (req, res) => {
         .json({ error: 'You do not have access to the member list' });
     }
 
-    const members = await OrgMember.find({ organizationId: org._id })
-      .sort({ createdAt: 1 })
-      .lean();
-
-    // Workspace assignments per member (for accessScope 'assigned' rows).
-    // MEM-10: grants on a workspace that was deleted or moved out of this org
-    // are stale. They grant nothing, so they are not listed or counted.
-    const assignments = await seatService.filterLiveGrants(
+    // None of these needs the answer of another one, so they are read together.
+    const withUsers = async () => {
+      const rows = await OrgMember.find({ organizationId: org._id })
+        .sort({ createdAt: 1 })
+        .lean();
+      // User info for each member
+      const people = await User.find({ _id: { $in: rows.map((m) => m.userId) } })
+        .select('email profile.name profile.picture')
+        .lean();
+      return [rows, people];
+    };
+    const liveGrants = async () => seatService.filterLiveGrants(
       org._id,
       await WorkspaceMember.find({ organizationId: org._id })
         .select('userId workspaceId role status')
         .lean()
     );
+    const seatLimits = async () => {
+      const { config } = await tierService.getOrgTierConfig(org._id);
+      return [config, await effectiveMaxSeatsFor(org._id, config)];
+    };
+    const [[members, users], assignments, [config, effectiveMaxSeats], pendingInvites, owner] = await Promise.all([
+      withUsers(),
+      // Workspace assignments per member (for accessScope 'assigned' rows).
+      // MEM-10: grants on a workspace that was deleted or moved out of this org
+      // are stale. They grant nothing, so they are not listed or counted.
+      liveGrants(),
+      seatLimits(),
+      // Pending invites (not yet accepted; expired ones are TTL-deleted).
+      // sendFailed rows are listed (with a Resend action) but hold no seat.
+      Invite.find({
+        organizationId: org._id,
+        expiresAt: { $gt: new Date() },
+      })
+        .select('email role accessScope workspaceIds expiresAt createdAt sendFailed lastSentAt')
+        .sort({ createdAt: 1 })
+        .lean(),
+      User.findById(org.ownerId)
+        .select('email profile.name profile.picture')
+        .lean(),
+    ]);
     const assignmentsByUser = {};
     const editGrantUserIds = new Set();
     for (const a of assignments) {
@@ -228,8 +256,6 @@ const listMembers = async (req, res) => {
     }
 
     // ── Enforce seat-based locking based on current tier ──
-    const { config } = await tierService.getOrgTierConfig(org._id);
-    const effectiveMaxSeats = await effectiveMaxSeatsFor(org._id, config);
     // Owner takes 1 seat (implicit, not in OrgMember)
     const memberSlots = effectiveMaxSeats != null ? Math.max(0, effectiveMaxSeats - 1) : null;
     const clientViewersCap = config?.clientViewers; // null/undefined = unlimited
@@ -255,11 +281,6 @@ const listMembers = async (req, res) => {
       }
     }
 
-    // Populate user info for each member
-    const userIds = members.map((m) => m.userId);
-    const users = await User.find({ _id: { $in: userIds } })
-      .select('email profile.name profile.picture')
-      .lean();
     const userMap = {};
     for (const u of users) {
       userMap[u._id.toString()] = u;
@@ -306,21 +327,6 @@ const listMembers = async (req, res) => {
         seatClass: isViewer(m) ? 'viewer' : 'seat',
       };
     });
-
-    // Pending invites (not yet accepted; expired ones are TTL-deleted).
-    // sendFailed rows are listed (with a Resend action) but hold no seat.
-    const pendingInvites = await Invite.find({
-      organizationId: org._id,
-      expiresAt: { $gt: new Date() },
-    })
-      .select('email role accessScope workspaceIds expiresAt createdAt sendFailed lastSentAt')
-      .sort({ createdAt: 1 })
-      .lean();
-
-    // Get owner info
-    const owner = await User.findById(org.ownerId)
-      .select('email profile.name profile.picture')
-      .lean();
 
     res.json({
       organization: { _id: org._id, name: org.name, slug: org.slug },

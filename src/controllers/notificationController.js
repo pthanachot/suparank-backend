@@ -84,14 +84,18 @@ const getFeed = async (req, res) => {
   try {
     const userId = req.user.userId;
 
-    const user = await User.findById(userId).select('createdAt notificationsSeenAt').lean();
+    // The sign-in check of this request has just read the user.
+    const user = req._authUserDoc
+      || await User.findById(userId).select('createdAt notificationsSeenAt').lean();
     if (!user) return res.status(404).json({ error: 'User not found' });
 
-    // The reader's own per-user notifications, newest first.
-    const notifications = await Notification.find({ userId })
+    // The reader's own per-user notifications, newest first. Read beside the
+    // announcements below: neither needs the other.
+    const reading = Promise.resolve(Notification.find({ userId })
       .sort({ createdAt: -1 })
       .limit(FEED_LIMIT)
-      .lean();
+      .lean());
+    reading.catch(() => {}); // an error is answered where it is awaited
 
     // ── Brand scope: the white-label isolation linchpin ──
     // Resolved SERVER-SIDE from the forwarded host — a client-asserted brand is
@@ -156,6 +160,7 @@ const getFeed = async (req, res) => {
     }
 
     // ── Merge, sort newest-first, cap ──
+    const notifications = await reading;
     const items = [...announcements.map(announcementItem), ...notifications.map(notificationItem)]
       .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
       .slice(0, FEED_LIMIT);

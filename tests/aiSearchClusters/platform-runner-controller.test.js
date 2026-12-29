@@ -551,6 +551,54 @@ describe('create -> run -> done (held, settled, conserved)', () => {
     await ledger.assertNoPendingTx({ organizationId: world.orgId }, 'aiCheck ok');
   });
 
+  it('aiCheck: the check runs beside enrich; the steps show in order, and pages get their numbers and answers', { timeout: 60_000 }, async () => {
+    const world = await seedWorld({ credits: 200 });
+    groupImpl = async () => ({ clusters: fixtureClusters(5, { tracked: { 0: [trackedItem(1)] } }), model: 'm', api: 'chat' });
+    const checkStarted = deferred();
+    const enrichGate = deferred();
+    const checkGate = deferred();
+    enrichImpl = async ({ clusters }) => {
+      await checkStarted.promise; // would hang if the check waited for enrich
+      await enrichGate.promise;
+      return { clusters: simpleEnrich(clusters), measured: 3 };
+    };
+    checkImpl = async (args) => {
+      args.onProgress(3, 4);
+      checkStarted.resolve();
+      await checkGate.promise;
+      return okCheck(args);
+    };
+    const res = await create(world, validBody({ aiCheck: true, brandDomain: 'example.com' }));
+    assert.equal(res.statusCode, 202, JSON.stringify(res.body));
+    await checkStarted.promise;
+    await new Promise((r) => setTimeout(r, 50));
+    let mid = await AiSearchClusterRun.findById(res.body.run.id).lean();
+    assert.deepEqual(mid.progress, { stage: 'enrich', done: 0, total: 1 }, 'the page is still at enrich');
+    enrichGate.resolve();
+    await waitForStage(res.body.run.id, 'check');
+    mid = await AiSearchClusterRun.findById(res.body.run.id).lean();
+    assert.deepEqual(mid.progress, { stage: 'check', done: 3, total: 4 }, 'with the answers that came meanwhile');
+    checkGate.resolve();
+    await runner.__test.whenIdle();
+    const run = await AiSearchClusterRun.findById(res.body.run.id).lean();
+    assert.equal(run.status, 'done');
+    assert.deepEqual(run.clusters.map((c) => c.evidence.source), ['tracker', 'check', 'check', 'check', 'check']);
+    const expected = simpleEnrich(fixtureClusters(5)).map((c) => [c.keywordVolume, c.demand]);
+    assert.ok(expected.some(([volume]) => volume > 0));
+    assert.deepEqual(run.clusters.map((c) => [c.keywordVolume, c.demand]), expected, 'the numbers of enrich are on the pages');
+  });
+
+  it('aiCheck: enrich fails, the check still counts', { timeout: 60_000 }, async () => {
+    const world = await seedWorld({ credits: 200 });
+    enrichImpl = async () => { throw new Error('no volumes'); };
+    const res = await create(world, validBody({ aiCheck: true }));
+    await runner.__test.whenIdle();
+    const run = await AiSearchClusterRun.findById(res.body.run.id).lean();
+    assert.equal(run.status, 'done');
+    assert.ok(run.clusters.every((c) => c.evidence.source === 'check' && c.evidence.status === 'ok'));
+    assert.deepEqual(run.credits, { charged: PRICE + CHECK_PRICE, refunded: 0 });
+  });
+
   it('aiCheck: no check came back ok (failed, or the stage threw) settles 15 and releases the 5', { timeout: 60_000 }, async () => {
     for (const mode of ['failed', 'threw']) {
       const world = await seedWorld({ credits: 200 });

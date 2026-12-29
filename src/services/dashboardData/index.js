@@ -127,12 +127,13 @@ function orNull(promise, ms) {
  * yesterday, as in the head of the page. Today counts only when something whole
  * was finished today: a scan, a crawl or an article (`countsToday` of the
  * source). The first day of a month has no other day than today.
+ * `seen`: what the source read for this and can use again in its run().
  */
-async function daysFor(file, ctx, plan, request) {
+async function daysFor(file, ctx, plan, request, seen) {
   const today = utcDay(plan.now);
   if (!request.preset || !file.countsToday || plan.range.end < today) return plan;
   const window = windowFor(request, { lastDay: addDays(today, -1) });
-  if (!window || await file.countsToday(ctx, today)) return plan;
+  if (!window || await file.countsToday(ctx, today, seen)) return plan;
   return { ...plan, range: { start: window.start, end: window.end }, previousRange: previousFor(request, window, plan.compare) };
 }
 
@@ -142,9 +143,10 @@ async function askSource(source, ctx, plan, request, giveUpMs) {
   let answers = null;
   let late = false;
   const ready = {}; // what the source has so far
+  const seen = {};
   if (file && typeof file.run === 'function') {
     try {
-      const job = daysFor(file, ctx, plan, request).then((days) => file.run(ctx, { ...days, ready: (id, result) => { ready[id] = result; } }));
+      const job = daysFor(file, ctx, plan, request, seen).then((days) => file.run(ctx, { ...days, ...(seen.tracker ? { seen } : {}), ready: (id, result) => { ready[id] = result; } }));
       job.catch(() => {});
       answers = await orNull(job, giveUpMs);
       late = answers === null;
@@ -213,15 +215,17 @@ async function runDashboardQuery({ ctx: given, range, compare: wanted, filters: 
 async function connectionStates(given) {
   const ctx = ownContext(given);
   const agency = ctx.audience === 'agency';
-  let number = null;
-  if (agency) {
+  // Only for the links: read beside the states.
+  const reading = (async () => {
+    if (!agency) return null;
     try {
       const ws = await require('../../models/Workspace').findById(ctx.workspaceId).select('workspaceNumber').lean();
-      number = ws?.workspaceNumber ?? null;
+      return ws?.workspaceNumber ?? null;
     } catch (err) {
       console.warn('[dashboard] workspace number not read:', err.message);
+      return null;
     }
-  }
+  })();
   const pairs = await Promise.all(SOURCES.map(async (source) => {
     const file = load(source);
     let got = { status: 'error' };
@@ -232,6 +236,7 @@ async function connectionStates(given) {
         console.error(`[dashboard] state of ${source} failed: ${err.message}`);
       }
     }
+    const number = await reading;
     const href = got.href || (OWN_DAYS.has(source) && number !== null ? `/workspace/${number}/sites` : null);
     return [source, { status: got.status, name: agency ? got.name || null : null, href: agency ? href : null }];
   }));

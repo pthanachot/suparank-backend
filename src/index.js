@@ -1299,6 +1299,10 @@ const PORT = process.env.PORT || 4001;
 const server = app.listen(PORT, () => {
   console.log(`SupaRank server running on port ${PORT}`);
 });
+// The website asks again within seconds. Node closes a quiet connection after 5
+// seconds, and each new one costs extra trips. headersTimeout has to be longer.
+server.keepAliveTimeout = 65 * 1000;
+server.headersTimeout = 66 * 1000;
 
 // Graceful shutdown
 const cleanup = async () => {

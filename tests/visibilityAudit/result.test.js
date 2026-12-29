@@ -6,7 +6,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const brandProfile = require('../../src/services/aiTrackerBrandProfile');
-const { buildResult, analyzeAll, questionFix, professionalsIn } = require('../../src/services/visibilityAudit/result');
+const { buildResult, analyzeAll, analyzeOne, questionFix, professionalsIn } = require('../../src/services/visibilityAudit/result');
 const { planCells } = require('../../src/services/visibilityAudit/ask');
 const { toPlainText } = require('../../src/services/visibilityAudit/text');
 const { ENGINE_IDS } = require('../../src/services/visibilityAudit/config');
@@ -407,6 +407,30 @@ test('analyzeAll reads each question once, in the look-alike scope', async () =>
   assert.deepEqual(calls[0].profile.ignoreNames, ['Smith Plumbing Dallas']);
   const r = buildResult({ audit: { input: INPUT, questions: QUESTIONS, engines: ENGINE_IDS }, answers: { ...answersFor(), q1_gemini: { status: 'error' } }, analyses });
   assert.equal(r.rivals[0].named, 35);
+});
+
+test('what was read early is not asked again, and "too many unread" counts the whole audit', async () => {
+  const answers = answersFor();
+  const asked = [];
+  const reads = (bad) => async (items, q) => { asked.push(q); return items.map(() => (bad.includes(q) ? { brandRanking: [], fallback: true } : listed('Ajax Plumbing'))); };
+  const texts = QUESTIONS.map((q) => q.text);
+  const about = { answers, input: INPUT };
+  const early = {};
+  for (const question of QUESTIONS.slice(0, 6)) Object.assign(early, await analyzeOne({ question, ...about, deps: { analyzeAnswersBatch: reads([texts[0]]) } }));
+  assert.deepEqual(asked, texts.slice(0, 6));
+  assert.equal(early.q1_chatgpt.degraded, true);
+
+  // The last two stay unread: 8 of 36 is little, 8 of the 8 that are left would stop the report.
+  asked.length = 0;
+  const all = await analyzeAll({ questions: QUESTIONS, ...about, early, deps: { analyzeAnswersBatch: reads(texts.slice(6)) } });
+  assert.deepEqual(asked, [texts[6], texts[7], texts[0], texts[6], texts[7]], 'the first try of the rest, then the second try of all that is unread');
+  assert.equal(Object.keys(all).length, 36);
+  assert.equal(all.q1_chatgpt.degraded, false);
+  assert.equal(all.q8_gemini.degraded, true);
+  assert.equal(early.q1_chatgpt.degraded, true, 'the given object is not changed');
+
+  // Unread ones of both parts count together.
+  await assert.rejects(analyzeAll({ questions: QUESTIONS, ...about, early, deps: { analyzeAnswersBatch: reads([texts[0], texts[6], texts[7]]) } }), { code: 'ANALYSIS_FAILED' });
 });
 
 test('unread answers are read again, and too many of them stop the report', async () => {

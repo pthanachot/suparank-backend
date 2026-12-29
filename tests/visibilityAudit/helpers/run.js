@@ -36,7 +36,7 @@ const SITE = {
 };
 const real = { available: config.available, availableEngines: config.availableEngines, log: console.log, warn: console.warn, error: console.error };
 
-const vendor = { calls: [], sites: 0, research: 0, readings: 0, answer: null, gate: null };
+const vendor = { calls: [], sites: 0, research: 0, readings: 0, answer: null, gate: null, read: null };
 /** One fake engine call. vendor.answer(engine, question, n) may throw or answer something else. */
 async function engineCall(engine, question) {
   vendor.calls.push({ engine, question });
@@ -46,12 +46,20 @@ async function engineCall(engine, question) {
   return { answer: TEXT, citations: [{ url: `https://www.yelp.com/search?find=${engine}`, title: 'Best plumbers in Austin' }], provider: 'fake' };
 }
 
+/** One fake analyzer call. vendor.read(items, question, n) may throw or say something else. */
+async function readAnswers(items, question) {
+  vendor.readings += 1;
+  const own = vendor.read ? await vendor.read(items, question, vendor.readings) : undefined;
+  if (own !== undefined) return own;
+  return items.map(({ text }) => ({ brandRanking: RIVALS.filter((n) => text.includes(n)).map((brandName) => ({ brandName })) }));
+}
+
 const logs = [];
 const capture = (...args) => { logs.push(args.map(String).join(' ')); };
 
 /** Before every test: fresh fakes, an empty queue and a quiet console. */
 function resetRun() {
-  Object.assign(vendor, { calls: [], sites: 0, research: 0, readings: 0, answer: null, gate: null });
+  Object.assign(vendor, { calls: [], sites: 0, research: 0, readings: 0, answer: null, gate: null, read: null });
   logs.length = 0;
   console.log = capture;
   console.warn = capture;
@@ -78,15 +86,8 @@ function resetRun() {
       ...p,
       deps: { minCallMs: 0, calls: Object.fromEntries(config.ENGINE_IDS.map((id) => [id, (q) => engineCall(id, q)])) },
     }),
-    analyzeAll: (p) => resultService.analyzeAll({
-      ...p,
-      deps: {
-        analyzeAnswersBatch: async (items) => {
-          vendor.readings += 1;
-          return items.map(({ text }) => ({ brandRanking: RIVALS.filter((n) => text.includes(n)).map((brandName) => ({ brandName })) }));
-        },
-      },
-    }),
+    analyzeOne: (p) => resultService.analyzeOne({ ...p, deps: { analyzeAnswersBatch: readAnswers } }),
+    analyzeAll: (p) => resultService.analyzeAll({ ...p, deps: { analyzeAnswersBatch: readAnswers } }),
   });
 }
 

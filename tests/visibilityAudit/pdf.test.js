@@ -19,9 +19,9 @@ require.cache[require.resolve('../../src/utils/emailService')] = { exports: { se
 const calls = [];
 let marker = 'ready';
 let gate = null;
-const puppeteer = {
-  executablePath: async () => process.execPath,
-  launch: async () => ({
+let closing = null;
+let launchError = null;
+const newBrowser = () => ({
     newPage: async () => ({
       on: () => {},
       setRequestInterception: async () => {},
@@ -31,9 +31,16 @@ const puppeteer = {
       $eval: async () => marker,
       pdf: async (options) => { calls.push(['pdf', options]); return new Uint8Array([0x25, 0x50, 0x44, 0x46]); },
     }),
-    close: async () => { calls.push(['close']); },
-  }),
+    close: async () => { if (closing) await closing; calls.push(['close']); },
+});
+const puppeteer = {
+  executablePath: async () => process.execPath,
+  launch: async () => {
+    if (launchError) throw launchError;
+    return newBrowser();
+  },
 };
+const soon = () => new Promise((resolve) => { setTimeout(resolve, 5); });
 const realLoad = Module._load;
 Module._load = function load(request, ...rest) {
   return request === 'puppeteer' ? puppeteer : realLoad.call(this, request, ...rest);
@@ -72,6 +79,8 @@ beforeEach(() => {
   calls.length = 0;
   marker = 'ready';
   gate = null;
+  closing = null;
+  launchError = null;
   reportPdfService.generateAuditPdf = real.generateAuditPdf;
   console.error = () => {};
   console.warn = () => {};
@@ -84,8 +93,10 @@ describe('renderAuditPdf', () => {
     const { buffer, filename } = await renderAuditPdf({ audit: audit() });
     assert.equal(Buffer.from(buffer).toString('latin1'), '%PDF');
     assert.equal(filename, 'riverside-plumbing.test-ai-visibility-audit.pdf');
+    await soon(); // Chrome closes behind the answer
     assert.deepEqual(calls, [
-      ['goto', `https://app.example.test/audit/r/${TOKEN}?pdf=1`, 'networkidle0'],
+      // The page marks itself ready once logos and fonts are painted.
+      ['goto', `https://app.example.test/audit/r/${TOKEN}?pdf=1`, 'domcontentloaded'],
       ['pdf', { format: 'A4', printBackground: true }],
       ['close'],
     ]);
@@ -116,6 +127,42 @@ describe('renderAuditPdf', () => {
     assert.ok((await first).buffer);
     assert.ok((await agency).buffer);
     assert.ok((await renderAuditPdf({ audit: audit(), isPublic: true })).buffer, 'free again');
+  });
+
+  test('the file does not wait for Chrome to close, and the place stays taken until it has', async () => {
+    let gone;
+    closing = new Promise((resolve) => { gone = resolve; });
+    const files = await Promise.all([renderAuditPdf({ audit: audit() }), renderAuditPdf({ audit: audit() })]);
+    assert.equal(files.length, 2);
+    assert.equal(calls.filter(([what]) => what === 'close').length, 0, 'both files came first');
+    // Two are still closing: a third one waits for a place, it is neither refused nor a third Chrome.
+    let third = null;
+    const asked = renderAuditPdf({ audit: audit() }).then((file) => { third = file; });
+    await soon();
+    assert.equal(third, null);
+    assert.equal(calls.filter(([what]) => what === 'goto').length, 2);
+    gone();
+    await asked;
+    assert.ok(third.buffer);
+  });
+
+  test('two that still print are busy, as before', async () => {
+    let open;
+    gate = new Promise((resolve) => { open = resolve; });
+    const two = [reportPdfService.generateAuditPdf({ rawToken: TOKEN }), reportPdfService.generateAuditPdf({ rawToken: TOKEN })];
+    await soon();
+    assert.equal((await reportPdfService.generateAuditPdf({ rawToken: TOKEN }).catch((e) => e)).status, 429);
+    open();
+    await Promise.all(two);
+  });
+
+  test('no Chrome: 501, and the place is free again', async () => {
+    launchError = new Error('no such file');
+    for (let i = 0; i < 3; i += 1) {
+      assert.equal((await reportPdfService.generateAuditPdf({ rawToken: TOKEN }).catch((e) => e)).status, 501);
+    }
+    launchError = null;
+    assert.ok(await reportPdfService.generateAuditPdf({ rawToken: TOKEN }));
   });
 
   test('a failed render frees the visitor slot and never shows its own message', async () => {

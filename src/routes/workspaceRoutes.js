@@ -98,8 +98,9 @@ const estAgent = async (req, { tier }) => {
     // W2-d: fetch the FULL document once and stash it for the controller's
     // resolveContent — previously this was a duplicate read per agent request
     // (3-field lean here + full findByNumber in aiController). Same request,
-    // no writes in between, so reuse is safe.
-    content = await Content.findByNumber(req.workspace._id, req.params.contentNumber);
+    // no writes in between, so reuse is safe. Without the version copies, as
+    // resolveContent reads it too.
+    content = await Content.findByNumber(req.workspace._id, req.params.contentNumber, undefined, { versions: false });
     if (content) req._prefetchedContent = content;
   } catch { /* fall back to body-only classification */ }
   // Reserve the WORST case — the full image allowance, not the images this run

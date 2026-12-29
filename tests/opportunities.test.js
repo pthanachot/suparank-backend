@@ -341,3 +341,89 @@ describe('opportunities — content view omits site-wide unmapped decline', () =
     assert.deepEqual(r.body.decayOpportunities, []);
   });
 });
+
+// ── speed: the rows are written side by side, the answer is the same ──
+describe('opportunities — rows written side by side', () => {
+  const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+  const keywords = Array.from({ length: 30 }, (_, i) => `keyword ${i}`);
+  const req = { workspace: { _id: 'ws1', organizationId: 'org1' } };
+  let working; let most; let writes;
+  /** A write that takes its time: the first ones the longest. */
+  const slow = (answer) => (filter, update) => ({
+    lean: async () => {
+      working += 1;
+      most = Math.max(most, working);
+      try {
+        await wait(Math.max(0, 12 - writes.length));
+        writes.push({ filter, update });
+        return answer(filter);
+      } finally {
+        working -= 1;
+      }
+    },
+  });
+  beforeEach(() => {
+    working = 0; most = 0; writes = [];
+    GscConnection.findOne = async () => ({ refreshToken: 'tok' });
+    Site.find = () => ({ sort: () => ({ lean: async () => [{ _id: 's1', gscPropertyId: 'sc-domain:x' }] }) });
+    tierService.getOrgTierConfig = async () => ({ tier: 'standard', config: {} });
+    Content.find = () => ({ select: () => ({ lean: async () => [] }) });
+    Opportunity.find = () => ({ lean: async () => [] });
+    Opportunity.updateOne = async () => ({});
+    gscService.getStrikingDistance = async () => ({
+      rows: keywords.map((keyword) => ({ keyword, page: 'p', position: 12, impressions: 10, clicks: 1, opportunity: 5, potentialClicks: 2 })),
+      truncated: false,
+    });
+    gscService.getDecliningPages = async () => ({ pages: [] });
+  });
+
+  it('keeps the order of Google, leaves dismissed rows out, and writes at most 8 at once', async () => {
+    Opportunity.findOneAndUpdate = slow((f) => ({ _id: `o-${f.query}`, status: f.query === 'keyword 3' ? 'dismissed' : 'open' }));
+    const r = res();
+    await opp.getWorkspaceOpportunities(req, r);
+    const rows = r.body.opportunities;
+    assert.deepEqual(rows.map((o) => o.keyword), keywords.filter((k) => k !== 'keyword 3').slice(0, 25));
+    assert.deepEqual(rows.map((o) => o.opportunityId), rows.map((o) => `o-${o.keyword}`), 'each row has its own id');
+    assert.equal(writes.length, 30);
+    assert.ok(most > 1 && most <= 8, `at once: ${most}`);
+  });
+
+  it('stops after an error, and nothing is written behind the answer', async () => {
+    const real500 = console.error;
+    console.error = () => {};
+    try {
+      Opportunity.findOneAndUpdate = slow((f) => {
+        if (f.query === 'keyword 0') throw new Error('database away');
+        return { _id: `o-${f.query}`, status: 'open' };
+      });
+      const r = res();
+      await opp.getWorkspaceOpportunities(req, r);
+      assert.equal(r.statusCode, 500);
+      const atAnswer = writes.length;
+      assert.ok(atAnswer <= 16, `written before the answer: ${atAnswer}`);
+      await wait(40);
+      assert.equal(writes.length, atAnswer);
+    } finally {
+      console.error = real500;
+    }
+  });
+
+  it('two addresses of one page: written one after another, the last one stays', async () => {
+    gscService.getStrikingDistance = async () => ({ rows: [], truncated: false });
+    Content.find = () => ({ select: () => ({ lean: async () => [
+      { _id: 'c1', contentNumber: 5, publishedUrl: 'https://x.com/blog/a' },
+      { _id: 'c2', contentNumber: 6, publishedUrl: 'https://x.com/blog/b' },
+    ] }) });
+    gscService.getDecliningPages = async () => ({ pages: [
+      { page: 'https://x.com/blog/a/', topKeyword: 'first', clicks7: 3, impressions: 50, delta: -40 },
+      { page: 'https://x.com/blog/b', topKeyword: 'other', clicks7: 2, impressions: 40, delta: -30 },
+      { page: 'https://x.com/blog/a', topKeyword: 'second', clicks7: 1, impressions: 30, delta: -20 },
+    ] });
+    Opportunity.findOneAndUpdate = slow((f) => ({ _id: `o-${f.page}`, status: 'open' }));
+    const r = res();
+    await opp.getWorkspaceOpportunities(req, r);
+    const ofA = writes.filter((w) => w.filter.page === 'https://x.com/blog/a').map((w) => w.update.$set.topQuery);
+    assert.deepEqual(ofA, ['first', 'second']);
+    assert.deepEqual(r.body.decayOpportunities.map((x) => x.topKeyword), ['first', 'other', 'second']);
+  });
+});

@@ -684,9 +684,52 @@ async function pipeline(run, io) {
   let clusters = storedClusters(grouped.map((c, i) => ({ ...c, id: `c${firstId + i}`, kept: false, answers: [] })), maxNew);
   io.assertAlive();
 
+  // The AI Tracker's answer of each new page ($0). A page that has one from
+  // every ticked engine is not asked again.
+  const withTrackerAnswer = (list) => list.map((c, i) => {
+    const tr = trackerEvidenceOf(trackedOf[i]);
+    return { ...c, evidence: tr, answers: tr ? [tr] : [] };
+  });
+  const engines = checkEnginesOf(run);
+  const asked = withTrackerAnswer(clusters);
+  const toCheck = engines.length > 0
+    ? asked.map((c, i) => (c.evidence && engines.every((e) => e === c.evidence.engine) ? -1 : i)).filter((i) => i >= 0)
+    : [];
+  const evidence = toCheck.length > 0 ? dep('evidence') : null;
+
   // 3. enrich (one Labs keyword_overview call, fail-soft). New pages only.
   await io.write({ stage: 'enrich', progress: { stage: 'enrich', done: 0, total: 1 } });
   const demand = dep('demand');
+
+  // The live check of step 4 starts now: it reads the question of a page and
+  // the tracker's answer, and enrich changes neither. The page shows the steps
+  // in the same order as before.
+  let checksDone = 0;
+  const checking = evidence ? (async () => {
+    let market = null;
+    try {
+      market = evidence.marketFor(isoCountry(run.countryCode)) || null;
+    } catch {
+      market = null;
+    }
+    return evidence.checkClusters({
+      clusters: toCheck.map((i) => asked[i]),
+      engines,
+      brandDomain: run.brandDomain || null,
+      market,
+      ctx,
+      concurrency: CHECK_CONCURRENCY,
+      deadlineMs: CHECK_TIMEOUT_MS,
+      timeoutMs: CHECK_TIMEOUT_MS,
+      budgetMs: checkBudgetMs(run),
+      onProgress: (done, total) => {
+        checksDone = Math.max(checksDone, done);
+        io.progress('check', done, total);
+      },
+    });
+  })() : null;
+  if (checking) checking.catch(() => {}); // told in step 4
+
   try {
     const r = await demand.enrichClusters({ clusters, countryName: run.countryName, ctx });
     const applied = r && Array.isArray(r.clusters) ? r.clusters : null;
@@ -703,41 +746,15 @@ async function pipeline(run, io) {
 
   // 4. evidence: the AI Tracker's answer first ($0), then the live check of
   // the ticked engines (new pages only).
-  clusters = clusters.map((c, i) => {
-    const tr = trackerEvidenceOf(trackedOf[i]);
-    return { ...c, evidence: tr, answers: tr ? [tr] : [] };
-  });
-  const engines = checkEnginesOf(run);
+  clusters = withTrackerAnswer(clusters);
   let engine = null;
   let answeredEngines = [];
-  // A page whose tracker answer already comes from every ticked engine is not asked again.
-  const toCheck = engines.length > 0
-    ? clusters.map((c, i) => (c.evidence && engines.every((e) => e === c.evidence.engine) ? -1 : i)).filter((i) => i >= 0)
-    : [];
-  if (toCheck.length > 0) {
-    const evidence = dep('evidence');
+  if (checking) {
     engine = engines[0];
-    let market = null;
-    try {
-      market = evidence.marketFor(isoCountry(run.countryCode)) || null;
-    } catch {
-      market = null;
-    }
-    await io.write({ stage: 'check', engine, progress: { stage: 'check', done: 0, total: toCheck.length * engines.length } });
+    await io.write({ stage: 'check', engine, progress: { stage: 'check', done: checksDone, total: toCheck.length * engines.length } });
     let checked = null;
     try {
-      checked = await evidence.checkClusters({
-        clusters: toCheck.map((i) => clusters[i]),
-        engines,
-        brandDomain: run.brandDomain || null,
-        market,
-        ctx,
-        concurrency: CHECK_CONCURRENCY,
-        deadlineMs: CHECK_TIMEOUT_MS,
-        timeoutMs: CHECK_TIMEOUT_MS,
-        budgetMs: checkBudgetMs(run),
-        onProgress: (done, total) => io.progress('check', done, total),
-      });
+      checked = await checking;
     } catch (e) {
       if (isLostError(e)) throw e;
       console.warn(`${LOG} check stage failed for run ${run._id} (run continues):`, e && e.message);

@@ -79,29 +79,23 @@ async function eachLimit(list, limit, fn) {
   }));
 }
 
-/**
- * The businesses each answer names, by the batch analyzer: one call per
- * question. An answer that only got the regex fallback is `degraded`: its
- * list is empty because nobody read it, not because it named nobody.
- *
- * @returns {Promise<{ [key]: { names: string[], degraded: boolean } }>}
- * @throws {{ code: 'ANALYSIS_FAILED' }} when too many answers stay unread
- */
-async function analyzeAll({ questions, answers, brand, input, site, ctx = {}, deadlineAt, deps = {} } = {}) {
+/** The answers to read, question by question. */
+const groupsOf = (questions, answers) => (questions || []).map((question) => ({
+  question,
+  items: config.ENGINES
+    .map((e) => ({ key: `${question.id}_${e.id}`, engine: e.id }))
+    .filter(({ key }) => answers && answers[key] && answers[key].status === 'ok')
+    .map((x) => ({ ...x, text: answers[x.key].text, citations: (answers[x.key].citations || []).map((c) => c.url) })),
+})).filter((g) => g.items.length);
+
+/** (group) => one analyzer call; what it says goes into `out`. */
+function readerInto(out, { brand, input, site, ctx = {}, deps = {} }) {
   const analyze = deps.analyzeAnswersBatch || scanEngine.analyzeAnswersBatch;
   const id = identityOf({ input, brand, site });
-  const out = {};
-  const groups = (questions || []).map((question) => ({
-    question,
-    items: config.ENGINES
-      .map((e) => ({ key: `${question.id}_${e.id}`, engine: e.id }))
-      .filter(({ key }) => answers && answers[key] && answers[key].status === 'ok')
-      .map((x) => ({ ...x, text: answers[x.key].text, citations: (answers[x.key].citations || []).map((c) => c.url) })),
-  })).filter((g) => g.items.length);
   // Only the look-alikes go in as ignored names: the analyzer is told about
   // every one of them. Directories are left out in buildResult.
   const profile = { domain: id.host, brandAliases: [], ignoreNames: id.lookalikes.map((p) => p.text) };
-  const read = ({ question, items }) => brandProfile.runWithTracker(profile, async () => {
+  return ({ question, items }) => brandProfile.runWithTracker(profile, async () => {
     // The address label as the target, not the name: with "Austin Dental" the
     // analyzer would fold "Austin Dental Care" into it.
     const list = await analyze(
@@ -118,8 +112,31 @@ async function analyzeAll({ questions, answers, brand, input, site, ctx = {}, de
       };
     });
   });
+}
 
-  await eachLimit(groups, ANALYZER_CALLS, read);
+/** The first try for one question, while others are still asked. analyzeAll takes the outcome as `early`. */
+async function analyzeOne({ question, answers, ...about }) {
+  const out = {};
+  await Promise.all(groupsOf([question], answers).map(readerInto(out, about)));
+  return out;
+}
+
+/**
+ * The businesses each answer names, by the batch analyzer: one call per
+ * question. An answer that only got the regex fallback is `degraded`: its
+ * list is empty because nobody read it, not because it named nobody.
+ *
+ * @param {object} p.early what analyzeOne said already: not asked a first time
+ *   again, but part of the second try and of the count of unread answers
+ * @returns {Promise<{ [key]: { names: string[], degraded: boolean } }>}
+ * @throws {{ code: 'ANALYSIS_FAILED' }} when too many answers stay unread
+ */
+async function analyzeAll({ questions, answers, brand, input, site, ctx, deadlineAt, early, deps } = {}) {
+  const out = { ...early };
+  const groups = groupsOf(questions, answers);
+  const read = readerInto(out, { brand, input, site, ctx, deps });
+
+  await eachLimit(groups.filter((g) => g.items.some(({ key }) => !out[key])), ANALYZER_CALLS, read);
   const unread = () => groups
     .map((g) => ({ ...g, items: g.items.filter(({ key }) => !out[key] || out[key].degraded) }))
     .filter((g) => g.items.length);
@@ -671,4 +688,4 @@ function buildResult({ audit: auditDoc, lead: leadDoc, answers, site, brand, ana
   };
 }
 
-module.exports = { analyzeAll, buildResult, questionFix, professionalsIn, labelOf, SCORING_VERSION, INTENT_RANK };
+module.exports = { analyzeAll, analyzeOne, ANALYZER_CALLS, buildResult, questionFix, professionalsIn, labelOf, SCORING_VERSION, INTENT_RANK };

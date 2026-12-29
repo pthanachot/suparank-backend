@@ -470,6 +470,33 @@ describe('does today count already?', () => {
   });
 });
 
+describe('what the check for today read is used again', () => {
+  it('the same answer, with the monitor and its newest scan read once', async () => {
+    const tracker = await addMonitor();
+    await addScan(tracker, '2026-12-20', { chatgpt: 4 });
+    await addScan(tracker, '2026-12-28', { chatgpt: 6 });
+    const query = { metrics: ['ai.mentionRate', 'ai.mentions'], dimension: 'ai.engine' };
+    const plain = await ask('ai', query);
+    const seen = {};
+    assert.equal(await S.ai.countsToday(ctx, '2026-12-29', seen), false);
+    assert.equal(String(seen.tracker._id), String(tracker._id));
+    const findOne = M.AiTracker.findOne;
+    M.AiTracker.findOne = () => { throw new Error('read a second time'); };
+    try {
+      assert.deepEqual((await S.ai.run(ctx, { ...plan(query), seen })).q, plain);
+    } finally { M.AiTracker.findOne = findOne; }
+  });
+
+  it('a stamp that cannot be read is an error of the numbers, as before', async () => {
+    await addMonitor();
+    const failing = Promise.reject(new Error('away'));
+    failing.catch(() => {});
+    const seen = {};
+    await S.ai.countsToday(ctx, '2026-12-29', seen);
+    await assert.rejects(S.ai.run(ctx, { ...plan({ metrics: ['ai.mentions'] }), seen: { ...seen, stamp: failing } }), /away/);
+  });
+});
+
 // ─── Joined pages ────────────────────────────────────────────────
 
 const google = (current, previous = null, over = {}) => ({ range: DEC.range, previousRange: DEC.previousRange, current, previous, count: current.length, complete: true, previousComplete: true, ...over });

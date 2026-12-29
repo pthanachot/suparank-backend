@@ -469,7 +469,8 @@ const getSubscription = async (req, res) => {
     let billing = null;
     let stripeSub;
     try {
-      stripeSub = await stripe.subscriptions.retrieve(sub.stripeSubscriptionId);
+      // The planned change comes along, so Stripe is asked once.
+      stripeSub = await stripe.subscriptions.retrieve(sub.stripeSubscriptionId, { expand: ['schedule'] });
     } catch (err) {
       // R3-3: a subscription Stripe no longer has is over (stripeStatusOf).
       if (err?.code === 'resource_missing' || err?.statusCode === 404) stripeSub = { status: 'canceled' };
@@ -493,7 +494,9 @@ const getSubscription = async (req, res) => {
       }
 
       if (stripeSub.schedule) {
-        const schedule = await stripe.subscriptionSchedules.retrieve(stripeSub.schedule);
+        const schedule = typeof stripeSub.schedule === 'string'
+          ? await stripe.subscriptionSchedules.retrieve(stripeSub.schedule)
+          : stripeSub.schedule;
         const now = Date.now() / 1000;
         const nextPhase = schedule.phases?.find((p) => p.start_date > now);
 

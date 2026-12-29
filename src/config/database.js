@@ -15,15 +15,34 @@ function hostMismatch(actualHost, expectedHost) {
   return !String(actualHost || '').toLowerCase().includes(expected);
 }
 
+/**
+ * The connections kept to MongoDB. A page reads up to 20 things at the same
+ * time, and with 10 connections the rest of them waits. 25 per server process
+ * fits the smallest database plans too (500 connections). Opening one costs
+ * several trips, so 5 stay open and an idle one is kept for 5 minutes.
+ * DB_POOL_MAX, DB_POOL_MIN and DB_POOL_IDLE_MS change it without a release. A
+ * value that is not a whole number is ignored.
+ */
+function poolOptions(env = process.env) {
+  const read = (name, fallback, least) => {
+    const text = String(env[name] ?? '').trim();
+    return /^\d{1,9}$/.test(text) && Number(text) >= least ? Number(text) : fallback;
+  };
+  const maxPoolSize = read('DB_POOL_MAX', 25, 1);
+  return {
+    maxPoolSize,
+    minPoolSize: Math.min(read('DB_POOL_MIN', 5, 0), maxPoolSize),
+    maxIdleTimeMS: read('DB_POOL_IDLE_MS', 5 * 60 * 1000, 1000),
+  };
+}
+
 const connectDB = async () => {
   try {
     mongoose.set('strictQuery', false);
 
     const options = {
       dbName: process.env.DB_NAME || 'suparank',
-      maxPoolSize: 10,
-      minPoolSize: 2,
-      maxIdleTimeMS: 30000,
+      ...poolOptions(),
       serverSelectionTimeoutMS: 30000,
       connectTimeoutMS: 30000,
       socketTimeoutMS: 60000,
@@ -171,4 +190,4 @@ const checkConnectionHealth = () => {
   };
 };
 
-module.exports = { connectDB, checkConnectionHealth, hostMismatch };
+module.exports = { connectDB, checkConnectionHealth, hostMismatch, poolOptions };

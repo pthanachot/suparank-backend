@@ -35,7 +35,7 @@ const {
 // This helper finds the content within that workspace.
 async function resolveContent(req, res) {
   const { contentNumber } = req.params;
-  const content = await Content.findByNumber(req.workspace._id, contentNumber);
+  const content = await Content.findByNumber(req.workspace._id, contentNumber, undefined, { versions: false });
   if (!content) {
     res.status(404).json({ error: 'Content not found' });
     return null;
@@ -385,7 +385,9 @@ function termsToSnakeCase(terms) {
 //
 // Returns a fetch-Response-shaped object ({ ok, status, json, text }) so the
 // call site's handling is identical for both paths.
-const JOB_POLL_MS = Number(process.env.ENGINE_JOB_POLL_MS) || 5000;
+// Asked once a second: a finished analysis waits half a second for us, not 2.5.
+// The answer is a short row from the engine's memory.
+const JOB_POLL_MS = Number(process.env.ENGINE_JOB_POLL_MS) || 1000;
 // Sized WITH the engine's queue bound: ENGINE_MAX_QUEUED_ANALYZE (12) ÷ 4
 // concurrent × 5-min worst-case run = 15 min worst-case tail wait. Raise the
 // two together or tail jobs will outlive their poller.
@@ -1909,7 +1911,7 @@ const triggerAnalysis = async (req, res) => {
 
 // ─── GET /:contentNumber/benchmark — return saved analysis ─────
 
-// AI Search audit B14/C4: the benchmark poll (every 4 s while a run is
+// AI Search audit B14/C4: the benchmark poll (every 2 s while a run is
 // active) reads a lean projection, never the body, versions, comments or
 // audit history.
 const BENCHMARK_PROJECTION = '-blocks -versions -comments -audits -writingQualityAudits -favoritedBy -internalLinkSuggestions -reviewList -approvedOutline -articleQuotaCtx';
@@ -1944,6 +1946,19 @@ async function benchmarkTracking(req, content) {
   return { tracking, trackingEligibility };
 }
 
+/**
+ * Speed: a poll that says which answer it holds (?have=<tag>) gets a short
+ * "unchanged" when this one is the same, byte for byte. The answer is always
+ * read and built first, so a poll is as fresh as before. Without `have` (the
+ * first load, and tabs from before this) it is the plain answer.
+ */
+function sendBenchmark(req, res, answer) {
+  const have = req.query?.have;
+  if (typeof have !== 'string') return res.json(answer);
+  const tag = crypto.createHash('sha256').update(JSON.stringify(answer)).digest('base64url').slice(0, 22);
+  return res.json(have === tag ? { unchanged: true, tag } : { ...answer, tag });
+}
+
 const getBenchmark = async (req, res) => {
   try {
     const content = await Content.findByNumber(req.workspace._id, req.params.contentNumber, BENCHMARK_PROJECTION);
@@ -1971,7 +1986,7 @@ const getBenchmark = async (req, res) => {
       ? { ...view.status, status: 'running', reason: aiSearchRescore.RESCORE_RUNNING_REASON }
       : view.status;
 
-    res.json({
+    sendBenchmark(req, res, {
       analysisStatus: content.analysisStatus || 'idle',
       // QA B09: analysisError (legacy 'transient: ' + copy), analysisErrorCode,
       // analysisErrorMessage and analysisRetryFree. Never the raw engine text,
@@ -2055,7 +2070,7 @@ const getBenchmark = async (req, res) => {
 const reanalyzeFreeFallthrough = async (req, res, next) => {
   let free = false;
   try {
-    const content = await Content.findByNumber(req.workspace._id, req.params.contentNumber);
+    const content = await Content.findByNumber(req.workspace._id, req.params.contentNumber, undefined, { versions: false });
     free = !!content && (isInProgress(content) || firstAnalysisFree(content) || retryFreeAvailable(content));
   } catch {
     free = false;

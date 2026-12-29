@@ -103,21 +103,27 @@ const list = handle('list', async (req, res) => {
 const getCatalog = (req, res) => res.json(catalog);
 
 const get = handle('get', async (req, res) => {
+  // Read beside the rights. Nothing of it is used before they are known.
+  const loading = service.mustLoad(req.workspace, req.params.dashboardId);
+  loading.catch(() => {}); // told below
   const can = await canOf(req);
   if (isClient(req)) {
-    const row = await publishedRow(req, can);
-    const brand = await view.brandOf(req.workspace.organizationId);
-    const engines = await service.enginesOf(req.workspace._id, (await service.liveSources(req.workspace._id, (row.publishedMeta || {}).sources)).monitorId);
+    const row = await publishedRow(req, can, loading);
+    const [brand, engines] = await Promise.all([
+      view.brandOf(req.workspace.organizationId),
+      publishedEngines(req.workspace, row),
+    ]);
     return res.json({ dashboard: { id: String(row._id), ...view.payload(row, brand, { engines }) }, share: null, brand, can, states: {} });
   }
-  const row = await service.mustLoad(req.workspace, req.params.dashboardId);
-  const sources = await service.liveSources(req.workspace._id, row.sources);
-  const [share, brand, states, engines] = await Promise.all([
+  const row = await loading;
+  const [share, brand, [sources, states, engines]] = await Promise.all([
     links.currentLink(row._id).then((link) => linkFor(req, link, can.share)),
     // The editor opens without a brand rather than not at all.
     view.brandOf(req.workspace.organizationId).catch(() => null),
-    service.connectionStates(req.workspace, sources),
-    service.enginesOf(req.workspace._id, sources.monitorId),
+    service.liveSources(req.workspace._id, row.sources).then(async (live) => [live, ...await Promise.all([
+      service.connectionStates(req.workspace, live),
+      service.enginesOf(req.workspace._id, live.monitorId),
+    ])]),
   ]);
   return res.json({
     dashboard: { ...service.toRecord(row), status: service.statusOf(row, { entitled: can.entitled, link: share }) },
@@ -132,8 +138,8 @@ const get = handle('get', async (req, res) => {
 });
 
 /** The published dashboard a signed in client may see. A draft does not exist for them. */
-async function publishedRow(req, can) {
-  const row = await service.mustLoad(req.workspace, req.params.dashboardId);
+async function publishedRow(req, can, loading = service.mustLoad(req.workspace, req.params.dashboardId)) {
+  const row = await loading;
   if (!row.published) throw service.notFound();
   if (!can.entitled) throw service.fail(410, 'dashboard_paused', 'This page is paused.');
   return row;
@@ -195,11 +201,12 @@ const restore = handle('restore', async (req, res) => {
   res.json({ dashboard });
 });
 
+/** The AI engines of a published dashboard. A monitor that was deleted has none. */
+const publishedEngines = (workspace, row) => service.enginesOf(workspace._id, (row.publishedMeta || {}).sources?.monitorId);
+
 /** The AI engines a client may pick, read only when one was picked. */
 async function enginesFor(workspace, row, asked) {
-  if (!asked) return null;
-  const { monitorId } = await service.liveSources(workspace._id, (row.publishedMeta || {}).sources);
-  return service.enginesOf(workspace._id, monitorId);
+  return asked ? publishedEngines(workspace, row) : null;
 }
 
 const data = handle('data', async (req, res) => {
@@ -283,8 +290,7 @@ const publicGet = handle('public page', async (req, res) => {
   const opened = await view.openLink(req.params.token, keyOf(req));
   if (!opened) return res.status(404).json({ ...NO_LINK });
   const { share, dashboard, workspace, brand } = opened;
-  const sources = await service.liveSources(workspace._id, (dashboard.publishedMeta || {}).sources);
-  const engines = await service.enginesOf(workspace._id, sources.monitorId);
+  const engines = await publishedEngines(workspace, dashboard);
   res.json(view.payload(dashboard, brand, { engines }));
   // After the answer: counting never makes a client wait.
   const visitor = `${visitorKey(req.ip)}\n${String(req.headers['user-agent'] || '').slice(0, 300)}`;

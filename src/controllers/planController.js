@@ -70,7 +70,7 @@ function isDuplicateKey(err) {
 // membership lives in OrgMember). Scope content to the resolved workspace.
 async function resolveContent(req, res) {
   const { contentNumber } = req.params;
-  const content = await Content.findByNumber(req.workspace._id, contentNumber);
+  const content = await Content.findByNumber(req.workspace._id, contentNumber, undefined, { versions: false });
   if (!content) {
     res.status(404).json({ error: 'Content not found' });
     return null;

@@ -177,11 +177,45 @@ const listContents = async (req, res) => {
 
 // ─── GET SINGLE CONTENT (by contentNumber) ─────────────────────
 
+// Speed: what the editor reads of an article (GET ?view=...). Asked for by
+// name, so every other caller keeps the whole document. The analysis is left
+// out: the editor gets it from GET /benchmark. `locked` belongs to every view,
+// the gate below reads it.
+const CONTENT_VIEWS = new Map([
+  ['editor', {
+    locked: 1, revision: 1, status: 1, title: 1, metaTitle: 1, slug: 1, description: 1, blocks: 1,
+    score: 1, wordCount: 1, citabilitySnapshot: 1, targetWordCount: 1, targetPageUrl: 1, publishedUrl: 1,
+    reviewList: 1, comments: 1, versions: 1,
+    // Only the newest of each is shown.
+    audits: { $slice: -1 }, writingQualityAudits: { $slice: -1 },
+  }],
+  ['comments', { locked: 1, revision: 1, comments: 1 }],
+]);
+
+/** A view is read as stored. Puts in the defaults the whole document shows for
+ *  a field the row does not have (rows older than the field). */
+function withDefaults(row, view) {
+  if (!row) return row;
+  const defaults = new Content().toObject();
+  const out = { ...row };
+  for (const field of Object.keys(view)) {
+    if (out[field] === undefined && defaults[field] !== undefined) out[field] = defaults[field];
+  }
+  const withText = (blocks) => (Array.isArray(blocks) ? blocks.map((b) => (b && b.text === undefined ? { ...b, text: '' } : b)) : blocks);
+  if (out.blocks) out.blocks = withText(out.blocks);
+  if (Array.isArray(out.versions)) out.versions = out.versions.map((v) => ({ ...v, blocks: withText(v.blocks) }));
+  if (Array.isArray(out.comments)) out.comments = out.comments.map((c) => (c.replies ? c : { ...c, replies: [] }));
+  return out;
+}
+
 const getContent = async (req, res) => {
   try {
     const workspace = req.workspace;
 
-    const content = await Content.findByNumber(workspace._id, req.params.contentNumber);
+    const view = CONTENT_VIEWS.get(req.query?.view);
+    const content = view
+      ? withDefaults(await Content.findByNumber(workspace._id, req.params.contentNumber, view), view)
+      : await Content.findByNumber(workspace._id, req.params.contentNumber);
     if (!content) {
       return res.status(404).json({ error: 'Content not found' });
     }
@@ -592,9 +626,29 @@ async function keepBeforeLargeDeletion(filter, workspace, contentNumber, incomin
   }
 }
 
+// Speed: a save may ask for a short answer (header x-save-answer). The editor
+// saves every few seconds and reads only these fields; the whole document with
+// up to ten version copies went over the wire each time. Asked for by name, so
+// a tab from before this, and every other caller, gets the whole document. The
+// refusals (403, 409, 428) never change.
+//   body     what the editor compares and adopts after a save
+//   numbers  a save of the score and the word count, whose answer nobody reads
+const SAVE_ANSWERS = new Map([
+  ['body', ['title', 'slug', 'description', 'blocks', 'status', 'revision']],
+  ['numbers', ['status', 'revision']],
+]);
+// What updateContent itself reads of the row it wrote.
+const SAVE_READS = ['contentNumber', 'title', 'publishedUrl', 'aiRun'];
+
 const updateContent = async (req, res) => {
   try {
     const workspace = req.workspace;
+
+    // Not for a save that starts the analysis (it needs the whole row), nor for
+    // an old client that sends its versions (they go back to it).
+    const answer = req.body.startAnalysis === true || (Array.isArray(req.body.versions) && req.body.versions.length)
+      ? undefined
+      : SAVE_ANSWERS.get(req.headers?.['x-save-answer']);
 
     // QA B03: optimistic concurrency (services/contentRevision).
     let baseRevision;
@@ -891,7 +945,10 @@ const updateContent = async (req, res) => {
       return Content.findOneAndUpdate(
         { ...docFilter, ...(body ? revisionFilter(baseRevision, writer) : {}), ...(guardDone ? { status: { $ne: 'done' } } : {}), ...(body ? aiRunLock.writeFilter(writer) : {}) },
         body ? revisionUpdate(bodySet, writer) : { $set: updates },
-        { new: true, runValidators: true, ...(metricsOnly() ? { timestamps: false } : {}) }
+        {
+          new: true, runValidators: true, ...(metricsOnly() ? { timestamps: false } : {}),
+          ...(answer ? { projection: Object.fromEntries([...answer, ...SAVE_READS].map((f) => [f, 1])) } : {}),
+        }
       );
     };
     let content = await writeOnce(doneGuarded);
@@ -1019,6 +1076,7 @@ const updateContent = async (req, res) => {
     });
     // Same shape as getContent (favorites stripped, revision included).
     const clientContent = toClientContent(content);
+    if (answer) return res.json({ content: Object.fromEntries(answer.map((f) => [f, clientContent[f]])) });
     // Old frontends still send their whole versions list here. It never
     // replaces the stored list (B71); a snapshot in it that was just made and
     // that the server does not hold is appended, so "Save version" from a tab
@@ -2116,7 +2174,7 @@ const runWritingQualityAudit = async (req, res) => {
 const getAvailableLinks = async (req, res) => {
   try {
     const workspace = req.workspace;
-    const content = await Content.findByNumber(workspace._id, req.params.contentNumber);
+    const content = await Content.findByNumber(workspace._id, req.params.contentNumber, undefined, { versions: false });
     if (!content) {
       return res.status(404).json({ error: 'Content not found' });
     }
@@ -2148,7 +2206,7 @@ const getAvailableLinks = async (req, res) => {
 // keyword's current position (same window) and reports the delta vs. start.
 const getMovement = async (req, res) => {
   try {
-    const content = await Content.findByNumber(req.workspace._id, req.params.contentNumber);
+    const content = await Content.findByNumber(req.workspace._id, req.params.contentNumber, undefined, { versions: false });
     if (!content) return res.status(404).json({ error: 'Content not found' });
     // Consistent with getContent/getAvailableLinks — locked content leaks nothing.
     if (content.locked) return res.status(403).json({ error: 'This content is locked.', locked: true });

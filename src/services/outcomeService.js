@@ -282,6 +282,9 @@ function computeDelta(series) {
   };
 }
 
+// Articles whose history the report reads at the same time.
+const SERIES_AT_ONCE = 10;
+
 /**
  * Monthly-report rows: contents of a workspace whose outcome history spans
  * ≥ 2 snapshots at least 14 days apart → {title, contentNumber, deltas}.
@@ -292,9 +295,13 @@ async function getReportDeltas(workspaceId, { maxRows = 20 } = {}) {
     .lean();
 
   const rows = [];
-  for (const content of contents) {
+  let read = []; // the series of the next articles, in the same order
+  for (const [at, content] of contents.entries()) {
     if (rows.length >= maxRows) break;
-    const series = await getOutcomeSeries(content._id, 365);
+    if (read.length === 0) {
+      read = await Promise.all(contents.slice(at, at + SERIES_AT_ONCE).map((c) => getOutcomeSeries(c._id, 365)));
+    }
+    const series = read.shift();
     if (series.length < 2) continue;
     const spanDays = (new Date(series[series.length - 1].date) - new Date(series[0].date)) / 86400000;
     if (spanDays < 14) continue;

@@ -201,4 +201,4 @@ async function state() {
   return { status: 'ok', name: null };
 }
 
-module.exports = { run, state, countsToday: require('./ai').countsToday, _internals: { choose, moves, score } };
+module.exports = { run, state, countsToday: (ctx, today) => require('./ai').countsToday(ctx, today), _internals: { choose, moves, score } };

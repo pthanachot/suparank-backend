@@ -233,3 +233,33 @@ describe('markSeen', () => {
     assert.deepEqual(res.body, { ok: true });
   });
 });
+
+describe('getFeed — the reads', () => {
+  it('takes the user the sign-in check has read, and does not read it again', async () => {
+    User.findById = () => { throw new Error('the user was read a second time'); };
+    Notification.find = () => q([
+      { _id: new ObjectId(), type: 'analysis.ready', title: 'After seen', createdAt: new Date('2026-07-23') },
+      { _id: new ObjectId(), type: 'analysis.ready', title: 'Before seen', createdAt: new Date('2026-07-10') },
+    ]);
+    const res = mockRes();
+    await controller.getFeed({
+      ...req(), _authUserDoc: { _id: userId, createdAt: new Date('2026-01-01'), notificationsSeenAt: new Date('2026-07-20') },
+    }, res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.unreadCount, 1);
+  });
+
+  it('a read of the notifications that fails is still a 500, also when the announcements answer first', async () => {
+    const slow = { sort: () => slow, limit: () => slow, lean: () => Promise.reject(new Error('database away')) };
+    Notification.find = () => slow;
+    const real = console.error;
+    console.error = () => {};
+    try {
+      const res = mockRes();
+      await controller.getFeed(req(), res);
+      assert.equal(res.statusCode, 500);
+    } finally {
+      console.error = real;
+    }
+  });
+});

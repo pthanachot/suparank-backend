@@ -30,7 +30,8 @@
  * A design PDF waits for the HTML (domcontentloaded), then for the page's
  * own ready marker, which DesignReport sets once its images and fonts
  * settle (5 s caps): one image that never answers no longer holds the
- * render for the 60 s navigation timeout. The classic page keeps
+ * render for the 60 s navigation timeout. The page of an AI Audit has the
+ * same marker (printReady.ts) and the same wait. The classic page keeps
  * networkidle0 (the 5 s image fetch cap bounds it now). A puppeteer timeout
  * answers 504 with a clear message.
  *
@@ -82,6 +83,8 @@ const PDF_TIMEOUT_MESSAGE = 'The PDF took too long to render. Try again in a min
 // requests fail fast with 429 rather than queueing unboundedly.
 const MAX_CONCURRENT_PDF = 2;
 let _activePdfCount = 0;
+// Renders whose file is ready and whose Chrome is just closing.
+const _closing = new Set();
 
 // Lazy require — puppeteer may not be installed/downloaded in every env.
 let _puppeteer;
@@ -650,20 +653,31 @@ async function generateAuditPdf({ rawToken }) {
     _generatePdf({
       mint: async () => ({ share: null, rawToken }),
       path: (token) => `/audit/r/${encodeURIComponent(token)}?pdf=1`,
+      marksPainted: true,
     })
   );
 }
 
-/** The concurrency cap and the timeout mapping around one render. */
+/**
+ * The concurrency cap and the timeout mapping around one render. `render`
+ * answers { file, closed }: the file is given at once, the place stays taken
+ * until Chrome is gone.
+ */
 async function _withPdfSlot(render) {
+  // A place that is about to be free is not "busy".
+  while (_activePdfCount >= MAX_CONCURRENT_PDF && _closing.size > 0) await Promise.race(_closing);
   if (_activePdfCount >= MAX_CONCURRENT_PDF) {
     const err = new Error('PDF generation busy. Try again shortly.');
     err.status = 429;
     throw err;
   }
   _activePdfCount++;
+  let closing = null;
   try {
-    return await render();
+    const { file, closed } = await render();
+    closing = closed.finally(() => { _closing.delete(closing); _activePdfCount--; });
+    _closing.add(closing);
+    return file;
   } catch (err) {
     // The browser and the internal token are already cleaned up here.
     if (_isTimeoutError(err)) {
@@ -672,7 +686,7 @@ async function _withPdfSlot(render) {
     }
     throw err;
   } finally {
-    _activePdfCount--;
+    if (!closing) _activePdfCount--;
   }
 }
 
@@ -682,8 +696,10 @@ async function _withPdfSlot(render) {
  * the classic A4 page. `png` (v3, { pageNumber }): screenshot that printed
  * design page at 2x instead of printing a PDF. `path(rawToken)` (optional):
  * another page of the app than /r/<token>; its `mint` may answer share null.
+ * `marksPainted`: that page marks itself ready once its images and fonts are
+ * there. Answers { file, closed }; `closed` never rejects.
  */
-async function _generatePdf({ mint, format = null, png = null, path = (token) => `/r/${token}?pdf=1` }) {
+async function _generatePdf({ mint, format = null, png = null, path = (token) => `/r/${token}?pdf=1`, marksPainted = false }) {
   if (!(await isAvailable())) throw _unavailableError(_loadError);
   const puppeteer = _loadPuppeteer();
 
@@ -715,10 +731,34 @@ async function _generatePdf({ mint, format = null, png = null, path = (token) =>
   });
   const onRequest = createPdfRequestHandler({ appOrigin, images });
 
-  const { share, rawToken } = await mint();
+  // Chrome starts while the link is made: neither needs the other.
+  const launching = Promise.resolve().then(() => puppeteer.launch({ headless: true, args: LAUNCH_ARGS }));
+  launching.catch(() => {}); // told below, after the errors of the link
 
-  let browser = null;
+  let share = null;
+  /** Ends the render. The link is gone when this answers; { closed } says when Chrome is. */
+  const cleanUp = async () => {
+    // Stop any image fetch still running; its request is answered (or the
+    // page is gone) and nothing is left holding a socket.
+    renderAbort.abort();
+    images.close();
+    const closed = launching.then(_closeBrowser, () => {});
+    // Best-effort: the TTL index is the backstop if this delete fails
+    if (share) {
+      try {
+        await ReportShare.deleteOne({ _id: share._id });
+      } catch (err) {
+        console.error('[reportPdf] internal share cleanup failed:', err.message);
+      }
+    }
+    return { closed };
+  };
+
+  let file;
   try {
+    const minted = await mint();
+    share = minted.share;
+    const { rawToken } = minted;
     // Report Builder: one design page per viewport (null = classic A4).
     let designPage = null;
     if (format) {
@@ -732,8 +772,9 @@ async function _generatePdf({ mint, format = null, png = null, path = (token) =>
       throw err;
     }
 
+    let browser;
     try {
-      browser = await puppeteer.launch({ headless: true, args: LAUNCH_ARGS });
+      browser = await launching;
       capability.record(true);
     } catch (err) {
       // Maybe passing: drop the cached answer so the next status call
@@ -765,7 +806,7 @@ async function _generatePdf({ mint, format = null, png = null, path = (token) =>
       // (5 s caps), so waiting for an idle network here would let one image
       // that never answers hold the render for the full timeout. The
       // classic page marks itself ready at once, so it keeps networkidle0.
-      waitUntil: designPage ? 'domcontentloaded' : 'networkidle0',
+      waitUntil: designPage || marksPainted ? 'domcontentloaded' : 'networkidle0',
       timeout: NAV_TIMEOUT_MS,
     });
 
@@ -792,34 +833,23 @@ async function _generatePdf({ mint, format = null, png = null, path = (token) =>
       const box = boxes[png.pageNumber - 1];
       if (!box) throw pageNotFoundError();
       try {
-        return Buffer.from(await _within(box.screenshot({ type: 'png', omitBackground: false }), limits.screenshotMs, 'the picture'));
+        file = Buffer.from(await _within(box.screenshot({ type: 'png', omitBackground: false }), limits.screenshotMs, 'the picture'));
       } catch (err) {
         console.warn('[reportPdf] no picture:', err.message);
         throw _pictureError(err);
       }
+    } else {
+      // A design sizes its own pages through @page CSS (Chrome's A4 is
+      // 793.7 x 1122.5 CSS px, so forcing 'A4' would shift every page).
+      file = Buffer.from(designPage
+        ? await page.pdf({ printBackground: true, preferCSSPageSize: true })
+        : await page.pdf({ format: 'A4', printBackground: true }));
     }
-
-    // A design sizes its own pages through @page CSS (Chrome's A4 is
-    // 793.7 x 1122.5 CSS px, so forcing 'A4' would shift every page).
-    const buffer = designPage
-      ? await page.pdf({ printBackground: true, preferCSSPageSize: true })
-      : await page.pdf({ format: 'A4', printBackground: true });
-    return Buffer.from(buffer);
-  } finally {
-    // Stop any image fetch still running; its request is answered (or the
-    // page is gone) and nothing is left holding a socket.
-    renderAbort.abort();
-    images.close();
-    if (browser) await _closeBrowser(browser);
-    // Best-effort: the TTL index is the backstop if this delete fails
-    if (share) {
-      try {
-        await ReportShare.deleteOne({ _id: share._id });
-      } catch (err) {
-        console.error('[reportPdf] internal share cleanup failed:', err.message);
-      }
-    }
+  } catch (err) {
+    await (await cleanUp()).closed;
+    throw err;
   }
+  return { file, closed: (await cleanUp()).closed };
 }
 
 module.exports = {

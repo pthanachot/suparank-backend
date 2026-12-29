@@ -660,6 +660,23 @@ describe('reportService.generateSnapshot', () => {
     assert.match(data.sourceErrors[0].error, /unavailable/);
     assert.equal(state.upserts.length, 1); // still persisted — never throws partial
   });
+
+  it('several failing sources: always the same order, and the same order of the parts', async () => {
+    state.contentTotal = 5;
+    state.trackerFindError = new Error('tracker down');
+    state.aiVisitsError = new Error('ai visits down');
+    state.outcomeDeltasError = new Error('outcomes down');
+    const { data } = await reportService.generateSnapshot(state.workspace._id, '2026-06');
+    assert.deepEqual(data.sourceErrors, [
+      { source: 'tracker', error: 'tracker down' },
+      { source: 'aiVisits', error: 'ai visits down' },
+      { source: 'outcomes', error: 'outcomes down' },
+    ]);
+    const parts = ['workspaceName', 'content', 'tracker', 'gsc', 'outcomes', 'reportTitle', 'gscReason', 'aiVisits', 'opportunities', 'deltas'];
+    assert.deepEqual(Object.keys(data).filter((k) => parts.includes(k)), parts);
+    assert.deepEqual([data.tracker, data.gsc, data.outcomes, data.aiVisits], [null, null, null, null]);
+    assert.equal(data.content.total, 5);
+  });
 });
 
 // ─── Phase 2: period-scoped GSC ──────────────────────────────────

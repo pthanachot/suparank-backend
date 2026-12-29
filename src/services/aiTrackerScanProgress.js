@@ -7,7 +7,9 @@
  * How a scan runs (aiTrackerScanEngine.runScan): every engine asks the run's
  * prompts one after another, and the engines run side by side. So a scan of
  * 5 prompts on 6 engines is 30 checks, and it takes about as long as its
- * slowest engine needs for 5 checks (not 6 x 5 checks in a row).
+ * slowest engine needs for 5 checks (not 6 x 5 checks in a row). A scan that
+ * a person started asks each engine a few prompts at once
+ * (aiTrackerScanSlots): then it is 5 checks shared by that many.
  *
  * runScan writes, per engine (platformStatuses[]):
  *   cells         one letter per prompt, in run order: q queued, r running,
@@ -16,7 +18,10 @@
  *                 engine, or the engine is not due and its last answer is
  *                 carried). Skipped checks are not counted.
  *   busyMs        time spent on this engine's finished checks
- *   runningSince  when its current check started (null between checks)
+ *   runningSince  when its current check started (null between checks); of
+ *                 several, the one that started last
+ *   atOnce        checks it has on its way at the same time (only written in
+ *                 a scan that asks several at once)
  *
  * Everything here is pure, so the estimate is unit-tested directly.
  */
@@ -57,9 +62,15 @@ function cellsOfStatus(status, promptCount) {
   return out;
 }
 
+/** A number of checks at the same time: a whole number, 1 when unknown. */
+function atOnceOf(n) {
+  return Number.isFinite(n) && n > 1 ? Math.floor(n) : 1;
+}
+
 /**
  * Seconds left in the run from its engines' rows at `now` (ms).
- * Per engine: the checks left times its pace, less what its current check
+ * Per engine: the checks left (shared by the ones it runs at once) times its
+ * pace, less what its current check
  * has already used. The pace starts at the engine's prior and moves toward
  * the observed mean as checks finish (one prior check of weight, so one odd
  * check cannot swing it). The run ends with its slowest engine.
@@ -85,19 +96,19 @@ function secondsLeft(statuses, promptCount, now) {
     const running = Number.isFinite(since) ? Math.max(0, (now - since) / 1000) : 0;
     // A check past its pace still has some time left (never a negative or a 0).
     const used = Math.min(running, pace * 0.9);
-    worst = Math.max(worst, left * pace - used);
+    worst = Math.max(worst, Math.ceil(left / atOnceOf(s.atOnce)) * pace - used);
   }
   return any ? Math.round(worst + TAIL_SECONDS) : TAIL_SECONDS;
 }
 
 /** Seconds a scan of `promptCount` prompts on `engines` takes before it
  *  starts (the confirm dialog and a queued scan): the slowest engine's
- *  checks in a row, plus the tail. */
-function estimateScanSeconds(engines, promptCount) {
+ *  checks in a row (`atOnce` of them at a time), plus the tail. */
+function estimateScanSeconds(engines, promptCount, atOnce = 1) {
   const n = Math.max(0, Math.round(Number(promptCount) || 0));
   const ids = Array.isArray(engines) ? engines : [];
   if (n === 0 || ids.length === 0) return 0;
-  return Math.round(Math.max(...ids.map((id) => priorSeconds(id))) * n + TAIL_SECONDS);
+  return Math.round(Math.max(...ids.map((id) => priorSeconds(id))) * Math.ceil(n / atOnceOf(atOnce)) + TAIL_SECONDS);
 }
 
 /**
@@ -115,7 +126,8 @@ function nextEtaAt(statuses, promptCount, now, prevEtaAt) {
  * The progress the scan status and the dashboard serve while a scan is
  * pending or running, else null:
  *   { checksDone, checksTotal, etaSeconds, cells: [{ promptId, engine, state }] }
- * `engines` are the engines of a queued run (no engine rows yet).
+ * `engines` are the engines of a queued run (no engine rows yet); its
+ * `scanAtOnce` is how many prompts each will be asked at the same time.
  */
 function checksProgressOf(doc, now = Date.now(), engines = null) {
   if (!doc || (doc.scanStatus !== 'scanning' && doc.scanStatus !== 'pending')) return null;
@@ -151,7 +163,7 @@ function checksProgressOf(doc, now = Date.now(), engines = null) {
   if (!queued && doc.scanStatus === 'scanning' && Number.isFinite(etaAt)) {
     etaSeconds = Math.max(0, Math.round((etaAt - now) / 1000));
   } else if (queued) {
-    etaSeconds = estimateScanSeconds(statuses.map((s) => s.platformId), promptIds.length);
+    etaSeconds = estimateScanSeconds(statuses.map((s) => s.platformId), promptIds.length, doc.scanAtOnce);
   } else {
     etaSeconds = secondsLeft(statuses, promptIds.length, now);
   }

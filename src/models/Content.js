@@ -799,9 +799,13 @@ contentSchema.statics.getNextContentNumber = async function () {
 // Find by workspace and contentNumber. AI Search audit B14: an optional
 // projection makes it a lean, projected read (getBenchmark polls every 4 s and
 // must not hydrate blocks, versions, comments or audits).
-contentSchema.statics.findByNumber = function (workspaceId, contentNumber, projection) {
+// { versions: false }: the full document as always, only without its version
+// copies. Each is a whole article, up to ten of them, and most callers never
+// look at them.
+contentSchema.statics.findByNumber = function (workspaceId, contentNumber, projection, { versions = true } = {}) {
   const filter = { workspaceId, contentNumber: Number(contentNumber) };
-  return projection ? this.findOne(filter, projection, { lean: true }) : this.findOne(filter);
+  if (projection) return this.findOne(filter, projection, { lean: true });
+  return versions ? this.findOne(filter) : this.findOne(filter, { versions: 0 });
 };
 
 // List contents for a workspace (used by workspace dashboard)
